@@ -1,6 +1,8 @@
 """Helpers shared by the repository's Python tooling (standard library only)."""
 import hashlib
 import json
+import os
+from pathlib import Path
 import re
 import signal
 import subprocess
@@ -52,6 +54,12 @@ def sha256_file(path):
         for block in iter(lambda: source.read(1 << 20), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def tools_directory():
+    """Where scripts/setup.sh and others keep tools that every checkout shares."""
+    cache = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+    return Path(os.environ.get("SYQ_TOOLS_DIR") or Path(cache) / "syq/tools")
 
 
 def cargo_version(path):

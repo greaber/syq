@@ -15,6 +15,9 @@ pub struct Timings {
     pub finalization_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub helper_install_ms: Option<u64>,
+    /// S3 copies, in their final record only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stalled_ms: Option<u64>,
     /// Measurements in a relayed record that this build does not know.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,

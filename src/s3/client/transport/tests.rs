@@ -267,6 +267,34 @@ async fn connections_ask_for_signs_of_life() {
     assert_eq!(options, [30, 30, 30]);
 }
 
+/// Google Cloud Storage refuses a request that starts an upload in parts or
+/// copies an object if it leaves its length out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_could_have_a_body_says_that_it_has_none() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/bucket/object", listener.local_addr().unwrap());
+    let methods = ["POST", "PUT", "GET"];
+    let heads = thread::spawn(move || {
+        methods.map(|_| {
+            let (mut socket, _) = listener.accept().unwrap();
+            let head = request(&mut socket).unwrap();
+            let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            socket.write_all(answer).unwrap();
+            head.to_ascii_lowercase()
+        })
+    });
+    let client = http_client();
+    for method in methods {
+        let request = http::Request::builder().method(method).uri(&url);
+        let request = request.body(SdkBody::empty()).unwrap();
+        let request = HttpRequest::try_from(request).unwrap();
+        connector(&client).call(request).await.unwrap();
+    }
+    let heads = heads.join().unwrap();
+    let says = heads.map(|head| head.matches("\r\ncontent-length: 0\r\n").count());
+    assert_eq!(says, [1, 1, 0]);
+}
+
 /// Plain HTTP S3 requests must not trigger system certificate loading, while
 /// HTTPS requests on the same client lazily load system roots, enforce trust,
 /// and negotiate HTTP/1.1.
@@ -482,4 +510,288 @@ async fn plain_http_does_not_load_tls_roots_and_https_initializes_lazily() {
         untrusted_protocols.lock().unwrap().is_empty(),
         "untrusted HTTPS server must not receive a request"
     );
+}
+
+/// How many connections there have been, and how many requests there are at once and at the
+/// most.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Seen {
+    connections: usize,
+    requests: usize,
+    most: usize,
+}
+
+/// A service that takes a while to answer each request, and tells what it has seen.
+fn slow_service() -> (String, Arc<Mutex<Seen>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let seen = Arc::<Mutex<Seen>>::default();
+    let counts = seen.clone();
+    thread::spawn(move || {
+        for socket in listener.incoming() {
+            let (mut socket, counts) = (socket.unwrap(), counts.clone());
+            counts.lock().unwrap().connections += 1;
+            thread::spawn(move || {
+                while request(&mut socket).is_some() {
+                    {
+                        let seen = &mut *counts.lock().unwrap();
+                        seen.requests += 1;
+                        seen.most = seen.most.max(seen.requests);
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                    counts.lock().unwrap().requests -= 1;
+                    let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                    socket.write_all(answer).unwrap();
+                }
+            });
+        }
+    });
+    (url, seen)
+}
+
+/// A client on a machine with ports for only so many connections.
+fn with_ports(
+    room: usize,
+    tls: Option<rustls::ClientConfig>,
+) -> (SharedHttpClient, Arc<ports::Ports>) {
+    let mut connect = Connect::new(Arc::default(), tls, false);
+    let ports = Arc::new(ports::Ports::with_room(room));
+    connect.tcp.ports = ports.clone();
+    (SharedHttpClient::new(over(connect)), ports)
+}
+
+/// So many requests at once, which must all be answered.
+async fn get_all(client: &SharedHttpClient, url: &str, requests: usize) {
+    let all = futures_util::future::join_all((0..requests).map(|_| get(client, url)));
+    let all = tokio::time::timeout(Duration::from_secs(20), all).await;
+    let all = all.unwrap();
+    assert!(all.iter().all(Result::is_ok), "{all:?}");
+}
+
+/// More requests than there are ports take turns on the connections that there are. None
+/// of them fails, and no connection is lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_share_the_connections_that_there_are_ports_for() {
+    let (url, seen) = slow_service();
+    let (client, _) = with_ports(3, None);
+    get_all(&client, &url, 200).await;
+    seen.lock().unwrap().most = 0;
+    get_all(&client, &url, 60).await;
+    let all = Seen {
+        connections: 3,
+        requests: 0,
+        most: 3,
+    };
+    assert_eq!(*seen.lock().unwrap(), all);
+}
+
+/// Once ports are free again, requests get connections of their own. That includes the
+/// first, as earlier copies can have left no port even for that.
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_connect_once_there_are_ports() {
+    for room in [0, 1] {
+        let (url, seen) = slow_service();
+        let (client, ports) = with_ports(room, None);
+        let more = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            ports.set_room(100);
+        };
+        tokio::join!(more, get_all(&client, &url, 100));
+        assert!(seen.lock().unwrap().connections > 1);
+    }
+}
+
+/// The time that a request took that had to wait for a port says nothing about how far away
+/// the service is. Nor does that time count for the connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_response_tells_whether_its_request_had_to_wait_for_a_port() {
+    let (url, _) = slow_service();
+    let ahead = Arc::<Ahead>::default();
+    let mut connect = Connect::new(ahead.clone(), None, false);
+    let ports = Arc::new(ports::Ports::with_room(0));
+    connect.tcp.ports = ports.clone();
+    let client = SharedHttpClient::new(over(connect));
+    let more = async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        // The next request may come before the connection of this one is free again.
+        ports.set_room(2);
+    };
+    let (response, ()) = tokio::join!(get(&client, &url), more);
+    assert!(response.unwrap().extension::<Held>().is_some());
+    assert!(ahead.round().unwrap() < Duration::from_millis(300));
+    let response = get(&client, &url).await.unwrap();
+    assert!(response.extension::<Held>().is_none());
+}
+
+/// Some requests have a time limit that is shorter than the wait.
+#[tokio::test(start_paused = true)]
+async fn a_request_that_ends_without_a_port_has_waited_for_one() {
+    for room in [0, 1] {
+        let (client, _) = with_ports(room, None);
+        let mut request = HttpRequest::empty();
+        // Nobody answers there.
+        request.set_uri("http://127.0.0.1:8000/").unwrap();
+        let waited = Waited::default();
+        request.add_extension(waited.clone());
+        let answer = connector(&client).call(request);
+        let ended = tokio::time::timeout(Duration::from_secs(10), answer).await;
+        assert!(room == 1 || ended.is_err());
+        assert_eq!(waited.0.load(Relaxed), room == 0);
+    }
+}
+
+/// The wait for a port has one end for all requests, and later ones do not begin another.
+#[tokio::test(start_paused = true)]
+async fn requests_do_not_wait_for_a_port_forever() {
+    let (client, _) = with_ports(0, None);
+    let began = Instant::now();
+    let fail = || async {
+        let error = get(&client, "http://127.0.0.1:8000/").await.unwrap_err();
+        assert!(error.is_io(), "{error:?}");
+        began.elapsed()
+    };
+    let all = futures_util::future::join_all((0..1024).map(|_| fail())).await;
+    let ends = |time: &Duration| (ports::LONGEST..=Duration::from_secs(91)).contains(time);
+    assert!(all.iter().all(ends), "{:?}", all.iter().max());
+    let again = began.elapsed();
+    assert!(fail().await - again < Duration::from_secs(1));
+}
+
+/// A shortage that nobody has noticed for a while has no part in the next one, nor does a
+/// connection that has got a port only after a later one failed.
+#[tokio::test(start_paused = true)]
+async fn each_shortage_has_a_wait_of_its_own() {
+    let to: http::Uri = "http://storage.example/".parse().unwrap();
+    let ports = ports::Ports::default();
+    let connect = async |patience: bool, after: Duration, port: bool| {
+        let capture = capture_connection(&mut http::Request::new(()));
+        let patience = patience.then(|| ports::Patience::new(capture, Arc::default(), None));
+        let connect = || async {
+            tokio::time::sleep(after).await;
+            let error = std::io::Error::from(std::io::ErrorKind::AddrNotAvailable);
+            port.then_some(()).ok_or(error)
+        };
+        let began = Instant::now();
+        let connected = ports.connect(&to, true, patience.as_ref(), || async { true }, connect);
+        (connected.await.is_ok(), began.elapsed())
+    };
+    const NOW: Duration = Duration::ZERO;
+    let whole = |(ok, took): (bool, Duration)| !ok && took >= ports::LONGEST;
+    assert!(whole(connect(true, NOW, false).await));
+    assert!(!whole(connect(true, NOW, false).await));
+    tokio::time::sleep(Duration::from_secs(100)).await;
+    assert!(whole(connect(true, NOW, false).await));
+
+    // Two look at the same time. The first to get a port ends the shortage, and another one
+    // begins before the second gets its own.
+    let slow = |after| connect(false, Duration::from_millis(after), true);
+    let next = async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!connect(false, NOW, false).await.0);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        // It has not ended, so only one at a time looks.
+        assert!(!connect(false, NOW, false).await.0);
+        assert!(!connect(false, NOW, true).await.0);
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let second = async {
+        tokio::time::sleep(Duration::from_millis(110)).await;
+        slow(450).await
+    };
+    let (first, second, ()) = tokio::join!(slow(300), second, next);
+    assert!(first.0 && second.0);
+}
+
+/// A machine without IPv6 gets to know why it cannot connect over IPv4.
+#[test]
+fn only_addresses_with_a_route_count_if_there_are_any() {
+    use std::net::IpAddr;
+    let all: Vec<IpAddr> = ["2001:db8::1", "192.0.2.1", "2001:db8::2", "192.0.2.2"]
+        .map(|ip| ip.parse().unwrap())
+        .into();
+    let some = |has_route: fn(IpAddr) -> bool| ports::reachable(all.clone(), has_route);
+    assert_eq!(some(|ip| ip.is_ipv4()), [all[1], all[3]]);
+    assert_eq!(some(|_| true), all);
+    assert_eq!(some(|_| false), all);
+    assert!(ports::has_route("127.0.0.1".parse().unwrap()));
+}
+
+/// If the name of the service cannot be looked up for a moment, that says nothing about ports,
+/// so the wait for one goes on to the same end.
+#[tokio::test(start_paused = true)]
+async fn a_failed_lookup_does_not_begin_another_wait_for_a_port() {
+    let ports = ports::Ports::default();
+    let to = "http://storage.example/".parse().unwrap();
+    let began = Instant::now();
+    let attempts = std::cell::Cell::new(0);
+    let connect = || {
+        attempts.set(attempts.get() + 1);
+        let no_port = std::io::Error::from(std::io::ErrorKind::AddrNotAvailable);
+        let error: BoxError = match attempts.get() % 100 {
+            0 => ResolveDnsError::new("not now").into(),
+            _ => no_port.into(),
+        };
+        async { Err::<(), _>(error) }
+    };
+    let capture = || capture_connection(&mut http::Request::new(()));
+    loop {
+        let patience = ports::Patience::new(capture(), Arc::default(), None);
+        let reaches = async || true;
+        let error = ports
+            .connect(&to, true, Some(&patience), &reaches, connect)
+            .await;
+        if source::<ResolveDnsError>(&*error.unwrap_err()).is_none() {
+            break;
+        }
+    }
+    let end = ports::LONGEST..ports::LONGEST + Duration::from_secs(1);
+    assert!(end.contains(&began.elapsed()), "{:?}", began.elapsed());
+}
+
+/// Another request gives its connection back while this one, which has found a port in the
+/// meantime, goes through TLS. That is not in vain.
+#[tokio::test]
+async fn a_connection_that_has_got_a_port_is_finished() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    async fn read(connection: &mut (impl tokio::io::AsyncRead + Unpin)) {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(connection.read_u8().await.unwrap());
+        }
+    }
+    let (config, trust) = certified();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}/", listener.local_addr().unwrap());
+    let (client, ports) = with_ports(1, Some(trust));
+    let (asked, first_asked) = tokio::sync::oneshot::channel::<()>();
+    let service = tokio::spawn(async move {
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let first = listener.accept().await.unwrap().0;
+        let mut first = acceptor.accept(first).await.unwrap();
+        read(&mut first).await;
+        asked.send(()).unwrap();
+        let second = listener.accept().await.unwrap().0;
+        assert_eq!(second.peek(&mut [0]).await.unwrap(), 1);
+        // The second request takes the first connection before its own is ready.
+        first.write_all(ANSWER).await.unwrap();
+        first.flush().await.unwrap();
+        read(&mut first).await;
+        first.write_all(ANSWER).await.unwrap();
+        first.flush().await.unwrap();
+        acceptor.accept(second).await.map(drop)
+    });
+    let requests = async {
+        let mut first = std::pin::pin!(get(&client, &url));
+        tokio::select! { _ = &mut first => panic!(), asked = first_asked => asked.unwrap() }
+        let mut second = std::pin::pin!(get(&client, &url));
+        assert!(futures_util::poll!(&mut second).is_pending());
+        ports.set_room(1);
+        let (first, second) = tokio::join!(first, second);
+        first.unwrap();
+        second.unwrap();
+        service.await.unwrap().unwrap();
+    };
+    let limit = Duration::from_secs(20);
+    tokio::time::timeout(limit, requests).await.unwrap();
 }

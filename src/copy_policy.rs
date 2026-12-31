@@ -38,8 +38,7 @@ impl CopyPolicy {
     }
 }
 
-/// The fresh-destination capacity rule, shared with the receiver's one-turn
-/// small copy so both refuse the same copies.
+/// The fresh-destination capacity rule.
 #[derive(Clone, Copy)]
 pub(crate) struct FreshCapacityAssessment {
     pub(crate) logical_bytes: u64,

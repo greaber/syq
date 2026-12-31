@@ -232,7 +232,7 @@ impl Progress {
                     .map_or(0, |writer| writer.relayed_errors()),
             bytes_transferred: self.bytes_done.load(Relaxed),
             bytes_unchanged: self.bytes_unchanged.load(Relaxed),
-            timings: self.timings(),
+            timings: self.final_timings(),
             deletions_planned: prune.then(|| self.deletions_planned.load(Relaxed)),
             deletions_completed: prune.then(|| self.deletions_completed.load(Relaxed)),
             deletions_blocked: prune.then(|| self.deletions_blocked.load(Relaxed)),
@@ -347,7 +347,7 @@ impl Progress {
         self.begin_transfer_at(Instant::now());
     }
 
-    fn begin_transfer_at(&self, start: Instant) {
+    pub(crate) fn begin_transfer_at(&self, start: Instant) {
         let mut term = self.term.lock().unwrap();
         if self.transfer_start.get().is_none() {
             let _ = self.transfer_start.set(start);
@@ -376,6 +376,14 @@ impl Progress {
             timings.transfer_ms = transfer.map(|elapsed| elapsed.as_millis() as u64);
         }
         timings
+    }
+
+    /// The timings of the final record.
+    pub fn final_timings(&self) -> Timings {
+        Timings {
+            stalled_ms: crate::s3::stalled_ms(),
+            ..self.timings()
+        }
     }
 
     /// Setup before file work began, in whole milliseconds as the results
@@ -414,12 +422,8 @@ impl Progress {
         &self,
         entries: impl Iterator<Item = &'a crate::proto::Entry>,
     ) {
-        if self.tuning_history.get().is_some() {
-            self.tuning_destination_devices
-                .lock()
-                .unwrap()
-                .extend(entries.map(|entry| entry.dev));
-        }
+        let mut devices = self.tuning_destination_devices.lock().unwrap();
+        devices.extend(entries.map(|entry| entry.dev));
     }
 
     pub fn set_results(&self, writer: Arc<crate::results::ResultsWriter>) {
@@ -438,13 +442,6 @@ impl Progress {
         if self.transfer_start.get().is_none() {
             self.begin_transfer();
         }
-        CopyingInterval(self)
-    }
-
-    /// `copying_interval` for file work that began at `start`, before it was
-    /// known to be needed.
-    pub fn copying_interval_since(&self, start: Instant) -> CopyingInterval<'_> {
-        self.begin_transfer_at(start);
         CopyingInterval(self)
     }
 

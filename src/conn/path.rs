@@ -65,7 +65,15 @@ pub(crate) fn path_connection(
                 );
             }
         };
-        probe_resolved(&mut candidates, &resolved, wait, false, over_udp)?.1
+        probe_resolved(
+            &mut candidates,
+            &resolved,
+            wait,
+            false,
+            over_udp,
+            &Memory::default(),
+        )?
+        .1
     } else {
         Vec::new()
     };

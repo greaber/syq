@@ -161,6 +161,32 @@ fn s3_file_body_retries_resend_the_file_from_the_start() {
     }
 }
 
+/// The diagnostics also have the attempts that get no answer.
+#[test]
+fn s3_diagnostics_tell_of_an_attempt_without_an_answer() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let server = start("cut-once", temp.path());
+    std::fs::write(temp.path().join("source/object"), patterned(STREAMED)).unwrap();
+    let output = upload(&server, temp.path(), 1);
+    assert!(output.status.success(), "{}", output_text(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let trace = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("S3_DIAGNOSTICS "))
+        .unwrap();
+    let trace: serde_json::Value = serde_json::from_str(trace).unwrap();
+    let events = trace["events"].as_array().unwrap().iter();
+    let puts: Vec<_> = events.filter(|e| e["operation"] == "PutObject").collect();
+    let [cut, whole] = puts[..] else {
+        panic!("two attempts: {trace}")
+    };
+    assert_eq!(cut["error"], "connection_lost", "{trace}");
+    assert_eq!(cut["request_bytes"], STREAMED, "{trace}");
+    assert!(cut["elapsed_s"].is_f64() && cut["status"].is_null());
+    assert_eq!(whole["status"], 200, "{trace}");
+    assert_eq!(trace["events_left_out"], serde_json::json!({}));
+}
+
 /// The body agrees with the Content-MD5 syq sends: added after a rejection
 /// over HTTPS, and from the first request over plain HTTP.
 #[test]

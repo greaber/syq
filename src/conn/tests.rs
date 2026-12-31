@@ -73,6 +73,7 @@ fn tcp_connection_ids_fail_at_nonce_space_exhaustion() {
 use super::*;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
+use std::sync::atomic::AtomicUsize;
 
 pub(crate) fn hello_ok() -> Response {
     Response::HelloOk {
@@ -664,6 +665,13 @@ struct ExitObserved<R> {
     dropped: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
+fn source_worker(roots: Vec<RegisteredSourceRoot>) -> ConnectionRole {
+    ConnectionRole::SourceWorker {
+        roots,
+        send_budget: None,
+    }
+}
+
 #[test]
 fn local_workers_clone_the_control_descriptor_session_in_process() {
     let temporary = crate::test_support::tempdir().unwrap();
@@ -692,10 +700,10 @@ fn local_workers_clone_the_control_descriptor_session_in_process() {
     // reaches the control connection's process-local registry instead.
     std::fs::remove_file(roots[0].ticket.broker_path()).unwrap();
     endpoint
-        .connect_with_sources(false, roots.clone(), false, None)
+        .connect_with_role(false, source_worker(roots.clone()), false, None)
         .unwrap();
     let error = Endpoint::local()
-        .connect_with_sources(false, roots, false, None)
+        .connect_with_role(false, source_worker(roots), false, None)
         .err()
         .expect("a fresh local endpoint must not share another session");
     assert!(format!("{error:#}").contains("connect to descriptor broker"));
@@ -727,7 +735,7 @@ fn local_source_worker_rejects_destination_mutation_requests() {
     };
     let source_marker = roots[0].selection.join(b"marker").unwrap();
     let mut source = endpoint
-        .connect_with_sources(false, roots, false, None)
+        .connect_with_role(false, source_worker(roots), false, None)
         .unwrap();
 
     let response = source
@@ -3761,6 +3769,20 @@ fn replay_probe_results(
     owners: &[&[usize]],
     results: &[(usize, bool)],
 ) -> Vec<Option<bool>> {
+    let results = results.iter().map(|&(target, accepted)| match accepted {
+        true => Found::Tcp(target, ProbeAnswer::Accepted),
+        false => Found::Tcp(target, ProbeAnswer::Failed),
+    });
+    replay_with_silent(speeds, owners, &vec![false; owners.len()], results)
+}
+
+/// The same with those that were `silent` before, and any other results.
+fn replay_with_silent(
+    speeds: &[u32],
+    owners: &[&[usize]],
+    silent: &[bool],
+    results: impl IntoIterator<Item = Found>,
+) -> Vec<Option<bool>> {
     let mut candidates: Vec<_> = speeds
         .iter()
         .map(|&speed_mbps| TcpCandidate {
@@ -3783,23 +3805,162 @@ fn replay_probe_results(
         })
         .collect();
     let (tx, rx) = std::sync::mpsc::channel();
-    for &(target, accepted) in results {
-        let answer = if accepted {
-            ProbeAnswer::Accepted
-        } else {
-            ProbeAnswer::Failed
-        };
-        tx.send(Found::Tcp(target, answer)).unwrap();
-    }
+    results.into_iter().for_each(|it| tx.send(it).unwrap());
     drop(tx);
     collect_probe_results(
         &mut candidates,
         &targets,
         remaining,
+        silent,
         rx,
         std::time::Instant::now() + std::time::Duration::from_secs(1),
     );
     candidates.iter().map(|c| c.reachable).collect()
+}
+
+/// It may answer only after the copy has gone on.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_address_that_answers_again_is_waited_for_again() {
+    let cache = crate::test_support::tempdir().unwrap();
+    let look_up = || Memory::for_test(cache.path(), "box");
+    let (silent, address, _queued) = silent_listener();
+    let (late, port) = (address.ip(), address.port());
+    let other = std::net::IpAddr::from([127, 0, 0, 2]);
+    let _listener = std::net::TcpListener::bind((other, port)).unwrap();
+    look_up().note_answers(&[other], &[late]);
+    let candidate = |address: std::net::IpAddr| TcpCandidate {
+        address: address.to_string(),
+        ..local_candidate()
+    };
+    let candidates = vec![candidate(late), candidate(other)];
+    let wait = std::time::Duration::from_secs(20);
+    let probed = probe_candidates(candidates, port, wait, true, None, &look_up()).unwrap();
+    let reachable = probed.candidates.iter().map(|it| it.reachable);
+    assert_eq!(reachable.collect::<Vec<_>>(), [None, Some(true)]);
+    assert_eq!(probed.unanswered_after, None);
+    assert!(look_up().is_silent(late));
+    // Now it takes connections. The system asks again after a second.
+    let _taken = silent.accept().unwrap();
+    let deadline = std::time::Instant::now() + 3 * wait;
+    while look_up().is_silent(late) {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn silent_addresses_are_waited_for_until_another_one_answers() {
+    let accepted = |target| Found::Tcp(target, ProbeAnswer::Accepted);
+    let refused = |target| Found::Tcp(target, ProbeAnswer::Failed);
+    let (yes, no) = (Some(true), Some(false));
+    let (first, none) = ([true, false, false], [false; 3]);
+    let (unknown, known, private) = ([0, 0, 0], [1000, 1000, 0], [1000, 0, 0]);
+    let owners: [&[usize]; 3] = [&[0], &[1], &[2]];
+    // The first two are of one name.
+    let name: [&[usize]; 3] = [&[0], &[0], &[1]];
+    // What comes after the last one that matters is not read any more.
+    for (owners, speeds, silent, results, reachable) in [
+        (
+            owners,
+            &unknown[..],
+            first,
+            vec![accepted(1), accepted(0)],
+            vec![None, yes, None],
+        ),
+        (
+            owners,
+            &unknown,
+            none,
+            vec![accepted(1), accepted(0)],
+            vec![yes, yes, None],
+        ),
+        (
+            owners,
+            &unknown,
+            first,
+            vec![refused(1), refused(2), accepted(0)],
+            vec![yes, no, no],
+        ),
+        // One that is quicker than the others still counts.
+        (
+            owners,
+            &unknown,
+            first,
+            vec![accepted(0), accepted(1)],
+            vec![yes, None, None],
+        ),
+        (
+            owners,
+            &known,
+            first,
+            vec![accepted(1), accepted(0)],
+            vec![None, yes, None],
+        ),
+        (
+            owners,
+            &known,
+            none,
+            vec![accepted(1), accepted(0)],
+            vec![yes, yes, None],
+        ),
+        // Only the server knows how fast its links are.
+        (
+            owners,
+            &private,
+            first,
+            vec![accepted(1), accepted(0)],
+            vec![None, yes, None],
+        ),
+        (
+            owners,
+            &private,
+            none,
+            vec![accepted(1), accepted(0)],
+            vec![yes, yes, None],
+        ),
+        (
+            owners,
+            &private,
+            none,
+            vec![refused(0), accepted(1), accepted(2)],
+            vec![no, yes, None],
+        ),
+        // One of its addresses is left.
+        (
+            name,
+            &[0, 0],
+            first,
+            vec![accepted(2), refused(1), accepted(0)],
+            vec![None, yes],
+        ),
+        (
+            name,
+            &[0, 0],
+            first,
+            vec![accepted(2), accepted(1), accepted(0)],
+            vec![yes, yes],
+        ),
+        // UDP gets through before TCP does, or later.
+        (
+            owners,
+            &unknown,
+            none,
+            vec![Found::Udp, accepted(0)],
+            vec![None, None, None],
+        ),
+        (
+            owners,
+            &unknown,
+            none,
+            vec![accepted(1), Found::Udp, accepted(0)],
+            vec![yes, yes, None],
+        ),
+    ] {
+        let case = format!("{owners:?} {speeds:?} {silent:?} {results:?}");
+        let found = replay_with_silent(speeds, &owners, &silent, results);
+        assert_eq!(found, reachable, "{case}");
+    }
 }
 
 #[test]
@@ -3907,6 +4068,103 @@ fn overlay_addresses_are_recognized_in_both_families() {
     assert!(!is_overlay_address("fdaa:0:1:a7b::2"));
     assert!(!is_overlay_address("192.168.1.2"));
     assert!(!is_overlay_address("gpu01.example.net"));
+}
+
+fn preamble() -> Vec<u8> {
+    let mut preamble = Vec::new();
+    let mut writer = FrameWriter::new(&mut preamble, false);
+    writer.write_preamble().unwrap();
+    drop(writer);
+    preamble
+}
+
+/// Each write of a connection can take a packet of its own.
+#[test]
+fn held_requests_go_together_once_one_is_waited_for() {
+    /// Answers all requests of a write.
+    struct Peer {
+        writes: std::sync::Arc<AtomicUsize>,
+        replies: std::sync::mpsc::Sender<Vec<u8>>,
+    }
+    impl Write for Peer {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            let requests = [&preamble(), data].concat();
+            let mut requests = FrameReader::new(&requests[..]);
+            let mut replies = Vec::new();
+            while requests.read_msg::<Request>().is_ok() {
+                FrameWriter::with_preamble_written(&mut replies, false).write_msg(&Response::Ok)?;
+            }
+            self.replies.send(replies).unwrap();
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let held = std::time::Duration::from_secs(1);
+    let copy = std::sync::Arc::new(crate::sched::Sched::new(64, 128));
+    for paces in [false, true] {
+        let (replies, input) = std::sync::mpsc::channel();
+        let mut hello = Vec::new();
+        let mut writer = FrameWriter::new(&mut hello, false);
+        writer.write_msg(&hello_ok()).unwrap();
+        drop(writer);
+        replies.send(hello).unwrap();
+        let written = std::sync::Arc::new(AtomicUsize::new(0));
+        let writes = || written.load(Ordering::SeqCst);
+        // The replies end with it.
+        let peer = Peer {
+            writes: written.clone(),
+            replies,
+        };
+        let mut conn = connection_replaying(&[]);
+        let (rx, reader) = spawn_reader(Box::new(Received(input, Default::default())), 4);
+        rx.recv().unwrap().unwrap();
+        (conn.rx, conn.reader) = (Some(rx), Some(reader));
+        conn.w = FrameWriter::with_preamble_written(Box::new(peer), false);
+        conn.dead = false;
+        conn.hold_requests();
+        conn.send_timing_ok(Request::ReceiverUser, "timed").unwrap();
+        let pending = conn.send_pending(Request::ReceiverUser).unwrap();
+        std::thread::sleep(held);
+        // There can be no reply yet.
+        assert_eq!((conn.timed_round_trip(), writes()), (None, 0));
+        assert_eq!(conn.released(), None);
+        if paces {
+            let budget = std::sync::Arc::new(crate::bwlimit::transport::Budget::new(1 << 30));
+            conn.pace_outgoing(budget, std::sync::Arc::downgrade(&copy))
+                .unwrap();
+            assert_eq!(writes(), 1);
+        }
+        conn.take_reply(pending).unwrap();
+        assert_eq!(writes(), 1);
+        assert!(conn.released().is_some());
+        // Only from when they went out.
+        let round_trip = conn.timed_round_trip().unwrap();
+        assert!(round_trip < held, "{paces}: {round_trip:?}");
+        // Others go at once again.
+        if !paces {
+            conn.send(Request::ReceiverUser).unwrap();
+            assert_eq!(writes(), 2);
+            conn.recv().unwrap();
+        }
+    }
+}
+
+/// What comes through a channel.
+struct Received(std::sync::mpsc::Receiver<Vec<u8>>, std::io::Cursor<Vec<u8>>);
+
+impl Read for Received {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        while self.1.position() == self.1.get_ref().len() as u64 {
+            match self.0.recv() {
+                Ok(more) => self.1 = std::io::Cursor::new(more),
+                Err(_) => return Ok(0),
+            }
+        }
+        self.1.read(out)
+    }
 }
 
 /// A connection whose peer sends these replies and is gone, whatever it is
@@ -4716,12 +4974,12 @@ fn transport_paced_receive_stops_when_scheduler_aborts() {
     assert!(receiving.join().unwrap().is_err());
 }
 
-/// A control connection paced only for the small-copy shortcut's payload
+/// A control connection paced only while it carried file data
 /// carries the rest of a restricted destination's copy as before: unpaced,
 /// and reading its replies after a failure cancels the copy, as finishing
 /// the destination's results does.
 #[test]
-fn a_control_connection_paced_for_a_shortcut_is_unpaced_after_it() {
+fn a_control_connection_paced_for_files_is_unpaced_after_them() {
     let mut connection = connection_replaying(&[Response::Ok]);
     let scheduler = std::sync::Arc::new(crate::sched::Sched::new(4 << 20, 32 << 20));
     // One byte a second: a paced send would wait, or fail once cancelled.
@@ -5644,6 +5902,47 @@ fn route_probes_give_up_on_a_silent_address_after_their_bound() {
     drop(listener);
 }
 
+/// The next one need not wait again.
+#[test]
+fn a_copy_that_ends_before_the_probes_do_remembers_that_no_answer_came_in_time() {
+    let cache = crate::test_support::tempdir().unwrap();
+    let look_up = |of| Memory::for_test(cache.path(), of);
+    let ends = |of, answers_by| {
+        let (_probing, over) = std::sync::mpsc::channel::<()>();
+        PendingTcpSetup {
+            pacing: None,
+            reverse: None,
+            port: 1,
+            key: None,
+            token: Vec::new(),
+            congestion_control: None,
+            remote_congestion_control: None,
+            probe: std::thread::spawn(move || {
+                let _ = over.recv();
+                bail!("the copy is over")
+            }),
+            memory: look_up(of),
+            over_udp: Default::default(),
+            answers_by,
+            usual_wait: TCP_PROBE_CEILING,
+            _lookup: None,
+        }
+        .remember();
+    };
+    let now = std::time::Instant::now();
+    let later = now + std::time::Duration::from_secs(60);
+    ends("box", later);
+    assert!(!look_up("box").is_port_late());
+    ends("box", now);
+    // Larger copies wait as long as before.
+    assert!(look_up("box").is_port_late() && !look_up("box").is_port_blocked());
+    look_up("box").port_answered();
+    assert!(!look_up("box").is_port_late());
+    // Once it is late, that says little of one that has answered before.
+    ends("box", now);
+    assert!(look_up("box").may_port_answer() && !look_up("box").is_port_late());
+}
+
 /// From a firewall that drops packets, to an open port, to one behind a relay
 /// that takes longer than the short wait.
 #[test]
@@ -5681,6 +5980,7 @@ fn a_blocked_data_port_is_remembered_until_an_address_answers() {
             remote_congestion_control: None,
             probe: std::thread::spawn(move || Ok(probed)),
             memory: look_up(),
+            over_udp: Default::default(),
             answers_by: std::time::Instant::now(),
             usual_wait,
             _lookup: None,

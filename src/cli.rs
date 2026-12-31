@@ -719,11 +719,6 @@ impl Args {
         )
     }
 
-    pub(crate) fn has_pending_ignore_inputs(&self) -> bool {
-        !self.selection.pending_ignore_inputs.is_empty()
-            || !self.selection.pending_filter_inputs.is_empty()
-    }
-
     pub(crate) fn read_copy_inputs(&mut self) -> Result<()> {
         let (policy, option) = if self.native.interface == Interface::Rsync {
             (

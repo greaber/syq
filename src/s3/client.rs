@@ -10,6 +10,7 @@ use super::{
 use anyhow::{bail, Context, Result};
 use aws_sdk_s3::{
     config::{retry::RetryConfig, timeout::TimeoutConfig, Region, RequestChecksumCalculation},
+    operation::get_object::GetObjectOutput,
     Client,
 };
 use aws_smithy_http_client::{
@@ -23,6 +24,7 @@ use aws_smithy_runtime_api::{
         http::{http_client_fn, HttpClient, SharedHttpClient},
         interceptors::{
             context::{
+                BeforeDeserializationInterceptorContextMut,
                 BeforeDeserializationInterceptorContextRef,
                 BeforeSerializationInterceptorContextRef, BeforeTransmitInterceptorContextMut,
                 BeforeTransmitInterceptorContextRef, FinalizerInterceptorContextRef,
@@ -41,7 +43,7 @@ use std::{collections::HashMap, sync::atomic::AtomicBool, time::Duration};
 #[cfg(test)]
 pub(super) use transport::http_client;
 use transport::http_client_for;
-pub(super) use transport::{callback_request, whole_object, Ahead, Cost};
+pub(super) use transport::{callback_request, is_shortage, whole_object, Ahead, Cost, Waited};
 
 // The SDK retries throttling only by known error codes in an XML body. HEAD
 // responses have no body, and some providers send HTTP 429 with other codes,
@@ -135,6 +137,13 @@ impl std::fmt::Display for BodyStalled {
 }
 impl std::error::Error for BodyStalled {}
 
+/// The error for that, which is also noted.
+pub(super) fn body_stalled() -> BodyStalled {
+    super::stall::failed(super::stall::Failure::TIMEOUT);
+    super::diagnostics::no_data(super::stall::Failure::TIMEOUT);
+    BodyStalled
+}
+
 /// Await `read`, one read of a response body, for at most
 /// [`BODY_IDLE_TIMEOUT`]. The limit is on each read, so a body that keeps
 /// arriving may take any time in all.
@@ -143,7 +152,7 @@ pub(super) async fn body_read<F: std::future::Future>(
 ) -> std::result::Result<F::Output, BodyStalled> {
     tokio::time::timeout(BODY_IDLE_TIMEOUT, read)
         .await
-        .map_err(|_| BodyStalled)
+        .map_err(|_| body_stalled())
 }
 
 /// Default per-request timeouts: bounded connection setup and header wait, with
@@ -187,10 +196,11 @@ pub(super) fn long_response_timeouts() -> aws_sdk_s3::config::Builder {
 }
 
 /// Time HEAD and LIST responses to their headers, less any wait for a
-/// signature. Each is one small exchange, unlike data requests, whose duration
-/// follows their bodies. Only an answer about the object or listing counts:
-/// errors and throttling describe the service, and a redirect comes from a
-/// region that does not hold the bucket.
+/// signature. One that had to wait for a local port tells nothing. Each is one
+/// small exchange, unlike data requests, whose duration follows their bodies.
+/// Only an answer about the object or listing counts: errors and throttling
+/// describe the service, and a redirect comes from a region that does not hold
+/// the bucket.
 #[derive(Debug)]
 struct ControlLatency {
     samples: std::sync::Arc<super::tuning::ControlSamples>,
@@ -222,9 +232,13 @@ impl Intercept for ObserveOutage {
         &self,
         context: &BeforeTransmitInterceptorContextRef<'_>,
         _: &RuntimeComponents,
-        _: &mut ConfigBag,
+        cfg: &mut ConfigBag,
     ) -> std::result::Result<(), BoxError> {
         super::tuning::sends(context.request().method());
+        if super::stall::any_failed() {
+            // Another machine may have to sign it now. `cancel::Connector` counts it next.
+            cfg.interceptor_state().unset::<super::stall::Again>();
+        }
         Ok(())
     }
     // Once an attempt is over, with the body of a refusal, and before the wait
@@ -234,7 +248,7 @@ impl Intercept for ObserveOutage {
         &self,
         context: &FinalizerInterceptorContextRef<'_>,
         _: &RuntimeComponents,
-        _: &mut ConfigBag,
+        cfg: &mut ConfigBag,
     ) -> std::result::Result<(), BoxError> {
         let response = context.response();
         let status = response.map(|response| response.status().as_u16());
@@ -251,6 +265,19 @@ impl Intercept for ObserveOutage {
             self.0.refused();
         }
         super::tuning::Peers::attempted(accepted, refused);
+        match context.output_or_error() {
+            // The data of an object has yet to come.
+            Some(Ok(output)) if output.downcast_ref::<GetObjectOutput>().is_some() => {}
+            Some(Err(error)) if !status.is_some_and(super::stall::is_final) => {
+                let failure = super::stall::Failure::new(status, error);
+                if failure != super::stall::Failure::GIVEN_UP {
+                    super::stall::failed(failure);
+                    // While the SDK waits, if it sends the request again.
+                    cfg.interceptor_state().store_put(super::stall::again());
+                }
+            }
+            _ => super::stall::progress(),
+        }
         Ok(())
     }
     fn read_after_execution(
@@ -275,6 +302,50 @@ impl Intercept for ObserveOutage {
         }
         Ok(())
     }
+}
+
+/// Google Cloud Storage sends the checksum of the whole object with each range
+/// of it. The SDK and [`super::transfer`] would compare it with the range, and
+/// give up every one. A range that is the whole object keeps its checksum.
+#[derive(Debug)]
+struct ChecksumsOfRanges;
+impl Intercept for ChecksumsOfRanges {
+    fn name(&self) -> &'static str {
+        "SyqS3ChecksumsOfRanges"
+    }
+    fn modify_before_deserialization(
+        &self,
+        context: &mut BeforeDeserializationInterceptorContextMut<'_>,
+        _: &RuntimeComponents,
+        _: &mut ConfigBag,
+    ) -> std::result::Result<(), BoxError> {
+        let headers = context.response_mut().headers_mut();
+        let google = headers.contains_key("x-goog-hash");
+        if google && headers.get("content-range").is_some_and(leaves_some_out) {
+            for sum in [
+                "x-amz-checksum-crc32",
+                "x-amz-checksum-crc32c",
+                "x-amz-checksum-crc64nvme",
+                "x-amz-checksum-sha1",
+                "x-amz-checksum-sha256",
+            ] {
+                headers.remove(sum);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether a `Content-Range` such as `bytes 0-3/8` is part of an object only.
+fn leaves_some_out(range: &str) -> bool {
+    let parsed = || {
+        let (range, size) = range.strip_prefix("bytes ")?.split_once('/')?;
+        let (first, last) = range.split_once('-')?;
+        let number = |text: &str| text.parse::<u64>().ok();
+        let (first, last, size) = (number(first)?, number(last)?, number(size)?);
+        Some(first <= last && last < size && (first > 0 || last + 1 < size))
+    };
+    parsed().unwrap_or(false)
 }
 
 impl Intercept for ControlLatency {
@@ -309,9 +380,13 @@ impl Intercept for ControlLatency {
             if let Some(date) = response.headers().get("date") {
                 self.samples.observe_date(date);
             }
+            if response.headers().contains_key("x-goog-metageneration") {
+                self.samples.observe_google();
+            }
         }
         if let Some(ControlStart(start)) = cfg.load::<ControlStart>() {
-            if (200..300).contains(&status) || status == 404 {
+            let held = response.extension::<transport::Held>().is_some();
+            if !held && ((200..300).contains(&status) || status == 404) {
                 let signing = response
                     .extension::<super::authorization::SigningWait>()
                     .map_or(Duration::ZERO, |wait| wait.0);
@@ -341,14 +416,25 @@ impl Intercept for Headers {
     fn name(&self) -> &'static str {
         "SyqS3Headers"
     }
+    fn read_before_attempt(
+        &self,
+        context: &BeforeTransmitInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        cfg: &mut ConfigBag,
+    ) -> std::result::Result<(), BoxError> {
+        if let Some(attempt) = super::diagnostics::request(context.request(), cfg) {
+            cfg.interceptor_state().store_put(attempt);
+        }
+        Ok(())
+    }
     fn modify_before_transmit(
         &self,
         context: &mut BeforeTransmitInterceptorContextMut<'_>,
         _: &RuntimeComponents,
         cfg: &mut ConfigBag,
     ) -> std::result::Result<(), BoxError> {
-        if let Some(attempt) = super::diagnostics::request(context.request_mut()) {
-            cfg.interceptor_state().store_put(attempt);
+        if let Some(attempt) = super::diagnostics::attempt(cfg) {
+            attempt.sends(context.request_mut());
         }
         Ok(())
     }
@@ -358,8 +444,22 @@ impl Intercept for Headers {
         _: &RuntimeComponents,
         cfg: &mut ConfigBag,
     ) -> std::result::Result<(), BoxError> {
-        if let Some(attempt) = cfg.load::<super::diagnostics::Attempt>() {
-            super::diagnostics::response(attempt, context.response().status().as_u16());
+        if let Some(attempt) = super::diagnostics::attempt(cfg) {
+            let response = context.response();
+            let held = response.extension::<transport::Held>().is_some();
+            attempt.answered(response.status().as_u16(), held);
+        }
+        Ok(())
+    }
+    fn read_after_attempt(
+        &self,
+        context: &FinalizerInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        cfg: &mut ConfigBag,
+    ) -> std::result::Result<(), BoxError> {
+        if let Some(attempt) = super::diagnostics::attempt(cfg) {
+            let error = context.output_or_error().and_then(|result| result.err());
+            attempt.ends(error.map(|error| error as _));
         }
         Ok(())
     }
@@ -552,6 +652,17 @@ pub(super) fn failure<E: aws_sdk_s3::error::ProvideErrorMetadata>(
     }
 }
 
+/// The source of a copy is no longer the one that the copy is for.
+pub(super) fn source_changed(operation: &str) -> anyhow::Error {
+    anyhow::anyhow!("the object changed meanwhile").context(RequestFailure {
+        operation: operation.into(),
+        status: None,
+        region: None,
+        // A fresh run can read the source again.
+        classification: ("conflict", "unknown", None),
+    })
+}
+
 /// Keep the HTTP response status even when the provider sent no error body.
 /// Converting an SDK failure to its service error alone loses that status.
 pub(super) fn request_error<E>(
@@ -609,6 +720,7 @@ pub(super) async fn connect_authorized(
     authorization: Option<std::sync::Arc<super::authorization::Authorization>>,
     outage: Option<std::sync::Arc<super::outage::Outage>>,
 ) -> Result<Connection> {
+    options.signed_elsewhere = authorization.is_some();
     let shared = if let Some(authorization) = &authorization {
         options.endpoint = Some(authorization.configuration.endpoint.clone());
         options.region = Some(authorization.configuration.region.clone());
@@ -866,12 +978,16 @@ async fn connect_with(
             every: options.headers.clone(),
             write: options.write_headers.clone(),
         })
+        .interceptor(ChecksumsOfRanges)
         .interceptor(ControlLatency::new(control));
     if let Some(outage) = outage {
         config = config.interceptor(ObserveOutage(outage));
     }
     if let Some(endpoint) = endpoint {
         config = config.endpoint_url(endpoint).force_path_style(true);
+    }
+    if options.is_google() {
+        config = config.push_auth_scheme(super::google::Signing::default());
     }
     Ok(connect_region(config, options, shared.region(), fixed_region).await)
 }
@@ -1709,8 +1825,8 @@ pub(super) struct ListOptions<'a> {
     /// The listing then returns only the others.
     ///
     /// A directory's marker comes before anything in the directory. So this gets
-    /// nothing from a store whose listings are divided otherwise than by
-    /// directory. Once a page is out of order, it only gets more markers.
+    /// nothing from a directory bucket, which lists in any order. Once a page is out
+    /// of order, it only gets more markers.
     pub each: Option<&'a mut Each<'a>>,
     /// The request limit that all pages but the first count against, as copies
     /// can run beside them.
@@ -1733,6 +1849,8 @@ struct Given<'a, 'b> {
     /// How many are directly under the prefix, and whether `keys` leaves any out.
     direct: usize,
     forgotten: bool,
+    /// Whether the listing divides even a prefix with many of them.
+    divides: bool,
 }
 impl Given<'_, '_> {
     /// Give `entry` to `each` if the listing `offers` it, or return it. What was
@@ -1760,7 +1878,7 @@ impl Given<'_, '_> {
         // listed by directory, now or later. So it will not start over, and
         // where these are is of no use.
         self.direct += usize::from(!entry.key[prefix.len()..].contains('/'));
-        self.forgotten |= self.direct > super::listing::engine::split::PAGE;
+        self.forgotten |= !self.divides && self.direct > super::listing::engine::split::PAGE;
         if self.forgotten {
             self.keys = Vec::new();
         } else {
@@ -1960,9 +2078,9 @@ pub(super) async fn list_limited(
         bucket: bucket.into(),
         divides: listing::lists_in_byte_order(endpoint, bucket),
     };
-    // A listing in parts, and any of a directory bucket, can reach what is in a
-    // directory before its marker.
-    let each = each.filter(|_| !inner.divides && !inner.slash_only());
+    // A listing of a directory bucket can reach what is in a directory before its
+    // marker.
+    let each = each.filter(|_| !inner.slash_only());
     let overlap_pages = overlap_pages
         && concurrency > 1
         && !inner.divides
@@ -1997,6 +2115,7 @@ pub(super) async fn list_limited(
         before: Vec::new(),
         direct: 0,
         forgotten: false,
+        divides: inner.divides,
     };
     let subtree = |key: &str, directory: bool| match exclusion(
         matcher,
@@ -2684,6 +2803,45 @@ mod tests {
         );
     }
 
+    /// A listing in parts can start over after more objects than a page shows. It shows
+    /// them all again, and none is given twice.
+    #[test]
+    fn a_listing_in_parts_that_starts_over_gives_nothing_twice() {
+        use super::{super::listing::engine::Entry, Given};
+        let mut got = Vec::new();
+        let mut each = |entry: &Entry| {
+            got.push(entry.key.clone());
+            Ok(())
+        };
+        let mut given = Given {
+            each: Some(&mut each),
+            any: false,
+            failed: false,
+            kept: false,
+            keys: Vec::new(),
+            before: Vec::new(),
+            direct: 0,
+            forgotten: false,
+            divides: true,
+        };
+        let keys: Vec<_> = (0..1500).map(|key| format!("p/{key:04}")).collect();
+        for listed in [&keys[..1200], &keys[..1300], &keys[..]] {
+            for key in listed {
+                let entry = Entry {
+                    key: key.clone(),
+                    size: 1,
+                    last_modified: None,
+                    etag: None,
+                    storage_class: None,
+                };
+                assert!(given.offer(entry, "p/", true).unwrap().is_none());
+            }
+            assert!(!given.forgotten);
+            given.start_over();
+        }
+        assert!(got == keys);
+    }
+
     /// Whoever gets a file early has got every marker that was listed by then. So
     /// nothing overtakes what a listing has kept back, unless it is a marker that
     /// can be of use.
@@ -2705,6 +2863,7 @@ mod tests {
             before: Vec::new(),
             direct: 0,
             forgotten: false,
+            divides: false,
         };
         let offer = |given: &mut Given, key: &str, offers| {
             let entry = Entry {

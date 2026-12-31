@@ -5,7 +5,13 @@ use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 /// A store with these objects, whose contents are their names, that lists `page`
 /// of them at a time.
 fn listed(keys: &[&str], page: usize) -> Store {
-    let store = Store::new();
+    listed_in(WAYS[0], keys, page)
+}
+/// Whether syq takes the store to list in byte order. It can list in parts then.
+const WAYS: [&str; 2] = ["0", "1"];
+fn listed_in(divides: &'static str, keys: &[&str], page: usize) -> Store {
+    let mut store = Store::new();
+    store.divides = divides;
     for key in keys {
         store.put(key, key.as_bytes(), &[]);
     }
@@ -79,20 +85,22 @@ fn read(state: &State, count: usize) -> bool {
 /// however the source is named, and for a copy that repeats an earlier one.
 #[test]
 fn a_download_copies_each_page_before_the_next_one_comes() {
-    for source in [&["d"][..], &["--src-dir=d"], &["--srcs-in=d"]] {
-        let store = listed(&KEYS, 3);
-        store.hold(read);
-        let at = if source == ["--srcs-in=d"] {
-            "--into"
-        } else {
-            "--as"
-        };
-        for out in ["one", "two"] {
-            let args = [&["--from", "s3://bucket"][..], source, &[at, out]].concat();
-            let counts = store.cp(&args);
-            assert_eq!(asked(&counts, "LIST"), 3, "{args:?}");
-            assert_eq!(asked(&counts, "GET"), KEYS.len(), "{args:?}");
-            store.holds(out, &KEYS);
+    for divides in WAYS {
+        for source in [&["d"][..], &["--src-dir=d"], &["--srcs-in=d"]] {
+            let store = listed_in(divides, &KEYS, 3);
+            store.hold(read);
+            let at = if source == ["--srcs-in=d"] {
+                "--into"
+            } else {
+                "--as"
+            };
+            for out in ["one", "two"] {
+                let args = [&["--from", "s3://bucket"][..], source, &[at, out]].concat();
+                let counts = store.cp(&args);
+                assert_eq!(asked(&counts, "LIST"), 3, "{args:?}");
+                assert_eq!(asked(&counts, "GET"), KEYS.len(), "{args:?}");
+                store.holds(out, &KEYS);
+            }
         }
     }
 }
@@ -191,22 +199,24 @@ fn what_is_listed_is_copied_once_the_source_is_no_object() {
 /// copied by then stays.
 #[test]
 fn a_name_that_no_file_can_have_ends_a_download_that_has_begun() {
-    for (key, problem) in [
-        ("d/x//y", "nonempty components"),
-        ("d/b/z", "file/directory collision"),
-    ] {
-        let store = listed(&[&KEYS[..], &[key]].concat(), 2);
-        let first = store.path("out/a");
-        store.hold(move |_, _| first.exists());
-        let output = store.run(&["--from", "s3://bucket", "d", "--as", "out"]);
-        let text = output_text(&output);
-        assert!(!output.status.success(), "{key}: {text}");
-        assert!(text.contains(problem), "{key}: {text}");
-        assert_eq!(std::fs::read(store.path("out/a")).unwrap(), b"d/a", "{key}");
-        let left = std::fs::read_dir(store.path("out")).unwrap();
-        for entry in left {
-            let name = entry.unwrap().file_name().into_string().unwrap();
-            assert!(!name.contains("syq"), "{key}: {name} is left over");
+    for divides in WAYS {
+        for (key, problem) in [
+            ("d/x//y", "nonempty components"),
+            ("d/b/z", "file/directory collision"),
+        ] {
+            let store = listed_in(divides, &[&KEYS[..], &[key]].concat(), 2);
+            let first = store.path("out/a");
+            store.hold(move |_, _| first.exists());
+            let output = store.run(&["--from", "s3://bucket", "d", "--as", "out"]);
+            let text = output_text(&output);
+            assert!(!output.status.success(), "{key}: {text}");
+            assert!(text.contains(problem), "{key}: {text}");
+            assert_eq!(std::fs::read(store.path("out/a")).unwrap(), b"d/a", "{key}");
+            let left = std::fs::read_dir(store.path("out")).unwrap();
+            for entry in left {
+                let name = entry.unwrap().file_name().into_string().unwrap();
+                assert!(!name.contains("syq"), "{key}: {name} is left over");
+            }
         }
     }
 }
@@ -215,26 +225,28 @@ fn a_name_that_no_file_can_have_ends_a_download_that_has_begun() {
 /// new one is open to others as usual, unless its marker says otherwise.
 #[test]
 fn a_listing_that_fails_ends_a_download_that_has_begun() {
-    let store = listed(&["d/p/f", "d/q/", "d/q/f", "d/r/f", "d/s/f"], 2);
-    store.put("d/q/", b"", &PRIVATE);
-    let first = store.path("out/p/f");
-    store.hold(move |_, _| first.exists());
-    store.state.refused.store(2, Ordering::Relaxed);
-    let output = store.run(&["--from", "s3://bucket", "d", "--as", "out"]);
-    let text = output_text(&output);
-    assert!(!output.status.success(), "{text}");
-    assert!(text.contains("AccessDenied"), "{text}");
-    let mode = |name| std::fs::metadata(store.path(name)).unwrap().mode() & 0o777;
-    assert_eq!(std::fs::read(store.path("out/p/f")).unwrap(), b"d/p/f");
-    assert_eq!(mode("out/p") & 0o700, 0o700);
-    assert_eq!(mode("out/p"), mode("out"));
-    if store.path("out/q").exists() {
-        assert_eq!(mode("out/q"), 0o700);
+    for divides in WAYS {
+        let store = listed_in(divides, &["d/p/f", "d/q/", "d/q/f", "d/r/f", "d/s/f"], 2);
+        store.put("d/q/", b"", &PRIVATE);
+        let first = store.path("out/p/f");
+        store.hold(move |_, _| first.exists());
+        store.state.refused.store(2, Ordering::Relaxed);
+        let output = store.run(&["--from", "s3://bucket", "d", "--as", "out"]);
+        let text = output_text(&output);
+        assert!(!output.status.success(), "{text}");
+        assert!(text.contains("AccessDenied"), "{text}");
+        let mode = |name| std::fs::metadata(store.path(name)).unwrap().mode() & 0o777;
+        assert_eq!(std::fs::read(store.path("out/p/f")).unwrap(), b"d/p/f");
+        assert_eq!(mode("out/p") & 0o700, 0o700);
+        assert_eq!(mode("out/p"), mode("out"));
+        if store.path("out/q").exists() {
+            assert_eq!(mode("out/q"), 0o700);
+        }
+        // The rest follows once that works.
+        store.state.refused.store(usize::MAX, Ordering::Relaxed);
+        store.cp(&["--from", "s3://bucket", "d", "--as", "out"]);
+        store.holds("out", &["d/p/f", "d/q/f", "d/r/f", "d/s/f"]);
     }
-    // The rest follows once that works.
-    store.state.refused.store(usize::MAX, Ordering::Relaxed);
-    store.cp(&["--from", "s3://bucket", "d", "--as", "out"]);
-    store.holds("out", &["d/p/f", "d/q/f", "d/r/f", "d/s/f"]);
 }
 
 /// The metadata of a directory that only its owner may enter.
@@ -268,14 +280,20 @@ fn modes(store: &Store, name: &str, args: &[&str]) -> (Output, Vec<u32>) {
 /// A directory whose marker comes on a later page is private from the start.
 #[test]
 fn a_directory_is_never_more_open_than_its_marker_on_a_later_page() {
-    let store = listed(&["d/a", "d/b", "d/c", "d/p/", "d/p/f", "d/p/g", "d/p/h"], 2);
-    store.put("d/p/", b"", &PRIVATE);
-    store.hold(read);
-    let args = ["--from", "s3://bucket", "d", "--as", "out"];
-    let (output, seen) = modes(&store, "out/p", &args);
-    assert!(output.status.success(), "{}", output_text(&output));
-    assert_eq!(seen, [0o700]);
-    store.holds("out", &["d/a", "d/b", "d/c", "d/p/f", "d/p/g", "d/p/h"]);
+    for divides in WAYS {
+        let store = listed_in(
+            divides,
+            &["d/a", "d/b", "d/c", "d/p/", "d/p/f", "d/p/g", "d/p/h"],
+            2,
+        );
+        store.put("d/p/", b"", &PRIVATE);
+        store.hold(read);
+        let args = ["--from", "s3://bucket", "d", "--as", "out"];
+        let (output, seen) = modes(&store, "out/p", &args);
+        assert!(output.status.success(), "{}", output_text(&output));
+        assert_eq!(seen, [0o700]);
+        store.holds("out", &["d/a", "d/b", "d/c", "d/p/f", "d/p/g", "d/p/h"]);
+    }
 }
 
 /// The same where the marker is listed beside the directories that an earlier
@@ -283,52 +301,90 @@ fn a_directory_is_never_more_open_than_its_marker_on_a_later_page() {
 /// that works out or not.
 #[test]
 fn a_directory_is_never_more_open_than_its_marker_beside_known_directories() {
-    let files = |d: &'static str, count| (0..count).map(move |f| format!("d/{d}/{f:03}"));
-    let known: Vec<_> = ["e0", "e1", "e2"]
-        .into_iter()
-        .flat_map(|d| files(d, 200))
-        .collect();
-    let known: Vec<_> = known.iter().map(String::as_str).collect();
-    for fails in [false, true] {
-        let store = listed(&known, 500);
-        store.put("d/", b"", &PRIVATE);
-        let copy = |out| {
-            let some = "--where=src.path glob '**/[0-6]00'";
-            modes(
-                &store,
-                out,
-                &["--from", "s3://bucket", "d", some, "--as", out],
-            )
-        };
-        assert!(copy("one").0.status.success());
-        for file in files("new", 700) {
-            store.put(&file, file.as_bytes(), &[]);
-        }
-        store.state.log.lock().unwrap().clear();
-        // The new directory has two pages. Six files in the others are copied before
-        // the first one comes, and five on that before the second.
-        let copied: Vec<_> = (0..3)
-            .flat_map(|d| [0, 100].map(|f| format!("two/e{d}/{f:03}")))
-            .chain((0..5).map(|f| format!("two/new/{f}00")))
-            .map(|file| store.path(&file))
+    for divides in WAYS {
+        let files = |d: &'static str, count| (0..count).map(move |f| format!("d/{d}/{f:03}"));
+        let known: Vec<_> = ["e0", "e1", "e2"]
+            .into_iter()
+            .flat_map(|d| files(d, 200))
             .collect();
-        let files = copied.clone();
-        store.hold_all(move |_, request, from| {
-            let files = &files[..from.map_or(6, |_| 11)];
-            !request.starts_with("LIST d/n") || files.iter().all(|file| file.exists())
-        });
-        if fails {
-            store.state.refused.store(500, Ordering::Relaxed);
+        let known: Vec<_> = known.iter().map(String::as_str).collect();
+        for fails in [false, true] {
+            let store = listed_in(divides, &known, 500);
+            store.put("d/", b"", &PRIVATE);
+            let copy = |out| {
+                let some = "--where=src.path glob '**/[0-6]00'";
+                modes(
+                    &store,
+                    out,
+                    &["--from", "s3://bucket", "d", some, "--as", out],
+                )
+            };
+            assert!(copy("one").0.status.success());
+            for file in files("new", 700) {
+                store.put(&file, file.as_bytes(), &[]);
+            }
+            store.state.log.lock().unwrap().clear();
+            // The new directory has two pages. Six files in the others are copied before
+            // the first one comes, and five on that before the second.
+            let copied: Vec<_> = (0..3)
+                .flat_map(|d| [0, 100].map(|f| format!("two/e{d}/{f:03}")))
+                .chain((0..5).map(|f| format!("two/new/{f}00")))
+                .map(|file| store.path(&file))
+                .collect();
+            let files = copied.clone();
+            store.hold_all(move |_, request, from| {
+                let files = &files[..from.map_or(6, |_| 11)];
+                !request.starts_with("LIST d/n") || files.iter().all(|file| file.exists())
+            });
+            if fails {
+                store.state.refused.store(500, Ordering::Relaxed);
+            }
+            let (output, seen) = copy("two");
+            let (text, log) = (output_text(&output), store.log());
+            // A refusal can be meant for such listings only.
+            assert_eq!(log.contains(&"LIST d/*".to_owned()), fails, "{log:?}");
+            assert_eq!(output.status.success(), !fails, "{text}");
+            assert_eq!(seen, [0o700], "{fails}");
+            assert_eq!(text.contains("AccessDenied"), fails, "{text}");
+            assert!(copied.iter().all(|file| file.exists()));
         }
-        let (output, seen) = copy("two");
-        let (text, log) = (output_text(&output), store.log());
-        // A refusal can be meant for such listings only.
-        assert_eq!(log.contains(&"LIST d/*".to_owned()), fails, "{log:?}");
-        assert_eq!(output.status.success(), !fails, "{text}");
-        assert_eq!(seen, [0o700], "{fails}");
-        assert_eq!(text.contains("AccessDenied"), fails, "{text}");
-        assert!(copied.iter().all(|file| file.exists()));
     }
+}
+
+/// The same where parts of the listing reach directories before the rest does.
+#[test]
+fn a_directory_is_never_more_open_than_its_marker_in_a_listing_in_parts() {
+    let directories = ["", "q/"].map(|q| (0..10).map(move |d| format!("d/p{d}/{q}")));
+    let directories: Vec<_> = directories.into_iter().flatten().collect();
+    let files = |directory: &String| {
+        let directory = directory.clone();
+        (0..700).map(move |f| format!("{directory}{f:03}"))
+    };
+    let files: Vec<_> = directories.iter().flat_map(files).collect();
+    let files: Vec<_> = files.iter().map(String::as_str).collect();
+    let store = listed_in(WAYS[1], &files, 0);
+    for directory in &directories {
+        store.put(directory, b"", &PRIVATE);
+    }
+    store.state.slow.store(5, Ordering::Relaxed);
+    let some = "--where=src.path glob '**/[0-6]00'";
+    let args = ["--from", "s3://bucket", "d", some, "--as", "out"];
+    for directory in ["out/p0/q", "out/p4", "out/p9/q"] {
+        let _ = std::fs::remove_dir_all(store.path("out"));
+        store.forget();
+        store.state.log.lock().unwrap().clear();
+        let (output, seen) = modes(&store, directory, &args);
+        assert!(output.status.success(), "{}", output_text(&output));
+        assert_eq!(seen, [0o700], "{directory}");
+        let log = store.log();
+        let parts = log.iter().filter(|entry| entry.starts_with("LIST d/p"));
+        assert!(parts.count() > 3, "not in parts: {log:?}");
+        let first = log.iter().position(|entry| entry.starts_with("GET"));
+        let last = log.iter().rposition(|entry| entry.starts_with("LIST"));
+        assert!(first < last, "{log:?}");
+    }
+    let copied = files.iter().filter(|key| key.ends_with("00")).copied();
+    store.holds("out", &copied.collect::<Vec<_>>());
 }
 
 /// A store that lists these in this order, among them the marker of the private
@@ -471,27 +527,29 @@ fn a_request_limit_holds_for_listings_of_directories_beside_copies() {
 /// listed them all, too.
 #[test]
 fn a_download_that_knows_its_directories_begins_before_they_are_listed() {
-    let directories = (0..3).flat_map(|d| (0..700).map(move |f| format!("d/e{d}/{f:03}")));
-    let keys: Vec<_> = directories.collect();
-    let keys: Vec<_> = keys.iter().map(String::as_str).collect();
-    let store = listed(&keys, 500);
-    let some = "--where=src.path glob '**/[0-6]00'";
-    let copy = |out| store.cp(&["--from", "s3://bucket", "d", some, "--as", out]);
-    copy("one");
-    // The first page of each directory shows five of these.
-    store.hold(|state, _| {
-        let log = state.log.lock().unwrap();
-        log.iter().filter(|entry| entry.starts_with("GET")).count() >= 5
-    });
-    assert_eq!(asked(&copy("two"), "GET"), 21);
-    let log = store.log();
-    assert!(!log.contains(&"LIST d/*".to_owned()), "{log:?}");
-    let copied: Vec<_> = keys
-        .iter()
-        .filter(|key| key.ends_with("00"))
-        .copied()
-        .collect();
-    store.holds("two", &copied);
+    for divides in WAYS {
+        let directories = (0..3).flat_map(|d| (0..700).map(move |f| format!("d/e{d}/{f:03}")));
+        let keys: Vec<_> = directories.collect();
+        let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+        let store = listed_in(divides, &keys, 500);
+        let some = "--where=src.path glob '**/[0-6]00'";
+        let copy = |out| store.cp(&["--from", "s3://bucket", "d", some, "--as", out]);
+        copy("one");
+        // The first page of each directory shows five of these.
+        store.hold(|state, _| {
+            let log = state.log.lock().unwrap();
+            log.iter().filter(|entry| entry.starts_with("GET")).count() >= 5
+        });
+        assert_eq!(asked(&copy("two"), "GET"), 21);
+        let log = store.log();
+        assert!(!log.contains(&"LIST d/*".to_owned()), "{log:?}");
+        let copied: Vec<_> = keys
+            .iter()
+            .filter(|key| key.ends_with("00"))
+            .copied()
+            .collect();
+        store.holds("two", &copied);
+    }
 }
 
 /// What is wrong with a name there is wrong however it is listed. So the listing

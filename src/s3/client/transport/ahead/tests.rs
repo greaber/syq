@@ -385,7 +385,7 @@ async fn connections_opened_ahead_have_finished_the_tls_handshake() {
 
 #[test]
 fn tiny_uploads_can_share_half_the_connections_and_keep_the_first_few() {
-    for (count, first) in [(FEW, FEW), (FEW + 1, FEW), (255, 128), (256, 128)] {
+    for (count, half) in [(FEW, 0), (FEW + 1, 1), (255, 127), (256, 128)] {
         let together = Together::new(
             count,
             GoOn {
@@ -394,9 +394,14 @@ fn tiny_uploads_can_share_half_the_connections_and_keep_the_first_few() {
             },
             Duration::from_millis(100),
         );
+        let mut share = 0;
         for i in 0..count {
-            assert_eq!(Turn(together.clone(), i).shares(), i >= first);
+            share += usize::from(Turn(together.clone(), i).shares());
+            // However many get a port, as large a part of them shares.
+            let even = half * (i + 1).saturating_sub(FEW) / (count - FEW).max(1);
+            assert_eq!(share, even, "{i} of {count}");
         }
+        assert_eq!(share, half);
     }
 }
 
@@ -602,6 +607,8 @@ async fn looking_up_a_name_does_not_count() {
         names: CoalescingDns::new(SharedDnsResolver::new(Slow)),
         short_of_memory: false,
         ahead: Arc::downgrade(&ahead),
+        ports: Arc::default(),
+        patience: None,
         turn: None,
     };
     tower_service::Service::call(&mut tcp, uri).await.unwrap();
@@ -845,5 +852,69 @@ async fn a_path_only_holds_up_what_was_started_sooner() {
         }
         tokio::time::sleep(Duration::from_secs(9)).await;
         assert_eq!(together.seen.lock().unwrap().spaced, spaced, "{path}");
+    }
+}
+
+/// Connections that fail, as when there are not enough local ports, do not keep the others
+/// from telling how fast the path is and what one of them costs, whenever they fail.
+#[tokio::test(start_paused = true)]
+async fn connections_that_fail_do_not_count() {
+    const ROUND: Duration = Duration::from_millis(50);
+    const EACH: Duration = Duration::from_micros(10);
+    for (failed, first) in [(0, true), (70, true), (70, false), (99, true), (100, true)] {
+        let together = Together::new(100, SURE, ROUND);
+        (0..100).for_each(|place| Turn(together.clone(), place).starts());
+        let fail = || (100 - failed..100).for_each(|place| together.fails(place));
+        if first {
+            fail();
+        }
+        tokio::time::advance(ROUND).await;
+        for place in 0..100 - failed {
+            together.comes(place);
+            tokio::time::advance(EACH).await;
+        }
+        if !first {
+            fail();
+        }
+        let seen = together.seen.lock().unwrap();
+        // One alone tells nothing.
+        let tells = failed < 99;
+        assert_eq!(seen.fast, tells.then_some(true), "{failed} {first}");
+        let each = EACH * 9 / 10..EACH * 11 / 10;
+        assert_eq!(each.contains(&seen.each), tells, "{:?}", seen.each);
+        assert_eq!(seen.left, 100 - failed);
+    }
+}
+
+/// On a slow path, only the first few go on to TLS by themselves. So those of them that fail
+/// do not keep the others from telling what one costs, unless too few are left for that.
+#[tokio::test(start_paused = true)]
+async fn first_connections_that_fail_do_not_hide_the_cost() {
+    const ROUND: Duration = Duration::from_millis(50);
+    for (failed, enough) in [(0..8, true), (FEW - 1..100, false)] {
+        let together = Together::new(100, SURE, ROUND);
+        (0..100).for_each(|place| Turn(together.clone(), place).starts());
+        failed.clone().for_each(|place| together.fails(place));
+        let ahead = Ahead::default();
+        ahead.state.lock().unwrap().together = Some(together.clone());
+        tokio::time::advance(ROUND).await;
+        for place in (0..100).filter(|place| !failed.contains(place)) {
+            together.comes(place);
+            tokio::time::advance(Duration::from_micros(100)).await;
+        }
+        assert_eq!(together.seen.lock().unwrap().fast, Some(false));
+        let cost = || ahead.cost().map(|cost| cost.all);
+        assert_eq!(cost(), enough.then_some(None));
+        for place in (0..FEW).filter(|place| !failed.contains(place)) {
+            tokio::time::advance(Duration::from_millis(1)).await;
+            let seen = &mut *together.seen.lock().unwrap();
+            seen.went_on.push(place);
+            seen.ready[place] = Some(Instant::now());
+        }
+        let near = |all: f64| (all - 0.001).abs() < 1e-4;
+        assert_eq!(
+            cost().map(|all| all.is_some_and(near)),
+            enough.then_some(true)
+        );
     }
 }

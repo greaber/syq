@@ -70,8 +70,8 @@ use super::{Options, Route};
 use apart::Apart;
 use early::Early;
 use opening::Opening;
-pub(super) use overdue::is_second_try;
 use overdue::Overdue;
+pub(super) use overdue::{is_second_try, Part};
 pub(super) use peers::Peers;
 use pressure::{Change, Next, Pressure};
 use relief::Relief;
@@ -80,7 +80,7 @@ use std::{
     collections::VecDeque,
     future::Future,
     sync::{
-        atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed},
         Arc, Mutex,
     },
     time::Duration,
@@ -300,6 +300,10 @@ impl Tuning {
         control: Arc<ControlSamples>,
         available: impl FnOnce() -> u64,
     ) -> Self {
+        // Before the first response, for an upload that would list for its records.
+        if options.is_google() {
+            control.observe_google();
+        }
         let fixed = args
             .transfer
             .tuning_options
@@ -500,6 +504,12 @@ impl Tuning {
     pub fn service_clock(&self) -> i64 {
         self.control.clock.load(Relaxed)
     }
+    /// Whether an object can keep its Last-Modified time when only its metadata is
+    /// replaced, so that listings don't show that. Google Cloud Storage does so,
+    /// unless the request names the version ([`super::metadata_copy`]).
+    pub fn hides_new_metadata(&self) -> bool {
+        self.control.google.load(Relaxed)
+    }
     pub fn control_latency(&self) -> Option<Duration> {
         let ns = self.control.fastest();
         (ns != u64::MAX).then(|| Duration::from_nanos(ns))
@@ -526,6 +536,8 @@ pub(super) struct ControlSamples {
     /// The latest `Date` of a response: the service's clock, in seconds since
     /// the epoch, and no later than it was when the response arrived.
     clock: AtomicI64,
+    /// Whether the service is Google Cloud Storage, by its address or a response.
+    google: AtomicBool,
 }
 impl Default for ControlSamples {
     fn default() -> Self {
@@ -534,6 +546,7 @@ impl Default for ControlSamples {
             first: AtomicU64::new(u64::MAX),
             warm: AtomicU64::new(u64::MAX),
             clock: AtomicI64::new(i64::MIN),
+            google: AtomicBool::new(false),
         }
     }
 }
@@ -543,6 +556,9 @@ impl ControlSamples {
         if let Ok(date) = DateTime::from_str(date, Format::HttpDate) {
             self.clock.fetch_max(date.secs(), Relaxed);
         }
+    }
+    pub fn observe_google(&self) {
+        self.google.store(true, Relaxed);
     }
     /// Records a client's first control response.
     pub fn observe_first(&self, elapsed: Duration) {
@@ -1299,6 +1315,8 @@ struct Place {
     /// The service answered it since, other than with a refusal or an error
     /// of its own.
     accepted: bool,
+    /// Its last attempt failed, and it is or was sent again.
+    failed: bool,
     shared_read: bool,
     /// An SDK retry or a retry of the body reuses this permit.
     attempts: u8,
@@ -1374,6 +1392,7 @@ pub(super) fn attempted(status: Option<u16>, wait: Duration) {
             let failed = status.is_none_or(super::outage::transient_status);
             let mut place = turn.place.lock().unwrap();
             place.accepted = !failed;
+            place.failed &= failed;
             place.retries = place.retries.saturating_sub(failed.into());
             let early = place.early;
             drop(place);
@@ -1382,6 +1401,12 @@ pub(super) fn attempted(status: Option<u16>, wait: Duration) {
             }
         }
     });
+}
+
+/// Whether the current request goes again because it failed.
+pub(super) fn is_sent_again() -> bool {
+    let failed = CURRENT.try_with(|turn| turn.place.lock().unwrap().failed);
+    failed.unwrap_or(false)
 }
 
 /// Wait `delay` before the SDK sends the current request again. One the
@@ -1457,6 +1482,8 @@ impl Permit {
     /// Wait `delay` before sending the request again, or less. A request the
     /// service refused gives its slot up and waits for its turn.
     pub async fn back_off(&self, delay: Duration) {
+        let _again = super::stall::again();
+        self.turn.place.lock().unwrap().failed = true;
         if self.turn.refused() {
             return self.turn.back_off(delay).await;
         }
@@ -1843,6 +1870,7 @@ impl Budget {
             generation: 0,
             since: now,
             accepted: false,
+            failed: false,
             shared_read: false,
             attempts: 0,
             refusals: 0,

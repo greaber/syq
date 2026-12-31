@@ -4780,8 +4780,6 @@ impl FsOps {
                 }
                 Ok(Response::DestinationPrepared(Box::new(prepared)))
             })(),
-            Request::PrepareSmallFiles(request) => self.prepare_small_files(request),
-            Request::CopySmallFiles(payloads) => self.copy_small_files(payloads),
             Request::DestinationFilesystemInfo {
                 check_empty,
                 target,
@@ -6087,6 +6085,25 @@ fn skip_nfs_preallocation(traits: FileSystemTraits) -> bool {
 #[cfg(target_os = "linux")]
 pub(crate) fn on_nfs(file: &File) -> bool {
     opened_file_system(file).is_ok_and(|(_, traits)| skip_nfs_preallocation(traits))
+}
+
+/// The bytes that still fit on the tmpfs that holds `file`, or 0 if it has no limit. `None` on
+/// other filesystems.
+#[cfg(target_os = "linux")]
+pub(crate) fn tmpfs_room(file: &File) -> Option<u64> {
+    let (_, traits) = opened_file_system(file).ok()?;
+    if traits.file_system_type != libc::TMPFS_MAGIC as u32 {
+        return None;
+    }
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the descriptor is live, and `stats` is read only once the call has filled it.
+    let stats = unsafe {
+        if libc::fstatvfs(file.as_raw_fd(), stats.as_mut_ptr()) != 0 {
+            return None;
+        }
+        stats.assume_init()
+    };
+    Some(stats.f_bavail.saturating_mul(stats.f_frsize))
 }
 
 #[cfg(target_os = "linux")]

@@ -26,6 +26,7 @@ use super::{
     file_body::SentSum,
     listing::engine::Page,
     local::{self, Destination, Source},
+    multipart,
     part_sum::{Key, PartCheck, PartSum},
     report::{self, MatchBasis, Outcome},
     source_version::SourceVersion,
@@ -42,11 +43,7 @@ use crate::{
     transfer::{lookalikes, CopyProblem},
 };
 use anyhow::{bail, Context, Result};
-use aws_sdk_s3::{
-    primitives::ByteStream,
-    types::{CompletedMultipartUpload, CompletedPart},
-    Client,
-};
+use aws_sdk_s3::{primitives::ByteStream, types::CompletedPart, Client};
 use discovery::{Discovery, Listed};
 use early_start::{Contents, EarlyStart, Planned};
 use futures_util::{
@@ -60,7 +57,10 @@ use std::{
     fs::File,
     os::unix::fs::{FileExt, MetadataExt},
     pin::pin,
-    sync::{atomic::Ordering::Relaxed, Arc},
+    sync::{
+        atomic::Ordering::{Acquire, Relaxed, Release},
+        Arc,
+    },
     time::Duration,
 };
 use tokio::{io::AsyncReadExt, sync::Mutex};
@@ -665,6 +665,7 @@ impl Engine {
     }
 
     pub async fn new(args: Arc<Args>, progress: Arc<Progress>) -> Result<Arc<Self>> {
+        super::stall::watch(args.quiet);
         let setup = super::diagnostics::start();
         let (engine, note) = Self::connect(args, progress).await?;
         let (args, progress) = (&engine.args, &engine.progress);
@@ -1146,7 +1147,7 @@ impl Engine {
             self.progress
                 .bytes_total
                 .store(plan.iter().map(|s| s.size).sum(), Relaxed);
-            self.progress.scan_done.store(whole, Relaxed);
+            self.progress.scan_done.store(whole, Release);
             if whole {
                 for job in &plan {
                     directories.expect(&destination.root, job, &self.args)?;
@@ -2048,6 +2049,18 @@ impl Engine {
         })
     }
 
+    /// Check that a source which needs no upload is still the one planned and
+    /// can be opened, without reading its contents. A preview skips this.
+    fn check_unchanged(&self, source: &Source) -> Result<()> {
+        if self.args.dry_run {
+            return Ok(());
+        }
+        match source.kind() {
+            ObjectKind::File => source.open().map(drop),
+            _ => source.bytes().map(drop),
+        }
+    }
+
     // Keep the large futures for checking and updating existing objects
     // out of every pending upload. A match can return before either is
     // needed, and those waiting for a request slot need neither yet.
@@ -2349,13 +2362,7 @@ impl Engine {
             if known {
                 basis = MatchBasis::StoredHash;
             }
-            if source.kind() == ObjectKind::File {
-                // Opening validates the pinned scan identity without reading the
-                // body. Explicit content checks still take the hashing path.
-                source.open()?;
-            } else {
-                source.bytes()?;
-            }
+            self.check_unchanged(&source)?;
             return self
                 .prepare_accepted_upload(
                     source,
@@ -2381,6 +2388,19 @@ impl Engine {
         let mut part_size = self.part_size(size);
         if part_size > 5 * 1024 * 1024 * 1024 {
             bail!("file exceeds the S3 multipart size limit");
+        }
+        // A preview reads a source only to compare its contents. Like that of
+        // any other copy, it does not tell whether the others can be read.
+        let compares = comparison_algorithm.is_some() && (self.args.checksum || !quick);
+        if self.args.dry_run && !compares {
+            if quick {
+                let object = (existing.as_ref().unwrap(), head.as_ref());
+                return self
+                    .prepare_accepted_upload(source, object, false, basis)
+                    .await;
+            }
+            self.progress.add_bytes(size);
+            return Ok(UploadPreparation::Finished(Outcome::Copied(size)));
         }
         if size > part_size && source.kind() == ObjectKind::File && !self.args.dry_run {
             part_size = self.resumable_part(&source.key, size, part_size);
@@ -2640,8 +2660,15 @@ impl Engine {
             || (self.args.protects_existing_contents() && existing.is_none());
         let multipart = if size > part_size && source.kind() == ObjectKind::File {
             Some(
-                Box::pin(self.prepare_multipart(&source, digest, part_size, &metadata, algorithm))
-                    .await?,
+                Box::pin(self.prepare_multipart(
+                    &source,
+                    digest,
+                    part_size,
+                    &metadata,
+                    algorithm,
+                    must_be_new,
+                ))
+                .await?,
             )
         } else {
             None
@@ -2788,6 +2815,7 @@ impl Engine {
                 // Its in-memory ID suffices; no process can resume it from disk.
                 State::without_cache()
             };
+            let place = &multipart::Place::of(&source.key, &upload.upload_id);
             let result: Result<(Option<String>, i64)> = async {
                 // Storage-authorized files reopen after preparation. A reopen failure
                 // here must abort the upload when no recovery record can keep it.
@@ -2801,6 +2829,8 @@ impl Engine {
                 };
                 // Stop admitting parts on failure, but drain requests already in flight.
                 let failed = Failed::default();
+                // The parts of which the service may have got two.
+                let twice = std::sync::Mutex::new(std::collections::BTreeSet::new());
                 let parts = super::outage::Parts::default();
                 // The recovery record keeps a hash of each part of an unread
                 // file. A part that an earlier run has sent is read again, to
@@ -2816,13 +2846,13 @@ impl Engine {
                 };
                 // Both streams below can send parts of this file.
                 let sending = tokio::sync::Semaphore::new(self.part_workers());
-                let part = |index: u64| {
+                let part = |index: u64, again: bool| {
                     let source = &source;
                     let payload = &payload;
                     let upload = &upload;
                     let uploaded = &uploaded;
                     let state = &state;
-                    let failed = &failed;
+                    let (failed, twice) = (&failed, &twice);
                     let parts = &parts;
                     let (sent_before, sending) = (&sent_before, &sending);
                     // Without request checksums any precomputed value is a
@@ -2896,11 +2926,15 @@ impl Engine {
                                 &slot,
                             )
                         };
-                        let (output, sent) = request
+                        let second_try = &std::sync::atomic::AtomicBool::new(false);
+                        let sent = request
                             .send(
                                 content_md5(payload, offset, length, self.go_on(Some(failed))),
                                 |content_md5: Option<String>| {
-                                    held.upload(length, Some(failed), move |report| {
+                                    // One that goes once more must not come twice again.
+                                    let part = super::tuning::Part { failed, second_try };
+                                    let part = (!again).then_some(part);
+                                    held.upload(length, part, move |report| {
                                         let content_md5 = content_md5.clone();
                                         async move {
                                             // Another part may have failed since the last attempt.
@@ -2924,8 +2958,8 @@ impl Engine {
                                                 .client
                                                 .upload_part()
                                                 .bucket(&self.options.bucket)
-                                                .key(&source.key)
-                                                .upload_id(&upload.upload_id)
+                                                .key(&*place.key)
+                                                .upload_id(place.id)
                                                 .part_number(number)
                                                 .body(body)
                                                 .content_length(length as i64)
@@ -2940,12 +2974,20 @@ impl Engine {
                                                 .await;
                                             // If it failed, that may be why.
                                             read_first.store(slow(started.elapsed()), Relaxed);
+                                            // This answer is of no use, but that to another try can be.
+                                            if let Ok(output) = &result {
+                                                output.e_tag().context("S3 part omitted ETag")?;
+                                            }
                                             Ok(result.map(|output| (output, sent)))
                                         }
                                     })
                                 },
                             )
-                            .await?
+                            .await?;
+                        if second_try.load(Relaxed) {
+                            twice.lock().unwrap().insert(index);
+                        }
+                        let (output, sent) = sent
                             .map_err(|e| client::request_error("S3 UploadPart", e))
                             .context("upload part; rerun the command to resume")?;
                         let etag = output.e_tag().context("S3 part omitted ETag")?;
@@ -2965,7 +3007,9 @@ impl Engine {
                             state.add(index + 1, &part)?;
                         }
                         slot.completed(length);
-                        self.progress.add_bytes(length);
+                        if !again {
+                            self.progress.add_bytes(length);
+                        }
                         Ok(CompletedPart::builder()
                             .part_number(number)
                             .e_tag(etag)
@@ -2976,7 +3020,7 @@ impl Engine {
                 let run = |indices: Vec<u64>, at_once| {
                     stream::iter(indices)
                         .take_while(|_| std::future::ready(!*failed.borrow()))
-                        .map(&part)
+                        .map(|index| part(index, false))
                         .buffer_unordered(at_once)
                 };
                 // Check the parts sent before while the others are sent.
@@ -2992,35 +3036,55 @@ impl Engine {
                         .collect::<Vec<Result<_>>>()
                         .await;
                 let completed = results.into_iter().collect::<Result<Vec<_>>>()?;
-                self.check_cancelled()?;
-                // The parts' bodies checked the opened file after reading it;
-                // check the selected path too before publishing them.
-                source.open()?;
                 let mut completed = completed;
                 completed.sort_by_key(|p| p.part_number());
                 let completing = self.tuning.service_clock();
-                let complete = self
-                    .client
-                    .complete_multipart_upload()
-                    .bucket(&self.options.bucket)
-                    .key(&source.key)
-                    .upload_id(&upload.upload_id)
-                    .multipart_upload(
-                        CompletedMultipartUpload::builder()
-                            .set_parts(Some(completed))
-                            .build(),
-                    )
-                    .set_if_none_match(must_be_new.then(|| "*".into()))
-                    .customize()
-                    .config_override(super::client::long_response_timeouts())
-                    .send();
-                let answer = self
-                    .tuning
-                    .completions
-                    .run(complete)
-                    .await
-                    .map_err(|e| client::request_error("S3 CompleteMultipartUpload", e))
-                    .context("complete multipart upload; rerun the command to recover")?;
+                let mut resends = 2;
+                let answer = loop {
+                    self.check_cancelled()?;
+                    // The parts' bodies checked the opened file after reading it;
+                    // check the selected path too before publishing them.
+                    source.open()?;
+                    let complete = multipart::complete(
+                        &self.client,
+                        &self.options.bucket,
+                        &source.key,
+                        &upload.upload_id,
+                        completed.clone(),
+                        must_be_new,
+                    );
+                    let result = self.tuning.completions.run(complete).await;
+                    let error = result.as_ref().err().and_then(|e| e.as_service_error());
+                    let unknown = error.is_some_and(|e| e.meta().code() == Some("InvalidPart"));
+                    let doubtful = twice.lock().unwrap().clone();
+                    if !unknown || doubtful.is_empty() || resends == 0 {
+                        break result
+                            .map_err(|e| client::request_error("S3 CompleteMultipartUpload", e))
+                            .context("complete multipart upload; rerun the command to recover")?;
+                    }
+                    // Of a part that came twice, the service has the last one, and gives
+                    // that another ETag if it encrypts parts with KMS. R2 may have none if
+                    // the last one failed. So these parts go once more.
+                    resends -= 1;
+                    // If one fails, no other begins, and those in flight end before an
+                    // abort could overtake them.
+                    let sent: Vec<_> = stream::iter(doubtful)
+                        .map(|index| part(index, true))
+                        .buffer_unordered(self.part_workers())
+                        .inspect(|result| {
+                            if result.is_err() {
+                                failed.send_replace(true);
+                            }
+                        })
+                        .collect()
+                        .await;
+                    for part in sent.into_iter().collect::<Result<Vec<_>>>()? {
+                        let same = |p: &&mut CompletedPart| p.part_number() == part.part_number();
+                        if let Some(old) = completed.iter_mut().find(same) {
+                            *old = part;
+                        }
+                    }
+                };
                 Ok((answer.e_tag, completing))
             }
             .await;
@@ -3158,6 +3222,7 @@ impl Engine {
         part_size: u64,
         metadata: &Metadata,
         algorithm: Algorithm,
+        must_be_new: bool,
     ) -> Result<PreparedMultipart> {
         let state = State::open(&self.identity(&source.key, "upload"))?;
         let mut previous: Option<UploadState> = state.load()?;
@@ -3169,6 +3234,7 @@ impl Engine {
                 || old.part_size != part_size
                 || old.metadata != *metadata
                 || old.algorithm != algorithm
+                || !multipart::fits(&self.options, &old.upload_id, must_be_new)
             {
                 let abort = super::cancel::abort_upload(
                     &self.client,
@@ -3193,14 +3259,15 @@ impl Engine {
         }
         let mut uploaded = HashMap::new();
         if let Some(old) = &previous {
+            let place = multipart::Place::of(&source.key, &old.upload_id);
             let mut marker = None;
             loop {
                 let result = self
                     .client
                     .list_parts()
                     .bucket(&self.options.bucket)
-                    .key(&source.key)
-                    .upload_id(&old.upload_id)
+                    .key(&*place.key)
+                    .upload_id(place.id)
                     .set_part_number_marker(marker.clone())
                     .send()
                     .await;
@@ -3231,6 +3298,9 @@ impl Engine {
                         marker = Some(next);
                     }
                     Err(e) if e.raw_response().is_some_and(|r| r.status().as_u16() == 404) => {
+                        let (client, bucket) = (&self.client, &self.options.bucket);
+                        multipart::remove_leftover(client, bucket, &source.key, &old.upload_id)
+                            .await;
                         previous = None;
                         state.clear()?;
                         break;
@@ -3245,11 +3315,12 @@ impl Engine {
         let upload = if let Some(old) = previous {
             old
         } else {
+            let new = multipart::New::of(&self.options, &source.key, must_be_new)?;
             let output = self
                 .client
                 .create_multipart_upload()
                 .bucket(&self.options.bucket)
-                .key(&source.key)
+                .key(&new.key)
                 .set_metadata(Some(metadata.encode()))
                 .set_checksum_algorithm(
                     algorithm
@@ -3267,7 +3338,7 @@ impl Engine {
                 digest,
                 part_size,
                 metadata: metadata.clone(),
-                upload_id: output.upload_id().context("S3 omitted upload ID")?.into(),
+                upload_id: new.id(output.upload_id().context("S3 omitted upload ID")?),
                 algorithm,
                 completed: BTreeMap::new(),
             };
@@ -4833,11 +4904,21 @@ impl Engine {
         // new_download_state already set the length, including any trailing hole.
         if !self.args.sparse {
             let allocation = file.clone();
-            let allocated =
-                tokio::task::spawn_blocking(move || super::writer::allocate(&allocation, size))
-                    .await
-                    .map_err(anyhow::Error::from)
-                    .and_then(|allocated| allocated);
+            // Unless the listing goes on, or was wrong about this object. Each file
+            // can take up to a page more than its length.
+            let known = self.progress.scan_done.load(Acquire) && size == job.size;
+            let left = known.then(|| {
+                let pages = self
+                    .progress
+                    .files_left()
+                    .saturating_mul(super::writer::page());
+                self.progress.bytes_left().saturating_add(pages)
+            });
+            let allocate = move || super::writer::allocate(&allocation, size, left);
+            let allocated = tokio::task::spawn_blocking(allocate)
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|allocated| allocated);
             if let Err(error) = allocated {
                 abandon(&*record.lock().await);
                 return Err(explain(error));
@@ -6706,6 +6787,18 @@ mod tests {
         assert!(engine.tuning.retain_upload_file().is_none());
         drop(retained);
         assert!(engine.tuning.retain_upload_file().is_some());
+    }
+
+    #[test]
+    fn google_is_told_by_its_address_before_it_responds() {
+        let hides = |endpoint| {
+            let to = ["cp", "a", "--to", "s3://bucket", "--as", "b"];
+            let engine = engine(&[&to[..], &["--s3-endpoint", endpoint]].concat());
+            engine.tuning.hides_new_metadata()
+        };
+        assert!(hides("https://storage.googleapis.com"));
+        assert!(hides("https://storage.me-central2.rep.googleapis.com"));
+        assert!(!hides("https://storage.example.com"));
     }
 
     /// There is one for each file that is sent at once, as far as the copy can tell

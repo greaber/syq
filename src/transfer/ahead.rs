@@ -241,7 +241,7 @@ impl Chosen {
             };
             let mut meta = opts.metadata_for(&entry.path, &entry);
             meta.mode = file_mode(opts, &entry.path, &entry);
-            sent.push((index, entry.identity()));
+            sent.push((index, entry.identity(), entry.size));
             files.push(FileAhead {
                 index,
                 data: block.data,
@@ -270,8 +270,8 @@ impl Chosen {
     }
 }
 
-/// The identity of each file that was `SentAhead`, by its place among the others.
-pub(super) type SentFiles = Vec<(u32, FileIdentity)>;
+/// The identity and size of each file that was `SentAhead`, by its place among the others.
+pub(super) type SentFiles = Vec<(u32, FileIdentity, u64)>;
 
 /// Its device, inode and change time.
 type FileIdentity = (u64, u64, i64, u32);
@@ -303,6 +303,8 @@ type DoneFile = (FileIdentity, Option<(u64, u64)>);
 #[derive(Debug)]
 struct DoneByPath {
     files: Mutex<HashMap<PathBytes, DoneFile>>,
+    /// How many those were at first, and how much is in them.
+    size: (usize, u64),
     /// The requests for the new directories. It has carried out those for a `target`
     /// that must be new if it has made that, and the others if they were `made`.
     making: Option<Making>,
@@ -352,14 +354,18 @@ impl Done {
             |(path, _): &(&PathBytes, _)| !(directories.created && *path == directories.root);
         let before = directories.paths.iter().zip(&directories.found);
         let times_before = before.filter(is_there).map(time).collect();
-        let sources: HashMap<_, _> = told.files.into_iter().collect();
+        let sources = told.files.into_iter();
+        let sources: HashMap<_, _> = sources.map(|(at, file, size)| (at, (file, size))).collect();
+        let mut bytes = 0;
         let files = done.files.into_iter().filter_map(|(index, identity)| {
-            let source = *sources.get(&index)?;
+            let (source, size) = *sources.get(&index)?;
+            bytes += size;
             Some((
                 names.others.get(index as usize)?.clone(),
                 (source, identity),
             ))
         });
+        let files: HashMap<_, _> = files.collect();
         let last = directories.last(&told.directories).unwrap_or_default();
         let making = directories.making(&last, told.new_target);
         let last = last.into_iter().filter(|last| last.flags != 0);
@@ -385,7 +391,8 @@ impl Done {
             }
         });
         let _ = self.0.set(DoneByPath {
-            files: Mutex::new(files.collect()),
+            size: (files.len(), bytes),
+            files: Mutex::new(files),
             making,
             target: done.target,
             made: done.made,
@@ -395,6 +402,11 @@ impl Done {
             listed: Mutex::new(listed),
             sent,
         });
+    }
+
+    /// How many files the receiver has published already, and how much is in them.
+    pub(super) fn size(&self) -> (usize, u64) {
+        self.0.get().map_or((0, 0), |done| done.size)
     }
 
     /// Make what was `found` at `path` look as before all that.

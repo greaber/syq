@@ -142,7 +142,7 @@ fn local_copy(t: &Tmp, tuning: &str) -> Command {
     command
 }
 
-fn remote_copy(t: &Tmp, route: &str, tuning: &str) -> Command {
+fn remote_copy(t: &Tmp, route: &str, tuning: Option<&str>) -> Command {
     let rsh = fake_rsh(t);
     fs::create_dir_all(t.path("remote-home")).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
@@ -156,21 +156,22 @@ fn remote_copy(t: &Tmp, route: &str, tuning: &str) -> Command {
             env!("CARGO_BIN_EXE_syq"),
             "--tcp-ports",
             EPHEMERAL_TCP_PORTS,
-            "--performance-tuning",
-            tuning,
         ])
         .env("FAKE_REMOTE_HOME", t.path("remote-home"))
         .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
         .env("FAKE_RSH_LOG", t.path("rsh.log"));
+    if let Some(tuning) = tuning {
+        command.args(["--performance-tuning", tuning]);
+    }
     if route.ends_with("ssh") {
         command.arg("--no-tcp");
     }
     if route.starts_with("pull") {
         command.args(["--from", "127.0.0.1"]);
     }
-    if route == "push-shortcut" {
-        // A few named files take the small-copy shortcut, staged by the
-        // remote receiver's control connection.
+    if route == "push-ahead" {
+        // A few named files go along with the first request, or behind it over the
+        // same connection.
         let mut names: Vec<_> = fs::read_dir(t.path("src/many"))
             .unwrap()
             .map(|entry| entry.unwrap().path())
@@ -200,35 +201,23 @@ fn assert_rerun_completes(mut command: Command, t: &Tmp) {
 }
 
 /// Interrupt a copy while its receiver holds unpublished stages: batches
-/// of small files, or the small-copy shortcut's staged files.
+/// of small files, or a few that came along with the first request.
 fn interrupt_staged_small_files(route: &str, signal: i32) {
     let case = format!("{route} signal {signal}");
     let t = Tmp::new();
-    let shortcut = route == "push-shortcut";
-    small_tree(&t, if shortcut { 8 } else { 40 });
-    let (tuning, ready_variable, continue_variable) = if shortcut {
-        (
-            "workers=2",
-            "SYQ_TEST_SMALL_COPY_READY_FILE",
-            "SYQ_TEST_SMALL_COPY_CONTINUE_FILE",
-        )
-    } else {
-        (
-            "workers=2,batch-files=8",
-            "SYQ_TEST_SMALL_STAGE_READY_FILE",
-            "SYQ_TEST_SMALL_STAGE_CONTINUE_FILE",
-        )
-    };
+    let ahead = route == "push-ahead";
+    small_tree(&t, if ahead { 8 } else { 40 });
+    let tuning = (!ahead).then_some("workers=2,batch-files=8");
     let copy = |t: &Tmp| match route {
-        "local" => local_copy(t, tuning),
+        "local" => local_copy(t, tuning.expect("not sent ahead")),
         _ => remote_copy(t, route, tuning),
     };
     let ready = t.path("staged");
     let continuation = t.path("continue");
     let mut command = copy(&t);
     command
-        .env(ready_variable, &ready)
-        .env(continue_variable, &continuation);
+        .env("SYQ_TEST_SMALL_STAGE_READY_FILE", &ready)
+        .env("SYQ_TEST_SMALL_STAGE_CONTINUE_FILE", &continuation);
     let mut child = start_job(&mut command);
     wait_for_confinement_marker(&mut child, &ready, "staged small files");
     wait_until("a staged small file", || {
@@ -242,7 +231,7 @@ fn interrupt_staged_small_files(route: &str, signal: i32) {
     } else {
         signal_group(&child, signal);
     }
-    if route == "push-ssh" || shortcut {
+    if route == "push-ssh" || ahead {
         // The connection that staged the files is held in the barrier: a
         // data worker in a process of its own, or the receiver's control.
         // Its stages go as soon as its connection closes; released, it
@@ -441,9 +430,9 @@ fn an_interrupted_ssh_push_removes_the_remote_staged_small_files() {
 }
 
 #[test]
-fn an_interrupted_shortcut_push_removes_the_remote_staged_small_files() {
+fn an_interrupted_push_removes_the_small_files_staged_ahead() {
     for signal in [libc::SIGINT, libc::SIGKILL] {
-        interrupt_staged_small_files("push-shortcut", signal);
+        interrupt_staged_small_files("push-ahead", signal);
     }
 }
 
@@ -518,7 +507,7 @@ fn an_interrupted_pull_removes_its_streamed_patch_stage() {
         );
         let ready = t.path("streamed");
         let continuation = t.path("continue");
-        let mut command = remote_copy(&t, "pull", "workers=1");
+        let mut command = remote_copy(&t, "pull", Some("workers=1"));
         command
             .env("SYQ_TEST_PATCH_STREAM_RECHECK_READY_FILE", &ready)
             .env("SYQ_TEST_PATCH_STREAM_RECHECK_CONTINUE_FILE", &continuation);
@@ -534,7 +523,7 @@ fn an_interrupted_pull_removes_its_streamed_patch_stage() {
         assert_eq!(own_sidecars(&t.path("dst")), Vec::<PathBuf>::new());
         // The file it would have replaced is untouched.
         assert_eq!(read(&t.path("dst/many/file")), old);
-        let out = remote_copy(&t, "pull", "workers=1").run().unwrap();
+        let out = remote_copy(&t, "pull", Some("workers=1")).run().unwrap();
         assert_output_ok(&out);
         assert_eq!(read(&t.path("dst/many/file")), source);
         assert_eq!(own_sidecars(&t.path("dst")), Vec::<PathBuf>::new());
@@ -630,7 +619,7 @@ fn interrupt_with_stalled_cleanup(t: &Tmp, route: &str, tmp: &Path) -> (Child, i
     let sweeping = t.path("sweeping");
     let tuning = "workers=1,batch-files=8";
     let mut command = match route {
-        "push" => remote_copy(t, route, tuning),
+        "push" => remote_copy(t, route, Some(tuning)),
         _ => local_copy(t, tuning),
     };
     // Without a runtime directory the copy's sockets go in `tmp` too.
@@ -812,7 +801,7 @@ fn a_receiver_that_is_told_to_end_removes_nothing_more() {
         write(&t.path(&format!("dst/extra/{i}")), b"");
     }
     let (go_on, sweeping, swept) = (t.path("go-on"), t.path("sweeping"), t.path("swept"));
-    let mut command = remote_copy(&t, "push-ssh", "workers=1");
+    let mut command = remote_copy(&t, "push-ssh", Some("workers=1"));
     // The shell that starts a receiver puts its own number into the name of the
     // file that says that this receiver holds the removals.
     let shell = t.path("fake-rsh");

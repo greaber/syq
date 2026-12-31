@@ -155,8 +155,10 @@ For a batch of small uploads, syq can use some of them for HTTP/2.
 So uploading thousands of small files can open thousands of connections at
 once. That takes CPU time and memory, and if the server can't accept them that
 fast, some of them wait for a second. Files of up to about 14 KB on average
-start with fewer connections where that is enough, such as over a slow link. If
-an upload is slow, try a lower limit, such as
+start with fewer connections where that is enough, such as over a slow link.
+Each connection needs a local port, and a closed one can hold its port for a
+minute. If several such uploads in a row use up the ports, syq says so and waits
+for a free one. If an upload is slow, try a lower limit, such as
 `--resource-limits s3-requests=512`.
 
 With two services, `--performance-tuning s3-requests=N` sets a count for
@@ -272,16 +274,18 @@ What counts as small depends on how the data would travel otherwise:
 
 | Route | Files | Data |
 |---|---|---|
-| TCP to a nearby server | 512 | 2 MiB |
-| UDP, or TCP to a distant server | 128 | 256 KiB for a download, 128 KiB for an upload |
+| TCP | 2,048, or 512 for a nearby server | 4 MiB |
+| UDP | 128 | 256 KiB for a download, 16 KiB for an upload |
 | SSH, because the [data port](server-tuning.md#make-tcp-reachable) didn't answer the last copy, or with `--no-tcp` | 2,048 | 16 MiB |
 | Not known yet | 2,048 | 4 MiB |
 
-No single file may have more than 4 MiB. The limits are lower when the copy
-replaces existing files, for downloads with some options, and with a bandwidth
-limit: an upload then sends about a second's worth that way at most. Copies from a
-network filesystem keep their workers, since each file can take a while there,
-and so do copies to one on Linux.
+No single file may have more than 4 MiB, and fewer files may replace existing
+ones. Files that went to the server along with an earlier request don't count.
+The limits are lower for downloads with some options. An upload with a bandwidth
+limit or `nice` counts as one over TCP, but sends at most about a second's worth
+this way. Copies from a network filesystem keep their workers, since each file
+can take a while there, and so do copies to one on Linux. Uploads of a single file
+do without.
 
 When a larger copy's data travels over SSH, several workers can share a login
 during the copy. Those of a small update usually do, in either direction, and fewer
@@ -322,23 +326,32 @@ a server, so that the next ones needn't find it out again:
 - that its [data port](server-tuning.md#make-tcp-reachable) didn't answer, for a
   day. Copies then wait less for it
 - that the port did answer, for 30 days
-- which of the server's addresses data went to over UDP, for a day. The next copy
+- which of the server's addresses didn't answer although another one did, for 30 days
+  or until it answers. A server behind a router often has one that only its private
+  network knows. Copies then don't wait for it once another address answers
+- which of the server's addresses UDP got through to, for a day. The next copy
   sends its data there at once, and doesn't wait a round trip to hear whether UDP
   still gets through. If it doesn't, that copy takes TCP or SSH instead, which
   can cost it a second or two, and the one after it waits again
+- that UDP didn't get through while TCP did, for a day or until it does. [Small
+  copies](#remembered-connection-counts) then don't wait for UDP
 - that TCP or SSH was faster than UDP, or the other way round on an
   [explicit path](remote-reference.md#data-path-connections), for a day
+- that a round trip took less than 4 ms, for a day or until it takes longer. An
+  upload of up to 16 files with up to 4 MiB in all then asks the server to open a
+  data port only if it turns out to need workers
 - how fast data went over UDP each way, for an hour. If a round trip still
   takes about as long, the next copy begins near that speed, which it would
   otherwise find out over a few round trips. If something else now uses the
   connection too, or it has become slower, the copy sends too much at first and
   loses a round trip or two
 
-This counts for one server as you reach it from one network, which syq tells by the
-address that the server sees you at. So a laptop that goes to another network
-starts afresh there. Through a jump host, all your networks look the same. Where
-your address changes often, each new one starts afresh, except IPv6 addresses of
-the same `/64` network.
+How long a round trip takes counts for the server's name. The rest counts for one
+server as you reach it from one network, which syq tells by the address that the
+server sees you at. So a laptop that goes to another network starts afresh there.
+Through a jump host, all your networks look the same. Where your address changes
+often, each new one starts afresh, except IPv6 addresses of the same `/64`
+network.
 
 The files hold no names or addresses, only digits that syq computes from them. `syq tuning-cache clear` deletes them along
 with the history, and an empty `SYQ_TUNING_CACHE` turns both off. What the
@@ -347,7 +360,8 @@ machines on an explicit path remember of their links stays on those machines.
 ## Inspect tuning history
 
 To see why syq chose its worker counts, inspect the history on the machine
-that coordinated the copy. S3 copies leave no history.
+that coordinated the copy. S3 copies leave no history, and a small copy between
+two machines that opens no further connections often leaves none either.
 
 ```sh
 syq tuning-cache list
@@ -370,7 +384,10 @@ no ECN counts.
 Very short copies can leave no record. An `incomplete` entry can mean the
 copy is still running, was interrupted or couldn't save its final update.
 If several copies finish together, some records may be missing or
-incomplete. To delete the history and reset remembered counts and connections,
+incomplete. Once the history is full, its oldest entries go. What later copies
+learn from them is kept apart, so the entries of many small copies don't push it out.
+
+To delete the history and reset remembered counts and connections,
 run `syq tuning-cache clear`.
 
 The history holds opaque endpoint, filesystem, and network-address

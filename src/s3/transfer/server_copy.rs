@@ -1,7 +1,7 @@
 //! Same-service copies never read object bodies through the invoking machine.
 use super::super::{
     authorization::Unsigned,
-    metadata_copy::{encode_tags, Condition, Desired, Prepared},
+    metadata_copy::{encode_tags, single_limit, Condition, Desired, Prepared},
 };
 use super::*;
 use crate::cli::CopyCompare;
@@ -216,12 +216,7 @@ impl Engine {
     }
 
     pub(super) fn copy_request_limit(&self, size: u64) -> u64 {
-        const MAX_SINGLE_COPY: u64 = 5 * 1024 * 1024 * 1024;
-        if self.options.automatic_part_size {
-            MAX_SINGLE_COPY
-        } else {
-            self.part_size(size).min(MAX_SINGLE_COPY)
-        }
+        single_limit(&self.options, self.part_size(size))
     }
 
     /// With `checksums`, also ask for the provider's checksums, unless the
@@ -916,6 +911,12 @@ impl Engine {
             must_be_new,
         );
         let mut copy = Prepared::new(request, source.size, must_be_new.then_some(Condition::New));
+        if copy.needs_version(&self.options) {
+            let slot = self.tuning.requests.acquire().await;
+            self.check_cancelled()?;
+            let source = (source_bucket, source.key.as_str());
+            slot.run(copy.name_version(&self.client, source)).await?;
+        }
         if source.size > self.copy_request_limit(source.size) {
             let selected_tags = if self.args.storage.metadata.tags {
                 Some(
@@ -990,6 +991,10 @@ impl Engine {
         }
         if must_be_new {
             request = request.header("if-none-match", "*");
+            // Cloudflare R2 ignores that on a copy, but not this.
+            if self.options.is_cloudflare() {
+                request = request.header("cf-copy-destination-if-none-match", "*");
+            }
         }
         // Headers the command adds replace the copy's own, as the client adds
         // them to the request, so the description is what is sent.

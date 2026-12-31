@@ -1,4 +1,5 @@
 //! Cancel every S3 request and streaming response.
+use super::multipart::Place;
 use aws_sdk_s3::{
     error::SdkError,
     operation::abort_multipart_upload::{AbortMultipartUploadError, AbortMultipartUploadOutput},
@@ -40,26 +41,43 @@ pub(super) const ABORT_GRACE: Duration = Duration::from_secs(5);
 const LONGEST_BACKOFF: Duration = Duration::from_secs(25);
 
 tokio::task_local! {
-    /// Present while the current task begins or aborts a multipart upload, and
-    /// true if it aborts one.
+    /// Present while the current task begins or aborts a multipart upload, or
+    /// removes what one has left behind, and false if it begins one.
     static ABORTING: bool;
 }
 
-/// Abort multipart upload `id` of `key`. Cancellation ends all other requests
+/// Abort multipart `upload` of `key`. Cancellation ends all other requests
 /// and their waits at once, but leaves this one `ABORT_GRACE`.
-pub(super) fn abort_upload(
+pub(super) async fn abort_upload(
     client: &aws_sdk_s3::Client,
     bucket: &str,
     key: &str,
-    id: &str,
-) -> impl Future<Output = Result<AbortMultipartUploadOutput, SdkError<AbortMultipartUploadError>>> {
+    upload: &str,
+) -> Result<AbortMultipartUploadOutput, SdkError<AbortMultipartUploadError>> {
+    let place = Place::of(key, upload);
     let abort = client
         .abort_multipart_upload()
         .bucket(bucket)
-        .key(key)
-        .upload_id(id)
+        .key(&*place.key)
+        .upload_id(place.id)
         .send();
-    ABORTING.scope(true, abort)
+    let aborted = cleaning_up(abort).await;
+    let gone = |error: &SdkError<_>| {
+        let answer = error.raw_response();
+        answer.is_some_and(|answer| answer.status().as_u16() == 404)
+    };
+    // It may have ended because it is complete.
+    if place.is_temporary() && aborted.as_ref().err().is_none_or(gone) {
+        super::multipart::remove_leftover(client, bucket, key, upload).await;
+        return Ok(AbortMultipartUploadOutput::builder().build());
+    }
+    aborted
+}
+
+/// Leave the requests of `cleanup`, which removes what a failed copy would leave
+/// behind, `ABORT_GRACE` after cancellation.
+pub(super) fn cleaning_up<F: Future>(cleanup: F) -> impl Future<Output = F::Output> {
+    ABORTING.scope(true, cleanup)
 }
 
 /// Let `request` go on for `ABORT_GRACE` after cancellation if it is under way
@@ -140,6 +158,11 @@ impl Cancellation {
         body_idle_timeout: Option<Duration>,
         send: impl FnOnce(HttpRequest) -> HttpConnectorFuture,
     ) -> HttpConnectorFuture {
+        let get = request.method() == "GET";
+        // Look closer only once any request has failed.
+        let again = super::stall::any_failed()
+            && (super::tuning::is_sent_again() || sdk_sends_again(&request));
+        let again = again.then(super::stall::again);
         let request = send(request);
         let under_way = self.state.lock().unwrap().cancelled.is_none();
         let mut stop: Stop = Box::pin(self.clone().stopped(grace(under_way)));
@@ -163,6 +186,7 @@ impl Cancellation {
                 _ = &mut stop => Err(ConnectorError::other(interrupted().into(), None)),
                 result = request => {
                     let mut response = result?;
+                    let brings_data = get && response.status().is_success();
                     let body = std::mem::replace(response.body_mut(), aws_smithy_types::body::SdkBody::empty());
                     *response.body_mut() = aws_smithy_types::body::SdkBody::from_body_1_x(ResponseBody {
                         body,
@@ -170,6 +194,8 @@ impl Cancellation {
                         idle_timeout: body_idle_timeout,
                         deadline: None,
                         armed: false,
+                        brings_data,
+                        _again: again.filter(|_| brings_data),
                     });
                     Ok(response)
                 },
@@ -177,6 +203,12 @@ impl Cancellation {
             }
         })
     }
+}
+
+/// The SDK numbers the attempts at a request, unless syq retries it.
+fn sdk_sends_again(request: &HttpRequest) -> bool {
+    let attempt = request.headers().get("amz-sdk-request");
+    attempt.is_some_and(|text| !text.contains("attempt=1;"))
 }
 
 type Stop = Pin<Box<dyn Future<Output = ()> + Send + Sync>>;
@@ -261,6 +293,18 @@ struct ResponseBody {
     idle_timeout: Option<Duration>,
     deadline: Option<Pin<Box<tokio::time::Sleep>>>,
     armed: bool,
+    /// Whether what comes is what the request was for, and not an error or nothing.
+    brings_data: bool,
+    /// Until then, one that failed before.
+    _again: Option<super::stall::Again>,
+}
+impl ResponseBody {
+    fn progresses(&mut self) {
+        if self.brings_data {
+            super::stall::progress();
+            self._again = None;
+        }
+    }
 }
 impl http_body::Body for ResponseBody {
     type Data = bytes::Bytes;
@@ -283,12 +327,22 @@ impl http_body::Body for ResponseBody {
             Poll::Ready(Some(Ok(frame))) => {
                 if frame.data_ref().is_none_or(|data| !data.is_empty()) {
                     self.armed = false;
+                    self.progresses();
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
-            Poll::Ready(other) => {
+            Poll::Ready(None) => {
                 self.armed = false;
-                Poll::Ready(other)
+                self.progresses();
+                Poll::Ready(None)
+            }
+            Poll::Ready(Some(Err(error))) => {
+                self.armed = false;
+                let failure = super::stall::Failure::new(None, error.as_ref());
+                self._again = None;
+                super::stall::failed(failure);
+                super::diagnostics::no_data(failure);
+                Poll::Ready(Some(Err(error)))
             }
             Poll::Pending => {
                 if let Some(limit) = self.idle_timeout {
@@ -308,6 +362,7 @@ impl http_body::Body for ResponseBody {
                     };
                     if deadline.as_mut().poll(cx).is_ready() {
                         this.armed = false;
+                        super::client::body_stalled();
                         return Poll::Ready(Some(Err(stalled(limit).into())));
                     }
                 }

@@ -1719,19 +1719,19 @@ fn a_copy_to_a_receiving_machine_is_paced_by_its_sender_on_network_bytes() {
 }
 
 /// A capped copy of a few small files to a receiving machine sends them
-/// over its control connection in one turn, as an uncapped copy does, and
-/// the sender paces that payload to the cap. A payload that would take over
-/// a second at the cap goes through the ordinary engine instead.
+/// over its control connection, as an uncapped copy does, and the sender
+/// paces them to the cap. Files that would take over a second at the cap go
+/// over other connections instead.
 #[test]
-fn a_capped_small_copy_to_a_receiving_machine_takes_one_turn_within_the_cap() {
+fn a_capped_small_copy_to_a_receiving_machine_keeps_to_the_cap() {
     // 384 KiB takes three quarters of a second at 512 KiB/s, and a second
     // and a half at 256 KiB/s.
-    for (rate, one_turn, least) in [("512K", true, 650), ("256K", false, 1300)] {
-        capped_small_copy_to_a_receiving_machine(rate, one_turn, Duration::from_millis(least));
+    for (rate, on_control, least) in [("512K", true, 650), ("256K", false, 1300)] {
+        capped_small_copy_to_a_receiving_machine(rate, on_control, Duration::from_millis(least));
     }
 }
 
-fn capped_small_copy_to_a_receiving_machine(rate: &str, one_turn: bool, least: Duration) {
+fn capped_small_copy_to_a_receiving_machine(rate: &str, on_control: bool, least: Duration) {
     let temp = crate::test_support::tempdir().unwrap();
     let root = temp.path().join("receiving");
     fs::create_dir(&root).unwrap();
@@ -1783,7 +1783,7 @@ fn capped_small_copy_to_a_receiving_machine(rate: &str, one_turn: bool, least: D
     for (name, data) in &files {
         assert_eq!(&fs::read(root.join(name)).unwrap(), data, "{rate}: {name}");
     }
-    assert_eq!(channels.opened() == 1, one_turn, "{rate}: workers opened");
+    assert_eq!(channels.opened() == 1, on_control, "{rate}: workers opened");
     assert!(
         elapsed >= least && elapsed < Duration::from_secs(10),
         "{rate}: {elapsed:?}"

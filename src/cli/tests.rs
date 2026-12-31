@@ -2241,7 +2241,6 @@ fn copy_reads_descriptor_ignore_lines_once_in_option_order() {
             "from-file"
         ]
     );
-    assert!(!args.has_pending_ignore_inputs());
     assert_eq!(first.read(&mut [0]).unwrap(), 0);
 }
 
@@ -2592,7 +2591,6 @@ mod coordinator_argv_roundtrip {
                     coordinated_copy,
                     direct_source,
                     direct_destination,
-                    prepared_source,
                     requester_stdin,
                 },
             receiver:
@@ -2902,7 +2900,6 @@ mod coordinator_argv_roundtrip {
         assert!(direct_source.is_none());
         assert!(source_directive.is_none());
         assert!(named_source.is_none());
-        assert!(prepared_source.is_none());
         assert!(receiver_keys.is_none());
         assert!(receiver_host.is_none());
         assert!(!*auth_from_explicit);

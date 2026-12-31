@@ -159,6 +159,9 @@ impl RemoteSpec {
             .flatten();
         let udp_probe = udp.as_ref().map(|(_, port)| (*port, round_trip));
         let slow_udp = memory.was_slower();
+        let may_get_through = udp.is_some() && memory.may_get_through();
+        let over_udp = Arc::new(AtomicBool::new(may_get_through));
+        let found = over_udp.clone();
         let reverse = Arc::new(ReverseTcp {
             udp: udp.map(|(listener, ..)| listener),
             listeners,
@@ -178,7 +181,7 @@ impl RemoteSpec {
                 spec.diagnostics.lock().unwrap().tcp_probe_time = Some((start, Instant::now()));
                 // The receiver probed these addresses; it reports only
                 // which answered.
-                result.and_then(|probed| {
+                let result = result.and_then(|probed| {
                     let candidates = probed.candidates;
                     let tcp = candidates.iter().any(|c| c.selected);
                     let mut tried_udp = None;
@@ -213,7 +216,9 @@ impl RemoteSpec {
                         slow_udp,
                         udp,
                     })
-                })
+                });
+                found.store(is_over_udp(&result), Ordering::Relaxed);
+                result
             })
             .map_err(crate::resources::allocation_error)
             .context("start reverse TCP probe")?;
@@ -228,6 +233,7 @@ impl RemoteSpec {
             remote_congestion_control: effective,
             probe,
             memory: Default::default(),
+            over_udp,
             usual_wait: wait,
             answers_by: std::time::Instant::now(),
             _lookup: None,

@@ -356,7 +356,8 @@ class Timings:
     """Wall-clock milliseconds; work measurements may overlap.
 
     Total includes helper installation. None means a measurement is unavailable,
-    while zero means no work or less than a millisecond.
+    while zero means no work or less than a millisecond. Only the final result
+    of a copy to or from object storage has ``stalled_ms``.
     """
 
     total_ms: int
@@ -365,6 +366,7 @@ class Timings:
     transfer_ms: int | None = None
     finalization_ms: int | None = None
     helper_install_ms: int | None = None
+    stalled_ms: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

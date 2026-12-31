@@ -565,6 +565,11 @@ impl CopyDisplay {
             }
         }
         p.println(&summary);
+        // In a mapping with callbacks, more is to come.
+        let tells = args.stats && !args.output.suppress_summary;
+        if let Some(line) = super::stalled_line().filter(|_| tells) {
+            p.println(&line);
+        }
     }
 }
 

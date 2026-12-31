@@ -3263,6 +3263,7 @@ fn a_small_copy_that_loses_its_control_connection_fails_and_can_run_again() {
         }
         let marker = t.path("dropped");
         let out = small_plan_copy(&t, &ssh, pull)
+            .env("SYQ_TEST_NO_SENT_AHEAD", "1")
             .env("SYQ_TEST_DROP_AFTER_REQUEST", request)
             .env("SYQ_TEST_DROP_MARKER", &marker)
             .run()
@@ -3369,12 +3370,11 @@ kill $!
 fn a_small_plan_needs_no_tcp_workers() {
     // One worker receives what several would send.
     for (pull, size, replaced, on_control) in [
-        (false, 32 << 10, false, true),
-        (false, 33 << 10, false, false),
-        (false, 8 << 10, true, true),
-        (false, 9 << 10, true, false),
-        (true, 64 << 10, false, true),
-        (true, 65 << 10, false, false),
+        (false, 1 << 20, false, true),
+        (false, 1 << 20, true, true),
+        (false, 5 << 18, false, false),
+        (true, 1 << 20, false, true),
+        (true, 5 << 18, false, false),
     ] {
         let t = Tmp::new();
         let rsh = fake_rsh(&t);
@@ -3614,7 +3614,9 @@ fn a_copy_waits_for_a_data_route_that_answered_before() {
     let t = Tmp::new();
     let rsh = fake_rsh(&t);
     let copy = |size: usize, name: &str| {
-        write(&t.path(&format!("{name}/file")), &prng(size, 5));
+        for file in 0..2 {
+            write(&t.path(&format!("{name}/{file}")), &prng(size / 2, file));
+        }
         let mut command = compat_command();
         command
             .arg("-e")
@@ -3636,14 +3638,14 @@ fn a_copy_waits_for_a_data_route_that_answered_before() {
             .stderr(Stdio::piped());
         command
     };
-    // Between what goes over the control connection on any route, and what does so
-    // if nothing is known.
-    let middle = 3 << 20;
+    // Between what goes over the control connection where TCP gets through, or where that
+    // is not known, and what does so where only SSH does.
+    let middle = 5 << 20;
     let (ready, proceed) = (t.path("probing"), t.path("answer"));
-    let held = |name: &str| {
+    let held = |name: &str, size| {
         let _ = fs::remove_file(&ready);
         let _ = fs::remove_file(&proceed);
-        copy(middle, name)
+        copy(size, name)
             .env("SYQ_TEST_ROUTE_PROBE_READY_FILE", &ready)
             .env("SYQ_TEST_ROUTE_PROBE_CONTINUE_FILE", &proceed)
             .start()
@@ -3659,17 +3661,20 @@ fn a_copy_waits_for_a_data_route_that_answered_before() {
         let count = |fact: &str| known.iter().filter(|(_, it)| !it[fact].is_null()).count();
         (count("port_answered"), count("port_silent"))
     };
-    let goes_at_once = |name: &str| {
-        let out = wait_for_child_output(held(name), std::time::Duration::from_secs(20));
+    let goes_at_once = |name: &str, size| {
+        let out = wait_for_child_output(held(name, size), std::time::Duration::from_secs(20));
         assert!(!used_tcp(&out), "{name}: {out:?}");
     };
-    goes_at_once("unknown");
+    // A copy without workers has nothing to tell about how many there should be.
+    let history = t.path("cache/syq/tuning.history-v1.sqlite");
+    goes_at_once("unknown", 3 << 20);
     assert_eq!(marks(), (0, 0));
+    assert!(!history.exists());
 
-    let large = 5 << 20;
-    assert!(used_tcp(&copy(large, "answered").run().unwrap()));
+    assert!(used_tcp(&copy(middle, "answered").run().unwrap()));
+    assert!(history.exists());
     assert_eq!(marks(), (1, 0));
-    let mut child = held("waits");
+    let mut child = held("waits", middle);
     wait_for_confinement_marker(&mut child, &ready, "the route probe");
     std::thread::sleep(std::time::Duration::from_millis(300));
     assert!(child.try_wait().unwrap().is_none());
@@ -3677,13 +3682,13 @@ fn a_copy_waits_for_a_data_route_that_answered_before() {
     let out = wait_for_child_output(child, std::time::Duration::from_secs(20));
     assert!(used_tcp(&out), "{out:?}");
 
-    let out = copy(large, "unanswered")
+    let out = copy(middle, "unanswered")
         .envs(UNANSWERED_TCP)
         .run()
         .unwrap();
     assert!(!used_tcp(&out), "{out:?}");
     assert_eq!(marks(), (0, 1));
-    goes_at_once("blocked");
+    goes_at_once("blocked", middle);
     // A copy that does not wait for an answer notices it, if that comes in time.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while marks().0 == 0 {
@@ -3691,6 +3696,113 @@ fn a_copy_waits_for_a_data_route_that_answered_before() {
         assert_output_ok(&copy(middle, "next").run().unwrap());
     }
     assert_eq!(marks().1, 0);
+}
+
+/// A server near by opens no ports for an upload that does without workers. One that turns
+/// out to need some asks for them later.
+#[cfg(debug_assertions)]
+#[test]
+fn a_small_upload_asks_for_what_workers_need_only_if_it_gets_some() {
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    let copy = |add: &dyn Fn(&mut Command)| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command
+            .args(["cp", "--srcs-in", &t.s("src"), "--to", "127.0.0.1"])
+            .args(["--stats", "--no-progress"])
+            .args(["--into", &t.s("dst"), "--rsh"])
+            .arg(&rsh)
+            .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+            .args(["--tcp-ports", EPHEMERAL_TCP_PORTS])
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("XDG_CACHE_HOME", t.path("cache"))
+            .env("SYQ_TEST_SCAN_AHEAD_WAIT", "1")
+            .env("SYQ_DEBUG", "1");
+        add(&mut command);
+        let out = command.run().unwrap();
+        assert_output_ok(&out);
+        for name in listing(&t.path("src")) {
+            let [from, to] = ["src", "dst"].map(|at| read(&t.path(at).join(&name)));
+            assert!(from == to, "{name}");
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let connections = stdout.lines().find(|line| line.contains("connections: "));
+        let has_asked = stderr_of(&out).contains("TCP route probes started");
+        (has_asked, !connections.unwrap().contains("none"))
+    };
+    let far = |command: &mut Command| {
+        command.env("SYQ_TEST_SSH_SETUP_MS", "90");
+    };
+    let near = |command: &mut Command| {
+        command.env("SYQ_TEST_SSH_SETUP_MS", "1");
+    };
+    // It is where it was by the last time.
+    write(&t.path("src/a"), &prng(10_000, 1));
+    assert_eq!(copy(&far), (true, false));
+    write(&t.path("src/a"), &prng(10_000, 2));
+    assert_eq!(copy(&near), (true, false));
+    write(&t.path("src/b"), &prng(100_000, 3));
+    assert_eq!(copy(&near), (false, false));
+    write(&t.path("src/a"), &prng(10_000, 4));
+    assert_eq!(copy(&far), (false, false));
+    assert_eq!(copy(&far), (true, false));
+    // Now that it is far, more goes over UDP if it may.
+    for (seed, options, asks) in [(5, &[][..], true), (6, &["--no-udp"][..], false)] {
+        copy(&near);
+        write(&t.path("src/b"), &prng(100_000, seed));
+        let far = |command: &mut Command| {
+            far(command);
+            command.args(options);
+        };
+        assert_eq!(copy(&far).0, asks, "{options:?}");
+    }
+
+    // On a network filesystem, one worker copies a single file by itself.
+    for (step, files, ms, expected) in [
+        (1, 1, "90", (true, false)),
+        (2, 3, "1", (true, true)),
+        (3, 3, "1", (true, true)),
+        (4, 1, "1", (false, false)),
+    ] {
+        fs::remove_dir_all(t.path("src")).unwrap();
+        for file in 0..files {
+            write(
+                &t.path(&format!("src/few{file}")),
+                &prng(3000, 10 * step + file),
+            );
+        }
+        let on_network = |command: &mut Command| {
+            command
+                .env("SYQ_TEST_NETWORK_FILESYSTEM", "1")
+                .env("SYQ_TEST_SSH_SETUP_MS", ms);
+        };
+        assert_eq!(copy(&on_network), expected, "{step}");
+    }
+    // What was there after the last copy is not there any more.
+    for file in 0..3 {
+        write(&t.path(&format!("src/large{file}")), &prng(3 << 20, file));
+    }
+    for file in 0..80 {
+        let name: String = prng(120, file)
+            .iter()
+            .map(|it| format!("{it:02x}"))
+            .collect();
+        write(&t.path(&format!("src/{name}")), b"one of many");
+    }
+    copy(&near);
+    fs::remove_dir_all(t.path("dst")).unwrap();
+    fs::create_dir(t.path("dst")).unwrap();
+    let noted = |command: &mut Command| {
+        near(command);
+        command.env("SYQ_TEST_SETUP_EVENTS", t.path("events"));
+    };
+    assert_eq!(copy(&noted), (true, true));
+    // Nor does planning go on for long before it knows.
+    let events = fs::read_to_string(t.path("events")).unwrap();
+    assert_eq!(events, "transport_ready\nscan_complete\n");
 }
 
 /// A copy that would have used TCP says once that it could not.
@@ -3753,6 +3865,54 @@ fn a_larger_copy_reports_a_data_route_that_does_not_answer() {
             reports == reported || (reported == 0 && reports <= 1),
             "{files} of {size} by {batch}, {several}: {out:?}"
         );
+    }
+}
+
+/// A server behind a router knows only its address in the private network there. Packets to
+/// that get lost, but it answers where SSH finds it. The first copy waits to be sure.
+#[cfg(debug_assertions)]
+#[test]
+fn a_copy_does_not_wait_again_for_an_address_that_leads_nowhere() {
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    write(&t.path("src/file"), &prng(17 << 20, 5));
+    // Returns whether it went on before the private address had its time to answer.
+    let copy = |name: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        let out = command
+            .args(["cp", &t.s("src/file"), "--to", "127.0.0.1", "--no-udp"])
+            .args(["-vv", "--no-progress", "--as", &t.s(name), "--rsh"])
+            .arg(&rsh)
+            .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+            .args(["--tcp-ports", EPHEMERAL_TCP_PORTS])
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("XDG_CACHE_HOME", t.path("cache"))
+            .env("SYQ_TEST_NO_INTERFACE_ADDRESSES", "1")
+            .env("FAKE_SSH_CONNECTION", "127.0.0.1 40000 10.99.0.5 22")
+            .env("SYQ_TEST_TCP_UNANSWERED", "10.99.0.5")
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert!(read(&t.path(name)) == read(&t.path("src/file")));
+        let log = stderr_of(&out);
+        let status = |address: &str| {
+            let line = log.lines().find(|line| line.contains(address));
+            line.unwrap_or_else(|| panic!("{log}")).to_owned()
+        };
+        assert!(status("TCP 127.0.0.1").contains("selected"), "{log}");
+        status("TCP 10.99.0.5").contains("probe unfinished")
+    };
+    copy("first");
+    let (_, remembered) = connection_memories(&t).pop().unwrap();
+    assert_eq!(remembered["silent"].as_object().unwrap().len(), 1);
+    // A busy machine can take that long to connect to itself.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !copy("next") {
+        assert!(std::time::Instant::now() < deadline);
+        fs::remove_file(t.path("next")).unwrap();
     }
 }
 
@@ -3859,6 +4019,7 @@ fn a_copy_without_a_data_route_leaves_no_lookup_behind() {
         .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
         .env("FAKE_RSH_LOG", t.path("rsh.log"))
         .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
         .env("XDG_RUNTIME_DIR", &temporary)
         .env("TMPDIR", &temporary)
         .env("SYQ_TEST_WORKER_CONNECT_READY_FILE", &planned)
@@ -6026,7 +6187,7 @@ fn native_remote_copy_omitted_placement_uses_destination_base() {
     executable(&ssh, script.as_bytes());
     fs::create_dir_all(t.path("remote-home")).unwrap();
     fs::create_dir_all(t.path("local-dest")).unwrap();
-    // Exercise both the small-copy optimization and the full engine.
+    // Files that go ahead or over the control connection, and those of workers.
     for engine in [false, true] {
         let name = if engine { "engine" } else { "small" };
         write(&t.path(&format!("sources/{name}")), b"uploaded");
@@ -7640,9 +7801,6 @@ fn rejected_telemetry_subscription_does_not_fail_remote_copy() {
             .run()
             .unwrap();
         assert_output_ok(&out);
-        if debug && failure == "reject" {
-            assert!(stderr_of(&out).contains("small copy: published"), "{out:?}");
-        }
         assert_eq!(read(Path::new(&destination)), data);
         assert_eq!(
             stderr_of(&out).contains(if failure == "reject" {
@@ -7768,16 +7926,18 @@ fn named_file_push_with(t: &Tmp, names: &[String], args: &[&str], dst: &Path) ->
         .env("FAKE_RSH_LOG", t.path("rsh.log"))
         .env("XDG_CONFIG_HOME", t.path("config"))
         .env("XDG_CACHE_HOME", t.path("cache"))
-        .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("lookups"));
+        .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("lookups"))
+        // However busy the machine is.
+        .env("SYQ_TEST_LISTED_READING_MS", "60000")
+        .env("SYQ_TEST_SCAN_AHEAD_WAIT", "1");
     command
 }
 
-/// Contents wait to be asked for where reading them may be slow or where the
-/// receiver may refuse them. Where they were sent for nothing, no time counts
-/// as spent transferring.
+/// Contents go with the first request, unless reading them may be slow. The time that
+/// takes counts as spent transferring, unless they were sent for nothing.
 #[cfg(debug_assertions)]
 #[test]
-fn contents_go_with_an_offer_only_where_that_can_save_time() {
+fn contents_go_ahead_only_where_that_can_save_time() {
     for case in [
         "new",
         "unchanged",
@@ -7800,6 +7960,7 @@ fn contents_go_with_an_offer_only_where_that_can_save_time() {
             fs::create_dir_all(t.path("dst")).unwrap();
         }
         let mut command = named_file_push(&t, &names);
+        command.arg("--stats");
         match case {
             "network" => {
                 command.env("SYQ_TEST_NETWORK_SOURCE", "1");
@@ -7809,23 +7970,23 @@ fn contents_go_with_an_offer_only_where_that_can_save_time() {
             }
             _ => {}
         }
-        let (offered, results) = (t.path("offered"), t.path("results"));
+        let (ahead, results) = (t.path("ahead"), t.path("results"));
         command
             .arg("--results")
             .arg(&results)
-            .env("SYQ_TEST_OFFERED_CONTENTS", &offered)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let out = if case == "unchanged" {
-            // Take long enough for the wait to show if it were counted.
+            .env("SYQ_TEST_CONTENTS_AHEAD", &ahead);
+        let held = std::time::Duration::from_millis(300);
+        let out = if case == "new" {
             let (ready, release) = (t.path("ready"), t.path("continue"));
             let mut child = command
-                .env("SYQ_TEST_SMALL_OFFER_READY_FILE", &ready)
-                .env("SYQ_TEST_SMALL_OFFER_CONTINUE_FILE", &release)
+                .env("SYQ_TEST_SMALL_STAGE_READY_FILE", &ready)
+                .env("SYQ_TEST_SMALL_STAGE_CONTINUE_FILE", &release)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
                 .start()
                 .unwrap();
-            wait_for_confinement_marker(&mut child, &ready, "the offer");
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            wait_for_confinement_marker(&mut child, &ready, "the staged files");
+            std::thread::sleep(held);
             release_confinement_barrier(&release);
             child.wait_with_output().unwrap()
         } else {
@@ -7833,12 +7994,8 @@ fn contents_go_with_an_offer_only_where_that_can_save_time() {
         };
         assert_output_ok(&out);
         assert_eq!(
-            fs::read_to_string(&offered).unwrap_or_default(),
-            if ["network", "refusing"].contains(&case) {
-                ""
-            } else {
-                "2\n"
-            },
+            fs::read_to_string(&ahead).unwrap_or_default(),
+            if case == "network" { "" } else { "2\n" },
             "{case}"
         );
         for name in &names {
@@ -7853,80 +8010,61 @@ fn contents_go_with_an_offer_only_where_that_can_save_time() {
             if unchanged { 0 } else { 2 },
             "{case}: {terminal}"
         );
-        if unchanged {
-            assert_eq!(terminal["timings"]["transfer_ms"], 0, "{terminal}");
+        let transfer = terminal["timings"]["transfer_ms"].as_u64().unwrap();
+        match case {
+            "unchanged" => {
+                assert_eq!(transfer, 0, "{terminal}");
+                let stats = String::from_utf8_lossy(&out.stdout);
+                assert!(stats.contains("none (no files to send)"), "{stats}");
+            }
+            "new" => assert!(transfer >= held.as_millis() as u64, "{terminal}"),
+            _ => {}
         }
     }
 }
 
-/// The receiver has settled on the destination by the time it checks a
-/// matching file's metadata, so a failure there starts over on a new session.
+/// A connection that only compared files was there all the same.
 #[cfg(debug_assertions)]
 #[test]
-fn an_offered_file_that_vanishes_while_it_is_checked_is_copied() {
+fn statistics_tell_of_a_connection_that_found_nothing_to_send() {
     let t = Tmp::new();
-    for (side, mode) in [("src", 0o600), ("dst", 0o644)] {
-        let file = t.path(&format!("{side}/file"));
-        write(&file, b"contents");
-        fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
-        set_mtime(&file, 1_600_000_000);
+    for side in ["src", "dst"] {
+        write(&t.path(&format!("{side}/file")), &prng(100_000, 3));
     }
-    let (ready, release) = (t.path("ready"), t.path("continue"));
-    let mut child = named_file_push(&t, &["file".into()])
-        .arg("--copy-metadata=permissions")
-        .env("SYQ_TEST_SMALL_OFFER_READY_FILE", &ready)
-        .env("SYQ_TEST_SMALL_OFFER_CONTINUE_FILE", &release)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .start()
+    set_mtime(&t.path("dst/file"), 1_600_000_000);
+    let out = named_file_push(&t, &["file".into()])
+        .args(["--compare=hash", "--performance-tuning=workers=1"])
+        .arg("--stats")
+        .run()
         .unwrap();
-    wait_for_confinement_marker(&mut child, &ready, "the offered file's check");
-    fs::remove_file(t.path("dst/file")).unwrap();
-    release_confinement_barrier(&release);
-    let out = child.wait_with_output().unwrap();
     assert_output_ok(&out);
-    assert_eq!(read(&t.path("dst/file")), b"contents");
+    let stats = String::from_utf8_lossy(&out.stdout);
+    assert!(stats.contains("files unchanged: 1"), "{stats}");
+    assert!(stats.contains("  connections: 1\n"), "{stats}");
 }
 
-/// Contents that came with a failed offer are neither lost nor counted twice.
+/// Contents that went ahead beside a file that failed are neither lost nor counted twice.
 #[cfg(debug_assertions)]
 #[test]
-fn files_sent_with_an_offer_that_fails_are_copied_again() {
+fn a_file_that_cannot_be_written_ahead_leaves_the_others() {
     let t = Tmp::new();
     let names = ["one", "two", "three"].map(String::from);
     for name in &names {
         write(&t.path(&format!("src/{name}")), name.as_bytes());
     }
     fs::create_dir(t.path("dst")).unwrap();
-    let (ready, release) = (t.path("ready"), t.path("continue"));
-    let mut child = named_file_push(&t, &names)
-        .arg("--results")
-        .arg(t.path("results"))
-        .env("SYQ_TEST_OFFERED_CONTENTS", t.path("offered"))
-        .env("SYQ_TEST_FAIL_PUT_SMALL_BEFORE_RENAME", "/two")
-        .env("SYQ_TEST_SMALL_OFFER_READY_FILE", &ready)
-        .env("SYQ_TEST_SMALL_OFFER_CONTINUE_FILE", &release)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .start()
+    let out = named_file_push(&t, &names)
+        .env("SYQ_TEST_SENT_AHEAD", t.path("ahead"))
+        .env("SYQ_TEST_FAIL_PUT_SMALL_BEFORE_RENAME", "two")
+        .run()
         .unwrap();
-    wait_for_confinement_marker(&mut child, &ready, "the offer");
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    release_confinement_barrier(&release);
-    let out = child.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(23), "{out:?}");
-    assert_eq!(fs::read_to_string(t.path("offered")).unwrap(), "3\n");
+    assert_eq!(fs::read_to_string(t.path("ahead")).unwrap(), "wrote 2\n");
     let report = String::from_utf8_lossy(&out.stdout);
     assert!(report.contains("transferred 2 files (8 B)"), "{report}");
     assert_eq!(read(&t.path("dst/one")), b"one");
     assert_eq!(read(&t.path("dst/three")), b"three");
     assert!(!t.path("dst/two").exists());
-    // The failed attempt counts towards the time it took.
-    let results = fs::read_to_string(t.path("results")).unwrap();
-    let terminal: serde_json::Value =
-        serde_json::from_str(results.lines().last().unwrap()).unwrap();
-    let transfer = terminal["timings"]["transfer_ms"].as_u64().unwrap();
-    assert!(transfer >= 500, "{terminal}");
 }
 
 /// If a source goes away before its contents are sent, nothing is copied. So there is
@@ -8005,18 +8143,18 @@ fn an_upload_names_the_file_that_shows_no_size() {
     }
 }
 
-/// Contents that fit with the offer save the round trip that asks which
+/// Contents that fit with the first request save the round trip that asks which
 /// files are needed. What `--copy-if` excludes at the receiver is never sent.
 #[cfg(debug_assertions)]
 #[test]
-fn very_small_files_go_with_their_offer_unless_a_condition_may_exclude_them() {
+fn very_small_files_go_ahead_unless_a_condition_may_exclude_them() {
     // A long destination counts too. macOS allows 1024 bytes in all.
     let long = vec!["d".repeat(200); 4].join("/");
-    for (size, directory, condition, with_offer, copied) in [
-        (6 << 10, "dst", None, true, true),
+    for (size, directory, condition, with_request, copied) in [
+        (11 << 9, "dst", None, true, true),
         (13 << 9, "dst", None, false, true),
-        (5 << 10, "dst", None, true, true),
-        (5 << 10, long.as_str(), None, false, true),
+        (11 << 9, long.as_str(), None, false, true),
+        (5 << 10, long.as_str(), None, true, true),
         (10, "dst", Some("not dst.exists"), false, true),
         (10, "dst", Some("dst.exists"), false, false),
     ] {
@@ -8030,15 +8168,18 @@ fn very_small_files_go_with_their_offer_unless_a_condition_may_exclude_them() {
         if let Some(condition) = condition {
             command.args(["--copy-if", condition]);
         }
-        let offered = t.path("offered");
+        let ahead = t.path("ahead");
         let out = command
-            .env("SYQ_TEST_OFFERED_CONTENTS", &offered)
+            .env("SYQ_TEST_CONTENTS_AHEAD", &ahead)
             .run()
             .unwrap();
         assert_output_ok(&out);
         assert_eq!(
-            fs::read_to_string(&offered).unwrap_or_default(),
-            if with_offer { "2\n" } else { "" },
+            fs::read_to_string(&ahead).unwrap_or_default(),
+            match with_request {
+                true => format!("{}\n", 2 * size),
+                false => String::new(),
+            },
             "{size} {directory} {condition:?}"
         );
         let report = String::from_utf8_lossy(&out.stdout);
@@ -8060,7 +8201,7 @@ fn very_small_files_go_with_their_offer_unless_a_condition_may_exclude_them() {
 
 #[cfg(debug_assertions)]
 #[test]
-fn named_files_past_the_small_copy_limit_share_a_destination_lookup() {
+fn many_named_files_share_a_destination_lookup() {
     let t = Tmp::new();
     let names: Vec<_> = (0..65).rev().map(|i| format!("file-{i}")).collect();
     for (i, name) in names.iter().enumerate() {
@@ -8329,69 +8470,6 @@ fn named_uploads_into_a_new_directory_take_no_request_each() {
     }
 }
 
-/// A small copy that its source stops goes on in the ordinary engine, which
-/// must not follow the directory's name to another one, whether the offer
-/// created the directory or found it.
-#[cfg(debug_assertions)]
-#[test]
-fn a_copy_that_leaves_the_shortcut_stays_in_its_directory() {
-    for placement in ["--into", "--as"] {
-        for (missing, replaced) in [
-            (true, "moved"),
-            (false, "moved"),
-            (true, "deleted"),
-            (false, "deleted"),
-            (true, ""),
-            (false, ""),
-        ] {
-            let t = Tmp::new();
-            // Too much to go with the offer, so the source is read after it.
-            write(&t.path("src/file"), &prng(40 << 10, 1));
-            if !missing {
-                fs::create_dir(t.path("dst")).unwrap();
-            }
-            let target = if placement == "--as" {
-                t.path("dst/file")
-            } else {
-                t.path("dst")
-            };
-            let (ready, continuation) = (t.path("ready"), t.path("continue"));
-            let mut child = named_file_push_with(&t, &["file".into()], &[placement], &target)
-                .env("SYQ_TEST_SMALL_OFFER_READY_FILE", &ready)
-                .env("SYQ_TEST_SMALL_OFFER_CONTINUE_FILE", &continuation)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .start()
-                .unwrap();
-            wait_for_confinement_marker(&mut child, &ready, "the offer");
-            let changed = prng(50 << 10, 2);
-            write(&t.path("src/file"), &changed);
-            match replaced {
-                "moved" => fs::rename(t.path("dst"), t.path("moved")).unwrap(),
-                "deleted" => fs::remove_dir(t.path("dst")).unwrap(),
-                _ => {}
-            }
-            if !replaced.is_empty() {
-                fs::create_dir(t.path("dst")).unwrap();
-            }
-            release_confinement_barrier(&continuation);
-            let out = child.wait_with_output().unwrap();
-            let case = format!("{placement} {missing} {replaced}: {out:?}");
-            if replaced.is_empty() {
-                assert!(out.status.success(), "{case}");
-                assert_eq!(read(&t.path("dst/file")), changed);
-            } else {
-                assert!(!out.status.success(), "{case}");
-                assert!(
-                    stderr_of(&out).contains("changed while resolving it"),
-                    "{case}"
-                );
-                assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 0);
-            }
-        }
-    }
-}
-
 /// The directory `--into-new` names is not adopted if another program creates
 /// it after the receiver found it missing.
 #[cfg(debug_assertions)]
@@ -8419,41 +8497,12 @@ fn an_upload_refuses_a_new_directory_that_appears_before_it_is_created() {
     assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 1);
 }
 
-/// Files that would take too long at a bandwidth cap go to the engine on the
-/// same connection when their directory is missing, since all of them are
-/// needed. Otherwise the receiver first says which are.
-#[cfg(debug_assertions)]
-#[test]
-fn a_capped_offer_leaves_a_missing_directory_to_the_engine() {
-    for missing in [true, false] {
-        let t = Tmp::new();
-        let data = prng(80 << 10, 1);
-        write(&t.path("src/file"), &data);
-        if !missing {
-            fs::create_dir(t.path("dst")).unwrap();
-        }
-        let out = named_file_push(&t, &["file".into()])
-            .args(["--resource-limits", "bandwidth=64K"])
-            .env("SYQ_DEBUG", "1")
-            .run()
-            .unwrap();
-        assert_output_ok(&out);
-        let debug = stderr_of(&out);
-        assert_eq!(debug.contains("small copy declined"), missing, "{debug}");
-        assert_eq!(debug.contains("at the bandwidth cap"), !missing, "{debug}");
-        assert_eq!(read(&t.path("dst/file")), data);
-    }
-}
-
 /// A directory the copy created stays its destination when another takes its
-/// name, whether a small copy's offer created it or the ordinary engine did.
+/// name, whether files go ahead or not.
 #[cfg(debug_assertions)]
 #[test]
 fn a_new_destination_directory_stays_the_same_when_it_is_moved() {
-    for (engine, barrier) in [
-        (true, "SYQ_TEST_DESTINATION_ANCHOR"),
-        (false, "SYQ_TEST_SMALL_OFFER"),
-    ] {
+    for engine in [true, false] {
         let t = Tmp::new();
         let names: Vec<_> = (0..5).map(|i| format!("file{i}")).collect();
         for name in &names {
@@ -8463,12 +8512,13 @@ fn a_new_destination_directory_stays_the_same_when_it_is_moved() {
         let (ready, continuation) = (t.path("ready"), t.path("continue"));
         let mut command = named_file_push(&t, &names);
         if engine {
-            command.env("SYQ_TEST_DISABLE_SMALL_COPY", "1");
+            command
+                .env("SYQ_TEST_DISABLE_SMALL_COPY", "1")
+                .env("SYQ_TEST_NO_SENT_AHEAD", "1");
         }
-        let ready_name = if engine { "ED_FILE" } else { "_READY_FILE" };
         let mut child = command
-            .env(format!("{barrier}{ready_name}"), &ready)
-            .env(format!("{barrier}_CONTINUE_FILE"), &continuation)
+            .env("SYQ_TEST_DESTINATION_ANCHORED_FILE", &ready)
+            .env("SYQ_TEST_DESTINATION_ANCHOR_CONTINUE_FILE", &continuation)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .start()

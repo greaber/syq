@@ -13,6 +13,11 @@
 //! by then. It waits that long only if an answer came before (`may_answer`). Otherwise
 //! it goes over SSH soon, or at once if none came lately (`ControlLimits`).
 //!
+//! **The server's addresses.** It may have some that lead nowhere from here, such as its
+//! address in a private network. To be sure, a copy waits for these as well once another
+//! one has answered. Later ones do not wait for them again. But they still ask, and one
+//! that gets an answer after all says so, even if it has gone on without.
+//!
 //! **UDP.** Some networks let only little of it through. A copy finds that out and
 //! changes to TCP or SSH, but only after some slow seconds. So within a day, copies that
 //! go the same way leave UDP out from the start.
@@ -23,6 +28,7 @@ use crate::state_file::{
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
 use std::io::ErrorKind;
@@ -44,12 +50,16 @@ const MARGIN: Duration = Duration::from_millis(20);
 /// waits in vain once. If this was forgotten too soon, one is slower than it could be.
 const ANSWERED: Duration = Duration::from_secs(30 * DAY.as_secs());
 
+/// How long a copy does not wait for an address of the server that did not answer. If it does
+/// by then, the first copy still running as the answer comes notes that.
+const SILENT: Duration = ANSWERED;
+
 /// How long a copy begins as fast as an earlier one went on. If the path is slower by then,
 /// it carries too much for a round trip or two.
 const FAST_FOR: Duration = HOUR;
 
 /// How long a copy sends its data over UDP without asking whether that gets through, once
-/// an earlier copy's did. Asking takes a round trip. If it no longer does, that takes the
+/// it did for an earlier copy. Asking takes a round trip. If it no longer does, that takes the
 /// copy about two round trips more than asking would have.
 const GETS_THROUGH_FOR: Duration = DAY;
 
@@ -170,9 +180,21 @@ struct Facts {
     /// When none did in the usual time.
     #[serde(skip_serializing_if = "Option::is_none")]
     port_silent: Option<Moment>,
-    /// Where data last went over UDP.
+    /// When a copy ended before that, and had waited for an answer. It may be just slow.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    port_late: Option<Moment>,
+    /// The addresses that did not answer where another one did, and when (`Place::sign`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    silent: BTreeMap<String, Moment>,
+    /// Where UDP last got through.
     #[serde(skip_serializing_if = "Option::is_none")]
     udp_route: Option<UdpRoute>,
+    /// When there was no answer over UDP, although TCP got through. Not if one came later.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    udp_silent: Option<Moment>,
+    /// When the server was near, whatever network it was reached from (`Memory::of_name`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    near: Option<Moment>,
     to_server: OneWay,
     from_server: OneWay,
 }
@@ -183,7 +205,7 @@ impl Facts {
         if !self.port_answered.is_some_and(|it| it.is_within(DAY)) {
             self.port_answered = Some(Moment::now());
         }
-        self.port_silent = None;
+        (self.port_silent, self.port_late) = (None, None);
     }
 }
 
@@ -355,6 +377,9 @@ impl Memory {
         let Some(place) = &self.place else {
             return false;
         };
+        // Late answers come while the copy goes on.
+        static NOTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _noting = NOTING.lock().unwrap();
         let before = place.read();
         let mut facts = before.clone().unwrap_or_default();
         change(&mut facts);
@@ -364,9 +389,46 @@ impl Memory {
         place.write(&facts).is_ok()
     }
 
+    /// Only how far the server was that `rsh` reaches as `host` at `port`. That is known
+    /// before the server has said anything, but not from which network.
+    pub(super) fn of_name(host: &str, port: Option<u16>, rsh: &[String]) -> Self {
+        Self::look_up(
+            Directory::find(),
+            &format!("name {host:?} {port:?} {rsh:?}"),
+        )
+    }
+
+    pub(super) fn was_near(&self) -> bool {
+        self.facts.near.is_some_and(|it| it.is_within(DAY))
+    }
+
+    pub(super) fn note_near(&self, is_near: bool) {
+        // Not with every copy.
+        if self.was_near() != is_near {
+            self.note(|facts| facts.near = is_near.then(Moment::now));
+        }
+    }
+
     /// Whether no data port answered within the last day.
     pub(super) fn is_port_blocked(&self) -> bool {
         self.facts.port_silent.is_some_and(|it| it.is_within(DAY))
+    }
+
+    /// Whether an answer within the last day came too late for a copy, if at all.
+    pub(super) fn is_port_late(&self) -> bool {
+        self.facts.port_late.is_some_and(|it| it.is_within(DAY))
+    }
+
+    pub(super) fn port_was_late(&self) {
+        // Not with every copy.
+        if !self.is_port_late() {
+            self.note(|facts| facts.port_late = Some(Moment::now()));
+        }
+    }
+
+    /// Whether UDP did not get through within the last day where TCP did.
+    pub(super) fn is_udp_blocked(&self) -> bool {
+        self.facts.udp_silent.is_some_and(|it| it.is_within(DAY))
     }
 
     /// Whether an answer is likely, as one came before. Or that is not known here, as
@@ -394,6 +456,45 @@ impl Memory {
         self.note(|facts| {
             facts.port_silent = Some(Moment::now());
             facts.port_answered = None;
+        });
+    }
+
+    /// Whether this address did not answer lately where another one did.
+    pub(super) fn is_silent(&self, address: IpAddr) -> bool {
+        let place = self.place.as_ref();
+        let at = place.and_then(|place| self.facts.silent.get(&place.sign(address)));
+        at.is_some_and(|at| at.is_within(SILENT))
+    }
+
+    /// Which of the server's addresses answered, and which did not in the usual time although
+    /// another one did.
+    pub(super) fn note_answers(&self, answered: &[IpAddr], silent: &[IpAddr]) {
+        // Not with every copy.
+        if answered.iter().any(|it| self.is_silent(*it))
+            || silent.iter().any(|it| !self.is_silent(*it))
+        {
+            self.note_silent(answered, silent);
+        }
+    }
+
+    /// This one did, but only after the copy had gone on. Another copy may have noted since
+    /// that it did not.
+    pub(super) fn address_answered(&self, address: IpAddr) {
+        self.note_silent(&[address], &[]);
+    }
+
+    fn note_silent(&self, answered: &[IpAddr], silent: &[IpAddr]) {
+        let Some(place) = &self.place else {
+            return;
+        };
+        self.note(|facts| {
+            facts.silent.retain(|_, at| at.is_within(SILENT));
+            for address in answered {
+                facts.silent.remove(&place.sign(*address));
+            }
+            for address in silent {
+                facts.silent.insert(place.sign(*address), Moment::now());
+            }
         });
     }
 
@@ -429,6 +530,11 @@ impl Default for UdpMemory {
 }
 
 impl UdpMemory {
+    /// What is remembered of the server's addresses, for TCP too.
+    pub(super) fn of_addresses(&self) -> &Memory {
+        &self.memory
+    }
+
     fn facts(&self) -> &OneWay {
         match self.way {
             Way::ToServer => &self.memory.facts.to_server,
@@ -449,6 +555,27 @@ impl UdpMemory {
         self.facts()
             .udp_was_slower
             .is_some_and(|it| it.is_within(DAY))
+    }
+
+    /// Whether data is likely to go over UDP, as far as anything is known.
+    pub(super) fn may_get_through(&self) -> bool {
+        !self.was_slower() && !self.memory.is_udp_blocked()
+    }
+
+    /// An answer came over UDP.
+    pub(super) fn answered(&self) {
+        if self.memory.facts.udp_silent.is_some() {
+            self.memory.note(|facts| facts.udp_silent = None);
+        }
+    }
+
+    /// None did, although TCP got through.
+    pub(super) fn did_not_answer(&self) {
+        // Not with every copy.
+        if !self.memory.is_udp_blocked() {
+            let now = Some(Moment::now());
+            self.memory.note(|facts| facts.udp_silent = now);
+        }
     }
 
     pub(crate) fn was_faster(&self) -> bool {
@@ -488,7 +615,8 @@ impl UdpMemory {
         is_known.then_some((route, known.tcp))
     }
 
-    /// Data has gone there, whose address accepts TCP connections as well if `tcp`.
+    /// Data has gone there, whose address accepts TCP connections as well if `tcp`. Not if one
+    /// that the copy did not wait for has answered since, as that may be a better way.
     pub(super) fn note_route(&self, route: &Route, tcp: bool) {
         let Some(place) = &self.memory.place else {
             return;
@@ -501,9 +629,14 @@ impl UdpMemory {
             guarded: route.guarded,
             tcp,
         };
+        let silent = self.memory.facts.silent.iter();
+        let mut silent = silent.filter(|(_, at)| at.is_within(SILENT));
         self.memory.note(|facts| {
             facts.port_answered();
-            if !facts.udp_route.as_ref().is_some_and(|it| now.repeats(it)) {
+            facts.udp_silent = None;
+            let is_final = silent.all(|(address, _)| facts.silent.contains_key(address));
+            let is_known = |it: &UdpRoute| now.repeats(it);
+            if is_final && !facts.udp_route.as_ref().is_some_and(is_known) {
                 facts.udp_route = Some(now);
             }
         });
@@ -568,6 +701,9 @@ impl Place {
 
     fn write(&self, facts: &Facts) -> Result<()> {
         let directory = self.directory.open(true)?.context("it is not there")?;
+        if *facts == Facts::default() {
+            return Ok(remove(&directory, &self.name)?);
+        }
         let is_new = self.path().symlink_metadata().is_err();
         let text = serde_json::to_vec(facts)?;
         let (publish, durability) = (Publish::Replace, Durability::RenameOnly);
@@ -671,6 +807,9 @@ mod tests {
         let moments = [
             &mut facts.port_answered,
             &mut facts.port_silent,
+            &mut facts.port_late,
+            &mut facts.udp_silent,
+            &mut facts.near,
             &mut to.udp_was_slower,
             &mut to.udp_was_faster,
             &mut from.udp_was_slower,
@@ -679,7 +818,9 @@ mod tests {
         let speeds = [&mut to.udp_speed, &mut from.udp_speed];
         let speeds = speeds.into_iter().flatten().map(|speed| &mut speed.at);
         let route = facts.udp_route.iter_mut().map(|route| &mut route.at);
-        for moment in moments.into_iter().flatten().chain(speeds).chain(route) {
+        let silent = facts.silent.values_mut();
+        let moments = moments.into_iter().flatten().chain(silent);
+        for moment in moments.chain(speeds).chain(route) {
             moment.0 = moment.0.checked_add_signed(seconds).unwrap();
         }
         place.write(&facts).unwrap();
@@ -687,6 +828,48 @@ mod tests {
 
     const fn seconds(time: Duration) -> i64 {
         time.as_secs() as i64
+    }
+
+    #[test]
+    fn a_silent_address_is_remembered_until_it_answers() {
+        let cache = crate::test_support::tempdir().unwrap();
+        let look_up = || Memory::for_test(cache.path(), "box");
+        let [private, public] = ["10.0.0.5", "203.0.113.5"].map(|it| it.parse().unwrap());
+        look_up().note_answers(&[public], &[]);
+        assert!(look_up().place.unwrap().read().is_none());
+        look_up().note_answers(&[public], &[private]);
+        assert!(look_up().is_silent(private) && !look_up().is_silent(public));
+        let text = std::fs::read_to_string(look_up().place.unwrap().path()).unwrap();
+        assert!(!text.contains("10.0.0.5"), "{text}");
+        shift(&look_up(), -seconds(SILENT));
+        assert!(!look_up().is_silent(private));
+        let before = look_up();
+        look_up().note_answers(&[public], &[private]);
+        assert!(look_up().is_silent(private));
+        look_up().note_answers(&[private], &[public]);
+        assert!(!look_up().is_silent(private) && look_up().is_silent(public));
+        // This one has not heard of that.
+        assert!(!before.is_silent(public));
+        before.address_answered(public);
+        assert!(!look_up().is_silent(public));
+
+        // UDP asks again after a copy that did not wait for one that has answered since.
+        let here = SocketAddr::new(public, 1);
+        let route = Route {
+            address: here,
+            round_trip: Duration::from_millis(50),
+            segment: 1200,
+            guarded: false,
+        };
+        let is_known = || look_up().going(Way::ToServer).route(&[here]).is_some();
+        look_up().note_answers(&[public], &[private]);
+        let copy = look_up().going(Way::ToServer);
+        look_up().address_answered(private);
+        copy.note_route(&route, true);
+        assert!(!is_known());
+        look_up().note_answers(&[public], &[private]);
+        look_up().going(Way::ToServer).note_route(&route, true);
+        assert!(is_known());
     }
 
     #[test]
@@ -754,6 +937,44 @@ mod tests {
         assert_eq!(look_up().wait_for_port(None, usual), usual);
         let long = look_up().wait_for_port(Some(usual), usual);
         assert_eq!(long, usual);
+    }
+
+    #[test]
+    fn udp_that_did_not_get_through_is_remembered_for_a_day_or_until_it_does() {
+        let cache = crate::test_support::tempdir().unwrap();
+        let look_up = || Memory::for_test(cache.path(), "box");
+        let to = || look_up().going(Way::ToServer);
+        assert!(to().may_get_through());
+        to().did_not_answer();
+        // The other way goes through the same firewall.
+        assert!(!to().may_get_through());
+        assert!(!look_up().going(Way::FromServer).may_get_through());
+        // TCP did.
+        assert!(!look_up().is_port_blocked());
+        shift(&look_up(), -seconds(DAY));
+        assert!(to().may_get_through());
+        to().did_not_answer();
+        to().answered();
+        assert!(to().may_get_through());
+        // Nor is it likely where it was slower.
+        assert!(to().note_slower());
+        assert!(!to().may_get_through());
+        assert!(look_up().going(Way::FromServer).may_get_through());
+    }
+
+    #[test]
+    fn a_near_server_is_remembered_for_a_day_or_until_it_is_far() {
+        let cache = crate::test_support::tempdir().unwrap();
+        let look_up = || Memory::for_test(cache.path(), "box");
+        look_up().note_near(false);
+        assert!(!look_up().was_near() && look_up().place.unwrap().read().is_none());
+        look_up().note_near(true);
+        assert!(look_up().was_near());
+        shift(&look_up(), -seconds(DAY));
+        assert!(!look_up().was_near());
+        look_up().note_near(true);
+        look_up().note_near(false);
+        assert!(!look_up().was_near() && look_up().place.unwrap().read().is_none());
     }
 
     #[test]

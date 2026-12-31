@@ -3,17 +3,14 @@
 mod authorization;
 mod window;
 pub(crate) use super::tuning::connection_room;
-use super::{checksum::Algorithm, client, source_version::SourceVersion, Options};
+use super::{checksum::Algorithm, client, multipart, source_version::SourceVersion, Options};
 use crate::descriptor_copy::batch::BYTES as SHORT;
 use crate::descriptor_copy::fd::{Descriptor, Source};
 use anyhow::{bail, Context, Result};
 pub(crate) use authorization::request as authorization_request;
 pub(crate) use authorization::Prepared;
 use aws_sdk_s3::{
-    operation::head_object::HeadObjectOutput,
-    primitives::ByteStream,
-    types::{CompletedMultipartUpload, CompletedPart},
-    Client,
+    operation::head_object::HeadObjectOutput, primitives::ByteStream, types::CompletedPart, Client,
 };
 use bytes::Bytes;
 use futures_util::{
@@ -60,6 +57,7 @@ impl Session {
         connections: usize,
         authorization: Option<Arc<super::authorization::Authorization>>,
     ) -> Result<Self> {
+        super::stall::watch(controls.quiet());
         let cancellation = Arc::new(super::cancel::Cancellation::default());
         let streams = streams.min(controls.s3_objects);
         options.short_of_memory = window::short_of_memory(streams);
@@ -883,12 +881,7 @@ async fn upload(
                                 algorithm.header(Algorithm::Sha256, checksum.as_deref()),
                             )
                             .set_content_md5(content_md5)
-                            .set_if_none_match(
-                                (plan.placement.existence == crate::cli::Existence::New
-                                    || plan.controls.report.only_new
-                                    || protects_existing(plan))
-                                .then(|| "*".into()),
-                            )
+                            .set_if_none_match(must_be_new(plan).then(|| "*".into()))
                             .body(body)
                             .customize()
                             .config_override(client::upload_config())
@@ -932,11 +925,12 @@ async fn upload(
     let id = if let Some(id) = upload_id.as_ref() {
         id.clone()
     } else {
+        let new = multipart::New::of(options, &plan.key, must_be_new(plan))?;
         let create = client
             .create_multipart_upload()
             .set_metadata(metadata.clone())
             .bucket(&options.bucket)
-            .key(&plan.key)
+            .key(&new.key)
             .set_checksum_algorithm(
                 algorithm
                     .is_sha256()
@@ -947,11 +941,7 @@ async fn upload(
             .await
             .map_err(|e| e.into_service_error())
             .context("create multipart upload")?;
-        let id = created
-            .upload_id()
-            .context("S3 omitted upload ID")?
-            .to_owned();
-        id
+        new.id(created.upload_id().context("S3 omitted upload ID")?)
     };
     *upload_id = Some(id.clone());
     let mut pending = FuturesUnordered::new();
@@ -1000,25 +990,14 @@ async fn upload(
     completed.sort_by_key(|p| p.0.part_number());
     crate::descriptor_copy::fd::await_commit(commit).await?;
     drop(slot);
-    let publish = client
-        .complete_multipart_upload()
-        .bucket(&options.bucket)
-        .key(&plan.key)
-        .upload_id(&id)
-        .set_if_none_match(
-            (plan.placement.existence == crate::cli::Existence::New
-                || plan.controls.report.only_new
-                || protects_existing(plan))
-            .then(|| "*".into()),
-        )
-        .multipart_upload(
-            CompletedMultipartUpload::builder()
-                .set_parts(Some(completed.iter().map(|p| p.0.clone()).collect()))
-                .build(),
-        )
-        .customize()
-        .config_override(client::long_response_timeouts())
-        .send();
+    let publish = multipart::complete(
+        client,
+        &options.bucket,
+        &plan.key,
+        &id,
+        completed.iter().map(|part| part.0.clone()).collect(),
+        must_be_new(plan),
+    );
     let published = plan.session.window.request(publish).await;
     if let Err(error) = published {
         if protects_existing(plan)
@@ -1046,6 +1025,12 @@ async fn upload(
     }
     *upload_id = None;
     Ok(())
+}
+
+fn must_be_new(plan: &Plan<'_>) -> bool {
+    plan.placement.existence == crate::cli::Existence::New
+        || plan.controls.report.only_new
+        || protects_existing(plan)
 }
 
 fn protects_existing(plan: &Plan<'_>) -> bool {
@@ -1157,6 +1142,7 @@ async fn accept_existing(
             }
             if let Some(error) = retry_error {
                 if attempt < plan.options.retries {
+                    drop(input);
                     request.back_off(super::retry::delay(attempt, false)).await;
                     attempt += 1;
                     continue;
@@ -1222,13 +1208,7 @@ fn metadata_update_flags(plan: &Plan<'_>) -> u8 {
 }
 
 fn metadata_copy_limit(plan: &Plan<'_>) -> u64 {
-    if plan.options.automatic_part_size {
-        super::metadata_copy::SINGLE_LIMIT
-    } else {
-        plan.options
-            .part_size
-            .min(super::metadata_copy::SINGLE_LIMIT)
-    }
+    super::metadata_copy::single_limit(&plan.options, plan.options.part_size)
 }
 
 fn metadata_update_fields(
@@ -1294,6 +1274,7 @@ async fn upload_part(
     algorithm: Algorithm,
 ) -> Result<(CompletedPart, Option<String>, u64)> {
     let controls = plan.controls;
+    let place = &multipart::Place::of(&plan.key, id);
     let length = data.len() as u64;
     plan.session.pace(length).await;
     let checksum = plan.session.checksum(algorithm, &data).await?;
@@ -1317,8 +1298,8 @@ async fn upload_part(
                     Ok(client
                         .upload_part()
                         .bucket(&plan.options.bucket)
-                        .key(&plan.key)
-                        .upload_id(id)
+                        .key(&*place.key)
+                        .upload_id(place.id)
                         .part_number(number)
                         .set_checksum_sha256(
                             algorithm.header(Algorithm::Sha256, checksum.as_deref()),
@@ -1721,6 +1702,7 @@ async fn read_part(
         if attempt == plan.options.retries {
             bail!("S3 range was interrupted or truncated");
         }
+        drop(response);
         request.back_off(super::retry::delay(attempt, false)).await;
     }
     unreachable!()

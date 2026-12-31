@@ -18,12 +18,14 @@ mod dns;
 mod dst;
 mod file_body;
 pub(crate) mod find;
+mod google;
 pub(crate) mod listing;
 mod local;
 mod lookups;
 pub(crate) mod map;
 mod metadata_copy;
 pub(crate) mod metadata_fields;
+mod multipart;
 pub(crate) mod outage;
 pub(crate) mod part_sum;
 pub(crate) mod prefix;
@@ -36,6 +38,8 @@ pub(crate) use report::CopyDisplay;
 mod retry;
 mod seen;
 mod source_version;
+mod stall;
+pub(crate) use stall::{stalled_line, stalled_ms};
 pub(crate) mod state;
 pub(crate) mod stream;
 mod transfer;
@@ -82,6 +86,7 @@ impl std::str::FromStr for Header {
                 | "range"
                 | "if-match"
                 | "if-none-match"
+                | "cf-copy-destination-if-none-match"
                 | "content-md5"
                 | "x-amz-content-sha256"
                 | "x-amz-date"
@@ -90,11 +95,33 @@ impl std::str::FromStr for Header {
             || matches!(name, "x-amz-metadata-directive" | "x-amz-tagging-directive")
             || name.starts_with("x-amz-checksum-")
             || name.starts_with("x-amz-meta-syq-")
+            // The same in the form of Google Cloud Storage.
+            || matches!(name, "x-goog-if-generation-match" | "x-goog-metadata-directive")
+            || name.starts_with("x-goog-copy-source")
+            || name.starts_with("x-goog-meta-syq-")
         {
             return Err(format!("header {name} is managed by syq"));
         }
         Ok(Self(name.to_owned(), value.to_owned()))
     }
+}
+
+fn endpoint_host(endpoint: &str) -> Option<String> {
+    // Tests can have their server pass for one of a certain service.
+    #[cfg(debug_assertions)]
+    if let Ok(known) = std::env::var("SYQ_TEST_S3_KNOWN_AS") {
+        if let Some(host) = known.strip_prefix(endpoint) {
+            return host.strip_prefix('=').map(str::to_owned);
+        }
+    }
+    let endpoint = url::Url::parse(endpoint).ok()?;
+    let host = endpoint.host_str()?;
+    Some(host.strip_suffix('.').unwrap_or(host).to_owned())
+}
+
+/// Whether `endpoint` is that of Cloudflare R2.
+fn is_cloudflare(endpoint: &str) -> bool {
+    endpoint_host(endpoint).is_some_and(|host| host.ends_with(".r2.cloudflarestorage.com"))
 }
 
 #[derive(clap::Args, Clone, Debug, Default)]
@@ -309,6 +336,8 @@ pub(crate) struct Options {
     pub credentials: Option<prefix::Credentials>,
     /// For a copy between two prefixes, the source's settings.
     pub source_service: Option<Box<prefix::Service>>,
+    /// Another machine signs the requests of this copy.
+    pub signed_elsewhere: bool,
     pub gateway: Option<Arc<Gateway>>,
     pub source_gateway: Option<Arc<Gateway>>,
     // Independent rates on the HTTP edges, whether a helper or this
@@ -338,6 +367,7 @@ impl Options {
             prefix: service.prefix,
             credentials: service.credentials,
             source_service: None,
+            signed_elsewhere: false,
             gateway: None,
             source_gateway: None,
             provider_rate: 0,
@@ -361,6 +391,7 @@ impl Options {
             prefix: service.prefix.clone(),
             credentials: service.credentials.clone(),
             source_service: None,
+            signed_elsewhere: false,
             gateway: self.source_gateway.clone(),
             source_gateway: None,
             provider_rate: self.source_rate,
@@ -424,9 +455,7 @@ impl Options {
     }
 
     fn endpoint_host(&self) -> Option<String> {
-        let endpoint = url::Url::parse(self.endpoint.as_deref()?).ok()?;
-        let host = endpoint.host_str()?;
-        Some(host.strip_suffix('.').unwrap_or(host).to_owned())
+        endpoint_host(self.endpoint.as_deref()?)
     }
 
     pub fn is_tigris(&self) -> bool {
@@ -442,6 +471,15 @@ impl Options {
     pub fn is_backblaze(&self) -> bool {
         self.endpoint_host()
             .is_some_and(|host| host.ends_with(".backblazeb2.com"))
+    }
+
+    pub fn is_google(&self) -> bool {
+        self.endpoint_host()
+            .is_some_and(|host| host.ends_with(".googleapis.com"))
+    }
+
+    pub fn is_cloudflare(&self) -> bool {
+        self.endpoint.as_deref().is_some_and(is_cloudflare)
     }
 
     pub fn headers_for<'a>(

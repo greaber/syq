@@ -166,9 +166,9 @@ file_digest() {
 }
 
 # assert_small_copy RESULTS DEBUG COUNT SOURCE_HOST SOURCE DESTINATION_HOST DESTINATION
-# A small copy run with SYQ_DEBUG=1 and --results settled successfully with
-# one file in its result's COUNT, took the one-turn path, and left the
-# destination with the source's bytes.
+# A small copy run with --stats and --results settled successfully with one
+# file in its result's COUNT, opened no data connection, and left the
+# destination with the source's bytes. DEBUG holds all of its output.
 assert_small_copy() {
     small_status=$(tail -n 1 "$1")
     case "$small_status" in
@@ -183,8 +183,8 @@ assert_small_copy() {
         *"\"$3\":1,"*|*"\"$3\":1}"*) ;;
         *) cat "$1" >&2; return 1 ;;
     esac
-    if ! grep -q 'small copy: published' "$2"; then
-        echo 'small copy did not use the one-turn path:' >&2
+    if ! grep -q 'connections: none' "$2"; then
+        echo 'small copy opened a data connection:' >&2
         cat "$2" >&2
         return 1
     fi
@@ -1710,15 +1710,15 @@ awk -F '\t' '
     END { exit !(file && directory) }
 ' /tmp/syq-completion-details-lines
 
-printf 'case: small native push to an ordinary SSH destination takes one turn\n'
+printf 'case: small native push to an ordinary SSH destination opens no data connection\n'
 small_source=/tmp/syq-real-ssh-small.bin
 small_debug=/tmp/syq-real-ssh-small.debug
 small_results=/tmp/syq-real-ssh-small.ndjson
 head -c 1024 /dev/urandom >"$small_source"
 ssh source 'rm -rf /tmp/syq-real-ssh/small-destination && install -d /tmp/syq-real-ssh/small-destination'
-SYQ_DEBUG=1 syq cp --no-progress --results "$small_results" \
+syq cp --no-progress --stats --results "$small_results" \
     "$small_source" --to source --into /tmp/syq-real-ssh/small-destination \
-    2>"$small_debug"
+    >"$small_debug" 2>&1
 assert_small_copy "$small_results" "$small_debug" files_transferred \
     - "$small_source" source /tmp/syq-real-ssh/small-destination/syq-real-ssh-small.bin
 
@@ -1746,15 +1746,16 @@ if [ "$small_timeout" -ne 0 ] || [ "$(cat "$small_exit")" != 0 ]; then
     exit 1
 fi
 
-printf 'case: existing small files skip TCP setup and SSH data sessions\n'
+printf 'case: existing small files open no SSH data session\n'
 for small_case in unchanged updated; do
     small_results="/tmp/syq-real-ssh-small-$small_case.ndjson"
     if [ "$small_case" = updated ]; then
         printf 'changed payload\n' >>"$small_source"
     fi
-    if ! SYQ_DEBUG=1 syq cp --if-exists=update --no-progress --results "$small_results" \
+    if ! SYQ_DEBUG=1 syq cp --if-exists=update --no-progress --stats \
+        --results "$small_results" \
         "$small_source" --to source --into /tmp/syq-real-ssh/small-destination \
-        2>"$small_debug"; then
+        >"$small_debug" 2>&1; then
         cat "$small_debug" >&2
         exit 1
     fi
@@ -1764,8 +1765,7 @@ for small_case in unchanged updated; do
     fi
     assert_small_copy "$small_results" "$small_debug" "$small_count" \
         - "$small_source" source /tmp/syq-real-ssh/small-destination/syq-real-ssh-small.bin
-    if grep -q 'TCP route probes started' "$small_debug" ||
-        ! grep -q 'OpenSSH_' "$small_debug"; then
+    if ! grep -q 'OpenSSH_' "$small_debug"; then
         cat "$small_debug" >&2
         exit 1
     fi
@@ -1882,9 +1882,9 @@ if syq cp --from source --srcs-in /tmp/syq-path-udp-in --to destination --into /
 fi
 ssh destination 'test ! -s /tmp/syq-path-udp-refused/subdir/chunks.bin'
 
-printf 'case: small server-to-server copy to a restricted destination takes one turn\n'
+printf 'case: small server-to-server copy to a restricted destination opens no data connection\n'
 continue_after_receiving
-# A restricted receiver serves the one-turn path too: a new file, an
+# A restricted receiver takes small files that way too: a new file, an
 # unchanged one and an updated one, with the receiver's results.
 restricted_small=/tmp/syq-real-ssh/restricted-small-destination
 restricted_small_source=/tmp/syq-real-ssh/restricted-small.bin
@@ -1899,9 +1899,10 @@ for small_case in new unchanged updated; do
         # shellcheck disable=SC2029
         ssh source "printf 'changed payload\\n' >>$restricted_small_source"
     fi
-    if ! SYQ_DEBUG=1 syq cp --if-exists=update --no-progress --results "$small_results" \
+    if ! SYQ_DEBUG=1 syq cp --if-exists=update --no-progress --stats \
+        --results "$small_results" \
         --from source "$restricted_small_source" --to destination --into "$restricted_small" \
-        2>"$small_debug"; then
+        >"$small_debug" 2>&1; then
         cat "$small_debug" >&2
         exit 1
     fi
@@ -1912,23 +1913,23 @@ for small_case in new unchanged updated; do
     assert_small_copy "$small_results" "$small_debug" "$small_count" \
         source "$restricted_small_source" destination "$restricted_small/restricted-small.bin"
     if ! grep -q 'syq-receiver\|restricted' "$small_debug"; then
-        echo 'small copy to a restricted destination did not use the one-turn path:' >&2
+        echo 'small copy did not go to a restricted destination:' >&2
         cat "$small_debug" >&2
         exit 1
     fi
 done
 
-printf 'case: a capped small copy to a restricted destination takes one turn within the cap\n'
+printf 'case: a capped small copy to a restricted destination opens no data connection\n'
 continue_after_receiving
-# The sender paces the one-turn payload: 256 KiB at 320 KiB/s takes 0.8 s.
-# The shortcut takes payloads of up to a second at the cap.
+# The sender paces what goes over the control connection, which is no more than
+# goes in a second at the cap: 256 KiB at 320 KiB/s takes 0.8 s.
 restricted_capped=/tmp/syq-real-ssh/restricted-small-capped.bin
 small_results=/tmp/syq-real-ssh-restricted-small-capped.ndjson
 # shellcheck disable=SC2029
 ssh source "head -c 262144 /dev/urandom >$restricted_capped"
-if ! SYQ_DEBUG=1 syq cp --no-progress --no-compress --resource-limits bandwidth=320K \
+if ! syq cp --no-progress --stats --no-compress --resource-limits bandwidth=320K \
     --results "$small_results" --from source "$restricted_capped" \
-    --to destination --into "$restricted_small" 2>"$small_debug"; then
+    --to destination --into "$restricted_small" >"$small_debug" 2>&1; then
     cat "$small_debug" >&2
     exit 1
 fi

@@ -1495,7 +1495,7 @@ async fn read_body<F: std::future::Future>(
     loop {
         let remaining = client::BODY_IDLE_TIMEOUT.saturating_sub(started.elapsed());
         if remaining.is_zero() {
-            return Err(client::BodyStalled.into());
+            return Err(client::body_stalled().into());
         }
         let tick = remaining.min(Duration::from_secs(1));
         match tokio::time::timeout(tick, &mut read).await {
@@ -1506,7 +1506,7 @@ async fn read_body<F: std::future::Future>(
             Err(_) => {
                 let elapsed = started.elapsed();
                 anyhow::ensure!(!recover(*waited + elapsed), SlowRead);
-                anyhow::ensure!(elapsed < client::BODY_IDLE_TIMEOUT, client::BodyStalled);
+                anyhow::ensure!(elapsed < client::BODY_IDLE_TIMEOUT, client::body_stalled());
             }
         }
     }

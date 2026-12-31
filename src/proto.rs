@@ -1736,8 +1736,6 @@ pub(crate) enum WireRequest<Data> {
     /// ends, and the final frame follows once requests in flight settle.
     FinishDestinationResults,
     Shutdown,
-    /// Supply only payloads requested by PrepareSmallFiles on this session.
-    CopySmallFiles(Vec<SmallCopyPayload>),
     /// Experimental source-only stream. Start replies Ok, then emits Block
     /// frames (or one error). StopReadStream is required even at the end of the
     /// interval; ReadStreamDone fences every frame belonging to this stream.
@@ -1819,10 +1817,6 @@ pub(crate) enum WireRequest<Data> {
     NativeMap(crate::native_map::Options),
     /// List entries for `syq find` and `syq ls`.
     NativeFind(crate::native_find::Options),
-    /// Configure and select a bounded small push. A sender reads payloads only
-    /// once it hears which are needed, unless they are small enough to come
-    /// with the offer, which then publishes them.
-    PrepareSmallFiles(SmallCopyRequest),
     /// Stage a private basis without reading source data or hashing the whole file.
     StageBasis {
         path: PathBytes,
@@ -2218,121 +2212,6 @@ impl ReadStreamRequest {
     }
 }
 
-/// Bounds for small pushes. The receiver enforces them independently
-/// of the coordinator's eligibility check.
-pub(crate) const SMALL_COPY_MAX_FILES: usize = 64;
-pub(crate) const SMALL_COPY_MAX_FILE_BYTES: u64 = 1 << 20;
-pub(crate) const SMALL_COPY_MAX_TOTAL_BYTES: u64 = 4 << 20;
-
-/// Fresh invocation identity and optional exact destination leaf for a small push.
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub(crate) struct SmallCopyIdentity {
-    pub copy_id: CopyId,
-    pub dst_leaf: Option<PathBytes>,
-}
-
-/// One file of a small push. `path` is spelled as the ordinary engine would
-/// send it: beneath the request prefix, one component below the selected
-/// directory.
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub(crate) struct SmallCopyFile {
-    #[serde(with = "crate::wire_budget::budgeted_bytes")]
-    pub path: PathBytes,
-    /// Original source facts and expression path, before publication modes.
-    pub expression_source: Option<(crate::expression::File<'static>, PathBytes)>,
-    pub size: u64,
-    pub meta: Meta,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub(crate) struct SmallCopyPayload {
-    pub index: u32,
-    #[serde(with = "serde_bytes")]
-    pub data: Vec<u8>,
-    pub hash: ContentDigest,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub(crate) struct SmallCopyRequest {
-    /// Reuse matching destination blocks of this size. Existing files that
-    /// need multiple blocks decline before payloads or session setup; new
-    /// files and quick-check matches can still use the shortcut.
-    pub reuse_block_size: Option<u64>,
-    pub if_exists: crate::cli::IfExists,
-    pub matching_flags: u8,
-    pub hash_policy: crate::hashing::HashPolicy,
-    /// Update expression and coordinator's fixed invocation time.
-    pub copy_if: Option<(String, i128)>,
-    /// The operator directory: the `--into` directory, or the parent of an
-    /// `--as` leaf.
-    pub directory: PathBytes,
-    /// Create the directory with this mode if it is missing. Otherwise the
-    /// offer fails then.
-    pub create_directory: Option<u32>,
-    pub symlink_policy: OperatorSymlinkPolicy,
-    /// What `AnchorDestination` would register as the request prefix.
-    pub request_prefix: PathBytes,
-    pub identity: SmallCopyIdentity,
-    /// Publication metadata flags, as for `SmallPut`.
-    pub flags: u8,
-    pub files: Vec<SmallCopyFile>,
-    /// The contents of every file, when there are so few bytes that waiting
-    /// to hear which are needed would take longer than sending them all. The
-    /// receiver drops the ones it does not need and answers as to
-    /// `CopySmallFiles`. Otherwise empty.
-    pub payloads: Vec<SmallCopyPayload>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub(crate) enum SmallCopyOutcome {
-    /// Every file was attempted; one result per file in request order.
-    Published(Vec<SmallCopyFileResult>),
-    /// At least one target is not a regular file. Nothing was written and the
-    /// session holds no selection or root, so the ordinary engine can
-    /// continue on this connection.
-    UnsupportedTarget,
-    /// The fresh-destination capacity preflight would refuse this copy.
-    /// Nothing was written and the session is untouched; the engine repeats
-    /// the preflight and reports the shortage itself.
-    CapacityShort,
-    /// The offer or its staging failed before any final file was published. Sidecars may
-    /// remain for resume, and the session now holds the destination root,
-    /// so the engine needs a fresh control session to continue.
-    StagingFailed(WireError),
-    /// A selected existing file needs multi-block reuse. No payload was
-    /// requested, nothing was written, and the control session can continue
-    /// through the ordinary engine.
-    NeedsBlockReuse,
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SmallCopyDisposition {
-    Copied,
-    /// Size/mtime matched at planning time; no later source recheck.
-    QuickChecked,
-    /// Content was read and matched; the source must still be rechecked.
-    ContentMatched,
-    /// The destination condition rejected this entry without updating it.
-    Excluded,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SmallCopyFileResult {
-    pub disposition: SmallCopyDisposition,
-    pub error: Option<WireError>,
-    /// An attempted metadata repair on a kept file. On failure the
-    /// receiver lists the attempt and the outcome is empty.
-    pub repair: Option<MetadataOutcome>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub(crate) struct SmallCopyResponse {
-    pub anchor: DirectoryAnchor,
-    /// Whether the directory was missing and is now created.
-    pub created: bool,
-    pub outcome: SmallCopyOutcome,
-}
-
 fn plan_batch_size_hint(directories: &[PathBytes], others: &[PathBytes]) -> usize {
     directories
         .iter()
@@ -2438,8 +2317,6 @@ impl Request {
                 | Request::CreateOperatorDirectory { .. }
                 | Request::AnchorDestination { .. }
                 | Request::PrepareDestination { .. }
-                | Request::PrepareSmallFiles(_)
-                | Request::CopySmallFiles(_)
                 | Request::PruneLookup { .. }
                 | Request::JudgeNames { .. }
                 | Request::DestinationResults { .. }
@@ -2593,10 +2470,6 @@ pub(crate) enum WireResponse<Data> {
     CopiedLocal {
         earlier_partials: bool,
     },
-    SmallFilesCopied(SmallCopyResponse),
-    /// The offer's directory was created and then lost. The copy ends, rather
-    /// than going on in another way with what has taken its name.
-    SmallCopyRefused(WireError),
     /// Parallel entries and endpoint-formatted, terminal-safe metadata columns.
     DetailedDirectoryEntries {
         entries: Vec<CompletionEntry>,
@@ -2646,14 +2519,6 @@ pub(crate) enum WireResponse<Data> {
     TreeRows(Vec<crate::diff::Row>),
     /// Digests of the files that `TreeWants` asked for, in the same order.
     TreeDigests(Vec<ContentDigest>),
-    /// One bit per offered file; true requests its payload (including empty files).
-    SmallFilesPrepared {
-        needed: Vec<bool>,
-        /// The directory that now takes the files.
-        anchor: DirectoryAnchor,
-        /// Whether the directory was missing and is now created.
-        created: bool,
-    },
     BasisStaged {
         compare_final: bool,
     },
@@ -3300,7 +3165,7 @@ pub(crate) trait SizeHint {
     fn frame_limit(&self) -> usize;
     /// Two passes are cheap for a block's byte slice, but substantially more
     /// expensive for metadata encoded one field/byte at a time. Measurements
-    /// of CopySmallFiles, PutSmallBatch, and SmallBlocks found mixed results:
+    /// of PutSmallBatch and SmallBlocks found mixed results:
     /// larger payloads can benefit, but tiny-file and path-heavy batches slow
     /// down. Keep those variants buffered rather than opting in whole batches.
     fn direct_payload(&self) -> bool {
@@ -3357,7 +3222,6 @@ impl SizeHint for Request {
             | Request::PutSmallBatch(_)
             | Request::PatchSmallBatch(_)
             | Request::PatchData { .. }
-            | Request::CopySmallFiles(_)
             | Request::SeedBasis { .. } => MAX_FRAME,
             _ => MAX_METADATA_FRAME,
         }
@@ -3762,6 +3626,8 @@ pub(crate) struct FrameWriter<W: Write> {
     compression: crate::compression::Compressor,
     /// The peer has heard that it is far away.
     told_far: bool,
+    /// Messages wait in the buffer until `release`.
+    holds: bool,
 }
 
 impl<W: Write> FrameWriter<W> {
@@ -3784,6 +3650,32 @@ impl<W: Write> FrameWriter<W> {
             admission,
             compression: crate::compression::Compressor::new(),
             told_far: false,
+            holds: false,
+        }
+    }
+
+    /// Send the next messages together, once `release` asks for that.
+    pub(crate) fn hold(&mut self) {
+        self.holds = true;
+    }
+
+    pub(crate) fn holds(&self) -> bool {
+        self.holds
+    }
+
+    /// Returns whether there may have been any.
+    pub(crate) fn release(&mut self) -> io::Result<bool> {
+        let held = std::mem::take(&mut self.holds);
+        if held {
+            self.w.flush()?;
+        }
+        Ok(held)
+    }
+
+    fn end_message(&mut self) -> io::Result<()> {
+        match self.holds {
+            true => Ok(()),
+            false => self.w.flush(),
         }
     }
 
@@ -3814,6 +3706,7 @@ impl<W: Write> FrameWriter<W> {
             admission: Vec::new(),
             compression: crate::compression::Compressor::new(),
             told_far: false,
+            holds: false,
         }
     }
 
@@ -3885,7 +3778,7 @@ impl<W: Write> FrameWriter<W> {
                     io::Error::new(io::ErrorKind::InvalidData, serialization_error)
                 })
             })?;
-            return self.w.flush();
+            return self.end_message();
         }
         self.compression.set_content(msg.content());
         let payload = Self::serialize(msg)?;
@@ -3977,7 +3870,7 @@ impl<W: Write> FrameWriter<W> {
             drop(payload);
             self.w.write_all(self.compression.output(len))?;
         }
-        self.w.flush()?;
+        self.end_message()?;
         let before = self.compression.name();
         if let Some(start) = start {
             self.compression.observe_write(len + 5, start.elapsed());

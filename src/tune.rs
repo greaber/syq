@@ -206,7 +206,9 @@ mod integration_tests {
         let db = Connection::open(path).unwrap();
         let first = db
             .query_row(
-                "SELECT workers,usable FROM measurements ORDER BY sequence LIMIT 1",
+                "SELECT json_extract(data,'$.data.active'),json_extract(data,'$.data.usable')
+                 FROM events WHERE json_extract(data,'$.kind')='observation'
+                 ORDER BY sequence LIMIT 1",
                 [],
                 |row| Ok((row.get::<_, u32>(0)?, row.get::<_, bool>(1)?)),
             )
@@ -679,10 +681,8 @@ mod integration_tests {
                 .find(|e| e["kind"] == "learning_context")
                 .unwrap();
             assert_eq!(context["data"]["consistent"], false);
-            let eligible: i64 = db
-                .query_row("SELECT eligible FROM runs WHERE id=1", [], |r| r.get(0))
-                .unwrap();
-            assert_eq!(eligible, 0);
+            let run = history::read_run(&db, 1).unwrap();
+            assert_eq!(run["recommendation_eligible"], false);
         }
     }
 

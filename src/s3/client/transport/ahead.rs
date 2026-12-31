@@ -130,10 +130,14 @@ struct Together {
     round: Duration,
 }
 struct Seen {
-    /// The places of those that have been started, in that order, with the time. And when
-    /// each was there.
+    /// The places of those that have been started and have not failed, in that order, with
+    /// the time. And when each was there.
     started: Vec<(usize, Instant)>,
     there: Vec<Option<Instant>>,
+    /// Which will never be there, as when there are not enough local ports. The others
+    /// tell how fast the path is without them. And how many others there are.
+    failed: Vec<bool>,
+    left: usize,
     /// Whether the path is so fast that all may go on, once that is known, and how much
     /// later each was there than the one before.
     fast: Option<bool>,
@@ -155,6 +159,8 @@ impl Together {
         let seen = Seen {
             started: Vec::with_capacity(connections),
             there: vec![None; connections],
+            failed: vec![false; connections],
+            left: connections,
             fast: None,
             each: Duration::ZERO,
             spaced: false,
@@ -170,18 +176,30 @@ impl Together {
             round,
         })
     }
-    /// The one at `place` is there. That may show how fast the path is.
+    /// The one at `place` is there.
     fn comes(&self, place: usize) {
         let seen = &mut *self.seen.lock().unwrap();
         seen.there[place] = Some(Instant::now());
-        if seen.fast.is_some() || seen.started.len() < seen.there.len() {
+        self.judge(seen);
+    }
+    /// The one at `place` has failed.
+    fn fails(&self, place: usize) {
+        let seen = &mut *self.seen.lock().unwrap();
+        if seen.there[place].is_none() {
+            seen.failed[place] = true;
+            seen.left -= 1;
+            seen.started.retain(|(started, _)| *started != place);
+            self.judge(seen);
+        }
+    }
+    /// Those that are there may show how fast the path is. The others wait meanwhile to note
+    /// when they are there, so more work here would make the path look slower.
+    fn judge(&self, seen: &mut Seen) {
+        if seen.fast.is_some() || seen.started.len() < seen.left {
             return;
         }
-        let times: Vec<_> = seen
-            .started
-            .iter()
-            .map(|(place, _)| seen.there[*place])
-            .collect();
+        let started = seen.started.iter();
+        let times: Vec<_> = started.map(|(place, _)| seen.there[*place]).collect();
         let Some(each) = spread(&times) else {
             return;
         };
@@ -205,12 +223,18 @@ impl fmt::Debug for Turn {
     }
 }
 impl Turn {
-    /// Offer HTTP/2 on the last half so that the first uploads can
+    /// Offer HTTP/2 on half of them so that the first uploads can
     /// share several connections while TCP is starting up. Keep the
-    /// first half and at least the first few for HTTP/1.1.
+    /// other half and at least the first few for HTTP/1.1. If there are
+    /// only ports for the first ones, some of these must share too. So
+    /// spread those that do evenly behind the first few.
     pub(super) fn shares(&self) -> bool {
         let n = self.0.go.len();
-        self.0.go_on.share && self.1 >= FEW.max(n - n / 2)
+        let Some(place) = self.1.checked_sub(FEW).filter(|_| self.0.go_on.share) else {
+            return false;
+        };
+        let share = |places: usize| places * (n / 2).min(n - FEW) / (n - FEW);
+        share(place + 1) > share(place)
     }
 
     /// Only offer HTTP/2 when the whole group is going on to TLS. On a
@@ -382,16 +406,21 @@ impl Ahead {
             .filter(|together| together.go.len() >= FEW && state.to.as_ref().is_some_and(tls))?;
         Some(together.round)
     }
-    /// What each of those takes, once most of them were there.
+    /// What each of those takes, once most of them were there. It takes `FEW` that did not
+    /// fail, as the times of fewer say more about chance.
     pub fn cost(&self) -> Option<Cost> {
         let together = self.state.lock().unwrap().together.clone()?;
         let seen = together.seen.lock().unwrap();
         let fast = seen.fast?;
+        if seen.left < FEW {
+            return None;
+        }
         // On a slow path, the others wait for requests.
         let at_once = if fast {
-            seen.ready.len()
+            seen.left
         } else {
-            together.go_on.few
+            let few = seen.failed.iter().take(together.go_on.few);
+            few.filter(|failed| !**failed).count()
         };
         let ready = seen.went_on.iter().map(|place| seen.ready[*place]);
         let ready = ready.chain(std::iter::repeat(None)).take(at_once);
@@ -516,7 +545,7 @@ impl Ahead {
             let (opening, together) = (open(to.clone(), turn.clone()), together.clone());
             let since = Instant::now();
             let opening = tokio::spawn(async move {
-                let stream = opening.await?;
+                let stream = opening.await.inspect_err(|_| together.fails(place))?;
                 let ready = tokio::time::timeout_at(
                     since + CONNECT_TIMEOUT,
                     Box::pin(Ready::start(stream)),

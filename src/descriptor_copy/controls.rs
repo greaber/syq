@@ -59,6 +59,10 @@ pub(crate) struct Controls {
     quiet: bool,
 }
 impl Controls {
+    pub fn quiet(&self) -> bool {
+        self.quiet
+    }
+
     // A recorder opens a database on a background thread. Only start
     // one for a mapping entry if it really needs range workers.
     pub(super) fn record_ranges(args: &Args, progress: &Progress, request_size: usize) {
@@ -215,6 +219,9 @@ impl Controls {
                 seconds,
                 bytes as f64 / seconds.max(f64::EPSILON)
             );
+        }
+        if let Some(line) = crate::s3::stalled_line().filter(|_| self.stats && !self.quiet) {
+            crate::output::diagnostic!("{line}");
         }
     }
 }

@@ -316,9 +316,6 @@ fn small_push_preserves_results_with_closed_human_streams() {
                 .count(),
             1
         );
-        if !broken_stderr {
-            assert!(stderr_of(&output).contains("small copy: published"));
-        }
     }
 }
 

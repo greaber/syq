@@ -257,6 +257,42 @@ fn a_copy_uses_tcp_where_udp_does_not_get_through() {
     }
 }
 
+/// Where only TCP gets through, the login that a copy has brings more, as a new
+/// connection starts slowly. One over UDP does not.
+#[test]
+fn small_uploads_use_the_login_unless_udp_gets_through() {
+    for blocked in [false, true] {
+        let t = Tmp::new();
+        for (name, size) in [("large", 5 << 20), ("small", 100 << 10)] {
+            write(&t.path("src/file"), &prng(size, 1));
+            let mut command = command(&t, false);
+            if blocked {
+                command.env("SYQ_TEST_UDP_BLOCKED", "1");
+            }
+            let out = command
+                // The server seems to be far away.
+                .env("SYQ_TEST_SSH_SETUP_MS", "90")
+                .env("FAKE_SSH_CONNECTION", "127.0.0.1 50000 127.0.0.1 22")
+                .args(paths(&t, false))
+                .run()
+                .unwrap();
+            assert_output_ok(&out);
+            assert!(read(&t.path("dst/file")) == prng(size, 1));
+            let stats = String::from_utf8_lossy(&out.stdout);
+            let on_control = "connections: none (small files sent on the control connection)";
+            assert_eq!(
+                stats.contains(on_control),
+                blocked && name == "small",
+                "{blocked} {name}: {stats}"
+            );
+        }
+        let known = connection_memories(&t);
+        assert!(known
+            .iter()
+            .any(|(_, it)| it["udp_silent"].is_null() != blocked));
+    }
+}
+
 /// A copy that leaves UDP for TCP, or for SSH if TCP was answered too late for syq to
 /// count on it (`run_beside_tcp`).
 fn beside_tcp_or_ssh(t: &Tmp, pull: bool) -> Command {
@@ -736,6 +772,11 @@ fn a_copy_goes_another_way_where_udp_got_through_before() {
                 // It lets nothing in that the server has not asked for first.
                 command.env("SYQ_TEST_UDP_FIREWALL", "60000");
             }
+            if to == "second" {
+                // Its first connection opens before it hears of the firewall.
+                command.env("SYQ_TEST_UDP_ANSWER_UNHEARD", "1");
+                command.env("SYQ_DEBUG", "1");
+            }
             if !if blocked { over_tcp } else { before } {
                 command.env("SYQ_TEST_TCP_BLOCKED", "1");
             }
@@ -758,10 +799,7 @@ fn a_copy_goes_another_way_where_udp_got_through_before() {
 
         let log = copy("second", true);
         assert!(log.contains("used at once"), "{log}");
-        if facts()["udp_route"]["guarded"] == true {
-            // On a busy machine it may hear of the firewall before it sends anything.
-            return false;
-        }
+        assert!(log.contains("data connection via udp"), "{log}");
         let other = if over_tcp { "TCP" } else { "SSH" };
         let said = format!("sending file data over {other} from now on");
         assert_eq!(log.matches(&said).count(), 1, "{log}");
@@ -781,7 +819,6 @@ fn a_copy_goes_another_way_where_udp_got_through_before() {
             "{log}"
         );
         assert!(!log.contains("from now on"), "{log}");
-        true
     };
     // Whether TCP got through as well before, and now. A limited copy waits for each
     // connection to open.
@@ -792,7 +829,7 @@ fn a_copy_goes_another_way_where_udp_got_through_before() {
         (true, true, false, false),
         (false, false, true, false),
     ] {
-        repeat_until_it_happens(|| copies(pull, before, over_tcp, limited));
+        copies(pull, before, over_tcp, limited);
     }
 }
 

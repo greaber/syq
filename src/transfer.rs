@@ -274,10 +274,10 @@ enum DataRoute {
     Ssh,
     /// Nobody knows yet whether that port answers.
     Unknown,
-    /// Probably TCP, to a server that is nearer than `LONG_ROUND_TRIP`.
-    Near,
-    /// Probably UDP. Or TCP, where the user or the network rules that out.
-    Far,
+    /// Probably TCP. The server is near, or the user or the network rules out UDP.
+    Tcp,
+    /// Probably UDP.
+    Udp,
 }
 
 /// How much one worker copies over the control connection, instead of opening a
@@ -290,9 +290,8 @@ struct ControlLimits {
     /// How many of them can replace files. New small files would have had one worker
     /// anyway, but these several, which matters once each file waits for storage.
     replaced: usize,
-    /// How much file data, if all of it is new, and if some replaces files.
-    new_bytes: u64,
-    replacing_bytes: u64,
+    /// How much file data.
+    bytes: u64,
     /// How long to wait for the plan before other workers connect. Connecting takes
     /// longer than that, with the processes that a login starts. And even on a local
     /// network, planning takes some milliseconds.
@@ -300,6 +299,18 @@ struct ControlLimits {
 }
 
 impl ControlLimits {
+    /// Whether an upload of so many files with so many bytes to a server near by suits it,
+    /// even if it replaces all of them.
+    fn fit_near_by(opts: &Opts, (files, bytes): (usize, u64)) -> bool {
+        let limits = Self::new(opts, DataRoute::Tcp, Some(std::time::Duration::ZERO));
+        files <= limits.replaced && bytes <= limits.bytes
+    }
+
+    /// Whether an upload of so many files `in_all` does without workers on a network filesystem.
+    fn fit_on_network(opts: &Opts, in_all: (usize, u64)) -> bool {
+        in_all.0 <= 1 && Self::fit_near_by(opts, in_all)
+    }
+
     /// Measured with real `ssh` over emulated lines of 0.3 to 250 ms:
     ///
     /// - Over SSH, 16 MiB took from a quarter to two thirds less time than with several
@@ -307,36 +318,40 @@ impl ControlLimits {
     ///   way. Several workers read slow storage faster. So let no more files be compared
     ///   than could wait a millisecond each for as long as the logins would take.
     /// - Where a faster way may turn up, do not go as far.
-    /// - Over TCP to a near server, 2 MiB of new files and 512 KiB that replace others
-    ///   came sooner.
-    /// - Over UDP, 128 KiB sent took as many round trips this way, and 256 KiB one more.
-    ///   One worker receives new files this small in one batch, whose new stream only
+    /// - Over TCP, a new connection starts slowly, so 4 MiB came sooner over the login,
+    ///   and in half the time with 30 ms and more. So did 16 MiB. But where packets are
+    ///   lost, one connection alone can be many times slower than several.
+    /// - Over UDP, more than 16 KiB sent took one round trip less than this way. One
+    ///   worker receives new files this small in one batch, whose new stream only
     ///   delays them: 256 KiB came sooner over the login, and 512 KiB sometimes later.
     fn new(opts: &Opts, route: DataRoute, round_trip: Option<std::time::Duration>) -> Self {
-        let (new_bytes, replacing_bytes) = match (route, opts.src_remote) {
-            (DataRoute::Ssh, _) => (16 << 20, 16 << 20),
-            (DataRoute::Unknown, _) => (4 << 20, 4 << 20),
-            (DataRoute::Near, _) => (2 << 20, 512 << 10),
-            (DataRoute::Far, false) => (128 << 10, 32 << 10),
+        let bytes = match (route, opts.src_remote) {
+            (DataRoute::Ssh, _) => 16 << 20,
+            (DataRoute::Unknown | DataRoute::Tcp, _) => 4 << 20,
+            (DataRoute::Udp, false) => 16 << 10,
             // Copies with some options wait for the route unless they take less than
             // what three round trips bring over the login: UDP is faster then.
-            (DataRoute::Far, true) if waits_for_route(opts) => (48 << 10, 48 << 10),
-            (DataRoute::Far, true) => (256 << 10, 256 << 10),
+            (DataRoute::Udp, true) if waits_for_route(opts) => 48 << 10,
+            (DataRoute::Udp, true) => 256 << 10,
         };
+        let is_near = round_trip.is_some_and(|time| time < crate::conn::LONG_ROUND_TRIP);
         let round_trip = round_trip.unwrap_or_default();
         let (files, replaced, patience) = match route {
             DataRoute::Ssh | DataRoute::Unknown => {
                 let logins = 6 * round_trip.as_millis() as usize;
                 (2048, (64 + logins).min(2048), 100)
             }
-            DataRoute::Near => (512, 2 * tune::START_SSH, 10),
-            DataRoute::Far => (STARTUP_BATCH_FILES, 2 * tune::START_SSH, 10),
+            DataRoute::Tcp => {
+                let millis = round_trip.as_millis() as usize;
+                let replaced = (2 * tune::START_SSH + 10 * millis).min(64 + 3 * millis);
+                (if is_near { 512 } else { 2048 }, replaced.min(2048), 10)
+            }
+            DataRoute::Udp => (STARTUP_BATCH_FILES, 2 * tune::START_SSH, 10),
         };
         Self {
             files,
             replaced,
-            new_bytes,
-            replacing_bytes,
+            bytes,
             patience: 2 * round_trip + std::time::Duration::from_millis(patience),
         }
     }
@@ -344,16 +359,23 @@ impl ControlLimits {
     /// Under a bandwidth limit, no more than goes in about a second. A copy cannot do
     /// without this connection, but it can replace those of its workers.
     fn within(mut self, rate: u64) -> Self {
-        self.new_bytes = self.new_bytes.min(rate);
-        self.replacing_bytes = self.replacing_bytes.min(rate);
+        self.bytes = self.bytes.min(rate);
         self
     }
 
-    fn bytes(&self, replaces: bool) -> u64 {
-        match replaces {
-            true => self.replacing_bytes,
-            false => self.new_bytes,
-        }
+    /// On a network filesystem, each file may take a while (`may_be_network`), which several
+    /// workers spend at once. A single one has nothing to gain from them (`fit_on_network`).
+    fn on_network(mut self) -> Self {
+        (self.files, self.replaced) = (1, 1);
+        self
+    }
+
+    /// Besides what the receiver has `done` already, which takes no more time.
+    fn besides(mut self, done: &ahead::Done) -> Self {
+        let (files, bytes) = done.size();
+        self.files += files;
+        self.bytes += bytes;
+        self
     }
 
     /// Whether that suits these jobs, each small enough for a batch (`batch_limit`).
@@ -362,19 +384,16 @@ impl ControlLimits {
         if jobs.len() > self.files {
             return false;
         }
-        let (mut replaced, mut bytes) = (0, jobs.planned_size().1);
+        let mut replaced = 0;
         for idx in 0..jobs.len() {
-            let size = jobs[idx].entry.size;
             if opts.done_ahead.has_job(&jobs[idx]) {
-                // What the receiver has already takes no more time.
-                bytes = bytes.saturating_sub(size);
-            } else if size > batch_limit {
+                continue;
+            } else if jobs[idx].entry.size > batch_limit {
                 return false;
-            } else {
-                replaced += usize::from(jobs.destination(idx).is_some());
             }
+            replaced += usize::from(jobs.destination(idx).is_some());
         }
-        replaced <= self.replaced && bytes <= self.bytes(replaced > 0)
+        replaced <= self.replaced && jobs.planned_size().1 <= self.bytes
     }
 }
 
@@ -1728,7 +1747,7 @@ fn open_control_connection(ep: &Endpoint, args: &Args) -> Result<Box<dyn Conn>> 
 }
 
 pub fn connect_ctl(ep: &Endpoint, args: &Args) -> Result<Box<dyn Conn>> {
-    configured_control(ep, args, Request::ConfigureHashing(args.hashing))
+    configured_control(ep, args, Request::ConfigureHashing(args.hashing), false)
 }
 
 fn transfer_hashing(ep: &Endpoint, args: &Args) -> Request {
@@ -1739,12 +1758,20 @@ fn transfer_hashing(ep: &Endpoint, args: &Args) -> Request {
     }
 }
 
-fn copy_control(ep: &Endpoint, args: &Args) -> Result<Box<dyn Conn>> {
-    configured_control(ep, args, transfer_hashing(ep, args))
+fn copy_control(ep: &Endpoint, args: &Args, holds: bool) -> Result<Box<dyn Conn>> {
+    configured_control(ep, args, transfer_hashing(ep, args), holds)
 }
 
-fn configured_control(ep: &Endpoint, args: &Args, hashing: Request) -> Result<Box<dyn Conn>> {
+fn configured_control(
+    ep: &Endpoint,
+    args: &Args,
+    hashing: Request,
+    holds: bool,
+) -> Result<Box<dyn Conn>> {
     let mut connection = open_control_connection(ep, args)?;
+    if holds {
+        connection.hold_requests();
+    }
     // Consume this acknowledgment (and any resource estimate) with the
     // next reply to save a round trip.
     connection.send_expecting_ok(hashing, "configure hashing")?;
@@ -1795,20 +1822,6 @@ fn configure_preservation(
         )?;
     }
     Ok(())
-}
-
-/// Who lists a small-copy file the receiver kept, when keeping it failed:
-/// a restricted receiver lists the metadata change it attempted
-/// (`SmallCopyFileResult::repair`), and the coordinator lists any other
-/// failure.
-fn kept_small_file_listing(
-    result: &crate::proto::SmallCopyFileResult,
-) -> crate::results::ReceiverListing {
-    if result.repair.is_some() {
-        crate::results::ReceiverListing::Listed
-    } else {
-        crate::results::ReceiverListing::Unlisted
-    }
 }
 
 fn configure_hashing(connection: &mut dyn Conn, policy: crate::hashing::HashPolicy) -> Result<()> {
@@ -1952,165 +1965,29 @@ fn file_mode(opts: &Opts, rel: &[u8], entry: &impl ScannedFile) -> u32 {
         & 0o7777
 }
 
-/// Outcome of the bounded small push attempted before the ordinary engine
-/// starts its destination preflight.
-enum SmallCopy {
-    /// The copy completed on the control connection and the run is settled.
-    Done(i32),
-    /// Not applicable, not fresh, or refused by the receiver. No file was
-    /// written and the control session is untouched, so the ordinary engine
-    /// continues on the same connections and reports any error itself.
-    Declined,
-    /// Preparation ran but nothing was published: reading the sources failed,
-    /// the requested files would take too long at the bandwidth cap, or the
-    /// payload or its staging failed. An ordinary destination's session now
-    /// holds the destination root, so the engine continues on a fresh control
-    /// session; a restricted destination's preparation installed nothing, so
-    /// its copy continues on the same one. The engine reports any failure.
-    /// It must write into the same directory, whose device and inode this is.
-    Reconnect(Option<(u64, u64)>),
+fn connect_source(endpoint: &Endpoint, args: &Args, progress: &Progress) -> Result<Box<dyn Conn>> {
+    let setup = progress.clock.setup.begin();
+    let connection = copy_control(endpoint, args, false);
+    setup.exclude(real_remote_spec(endpoint).and_then(|s| s.diagnostics().helper_installation));
+    connection
 }
 
-struct SmallCopySources {
-    roots: Vec<RegisteredSourceRoot>,
-    entries: Option<Vec<Entry>>,
-    claim_workers: usize,
-}
-
-type SourceControl = (Box<dyn Conn>, Option<SmallCopySources>);
-
-pub(crate) struct PreparedSource {
-    endpoint: Endpoint,
-    control: Mutex<Option<Result<SourceControl>>>,
-}
-
-impl std::fmt::Debug for PreparedSource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PreparedSource").finish_non_exhaustive()
-    }
-}
-
-fn connect_source(
-    endpoint: &Endpoint,
-    args: &Args,
-    progress: Option<&Progress>,
-    sources: Option<&[Location]>,
-    source_shared_workers: usize,
-    copy_local_claim_workers: usize,
-    remote_source_handoff_workers: usize,
-) -> Result<SourceControl> {
-    let setup = progress.map(|p| p.clock.setup.begin());
-    let connection = copy_control(endpoint, args);
-    if let Some(setup) = setup {
-        setup.exclude(real_remote_spec(endpoint).and_then(|s| s.diagnostics().helper_installation));
-    }
-    let mut connection = connection?;
-    let sources = if let Some(sources) = sources {
-        let _planning = progress.map(|p| p.clock.planning.begin());
-        let claim_workers = admitted_clone_claim_workers(
-            sources.len(),
-            source_shared_workers,
-            copy_local_claim_workers,
-        );
-        let roots = register_source_roots(
-            &mut *connection,
-            sources,
-            args,
-            source_shared_workers,
-            claim_workers
-                .checked_add(remote_source_handoff_workers)
-                .context("source worker count overflow")?,
-        )?;
-        let mut entries = Vec::with_capacity(sources.len());
-        let entries =
-            stat_registered_sources(&mut *connection, sources, &roots, args, |_, entry| {
-                entries.push(entry?.context("source is missing")?);
-                Ok(())
-            })
-            .ok()
-            .map(|()| entries);
-        Some(SmallCopySources {
-            roots,
-            entries,
-            claim_workers,
-        })
-    } else {
-        None
-    };
-    Ok((connection, sources))
-}
-
-/// Reuse the normal small-copy source work while authorization opens SSH.
 /// Nothing consumes stdin or creates results before a possible exec handoff.
 pub(crate) fn connect_for_authorization(
-    args: &mut Args,
+    args: &Args,
     spec: &RemoteSpec,
     progress: Option<&Progress>,
 ) -> Result<crate::conn::RemoteConn> {
-    let connect = || {
-        let setup = progress.map(|p| p.clock.setup.begin());
-        let connection = spec.connect_for_authorization(args.compress);
-        let installation = spec.diagnostics().helper_installation;
-        if let Some(setup) = setup {
-            setup.exclude(installation);
-        }
-        if let (Some(progress), Some(installation)) = (progress, installation) {
-            progress.clock.helper_install.record(installation);
-        }
-        connection
-    };
-    let (dst, sources) = args
-        .native
-        .locations
-        .split_last()
-        .context("copy endpoints missing")?;
-    let sources = distinct_native_sources(sources);
-    let source_endpoint = endpoint(&sources[0], args)?;
-    if args.has_pending_ignore_inputs()
-        || !small_copy_eligible(
-            args,
-            &sources,
-            dst,
-            &source_endpoint,
-            &Endpoint::Remote(spec.clone()),
-        )
-    {
-        return connect();
+    let setup = progress.map(|p| p.clock.setup.begin());
+    let connection = spec.connect_for_authorization(args.compress);
+    let installation = spec.diagnostics().helper_installation;
+    if let Some(setup) = setup {
+        setup.exclude(installation);
     }
-    let shared_workers = if args.transfer.connections_default {
-        0
-    } else {
-        args.transfer.connections
-    };
-    let (connection, source) = std::thread::scope(|scope| {
-        let source = scope.spawn(|| {
-            // A local-to-remote copy needs neither foreign clone claims nor
-            // source descriptors handed to remote worker processes.
-            connect_source(
-                &source_endpoint,
-                args,
-                progress,
-                Some(&sources),
-                shared_workers,
-                0,
-                0,
-            )
-        });
-        let connection = connect();
-        let source = source
-            .join()
-            .map_err(|_| anyhow::anyhow!("connect thread panicked"))
-            .and_then(|source| source);
-        (connection, source)
-    });
-    let connection = connection?;
-    // Keep source errors for normal transfer preflight. A failed SSH attempt
-    // discards this work before selecting or execing a receiving helper.
-    args.route.prepared_source = Some(Arc::new(PreparedSource {
-        endpoint: source_endpoint,
-        control: Mutex::new(Some(source)),
-    }));
-    Ok(connection)
+    if let (Some(progress), Some(installation)) = (progress, installation) {
+        progress.clock.helper_install.record(installation);
+    }
+    connection
 }
 
 pub(crate) fn distinct_native_sources(sources: &[Location]) -> Vec<Location> {
@@ -2156,72 +2033,6 @@ fn admitted_clone_claim_workers(
     0
 }
 
-/// Whether a native push of local files to a remote directory may try the
-/// small copy over the control connection. Options absent from its bounded
-/// protocol stay with the ordinary engine.
-fn small_copy_eligible(
-    args: &Args,
-    srcs: &[Location],
-    dst: &Location,
-    src_ep: &Endpoint,
-    dst_ep: &Endpoint,
-) -> bool {
-    #[cfg(debug_assertions)]
-    if std::env::var_os("SYQ_TEST_DISABLE_SMALL_COPY").is_some() {
-        return false;
-    }
-    args.native.interface == Interface::NativeCp
-        && !args.transfer.tuning_options.unwrap_or_default().force_ranges()
-        && !args.transfer.tuning_options.unwrap_or_default().batch_override()
-        && matches!(args.native.placement, Placement::Into | Placement::As)
-        && args.native.target_existence == Existence::Any
-        && dst.is_remote()
-        && dst_ep.is_remote()
-        && !src_ep.is_remote()
-        && !srcs.iter().any(Location::is_remote)
-        && !args.dry_run
-        // The directory it writes into may need widening.
-        && args.widen_dirs != WidenDirs::All
-        && !args.inplace
-        && !args.acls
-        && !args.xattrs
-        && args.atimes == 0
-        && !args.crtimes
-        && !args.open_noatime
-        && !args.sparse
-        && !args.hardlinks
-        && !args.copy_policy.snapshots.enabled()
-        && !args.delete
-        && !args.update
-        && !args.checksum
-        && !args.hash_or_copy
-        && args.copy_policy.compare != crate::cli::CopyCompare::Size
-        && !args.ignore_existing
-        && !args.existing
-        && args.files_from.is_none()
-        && args.mapping.input.is_none()
-        && args.selection.ignore_lines.is_empty()
-        && args.max_size.is_none()
-        && args.min_size.is_none()
-        && !args.follows_native_destination_paths()
-        && !srcs.is_empty()
-        && srcs.len() <= SMALL_COPY_MAX_FILES
-        && srcs.iter().all(|source| !source.copies_contents())
-        && (args.native.placement == Placement::Into || srcs.len() == 1)
-        && clean_root(&dst.path) != b"~"
-}
-
-/// Under a bandwidth cap, a small copy whose requested files would take longer
-/// than this at the cap goes to the ordinary engine instead. The shortcut
-/// sends every file that fails the receiver's quick check, even an existing
-/// file whose contents already match, and shows no progress until it
-/// publishes. The ordinary engine compares such files before sending them and
-/// reports progress as it goes. What the shortcut saves is the engine's worker
-/// setup, a few round trips, which matters less as the payload's time at the
-/// cap grows. A second bounds what matching files with newer modification
-/// times can cost, and is how often `--results` records progress.
-const CAPPED_SMALL_COPY_SECONDS: u64 = 1;
-
 fn small_blocks(
     response: Response,
     counts: std::ops::RangeInclusive<usize>,
@@ -2229,772 +2040,6 @@ fn small_blocks(
     match ok(response, "read small batch")? {
         Response::SmallBlocks(blocks) if counts.contains(&blocks.len()) => Ok(blocks),
         other => bail!("unexpected response {other:?}"),
-    }
-}
-
-/// The most that an offered small copy sends with its files' contents. It
-/// fits in the ten packets that TCP sends before it waits for a first reply,
-/// so an offer whose files turn out not to be needed takes no more round trips.
-const OFFER_WITH_CONTENTS_BYTES: u64 = 13 << 10;
-
-/// About what the offer says of each file besides its path. The rest of the
-/// offer, besides its two paths, takes about twice that.
-const OFFERED_FILE_BYTES: u64 = 128;
-
-/// Offer source metadata during receiver configuration, then read and send
-/// only requested payloads, or offer very small files with their contents.
-/// The same control session retains the destination and publishes through the
-/// ordinary staged path, without data workers.
-#[allow(clippy::too_many_arguments)]
-fn attempt_small_copy(
-    args: &Args,
-    opts: &Opts,
-    srcs: &[Location],
-    dst: &Location,
-    src_ep: &Endpoint,
-    dst_ep: &Endpoint,
-    dst_ctl: &mut dyn Conn,
-    roots: &[RegisteredSourceRoot],
-    source_entries: Option<Vec<Entry>>,
-    pacing: Option<(
-        Arc<crate::bwlimit::transport::Budget>,
-        std::sync::Weak<Sched>,
-    )>,
-    progress: &Progress,
-    t0: std::time::Instant,
-) -> Result<SmallCopy> {
-    let mut planning = Some(progress.clock.planning.begin());
-    // A source named like a syq sidecar gets the engine's warning.
-    if srcs
-        .iter()
-        .any(|source| is_partial_name(OsStr::from_bytes(&source.basename())))
-    {
-        return Ok(SmallCopy::Declined);
-    }
-    let Some(source_entries) = source_entries else {
-        return Ok(SmallCopy::Declined);
-    };
-    let mut entries = Vec::with_capacity(srcs.len());
-    let mut selected_sources = Vec::new();
-    let mut skipped = Vec::new();
-    let mut selected_roots = Vec::new();
-    let mut total = 0u64;
-    for ((source, root), entry) in srcs.iter().zip(roots).zip(source_entries) {
-        if entry.kind != Kind::File
-            || validate_native_source_type(&source.path, source.selection, entry.kind).is_err()
-        {
-            return Ok(SmallCopy::Declined);
-        }
-        let source_file = crate::expression::file_from_entry(&entry);
-        let source_path = crate::expression::source_path(&source.path, b"");
-        let destination_path = if args.native.placement == Placement::As {
-            dst.basename()
-        } else {
-            source.basename()
-        };
-        let selected = opts.expressions.selects(&source_file, source_path)?;
-        if !selected
-            || opts.expressions.permits_known(
-                crate::expression::Facts::Complete(&source_file),
-                source_path,
-                crate::expression::Facts::Unread,
-                &destination_path,
-            )? == Some(false)
-        {
-            if opts.verbose > 0 {
-                let reason = if selected { "--copy-if" } else { "--where" };
-                skipped.push(format!(
-                    "skip {} ({reason})",
-                    display_plan_source(source, args)
-                ));
-            }
-            continue;
-        }
-        // The receiver decides whether an existing destination needs block
-        // reuse. New files can use this shortcut at any comparison block size.
-        if entry.size > SMALL_COPY_MAX_FILE_BYTES {
-            return Ok(SmallCopy::Declined);
-        }
-        selected_sources.push(source.clone());
-        selected_roots.push(root.clone());
-        total += entry.size;
-        if total > SMALL_COPY_MAX_TOTAL_BYTES {
-            return Ok(SmallCopy::Declined);
-        }
-        entries.push(entry);
-    }
-
-    // An empty selection still uses the planner's destination-placement rules.
-    if entries.is_empty() {
-        return Ok(SmallCopy::Declined);
-    }
-    let excluded = srcs.len() - selected_sources.len();
-    let srcs = selected_sources.as_slice();
-    let roots = selected_roots.as_slice();
-
-    // Destination spellings exactly as the planner produces them.
-    let operator_dst_root = clean_root(&dst.path);
-    let (directory, dst_leaf) = match args.native.placement {
-        Placement::Into => (operator_dst_root.clone(), None),
-        Placement::As => {
-            let Some(leaf) = operator_dst_root
-                .rsplit(|byte| *byte == b'/')
-                .next()
-                .filter(|component| !component.is_empty())
-            else {
-                return Ok(SmallCopy::Declined);
-            };
-            (parent_path(&operator_dst_root), Some(leaf.to_vec()))
-        }
-        Placement::Rsync => return Ok(SmallCopy::Declined),
-    };
-    let request_prefix = directory.clone();
-    let mut targets: Vec<(PathBytes, PathBytes, String)> = Vec::with_capacity(srcs.len());
-    for source in srcs {
-        let (dst_path, rel_bytes) = if args.native.placement == Placement::Into {
-            let name = source.basename();
-            (join(&operator_dst_root, &name), name)
-        } else {
-            (
-                join(
-                    &directory,
-                    dst_leaf.as_ref().expect("exact destination leaf"),
-                ),
-                Vec::new(),
-            )
-        };
-        if targets.iter().any(|(existing, _, _)| *existing == dst_path) {
-            return Ok(SmallCopy::Declined);
-        }
-        let rel = display(&source.basename());
-        targets.push((dst_path, rel_bytes, rel));
-    }
-
-    let exceeds_cap = |bytes: u64| {
-        pacing.as_ref().is_some_and(|(budget, _)| {
-            if args.route.file_paths.is_empty() && args.transfer.nice().is_some() {
-                // However long the answers took, it is not faster than it may begin.
-                budget.start_gently();
-            }
-            bytes > budget.rate().saturating_mul(CAPPED_SMALL_COPY_SECONDS)
-        })
-    };
-    // The engine creates a missing directory where it is sure to be needed:
-    // for a restricted receiver, for a setting that only it tries, and where
-    // the files, none of which can be there, would take too long at the cap.
-    let may_create_directory = args.receiver.restricted_grant.is_none()
-        && args.tcp_congestion.is_none()
-        && !exceeds_cap(total);
-
-    let flags = publication_metadata_flags(opts.flags);
-    let files = entries
-        .iter()
-        .zip(srcs)
-        .zip(&targets)
-        .map(|((entry, source), (dst_path, _, _))| {
-            let mut meta = entry.meta();
-            meta.mode = entry.mode & 0o7777;
-            SmallCopyFile {
-                path: dst_path.clone(),
-                size: entry.size,
-                expression_source: args.selection.copy_if.as_ref().map(|_| {
-                    (
-                        crate::expression::file_owned_entry(entry),
-                        crate::expression::source_path(&source.path, b"").to_vec(),
-                    )
-                }),
-                meta,
-            }
-        })
-        .collect();
-    let mut request = SmallCopyRequest {
-        reuse_block_size: opts
-            .transfer_strategy
-            .reuse_destination_blocks(opts.same_host)
-            .then_some(opts.block),
-        if_exists: args
-            .copy_policy
-            .if_exists
-            .unwrap_or(crate::cli::IfExists::Update),
-        matching_flags: opts.matching_flags,
-        hash_policy: opts.hash_policy,
-        copy_if: args
-            .selection
-            .copy_if
-            .clone()
-            .map(|text| (text, opts.expressions.now)),
-        directory,
-        create_directory: may_create_directory.then_some(NEW_DIRECTORY_MODE),
-        symlink_policy: opts.operator_symlink_policy,
-        request_prefix,
-        identity: SmallCopyIdentity {
-            copy_id: opts.copy_id,
-            dst_leaf,
-        },
-        flags,
-        files,
-        payloads: Vec::new(),
-    };
-    if debug() {
-        crate::output::diagnostic!(
-            "syq: small copy: offering {} files ({} bytes) at {:.2}s",
-            srcs.len(),
-            total,
-            t0.elapsed().as_secs_f64()
-        );
-    }
-    let native_actor = progress
-        .observations
-        .enabled
-        .load(Relaxed)
-        .then(|| progress.observations.workers.actor("worker"));
-    let _native_work = native_actor
-        .as_ref()
-        .map(|actor| actor.span(crate::transfer_observations::Stage::Work));
-    let mut copying = None;
-    let mut source_reader = None;
-    // When contents that went out with the offer began to be read.
-    let mut sent_since = None;
-    // The contents of the `wanted` files, read through the engine's
-    // source-worker path, or None if one is no longer as it was listed.
-    let read_payloads =
-        |reader: &mut dyn Conn, wanted: &[bool]| -> Result<Option<Vec<SmallCopyPayload>>> {
-            let reads: Vec<SmallRead> = srcs
-                .iter()
-                .zip(roots)
-                .zip(&entries)
-                .zip(wanted)
-                .filter(|(_, wanted)| **wanted)
-                .map(|(((source, root), entry), _)| SmallRead {
-                    path: source.path.clone(),
-                    source: Some(root.selection.clone()),
-                    attempt: 0,
-                    len: entry.size as u32,
-                })
-                .collect();
-            let mut blocks = if reads.is_empty() {
-                Vec::new()
-            } else {
-                let count = reads.len();
-                reader.send(Request::ReadSmallBatch(reads))?;
-                small_blocks(reader.recv()?, count..=count)?
-            }
-            .into_iter();
-            let mut payloads = Vec::new();
-            for (i, entry) in entries.iter().enumerate().filter(|(i, _)| wanted[*i]) {
-                let (data, hash) = match blocks.next() {
-                    Some(Ok(block))
-                        if block.data.len() as u64 == entry.size
-                            && !source_changed(entry, block.source.as_ref()) =>
-                    {
-                        (block.data, block.hash)
-                    }
-                    _ => return Ok(None),
-                };
-                payloads.push(SmallCopyPayload {
-                    index: i as u32,
-                    data,
-                    hash,
-                });
-            }
-            Ok(Some(payloads))
-        };
-    // Contents this small go out with the offer. A source that cannot be read
-    // now is offered alone, since the receiver may not need it, and so is one
-    // on what may be a network filesystem, where reading files that turn out
-    // to be unchanged can take longer than the round trip it saves. `--copy-if`
-    // and `--if-exists` can still refuse a file at the receiver, whose contents
-    // are then not to be sent. A restricted receiver and a bandwidth cap both
-    // settle first what is to be sent, and `--stats` observes the two ends in
-    // between.
-    let described: u64 = [&request.directory, &request.request_prefix]
-        .into_iter()
-        .chain(&request.identity.dst_leaf)
-        .chain(request.files.iter().map(|file| &file.path))
-        .map(|path| path.len() as u64 + OFFERED_FILE_BYTES)
-        .sum();
-    if total + described <= OFFER_WITH_CONTENTS_BYTES
-        && args.selection.copy_if.is_none()
-        && matches!(
-            args.copy_policy.if_exists,
-            None | Some(crate::cli::IfExists::Update)
-        )
-        && !roots
-            .iter()
-            .any(|root| may_be_network(root.filesystem.as_ref()))
-        && pacing.is_none()
-        && native_actor.is_none()
-        && args.receiver.restricted_grant.is_none()
-    {
-        let began = std::time::Instant::now();
-        let read = src_ep
-            .connect_with_sources(args.compress, roots.to_vec(), true, None)
-            .and_then(|mut reader| {
-                configure_hashing(&mut *reader, opts.hash_policy)?;
-                let payloads = read_payloads(&mut *reader, &vec![true; entries.len()])?;
-                Ok(payloads.map(|payloads| (reader, payloads)))
-            });
-        if let Ok(Some((reader, payloads))) = read {
-            #[cfg(debug_assertions)]
-            crate::fsops::record_test_event(
-                "SYQ_TEST_OFFERED_CONTENTS",
-                format_args!("{}", payloads.len()),
-            )?;
-            request.payloads = payloads;
-            source_reader = Some(reader);
-            sent_since = Some(began);
-        } else {
-            // One may have gone away. The engine looks again before it creates
-            // the directory.
-            request.create_directory = None;
-        }
-    }
-    // Preparation selects the destination directory on the receiver. After
-    // that, a rejected copy leaves the session changed, so it cannot decline.
-    let mut prepared = false;
-    // The engine may go on in the directory of the offer, which may also have
-    // created it.
-    let mut offered = None;
-    let mut note_directory = |anchor: &DirectoryAnchor, created: bool| {
-        offered = Some((anchor.dev, anchor.ino));
-        if created && args.native.placement == Placement::Into {
-            progress.container_created.store(true, Relaxed);
-        }
-    };
-    let sent = std::time::Instant::now();
-    let answer = dst_ctl.call(Request::PrepareSmallFiles(request))?;
-    // It includes looking at a few files, so a slow disk can make the server
-    // seem far. That only compresses this little more than necessary.
-    dst_ctl.set_round_trip(sent.elapsed());
-    let response = match answer {
-        Response::SmallFilesPrepared {
-            needed,
-            anchor,
-            created,
-        } => {
-            prepared = true;
-            note_directory(&anchor, created);
-            if needed.len() != entries.len() {
-                bail!("small copy returned a mismatched selection count");
-            }
-            // Count only the files the receiver asked for after its quick
-            // check; when every file passes, the copy has already finished in
-            // the first turn. This counts file bytes; the cap counts
-            // compressed ones.
-            let requested: u64 = entries
-                .iter()
-                .zip(&needed)
-                .filter(|(_, needed)| **needed)
-                .map(|(entry, _)| entry.size)
-                .sum();
-            if exceeds_cap(requested) {
-                if debug() {
-                    crate::output::diagnostic!(
-                        "syq: small copy: {requested} bytes would take over {CAPPED_SMALL_COPY_SECONDS} s at the bandwidth cap; using the ordinary engine on {}",
-                        fallback_connection(args)
-                    );
-                }
-                // No payload was sent; fall back as when reading the
-                // sources fails.
-                return Ok(SmallCopy::Reconnect(offered));
-            }
-            drop(planning.take());
-            let setup = progress.clock.setup.begin();
-            // Read through the engine's source-worker path.
-            let Ok(mut reader) =
-                src_ep.connect_with_sources(args.compress, roots.to_vec(), true, None)
-            else {
-                return Ok(SmallCopy::Reconnect(offered));
-            };
-            configure_hashing(&mut *reader, opts.hash_policy)?;
-            if let Some(actor) = &native_actor {
-                if reader
-                    .observe(&progress.observations, actor, true, 0)
-                    .is_err()
-                {
-                    return Ok(SmallCopy::Reconnect(offered));
-                }
-                if let Err(error) = dst_ctl.observe(&progress.observations, actor, false, 0) {
-                    // A restricted receiver's copy has one control connection.
-                    if args.receiver.restricted_grant.is_some() {
-                        return Err(error).context("observe the destination's control connection");
-                    }
-                    // Nothing has been copied yet. Reopen the control connection before
-                    // entering the ordinary transfer path; never use lost framing.
-                    return Ok(SmallCopy::Reconnect(offered));
-                }
-            }
-            drop(setup);
-            copying = needed.contains(&true).then(|| progress.copying_interval());
-            // Reconnect before falling back to the engine: preparation
-            // retained the receiver directory, but no payload was sent.
-            let Some(payloads) = read_payloads(&mut *reader, &needed)? else {
-                return Ok(SmallCopy::Reconnect(offered));
-            };
-            if debug() {
-                crate::output::diagnostic!(
-                    "syq: small copy: sending {} selected files ({} bytes)",
-                    payloads.len(),
-                    payloads
-                        .iter()
-                        .map(|payload| payload.data.len())
-                        .sum::<usize>()
-                );
-            }
-            source_reader = Some(reader);
-            // Only the payload is paced. Whatever this control connection
-            // carries after it goes unpaced, as before: a restricted
-            // destination's copy goes on over it if the payload fails, and
-            // still finishes its results once a failure cancels the copy.
-            let paced = pacing
-                .map(|(budget, scheduler)| {
-                    if args.route.file_paths.is_empty() && args.transfer.nice().is_some() {
-                        // Reading the files may have taken longer than that waits.
-                        budget.start_gently();
-                    }
-                    dst_ctl.pace_outgoing(budget, scheduler)
-                })
-                .transpose()?;
-            let response = dst_ctl.call(Request::CopySmallFiles(payloads));
-            if let Some(paced) = paced {
-                dst_ctl.end_outgoing_pacing(paced);
-            }
-            response?
-        }
-        other => other,
-    };
-    if let Response::SmallFilesCopied(response) = &response {
-        note_directory(&response.anchor, response.created);
-    }
-    let results = match response {
-        Response::SmallFilesCopied(SmallCopyResponse {
-            outcome: SmallCopyOutcome::Published(results),
-            ..
-        }) if results.len() == srcs.len() => results,
-        Response::SmallFilesCopied(SmallCopyResponse {
-            outcome: SmallCopyOutcome::UnsupportedTarget,
-            ..
-        }) if !prepared => {
-            if debug() {
-                crate::output::diagnostic!(
-                    "syq: small copy: a destination is not a regular file; using the ordinary engine"
-                );
-            }
-            return Ok(SmallCopy::Declined);
-        }
-        Response::SmallFilesCopied(SmallCopyResponse {
-            outcome: SmallCopyOutcome::NeedsBlockReuse,
-            ..
-        }) if !prepared => {
-            if debug() {
-                crate::output::diagnostic!(
-                    "syq: small copy: an existing file needs block reuse; using the ordinary engine"
-                );
-            }
-            return Ok(SmallCopy::Declined);
-        }
-        Response::SmallFilesCopied(SmallCopyResponse {
-            outcome: SmallCopyOutcome::CapacityShort,
-            ..
-        }) if !prepared => {
-            if debug() {
-                crate::output::diagnostic!(
-                    "syq: small copy: capacity preflight would refuse; using the ordinary engine"
-                );
-            }
-            return Ok(SmallCopy::Declined);
-        }
-        Response::SmallFilesCopied(SmallCopyResponse {
-            outcome: SmallCopyOutcome::StagingFailed(error),
-            ..
-        }) => {
-            // The engine's attempt is a retry of the one that ended here.
-            if let Some(began) = sent_since {
-                drop(progress.copying_interval_since(began));
-            }
-            if debug() {
-                crate::output::diagnostic!(
-                    "syq: small copy: staging failed ({}); using the ordinary engine on {}",
-                    error.message,
-                    fallback_connection(args)
-                );
-            }
-            return Ok(SmallCopy::Reconnect(offered));
-        }
-        Response::SmallFilesCopied(_) => bail!("small copy returned a mismatched result count"),
-        // The receiver rejected the payloads, for example after a payload
-        // check failed. Nothing was written, but the directory stays selected;
-        // the ordinary engine copies these files again on a new session.
-        Response::Err(_) | Response::EndpointError(_) if prepared => {
-            if debug() {
-                let message = match &response {
-                    Response::Err(error) => error.clone(),
-                    Response::EndpointError(error) => error.message.clone(),
-                    _ => unreachable!(),
-                };
-                crate::output::diagnostic!(
-                    "syq: small copy failed ({message}); using the ordinary engine on {}",
-                    fallback_connection(args)
-                );
-            }
-            return Ok(SmallCopy::Reconnect(offered));
-        }
-        // The receiver could not select the directory; the engine's own
-        // preflight reproduces and reports that condition.
-        Response::Err(error) => {
-            if debug() {
-                crate::output::diagnostic!("syq: small copy declined: {error}");
-            }
-            return Ok(SmallCopy::Declined);
-        }
-        Response::SmallCopyRefused(error) => {
-            return Err(endpoint_error(error).context("create destination directory"));
-        }
-        Response::EndpointError(error) => {
-            if debug() {
-                crate::output::diagnostic!("syq: small copy declined: {}", error.message);
-            }
-            return Ok(SmallCopy::Declined);
-        }
-        other => bail!("unexpected response {other:?}"),
-    };
-    // Whether that was file work as well as planning shows only now.
-    let any_needed = results.iter().any(|result| {
-        !matches!(
-            result.disposition,
-            SmallCopyDisposition::QuickChecked | SmallCopyDisposition::Excluded
-        )
-    });
-    if let Some(began) = sent_since.filter(|_| any_needed) {
-        drop(planning.take());
-        copying = Some(progress.copying_interval_since(began));
-    }
-    if debug() {
-        crate::output::diagnostic!(
-            "syq: small copy: published at {:.2}s",
-            t0.elapsed().as_secs_f64()
-        );
-    }
-    progress.files_excluded.fetch_add(excluded as u64, Relaxed);
-    progress.filtered.fetch_add(excluded as u64, Relaxed);
-    progress
-        .scanned
-        .fetch_add((srcs.len() + excluded) as u64, Relaxed);
-    announce_detached_ready()?;
-    print_small_copy_diagnostics(args, dst_ep);
-    for line in skipped {
-        progress.println(&line);
-    }
-
-    // Payload sources were rechecked before sending. Quick checks keep the
-    // planning-time snapshot, including metadata-only repairs.
-    for (((entry, (target, rel_bytes, rel)), result), source) in
-        entries.iter().zip(&targets).zip(results).zip(srcs)
-    {
-        if result.disposition == SmallCopyDisposition::Excluded {
-            progress.files_excluded.fetch_add(1, Relaxed);
-            progress.filtered.fetch_add(1, Relaxed);
-            if opts.verbose > 0 {
-                progress.println(&format!(
-                    "skip {} (--copy-if)",
-                    display_plan_target(dst, target, args)
-                ));
-            }
-            continue;
-        }
-        if matches!(
-            result.disposition,
-            SmallCopyDisposition::QuickChecked | SmallCopyDisposition::ContentMatched
-        ) {
-            progress.files_unchanged.fetch_add(1, Relaxed);
-            progress.bytes_unchanged.fetch_add(entry.size, Relaxed);
-            progress.add_unchanged_file_bytes(entry.size);
-            if result.disposition == SmallCopyDisposition::ContentMatched {
-                progress.hash_matches.fetch_add(1, Relaxed);
-            }
-            let listing = kept_small_file_listing(&result);
-            if let Some(error) = result.error {
-                crate::open_files::explain_wire(&error);
-                let error = endpoint_error(error);
-                progress.entry_error_classified(
-                    &format!("syq: {error}"),
-                    Some("io"),
-                    os_kind_of(&error),
-                    Some((rel_bytes, listing)),
-                );
-            } else if let Some(outcome) = result.repair.filter(|r| *r != MetadataOutcome::default())
-            {
-                MetadataReport::confirmed(outcome, false)
-                    .settled(opts, progress, || display_plan_target(dst, target, args));
-            } else if opts.verbose > 0 {
-                let reason = if result.disposition == SmallCopyDisposition::QuickChecked {
-                    opts.quick_match_reason()
-                } else {
-                    "contents matched"
-                };
-                progress.println(&format!(
-                    "skip {} ({reason})",
-                    display_plan_target(dst, target, args)
-                ));
-            }
-            continue;
-        }
-        progress.files_total.fetch_add(1, Relaxed);
-        progress.bytes_total.fetch_add(entry.size, Relaxed);
-        let failure = result.error.map(|error| {
-            CopyFailure::of(
-                &endpoint_error(error).context("put"),
-                // It writes only into the directory the copy goes into.
-                opts.hint_for(WidenDirs::All)
-                    .filter(|_| !args.only_new_native_entries()),
-            )
-        });
-        if let Some(CopyFailure {
-            class,
-            retryable,
-            os_kind,
-            message,
-        }) = failure
-        {
-            // A restricted receiver lists the failure of a file it was
-            // asked to publish itself, as it does every change's.
-            let listing = crate::results::ReceiverListing::Listed;
-            progress.entry_error_classified(
-                &format!("syq: {rel}: {message}"),
-                Some(class),
-                os_kind,
-                Some((rel_bytes, listing)),
-            );
-            if let Some(results) = progress.results_writer() {
-                results.emit_operation_listed(
-                    &crate::results::OperationRecord {
-                        action: "transfer_file",
-                        dst: rel_bytes,
-                        src: None,
-                        kind: "file",
-                        disposition: "failed",
-                        bytes: None,
-                        attempts: Some(1),
-                        retryable: Some(retryable),
-                        class: Some(class),
-                        os_kind,
-                        message: Some(&message),
-                    },
-                    None,
-                    listing,
-                );
-            }
-            continue;
-        }
-        progress.add_bytes(entry.size);
-        progress.add_files(1);
-        if let Some(results) = progress.results_writer() {
-            results.emit_operation(&crate::results::OperationRecord {
-                action: "transfer_file",
-                dst: rel_bytes,
-                src: None,
-                kind: "file",
-                disposition: "succeeded",
-                bytes: Some(entry.size),
-                attempts: Some(1),
-                retryable: None,
-                class: None,
-                os_kind: None,
-                message: None,
-            });
-        }
-        if opts.verbose > 0 {
-            progress.println(&format!(
-                "{} → {}",
-                display_plan_source(source, args),
-                display_plan_target(dst, target, args)
-            ));
-        }
-    }
-
-    // Every change is settled: end the destination's results, which also
-    // ends its grant.
-    if crate::destination::reports_results(args) {
-        let finished = dst_ctl
-            .call(Request::FinishDestinationResults)
-            .and_then(|response| ok(response, "end the destination's results"));
-        if let Err(error) = finished {
-            progress.note_lost_server(&error);
-            progress.error(&format!("syq: destination results: {error:#}"));
-        }
-    }
-    progress.stop();
-    progress.clear();
-    let errors = progress.errors.load(Relaxed);
-    let (status, exit_code) = if errors > 0 {
-        (crate::results::Status::Partial, 23)
-    } else {
-        (crate::results::Status::Success, 0)
-    };
-    drop(planning);
-    drop(copying);
-    progress.finish_transfer();
-    let finalization = progress.clock.finalization.begin();
-    if progress.observations.enabled.load(Relaxed) {
-        if let Some(reader) = &mut source_reader {
-            reader.transport_stats();
-        }
-        dst_ctl.transport_stats();
-    }
-    drop(_native_work);
-    drop(finalization);
-    progress.finish(exit_code == 0);
-    let mut terminal = progress.result_record(status, exit_code, false, false, false);
-    if args.native.placement == Placement::Into {
-        terminal.container_created = Some(progress.container_created.load(Relaxed));
-    }
-    let elapsed = progress.display_elapsed().as_secs_f64();
-    if !args.quiet && !args.output.suppress_summary {
-        print_transfer_summary(
-            &terminal,
-            Some(summary::Details {
-                progress,
-                opts,
-                container: progress
-                    .container_created
-                    .load(Relaxed)
-                    .then(|| display_plan_target(dst, &operator_dst_root, args)),
-                target: display_plan_target(
-                    dst,
-                    if targets.len() + excluded == 1 {
-                        &targets[0].0
-                    } else {
-                        &operator_dst_root
-                    },
-                    args,
-                ),
-            }),
-            elapsed,
-            "",
-            &received_at(args, dst, args.native.placement == Placement::Into),
-        );
-    }
-    print_timings(args, progress);
-    if let Some(benchmark) = &opts.benchmark {
-        benchmark.lock().unwrap().native_small_copies += 1;
-    }
-    print_benchmark_observations(opts);
-    if args.stats && !args.quiet {
-        print_statistics(opts, progress, COPIED_ON_CONTROL, NO_DATA_CONNECTION);
-    }
-    if let Some(results) = progress.results_writer() {
-        results.emit_result(&terminal);
-    }
-    Ok(SmallCopy::Done(exit_code))
-}
-
-/// The control connection a copy goes on over when the small-copy shortcut
-/// does not finish it: a restricted receiver's copy has only one.
-fn fallback_connection(args: &Args) -> &'static str {
-    if args.receiver.restricted_grant.is_some() {
-        "the same control connection"
-    } else {
-        "a new control connection"
     }
 }
 
@@ -4220,13 +3265,9 @@ fn run_transfer(
             "syq: warning: --in-place=update: anyone who already has an existing file open can read its new contents, and an interruption leaves a file partly updated"
         );
     }
-    let prepared_source = args.route.prepared_source.take();
     let src_ep = match args.route.direct_source.take() {
         Some(spec) => Endpoint::Remote(*spec),
-        None => match &prepared_source {
-            Some(source) => source.endpoint.clone(),
-            None => endpoint(&srcs[0], &args)?,
-        },
+        None => endpoint(&srcs[0], &args)?,
     };
     let mut dst_ep = match args.route.direct_destination.take() {
         Some(spec) => Endpoint::Remote(*spec),
@@ -4516,10 +3557,6 @@ fn run_transfer(
         && !defer_destination_mutations
         && !opts.dry_run;
     let automatic_local_scan = automatic_scan && opts.same_host;
-    let small_copy_candidate = small_copy_eligible(&args, srcs, dst, &src_ep, &dst_ep);
-    if !small_copy_candidate {
-        start_tuning_history(&progress, history_details);
-    }
     drop(setup);
     let follows_source =
         |source: &Location| source.follows_root(args.follows_native_source_paths());
@@ -4550,56 +3587,61 @@ fn run_transfer(
         && !opts.existing
         && args.files_from.is_none()
         && args.mapping.input.is_none();
+    // Whether the copy knows better how much there is to do before it asks for what only
+    // workers need. That spares the server some milliseconds of work, which is most of
+    // what a small copy to one near by takes. Asking after all takes one more round trip.
+    let may_ask_later = uploads_whole
+        && use_tcp
+        && autotune
+        && args.transfer.tuning_options.is_none()
+        && !opts.snapshots.enabled()
+        && !widens_destination_container(&opts)
+        && args.verbose < 2
+        && args.tcp_congestion.is_none()
+        && detached_ready_file().is_none();
+    // Tests of the route and of workers.
+    #[cfg(debug_assertions)]
+    let may_ask_later = may_ask_later
+        && std::env::var_os("SYQ_TEST_REQUIRE_TCP").is_none()
+        && std::env::var_os("SYQ_TEST_DISABLE_SMALL_COPY").is_none();
+    let distance = real_remote_spec(&dst_ep).filter(|_| may_ask_later);
+    let distance = distance.map(RemoteSpec::distance);
+    let asks_later = distance
+        .as_ref()
+        .is_some_and(crate::conn::Distance::was_near);
     // Tells which files have changed since this copy was made before.
     let mut last_listing = None;
-    let (mut src_ctl, early_sources, mut dst_ctl, local_capacity) = {
+    let (mut src_ctl, mut dst_ctl, local_capacity) = {
         let (a, b) = (src_ep.clone(), args.clone());
-        // The local receiver inherits our limits. On a local copy sample
-        // once on the source thread while the receiver process starts.
-        // On remote copies wait until after connecting and any installs.
-        let sample_here = autotune && opts.same_host;
-        let candidates = small_copy_candidate.then(|| srcs.to_vec());
+        // Sample this machine's limits on the source thread while the other one waits
+        // for a login, or for the local receiver, which inherits them.
+        let sample_here = autotune && !opts.src_remote;
         let source_progress = progress.clone();
-        // Local metadata is usually ready before the SSH handshake completes.
         let t = std::thread::Builder::new()
             .spawn(move || -> Result<_> {
-                let control = if let Some(source) = prepared_source {
-                    source
-                        .control
-                        .lock()
-                        .unwrap()
-                        .take()
-                        .context("prepared source already consumed")?
-                } else {
-                    connect_source(
-                        &a,
-                        &b,
-                        Some(&source_progress),
-                        candidates.as_deref(),
-                        source_shared_workers,
-                        copy_local_claim_workers,
-                        remote_source_handoff_workers,
-                    )
-                }?;
+                let control = connect_source(&a, &b, &source_progress)?;
                 Ok((control, sample_here.then(crate::resources::Capacity::local)))
             })
             .map_err(crate::resources::allocation_error)
             .context("start source connection setup thread")?;
-        // The small-copy offer configures hashing and selects entries in the
-        // same turn. General copies keep the usual control initialization.
         let destination_setup = progress.clock.setup.begin();
-        let dst_ctl = if small_copy_candidate {
-            open_control_connection(&dst_ep, &args)
-        } else if automatic_local_scan {
+        let dst_ctl = if automatic_local_scan {
             // The local receiver shares our limits. Mark this control as an
             // automatic copy so it can also size metadata work for tmpfs.
             configured_control(
                 &dst_ep,
                 &args,
                 Request::ConfigureTransferHashing(args.hashing),
+                false,
             )
         } else {
-            copy_control(&dst_ep, &args)
+            // What prepares the destination of an upload follows at once. The server's
+            // limits only matter to workers (`ask_for_workers`).
+            let (hashing, holds) = match asks_later {
+                true => (Request::ConfigureHashing(args.hashing), true),
+                false => (transfer_hashing(&dst_ep, &args), !opts.src_remote),
+            };
+            configured_control(&dst_ep, &args, hashing, holds)
         };
         destination_setup.exclude(
             real_remote_spec(&dst_ep).and_then(|spec| spec.diagnostics().helper_installation),
@@ -4641,8 +3683,11 @@ fn run_transfer(
         }) {
             progress.clock.helper_install.record(installation);
         }
+        // Much can have changed during an installation.
+        let installed = real_remote_spec(&dst_ep)
+            .is_some_and(|spec| spec.diagnostics().helper_installation.is_some());
         match (src_ctl, dst_ctl) {
-            (Ok(((a, sources), capacity)), Ok(b)) => (a, sources, b, capacity),
+            (Ok((a, capacity)), Ok(b)) => (a, b, capacity.filter(|_| !installed)),
             (Err(e), _) | (_, Err(e)) => {
                 progress.stop();
                 return Err(e);
@@ -4698,22 +3743,16 @@ fn run_transfer(
         // The receiver goes on after it refused this, and would change things
         // that nobody hears of. So only what looks may follow at once: the
         // reply to the lookup of the destination then tells of the refusal.
-        // The offer of a small copy and `all` change something before that.
-        if small_copy_candidate || widens_destination_container(&opts) {
+        // `all` changes something before that.
+        if widens_destination_container(&opts) {
             ok(dst_ctl.call(start)?, what)?;
         } else {
             dst_ctl.send_expecting_ok(start, what)?;
         }
     }
     let planning = progress.clock.planning.begin();
-    let clone_claim_workers = match &early_sources {
-        Some(sources) => sources.claim_workers,
-        None => admitted_clone_claim_workers(
-            srcs.len(),
-            source_shared_workers,
-            copy_local_claim_workers,
-        ),
-    };
+    let clone_claim_workers =
+        admitted_clone_claim_workers(srcs.len(), source_shared_workers, copy_local_claim_workers);
     if clone_claim_workers < copy_local_claim_workers {
         opts.local_copy_fd_budget = false;
     }
@@ -4797,12 +3836,24 @@ fn run_transfer(
         // `Args::automatic_worker_limit`); fixed counts stay within it.
         gate.set_connection_allowance(maximum_workers);
     }
+    let history_details = std::cell::RefCell::new(history_details);
+    let start_history = || {
+        start_tuning_history(&progress, &mut history_details.borrow_mut());
+        if let Some(history) = progress.tuning_history.get() {
+            gate.set_history(history.clone());
+        }
+    };
+    // A copy over its control connection has no workers to tune.
+    if src_ep.is_remote() == dst_ep.is_remote() {
+        start_history();
+    }
     let source_roots: SourceRootsSlot = std::sync::Arc::new(std::sync::OnceLock::new());
     let destination_anchor_required = args.receiver.restricted_grant.is_none();
     let workers: Arc<Mutex<Vec<std::thread::JoinHandle<Result<()>>>>> =
         Arc::new(Mutex::new(Vec::new()));
     let connect_after_file_plan = Arc::new(AtomicBool::new(false));
     let transport_stats: Arc<Mutex<Vec<TcpPairStats>>> = Arc::new(Mutex::new(Vec::new()));
+    let any_connected = Arc::new(AtomicBool::new(false));
     let spawn_worker: Arc<dyn Fn(usize) + Send + Sync> = {
         let (
             src_ep,
@@ -4816,6 +3867,7 @@ fn run_transfer(
             source_roots,
             bwlimit,
             transport_stats,
+            any_connected,
             connect_after_file_plan,
         ) = (
             src_ep.clone(),
@@ -4829,6 +3881,7 @@ fn run_transfer(
             source_roots.clone(),
             bwlimit.clone(),
             transport_stats.clone(),
+            any_connected.clone(),
             connect_after_file_plan.clone(),
         );
         let compress = args.compress;
@@ -4845,6 +3898,7 @@ fn run_transfer(
                 source_roots,
                 bwlimit,
                 transport_stats,
+                any_connected,
                 connect_after_file_plan,
             ) = (
                 src_ep.clone(),
@@ -4857,6 +3911,7 @@ fn run_transfer(
                 source_roots.clone(),
                 bwlimit.clone(),
                 transport_stats.clone(),
+                any_connected.clone(),
                 connect_after_file_plan.clone(),
             );
             if !gate.connection_needed(id) {
@@ -5174,6 +4229,7 @@ fn run_transfer(
                         closing: false,
                     };
                     worker.pair_connections();
+                    any_connected.store(true, Relaxed);
                     #[cfg(debug_assertions)]
                     crate::fsops::record_test_event(
                         "SYQ_TEST_WORKER_EVENTS",
@@ -5407,79 +4463,75 @@ fn run_transfer(
         }
     };
     let tcp_ports = use_tcp.then(|| parse_ports(&args.tcp_ports)).transpose()?;
-    let mut requested_tcp_listeners = Vec::new();
+    let requested_tcp_listeners = std::cell::RefCell::new(Vec::new());
     // A shared budget needs a reply from the source before its listener.
     // Otherwise that is requested along with registering the sources, and so
     // are their scans if nothing else can come before.
-    let source_goes_ahead =
-        opts.src_remote && !opts.restricted_source && early_sources.is_none() && !is_paced;
+    let source_goes_ahead = opts.src_remote && !opts.restricted_source && !is_paced;
     let scan_at_once =
         source_goes_ahead && scans_registered && !helpers_hold_the_only_tcp_port(tcp_ports);
     let last_listing = last_listing.filter(|_| scan_at_once || uploads_whole);
-    let (registered_sources, small_entries) = match early_sources {
-        Some(SmallCopySources { roots, entries, .. }) => (roots, entries),
-        None => {
+    let registered_sources = {
+        #[cfg(debug_assertions)]
+        let requested = |what: &str| {
+            crate::fsops::record_test_event("SYQ_TEST_SOURCE_REQUESTS", format_args!("{what}"))
+        };
+        let registration = request_source_roots(
+            &mut *src_ctl,
+            srcs,
+            &args,
+            source_shared_workers,
+            source_independent_handoff_workers,
+        )?;
+        #[cfg(debug_assertions)]
+        requested("register")?;
+        // After the registration, which counts what the source has open.
+        if let (true, Some(ports), Endpoint::Remote(spec)) = (source_goes_ahead, tcp_ports, &src_ep)
+        {
             #[cfg(debug_assertions)]
-            let requested = |what: &str| {
-                crate::fsops::record_test_event("SYQ_TEST_SOURCE_REQUESTS", format_args!("{what}"))
-            };
-            let registration = request_source_roots(
+            requested("listen")?;
+            match spec.request_tcp_listener(
                 &mut *src_ctl,
-                srcs,
-                &args,
-                source_shared_workers,
-                source_independent_handoff_workers,
-            )?;
-            #[cfg(debug_assertions)]
-            requested("register")?;
-            // After the registration, which counts what the source has open.
-            if let (true, Some(ports), Endpoint::Remote(spec)) =
-                (source_goes_ahead, tcp_ports, &src_ep)
-            {
-                #[cfg(debug_assertions)]
-                requested("listen")?;
-                match spec.request_tcp_listener(
-                    &mut *src_ctl,
-                    args.no_tcp_encryption,
-                    ports,
-                    args.tcp_congestion.as_deref(),
-                    None,
-                ) {
-                    Ok(requested) => requested_tcp_listeners.push((true, spec.clone(), requested)),
-                    Err(error) => {
-                        handle_tcp_setup_error(&args, spec, ports, error, &sched, &progress)?
-                    }
+                args.no_tcp_encryption,
+                ports,
+                args.tcp_congestion.as_deref(),
+                None,
+            ) {
+                Ok(requested) => {
+                    let mut listeners = requested_tcp_listeners.borrow_mut();
+                    listeners.push((true, spec.clone(), requested));
                 }
+                Err(error) => handle_tcp_setup_error(&args, spec, ports, error, &sched, &progress)?,
             }
-            if scan_at_once {
-                #[cfg(debug_assertions)]
-                requested("scan")?;
-                // What one worker would receive over this connection anyway.
-                // Larger files are not copied in a batch.
-                let bytes = bytes_ahead(&opts, tcp_ports.is_some(), false)
-                    .min(fast_file_size_limit(&opts, None));
-                let contents = if contents_ahead {
-                    let last = last_listing.as_ref();
-                    early_contents::wanted(&args, &opts, (srcs, dst), last, bytes)
-                } else {
-                    None
-                };
-                let contents = contents.map(|wanted| (wanted, opts.listed_contents.clone()));
-                let selected = |source: &Location| (source.path.clone(), source.selection);
-                src_ctl.scan_registered(
-                    srcs.iter().map(selected).collect(),
-                    srcs.iter().any(follows_source),
-                    &opts.ignore,
-                    contents,
-                )?;
-            }
-            let roots = take_source_roots(&mut *src_ctl, registration, srcs, &args)?;
-            if scan_at_once {
-                let sources = roots.iter().map(|root| root.selection.clone());
-                src_ctl.registered_scans_are_of(sources.collect());
-            }
-            (roots, None)
         }
+        if scan_at_once {
+            #[cfg(debug_assertions)]
+            requested("scan")?;
+            // What one worker would receive over this connection anyway.
+            // Larger files are not copied in a batch.
+            let bytes = bytes_ahead(&opts, tcp_ports.is_some(), false)
+                .min(fast_file_size_limit(&opts, None));
+            let contents = if contents_ahead {
+                let last = last_listing.as_ref();
+                early_contents::wanted(&args, &opts, (srcs, dst), last, bytes)
+            } else {
+                None
+            };
+            let contents = contents.map(|wanted| (wanted, opts.listed_contents.clone()));
+            let selected = |source: &Location| (source.path.clone(), source.selection);
+            src_ctl.scan_registered(
+                srcs.iter().map(selected).collect(),
+                srcs.iter().any(follows_source),
+                &opts.ignore,
+                contents,
+            )?;
+        }
+        let roots = take_source_roots(&mut *src_ctl, registration, srcs, &args)?;
+        if scan_at_once {
+            let sources = roots.iter().map(|root| root.selection.clone());
+            src_ctl.registered_scans_are_of(sources.collect());
+        }
+        roots
     };
     let source_filesystem = registered_sources
         .first()
@@ -5568,54 +4620,6 @@ fn run_transfer(
         }
     }
     drop(planning);
-    // The directory of a small copy that was not finished, and the session
-    // that keeps it open, so that its inode number stays its own.
-    let mut offered_directory = None;
-    let mut offered_session = None;
-    // The bounded offer replaces the destination configuration turn. Its
-    // selected payloads use this control connection without data workers.
-    if small_copy_candidate {
-        let outcome = attempt_small_copy(
-            &args,
-            &opts,
-            srcs,
-            dst,
-            &src_ep,
-            &dst_ep,
-            &mut *dst_ctl,
-            source_roots.get().expect("source roots registered"),
-            small_entries,
-            transport_budget
-                .as_ref()
-                .map(|budget| (budget.clone(), Arc::downgrade(&sched))),
-            &progress,
-            t0,
-        )?;
-        match outcome {
-            SmallCopy::Done(code) => {
-                src_ctl.detach();
-                dst_ctl.detach();
-                return Ok(code);
-            }
-            SmallCopy::Reconnect(directory) if args.receiver.restricted_grant.is_none() => {
-                offered_directory = directory;
-                let _setup = progress.clock.setup.begin();
-                let session = copy_control(&dst_ep, &args)?;
-                offered_session = Some(std::mem::replace(&mut dst_ctl, session));
-            }
-            // A restricted receiver's session is as it was before the
-            // shortcut, so its copy goes on over its one control connection.
-            SmallCopy::Declined | SmallCopy::Reconnect(_) => {
-                dst_ctl.send_expecting_ok(transfer_hashing(&dst_ep, &args), "configure hashing")?;
-            }
-        }
-    }
-    // A successful control-connection copy has no workers or tuning decisions.
-    // Start history only if the offer declined and the worker path will run.
-    start_tuning_history(&progress, history_details);
-    if let Some(history) = progress.tuning_history.get() {
-        gate.set_history(history.clone());
-    }
     let setup = progress.clock.setup.begin();
     // A nice copy has to know how fast its data arrives there.
     let destination_budget = match real_remote_spec(&dst_ep).filter(|_| session_nice.is_some()) {
@@ -5627,31 +4631,42 @@ fn run_transfer(
     };
     // The listener requests share a round trip with the destination root
     // stat; their replies are read once the stat returns.
-    if let Some(ports) = tcp_ports {
-        for (source, ep, ctl) in [
-            (true, &src_ep, &mut src_ctl),
-            (false, &dst_ep, &mut dst_ctl),
-        ] {
-            if source && source_goes_ahead {
-                continue;
+    let request_listener = |source: bool, ctl: &mut dyn Conn| -> Result<()> {
+        let ep = if source { &src_ep } else { &dst_ep };
+        let (Some(ports), Endpoint::Remote(spec)) = (tcp_ports, ep) else {
+            return Ok(());
+        };
+        let requested = spec.request_tcp_listener(
+            ctl,
+            args.no_tcp_encryption,
+            ports,
+            args.tcp_congestion.as_deref(),
+            spec.pacing.lock().unwrap().clone(),
+        );
+        match requested {
+            Ok(requested) => {
+                let mut listeners = requested_tcp_listeners.borrow_mut();
+                listeners.push((source, spec.clone(), requested));
+                Ok(())
             }
-            if let Endpoint::Remote(spec) = ep {
-                match spec.request_tcp_listener(
-                    &mut **ctl,
-                    args.no_tcp_encryption,
-                    ports,
-                    args.tcp_congestion.as_deref(),
-                    spec.pacing.lock().unwrap().clone(),
-                ) {
-                    Ok(requested) => {
-                        requested_tcp_listeners.push((source, spec.clone(), requested))
-                    }
-                    Err(error) => {
-                        handle_tcp_setup_error(&args, spec, ports, error, &sched, &progress)?
-                    }
-                }
-            }
+            Err(error) => handle_tcp_setup_error(&args, spec, ports, error, &sched, &progress),
         }
+    };
+    if !source_goes_ahead {
+        request_listener(true, &mut *src_ctl)?;
+    }
+    // Workers have to know the server's limits, and where it listens for them. A small
+    // upload does without, which saves the server from opening ports and starting threads.
+    let has_asked = std::cell::Cell::new(!asks_later);
+    let ask_for_workers = |ctl: &mut dyn Conn| -> Result<()> {
+        if !has_asked.replace(true) {
+            ctl.send_expecting_ok(transfer_hashing(&dst_ep, &args), "configure hashing")?;
+            request_listener(false, ctl)?;
+        }
+        Ok(())
+    };
+    if !asks_later {
+        request_listener(false, &mut *dst_ctl)?;
     }
     drop(setup);
     let planning = Some(progress.clock.planning.begin());
@@ -5783,8 +4798,16 @@ fn run_transfer(
     let local_estimate = || {
         *sampled.get_or_init(|| local_capacity.unwrap_or_else(crate::resources::Capacity::local))
     };
+    let is_from_network = || {
+        let roots = source_roots.get().expect("source roots registered");
+        roots
+            .iter()
+            .any(|root| may_be_network(root.filesystem.as_ref()))
+    };
     let mut foreseen = None;
     let mut root_before = None;
+    // How much the copy probably sends, if it knows.
+    let sizes = std::cell::Cell::new(None);
     // Whether one of them could not be read any more.
     let lost_source = std::cell::Cell::new(false);
     // Where the sources go. For a file that `rsync` copies, that can depend on what
@@ -5854,7 +4877,6 @@ fn run_transfer(
             // Workers then connect in any case, and would find nothing to do.
             && !destination_path_prepared
             && args.transfer.tuning_options.is_none()
-            && !progress.observations.enabled.load(Relaxed)
             && !on_network();
         // Tests of what comes after that, or of a lack of TCP that is to stop
         // the copy before it changes anything.
@@ -5903,7 +4925,11 @@ fn run_transfer(
                 false => &opts.ignore[..],
             }),
         });
-        let (mut names, chosen) = foreseen::scan_ahead(
+        let foreseen::Foreseen {
+            mut names,
+            chosen,
+            sizes: seen,
+        } = foreseen::scan_ahead(
             src_ctl,
             dst_ctl,
             sources.collect(),
@@ -5925,8 +4951,10 @@ fn run_transfer(
                 takes_size: &|size| opts.takes_size(size),
                 hardlinks: opts.hardlinks,
                 ahead: offer,
+                takes_long: &ask_for_workers,
             },
         )?;
+        sizes.set(Some(seen));
         let goes_on = |found| {
             let how = (multiple_source_operands, missing_is_dir);
             goes_into(&args, (dst, &operator_dst_root), found, how).is_ok()
@@ -5973,6 +5001,7 @@ fn run_transfer(
         })
         .transpose()?;
     let (dst_root, mut dst_root_entry) = if expand_exact_home {
+        ask_for_workers(&mut *dst_ctl)?;
         let (entry, canonical) = stat_and_canonicalize(&mut *dst_ctl, &operator_dst_root)?;
         (canonical.as_os_str().as_bytes().to_vec(), entry)
     } else {
@@ -5993,7 +5022,6 @@ fn run_transfer(
             let settings_can_fail =
                 args.tcp_congestion.is_some() || opts.inode_preservation.crtimes;
             let mut may_change = !args.dry_run
-                && offered_directory.is_none()
                 && !settings_can_fail
                 && confirmed.as_ref().is_none_or(Result::is_ok)
                 && check_native_sources(
@@ -6011,10 +5039,18 @@ fn run_transfer(
                 },
             };
             hold_after_target_precondition_for_test(&args)?;
+            let began = std::time::Instant::now();
             let last = last_listing.as_ref().and_then(|last| last.latest_change());
             let (mut names, ahead) =
                 foreseen_names(&mut *src_ctl, &mut *dst_ctl, may_change, last).unzip();
             let ahead = ahead.flatten();
+            let fit = |sizes: foreseen::Sizes| {
+                ControlLimits::fit_near_by(&opts, sizes.to_send)
+                    && (!is_from_network() || ControlLimits::fit_on_network(&opts, sizes.in_all))
+            };
+            if names.is_none() || !sizes.get().is_some_and(fit) {
+                ask_for_workers(&mut *dst_ctl)?;
+            }
             if lost_source.get() && confirmed.is_some() {
                 let roots = source_roots.get().expect("source roots registered");
                 let again = confirm_sources(&mut *src_ctl, srcs, roots, &args, !confirms_sources);
@@ -6085,6 +5121,9 @@ fn run_transfer(
                     if let Some(directories) = directories {
                         opts.done_ahead
                             .keep(names, directories, told, done, found, sent);
+                        if opts.done_ahead.size().0 > 0 {
+                            progress.begin_transfer_at(began);
+                        }
                     }
                 }
                 if let (Some(names), Some(mut found)) = (names, found) {
@@ -6168,8 +5207,8 @@ fn run_transfer(
         );
     }
     // Source registration and destination inspection have now consumed both
-    // setup replies, including a replacement control after a declined offer.
-    let endpoints = src_ctl.capacity().combine(dst_ctl.capacity());
+    // setup replies.
+    let endpoints = std::cell::Cell::new(src_ctl.capacity().combine(dst_ctl.capacity()));
     let mut round_trip = None;
     for (remote, control) in [
         (opts.src_remote, &mut src_ctl),
@@ -6191,6 +5230,9 @@ fn run_transfer(
             .and_then(|ms| ms.parse().ok())
             .map_or(time, std::time::Duration::from_millis)
     });
+    if let (Some(time), Some(distance)) = (round_trip, distance) {
+        distance.note(time);
+    }
     if let Some(time) = round_trip {
         sched.worker_setups().set_round_trip(time);
         if autotune && opts.src_remote != opts.dst_remote {
@@ -6200,14 +5242,26 @@ fn run_transfer(
                 .expect("one control setup");
         }
     }
-    let mut pending_tcp_setups = Vec::new();
-    if !requested_tcp_listeners.is_empty() {
+    let pending_tcp_setups = std::cell::RefCell::new(Vec::new());
+    let over_udp = std::cell::RefCell::new(Vec::new());
+    // Read the replies about the listeners, and begin to probe the way there.
+    let begin_tcp_setups = |src_ctl: &mut dyn Conn, dst_ctl: &mut dyn Conn| -> Result<()> {
+        let requested = requested_tcp_listeners.take();
+        if requested.is_empty() {
+            return Ok(());
+        }
         let _setup = progress.clock.setup.begin();
-        for (source, spec, requested) in requested_tcp_listeners {
+        for (source, spec, requested) in requested {
             let requested = requested.for_files(source);
-            let ctl = if source { &mut src_ctl } else { &mut dst_ctl };
-            match spec.begin_requested_tcp_setup(&mut **ctl, requested) {
-                Ok(pending) => pending_tcp_setups.push((spec, pending)),
+            let pending = match source {
+                true => spec.begin_requested_tcp_setup(src_ctl, requested),
+                false => spec.begin_requested_tcp_setup(dst_ctl, requested),
+            };
+            match pending {
+                Ok(pending) => {
+                    over_udp.borrow_mut().push(pending.over_udp());
+                    pending_tcp_setups.borrow_mut().push((spec, pending));
+                }
                 Err(error) => handle_tcp_setup_error(
                     &args,
                     &spec,
@@ -6224,7 +5278,19 @@ fn run_transfer(
                 t0.elapsed().as_secs_f64()
             );
         }
-    }
+        Ok(())
+    };
+    begin_tcp_setups(&mut *src_ctl, &mut *dst_ctl)?;
+    // A copy that seemed small needs workers after all.
+    let ask_after_all = |src_ctl: &mut dyn Conn, dst_ctl: &mut dyn Conn| -> Result<()> {
+        if !has_asked.get() {
+            ask_for_workers(dst_ctl)?;
+            dst_ctl.await_deferred()?;
+            begin_tcp_setups(src_ctl, dst_ctl)?;
+            endpoints.set(src_ctl.capacity().combine(dst_ctl.capacity()));
+        }
+        Ok(())
+    };
     if let Some(reply) = destination_budget {
         let budget = send_budget(dst_ctl.take_reply(reply)?)?;
         let spec = real_remote_spec(&dst_ep).expect("a remote destination");
@@ -6384,22 +5450,6 @@ fn run_transfer(
     } else {
         None
     };
-    // What an offer began goes on in its directory, not in another that has
-    // taken the name since.
-    if offered_directory.is_some()
-        && offered_directory
-            != directory_selection
-                .as_ref()
-                .map(|selection| (selection.dev, selection.ino))
-    {
-        bail!(
-            "destination directory {} changed while resolving it",
-            display_plan_target(dst, &operator_directory, &args)
-        );
-    }
-    if let Some(mut session) = offered_session {
-        session.detach();
-    }
     // `--into-new` found its directory missing. One that another program
     // created since is not adopted: the copy refuses it, as the check would
     // have, and later creates its own without replacing anything.
@@ -7023,13 +6073,13 @@ fn run_transfer(
     // workers. Let route probes overlap that scan, while preserving the early
     // worker startup used for initially missing destination trees.
     // Detached copies keep their readiness notification ahead of the scan.
-    let routes_pending = detached_ready_file().is_none() && !pending_tcp_setups.is_empty();
+    let routes_pending = detached_ready_file().is_none()
+        && !(has_asked.get() && pending_tcp_setups.borrow().is_empty());
     let defer_transport_setup =
         defer_destination_mutations && !remote_root_initially_missing && routes_pending;
     drop(planning);
     let history_context = std::cell::RefCell::new(None);
     let learned_start = std::cell::Cell::new(false);
-    let pending_tcp_setups = std::cell::RefCell::new(pending_tcp_setups);
     // Preflight and hard links keep indices across the whole plan. A receiver
     // that reports failures can also retain file claims.
     let automatic = automatic_scan && !progress.receiver_lists_failures() && !network_destination;
@@ -7043,6 +6093,7 @@ fn run_transfer(
     let connections = std::cell::Cell::new(args.transfer.connections);
     let finish_transport_setup = || -> Result<_> {
         let _setup = progress.clock.setup.begin();
+        start_history();
         for (spec, pending) in pending_tcp_setups.take() {
             let result = spec.finish_tcp_setup(pending);
             if let Some(span) = spec.diagnostics().tcp_probe_time {
@@ -7154,7 +6205,7 @@ fn run_transfer(
                 }
             }
             let (estimate, local_room) = local_estimate();
-            let resources = endpoints.combine(estimate);
+            let resources = endpoints.get().combine(estimate);
             // Keep the delayed SSH scheduler fixtures independent of the
             // test runner's transient memory and task headroom.
             #[cfg(debug_assertions)]
@@ -7318,6 +6369,7 @@ fn run_transfer(
                 .map(|hint| hint.workers),
         ))
     };
+    let is_on_network = maybe_network_destination || is_from_network();
     // A small copy needs no connection besides its control connection.
     let may_copy_on_control = autotune
         && opts.src_remote != opts.dst_remote
@@ -7329,20 +6381,25 @@ fn run_transfer(
         && !opts.snapshots.enabled()
         && !opts.tuning.force_ranges()
         && args.transfer.tuning_options.is_none()
-        // Nothing measures how full the line is for a nice copy that sends over this
-        // connection only. And a remote source paces only what goes to workers.
-        && (!is_paced || nice.is_none() && opts.dst_remote)
+        // A remote source paces only what goes to workers.
+        && (!is_paced || opts.dst_remote)
         // The control restores the directories on the way at the end.
         && !destination_path_prepared
-        && !maybe_network_destination
-        && !source_roots
-            .get()
-            .expect("source roots registered")
-            .iter()
-            .any(|root| may_be_network(root.filesystem.as_ref()));
+        && (!is_on_network
+            || sizes
+                .get()
+                .is_some_and(|sizes| ControlLimits::fit_on_network(&opts, sizes.in_all)));
     #[cfg(debug_assertions)]
     let may_copy_on_control =
         may_copy_on_control && std::env::var_os("SYQ_TEST_DISABLE_SMALL_COPY").is_none();
+    // What the last copy left there is gone.
+    let sends_all = fresh_destination
+        && sizes
+            .get()
+            .is_some_and(|sizes| !ControlLimits::fit_near_by(&opts, sizes.in_all));
+    if !may_copy_on_control || sends_all {
+        ask_after_all(&mut *src_ctl, &mut *dst_ctl)?;
+    }
     // Nor does it need to know the route for data. An address that does not
     // answer, as behind a firewall that admits only SSH, would hold it up for
     // much longer than the whole copy takes. Planning goes on without the
@@ -7352,10 +6409,11 @@ fn run_transfer(
     let small_before_route = may_copy_on_control
         && routes_pending
         && args.verbose < 2
-        && pending_tcp_setups
-            .borrow()
-            .iter()
-            .any(|(_, pending)| !pending.is_settled());
+        && (!has_asked.get()
+            || pending_tcp_setups
+                .borrow()
+                .iter()
+                .any(|(_, pending)| !pending.is_settled()));
     // A test of an answer that comes while planning goes on takes one that came before.
     #[cfg(debug_assertions)]
     let small_before_route = std::env::var_os("SYQ_TEST_REQUIRE_TCP").is_none()
@@ -7368,11 +6426,28 @@ fn run_transfer(
     let uses_tcp = || transport_setup.get().is_some_and(|(tcp, _)| tcp);
     let is_far = round_trip.is_some_and(|time| time >= crate::conn::LONG_ROUND_TRIP);
     // The route for data if the server's data port answers, and by what is known now.
-    let route_with_answer = match round_trip {
-        Some(_) if !is_far => DataRoute::Near,
-        _ => DataRoute::Far,
+    let is_over_udp = |it: &Arc<AtomicBool>| it.load(Relaxed);
+    let may_be_over_udp = || {
+        let mut remote = [&src_ep, &dst_ep].into_iter().filter_map(real_remote_spec);
+        let asks = |it: &RemoteSpec| {
+            it.asks_for_udp(args.no_tcp_encryption, args.tcp_congestion.as_deref())
+        };
+        // Nobody has asked for it yet if the server was near by the last time.
+        !has_asked.get() && remote.any(asks) || over_udp.borrow().iter().any(is_over_udp)
     };
+    let route_with_answer = || match round_trip {
+        Some(_) if !is_far => DataRoute::Tcp,
+        // Under a limit, a connection over UDP begins no faster than others.
+        _ if !is_paced && may_be_over_udp() => DataRoute::Udp,
+        _ => DataRoute::Tcp,
+    };
+    // What the copy does without settling the route is decided once. An answer may come at
+    // any time.
+    let decided_route = std::cell::Cell::new(None);
     let likely_route = || {
+        if let (None, Some(route)) = (transport_setup.get(), decided_route.get()) {
+            return route;
+        }
         let pending = pending_tcp_setups.borrow();
         let is_settled = || pending.iter().all(|it| it.1.is_settled());
         // Tests of an answer that comes while planning goes on.
@@ -7383,15 +6458,24 @@ fn run_transfer(
         match transport_setup.get() {
             Some((false, _)) => DataRoute::Ssh,
             // If the plan is too large for this one, it takes no time to look.
-            None if is_settled() => route_with_answer,
+            None if is_settled() => route_with_answer(),
             None if pending.iter().any(|it| it.1.is_blocked()) => DataRoute::Ssh,
             None if !pending.iter().all(|it| it.1.may_answer()) => DataRoute::Unknown,
-            _ => route_with_answer,
+            _ => route_with_answer(),
         }
     };
     let control_limits_on = |route| {
-        let limits = ControlLimits::new(&opts, route, round_trip);
-        limits.within(bandwidth.unwrap_or(u64::MAX))
+        let mut limits = ControlLimits::new(&opts, route, round_trip);
+        if is_on_network {
+            limits = limits.on_network();
+        }
+        // Nothing tells how fast the data of a nice copy arrives over this connection. So
+        // it sends no more this way than it may begin with.
+        let rates = bandwidth
+            .into_iter()
+            .chain(nice.map(|_| crate::nice::START));
+        let limits = limits.within(rates.min().unwrap_or(u64::MAX));
+        limits.besides(&opts.done_ahead)
     };
     let control_limits = || control_limits_on(likely_route());
     let refined_start = || transport_setup.get().and_then(|(_, refine)| refine);
@@ -7402,13 +6486,12 @@ fn run_transfer(
     let hold_early_connections = || {
         let limits = control_limits();
         let (files, bytes) = sched.jobs.lock().unwrap().planned_size();
-        if let (true, Some(files), Some(new), Some(replacing)) = (
+        if let (true, Some(files), Some(bytes)) = (
             may_copy_on_control,
             limits.files.checked_sub(files),
-            limits.new_bytes.checked_sub(bytes),
-            limits.replacing_bytes.checked_sub(bytes),
+            limits.bytes.checked_sub(bytes),
         ) {
-            sched.hold_early_connections(limits.patience, files, (new, replacing));
+            sched.hold_early_connections(limits.patience, files, bytes);
         }
     };
     hold_early_connections();
@@ -7562,7 +6645,7 @@ fn run_transfer(
         // A single new file has a login plan of its own (`plan_upload`).
         if eligible && (files > 1 || !fresh_destination) {
             opts.ssh_channels
-                .plan(initial, files, bytes, || endpoints.ssh_login_step());
+                .plan(initial, files, bytes, || endpoints.get().ssh_login_step());
             true
         } else {
             false
@@ -7590,12 +6673,13 @@ fn run_transfer(
             let since = waiting_since.get();
             since.is_some_and(|since| since.elapsed() > limits.patience)
                 || files + more.map_or(0, |more| more.files) > limits.files
-                || bytes.saturating_add(more.map_or(0, |more| more.bytes)) > limits.new_bytes
+                || bytes.saturating_add(more.map_or(0, |more| more.bytes)) > limits.bytes
                 || more.is_some_and(|more| more.largest > control_batch_limit)
                 || !limits.suit(&sched.jobs.lock().unwrap(), control_batch_limit, &opts)
         };
         let may_fit = || may_copy_on_control && !sched.outgrew_control();
         if small_before_route
+            && has_asked.get()
             && transport_setup.get().is_none()
             && !sched.is_aborted()
             && (!may_fit() || outgrows_control())
@@ -8031,16 +7115,22 @@ fn run_transfer(
         }
         let suits = |route| suits_control(st, route);
         let route = likely_route();
-        if route == DataRoute::Unknown && !suits(route_with_answer) && suits(route) {
+        if route == DataRoute::Unknown && !suits(route_with_answer()) && suits(route) {
             // An answer that comes soon is worth waiting for.
             let pending = pending_tcp_setups.borrow();
             pending.iter().for_each(|it| it.1.await_soon());
         }
-        suits(likely_route())
+        let route = likely_route();
+        let suits = suits(route);
+        if suits {
+            decided_route.set(Some(route));
+        }
+        suits
     };
     // What a buffered plan sends shows only once it is replayed.
     let may_need_none = || defer_destination_mutations || needs_no_route(&st, &scan_err);
     if transport_setup.get().is_none() && !(small_before_route && may_need_none()) {
+        ask_after_all(&mut *src_ctl, &mut *st.dst)?;
         settle_route()?;
         if uses_tcp() && !workers_started.get() && !suits_control(&st, likely_route()) {
             sched.open_early_connections();
@@ -8134,7 +7224,8 @@ fn run_transfer(
         scan_err.get_or_insert(error);
     }
     if transport_setup.get().is_none() && !needs_no_route(&st, &scan_err) {
-        if let Err(error) = settle_route() {
+        let asked = ask_after_all(&mut *src_ctl, &mut *st.dst);
+        if let Err(error) = asked.and_then(|()| settle_route()) {
             scan_err.get_or_insert(error);
         }
     }
@@ -8769,11 +7860,16 @@ fn run_transfer(
         let lent = opts.ssh_channels.worker_control(0);
         let was_lost = lent.is_some_and(|lent| lent.was_lost.load(Relaxed));
         let on_control = lent.is_some() && !was_lost;
+        let sent_nothing = lent.is_none()
+            && (transport_setup.get().is_none()
+                || (src_ep.is_remote() || dst_ep.is_remote())
+                    && !opts.dry_run
+                    && !any_connected.load(Relaxed));
         let connections = match &tuned {
             _ if on_control => COPIED_ON_CONTROL.to_owned(),
             // Its worker is the only one, and has opened another one.
             _ if was_lost => "1 (instead of the control connection)".to_owned(),
-            None if transport_setup.get().is_none() => "none (no files to send)".to_owned(),
+            _ if sent_nothing => "none (no files to send)".to_owned(),
             Some(p) => format!(
                 "auto: settled at {} (path {}, peak {})",
                 p.settled(),
@@ -8791,7 +7887,7 @@ fn run_transfer(
         });
         let tcp_stats = if on_control {
             NO_DATA_CONNECTION.to_owned()
-        } else if transport_setup.get().is_none() && !was_lost {
+        } else if sent_nothing {
             "\n  tcp statistics: unavailable (no data was sent)".to_owned()
         } else if !args.route.file_paths.is_empty() {
             "\n  tcp statistics: unavailable (explicit data path)".to_owned()

@@ -125,6 +125,26 @@ fn pop_pool(headers: &mut http::HeaderMap) -> Result<Pool> {
         _ => anyhow::bail!("unknown storage connection choice"),
     }
 }
+
+/// With a response, private to the link as well: the request had to wait for a port at the
+/// other end ([`transport::Held`]).
+const HELD: &str = "syq-held";
+
+fn send_held(parts: &mut http::response::Parts) {
+    parts.headers.remove(HELD);
+    if parts.extensions.get::<transport::Held>().is_some() {
+        let yes = http::HeaderValue::from_static("1");
+        parts.headers.insert(HELD, yes);
+    }
+}
+
+fn receive_held(mut response: HttpResponse) -> HttpResponse {
+    if response.headers_mut().remove(HELD).is_some() {
+        response.add_extension(transport::Held);
+    }
+    response
+}
+
 impl HttpConnector for Connector {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
         let channel = self.channel.clone();
@@ -137,10 +157,12 @@ impl HttpConnector for Connector {
             let queue = queue.filter(|_| bulk::eligible(&request, pool));
             let _ticket = queue.as_ref().map(bulk::Queue::enter);
             if let Some(queue) = queue.as_ref().filter(|queue| queue.busy()) {
-                return queue.submit(request, pool).await;
+                return queue.submit(request, pool).await.map(receive_held);
             }
             let result = individual(channel, request, pool).await?;
-            HttpResponse::try_from(result).map_err(|e| ConnectorError::other(e.into(), None))
+            HttpResponse::try_from(result)
+                .map(receive_held)
+                .map_err(|e| ConnectorError::other(e.into(), None))
         })
     }
 }
@@ -298,10 +320,14 @@ fn outgoing(body: SdkBody, length: Option<u64>) -> (SdkBody, Option<Arc<AtomicBo
         return (body, None);
     }
     let sent = Arc::new(AtomicBool::new(length == Some(0)));
-    let body = SdkBody::from_body_1_x(Outgoing {
-        body,
-        remaining: length,
-        sent: sent.clone(),
+    let done = sent.clone();
+    // The request may have to look for a connection more than once.
+    let body = body.map_preserve_contents(move |body| {
+        SdkBody::from_body_1_x(Outgoing {
+            body,
+            remaining: length,
+            sent: done.clone(),
+        })
     });
     (body, Some(sent))
 }
@@ -500,11 +526,14 @@ impl HttpConnector for Limited {
 /// Charge actual service body bytes at the provider connection. Keep
 /// trailers intact, and do not count private framing or tunnel headers.
 fn paced(body: SdkBody, limit: Option<&Arc<BandwidthLimit>>) -> SdkBody {
-    use futures_util::StreamExt as _;
-    let Some(limit) = limit.filter(|_| !body.is_end_stream()) else {
+    let Some(limit) = limit.filter(|_| !body.is_end_stream()).cloned() else {
         return body;
     };
-    let state = (body, Bytes::new(), limit.clone());
+    body.map_preserve_contents(move |body| pace(body, limit.clone()))
+}
+fn pace(body: SdkBody, limit: Arc<BandwidthLimit>) -> SdkBody {
+    use futures_util::StreamExt as _;
+    let state = (body, Bytes::new(), limit);
     let frames = futures_util::stream::unfold(state, |(mut body, mut data, limit)| async move {
         if data.is_empty() {
             let frame = body.frame().await?;
@@ -606,7 +635,11 @@ impl Provider {
                 .collect()
                 .await
                 .map_err(|_| anyhow::anyhow!("short body interrupted"))?;
-            *request.body_mut() = SdkBody::from_body_1_x(data);
+            anyhow::ensure!(
+                data.trailers().is_none(),
+                "unexpected trailers in a short storage request"
+            );
+            *request.body_mut() = data.to_bytes().into();
             Some(self.room.acquire().await)
         } else {
             None
@@ -666,6 +699,7 @@ impl Provider {
         }
         parts.version = http::Version::HTTP_2;
         strip_hop_headers(&mut parts.headers);
+        send_held(&mut parts);
         let response = http::Response::from_parts(parts, paced(body, self.limit.as_ref()));
         Ok((
             response,
@@ -787,6 +821,27 @@ fn strip_hop_headers(headers: &mut http::HeaderMap) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_link_tells_which_requests_had_to_wait_for_a_port() {
+        for held in [true, false] {
+            // The service has no say in this.
+            let answer = http::Response::builder().header(HELD, "1");
+            let mut answer = answer.body(SdkBody::empty()).unwrap();
+            if held {
+                answer.extensions_mut().insert(transport::Held);
+            }
+            let answer = HttpResponse::try_from(answer).unwrap();
+            let (mut parts, body) = answer.try_into_http1x().unwrap().into_parts();
+            send_held(&mut parts);
+            // Only headers go over the link.
+            let mut there = http::Response::new(body);
+            *there.headers_mut() = parts.headers;
+            let there = receive_held(HttpResponse::try_from(there).unwrap());
+            assert_eq!(there.extension::<transport::Held>().is_some(), held);
+            assert!(there.headers().get(HELD).is_none());
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn only_a_distant_helper_with_room_can_start_the_next_page() {
@@ -1007,6 +1062,21 @@ mod tests {
                 > 2
         );
         assert!(start.elapsed() >= std::time::Duration::from_millis(1500));
+    }
+
+    /// A request can have to look for a connection to the service more than once.
+    #[tokio::test]
+    async fn a_short_upload_can_be_sent_again() {
+        for limit in [None, Some(Arc::new(BandwidthLimit::new(1 << 20)))] {
+            let body = paced(SdkBody::from("body"), limit.as_ref());
+            let (body, sent) = outgoing(body, Some(4));
+            let again = body.try_clone().unwrap();
+            drop(body);
+            let sent = sent.unwrap();
+            assert!(!sent.load(Ordering::Acquire));
+            assert_eq!(again.collect().await.unwrap().to_bytes(), "body");
+            assert!(sent.load(Ordering::Acquire));
+        }
     }
 
     #[test]
