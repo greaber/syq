@@ -1017,6 +1017,19 @@ impl Authorization {
         options: &super::Options,
         mut requests: Vec<Unsigned>,
     ) -> Result<()> {
+        // The client asks for these objects before it creates them.
+        if super::client::replaces_regardless(Some(&self.configuration.endpoint)) {
+            let new = |r: &&Unsigned| r.headers.get("if-none-match").is_some_and(|v| v == "*");
+            let asks: Vec<_> = requests
+                .iter()
+                .filter(new)
+                .map(|write| Unsigned {
+                    bucket: write.bucket.clone(),
+                    ..Unsigned::new("HEAD", &write.key)
+                })
+                .collect();
+            requests.extend(asks);
+        }
         for request in &mut requests {
             // Use the same canonical fields as the executing HTTP transport.
             // Content headers still travel with metadata updates, but are not

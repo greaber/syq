@@ -1,4 +1,5 @@
 mod continuations;
+mod new_objects;
 pub(super) mod path;
 mod region;
 mod transport;
@@ -37,6 +38,7 @@ use aws_smithy_runtime_api::{
 };
 use aws_smithy_types::config_bag::ConfigBag;
 pub(super) use continuations::previewing;
+pub(super) use new_objects::replaces_regardless;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::atomic::AtomicBool, time::Duration};
 #[cfg(test)]
@@ -917,7 +919,11 @@ async fn connect_with(
         config = config.interceptor(ObserveOutage(outage));
     }
     if let Some(endpoint) = endpoint {
+        let ask = replaces_regardless(Some(&endpoint));
         config = config.endpoint_url(endpoint).force_path_style(true);
+        if ask {
+            config = new_objects::ask_first(config);
+        }
     }
     Ok(connect_region(config, options, shared.region(), fixed_region).await)
 }

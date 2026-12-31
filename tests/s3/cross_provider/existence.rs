@@ -1008,3 +1008,100 @@ fn what_only_exists_between_services_is_the_same_from_listings() {
 fn what_only_exists_inside_a_service_is_the_same_from_listings() {
     ends_the_same(Route::Server, "--only-existing");
 }
+
+/// A service that replaces an object although the write must create it, as Google
+/// Cloud Storage does, is asked for the object first. An upload then ends as it does
+/// where the service refuses: what another client created meanwhile stays.
+#[cfg(debug_assertions)]
+#[test]
+fn an_upload_leaves_new_objects_to_a_service_that_would_replace_them() {
+    let names: Vec<_> = (0..80).map(|i| format!("tree/f{i:03}")).collect();
+    let temp = crate::test_support::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("tree")).unwrap();
+    for name in &names {
+        std::fs::write(temp.path().join(name), "ours").unwrap();
+    }
+    let source = Store::start("source-key", &[]);
+    for policy in ["--if-exists=keep", "--if-exists=error"] {
+        let [refuses, replaces] = [false, true].map(|replaces| {
+            let destination = Store::start("destination-key", &[]);
+            {
+                let mut faults = destination.faults.lock().unwrap();
+                faults.ignore_conditions = replaces;
+                let change = |state: &mut State| {
+                    for i in 0..40 {
+                        let id = ("backup".to_owned(), format!("tree/f{i:03}"));
+                        let theirs = Stored {
+                            body: b"theirs".to_vec(),
+                            headers: BTreeMap::new(),
+                            etag: format!("\"{}\"", md5_hex(b"theirs")),
+                            last_modified: WRITE_TIME,
+                        };
+                        state.objects.insert(id, theirs);
+                    }
+                };
+                faults.after_listing = Some((&["tree/f000"], change));
+            }
+            let mut command = syq(temp.path());
+            configure(&mut command, &source, &destination);
+            if replaces {
+                command.env("SYQ_TEST_S3_REPLACES_REGARDLESS", &destination.address);
+            }
+            let output = command
+                .args(["cp", "--no-progress", "--srcs-in", "tree"])
+                .args(["--to", "dst://backup", "--into", "tree", policy])
+                .capture_output()
+                .unwrap();
+            let bodies = |name| destination.object("backup", name).map(|object| object.body);
+            let left: Vec<_> = names.iter().map(|name| bodies(name)).collect();
+            (output.status.code(), left, output_text(&output))
+        });
+        let case = format!("{policy}\n{}\n{}", refuses.2, replaces.2);
+        for (i, body) in replaces.1.iter().enumerate().take(40) {
+            assert_eq!(body.as_deref(), Some(&b"theirs"[..]), "{i} {case}");
+        }
+        assert_eq!(replaces.1, refuses.1, "{case}");
+        assert_eq!(replaces.0, refuses.0, "{case}");
+    }
+}
+
+/// A copy from a pipe learns only from the refused write that an object is there.
+#[cfg(debug_assertions)]
+#[test]
+fn a_stream_leaves_an_object_that_differs_to_a_service_that_would_replace_it() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let source = Store::start("source-key", &[]);
+    // In one request, and in parts.
+    for size in [4, 6 << 20] {
+        std::fs::write(temp.path().join("input"), vec![b'x'; size]).unwrap();
+        for policy in ["--if-exists=error-if-different", "--if-exists=error"] {
+            let destination =
+                Store::start("destination-key", &[("backup", "kept", b"theirs", &[])]);
+            destination.faults.lock().unwrap().ignore_conditions = true;
+            let mut command = syq(temp.path());
+            configure(&mut command, &source, &destination);
+            let output = command
+                .env("SYQ_TEST_S3_REPLACES_REGARDLESS", &destination.address)
+                .stdin(std::fs::File::open(temp.path().join("input")).unwrap())
+                .args([
+                    "cp",
+                    "--src-fd",
+                    "0",
+                    "--to",
+                    "dst://backup",
+                    "--as",
+                    "kept",
+                ])
+                .args([policy, "--performance-tuning", "s3-part-size=5M"])
+                .capture_output()
+                .unwrap();
+            let case = format!("{size} {policy}\n{}", output_text(&output));
+            assert_eq!(output.status.code(), Some(1), "{case}");
+            assert_eq!(
+                destination.object("backup", "kept").unwrap().body,
+                b"theirs",
+                "{case}"
+            );
+        }
+    }
+}
