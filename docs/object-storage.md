@@ -418,7 +418,8 @@ selecting `user-metadata` or `tags` also removes destination-only keys.
 
 Updating anything but tags rewrites the object within S3: it gets a new
 Last-Modified time, and a new version in a versioned bucket. On Google Cloud
-Storage it gets neither, so the old metadata is gone. The object keeps its
+Storage, only an object uploaded in parts gets them. For others, the old
+metadata is gone. The object keeps its
 storage class and encryption settings unless `--s3-header` or
 `--s3-write-header` overrides them, but loses its ACLs, Object Lock settings,
 and custom KMS encryption contexts.
@@ -455,8 +456,7 @@ object that has not changed.
 
 Inside Google Cloud Storage, syq copies an object of any size in one request,
 which can take too long for a very large one between two locations or storage
-classes. It waits for up to two seconds before it copies a large object that was
-just written, and reports an error if that is replaced again meanwhile.
+classes.
 
 With `--if-exists=keep` or `--only-existing`, listings show what is there, also
 between services. Syq then skips an object without asking about it, or its

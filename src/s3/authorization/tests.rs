@@ -1491,14 +1491,6 @@ fn a_create_only_copy_on_cloudflare_is_signed_with_its_own_header() {
     assert!(signer.sign(&part).is_ok());
     let signed = signer.sign(&copy.header(OWN, "*")).unwrap();
     assert!(signed.contains(OWN), "{signed}");
-    // The time of a source that Google cannot tell by its ETag is signed as well.
-    signer.configuration.endpoint = "https://storage.googleapis.com".into();
-    const TIME: &str = "x-amz-copy-source-if-unmodified-since";
-    let dated = Unsigned::new("PUT", "allowed/copy")
-        .header("x-amz-copy-source", "source/key")
-        .header("if-none-match", "*")
-        .header(TIME, "Sun, 13 Sep 2020 12:26:40 GMT");
-    assert!(signer.sign(&dated).unwrap().contains(TIME));
     // Nor can a command replace it.
     assert!(format!("{OWN}: tag").parse::<crate::s3::Header>().is_err());
 }

@@ -416,7 +416,6 @@ fn sent_by_syq(name: &str) -> bool {
                 | "x-amz-acl"
                 | "x-amz-copy-source"
                 | "x-amz-copy-source-if-match"
-                | "x-amz-copy-source-if-unmodified-since"
                 | "x-amz-copy-source-range"
                 | "x-amz-metadata-directive"
                 | "x-amz-tagging-directive"

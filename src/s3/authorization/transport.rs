@@ -611,7 +611,7 @@ mod tests {
     fn the_conditions_of_a_copy_are_signed() {
         for (name, signed) in [
             ("x-amz-copy-source-if-match", true),
-            ("x-amz-copy-source-if-unmodified-since", true),
+            ("x-amz-copy-source", true),
             ("if-none-match", true),
             ("cf-copy-destination-if-none-match", true),
             ("x-amz-date", false),

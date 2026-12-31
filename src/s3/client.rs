@@ -600,17 +600,13 @@ pub(super) fn failure<E: aws_sdk_s3::error::ProvideErrorMetadata>(
     }
 }
 
-/// The service's time when it answered a request, in seconds since the epoch.
+/// What Google Cloud Storage calls the version of an object. It says so in a header
+/// of its own.
 #[derive(Clone, Debug, Default)]
-pub(super) struct ServiceTime(std::sync::Arc<std::sync::OnceLock<i64>>);
-impl ServiceTime {
-    pub fn get(&self) -> Option<i64> {
-        self.0.get().copied()
-    }
-}
-impl Intercept for ServiceTime {
+struct Generation(std::sync::Arc<std::sync::Mutex<Option<String>>>);
+impl Intercept for Generation {
     fn name(&self) -> &'static str {
-        "SyqS3ServiceTime"
+        "SyqS3Generation"
     }
     fn read_after_transmit(
         &self,
@@ -618,13 +614,28 @@ impl Intercept for ServiceTime {
         _: &RuntimeComponents,
         _: &mut ConfigBag,
     ) -> std::result::Result<(), BoxError> {
-        use aws_sdk_s3::primitives::{DateTime, DateTimeFormat};
-        let date = context.response().headers().get("date");
-        let date = date.and_then(|d| DateTime::from_str(d, DateTimeFormat::HttpDate).ok());
-        // The first of several attempts is the earliest.
-        date.map(|date| self.0.get_or_init(|| date.secs()));
+        let generation = context.response().headers().get("x-goog-generation");
+        *self.0.lock().unwrap() = generation.map(str::to_owned);
         Ok(())
     }
+}
+
+/// The version of an object on Google Cloud Storage, if it still has `etag`.
+pub(super) async fn google_version(
+    client: &Client,
+    bucket: &str,
+    key: &str,
+    etag: &str,
+) -> Result<String> {
+    let generation = Generation::default();
+    let head = client.head_object().bucket(bucket).key(key).customize();
+    let head = head.interceptor(generation.clone()).send().await;
+    let head = head.map_err(|error| request_error("S3 HEAD", error))?;
+    if head.e_tag() != Some(etag) {
+        return Err(source_changed("S3 server-side copy"));
+    }
+    let version = generation.0.lock().unwrap().take();
+    version.context("Google Cloud Storage omitted the object's generation")
 }
 
 /// The source of a copy is no longer the one that the copy is for.

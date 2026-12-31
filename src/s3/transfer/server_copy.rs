@@ -910,18 +910,13 @@ impl Engine {
             explicit.flags() != 0 || matching_contents,
             must_be_new,
         );
-        let mut look =
-            Unsigned::new("HEAD", &source.key).bucket(source_bucket, &self.options.bucket);
-        if let Some(version) = &source.version {
-            look = look.query("versionId", version);
+        let mut copy = Prepared::new(request, source.size, must_be_new.then_some(Condition::New));
+        if copy.needs_version(&self.options) {
+            let slot = self.tuning.requests.acquire().await;
+            self.check_cancelled()?;
+            let source = (source_bucket, source.key.as_str());
+            slot.run(copy.name_version(&self.client, source)).await?;
         }
-        let mut copy = Prepared::new(
-            &self.options,
-            request,
-            (look, source_head.last_modified()),
-            source.size,
-            must_be_new.then_some(Condition::New),
-        )?;
         if source.size > self.copy_request_limit(source.size) {
             let selected_tags = if self.args.storage.metadata.tags {
                 Some(

@@ -75,14 +75,11 @@ impl Request {
     }
 }
 
-fn http_date(time: std::time::SystemTime) -> String {
-    use aws_sdk_s3::primitives::{DateTime, DateTimeFormat};
-    let seconds = time
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let time = DateTime::from_secs(seconds as i64);
-    time.fmt(DateTimeFormat::HttpDate).unwrap()
+/// A number for each version of an object, as Google Cloud Storage has.
+fn generation(object: &Stored) -> String {
+    let made_of = format!("{:?} {}", object.headers, object.etag);
+    let digest = md5_hex(&[made_of.as_bytes(), &object.body].concat());
+    u64::from_str_radix(&digest[..15], 16).unwrap().to_string()
 }
 
 /// What other clients do to the objects.
@@ -146,9 +143,6 @@ struct Faults {
     copies_of: Option<&'static str>,
     /// What other clients do right before the next copy inside the store.
     before_copy: Option<Change>,
-    /// What they do right before the HEAD of the object `tree/big` that comes after
-    /// so many others.
-    before_look: Option<(usize, Change)>,
     /// Listings of the bucket `backup` that ask for objects name the directories
     /// instead that these are in.
     name_directories: bool,
@@ -812,17 +806,6 @@ fn serve_store(
         }
         "HEAD" if key.is_empty() => reply(&mut socket, 200, &[], b"", true),
         "HEAD" => {
-            if key == "tree/big" {
-                let mut faults = faults.lock().unwrap();
-                let due = faults.before_look.take_if(|(others, _)| *others == 0);
-                if let Some((_, change)) = due {
-                    change(&mut state.lock().unwrap());
-                }
-                faults
-                    .before_look
-                    .iter_mut()
-                    .for_each(|(others, _)| *others -= 1);
-            }
             let stored = state
                 .lock()
                 .unwrap()
@@ -834,7 +817,7 @@ fn serve_store(
                     let mut fields = object_fields(&stored);
                     fields.push(("Content-Length".into(), stored.body.len().to_string()));
                     if faults.lock().unwrap().copies_of.is_some() {
-                        fields.push(("Date".into(), http_date(std::time::SystemTime::now())));
+                        fields.push(("x-goog-generation".into(), generation(&stored)));
                     }
                     let reports = faults.lock().unwrap().report_checksums;
                     if reports && headers.contains_key("x-amz-checksum-mode") {
@@ -1112,6 +1095,10 @@ fn serve_store(
             .decode_utf8()
             .unwrap()
             .into_owned();
+            let (source, version) = match source.split_once("?versionId=") {
+                Some((source, version)) => (source, Some(version)),
+                None => (source.as_str(), None),
+            };
             let (source_bucket, source_key) = source.split_once('/').unwrap();
             let (service, change) = {
                 let mut faults = faults.lock().unwrap();
@@ -1142,9 +1129,12 @@ fn serve_store(
                 drop(state);
                 return not_found(&mut socket);
             };
-            // Every time in this store is later than those before it.
-            let since = headers.get("x-amz-copy-source-if-unmodified-since");
-            if since.is_some_and(|since| since != copy.last_modified) || must_be_new && there {
+            if version.is_some_and(|version| version != generation(&copy)) {
+                drop(state);
+                let error = b"<Error><Code>NoSuchKey</Code></Error>";
+                return reply(&mut socket, 404, &[], error, false);
+            }
+            if must_be_new && there {
                 drop(state);
                 let error = b"<Error><Code>PreconditionFailed</Code></Error>";
                 return reply(&mut socket, 412, &[], error, false);
