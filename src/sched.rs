@@ -489,8 +489,9 @@ pub struct Jobs {
     /// One bit for each job a worker has asked the destination to prepare
     /// (`first_preparation`).
     prepared: Vec<u64>,
-    /// How many attempts at a job have prepared nothing (`only_compared`).
-    only_compared: HashMap<usize, u32>,
+    /// How many attempts at a job have left nothing beside its destination, if that
+    /// is known (`only_compared`, `only_in_place`).
+    left_nothing: HashMap<usize, u32>,
     /// One bit for each job whose first preparation found partials earlier
     /// copies left for it (`found_earlier_partials`).
     earlier_partials: Vec<u64>,
@@ -619,14 +620,26 @@ impl Jobs {
     /// before.
     pub fn only_compared(&mut self, idx: usize) {
         if !is_marked(&self.prepared, idx) {
-            *self.only_compared.entry(idx).or_default() += 1;
+            *self.left_nothing.entry(idx).or_default() += 1;
         }
     }
 
-    /// Whether an attempt at job `idx` before this one can have left something at
+    /// Job `idx` can only have written to its destination itself so far, and now
+    /// replaces that. The next preparation is the first one for a file beside it.
+    pub fn only_in_place(&mut self, idx: usize) {
+        let attempt = self[idx].attempt;
+        if attempt > 0 {
+            self.left_nothing.insert(idx, attempt);
+        }
+        if let Some(word) = self.prepared.get_mut(idx / 64) {
+            *word &= !(1u64 << (idx % 64));
+        }
+    }
+
+    /// Whether an attempt at job `idx` before this one can have left something beside
     /// the destination.
-    pub fn may_have_written(&self, idx: usize, attempt: u32) -> bool {
-        attempt > self.only_compared.get(&idx).copied().unwrap_or(0)
+    pub fn may_have_staged(&self, idx: usize, attempt: u32) -> bool {
+        attempt > self.left_nothing.get(&idx).copied().unwrap_or(0)
     }
 
     /// Record that job `idx`'s first preparation found partials earlier

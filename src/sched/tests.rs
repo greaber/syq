@@ -3193,19 +3193,19 @@ fn a_requeued_probe_never_lets_the_copy_look_finished() {
 }
 
 #[test]
-fn attempts_that_only_compared_have_written_nothing() {
+fn attempts_that_only_compared_have_left_nothing() {
     let mut jobs = Jobs::default();
-    assert!(!jobs.may_have_written(5, 0));
-    assert!(jobs.may_have_written(5, 1));
+    assert!(!jobs.may_have_staged(5, 0));
+    assert!(jobs.may_have_staged(5, 1));
     for attempt in 1..3 {
         jobs.only_compared(5);
-        assert!(!jobs.may_have_written(5, attempt));
-        assert!(jobs.may_have_written(5, attempt + 1));
+        assert!(!jobs.may_have_staged(5, attempt));
+        assert!(jobs.may_have_staged(5, attempt + 1));
     }
     // Once something is prepared, what ends with a comparison can have left it.
     jobs.first_preparation(6);
     jobs.only_compared(6);
-    assert!(jobs.may_have_written(6, 1));
+    assert!(jobs.may_have_staged(6, 1));
 }
 
 #[test]

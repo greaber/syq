@@ -510,6 +510,9 @@ impl FsOps {
                     || self.inherited_acl(target),
                 )?;
                 if let Some(refused) = refused {
+                    // Another file replaces this one, whatever it has got so far.
+                    drop(held);
+                    stages::take(stages::of(self.stage_scope, target, copy_id, true));
                     return Err(vouch::replace_required(
                         &target.label,
                         UPDATE_IN_PLACE,

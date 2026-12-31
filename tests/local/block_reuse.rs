@@ -1866,7 +1866,7 @@ fn a_source_that_grows_before_it_is_compared_leaves_no_earlier_partial() {
 }
 
 /// Whether it can be updated in place depends on the mode that it has then, also if this
-/// copy has written to it already.
+/// copy has written to it already. If it cannot, what an earlier copy left goes as well.
 #[cfg(debug_assertions)]
 #[test]
 fn a_source_that_changes_is_judged_again_for_an_update_in_place() {
@@ -1886,6 +1886,8 @@ fn a_source_that_changes_is_judged_again_for_an_update_in_place() {
             } else {
                 write(&t.path("dst"), &prng(5 << 20, 1794));
             }
+            let partial = t.path(".dst.syq-tmp.aaaaaaaaaaaaaaaa");
+            write(&partial, &old[..4 << 20]);
             let inode = || fs::metadata(t.path("dst")).unwrap().ino();
             let before = inode();
             let out = copy_changed_at(&t, barrier, &args, || {
@@ -1893,6 +1895,9 @@ fn a_source_that_changes_is_judged_again_for_an_update_in_place() {
                 fs::set_permissions(t.path("src"), fs::Permissions::from_mode(mode)).unwrap();
             });
             assert_eq!(inode() == before, stays, "{barrier} {mode:o}: {out:?}");
+            if !stays {
+                assert_earlier_partial_removed_where_possible(&partial);
+            }
         }
     }
 }

@@ -3089,6 +3089,9 @@ impl Worker {
     /// and counted (`note_replaced`).
     pub(super) fn refuse_in_place(&self, idx: usize, reason: crate::proto::ReplaceReason) {
         let mut jobs = self.sched.jobs.lock().unwrap();
+        if self.opts.inplace_update && jobs[idx].inplace {
+            jobs.only_in_place(idx);
+        }
         let job = &mut jobs[idx];
         job.replace = true;
         if self.opts.inplace_update {
@@ -3378,7 +3381,7 @@ impl Worker {
         // Read the planned count before the RPC so no lock spans the copy.
         let (allow_sequential_local_fallback, replace_partial) = {
             let jobs = self.sched.jobs.lock().unwrap();
-            let replaces = jobs.may_have_written(idx, job.attempt);
+            let replaces = jobs.may_have_staged(idx, job.attempt);
             (jobs.multiple_files(), replaces)
         };
         let mut credited = 0;
@@ -3440,7 +3443,7 @@ impl Worker {
         }
         {
             let mut jobs = self.sched.jobs.lock().unwrap();
-            let repeated = jobs.may_have_written(idx, job.attempt);
+            let repeated = jobs.may_have_staged(idx, job.attempt);
             if !jobs.first_preparation(idx) || repeated || !found {
                 return;
             }
@@ -3606,12 +3609,8 @@ impl Worker {
         });
         // A first preparation whose reply was lost counts as finding none.
         let found = matches!(&sent, Ok(Response::Prepared(prepared)) if prepared.has_candidates);
+        self.note_preparation(idx, job, found);
         let reply = change_ok(sent?, "prepare");
-        // One that is refused has prepared nothing. The next one looks for partials.
-        let refused = (reply.as_ref().err()).and_then(crate::fsops::vouch::replace_reason);
-        if refused.is_none() {
-            self.note_preparation(idx, job, found);
-        }
         // A restricted receiver now holds the file unfinished, unless the
         // preparation only looked and found nothing of it, as the receiver
         // judges.
