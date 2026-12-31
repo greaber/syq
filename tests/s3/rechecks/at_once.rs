@@ -14,7 +14,7 @@ fn store() -> Store {
     store.start_over();
     store
 }
-fn is_question(request: &String) -> bool {
+fn is_question(request: &str) -> bool {
     request.starts_with("HEAD") || request.starts_with("LIST")
 }
 
@@ -24,7 +24,11 @@ impl Store {
         self.forget();
         std::fs::write(self.path("first"), "first").unwrap();
         succeeds(self, self.to_known("cp", ("first", "first"), &[]));
-        assert!(self.log().iter().any(is_question), "{:?}", self.log());
+        assert!(
+            self.log().iter().any(|sent| is_question(sent)),
+            "{:?}",
+            self.log()
+        );
         self.state.objects.lock().unwrap().clear();
     }
     fn upload_to_known(&self, options: &[&str]) -> Output {
@@ -63,7 +67,11 @@ fn succeeds(store: &Store, output: Output) {
 fn new_files_need_no_question_once() {
     let store = store();
     succeeds(&store, store.upload_to_known(&[]));
-    assert!(!store.log().iter().any(is_question), "{:?}", store.log());
+    assert!(
+        !store.log().iter().any(|sent| is_question(sent)),
+        "{:?}",
+        store.log()
+    );
     for name in FILES {
         assert_eq!(store.contents(name), name.as_bytes());
         std::fs::write(store.path("tree").join(name), "changed").unwrap();
@@ -122,7 +130,11 @@ fn a_rerun_needs_only_the_listing() {
         std::fs::write(store.path(&format!("tree/{i}")), "contents").unwrap();
     }
     succeeds(&store, store.upload_to_known(&[]));
-    assert!(!store.log().iter().any(is_question), "{:?}", store.log());
+    assert!(
+        !store.log().iter().any(|sent| is_question(sent)),
+        "{:?}",
+        store.log()
+    );
     store.compared();
     store.wait(100);
     succeeds(&store, store.upload_to_known(&[]));
@@ -168,7 +180,11 @@ fn other_copies_ask_first() {
     std::fs::write(store.path("cache/syq/s3-sent"), "").unwrap();
     asks(store.upload_to_known(&[]));
     succeeds(&store, store.upload_to_known(&["--dry-run"]));
-    assert!(store.log().iter().all(is_question), "{:?}", store.log());
+    assert!(
+        store.log().iter().all(|sent| is_question(sent)),
+        "{:?}",
+        store.log()
+    );
     // A move goes on to remove the files.
     asks(store.to_known("mv", ("tree", "backup"), &[]));
 }
