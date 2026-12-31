@@ -512,22 +512,22 @@ impl UdpMemory {
     /// Data still goes there, as this `route` shows. That it does over TCP is as old as it
     /// was.
     pub(super) fn correct_route(&self, route: &Route) {
+        let Some(place) = &self.memory.place else {
+            return;
+        };
+        let address = place.sign(route.address.ip());
         self.memory.note(|facts| {
-            if let Some(known) = &mut facts.udp_route {
+            // Another copy may have gone to another address meanwhile.
+            let known = facts.udp_route.as_mut();
+            if let Some(known) = known.filter(|known| known.address == address) {
                 (known.segment, known.guarded) = (route.segment, route.guarded);
             }
         });
     }
 
-    /// Nothing gets through there any more, unless it does `over_tcp`.
-    pub(super) fn forget_route(&self, over_tcp: bool) {
-        self.memory.note(|facts| {
-            facts.udp_route = None;
-            if !over_tcp {
-                facts.port_silent = Some(Moment::now());
-                facts.port_answered = None;
-            }
-        });
+    /// Nothing gets through there any more.
+    pub(super) fn forget_route(&self) {
+        self.memory.note(|facts| facts.udp_route = None);
     }
 
     /// How fast its data can begin to go.
@@ -909,11 +909,13 @@ mod tests {
         assert_eq!(look_up("box").route(&addresses), None);
 
         look_up("box").note_route(&route, true);
-        look_up("box").forget_route(true);
+        look_up("box").correct_route(&Route {
+            address: addresses[0],
+            ..smaller
+        });
+        assert_eq!(look_up("box").route(&addresses), Some((route, true)));
+        look_up("box").forget_route();
         assert_eq!(look_up("box").route(&addresses), None);
-        assert!(!look_up("box").memory.is_port_blocked());
-        look_up("box").forget_route(false);
-        assert!(look_up("box").memory.is_port_blocked());
     }
 
     #[test]

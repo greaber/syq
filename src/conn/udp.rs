@@ -378,8 +378,8 @@ impl Untested {
         asked.answer
     }
 
-    /// Whether they have asked long enough without an answer.
-    fn is_unanswered(&self) -> bool {
+    /// Whether they do not ask any more.
+    fn is_over(&self) -> bool {
         let asked = self.probes.lock().unwrap();
         asked.probes.as_ref().is_some_and(|probes| probes.is_over())
     }
@@ -877,10 +877,12 @@ impl UdpRoute {
             };
             let mut doorbell = probes.as_ref().and_then(|probes| probes.doorbell(route));
             if let Some(untested) = &self.untested {
+                // Before looking for an answer, as the last one may just be coming in.
+                let is_over = untested.is_over();
                 match untested.answer(route) {
                     Some(answer) => *route = answer,
                     // It has taken a while until there was something to send.
-                    None if untested.is_unanswered() => {
+                    None if is_over => {
                         self.close(&mut choice, &anyhow!(NOT_ANY_MORE));
                         return None;
                     }
@@ -953,15 +955,6 @@ impl UdpRoute {
         self.untested.is_some() && self.gave_up()
     }
 
-    /// TCP does not get through, either. If probes over UDP were not answered, the server's
-    /// data port seems to be closed.
-    pub(super) fn note_no_tcp(&self) {
-        let untested = self.untested.as_ref();
-        if untested.is_some_and(|it| it.probes.lock().unwrap().answer.is_none()) {
-            self.listener.memory.forget_route(false);
-        }
-    }
-
     /// How data gets there over TCP where an earlier copy's data went over UDP. The first
     /// who asks finds out.
     pub(super) fn over_tcp(&self) -> OverTcp {
@@ -1008,6 +1001,8 @@ impl UdpRoute {
                     let mut choice = copy.choice.lock().unwrap();
                     if copy.is_unanswered(&choice) {
                         copy.close(&mut choice, &anyhow!(NOT_ANY_MORE));
+                    } else if !copy.gave_up() {
+                        copy.over_tcp().tested.clear();
                     }
                 }
             }
@@ -1035,7 +1030,7 @@ impl UdpRoute {
     fn close(&self, choice: &mut Choice, error: &anyhow::Error) {
         // All this before the connections end. Their workers may note more, or be the last
         // of a copy.
-        self.listener.memory.forget_route(true);
+        self.listener.memory.forget_route();
         self.connection_failed(error);
         if let Some(untested) = &self.untested {
             untested.stop();

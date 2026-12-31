@@ -5528,10 +5528,6 @@ impl RemoteSpec {
     /// connections go over TCP if that does, and else over SSH.
     fn go_over_tcp(&self, info: &TcpInfo, udp: &UdpRoute) -> TcpInfo {
         let udp::OverTcp { addresses, tested } = udp.over_tcp();
-        let is_first = !std::sync::Arc::ptr_eq(&tested, &info.tested);
-        if is_first && addresses.is_empty() {
-            udp.note_no_tcp();
-        }
         let info = TcpInfo {
             addrs: addresses,
             tested,

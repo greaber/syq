@@ -769,8 +769,6 @@ fn a_copy_goes_another_way_where_udp_got_through_before() {
         // No connection waited until it had to give up on its own.
         assert!(took.get().as_secs() < 5, "{:?}: {log}", took.get());
         assert!(facts()["udp_route"].is_null());
-        // It did answer what was asked from the port that the firewall knows.
-        assert!(facts()["port_silent"].is_null());
 
         // This one asks, and finds what the firewall does let in.
         let log = copy("third", true);
@@ -798,9 +796,9 @@ fn a_copy_goes_another_way_where_udp_got_through_before() {
     }
 }
 
-/// Nothing but SSH gets through any more. The next copy waits less for the port.
+/// Nothing but SSH gets through any more. The next copy asks, and later ones know.
 #[test]
-fn a_copy_remembers_that_a_port_where_udp_got_through_is_closed() {
+fn a_copy_goes_over_ssh_where_udp_got_through_before() {
     let t = Tmp::new();
     tree(&t);
     let copy = |to: &str, blocked: bool| {
@@ -824,8 +822,9 @@ fn a_copy_remembers_that_a_port_where_udp_got_through_is_closed() {
     let said = log.matches("over SSH from now on").count();
     assert_eq!(said, 1, "{log}");
     let facts = connection_memories(&t).pop().unwrap().1;
-    assert!(facts["udp_route"].is_null() && facts["port_answered"].is_null());
-    assert!(facts["port_silent"].is_u64(), "{facts}");
+    assert!(facts["udp_route"].is_null(), "{facts}");
+    let log = copy("third", true);
+    assert!(!log.contains("used at once"), "{log}");
 }
 
 /// For a day, copies that go the same way then use TCP from the start.
