@@ -961,8 +961,10 @@ async fn source_lookups_bound_probes_without_waiting_for_them() {
     assert!(pools.choose(&request).is_none());
     SHARE_LOOKUP
         .scope((), async {
-            let few: Vec<_> = (0..INDEPENDENT).map(|_| choose()).collect();
-            assert!(few.iter().all(|t| t.opening.is_none() && t.wait.is_none()));
+            let first: Vec<_> = (0..MAX_PROBES).map(|_| choose()).collect();
+            assert!(first
+                .iter()
+                .all(|t| t.opening.is_none() && t.wait.is_none()));
             let probes: Vec<_> = (0..MAX_PROBES).map(|_| choose()).collect();
             assert!(probes.iter().all(|t| t.opening.is_some()));
             let next = choose();
@@ -1015,8 +1017,8 @@ async fn source_lookups_share_with_the_download_without_a_listing() {
                 let head = Request::head(&peer.url).body(SdkBody::empty()).unwrap();
                 connector.call(HttpRequest::try_from(head).unwrap())
             };
-            // Hold the first few independent checks without polling them.
-            let few: Vec<_> = (0..INDEPENDENT).map(|_| next()).collect();
+            // Hold the first group of HTTP/1.1 checks without polling them.
+            let first: Vec<_> = (0..MAX_PROBES).map(|_| next()).collect();
             let check = async |response: HttpResponse| {
                 assert_eq!(response.headers().get("socket"), Some("0"));
                 assert_eq!(response.body().content_length(), Some(0));
@@ -1031,7 +1033,7 @@ async fn source_lookups_share_with_the_download_without_a_listing() {
             };
             check(next().await.unwrap()).await;
             assert!(peer.ahead.asked(&url).is_some());
-            drop(few);
+            drop(first);
             check(next().await.unwrap()).await;
         })
         .await;
