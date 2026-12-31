@@ -4837,8 +4837,16 @@ impl Engine {
         // new_download_state already set the length, including any trailing hole.
         if !self.args.sparse {
             let allocation = file.clone();
-            let listed = self.progress.scan_done.load(Relaxed);
-            let left = listed.then(|| self.progress.bytes_left());
+            // Unless the listing goes on, or was wrong about this object. Each file
+            // can take up to a page more than its length.
+            let known = self.progress.scan_done.load(Relaxed) && size == job.size;
+            let left = known.then(|| {
+                let pages = self
+                    .progress
+                    .files_left()
+                    .saturating_mul(super::writer::page());
+                self.progress.bytes_left().saturating_add(pages)
+            });
             let allocate = move || super::writer::allocate(&allocation, size, left);
             let allocated = tokio::task::spawn_blocking(allocate)
                 .await
