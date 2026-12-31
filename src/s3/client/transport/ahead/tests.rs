@@ -508,11 +508,7 @@ async fn small_uploads_reuse_the_connections_that_negotiated_http2() {
         let connect = super::super::Connect::new(ahead.clone(), Some(trust), false);
         let pools = super::super::multiplex::Pools::new(connect);
         for _ in 0..shared {
-            let never = Arc::new(|| Box::pin(std::future::pending()) as _);
-            let (ready, setup) = pools
-                .open(to.clone(), never, Default::default())
-                .await
-                .unwrap();
+            let (ready, setup) = pools.open(to.clone()).await.unwrap();
             assert!(matches!(ready, Ready::Shared(_)));
             assert!(!setup.is_zero());
         }

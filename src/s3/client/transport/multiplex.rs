@@ -7,8 +7,8 @@
 use super::{
     super::continuations::{self, listing},
     ahead::Ready,
-    connect_to, http1, pool, ports, CaptureSmithyConnection, Config, Connect, ConnectionMetadata,
-    ConnectorError, HttpResponse, SdkBody, Stream, Tcp, TokioIo,
+    connect_to, http1, pool, ports, CaptureSmithyConnection, Config, Connect, ConnectTimedOut,
+    ConnectionMetadata, ConnectorError, HttpResponse, SdkBody, Stream, TokioIo, CONNECT_TIMEOUT,
 };
 use crate::s3::{client::BODY_IDLE_TIMEOUT, tuning::FIRST_TRIP as SMALL};
 use bytes::Bytes;
@@ -34,6 +34,8 @@ const INDEPENDENT: usize = 8;
 const MAX_CALLBACK_PROBES: usize = 64;
 // As in the usual pool, free connections that have been idle for 90 s.
 const IDLE: Duration = Duration::from_secs(90);
+/// The longest that a request waits for a stream of an open connection.
+const SPARE: Duration = Duration::from_secs(1);
 
 tokio::task_local! {
     static OBJECT_SIZE: u64;
@@ -437,10 +439,7 @@ impl Pools {
         } else if !state.ready.is_empty() && opening {
             // A whole burst needn't open one HTTP/1.1 connection per
             // request while its HTTP/2 connections are still on the way.
-            turn.wait = Some((
-                state.available.clone(),
-                (2 * state.setup).min(Duration::from_secs(1)),
-            ));
+            turn.wait = Some((state.available.clone(), (2 * state.setup).min(SPARE)));
         }
         Some(turn)
     }
@@ -453,31 +452,21 @@ impl Pools {
         }
         None
     }
-    /// While there is no port for it, the request may get something else `instead`.
-    pub(super) async fn open(
-        &self,
-        uri: Uri,
-        instead: ports::Instead,
-        waited: ports::Waited,
-    ) -> Result<(Ready, Duration), ConnectorError> {
+    pub(super) async fn open(&self, uri: Uri) -> Result<(Ready, Duration), ConnectorError> {
         if let Some((socket, setup)) = self.prepared(&uri) {
             return Ok((Ready::Shared(socket), setup));
         }
         let started = Instant::now();
-        let patience = ports::Patience::new(instead, waited.clone());
-        let tcp = Tcp {
-            patience: Some(patience.clone()),
-            ..self.connect.tcp.clone()
-        };
-        let (https, http2) = (self.connect.https.clone(), Some(self.tls.clone()));
-        let connect = Box::pin(async move {
-            let stream = connect_to(uri, tcp, https, http2).await;
-            Ready::start(stream.map_err(ConnectorError::io)?).await
-        });
-        let ready = ports::within_time(Some(&patience), connect)
-            .await
-            .map_err(|error| ConnectorError::timeout(error.into()))??;
-        Ok((ready, started.elapsed().saturating_sub(waited.total())))
+        let stream = connect_to(
+            uri,
+            self.connect.tcp.clone(),
+            self.connect.https.clone(),
+            Some(self.tls.clone()),
+        )
+        .await
+        .map_err(ConnectorError::io)?;
+        let ready = Ready::start(stream).await?;
+        Ok((ready, started.elapsed()))
     }
 }
 
@@ -510,16 +499,7 @@ impl Turn {
         wait: Duration,
         upload: bool,
     ) -> Option<Arc<Socket>> {
-        Self::stream(&self.origin, &available, Instant::now() + wait, upload).await
-    }
-
-    /// Take a stream of a connection to `origin` that has room before the `deadline`.
-    async fn stream(
-        origin: &Mutex<Origin>,
-        available: &Available,
-        deadline: Instant,
-        upload: bool,
-    ) -> Option<Arc<Socket>> {
+        let deadline = Instant::now() + wait;
         let queue = if upload {
             &available.uploads
         } else {
@@ -528,7 +508,7 @@ impl Turn {
         loop {
             let changed = queue.notified();
             {
-                let mut state = origin.lock().unwrap();
+                let mut state = self.origin.lock().unwrap();
                 if state.http1 {
                     return None;
                 }
@@ -557,29 +537,6 @@ impl Turn {
         state.http1 || state.ready.is_empty()
     }
 
-    /// Take a stream of another connection to `origin` for as long as this is asked for,
-    /// and tell when there is one.
-    fn instead(
-        origin: &Arc<Mutex<Origin>>,
-        upload: bool,
-    ) -> (ports::Instead, Arc<Mutex<Option<Arc<Socket>>>>) {
-        let found = Arc::<Mutex<Option<Arc<Socket>>>>::default();
-        let (origin, stream) = (origin.clone(), found.clone());
-        let instead: ports::Instead = Arc::new(move || {
-            let (origin, stream) = (origin.clone(), stream.clone());
-            Box::pin(async move {
-                let available = origin.lock().unwrap().available.clone();
-                let end = Instant::now() + ports::LONGEST;
-                match Self::stream(&origin, &available, end, upload).await {
-                    Some(socket) => *stream.lock().unwrap() = Some(socket),
-                    // It has no streams, or it takes too long for a port as well.
-                    None => std::future::pending().await,
-                }
-            })
-        });
-        (instead, found)
-    }
-
     pub(super) async fn send(
         mut self,
         mut request: Request<SdkBody>,
@@ -591,42 +548,54 @@ impl Turn {
                 .spare(available, wait, request.method() == Method::PUT)
                 .await;
         }
-        let waited = ports::Waited::default();
-        if let Some(pools) = self.opening.clone() {
-            let upload = request.method() == Method::PUT;
-            let (instead, found) = Self::instead(&self.origin, upload);
-            let opened = (pools.open(request.uri().clone(), instead, waited.clone())).await;
-            // The request that got a stream instead must return it, so nothing may wait
-            // before the turn has it.
-            let found = found.lock().unwrap().take();
-            if let Some(socket) = found {
-                self.origin.lock().unwrap().opening -= 1;
-                self.socket = Some(socket);
-            } else {
-                let (ready, setup) = opened?;
-                let socket = match ready {
-                    Ready::Shared(socket) => socket,
-                    Ready::Single(stream) => {
-                        pools.connect.ahead.http1(request.uri());
-                        {
-                            let mut state = self.origin.lock().unwrap();
-                            state.http1 = true;
-                            state.ready.clear();
-                            state.available.reads.notify_waiters();
-                            state.available.uploads.notify_waiters();
-                        }
-                        let handoff = (
-                            request.uri().authority().unwrap().clone(),
-                            Mutex::new(Some(stream)),
-                        );
-                        let response = http1(&usual, request, reuse, true);
-                        return HTTP1.scope(handoff, response).await;
-                    }
-                };
-                Origin::add(&self.origin, socket.clone(), setup);
-                self.socket = Some(socket);
+        let opened = match &self.opening {
+            Some(pools) => {
+                let open = Box::pin(pools.open(request.uri().clone()));
+                let opened = tokio::time::timeout(CONNECT_TIMEOUT, open).await;
+                Some(opened.map_err(|_| ConnectorError::timeout(ConnectTimedOut.into()))?)
             }
+            None => None,
+        };
+        if opened.as_ref().is_some_and(|opened| {
+            let error = opened.as_ref().err();
+            error.is_some_and(|error| ports::is_shortage(error))
+        }) {
+            // Go on without another connection. One that is open may have room, and the
+            // usual pool knows how to wait for a port.
             self.opening = None;
+            let available = {
+                let mut state = self.origin.lock().unwrap();
+                state.opening -= 1;
+                (!state.ready.is_empty()).then(|| state.available.clone())
+            };
+            if let Some(available) = available {
+                let upload = request.method() == Method::PUT;
+                self.socket = self.spare(available, SPARE, upload).await;
+            }
+        } else if let (Some(opened), Some(pools)) = (opened, &self.opening) {
+            let (ready, setup) = opened?;
+            let socket = match ready {
+                Ready::Shared(socket) => socket,
+                Ready::Single(stream) => {
+                    pools.connect.ahead.http1(request.uri());
+                    {
+                        let mut state = self.origin.lock().unwrap();
+                        state.http1 = true;
+                        state.ready.clear();
+                        state.available.reads.notify_waiters();
+                        state.available.uploads.notify_waiters();
+                    }
+                    let handoff = (
+                        request.uri().authority().unwrap().clone(),
+                        Mutex::new(Some(stream)),
+                    );
+                    let response = http1(&usual, request, reuse, true);
+                    return HTTP1.scope(handoff, response).await;
+                }
+            };
+            Origin::add(&self.origin, socket.clone(), setup);
+            self.opening = None;
+            self.socket = Some(socket);
         }
         let Some(socket) = &self.socket else {
             return http1(&usual, request, reuse, self.is_alone()).await;
@@ -715,10 +684,6 @@ impl Turn {
                 .and_then(|v| v.to_str().ok()?.parse().ok())
         };
         let follow = continuations::can_watch(follow, &response);
-        let mut response = response;
-        response
-            .extensions_mut()
-            .insert(ports::PortWait(waited.total()));
         HttpResponse::try_from(response.map(|body| {
             let answer = Answer {
                 body,

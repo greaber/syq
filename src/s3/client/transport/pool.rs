@@ -54,25 +54,10 @@ impl Asks {
         REQUEST.scope(self, response).await
     }
 }
-/// How the request that asks for a connection waits for a port: until it has taken another
-/// from the pool, which leaves the one that is being opened for it in the background.
+/// How the request that asks for a connection waits for a port.
 pub(super) fn patience() -> Option<ports::Patience> {
-    let Asks {
-        capture: request,
-        waited,
-        ..
-    } = REQUEST.try_with(Clone::clone).ok()?;
-    // As in `open`.
-    let before = request.connection_metadata().is_some();
-    let taken: ports::Instead = Arc::new(move || {
-        let mut request = request.clone();
-        Box::pin(async move {
-            if before || request.wait_for_connection_metadata().await.is_none() {
-                std::future::pending::<()>().await;
-            }
-        })
-    });
-    Some(ports::Patience::new(taken, waited?))
+    let asks = REQUEST.try_with(Clone::clone).ok()?;
+    Some(ports::Patience::new(asks.capture, asks.waited?))
 }
 pub(super) fn took_another() -> BoxError {
     std::io::Error::other("request took a pooled connection").into()

@@ -42,6 +42,7 @@ use std::{
     pin::Pin,
     sync::{Arc, OnceLock, Weak},
     task::{Context, Poll},
+    time::Duration,
 };
 use tokio::{net::TcpStream, time::Instant};
 use tower_service::Service;
@@ -314,19 +315,21 @@ fn metadata(connection: &CaptureConnection) -> Option<ConnectionMetadata> {
     Some(metadata.poison_fn(poison).build())
 }
 
+/// The first cause of an `error` that is of this kind.
+fn source<'a, E: Error + 'static>(error: &'a (dyn Error + 'static)) -> Option<&'a E> {
+    let mut next = Some(error);
+    while let Some(error) = next {
+        if let Some(found) = error.downcast_ref() {
+            return Some(found);
+        }
+        next = error.source();
+    }
+    None
+}
+
 /// How the SDK is to see an error of the connection: which of them pass, and
 /// may be tried again, depends on it.
 fn classify(error: legacy::Error) -> ConnectorError {
-    fn source<E: Error + 'static>(error: &legacy::Error) -> Option<&E> {
-        let mut next: Option<&(dyn Error + 'static)> = Some(error);
-        while let Some(error) = next {
-            if let Some(found) = error.downcast_ref() {
-                return Some(found);
-            }
-            next = error.source();
-        }
-        None
-    }
     if source::<ConnectTimedOut>(&error).is_some() {
         return ConnectorError::timeout(error.into());
     }
@@ -576,7 +579,8 @@ impl Service<http::Uri> for Tcp {
             }
             if let Some(ahead) = ahead.upgrade() {
                 let began = looked_up.get().copied().unwrap_or(began);
-                ahead.connected(&uri, began.elapsed());
+                let waited = patience.map_or(Duration::ZERO, |patience| patience.waited.total());
+                ahead.connected(&uri, began.elapsed().saturating_sub(waited));
             }
             Ok(stream)
         })

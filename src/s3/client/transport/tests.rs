@@ -607,6 +607,36 @@ async fn requests_do_not_wait_for_a_port_forever() {
     assert!(fail().await - again < Duration::from_secs(1));
 }
 
+/// If the name of the service cannot be looked up for a moment, that says nothing about ports,
+/// so the wait for one goes on to the same end.
+#[tokio::test(start_paused = true)]
+async fn a_failed_lookup_does_not_begin_another_wait_for_a_port() {
+    let ports = ports::Ports::default();
+    let to = "http://storage.example/".parse().unwrap();
+    let began = Instant::now();
+    let attempts = std::cell::Cell::new(0);
+    let connect = || {
+        attempts.set(attempts.get() + 1);
+        let no_port = std::io::Error::from(std::io::ErrorKind::AddrNotAvailable);
+        let error: BoxError = match attempts.get() % 100 {
+            0 => ResolveDnsError::new("not now").into(),
+            _ => no_port.into(),
+        };
+        async { Err::<(), _>(error) }
+    };
+    let capture = || capture_connection(&mut http::Request::new(()));
+    loop {
+        let patience = ports::Patience::new(capture(), Default::default());
+        let reaches = async || true;
+        let error = ports.connect(&to, Some(&patience), &reaches, connect).await;
+        if source::<ResolveDnsError>(&*error.unwrap_err()).is_none() {
+            break;
+        }
+    }
+    let end = ports::LONGEST..ports::LONGEST + Duration::from_secs(1);
+    assert!(end.contains(&began.elapsed()), "{:?}", began.elapsed());
+}
+
 /// Another request gives its connection back while this one, which has found a port in the
 /// meantime, goes through TLS. That is not in vain.
 #[tokio::test]

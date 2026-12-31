@@ -109,15 +109,15 @@ fn has_route(address: IpAddr) -> bool {
 }
 
 /// The connector tries the addresses of one family after those of the other, and reports only
-/// what came of the last. So leave out a family that this machine cannot use.
+/// what came of the last. So leave out those that this machine cannot reach anyway.
 fn usable(mut addresses: Vec<IpAddr>, has_route: impl Fn(IpAddr) -> bool) -> Vec<IpAddr> {
-    let first = |v4| addresses.iter().find(move |ip| ip.is_ipv4() == v4).copied();
-    if let (Some(v4), Some(v6)) = (first(true), first(false)) {
-        match (has_route(v4), has_route(v6)) {
-            (true, false) => addresses.retain(IpAddr::is_ipv4),
-            (false, true) => addresses.retain(IpAddr::is_ipv6),
-            _ => {}
-        }
+    let routes: Vec<_> = addresses
+        .iter()
+        .map(|address| has_route(*address))
+        .collect();
+    if routes.contains(&true) {
+        let mut routes = routes.into_iter();
+        addresses.retain(|_| routes.next().unwrap());
     }
     addresses
 }
@@ -588,16 +588,15 @@ mod tests {
     }
 
     #[test]
-    fn leaves_out_only_a_family_that_this_machine_cannot_use() {
+    fn leaves_out_only_addresses_that_this_machine_cannot_reach() {
         let all: Vec<IpAddr> = ["2001:db8::1", "192.0.2.1", "2001:db8::2", "192.0.2.2"]
             .map(|ip| ip.parse().unwrap())
             .into();
-        let (v4, v6): (Vec<IpAddr>, Vec<IpAddr>) = all.iter().partition(|ip| ip.is_ipv4());
+        let v4: Vec<IpAddr> = vec![all[1], all[3]];
         assert_eq!(usable(all.clone(), |ip| ip.is_ipv4()), v4);
-        assert_eq!(usable(all.clone(), |ip| ip.is_ipv6()), v6);
+        assert_eq!(usable(all.clone(), |ip| ip != all[0]), all[1..]);
         assert_eq!(usable(all.clone(), |_| true), all);
         assert_eq!(usable(all.clone(), |_| false), all);
-        assert_eq!(usable(v6.clone(), |_| false), v6);
     }
 
     #[tokio::test]

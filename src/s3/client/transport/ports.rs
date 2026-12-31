@@ -13,13 +13,12 @@
 //!
 //! Only the wait for a port ends when the request gets something else. A connection that
 //! has got a port is finished for the next request.
-use super::{BoxError, ConnectTimedOut, CONNECT_TIMEOUT};
+use super::{BoxError, CaptureConnection, ConnectTimedOut, ResolveDnsError, CONNECT_TIMEOUT};
 use http::uri::Authority;
 use std::{
     collections::HashMap,
     error::Error,
     future::Future,
-    pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
         Arc, Mutex,
@@ -37,11 +36,8 @@ const PAUSE: Duration = Duration::from_millis(100);
 /// other reasons.
 pub(super) const LONGEST: Duration = Duration::from_secs(90);
 
-/// Ends once a request has got something else than a connection of its own.
-pub(super) type Instead = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
-
 /// How long a request has waited for a port, and since when it does now.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Waited(Arc<Mutex<(Duration, Option<Instant>)>>);
 impl Waited {
     pub fn total(&self) -> Duration {
@@ -60,20 +56,32 @@ impl Waited {
 #[derive(Clone, Copy, Debug)]
 pub(in crate::s3) struct PortWait(pub Duration);
 
-/// How a request waits for a port.
-#[derive(Clone)]
+/// How a request waits for a port: until it has taken a connection from the pool, which
+/// leaves the one that is being opened for it in the background.
+#[derive(Clone, Debug)]
 pub(super) struct Patience {
-    instead: Instead,
-    waited: Waited,
-}
-impl std::fmt::Debug for Patience {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Patience")
-    }
+    pub waited: Waited,
+    /// Tells which connection the request got. Hyper can try again after one from the pool
+    /// failed before anything was sent. This then describes the previous attempt, and tells
+    /// nothing.
+    capture: Option<CaptureConnection>,
 }
 impl Patience {
-    pub fn new(instead: Instead, waited: Waited) -> Self {
-        Self { instead, waited }
+    pub fn new(capture: CaptureConnection, waited: Waited) -> Self {
+        let before = capture.connection_metadata().is_some();
+        Self {
+            waited,
+            capture: (!before).then_some(capture),
+        }
+    }
+    /// Ends once the request has taken a connection from the pool.
+    async fn taken(&self) {
+        if let Some(mut capture) = self.capture.clone() {
+            if capture.wait_for_connection_metadata().await.is_some() {
+                return;
+            }
+        }
+        std::future::pending().await
     }
 }
 
@@ -127,17 +135,12 @@ fn none_free() -> BoxError {
     std::io::Error::from(std::io::ErrorKind::AddrNotAvailable).into()
 }
 /// Whether a TCP connection failed as if there were no port for it.
-fn is_shortage(error: &BoxError) -> bool {
-    let mut next: Option<&(dyn Error + 'static)> = Some(&**error);
-    while let Some(error) = next {
-        if let Some(error) = error.downcast_ref::<std::io::Error>() {
-            // macOS has another error for IPv6.
-            let ipv6 = cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EAGAIN);
-            return ipv6 || error.kind() == std::io::ErrorKind::AddrNotAvailable;
-        }
-        next = error.source();
-    }
-    false
+pub(super) fn is_shortage(error: &(dyn Error + 'static)) -> bool {
+    super::source::<std::io::Error>(error).is_some_and(|error| {
+        // macOS has another error for IPv6.
+        let ipv6 = cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EAGAIN);
+        ipv6 || error.kind() == std::io::ErrorKind::AddrNotAvailable
+    })
 }
 
 impl Ports {
@@ -183,12 +186,16 @@ impl Ports {
                         false => Err(none_free()),
                     };
                     match connected {
-                        Err(error) if is_shortage(&error) => {
+                        Err(error) if is_shortage(&*error) => {
                             if looks.is_none() && !reaches().await {
                                 return Err(error);
                             }
                             towards.failed();
                             error
+                        }
+                        // The name of the service could not be looked up.
+                        Err(error) if super::source::<ResolveDnsError>(&*error).is_some() => {
+                            return Err(error);
                         }
                         connected => {
                             towards.found(looks);
@@ -281,7 +288,7 @@ impl Towards {
         };
         let waited = tokio::select! {
             biased;
-            () = (patience.instead)() => {
+            () = patience.taken() => {
                 if let Some(shortage) = &mut *self.shortage.lock().unwrap() {
                     shortage.since = Instant::now();
                 }

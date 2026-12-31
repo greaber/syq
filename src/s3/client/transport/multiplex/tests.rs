@@ -1726,3 +1726,38 @@ async fn requests_beyond_all_streams_do_not_wait_for_a_port() {
         () = answers => {}
     }
 }
+
+/// Without a port for the first HTTP/2 connection, a batch of small objects goes on with the
+/// HTTP/1.1 connections that there are.
+#[tokio::test]
+async fn small_objects_share_other_connections_while_there_is_no_port() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (config, trust) = certified();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}/bucket/one", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let socket = listener.accept().await.unwrap().0;
+        let mut connection = acceptor.accept(socket).await.unwrap();
+        let mut head = Vec::new();
+        while let Ok(byte) = connection.read_u8().await {
+            head.push(byte);
+            if head.ends_with(b"\r\n\r\n") {
+                head.clear();
+                let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                connection.write_all(answer).await.unwrap();
+                connection.flush().await.unwrap();
+            }
+        }
+    });
+    let mut connect = Connect::new(Arc::default(), Some(trust), false);
+    connect.tcp.ports = Arc::new(ports::Ports::with_room(1));
+    let client = SharedHttpClient::new(super::super::over(connect));
+    get(&client, &url).await.unwrap();
+    let batch = (0..4 * INDEPENDENT).map(|_| whole_object(4, get(&client, &url)));
+    let limit = Duration::from_secs(10);
+    let batch = futures_util::future::join_all(batch);
+    let batch = tokio::time::timeout(limit, batch).await.unwrap();
+    assert!(batch.iter().all(Result::is_ok), "{batch:?}");
+    server.abort();
+}
