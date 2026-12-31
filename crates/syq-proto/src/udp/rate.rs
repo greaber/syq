@@ -204,9 +204,9 @@ impl Speed {
         }
     }
 
-    /// Whether a copy begins with short pulses. Long ones tell how fast the path is, but where
-    /// a queue on the way is short, it drops a part of each. If this is no guess, they tell
-    /// nothing new.
+    /// Whether a copy begins without pulses of several connections together. They tell how
+    /// fast the path is, but where a queue on the way is short, it drops a part of each. If
+    /// this is no guess, they tell nothing new.
     fn begins_smoothly(&self) -> bool {
         self.smooth || !self.is_guess()
     }
@@ -376,9 +376,9 @@ pub(super) struct Controller {
     pulse_began: Time,
     pulse_sent: u64,
     pulse: u64,
-    /// Send only short pulses, which fit the path.
+    /// Pause after whatever one connection sends at once.
     smooth: bool,
-    /// Since a queue on the way turned out too short for long ones, now or earlier.
+    /// Since a queue on the way turned out too short for more, now or earlier.
     short_queue: bool,
     /// The other end did not get what it was told of the path.
     news_lost: bool,
@@ -487,7 +487,7 @@ impl Controller {
             tallies: VecDeque::from([Tally::new(now, TallyKind::Other)]),
             grown: 0.0,
             bursts: Bursts::default(),
-            burst_at: 0,
+            burst_at: now,
             arrivals: Arrivals::default(),
             arrivals_due: false,
             proven: 0.0,
@@ -507,7 +507,7 @@ impl Controller {
             pulse_began: now,
             pulse_sent: 0,
             pulse: if smooth {
-                FIRST_QUANTUM
+                0
             } else {
                 FIRST_WINDOW.min(first_window)
             },
@@ -538,7 +538,7 @@ impl Controller {
         self.smooth = speed.begins_smoothly();
         self.short_queue = speed.smooth;
         self.pulse = if self.smooth {
-            FIRST_QUANTUM
+            0
         } else {
             FIRST_WINDOW.min(self.first_window)
         };
@@ -997,10 +997,10 @@ impl Controller {
         // Pause for what the whole pulse should have taken.
         let sent = std::mem::take(&mut self.pulse_sent);
         self.next_send = self.pulse_began + (sent as f64 / self.rate() * SECOND as f64) as Time;
-        let round = self.rate() * self.min_round_trip as f64 / SECOND as f64;
         if self.smooth {
-            self.pulse = (round as u64 / 4).clamp(4 * PACKET, FIRST_QUANTUM);
+            self.pulse = 0;
         } else if !self.untried() {
+            let round = self.rate() * self.min_round_trip as f64 / SECOND as f64;
             self.pulse = (round as u64 / 4).clamp(*PULSES.start(), *PULSES.end());
         }
     }
@@ -2150,11 +2150,11 @@ mod tests {
         for other in [Some(20), Some(60), Some(200), None] {
             assert_eq!(first(other, Some(known(20.0, false))), FIRST_WINDOW);
         }
-        // Its pulses are short, unless long ones can still tell something. What was too much for
+        // It goes without pulses, unless they can still tell something. What was too much for
         // a queue on the way at once still is.
         let is_smooth = |speed| {
             let path = Controller::new(0, Some(100 * MILLISECOND), Some(speed));
-            assert_eq!(path.smooth, path.pulse == FIRST_QUANTUM);
+            assert_eq!(path.smooth, path.pulse == 0);
             path.smooth
         };
         let guess = known(20.0, true);

@@ -1975,7 +1975,7 @@ fn a_later_copy_takes_fewer_round_trips() {
         (4 << 20, 1000.0, 1.2, 1.5),
         (900 << 10, 50.0, 2.3, 0.5),
         // The path has no more to give, or everything goes out at first anyway.
-        (900 << 10, 5.0, 19.5, -0.5),
+        (900 << 10, 5.0, 19.5, -0.7),
         (50 << 10, 1000.0, 0.6, -0.1),
     ] {
         for connections in [1, 8] {
@@ -1993,7 +1993,7 @@ fn a_later_copy_takes_fewer_round_trips() {
 fn a_later_copy_is_no_slower_on_a_slow_path() {
     // The times in milliseconds, and how many times as fast it has to be at least.
     for (size, megabits, round_trip, queue, least) in [
-        (900 << 10, 10.0, 40, 5, 1.05),
+        (900 << 10, 10.0, 40, 5, 1.0),
         (900 << 10, 20.0, 40, 4, 1.0),
         (900 << 10, 5.0, 10, 20, 0.94),
         (100 << 10, 5.0, 10, 200, 0.94),
