@@ -661,6 +661,39 @@ async fn callbacks_use_existing_connections_before_making_offers() {
 }
 
 #[tokio::test]
+async fn named_gets_reuse_connections_then_offer_a_bounded_pool() {
+    let ahead = Arc::new(Ahead::default());
+    let pools = Arc::new(Pools::new(Connect::new(ahead.clone(), None, false)));
+    let get = Request::get("https://example.test/a")
+        .body(SdkBody::empty())
+        .unwrap();
+    let head = Request::head(get.uri()).body(SdkBody::empty()).unwrap();
+    for _ in 0..256 {
+        ahead.connected(get.uri(), Duration::from_millis(150));
+    }
+    let count = || {
+        let choose = || pools.choose(&get).unwrap();
+        let turns = (0..256).map(|_| choose()).collect::<Vec<_>>();
+        let probes = turns
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| t.opening.is_some().then_some(i))
+            .collect::<Vec<_>>();
+        assert!(pools.choose(&head).is_none());
+        assert!(turns.iter().all(|t| t.wait.is_none()));
+        probes
+    };
+    whole_object(4096, async {
+        assert_eq!(count(), [INDEPENDENT]);
+        ahead.named_downloads();
+        assert_eq!(count(), (64..128).collect::<Vec<_>>());
+        // Dropping the turns, including cancelled probes, released the slots.
+        assert_eq!(count(), (64..128).collect::<Vec<_>>());
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn retries_of_callback_puts_and_gets_use_the_ordinary_pool_on_either_route() {
     use crate::s3::{client::transport::Pool, tuning};
     let budget = Arc::new(tuning::Budget::new(None, None));

@@ -1643,13 +1643,17 @@ impl Budget {
     /// A run of tiny files must not leave the next, larger ones opening
     /// a connection per request at the higher limit. Check the whole plan
     /// before the first request. Fixed limits have no controller.
-    pub fn planned_downloads(&self, whole: bool, mut sizes: impl Iterator<Item = u64>) {
+    /// Return whether these reads can grow faster on shared connections.
+    pub fn planned_downloads(&self, whole: bool, mut sizes: impl Iterator<Item = u64>) -> bool {
         if !whole || sizes.any(|size| size > FIRST_TRIP) {
-            return;
+            return false;
         }
-        if let Some(control) = &mut self.state.lock().unwrap().control {
-            control.small_downloads = control.policy.growth == Growth::IfShared;
-        }
+        let mut state = self.state.lock().unwrap();
+        let Some(control) = &mut state.control else {
+            return false;
+        };
+        control.small_downloads = control.policy.growth == Growth::IfShared;
+        control.small_downloads
     }
     /// Short callbacks and requests waiting for signatures can queue
     /// far ahead of the service. Start by doubling the request count,

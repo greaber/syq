@@ -30,7 +30,7 @@ use tokio::{sync::Notify, time::Instant};
 // Don't pay for a separate pool when a handful of warm connections suffice.
 const INDEPENDENT: usize = 8;
 // The pool size for 4,096 requests once the protocol is known.
-const MAX_CALLBACK_PROBES: usize = 64;
+const MAX_PROBES: usize = 64;
 // As in the usual pool, free connections that have been idle for 90 s.
 const IDLE: Duration = Duration::from_secs(90);
 
@@ -419,12 +419,18 @@ impl Pools {
         };
         let spread = paths.saturating_mul(paths) < state.active;
         let grow = if state.ready.is_empty() {
-            // A callback batch has no initial listing. Offer HTTP/2 on the
-            // sockets the first requests need, but first reuse connections
-            // from metadata checks. Cap the estimate since some may be gone.
-            if state.active > INDEPENDENT && callback() {
-                let connected = self.connect.ahead.connections(request.uri());
-                paths < MAX_CALLBACK_PROBES && state.active > connected.min(MAX_CALLBACK_PROBES)
+            // A batch without a listing can offer HTTP/2 on several
+            // connections at once. Try the ordinary pool first but
+            // cap the estimate since some connections may be gone.
+            let reuse = if state.active > INDEPENDENT
+                && (callback() || request.method() == Method::GET && !list)
+            {
+                self.connect.ahead.reuse(request.uri(), callback())
+            } else {
+                None
+            };
+            if let Some(connected) = reuse {
+                paths < MAX_PROBES && state.active > connected.min(MAX_PROBES)
             } else {
                 (list || state.active > INDEPENDENT) && state.opening == 0
             }

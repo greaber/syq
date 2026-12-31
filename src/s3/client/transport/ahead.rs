@@ -85,6 +85,7 @@ impl fmt::Debug for Ahead {
 #[derive(Default)]
 struct State {
     copying: bool,
+    named_downloads: bool,
     /// How many connections there should be, and which of them go on to TLS.
     wanted: usize,
     go_on: GoOn,
@@ -337,6 +338,14 @@ impl Ahead {
     pub fn copying(&self) {
         self.state.lock().unwrap().copying = true;
     }
+    /// This copy can negotiate several shared connections at the first GETs.
+    pub fn named_downloads(&self) {
+        self.state.lock().unwrap().named_downloads = true;
+    }
+    #[cfg(test)]
+    pub fn offers_pool(&self) -> bool {
+        self.state.lock().unwrap().named_downloads
+    }
     pub(super) fn first_of_copy(&self, to: &http::Uri) -> bool {
         let state = self.state.lock().unwrap();
         state.copying && pool_key(to).is_some_and(|key| !state.pools.contains_key(&key))
@@ -406,12 +415,18 @@ impl Ahead {
             .get(&pool_key(to)?)
             .map(|(wait, _)| wait.clone())
     }
-    /// Connections made to this origin, including ones no longer in use.
-    pub(super) fn connections(&self, to: &http::Uri) -> usize {
+    /// Number of connections a batch may be able to reuse before it offers
+    /// HTTP/2 in parallel. This counts even those that might have closed.
+    pub(super) fn reuse(&self, to: &http::Uri, callback: bool) -> Option<usize> {
         let state = self.state.lock().unwrap();
-        pool_key(to)
-            .and_then(|key| state.pools.get(&key))
-            .map_or(0, |(_, count)| *count)
+        if !callback && !state.named_downloads {
+            return None;
+        }
+        Some(
+            pool_key(to)
+                .and_then(|key| state.pools.get(&key))
+                .map_or(0, |(_, count)| *count),
+        )
     }
     /// A connection to `to` took a `round` trip to open, before TLS.
     pub(super) fn connected(self: &Arc<Self>, to: &http::Uri, round: Duration) {
@@ -556,6 +571,7 @@ impl State {
         place.path_and_query = Some(PathAndQuery::from_static("/"));
         *self = Self {
             copying: self.copying,
+            named_downloads: self.named_downloads,
             wanted: self.wanted,
             go_on: self.go_on,
             pools: std::mem::take(&mut self.pools),

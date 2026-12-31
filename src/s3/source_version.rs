@@ -50,10 +50,15 @@ impl SourceVersion {
         F: Future<Output = Result<T, SdkError<E, HttpResponse>>>,
     {
         let named = version.filter(|_| !self.refused.load(Relaxed));
-        let answer = send(named.map(str::to_owned)).await;
-        let refused = |error| forbidden(error) && !client::archived(error);
-        if named.is_none() || self.required || !answer.as_ref().is_err_and(refused) {
-            return answer;
+        // Drop a refused response before awaiting the retry. Otherwise
+        // each request needs space for both responses.
+        match send(named.map(str::to_owned)).await {
+            Err(error)
+                if named.is_some()
+                    && !self.required
+                    && forbidden(&error)
+                    && !client::archived(&error) => {}
+            answer => return answer,
         }
         // Seldom needed, so it takes no room in every request's future.
         let answer = Box::pin(send(None)).await;

@@ -872,6 +872,27 @@ impl Engine {
         }
     }
 
+    fn prepare_downloads(&self, whole: bool, plan: &[Download]) {
+        let small = self
+            .tuning
+            .requests
+            .planned_downloads(whole, plan.iter().map(|job| job.size));
+        // Named files have no initial listing on which to negotiate HTTP/2.
+        // Leave the lookup connections alone until we know no large download
+        // will need them for its ranges. Allow for the initial requests and
+        // another round at twice that many.
+        if small
+            && plan.len() >= 3 * super::tuning::FAR_SMALL_REQUESTS
+            && self.options.gateway.is_none()
+            && self.authorization.is_none()
+            && self.tuning.far()
+            && self.tuning.request_limit() >= super::tuning::FAR_SMALL_REQUESTS
+            && plan.iter().all(|job| job.source_object.is_some())
+        {
+            self.tuning.ahead().named_downloads();
+        }
+    }
+
     async fn copy(self: Arc<Self>) -> Result<()> {
         if self.options.route.between_buckets() {
             return self.server_copy().await;
@@ -1120,9 +1141,7 @@ impl Engine {
                 ..
             } = plan;
             let workers = self.object_workers(plan.iter().map(|s| s.size))?;
-            self.tuning
-                .requests
-                .planned_downloads(whole, plan.iter().map(|job| job.size));
+            self.prepare_downloads(whole, &plan);
             self.progress.files_total.store(plan.len() as u64, Relaxed);
             self.progress
                 .bytes_total
@@ -4221,7 +4240,7 @@ impl Engine {
         let clock = self.tuning.service_clock();
         let known_version = job.source_object.as_deref();
         let known_version = known_version.and_then(|object| object.version.as_deref());
-        let initial = if get_first {
+        let (object, initial) = if get_first {
             let slot = initial_slot.insert(self.tuning.requests.acquire().await);
             let get = self.source_version.request(known_version, |version| {
                 self.client
@@ -4235,17 +4254,13 @@ impl Engine {
                     .send()
             });
             let get = client::whole_object(job.size, get);
-            Some(slot.run(get).await.map_err(client::get_error)?)
-        } else {
-            None
-        };
-        let object = if let Some(output) = &initial {
+            let output = slot.run(get).await.map_err(client::get_error)?;
             let chosen = self.options.source_version.as_deref();
             let received = output.version_id();
             client::check_planned_version(&job.key, chosen, known_version, received)?;
             let expected_version = chosen.or(known_version);
             let object =
-                client::from_get(&job.key, job.size, range_size, expected_version, output)?;
+                client::from_get(&job.key, job.size, range_size, expected_version, &output)?;
             if let Some(known) = job.source_object.as_deref() {
                 anyhow::ensure!(
                     object.etag == known.etag && object.size == known.size,
@@ -4253,26 +4268,31 @@ impl Engine {
                 );
             }
             self.learn(&object, clock);
-            object
+            (object, Some(output))
         } else if let Some(object) = job.source_object.as_deref() {
-            object.clone()
+            (object.clone(), None)
         } else if let Some(marker) = marker {
-            marker
+            (marker, None)
         } else {
             // The check is a request like any other, within the same limit;
             // its slot is free again before a transfer takes one.
             let ask_checksums = self.uses_provider_checksums()
                 && existing.is_some_and(|m| m.is_file() && m.len == job.size);
-            client::whole_object(job.size, self.source_head(&job.key, ask_checksums))
-                .await?
-                .map(|(object, _)| object)
-                .inspect(|object| self.learn(object, clock))
-                .ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        "S3 source disappeared after listing",
-                    )
-                })?
+            // Only allocate space for a separate HEAD when we need one.
+            let object = Box::pin(client::whole_object(
+                job.size,
+                self.source_head(&job.key, ask_checksums),
+            ))
+            .await?
+            .map(|(object, _)| object)
+            .inspect(|object| self.learn(object, clock))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "S3 source disappeared after listing",
+                )
+            })?;
+            (object, None)
         };
         // A HEAD can supersede a stale listing. Balance the actual size
         // then, but keep the original layout for a latency-only change.
@@ -6502,6 +6522,64 @@ mod tests {
             cancel_wake: Default::default(),
             uploads: Default::default(),
         }
+    }
+
+    #[test]
+    fn only_a_complete_plan_of_many_tiny_named_files_can_offer_a_pool() {
+        let object = Object {
+            key: "key".into(),
+            size: 4096,
+            etag: "etag".into(),
+            version: None,
+            metadata: None,
+            checksums: Default::default(),
+            mtime: 10,
+        };
+        let job = Download {
+            kind: ObjectKind::File,
+            expression_path: String::new(),
+            expression_destination_path: String::new(),
+            key: object.key.clone(),
+            path: "path".into(),
+            size: object.size,
+            source_object: Some(Box::new(object)),
+            copy_source: None,
+            mapping: None,
+        };
+        let check = |jobs: &[Download], whole, ms, extra: &[&str]| {
+            let args = ["cp", "--from", "s3://bucket", "key", "--as", "path"];
+            let copy = engine(&[&args[..], extra].concat());
+            copy.tuning.observe_control(Duration::from_millis(ms));
+            let _workers = copy.object_workers(jobs.iter().map(|j| j.size)).unwrap();
+            copy.prepare_downloads(whole, jobs);
+            copy.tuning.ahead().offers_pool()
+        };
+        let mut jobs = vec![job; 3 * super::super::tuning::FAR_SMALL_REQUESTS];
+        assert!(!check(&jobs[1..], true, 150, &[]));
+        assert!(!check(&jobs, false, 150, &[]));
+        assert!(!check(&jobs, true, 2, &[]));
+        assert!(!check(
+            &jobs,
+            true,
+            150,
+            &["--performance-tuning=s3-requests=256"]
+        ));
+        assert!(!check(
+            &jobs,
+            true,
+            150,
+            &["--resource-limits=s3-requests=10"]
+        ));
+        assert!(check(&jobs, true, 150, &[]));
+        let next = super::super::tuning::FIRST_TRIP + 1;
+        let last = jobs.last_mut().unwrap();
+        last.size = next;
+        last.source_object.as_mut().unwrap().size = next;
+        assert!(!check(&jobs, true, 150, &[]));
+        let last = jobs.last_mut().unwrap();
+        last.size = 4096;
+        last.source_object = None;
+        assert!(!check(&jobs, true, 150, &[]));
     }
 
     #[test]
