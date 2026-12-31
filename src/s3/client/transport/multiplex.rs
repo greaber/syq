@@ -7,14 +7,14 @@
 use super::{
     super::continuations::{self, listing},
     ahead::Ready,
-    connect_to, http1, pool, ports, CaptureSmithyConnection, Config, Connect, ConnectTimedOut,
+    ask, connect_to, http1, pool, ports, CaptureSmithyConnection, Config, Connect, ConnectTimedOut,
     ConnectionMetadata, ConnectorError, HttpResponse, SdkBody, Stream, TokioIo, CONNECT_TIMEOUT,
 };
 use crate::s3::{client::BODY_IDLE_TIMEOUT, tuning::FIRST_TRIP as SMALL};
 use bytes::Bytes;
 use http::{uri::Authority, Method, Request, Uri};
 use http_body::Body;
-use hyper_util::client::legacy;
+use hyper_util::client::legacy::{self, connect::capture_connection};
 use std::{
     collections::HashMap,
     future::{poll_fn, Future},
@@ -26,7 +26,10 @@ use std::{
     task::{ready, Context, Poll},
     time::Duration,
 };
-use tokio::{sync::Notify, time::Instant};
+use tokio::{
+    sync::{watch, Notify},
+    time::Instant,
+};
 
 // Don't pay for a separate pool when a handful of warm connections suffice.
 const INDEPENDENT: usize = 8;
@@ -481,15 +484,18 @@ fn copy(request: &Request<SdkBody>) -> Option<Request<SdkBody>> {
     Some(copy)
 }
 /// Whoever has waited for a stream or a port keeps the mark.
-fn marked(
-    response: Result<HttpResponse, ConnectorError>,
-    held: bool,
-) -> Result<HttpResponse, ConnectorError> {
-    let mut response = response?;
+fn marked(mut response: HttpResponse, held: bool) -> HttpResponse {
     if held {
         response.add_extension(ports::Held);
     }
-    Ok(response)
+    response
+}
+/// What came of a request that had no stream.
+enum Free {
+    /// The usual pool had a connection for it.
+    Sent(HttpResponse),
+    /// A stream was free before that.
+    Stream(Request<SdkBody>, Arc<Socket>),
 }
 
 impl Drop for Turn {
@@ -548,6 +554,74 @@ impl Turn {
                 }
             }
             let _ = tokio::time::timeout_at(deadline, changed).await;
+        }
+    }
+
+    /// Send the request over the usual pool, which may have to open a connection. While there
+    /// is no port for one, take what is free first: a stream, a connection of that pool, or a
+    /// port. `held` tells that there was none a moment ago.
+    async fn first_free(
+        &self,
+        mut request: Request<SdkBody>,
+        usual: &legacy::Client<Connect, SdkBody>,
+        reuse: Option<pool::Wait>,
+        held: bool,
+    ) -> Result<Free, ConnectorError> {
+        use crate::s3::stall::waits_for_port;
+        let available = self.origin.lock().unwrap().available.clone();
+        let upload = request.method() == Method::PUT;
+        let stream = |wait| self.spare(available.clone(), wait, upload);
+        let alone = self.is_alone();
+        let again = if alone { None } else { copy(&request) };
+        let Some(again) = again else {
+            // The usual pool does not give back a request that can only be read once.
+            if held && !alone {
+                let _waits = waits_for_port();
+                if let Some(socket) = stream(SPARE).await {
+                    return Ok(Free::Stream(request, socket));
+                }
+            }
+            let response = http1(usual, request, reuse, alone).await;
+            return response.map(Free::Sent);
+        };
+        let (waits, mut waiting) = watch::channel(false);
+        let mut connection = capture_connection(&mut request);
+        let response = ask(usual, request, connection.clone(), reuse, Some(waits));
+        // Once it has got a port, it must keep to that, which would be held for a minute.
+        let instead = async {
+            while waiting.wait_for(|waits| *waits).await.is_ok() {
+                tokio::select! {
+                    biased;
+                    _ = waiting.wait_for(|waits| !*waits) => {}
+                    socket = stream(ports::LONGEST) => match socket {
+                        Some(socket) => return socket,
+                        None => break,
+                    },
+                }
+            }
+            std::future::pending().await
+        };
+        let sent = async {
+            connection.wait_for_connection_metadata().await;
+        };
+        tokio::select! {
+            biased;
+            response = response => match response {
+                // There has been none for long, but streams may still become free.
+                Err(error) if ports::is_shortage(&error) => {
+                    let _waits = waits_for_port();
+                    let socket = stream(ports::LONGEST).await;
+                    socket.map(|socket| Free::Stream(again, socket)).ok_or(error)
+                }
+                response => response.map(Free::Sent),
+            },
+            socket = async {
+                tokio::select! {
+                    biased;
+                    () = sent => std::future::pending().await,
+                    socket = instead => socket,
+                }
+            } => Ok(Free::Stream(again, socket)),
         }
     }
 
@@ -611,39 +685,22 @@ impl Turn {
             self.opening = None;
             self.socket = Some(socket);
         }
-        // If there is no port for another connection, take what is free first: a stream, one
-        // of the usual pool, or a port.
-        let since = Instant::now();
-        let socket = loop {
-            if let Some(socket) = &self.socket {
-                break socket.clone();
-            }
-            let alone = self.is_alone();
-            let waits = !alone && since.elapsed() < ports::LONGEST;
-            let next = if waits { copy(&request) } else { None };
-            if held && !alone {
-                if let Some(ports::Waited(waited)) = request.extensions().get() {
-                    waited.store(true, Relaxed);
+        if let (true, Some(ports::Waited(waited))) = (held, request.extensions().get()) {
+            waited.store(true, Relaxed);
+        }
+        let socket = match &self.socket {
+            Some(socket) => socket,
+            None => {
+                let first = self.first_free(request, &usual, reuse.clone(), held);
+                match first.await? {
+                    Free::Sent(response) => return Ok(marked(response, held)),
+                    Free::Stream(again, socket) => {
+                        (request, held) = (again, true);
+                        self.socket.insert(socket)
+                    }
                 }
-                let _waits = crate::s3::stall::waits_for_port();
-                let available = self.origin.lock().unwrap().available.clone();
-                let upload = request.method() == Method::PUT;
-                // One that cannot be repeated has no other chance for a stream.
-                let wait = next.as_ref().map_or(SPARE, |_| ports::PAUSE);
-                self.socket = self.spare(available, wait, upload).await;
-                if self.socket.is_some() {
-                    continue;
-                }
-            }
-            let response = http1(&usual, request, reuse.clone(), alone).await;
-            match (response, next) {
-                (Err(error), Some(next)) if ports::is_shortage(&error) => {
-                    (held, request) = (true, next);
-                }
-                (response, _) => return marked(response, held),
             }
         };
-        let socket = &socket;
         if let Some(capture) = request.extensions().get::<CaptureSmithyConnection>() {
             let weak = Arc::downgrade(socket);
             capture.set_connection_retriever(move || {
@@ -682,8 +739,8 @@ impl Turn {
             return std::future::pending().await;
         }
         if drained {
-            let response = http1(&usual, request, reuse, self.is_alone()).await;
-            return marked(response, held);
+            let response = http1(&usual, request, reuse, self.is_alone()).await?;
+            return Ok(marked(response, held));
         }
         let upload = put_size(&request);
         let follow =

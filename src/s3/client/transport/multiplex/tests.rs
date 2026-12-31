@@ -1726,6 +1726,33 @@ async fn requests_beyond_all_streams_wait_for_one() {
     }
 }
 
+/// An upload gets its stream as well if a limit wraps its body, and if that can only be read
+/// once.
+#[tokio::test]
+async fn uploads_wait_for_a_stream_however_their_bodies_come() {
+    let once = http_body_util::Full::new(Bytes::from_static(b"body"));
+    for body in [SdkBody::from("body"), SdkBody::from_body_1_x(once)] {
+        let peer = Peer::serve(1, Duration::ZERO, ports::Ports::with_room(1)).await;
+        let first = peer.start_sharing().await;
+        let limited = crate::s3::client::path::limited(peer.client.clone(), 1 << 20);
+        let connector = limited.http_connector(
+            &HttpConnectorSettings::builder().build(),
+            &RuntimeComponentsBuilder::for_tests().build().unwrap(),
+        );
+        let request = Request::put(&peer.url).header("content-length", 4);
+        let request = HttpRequest::try_from(request.body(body).unwrap()).unwrap();
+        let mut put = Box::pin(whole_object(4, async { connector.call(request).await }));
+        let waits = tokio::time::timeout(Duration::from_millis(300), &mut put).await;
+        assert!(waits.is_err(), "{waits:?}");
+        peer.bodies.add_permits(2);
+        let first = ByteStream::new(first.into_body());
+        first.collect().await.unwrap();
+        let limit = Duration::from_secs(10);
+        let response = tokio::time::timeout(limit, put).await.unwrap().unwrap();
+        assert!(response.extension::<ports::Held>().is_some());
+    }
+}
+
 /// Whoever wants to know why such a request took so long hears of it also if it is given up.
 #[tokio::test]
 async fn a_request_without_a_stream_has_waited_for_a_port() {
@@ -1741,7 +1768,7 @@ async fn a_request_without_a_stream_has_waited_for_a_port() {
         let waited = ports::Waited::default();
         request.add_extension(waited.clone());
         let answer = whole_object(4096, async { peer.connector().call(request).await });
-        let answer = tokio::time::timeout(Duration::from_secs(1), answer).await;
+        let answer = tokio::time::timeout(Duration::from_secs(3), answer).await;
         (answer, waited.0.load(Relaxed))
     });
     let all = futures_util::future::join_all(requests).await;

@@ -11,6 +11,7 @@ use std::{
     },
     time::Duration,
 };
+use tokio::sync::watch;
 
 /// Connections opening in the background less requests waiting for one.
 /// A connection may finish before the request stops waiting.
@@ -45,8 +46,9 @@ pub(super) struct Asks {
     pub wait: Option<Wait>,
     /// Tells which one it got.
     pub capture: CaptureConnection,
-    /// If there is no port for one, it waits, and sets this. Without it, the request fails.
-    pub held: Option<Arc<AtomicBool>>,
+    /// If there is no port for one, it waits. This tells that it had to, and while it does.
+    /// Without it, the request fails.
+    pub waits: Option<(Arc<AtomicBool>, watch::Sender<bool>)>,
 }
 impl Asks {
     pub async fn request<F: Future>(self, response: F) -> F::Output {
@@ -56,7 +58,8 @@ impl Asks {
 /// How the request that asks for a connection waits for a port.
 pub(super) fn patience() -> Option<ports::Patience> {
     let asks = REQUEST.try_with(Clone::clone).ok()?;
-    Some(ports::Patience::new(asks.capture, asks.held?))
+    let (held, waits) = asks.waits?;
+    Some(ports::Patience::new(asks.capture, held, waits))
 }
 pub(super) fn took_another() -> BoxError {
     std::io::Error::other("request took a pooled connection").into()
@@ -168,7 +171,7 @@ mod tests {
                 let asks = Asks {
                     wait: Some(openings.clone()),
                     capture: capture.clone(),
-                    held: None,
+                    waits: None,
                 };
                 asks.request(connection)
             };

@@ -26,11 +26,11 @@ use std::{
     },
     time::Duration,
 };
-use tokio::time::Instant;
+use tokio::{sync::watch, time::Instant};
 
 /// How often one of the requests that wait looks whether there is a port. The kernel
 /// takes from one to twenty milliseconds of processor time to find out that there is none.
-pub(super) const PAUSE: Duration = Duration::from_millis(100);
+const PAUSE: Duration = Duration::from_millis(100);
 /// How long requests wait while there is no port and no connection becomes free either.
 /// This is longer than any system that syq runs on keeps the port of a closed connection.
 /// After that, connections that are in use have them all, and requests fail as they do for
@@ -56,19 +56,25 @@ pub(in crate::s3) struct Waited(pub Arc<AtomicBool>);
 pub(super) struct Patience {
     /// How long this connection has waited, and since when it does now.
     waited: Arc<Mutex<(Duration, Option<Instant>)>>,
-    /// Set once the request had to wait.
+    /// Set once the request had to wait, and whether it does now.
     held: Arc<AtomicBool>,
+    waits: watch::Sender<bool>,
     /// Tells which connection the request got. Hyper can try again after one from the pool
     /// failed before anything was sent. This then describes the previous attempt, and tells
     /// nothing.
     capture: Option<CaptureConnection>,
 }
 impl Patience {
-    pub fn new(capture: CaptureConnection, held: Arc<AtomicBool>) -> Self {
+    pub fn new(
+        capture: CaptureConnection,
+        held: Arc<AtomicBool>,
+        waits: watch::Sender<bool>,
+    ) -> Self {
         let before = capture.connection_metadata().is_some();
         Self {
             waited: Arc::default(),
             held,
+            waits,
             capture: (!before).then_some(capture),
         }
     }
@@ -326,6 +332,7 @@ impl Towards {
         patience.held.store(true, Relaxed);
         let _waits = crate::s3::stall::waits_for_port();
         patience.waited.lock().unwrap().1 = Some(Instant::now());
+        patience.waits.send_replace(true);
         let turn = async {
             let _first = self.line.lock().await;
             loop {
@@ -358,6 +365,7 @@ impl Towards {
             () = too_long => Ok(false),
             () = turn => Ok(true),
         };
+        patience.waits.send_replace(false);
         let (before, since) = &mut *patience.waited.lock().unwrap();
         *before += since.take().map_or(Duration::ZERO, |since| since.elapsed());
         waited

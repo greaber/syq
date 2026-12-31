@@ -635,6 +635,10 @@ impl Provider {
                 .collect()
                 .await
                 .map_err(|_| anyhow::anyhow!("short body interrupted"))?;
+            anyhow::ensure!(
+                data.trailers().is_none(),
+                "unexpected trailers in a short storage request"
+            );
             *request.body_mut() = data.to_bytes().into();
             Some(self.room.acquire().await)
         } else {

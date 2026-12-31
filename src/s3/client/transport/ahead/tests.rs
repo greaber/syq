@@ -385,7 +385,7 @@ async fn connections_opened_ahead_have_finished_the_tls_handshake() {
 
 #[test]
 fn tiny_uploads_can_share_half_the_connections_and_keep_the_first_few() {
-    for (count, first) in [(FEW, FEW), (FEW + 1, FEW), (255, 128), (256, 128)] {
+    for (count, half) in [(FEW, 0), (FEW + 1, 1), (255, 127), (256, 128)] {
         let together = Together::new(
             count,
             GoOn {
@@ -394,9 +394,14 @@ fn tiny_uploads_can_share_half_the_connections_and_keep_the_first_few() {
             },
             Duration::from_millis(100),
         );
+        let mut share = 0;
         for i in 0..count {
-            assert_eq!(Turn(together.clone(), i).shares(), i >= first);
+            share += usize::from(Turn(together.clone(), i).shares());
+            // However many get a port, as large a part of them shares.
+            let even = half * (i + 1).saturating_sub(FEW) / (count - FEW).max(1);
+            assert_eq!(share, even, "{i} of {count}");
         }
+        assert_eq!(share, half);
     }
 }
 

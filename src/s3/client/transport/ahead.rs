@@ -221,12 +221,18 @@ impl fmt::Debug for Turn {
     }
 }
 impl Turn {
-    /// Offer HTTP/2 on the last half so that the first uploads can
+    /// Offer HTTP/2 on half of them so that the first uploads can
     /// share several connections while TCP is starting up. Keep the
-    /// first half and at least the first few for HTTP/1.1.
+    /// other half and at least the first few for HTTP/1.1. If there are
+    /// only ports for the first ones, some of these must share too. So
+    /// spread those that do evenly behind the first few.
     pub(super) fn shares(&self) -> bool {
         let n = self.0.go.len();
-        self.0.go_on.share && self.1 >= FEW.max(n - n / 2)
+        let Some(place) = self.1.checked_sub(FEW).filter(|_| self.0.go_on.share) else {
+            return false;
+        };
+        let share = |places: usize| places * (n / 2).min(n - FEW) / (n - FEW);
+        share(place + 1) > share(place)
     }
 
     /// Only offer HTTP/2 when the whole group is going on to TLS. On a

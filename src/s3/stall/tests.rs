@@ -207,9 +207,11 @@ async fn a_copy_that_stands_still_says_so_once_and_again_after_it_went_on() {
 /// Requests may take long, and copies inside the service even more.
 #[tokio::test(start_paused = true)]
 async fn a_short_failure_after_a_quiet_minute_is_no_stall() {
-    let copy = Copy::new(|request, at| match (request.method(), at) {
-        ("PUT", _) => Reply::After(100),
-        (_, 70..72) => Reply::Error(libc::ECONNRESET),
+    // The pauses before the third try take three seconds at most.
+    let failures = AtomicUsize::new(0);
+    let copy = Copy::new(move |request, _| match request.method() {
+        "PUT" => Reply::After(100),
+        _ if failures.fetch_add(1, Relaxed) < 2 => Reply::Error(libc::ECONNRESET),
         _ => Reply::Status(200),
     });
     let put = copy.client.put_object().bucket("bucket").key("key");
