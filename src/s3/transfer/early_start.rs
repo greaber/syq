@@ -306,7 +306,8 @@ impl Engine {
         start.directories.all_known();
         // However many the last page showed.
         start.fit(self);
-        self.progress.scan_done.store(true, Relaxed);
+        // Whoever sees this also sees the last sizes.
+        self.progress.scan_done.store(true, Release);
         Ok(())
     }
 }

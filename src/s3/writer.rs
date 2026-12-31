@@ -911,10 +911,21 @@ pub(super) fn page() -> u64 {
     4096
 }
 
-pub(super) fn allocate(file: &File, size: u64) -> Result<()> {
+/// Reserve room for a download before it begins, so that one that does not fit fails at once.
+/// `left` is what the whole copy still has to write, if that is known.
+///
+/// tmpfs fills all that it reserves with zeros, for which the download would wait: about a
+/// third of the time that 10 Gbit/s takes to bring as much. So that is only done if room could
+/// be short.
+pub(super) fn allocate(file: &File, size: u64, left: Option<u64>) -> Result<()> {
     file.set_len(size)?;
+    #[cfg(not(target_os = "linux"))]
+    let _ = left;
     #[cfg(target_os = "linux")]
-    if size > 0 && !crate::fsops::uses_btrfs_compression(file) {
+    if size > 0
+        && !left.is_some_and(|left| has_ample_room(file, left.max(size)))
+        && !crate::fsops::uses_btrfs_compression(file)
+    {
         use std::os::fd::AsRawFd;
         let length = libc::off_t::try_from(size).context("S3 destination is too large")?;
         if unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, length) } != 0 {
@@ -928,6 +939,12 @@ pub(super) fn allocate(file: &File, size: u64) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether `file` is on a tmpfs that would keep a quarter of its free room after `bytes` more.
+#[cfg(target_os = "linux")]
+fn has_ample_room(file: &File, bytes: u64) -> bool {
+    crate::fsops::tmpfs_room(file).is_some_and(|room| bytes <= room / 4 * 3)
 }
 
 /// Half of the available memory. By default Linux slows writers down once 15 to
@@ -1232,6 +1249,30 @@ mod tests {
         .unwrap();
         assert_eq!(output, b"____abcdefghij___");
         assert_eq!(offsets, [4, 4, 9, 12]);
+    }
+
+    /// tmpfs fills all that it reserves with zeros while the download waits, so it only does that
+    /// if the copy may not have enough room.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tmpfs_reserves_only_scarce_room() {
+        use std::os::unix::fs::MetadataExt;
+        const SIZE: u64 = 1 << 20;
+        let Ok(file) = tempfile::tempfile_in("/dev/shm") else {
+            return eprintln!("skipping: /dev/shm is not available");
+        };
+        let Some(room) = crate::fsops::tmpfs_room(&file).filter(|room| *room > 16 * SIZE) else {
+            return eprintln!("skipping: /dev/shm is full or no tmpfs");
+        };
+        let taken = |left| {
+            file.set_len(0).unwrap();
+            allocate(&file, SIZE, left).unwrap();
+            assert_eq!(file.metadata().unwrap().len(), SIZE);
+            file.metadata().unwrap().blocks() * 512
+        };
+        assert_eq!(taken(Some(SIZE)), 0);
+        assert!(taken(None) >= SIZE);
+        assert!(taken(Some(room)) >= SIZE);
     }
 
     #[test]
