@@ -147,11 +147,10 @@ impl Cancellation {
             let header_wait = async {
                 match header_timeout {
                     Some(limit) => {
-                        // The biased select polls the transport first. If
-                        // this is a listing page waiting for its turn, do
-                        // not time the preceding page against this one.
-                        if let Some(mut resume) = super::client::deferred_page() {
-                            let _ = resume.changed().await;
+                        // A preview gets one poll. Its own header wait
+                        // begins when the caller reaches that page.
+                        if super::client::previewing() {
+                            tokio::task::yield_now().await;
                         }
                         tokio::time::sleep(limit).await;
                         limit

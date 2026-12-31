@@ -239,37 +239,21 @@ impl Transport {
                 http::Method::GET | http::Method::HEAD | http::Method::PUT
             )
         });
-        if pool == Pool::Fresh {
-            return http1(&self.fresh, request, None);
-        }
-        if pool == Pool::Apart {
-            return http1(&self.apart, request, None);
-        }
-        let turn = self.small.choose(&request);
-        if let Some(mut resume) =
-            super::continuations::defer(turn.as_ref().is_some_and(multiplex::Turn::has_stream))
+        let turn = match pool {
+            Pool::Fresh | Pool::Apart => None,
+            _ => self.small.choose(&request),
+        };
+        // The walk gives a preview one poll and drops it if no stream
+        // was ready. Don't start a handshake or send over HTTP/1.
+        if !turn.as_ref().is_some_and(multiplex::Turn::has_stream)
+            && super::continuations::previewing()
         {
-            // Release any reservation and choose again once the previous
-            // page is done. A formerly full connection can now be reused.
-            let transport = self.clone();
-            return HttpConnectorFuture::new(async move {
-                let _ = resume.changed().await;
-                transport
-                    .dispatch(transport.small.choose(&request), request, reuse)
-                    .await
-            });
+            return HttpConnectorFuture::new(std::future::pending());
         }
-        self.dispatch(turn, request, reuse)
-    }
-
-    fn dispatch(
-        &self,
-        turn: Option<multiplex::Turn>,
-        request: http::Request<SdkBody>,
-        reuse: Option<pool::Wait>,
-    ) -> HttpConnectorFuture {
         match turn {
             Some(turn) => HttpConnectorFuture::new(turn.send(request, self.usual.clone(), reuse)),
+            None if pool == Pool::Fresh => http1(&self.fresh, request, None),
+            None if pool == Pool::Apart => http1(&self.apart, request, None),
             None => http1(&self.usual, request, reuse),
         }
     }

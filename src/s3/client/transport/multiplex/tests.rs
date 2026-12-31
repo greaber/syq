@@ -1419,13 +1419,26 @@ async fn the_next_listing_page_can_use_the_same_connection_before_the_previous_o
 // The peer can withdraw the spare stream before the token arrives.
 #[tokio::test]
 async fn the_peer_can_reduce_the_limit_while_a_page_is_in_flight() {
-    withdraw_stream(false).await;
-    withdraw_stream(true).await;
+    next_page_after(StreamChange::Reduce).await;
+    next_page_after(StreamChange::Drain).await;
 }
 
-async fn withdraw_stream(drain: bool) {
+#[tokio::test]
+async fn a_page_can_get_headers_after_the_previous_response_finishes() {
+    next_page_after(StreamChange::Keep).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamChange {
+    Keep,
+    Drain,
+    Reduce,
+}
+
+async fn next_page_after(mode: StreamChange) {
     use crate::s3::{client::continuations::Continuations, listing::engine::Page};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let drain = mode == StreamChange::Drain;
     let (config, trust) = certified();
     let client = crate::s3::cancel::client(for_copy(trust), Arc::default());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1434,6 +1447,7 @@ async fn withdraw_stream(drain: bool) {
         listener.local_addr().unwrap()
     );
     let following = Notify::new();
+    let prepared = AtomicUsize::new(0);
     let peer = async {
         let tls = TlsAcceptor::from(Arc::new(config));
         let mut wire = tls
@@ -1470,7 +1484,7 @@ async fn withdraw_stream(drain: bool) {
                     wire.write_all(&[0, 0, 1, 1, 4, 0, 0, 0, 3, 0x88])
                         .await
                         .unwrap();
-                    wire.write_all(&limit(if drain { 2 } else { 1 }))
+                    wire.write_all(&limit(if mode == StreamChange::Reduce { 1 } else { 2 }))
                         .await
                         .unwrap();
                 }
@@ -1551,7 +1565,7 @@ async fn withdraw_stream(drain: bool) {
     let walk = async {
         get(&client, &base).await.unwrap();
         let pages = Continuations::default();
-        let (client, base, following) = (&client, &base, &following);
+        let (client, base, following, prepared) = (&client, &base, &following, &prepared);
         let request = |name: String| async move {
             let url = format!("{base}&continuation-token={name}");
             let reply = if name == "B" {
@@ -1562,6 +1576,7 @@ async fn withdraw_stream(drain: bool) {
                     &RuntimeComponentsBuilder::for_tests().build().unwrap(),
                 );
                 let get = Request::get(url).body(SdkBody::empty()).unwrap();
+                prepared.fetch_add(1, Relaxed);
                 following.notify_one();
                 connector
                     .call(HttpRequest::try_from(get).unwrap())
@@ -1582,6 +1597,12 @@ async fn withdraw_stream(drain: bool) {
             Some("B")
         );
         assert!(pages.page("B", request).await.unwrap().complete);
+        // Keep only requests submitted to a stream. In particular a
+        // withdrawn stream calls for preparing and signing a fresh request.
+        assert_eq!(
+            prepared.load(Relaxed),
+            if mode == StreamChange::Keep { 1 } else { 2 }
+        );
     };
     tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(walk, peer) })
         .await

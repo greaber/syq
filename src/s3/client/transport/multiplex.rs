@@ -606,12 +606,16 @@ impl Turn {
         let mut sender = socket.sender.clone();
         let ready = poll_fn(|cx| sender.poll_ready(cx)).await;
         let streams = sender.current_max_send_streams();
-        if ready.is_err() || streams == 0 {
+        let drained = ready.is_err() || streams == 0;
+        if drained {
             socket.retired.store(true, Relaxed);
-            // The peer can drain the connection after we reserve a stream.
-            if let Some(mut resume) = continuations::defer(false) {
-                let _ = resume.changed().await;
-            }
+        }
+        // The peer can withdraw the spare stream after selection.
+        // Discard the preview and let the listing ask again on demand.
+        if (drained || streams == 1) && continuations::previewing() {
+            return std::future::pending().await;
+        }
+        if drained {
             return http1(&usual, request, reuse).await;
         }
         let upload = put_size(&request);
@@ -626,6 +630,9 @@ impl Turn {
         let (response, mut stream) = sender
             .send_request(Request::from_parts(head, ()), upload.is_none())
             .map_err(failure)?;
+        if follow.is_some() {
+            continuations::submitted().await;
+        }
         let response = if let Some(size) = upload {
             put(&mut stream, body, response, size).await?
         } else {

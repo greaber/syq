@@ -9,49 +9,29 @@ use super::super::listing::engine::Page;
 use anyhow::Result;
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
-use std::{
-    cell::{Cell, OnceCell},
-    sync::Mutex,
-};
-use tokio::sync::{oneshot, watch};
+use std::{cell::Cell, sync::Mutex};
+use tokio::sync::oneshot;
 
 tokio::task_local! {
     static INTERESTED: Cell<Option<oneshot::Sender<String>>>;
-    static EARLY: Preview;
+    static PREVIEW: Cell<bool>;
 }
 
 pub(super) fn interested() -> bool {
     INTERESTED.try_with(|_| ()).is_ok()
 }
 
-// While the preceding page is outstanding, only send one attempt and
-// only on a connection that has room. A retry or a change to the peer's
-// stream limit can wait until the listing actually needs this page.
-#[derive(Default)]
-struct Preview {
-    started: Cell<bool>,
-    // Dropping the preview releases both waits. The walk polls the
-    // request again only if it needs the page.
-    resume: OnceCell<watch::Sender<()>>,
+pub(in crate::s3) fn previewing() -> bool {
+    PREVIEW.try_with(|_| ()).is_ok()
 }
 
-pub(super) fn defer(has_stream: bool) -> Option<watch::Receiver<()>> {
-    EARLY
-        .try_with(|preview| {
-            (preview.started.replace(true) || !has_stream)
-                .then(|| preview.resume.get_or_init(Default::default).subscribe())
-        })
-        .ok()
-        .flatten()
-}
-
-/// The header timer starts after the transport has had its first poll.
-/// A deferred request has not gone on the wire yet.
-pub(in crate::s3) fn deferred_page() -> Option<watch::Receiver<()>> {
-    EARLY
-        .try_with(|preview| preview.resume.get().map(watch::Sender::subscribe))
-        .ok()
-        .flatten()
+/// Stop the first poll at submission. The HTTP/2 driver can send and
+/// buffer a response while the SDK waits for the caller to need it.
+/// Only then can the SDK prepare a retry.
+pub(super) async fn submitted() {
+    if PREVIEW.try_with(|sent| sent.set(true)).is_ok() {
+        tokio::task::yield_now().await;
+    }
 }
 
 // Inspect a bounded prefix. Require a complete pair of simple fields, then
@@ -169,16 +149,19 @@ impl<'a> Continuations<'a> {
             return current.result.await;
         };
         let mut next = start(value);
-        // The next page can finish first, including with an error.
-        // Keep its answer until the caller asks for that exact token.
-        let page = tokio::select! {
-            biased;
-            page = &mut current.result => page,
-            answer = EARLY.scope(Preview::default(), &mut next.result) => {
-                next.result = Box::pin(std::future::ready(answer));
-                current.result.await
-            }
-        }?;
+        // Try once on the current connection. If preparation or a
+        // stream would have to wait, discard the attempt. In particular
+        // do not hold a signed request until the preceding page finishes.
+        let sent = PREVIEW
+            .scope(Cell::new(false), async {
+                futures_util::poll!(&mut next.result).is_pending() && PREVIEW.with(Cell::get)
+            })
+            .await;
+        if !sent {
+            drop(next);
+            return current.result.await;
+        }
+        let page = current.result.await?;
         if page.next.as_ref() == Some(&next.token) {
             *self.saved.lock().unwrap() = Some(next);
         }

@@ -115,7 +115,9 @@ async fn overlaps_the_next_page_and_delivers_it_only_in_order() {
                         listing(Some("B"))
                     }
                     "B" => {
-                        sleep(Duration::from_millis(delay)).await;
+                        let response = sleep(Duration::from_millis(delay));
+                        submitted().await;
+                        response.await;
                         listing(None)
                     }
                     _ => unreachable!(),
@@ -144,6 +146,7 @@ async fn an_error_belongs_to_its_own_page() {
                     return listing(Some("B"));
                 }
             }
+            submitted().await;
             anyhow::bail!("refused {name}");
         };
         let page = stream.page("A", send).await;
@@ -179,6 +182,7 @@ async fn a_discarded_page_leaves_no_work_behind() {
                         sleep(Duration::from_millis(10)).await;
                         return listing(actual);
                     }
+                    submitted().await;
                     std::future::pending().await
                 }
             };
@@ -223,6 +227,7 @@ async fn cancelling_the_walk_drops_both_requests() {
                 if name == "A" {
                     header(&xml("B")).await;
                 }
+                submitted().await;
                 std::future::pending().await
             }
         });
@@ -244,6 +249,7 @@ async fn fresh_listings_ignore_pages_from_an_earlier_walk() {
             sleep(Duration::from_millis(50)).await;
             return listing(Some("B"));
         }
+        submitted().await;
         anyhow::bail!("earlier walk");
     };
     stream.page("A", first).await.unwrap();
@@ -266,6 +272,7 @@ async fn never_starts_a_third_page_while_the_first_is_pending() {
         let calls = calls.clone();
         async move {
             calls.lock().unwrap().push(name.clone());
+            submitted().await;
             let (next, wait) = match name.as_str() {
                 "A" => ("B", 50),
                 "B" => ("C", 100),
@@ -309,10 +316,11 @@ async fn only_the_first_shared_attempt_can_start_before_the_previous_page_finish
                     return listing(Some("B"));
                 }
                 for _ in 0..2 {
-                    if let Some(mut resume) = defer(spare) {
-                        let _ = resume.changed().await;
+                    if !spare && previewing() {
+                        std::future::pending::<()>().await;
                     }
                     times.lock().unwrap().push(began.elapsed().as_millis());
+                    submitted().await;
                 }
                 listing(None)
             }

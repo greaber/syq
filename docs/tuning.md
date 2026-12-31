@@ -105,9 +105,10 @@ check the metadata of objects whose files already exist.
 
 If the directory for a prefix already exists, syq usually lists the whole
 prefix before copying. Some distant HTTP/2 services send the token for
-the next page before the object names. On a direct download with two
-request slots available for a [sequential listing](object-storage.md#listing-large-prefixes),
-syq can ask for the next page while the current one is still arriving.
+the next page before the object names. On a direct download, if syq
+[lists the prefix](object-storage.md#listing-large-prefixes) without
+dividing it and has two slots for the listing, it can ask for the
+next page while the current one is still arriving.
 If the listing stops, one request may go unused. Syq waits until it
 needs the page before retrying.
 
