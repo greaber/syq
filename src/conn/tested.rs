@@ -11,9 +11,13 @@ use std::time::{Duration, Instant};
 /// may forget them sooner.
 const USABLE: Duration = Duration::from_secs(3);
 
-/// At most one for each address that data goes to.
 #[derive(Default)]
-pub(crate) struct Tested(Mutex<Vec<One>>);
+pub(crate) struct Tested {
+    /// At most one for each address that data goes to.
+    kept: Mutex<Vec<One>>,
+    /// All that accepted one, whatever has become of that.
+    answered: Vec<std::net::IpAddr>,
+}
 
 /// A data connection that is open.
 pub(super) struct Opened {
@@ -38,6 +42,7 @@ impl Tested {
         selected: impl Iterator<Item = (&'a TcpCandidate, &'a Vec<SocketAddr>)>,
         mut accepted: Vec<Accepted>,
     ) -> Self {
+        let answered = accepted.iter().map(|one| one.address.ip()).collect();
         let kept = selected.filter_map(|(candidate, addresses)| {
             let mut places = addresses.iter().filter_map(|address| {
                 let mut accepted = accepted.iter();
@@ -51,18 +56,34 @@ impl Tested {
                 opened,
             })
         });
-        Self(Mutex::new(kept.collect()))
+        Self {
+            kept: Mutex::new(kept.collect()),
+            answered,
+        }
+    }
+
+    /// None is kept, but these have accepted one some time ago.
+    pub(super) fn answered(addresses: impl Iterator<Item = std::net::IpAddr>) -> Self {
+        Self {
+            kept: Default::default(),
+            answered: addresses.collect(),
+        }
+    }
+
+    /// Of the `addresses` of a name, put those first that are known to accept connections.
+    pub(super) fn put_first(&self, addresses: &mut [SocketAddr]) {
+        addresses.sort_by_key(|address| !self.answered.contains(&address.ip()));
     }
 
     /// Whether there is one to this address, which may be too old by now.
     pub(super) fn has(&self, address: &str) -> bool {
-        let kept = self.0.lock().unwrap();
+        let kept = self.kept.lock().unwrap();
         kept.iter().any(|one| one.address == address)
     }
 
     /// The one to this address, if it can still be used.
     pub(super) fn take(&self, address: &str) -> Option<TcpStream> {
-        let mut kept = self.0.lock().unwrap();
+        let mut kept = self.kept.lock().unwrap();
         let place = kept.iter().position(|one| one.address == address)?;
         let one = kept.swap_remove(place);
         drop(kept);
@@ -71,7 +92,7 @@ impl Tested {
 
     /// Nothing goes over TCP.
     pub(super) fn clear(&self) {
-        self.0.lock().unwrap().clear();
+        self.kept.lock().unwrap().clear();
     }
 }
 
@@ -189,7 +210,8 @@ pub(super) mod tests {
     /// The data route to a server on this machine, as probes find it.
     pub(in super::super) fn found(port: u16) -> TcpInfo {
         let candidates = vec![candidate("127.0.0.1")];
-        let probed = probe_candidates(candidates, port, WAIT, true, None).unwrap();
+        let probed =
+            probe_candidates(candidates, port, WAIT, true, None, &Memory::default()).unwrap();
         TcpInfo {
             pacing: None,
             reverse: None,
@@ -246,11 +268,17 @@ pub(super) mod tests {
         let (_listener, port) = listener();
         let info = found(port);
         assert!(info.tested.take("127.0.0.2").is_none());
-        for one in &mut *info.tested.0.lock().unwrap() {
+        for one in &mut *info.tested.kept.lock().unwrap() {
             one.opened = Instant::now().checked_sub(USABLE).unwrap();
         }
         assert!(info.tested.take("127.0.0.1").is_none());
-        assert!(info.tested.0.lock().unwrap().is_empty());
+        assert!(info.tested.kept.lock().unwrap().is_empty());
+        // The address is still as good as it was.
+        let [other, here] = ["[::1]:1", "127.0.0.1:1"].map(|it| it.parse().unwrap());
+        for mut addresses in [[other, here], [here, other]] {
+            info.tested.put_first(&mut addresses);
+            assert_eq!(addresses, [here, other]);
+        }
     }
 
     /// What is asked of a connection as it opens can depend on that.
@@ -258,7 +286,14 @@ pub(super) mod tests {
     fn none_is_kept_if_the_copy_chooses_the_congestion_control() {
         for congestion_control in [None, Some("reno".to_owned())] {
             let (_listener, port) = listener();
-            let probed = probe_candidates(vec![candidate("127.0.0.1")], port, WAIT, true, None);
+            let probed = probe_candidates(
+                vec![candidate("127.0.0.1")],
+                port,
+                WAIT,
+                true,
+                None,
+                &Memory::default(),
+            );
             let spec = RemoteSpec::local_receiver(false);
             let kept = congestion_control.is_none();
             spec.finish_tcp_setup(PendingTcpSetup {

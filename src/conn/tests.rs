@@ -3769,6 +3769,20 @@ fn replay_probe_results(
     owners: &[&[usize]],
     results: &[(usize, bool)],
 ) -> Vec<Option<bool>> {
+    let results = results.iter().map(|&(target, accepted)| match accepted {
+        true => Found::Tcp(target, ProbeAnswer::Accepted),
+        false => Found::Tcp(target, ProbeAnswer::Failed),
+    });
+    replay_with_silent(speeds, owners, &vec![false; owners.len()], results)
+}
+
+/// The same with those that were `silent` before, and any other results.
+fn replay_with_silent(
+    speeds: &[u32],
+    owners: &[&[usize]],
+    silent: &[bool],
+    results: impl IntoIterator<Item = Found>,
+) -> Vec<Option<bool>> {
     let mut candidates: Vec<_> = speeds
         .iter()
         .map(|&speed_mbps| TcpCandidate {
@@ -3791,23 +3805,162 @@ fn replay_probe_results(
         })
         .collect();
     let (tx, rx) = std::sync::mpsc::channel();
-    for &(target, accepted) in results {
-        let answer = if accepted {
-            ProbeAnswer::Accepted
-        } else {
-            ProbeAnswer::Failed
-        };
-        tx.send(Found::Tcp(target, answer)).unwrap();
-    }
+    results.into_iter().for_each(|it| tx.send(it).unwrap());
     drop(tx);
     collect_probe_results(
         &mut candidates,
         &targets,
         remaining,
+        silent,
         rx,
         std::time::Instant::now() + std::time::Duration::from_secs(1),
     );
     candidates.iter().map(|c| c.reachable).collect()
+}
+
+/// It may answer only after the copy has gone on.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_address_that_answers_again_is_waited_for_again() {
+    let cache = crate::test_support::tempdir().unwrap();
+    let look_up = || Memory::for_test(cache.path(), "box");
+    let (silent, address, _queued) = silent_listener();
+    let (late, port) = (address.ip(), address.port());
+    let other = std::net::IpAddr::from([127, 0, 0, 2]);
+    let _listener = std::net::TcpListener::bind((other, port)).unwrap();
+    look_up().note_answers(&[other], &[late]);
+    let candidate = |address: std::net::IpAddr| TcpCandidate {
+        address: address.to_string(),
+        ..local_candidate()
+    };
+    let candidates = vec![candidate(late), candidate(other)];
+    let wait = std::time::Duration::from_secs(20);
+    let probed = probe_candidates(candidates, port, wait, true, None, &look_up()).unwrap();
+    let reachable = probed.candidates.iter().map(|it| it.reachable);
+    assert_eq!(reachable.collect::<Vec<_>>(), [None, Some(true)]);
+    assert_eq!(probed.unanswered_after, None);
+    assert!(look_up().is_silent(late));
+    // Now it takes connections. The system asks again after a second.
+    let _taken = silent.accept().unwrap();
+    let deadline = std::time::Instant::now() + 3 * wait;
+    while look_up().is_silent(late) {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn silent_addresses_are_waited_for_until_another_one_answers() {
+    let accepted = |target| Found::Tcp(target, ProbeAnswer::Accepted);
+    let refused = |target| Found::Tcp(target, ProbeAnswer::Failed);
+    let (yes, no) = (Some(true), Some(false));
+    let (first, none) = ([true, false, false], [false; 3]);
+    let (unknown, known, private) = ([0, 0, 0], [1000, 1000, 0], [1000, 0, 0]);
+    let owners: [&[usize]; 3] = [&[0], &[1], &[2]];
+    // The first two are of one name.
+    let name: [&[usize]; 3] = [&[0], &[0], &[1]];
+    // What comes after the last one that matters is not read any more.
+    for (owners, speeds, silent, results, reachable) in [
+        (
+            owners,
+            &unknown[..],
+            first,
+            vec![accepted(1), accepted(0)],
+            vec![None, yes, None],
+        ),
+        (
+            owners,
+            &unknown,
+            none,
+            vec![accepted(1), accepted(0)],
+            vec![yes, yes, None],
+        ),
+        (
+            owners,
+            &unknown,
+            first,
+            vec![refused(1), refused(2), accepted(0)],
+            vec![yes, no, no],
+        ),
+        // One that is quicker than the others still counts.
+        (
+            owners,
+            &unknown,
+            first,
+            vec![accepted(0), accepted(1)],
+            vec![yes, None, None],
+        ),
+        (
+            owners,
+            &known,
+            first,
+            vec![accepted(1), accepted(0)],
+            vec![None, yes, None],
+        ),
+        (
+            owners,
+            &known,
+            none,
+            vec![accepted(1), accepted(0)],
+            vec![yes, yes, None],
+        ),
+        // Only the server knows how fast its links are.
+        (
+            owners,
+            &private,
+            first,
+            vec![accepted(1), accepted(0)],
+            vec![None, yes, None],
+        ),
+        (
+            owners,
+            &private,
+            none,
+            vec![accepted(1), accepted(0)],
+            vec![yes, yes, None],
+        ),
+        (
+            owners,
+            &private,
+            none,
+            vec![refused(0), accepted(1), accepted(2)],
+            vec![no, yes, None],
+        ),
+        // One of its addresses is left.
+        (
+            name,
+            &[0, 0],
+            first,
+            vec![accepted(2), refused(1), accepted(0)],
+            vec![None, yes],
+        ),
+        (
+            name,
+            &[0, 0],
+            first,
+            vec![accepted(2), accepted(1), accepted(0)],
+            vec![yes, yes],
+        ),
+        // UDP gets through before TCP does, or later.
+        (
+            owners,
+            &unknown,
+            none,
+            vec![Found::Udp, accepted(0)],
+            vec![None, None, None],
+        ),
+        (
+            owners,
+            &unknown,
+            none,
+            vec![accepted(1), Found::Udp, accepted(0)],
+            vec![yes, yes, None],
+        ),
+    ] {
+        let case = format!("{owners:?} {speeds:?} {silent:?} {results:?}");
+        let found = replay_with_silent(speeds, &owners, &silent, results);
+        assert_eq!(found, reachable, "{case}");
+    }
 }
 
 #[test]

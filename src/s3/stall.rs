@@ -48,6 +48,8 @@ static LAST: Mutex<Option<Failure>> = Mutex::new(None);
 static AGAIN: AtomicUsize = AtomicUsize::new(0);
 static UPLOADS: AtomicUsize = AtomicUsize::new(0);
 static PORTS: AtomicUsize = AtomicUsize::new(0);
+/// Whether a request has waited for a port since the last look.
+static NO_PORT: AtomicBool = AtomicBool::new(false);
 static STALLED_MS: AtomicU64 = AtomicU64::new(0);
 static WATCHED: AtomicBool = AtomicBool::new(false);
 
@@ -71,6 +73,15 @@ pub(super) fn any_failed() -> bool {
 /// not in it.
 pub(super) fn stalled() -> Duration {
     Duration::from_millis(STALLED_MS.load(Relaxed))
+}
+/// The same in milliseconds for the results of a copy to or from object storage.
+pub(crate) fn stalled_ms() -> Option<u64> {
+    WATCHED.load(Relaxed).then(|| STALLED_MS.load(Relaxed))
+}
+/// The line for `--stats`, if there is anything to tell.
+pub(crate) fn stalled_line() -> Option<String> {
+    let seconds = stalled().as_secs_f64().round();
+    (seconds > 0.0).then(|| format!("stalled: {seconds} s"))
 }
 
 /// Counts something while it exists.
@@ -101,8 +112,10 @@ pub(super) type Unanswered = Counts;
 pub(super) fn unanswered() -> Unanswered {
     Counts::on(&UPLOADS)
 }
-/// A request that waits for a local port. It fails if there is none for too long.
+/// A request that waits for a local port. It fails if there is none for too long. Between
+/// two waits it looks for one, which does not end the stall.
 pub(super) fn waits_for_port() -> Counts {
+    NO_PORT.store(true, Relaxed);
     Counts::on(&PORTS)
 }
 
@@ -134,9 +147,10 @@ async fn look(tell: impl Fn(String)) {
     loop {
         tokio::time::sleep(OFTEN).await;
         let progress = PROGRESS.swap(false, Relaxed);
+        let one = usize::from(NO_PORT.swap(false, Relaxed));
         let waiting = Waiting {
             again: AGAIN.load(Relaxed),
-            ports: PORTS.load(Relaxed),
+            ports: PORTS.load(Relaxed).max(one),
             uploads: UPLOADS.load(Relaxed),
         };
         if let Some(message) = look.at(Instant::now(), progress, waiting) {

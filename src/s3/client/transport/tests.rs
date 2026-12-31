@@ -613,7 +613,8 @@ async fn a_response_tells_whether_its_request_had_to_wait_for_a_port() {
     let client = SharedHttpClient::new(over(connect));
     let more = async {
         tokio::time::sleep(Duration::from_millis(400)).await;
-        ports.set_room(1);
+        // The next request may come before the connection of this one is free again.
+        ports.set_room(2);
     };
     let (response, ()) = tokio::join!(get(&client, &url), more);
     assert!(response.unwrap().extension::<Held>().is_some());
@@ -664,7 +665,7 @@ async fn each_shortage_has_a_wait_of_its_own() {
     let ports = ports::Ports::default();
     let connect = async |patience: bool, after: Duration, port: bool| {
         let capture = capture_connection(&mut http::Request::new(()));
-        let patience = patience.then(|| ports::Patience::new(capture, Arc::default()));
+        let patience = patience.then(|| ports::Patience::new(capture, Arc::default(), None));
         let connect = || async {
             tokio::time::sleep(after).await;
             let error = std::io::Error::from(std::io::ErrorKind::AddrNotAvailable);
@@ -720,7 +721,7 @@ async fn a_failed_lookup_does_not_begin_another_wait_for_a_port() {
     };
     let capture = || capture_connection(&mut http::Request::new(()));
     loop {
-        let patience = ports::Patience::new(capture(), Arc::default());
+        let patience = ports::Patience::new(capture(), Arc::default(), None);
         let error = ports.connect(&to, true, Some(&patience), connect).await;
         if source::<ResolveDnsError>(&*error.unwrap_err()).is_none() {
             break;

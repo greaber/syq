@@ -39,6 +39,7 @@ mod retry;
 mod seen;
 mod source_version;
 mod stall;
+pub(crate) use stall::{stalled_line, stalled_ms};
 pub(crate) mod state;
 pub(crate) mod stream;
 mod transfer;
