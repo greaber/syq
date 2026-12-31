@@ -56,7 +56,8 @@ fn a_temporary_name_is_beside_the_one_it_is_for() {
 #[test]
 fn a_temporary_name_is_never_too_long() {
     let google = options("https://storage.googleapis.com");
-    let limit = LONGEST_KEY - PARTIAL_MARKER.len() - RANDOM.len();
+    let added = PARTIAL_MARKER.len() + RANDOM.len();
+    let limit = LONGEST_KEY - added;
     for (key, fits) in [
         ("x".repeat(LONGEST_KEY), true),
         ("ü".repeat(LONGEST_KEY / 2), true),
@@ -69,10 +70,10 @@ fn a_temporary_name_is_never_too_long() {
         assert_eq!(New::of(&google, &key, true).is_ok(), fits, "{key}");
         assert!(New::of(&google, &key, false).is_ok());
         let temporary = temporary_key(&key, RANDOM);
-        assert!(
-            (limit - 3..=LONGEST_KEY).contains(&temporary.len()),
-            "{temporary}"
-        );
+        assert!(temporary.len() <= LONGEST_KEY, "{temporary}");
+        let name = &temporary[parent(&temporary).len()..];
+        let right = (added + 1..=LONGEST_NAME).contains(&name.len());
+        assert!(right || !fits, "{name}");
         assert!(temporary.ends_with(RANDOM));
     }
 }

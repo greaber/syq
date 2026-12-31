@@ -67,8 +67,9 @@ pub(super) async fn abort_upload(
         answer.is_some_and(|answer| answer.status().as_u16() == 404)
     };
     // It may have ended because it is complete.
-    if aborted.as_ref().err().is_none_or(gone) {
+    if place.is_temporary() && aborted.as_ref().err().is_none_or(gone) {
         super::multipart::remove_leftover(client, bucket, key, upload).await;
+        return Ok(AbortMultipartUploadOutput::builder().build());
     }
     aborted
 }

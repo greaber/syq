@@ -1424,10 +1424,19 @@ impl Engine {
             completed,
             relay.must_be_new,
         );
-        // The parts of one with a temporary name may be gone by then.
-        let stays = !multipart::Place::of(&relay.key, id).is_temporary();
-        slot.run(complete).await.map(drop).map_err(|error| Stopped {
-            transient: stays && retryable(&error),
+        let Err(error) = slot.run(complete).await else {
+            return Ok(());
+        };
+        // One with a temporary name may be complete, but not have got its own.
+        let temporary = multipart::Place::of(&relay.key, id).is_temporary();
+        let ended = temporary
+            && retryable(&error)
+            && matches!(
+                self.uploaded_parts(&relay.key, id).await,
+                Ok(Uploaded::Gone)
+            );
+        Err(Stopped {
+            transient: !ended && retryable(&error),
             error: client::request_error("S3 CompleteMultipartUpload", error)
                 .context("complete multipart upload"),
         })

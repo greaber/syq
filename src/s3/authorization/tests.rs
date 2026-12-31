@@ -1501,16 +1501,20 @@ fn a_create_only_copy_on_cloudflare_is_signed_with_its_own_header() {
 #[tokio::test]
 async fn nothing_is_signed_for_a_copy_to_google_that_protects_objects() {
     const GOOGLE: &str = "https://storage.googleapis.com";
-    for (endpoint, conditional, upload, signs) in [
-        (GOOGLE, true, true, false),
-        (GOOGLE, false, true, true),
+    for (endpoint, create_only, conditional, upload, signs) in [
+        (GOOGLE, true, true, true, false),
+        // As with --if-exists=error.
+        (GOOGLE, false, true, true, false),
+        (GOOGLE, true, false, true, false),
+        (GOOGLE, false, false, true, true),
         // A download that must not replace files.
-        (GOOGLE, true, false, true),
-        ("https://t3.storage.dev", true, true, true),
+        (GOOGLE, true, true, false, true),
+        ("https://t3.storage.dev", true, true, true, true),
     ] {
         let request = Request {
             endpoint: Some(endpoint.into()),
             region: Some("auto".into()),
+            create_only,
             conditional,
             upload,
             ..approval()
@@ -1521,6 +1525,10 @@ async fn nothing_is_signed_for_a_copy_to_google_that_protects_objects() {
             session_token: None,
         };
         let signer = Signer::with_credentials(request, Some(credentials)).await;
-        assert_eq!(signer.is_ok(), signs, "{endpoint} {conditional} {upload}");
+        assert_eq!(
+            signer.is_ok(),
+            signs,
+            "{endpoint} {create_only} {conditional} {upload}"
+        );
     }
 }

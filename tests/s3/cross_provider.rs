@@ -238,6 +238,8 @@ struct Faults {
     /// AbortMultipartUpload is refused, as by a policy that does not allow
     /// it.
     refuse_abort: bool,
+    /// It does not know an upload that has ended. Google Cloud Storage does.
+    forgets_uploads: bool,
     /// UploadPart of this part number is throttled, asking for a long wait.
     throttle_part: Option<u32>,
     /// ListParts fails with this status: 503 as a service in trouble
@@ -1462,9 +1464,13 @@ fn serve_store(
         }
         "DELETE" if query.contains_key("uploadId") => {
             let mut state = state.lock().unwrap();
-            state.uploads.remove(&query["uploadId"]);
+            let there = state.uploads.remove(&query["uploadId"]).is_some();
             state.aborted.push(key);
             drop(state);
+            if !there && faults.lock().unwrap().forgets_uploads {
+                let error = b"<Error><Code>NoSuchUpload</Code></Error>";
+                return reply(&mut socket, 404, &[], error, false);
+            }
             reply(&mut socket, 204, &[], b"", false);
         }
         "DELETE" if faults.lock().unwrap().refuse_delete => {
