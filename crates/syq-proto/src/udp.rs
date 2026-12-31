@@ -1136,18 +1136,15 @@ mod tests {
             // little that stays with the writer.
             let deadline = Instant::now() + Duration::from_millis(500);
             while Instant::now() < deadline {
-                let state = writer.shared_state_for_test();
-                if state.0 < state.1 {
-                    writer.write_all(&[1; 64 << 10]).unwrap();
-                    writer.flush().unwrap();
-                }
+                writer.pass_on_if_there_is_room();
             }
             writer.write_all(b"a little").unwrap();
             drop(writer);
             full.send(()).unwrap();
         });
-        let _stream = streams.recv().unwrap();
-        assert!(filled.recv_timeout(Duration::from_secs(10)).is_ok());
+        let soon = Duration::from_secs(10);
+        let _stream = streams.recv_timeout(soon).unwrap();
+        assert!(filled.recv_timeout(soon).is_ok());
         writing.join().unwrap();
     }
 
