@@ -115,7 +115,7 @@ pub(super) struct Overdue {
     rate: f64,
     share: f64,
     best: f64,
-    /// The most that have been in flight, in all and since the `trail` begins.
+    /// The most long ones that have been in flight, in all and since the `trail` begins.
     busiest: usize,
     peak: usize,
     /// Seconds until the rest of the copy is done at that rate.
@@ -311,7 +311,7 @@ impl Moving {
         let taken = moved.taken.filter(|_| self.part && !moved.second_try)?;
         let waited = now.saturating_duration_since(taken).as_secs_f64();
         let next = (CONNECT + RAMP) * pace.round + self.size as f64 / path + usual;
-        (waited > next.max(WAITS * usual)).then_some(waited)
+        (waited > next.max(WAITS * usual).max(LEAST)).then_some(waited)
     }
 }
 /// The one in the middle, if there are enough.
@@ -346,7 +346,7 @@ impl Overdue {
             now,
             total,
         }]);
-        self.peak = self.moving.len();
+        self.peak = self.long().count();
     }
     /// The long uploads in flight: when they were sent, and their size.
     pub fn long(&self) -> impl Iterator<Item = (Instant, u64)> + '_ {
@@ -360,7 +360,7 @@ impl Overdue {
             self.begin();
         }
         self.moving.push(moving);
-        self.peak = self.peak.max(self.moving.len());
+        self.peak = self.peak.max(self.long().count());
         self.busiest = self.busiest.max(self.peak);
     }
     /// The attempt `moving` has ended, and moved all at `speed` if it succeeded.
@@ -378,7 +378,8 @@ impl Overdue {
                     last.push_back(new);
                 };
                 push(&mut self.speeds, speed);
-                if let Some(taken) = moving.progress().taken {
+                let progress = moving.progress();
+                if let Some(taken) = progress.taken.filter(|_| !progress.second_try) {
                     push(&mut self.waits, taken.elapsed().as_secs_f64());
                 }
             }
@@ -390,7 +391,8 @@ impl Overdue {
     fn look(&mut self, at: Instant, round: f64, left: u64, (active, limit): (usize, usize)) {
         let began = *self.began.get_or_insert(at);
         let now = at.saturating_duration_since(began).as_secs_f64();
-        let flight = self.moving.len();
+        // Short parts are only followed for their answers. They do not fill the path.
+        let flight = self.long().count().max(1);
         let (mut total, mut flying, mut there) = (self.moved, 0, 0);
         // The service may take long to answer once a connection has taken an upload.
         let (mut second_tries, mut unfinished) = (0, 0);
@@ -399,7 +401,7 @@ impl Overdue {
             total += progress.bytes;
             flying += moving.size;
             there += progress.bytes;
-            unfinished += usize::from(progress.bytes < moving.size);
+            unfinished += usize::from(progress.bytes < moving.size && moving.size >= LONG);
             second_tries += usize::from(progress.second_try && !progress.alone);
         }
         let least = LEAST.max(LEAST_ROUNDS * round);
@@ -407,7 +409,7 @@ impl Overdue {
         // The last few requests do not fill the path, least of all those that
         // are overdue. What is left may include files that will be skipped.
         let full = active + limit / 8 >= limit;
-        let busy = full && left > flying || 2 * unfinished >= self.busiest;
+        let busy = full && left > flying || 2 * unfinished >= self.busiest.max(1);
         let mark = Mark {
             took: now,
             bytes: total,
@@ -422,7 +424,7 @@ impl Overdue {
             if rate > self.best / 4.0 {
                 self.rate = rate;
                 // Unless enough of them were in flight, it is that of earlier ones too.
-                self.share = rate / if busy { flight } else { self.peak } as f64;
+                self.share = rate / if busy { flight } else { self.peak.max(1) } as f64;
             }
         }
         if self.rate == 0.0 {
@@ -721,8 +723,10 @@ impl Permit {
             () = attempt.late() => {}
         }
         // It has a slot of its own, and takes kilobytes that other uploads do not need.
+        let has_slot = AtomicBool::new(false);
         let mut second = Box::pin(async {
             let mut slot = budget.acquire().await;
+            has_slot.store(true, Relaxed);
             // The first one counts as the request.
             slot.unused = true;
             let sending = SECOND_TRY.scope((), send(attempt.report_second()));
@@ -733,7 +737,9 @@ impl Permit {
             // The second one has sent all.
             () = attempt.overdue() => second.await,
             result = &mut first => {
-                let other = attempt.is_part() && !matches!(result, Ok(Ok(_)));
+                // Without a slot, the second one might wait for the one that this one has.
+                let failed = attempt.is_part() && !matches!(result, Ok(Ok(_)));
+                let other = failed && has_slot.load(Relaxed);
                 if !other && attempt.goes_alone() { result } else { second.await }
             }
             result = &mut second => {

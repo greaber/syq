@@ -550,7 +550,8 @@ async fn a_part_that_is_not_answered_has_a_second_try() {
         for request in copy.requests.drain(1..16) {
             request.attempt.succeeded();
         }
-        copy.left.store(9 * MIB, Relaxed);
+        // Nobody follows a short file.
+        copy.left.store(if part { 9 } else { 8 } * MIB, Relaxed);
         copy.run(waited - 0.2).await;
         copy.last()
     };
@@ -749,6 +750,24 @@ async fn the_first_answer_counts_for_a_part() {
     assert_eq!(first_fails, Ok("second"));
     let both_fail = upload((1, fails("first")), (2, fails("second"))).await;
     assert_eq!(both_fail, Err("second"));
+
+    // Nobody waits for a second one that has no slot.
+    let copy = Fixture::new(1, 1000 * MIB);
+    let permit = copy.budget.acquire().await;
+    let part = Part {
+        failed: &watch::Sender::new(false),
+        second_try: &AtomicBool::new(false),
+    };
+    let sending = permit.upload(8 * MIB, Some(part), |report| async move {
+        assert!(!is_second_try());
+        let moving = report.moving.clone().unwrap();
+        moving.progress().second_try = true;
+        moving.late.notify_one();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        anyhow::Ok(fails("first"))
+    });
+    let result = tokio::time::timeout(Duration::from_secs(60), sending).await;
+    assert!(result.expect("it still waits").unwrap().is_err());
 }
 
 /// Small files that take most slots are not followed. How fast they are done
