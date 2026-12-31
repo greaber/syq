@@ -32,11 +32,12 @@ control. Record competing CPU and I/O load before and after each run and
 during long ones. Pinning CPUs does not isolate memory, caches, disks or the
 network.
 
-Run a local server and its clients together in a private network. The host's
-network is shared, including 127.0.0.1 and container addresses, and a
-benchmark there can use up ports that other programs need. On Linux use
-`scripts/test_network.py`, with `--s3` for a storage server and `--rtt 50` for
-a 50 ms round trip. Measure copies between machines on the real network.
+Run a local server and its clients together in a private network, because
+127.0.0.1 and container addresses belong to the host's network, where a
+benchmark can use up ports that other programs need. On Linux start both in one
+`scripts/test_network.py` command (`--s3` starts the pinned S3 server for you,
+`--rtt 50` adds a 50 ms round trip, and `--help` has examples). Measure copies
+between machines on the real network.
 
 For a rough comparison on a shared host, repeat matched runs in both orders.
 Report the spread and any competing load. Use the result to guide further
