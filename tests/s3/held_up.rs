@@ -248,11 +248,15 @@ fn a_part_that_is_not_answered_goes_again() {
     let answers = |operation: &str| -> Vec<u64> {
         events(&text)
             .filter(|event| event["operation"] == operation)
-            .map(|event| event["status"].as_u64().unwrap())
+            .filter_map(|event| event["status"].as_u64())
             .collect()
     };
     assert_eq!(answers("CompleteMultipartUpload"), [400, 200], "{text}");
     assert_eq!(answers("UploadPart"), [200; PARTS + 1], "{text}");
+    // The try without an answer is there as well. None of this is a stall.
+    let given_up = events(&text).filter(|event| event["error"] == "given_up");
+    assert_eq!(given_up.count(), 1, "{text}");
+    assert!(text.contains(r#""stalled_s":0.0"#), "{text}");
     // It does not count twice.
     let records = parsed_results(temp.path());
     let size = Some((PARTS * PART) as u64);
