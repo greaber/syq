@@ -7659,6 +7659,62 @@ fn equality_windows_do_not_discard_a_tail_error_on_an_unchanged_source() {
     assert_eq!(dst.lock().unwrap().received, 2);
 }
 
+/// A source that has changed since the scan is looked at again, however it is compared,
+/// unless the destination has failed. A connection that is lost matters most.
+#[test]
+fn a_comparison_notices_a_source_that_has_changed() {
+    let size = (8 << 20) + 5;
+    for windows in [false, true] {
+        for (now, later, lost, fails, expected) in [
+            (size, 0, false, false, "no hash at the end"),
+            (size, 1, false, false, "source changed during transfer"),
+            (size - 3, 0, false, false, "source changed during transfer"),
+            (size + 4, 0, false, false, "source changed during transfer"),
+            (size + 4, 0, false, true, "destination failed"),
+            (size + 4, 0, true, true, "injected connection loss"),
+        ] {
+            let (sched, _, job) = pipeline_ranges(&[(0, size)]);
+            let mut found = job.entry.to_entry();
+            found.size = now;
+            found.mtime += later;
+            let src = Arc::new(Mutex::new(PipelineState {
+                defers: true,
+                fail_receive: lost.then_some(1),
+                replies: [
+                    Response::Err("no hash at the end".into()),
+                    Response::Stats(vec![Some(found)]),
+                ]
+                .into(),
+                ..Default::default()
+            }));
+            let dst = Arc::new(Mutex::new(PipelineState {
+                replies: [if fails {
+                    Response::Err("destination failed".into())
+                } else {
+                    Response::HeldHashes {
+                        hashes: vec![[1; 32]; 3],
+                        len: size,
+                        refused: None,
+                    }
+                }]
+                .into(),
+                ..Default::default()
+            }));
+            let mut worker = pipeline_worker(&sched, &src, &dst, true);
+            Arc::get_mut(&mut worker.opts).unwrap().block = 4 << 20;
+            let diff = if windows {
+                worker.diff_final_windows(&job)
+            } else {
+                worker.diff_final_and_hold(&job)
+            };
+            let error = diff.err().unwrap();
+            assert!(error.to_string().contains(expected), "{now}: {error:#}");
+            // The destination has answered as well.
+            assert_eq!(dst.lock().unwrap().received, 1);
+        }
+    }
+}
+
 #[test]
 fn comparing_pull_pipelines_remote_reads_with_a_synchronous_destination() {
     for final_basis in [false, true] {

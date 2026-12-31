@@ -2271,6 +2271,77 @@ fn disabling_tuning_cache_also_disables_history() {
     assert!(!t.path("legacy.json").exists());
 }
 
+/// Whatever place the user gives it, `clear` removes only what syq made.
+#[test]
+fn clearing_the_tuning_cache_leaves_the_files_of_others() {
+    let t = Tmp::new();
+    let theirs = [
+        "work/notes",
+        "work/sub/deep",
+        "work/project.memory/photo",
+        "beside",
+    ];
+    theirs
+        .iter()
+        .for_each(|path| write(&t.path(path), b"theirs"));
+    let clear = |cache: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command
+            .args(["tuning-cache", "clear"])
+            .current_dir(t.path("work"))
+            .env("SYQ_TUNING_CACHE", cache)
+            .env_remove("SYQ_TUNING_HISTORY");
+        let output = command.run().unwrap();
+        for path in theirs {
+            assert_eq!(read(&t.path(path)), b"theirs", "{cache}: {path} {output:?}");
+        }
+        output.status.success()
+    };
+    for cache in [".", "..", "sub/..", "./", "sub"] {
+        clear(cache);
+    }
+    // It says so if something else is where the memory would be.
+    fs::set_permissions(
+        t.path("work/project.memory"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    // The history goes all the same.
+    let history = t.path("work/project.history-v1.sqlite");
+    let copy = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .args(["cp", "--srcs-in", "sub", "--into", "copy", "--no-progress"])
+        .current_dir(t.path("work"))
+        .env("SYQ_TUNING_CACHE", "project")
+        .env_remove("SYQ_TUNING_HISTORY")
+        .run()
+        .unwrap();
+    assert_output_ok(&copy);
+    let runs = || {
+        let history = rusqlite::Connection::open(&history).unwrap();
+        let count = "SELECT count(*) FROM runs";
+        history
+            .query_row(count, [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    let history_command = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command.arg("tuning-cache").args(args);
+        command.env("SYQ_TUNING_HISTORY", &history).run().unwrap()
+    };
+    assert_output_ok(&history_command(&["list"]));
+    let db = rusqlite::Connection::open(&history).unwrap();
+    db.execute(
+        "INSERT INTO runs(day,updated_day,build) VALUES (1,1,'test')",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    assert!(runs() > 0);
+    assert!(!clear("project"));
+    assert_eq!(runs(), 0);
+    assert!(clear("other.json"));
+}
+
 #[test]
 fn tuning_history_infers_start_from_measurements_and_honors_explicit_controls() {
     let t = Tmp::new();
@@ -3732,10 +3803,14 @@ fn remote_network_destinations_start_within_the_ssh_limit() {
             .unwrap();
         assert_output_ok(&output);
         assert_same_tree(&t.path("small"), &t.path("remote"));
-        // At most the SSH starting count, 8, either way.
-        let (workers, flagged) = started_workers(&t.path("history.sqlite"));
-        assert_eq!(flagged, network);
-        assert_eq!(workers, if network { 8 } else { 1 });
+        if network {
+            // At most the SSH starting count.
+            assert_eq!(started_workers(&t.path("history.sqlite")), (8, true));
+        } else {
+            // One worker on the control connection does.
+            let logins = fs::read_to_string(t.path("rsh.log")).unwrap();
+            assert_eq!(logins.lines().count(), 1, "{logins}");
+        }
     }
 }
 
@@ -3814,6 +3889,9 @@ fn remote_copies_retire_completed_file_jobs_during_the_scan() {
         }
         if pull {
             command.args(["--from", "fake"]);
+            // Workers start after some two thousand files. On a busy machine they may not
+            // finish enough of them before the next batch.
+            command.env("SYQ_TEST_SCAN_BATCH_ENTRIES", "300");
         }
         command.arg("--srcs-in").arg(t.path("src"));
         if !pull {

@@ -1999,7 +1999,7 @@ control_hold() {
 # shellcheck disable=SC2029
 ssh destination "rm -rf $control_target-held $control_target-waits"
 # shellcheck disable=SC2029
-ssh source "rm -rf $control_source-large && mkdir $control_source-large && head -c 1000000 /dev/urandom >$control_source-large/f"
+ssh source "rm -rf $control_source-large && mkdir $control_source-large && head -c 5000000 /dev/urandom >$control_source-large/f"
 if ! control_hold "$control_source" "$control_target-held" ||
     ! grep -q 'connections: none (small files sent on the control connection)' "$control_debug"; then
     echo 'a small copy waited for a data route:' >&2

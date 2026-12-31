@@ -524,8 +524,8 @@ if the laptop keeps its address or the data goes over SSH. Then:
 - A download finishes over new connections. But it stops like an upload if syq was
   still looking for the files to copy, if it moves files or copies hard links, or if
   the server is a Mac and sends the data over SSH.
-- An upload still sends its files, but stops before the end, up to about a minute
-  later, and asks you to run the command again, which takes a moment. So does a copy
+- An upload mostly still sends its files, but stops before the end, up to about a
+  minute later, and asks you to run the command again, which takes a moment. So does a copy
   between two servers that goes through your laptop.
 - If the two servers copy directly, the command stops and says so. The copy can go
   on without you.

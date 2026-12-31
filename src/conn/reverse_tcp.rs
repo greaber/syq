@@ -1,6 +1,6 @@
 //! Reverse establishment for named copies. Concurrent callers accept sockets
 //! and hand each one to the worker that requested its one-use proof.
-use super::slow_udp::{SlowUdp, Way};
+use super::memory::{Memory, UdpMemory, Way};
 use super::*;
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
@@ -31,21 +31,23 @@ impl ReverseUdp {
         grant: &str,
         spec: &RemoteSpec,
         ports: (u16, u16),
-        slow: &mut SlowUdp,
+        memory: &mut UdpMemory,
     ) -> Result<(Arc<Self>, u16)> {
         let offer = crate::destination::tcp::udp_offer(grant)?.context("UDP not approved")?;
         let ssh = crate::destination::tcp::ssh_peer(grant, &spec.host);
-        *slow = ssh
+        *memory = ssh
             .map(|(client, here)| {
                 let way = if offer.sending {
                     Way::ToServer
                 } else {
                     Way::FromServer
                 };
-                SlowUdp::look_up(&spec.label(), ports, &[(here, 0).into()], client, way)
+                let here = here.to_string();
+                let addresses = std::iter::once(here.as_str());
+                Memory::of_server(&spec.label(), None, ports, addresses, Some(client)).going(way)
             })
             .unwrap_or_default();
-        anyhow::ensure!(!slow.is_remembered(), "UDP was slower recently");
+        anyhow::ensure!(!memory.was_slower(), "UDP was slower recently");
         let (port, listeners) = datagrams::bind(ports.0, ports.1, false)?;
         #[cfg(debug_assertions)]
         crate::server::protect_for_test(port);
@@ -151,12 +153,12 @@ impl RemoteSpec {
         let round_trip = self.diagnostics.lock().unwrap().route_round_trip;
         let wait = self.route_probe_wait(round_trip);
         let round_trip = round_trip.unwrap_or(wait);
-        let mut slow = SlowUdp::default();
+        let mut memory = UdpMemory::default();
         let udp = (self.try_reverse_udp(round_trip) && congestion_control.is_none())
-            .then(|| ReverseUdp::listen(&grant, self, ports, &mut slow).ok())
+            .then(|| ReverseUdp::listen(&grant, self, ports, &mut memory).ok())
             .flatten();
         let udp_probe = udp.as_ref().map(|(_, port)| (*port, round_trip));
-        let slow_udp = slow.is_remembered();
+        let slow_udp = memory.was_slower();
         let reverse = Arc::new(ReverseTcp {
             udp: udp.map(|(listener, ..)| listener),
             listeners,
@@ -194,7 +196,7 @@ impl RemoteSpec {
                                 Vec::new(),
                                 round_trip,
                             );
-                            Some(UdpRoute::reverse(listener, answer, tcp, slow)?)
+                            Some(UdpRoute::reverse(listener, answer, tcp, memory)?)
                         }
                     } else if slow_udp && tcp {
                         let listener =
@@ -225,8 +227,9 @@ impl RemoteSpec {
             congestion_control,
             remote_congestion_control: effective,
             probe,
-            blocked: Default::default(),
+            memory: Default::default(),
             usual_wait: wait,
+            answers_by: std::time::Instant::now(),
             _lookup: None,
         })
     }

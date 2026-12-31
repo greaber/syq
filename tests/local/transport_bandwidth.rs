@@ -763,3 +763,111 @@ fn a_copy_that_gets_no_further_ends_at_the_third_loss() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert_eq!(reopened(&out, ""), 2, "{}", stderr_of(&out));
 }
+
+/// Under a cap, a directory goes over the control connection only when that takes at most
+/// about a second at the cap. Without a cap it takes any small copy.
+#[test]
+fn a_capped_directory_uses_the_control_connection_only_within_a_second() {
+    // Rate, bytes in each of two files, and whether the control connection takes them.
+    for (rate, len, on_control) in [
+        ("256K", 96 << 10, true),
+        ("256K", 160 << 10, false),
+        ("0", 160 << 10, true),
+    ] {
+        let t = Tmp::new();
+        for n in 0..2 {
+            write(&t.path(&format!("src/{n}")), &prng(len, 4441 + n));
+        }
+        let start = std::time::Instant::now();
+        let out = automatic_command(&t, 1, false, rate)
+            .args(["--stats", "--no-compress"])
+            .args(paths(&t, false, true))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        for n in 0..2 {
+            assert!(read(&t.path(&format!("dst/{n}"))) == prng(len, 4441 + n));
+        }
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).contains("connections: none"),
+            on_control,
+            "{rate} {len}: {out:?}"
+        );
+        // Either way keeps to the cap: 192 KiB takes 0.75 s at 256 KiB/s.
+        if rate != "0" {
+            let least = Duration::from_millis(2 * len as u64 * 900 / (256 << 10));
+            assert!(
+                start.elapsed() >= least,
+                "{rate} {len} exceeded the cap: {out:?}"
+            );
+        }
+    }
+}
+
+/// Only file data keeps to a limit. The names in the first request count towards what may
+/// go along with them, and the last metadata of the directories goes at once.
+#[cfg(debug_assertions)]
+#[test]
+fn a_cap_does_not_slow_down_names_and_directories() {
+    let t = Tmp::new();
+    for n in 0..200 {
+        write(&t.path(&format!("src/directory-{n}/file")), b"");
+    }
+    write(&t.path("src/changes"), &prng(100, 1));
+    let copy = |rate: &str, paced: &str| {
+        let out = automatic_command(&t, 1, false, rate)
+            .args(["--no-compress", "--copy-metadata=mtime"])
+            .env("SYQ_TEST_PACED_BYTES", t.path(paced))
+            .args(paths(&t, false, true))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert_same_tree(&t.path("src"), &t.path("dst"));
+        let paced = fs::read_to_string(t.path(paced)).unwrap_or_default();
+        paced
+            .lines()
+            .map(|bytes| bytes.parse::<usize>().unwrap())
+            .sum::<usize>()
+    };
+    copy("0", "first");
+    write(&t.path("src/changes"), &prng(101, 2));
+    // 2 KiB in each second.
+    let paced = copy("2", "second");
+    assert!((101..1000).contains(&paced), "{paced}");
+}
+
+/// The last metadata of the directories does not wait for the limit, but a file that has
+/// to go again then does.
+#[cfg(debug_assertions)]
+#[test]
+fn a_cap_holds_for_a_file_that_goes_again() {
+    let t = Tmp::new();
+    let new = prng(384 << 10, 4451);
+    let mut old = new.clone();
+    old[5] ^= 1;
+    write(&t.path("src/file"), &new);
+    write(&t.path("dst/file"), &old);
+    set_mtime(&t.path("dst/file"), 1_500_000_000);
+    let child = automatic_command(&t, 1, false, "2M")
+        .args(["--no-compress", "--copy-metadata=mtime"])
+        .env("SYQ_TEST_PACED_BYTES", t.path("paced"))
+        .env("SYQ_TEST_SCAN_AHEAD_WAIT", "1")
+        .env("SYQ_TEST_HASHED_AHEAD_READY_FILE", t.path("ready"))
+        .env("SYQ_TEST_HASHED_AHEAD_CONTINUE_FILE", t.path("continue"))
+        .args(paths(&t, false, true))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    let ready = || t.path("ready").exists();
+    wait_for("the hashes", Duration::from_secs(30), ready);
+    // The copy was going to keep this block.
+    old[300 << 10] ^= 1;
+    fs::write(t.path("dst/file"), &old).unwrap();
+    release_confinement_barrier(&t.path("continue"));
+    let out = child.wait_with_output().unwrap();
+    assert_output_ok(&out);
+    assert!(read(&t.path("dst/file")) == new);
+    let paced = paced_bytes(&t);
+    assert!(paced > new.len(), "{paced}: {out:?}");
+}

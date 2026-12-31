@@ -31,6 +31,8 @@ for argument in rest:
         words.append(argument)
 root = os.environ['FAKE_ROOT']
 if '-G' in words:
+    if os.path.exists(root + '/logs-lookups'):
+        open(root + '/lookups', 'a').write(' '.join(arguments[-2:]) + '\n')
     print('proxycommand', options.get('ProxyCommand', 'none'))
     print('proxyusefdpass', options.get('ProxyUseFdpass', 'no'))
     print('controlpath', control or 'none')
@@ -486,8 +488,8 @@ fn an_installed_helper_waits_for_the_next_command() {
 #[test]
 fn sessions_that_wait_make_room_for_a_command_that_needs_several() {
     let server = Server::new();
-    for i in 0..400 {
-        write(&server.t.path(&format!("many/{i}")), &prng(3000, i));
+    for i in 0..2100 {
+        write(&server.t.path(&format!("many/{i}")), &prng(500, i));
     }
     copy_keeping_sessions(&server, "first", "60", &[]);
     wait_for_more_sessions(&server, 0);
@@ -1213,4 +1215,36 @@ fn a_directory_that_cannot_hold_logins_does_not_stop_a_copy() {
     for _ in 0..2 {
         assert_eq!(server.copy(|_| ()), [OWN]);
     }
+}
+
+/// The login has read the configuration of ssh, and what looks for a route for data need
+/// not do that again. A short copy would have to wait for it.
+#[cfg(debug_assertions)]
+#[test]
+fn a_copy_reads_the_configuration_of_ssh_for_its_login_only() {
+    let server = Server::new();
+    let t = &server.t;
+    fs::create_dir_all(t.runtime()).unwrap();
+    let lookups = |options: &[&str]| {
+        let _ = fs::remove_file(t.path("lookups"));
+        write(&t.path("logs-lookups"), b"");
+        write(&t.path("src/file"), b"contents");
+        let output = server
+            .syq(&["cp", "--srcs-in", &t.s("src"), "--to", "server", "--into"])
+            .args([&t.s("copy"), "--syq-path", env!("CARGO_BIN_EXE_syq")])
+            .args(options)
+            .run()
+            .unwrap();
+        assert_output_ok(&output);
+        fs::read_to_string(t.path("lookups"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    let without_route = lookups(&["--no-tcp"]);
+    assert!(without_route > 0);
+    assert_eq!(
+        lookups(&["--tcp-ports", EPHEMERAL_TCP_PORTS]),
+        without_route
+    );
 }

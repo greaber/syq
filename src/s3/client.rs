@@ -1,3 +1,4 @@
+mod continuations;
 pub(super) mod path;
 mod region;
 mod transport;
@@ -34,6 +35,7 @@ use aws_smithy_runtime_api::{
     },
 };
 use aws_smithy_types::config_bag::ConfigBag;
+pub(super) use continuations::previewing;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::atomic::AtomicBool, time::Duration};
 #[cfg(test)]
@@ -1683,6 +1685,7 @@ pub(super) async fn list_sharing(
 
 #[derive(Default)]
 pub(super) struct ListOptions<'a> {
+    pub overlap_pages: bool,
     pub matcher: Option<&'a ignore::gitignore::Gitignore>,
     pub retain_times: bool,
     pub slots: Option<&'a tokio::sync::Semaphore>,
@@ -1796,6 +1799,7 @@ pub(super) async fn list_limited(
     options: ListOptions<'_>,
 ) -> Result<Listing> {
     let ListOptions {
+        overlap_pages,
         matcher,
         retain_times,
         slots,
@@ -1827,7 +1831,8 @@ pub(super) async fn list_limited(
     }
     /// Notes refusals of requests that an exact-prefix IAM policy may deny.
     struct Checked<'a> {
-        inner: listing::S3,
+        continuations: Option<continuations::Continuations<'a>>,
+        inner: &'a listing::S3,
         root: &'a str,
         discovery_denied: AtomicBool,
         first: std::sync::Mutex<Option<Page>>,
@@ -1895,6 +1900,9 @@ pub(super) async fn list_limited(
             // A retry or fallback starts a new listing.
             let first = !delimiter && token.is_none();
             if prefix == self.root && first && start_after.is_none() {
+                if let Some(stream) = &self.continuations {
+                    stream.clear();
+                }
                 if let Some(page) = self.first.lock().unwrap().take() {
                     self.note(&page, prefix, true);
                     return Ok(page);
@@ -1904,9 +1912,19 @@ pub(super) async fn list_limited(
                 Some(slots) => Some(slots.acquire().await?),
                 None => None,
             };
-            let page = self.inner.page(prefix, delimiter, token, start_after);
             let began = self.began.load(Relaxed);
             let page = async {
+                if let Some((stream, token)) = self.continuations.as_ref().zip(token) {
+                    if prefix == self.root && !delimiter && start_after.is_none() {
+                        let (source, root) = (self.inner, self.root);
+                        return stream
+                            .page(token, |next| async move {
+                                source.page(root, false, Some(&next), None).await
+                            })
+                            .await;
+                    }
+                }
+                let page = self.inner.page(prefix, delimiter, token, start_after);
                 match began {
                     true => transport::apart(page).await,
                     false => page.await,
@@ -1945,8 +1963,19 @@ pub(super) async fn list_limited(
     // A listing in parts, and any of a directory bucket, can reach what is in a
     // directory before its marker.
     let each = each.filter(|_| !inner.divides && !inner.slash_only());
-    let store = Checked {
-        inner,
+    let overlap_pages = overlap_pages
+        && concurrency > 1
+        && !inner.divides
+        && !inner.slash_only()
+        && requests.is_none()
+        && beside_copies.is_none()
+        && slots.is_none()
+        && matcher.is_none()
+        && each.is_none()
+        && !beside;
+    let mut store = Checked {
+        continuations: None,
+        inner: &inner,
         root: prefix,
         discovery_denied: AtomicBool::new(false),
         first: std::sync::Mutex::new(first),
@@ -2064,6 +2093,11 @@ pub(super) async fn list_limited(
         let mut excluded = 0;
         let mut subtrees = HashSet::new();
         given.start_over();
+        // The root either splits after its first page or continues in
+        // sequence. In the latter case one more slot is available once
+        // we ask for page two. Skip divided walks and one-slot retries.
+        store.continuations = (overlap_pages && !fallback && !store.discovery_denied.load(Relaxed))
+            .then(continuations::Continuations::default);
         let outcome = engine::enumerate_prefix(
             &store,
             prefix,

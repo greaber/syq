@@ -30,6 +30,7 @@ mod stream;
 
 pub use connection::Counters;
 pub use probe::{Probes, Route};
+pub use rate::Speed;
 pub use stream::{Reader, Report, Stream, Writer};
 
 use packet::Side;
@@ -54,10 +55,19 @@ pub struct Coordinator {
     pub held_back: Arc<dyn Fn() + Send + Sync>,
 }
 
+/// How fast a client and its server can begin to send, as far as an earlier client has found
+/// out.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Speeds {
+    pub to_server: Option<Speed>,
+    pub from_server: Option<Speed>,
+}
+
 /// Opens connections to one server address. Dropping it cuts them short.
 pub struct Client {
     address: SocketAddr,
     mailbox: Arc<stream::Mailbox>,
+    speedometer: engine::Speedometer,
 }
 
 impl Client {
@@ -72,10 +82,13 @@ impl Client {
     /// `held_back` is called again and again while much less gets through than
     /// the network seems to carry, as when it limits UDP to a low speed. It
     /// holds up the thread that moves packets, so it must not wait.
+    ///
+    /// `speeds` is what an earlier client told of the way to this server and back.
     pub fn new(
         route: Route,
         secret: &[u8],
         doorbell: Option<UdpSocket>,
+        speeds: Speeds,
         give_up: impl Fn() -> bool + Send + Sync + 'static,
         held_back: impl Fn() + Send + Sync + 'static,
     ) -> io::Result<Self> {
@@ -83,6 +96,7 @@ impl Client {
             route,
             secret,
             doorbell,
+            speeds,
             Some(Coordinator {
                 give_up: Arc::new(give_up),
                 held_back: Arc::new(held_back),
@@ -92,22 +106,23 @@ impl Client {
 
     /// For reverse connections the listener makes both decisions.
     pub fn reverse(route: Route, secret: &[u8], doorbell: Option<UdpSocket>) -> io::Result<Self> {
-        Self::open(route, secret, doorbell, None)
+        Self::open(route, secret, doorbell, Speeds::default(), None)
     }
 
     fn open(
         route: Route,
         secret: &[u8],
         doorbell: Option<UdpSocket>,
+        speeds: Speeds,
         coordinator: Option<Coordinator>,
     ) -> io::Result<Self> {
         let doorbell = doorbell
             .map(|socket| doorbell::Doorbell::new(socket, route.address, secret, socket::now()))
             .transpose()?;
-        let mailbox = reactor::start(
+        let (mailbox, speedometer) = reactor::start(
             Side::Client,
             secret,
-            Some(route.round_trip.as_nanos() as Time),
+            (Some(route.round_trip.as_nanos() as Time), speeds),
             route.segment,
             None,
             coordinator,
@@ -116,7 +131,16 @@ impl Client {
         Ok(Self {
             address: route.address,
             mailbox,
+            speedometer,
         })
+    }
+
+    /// For a later client.
+    pub fn speeds(&self) -> Speeds {
+        Speeds {
+            to_server: self.speedometer.sending(),
+            from_server: self.speedometer.receiving(),
+        }
     }
 
     /// Open a connection. The server learns of it with the first data, so
@@ -310,15 +334,16 @@ fn listen(
         unasked_since: Some(socket::now()),
     };
     // The client says what datagrams the path takes with its first packet.
-    reactor::start(
+    let (mailbox, _) = reactor::start(
         Side::Server,
         secret,
-        None,
+        (None, Speeds::default()),
         engine::SMALL_SEGMENT,
         Some(accepting),
         coordinator,
         None,
-    )
+    )?;
+    Ok(mailbox)
 }
 
 #[cfg(test)]
@@ -379,7 +404,7 @@ mod tests {
             assert_eq!(route.address, self.address);
             assert!(route.segment >= engine::LARGEST_SEGMENT - 20);
             assert!(!route.guarded);
-            Client::new(route, &SECRET, None, || false, || ()).unwrap()
+            Client::new(route, &SECRET, None, Speeds::default(), || false, || ()).unwrap()
         }
     }
 
@@ -465,7 +490,7 @@ mod tests {
         assert!(route.guarded && route.segment >= engine::LARGEST_SEGMENT - 20);
         let doorbell = probes.doorbell(&route);
         assert!(doorbell.is_some());
-        Client::new(route, &SECRET, doorbell, || false, || ()).unwrap()
+        Client::new(route, &SECRET, doorbell, Speeds::default(), || false, || ()).unwrap()
     }
 
     #[test]
@@ -515,7 +540,15 @@ mod tests {
             segment: engine::SMALL_SEGMENT,
             guarded: true,
         };
-        let client = Client::new(route, &SECRET, sockets.pop(), || false, || ()).unwrap();
+        let client = Client::new(
+            route,
+            &SECRET,
+            sockets.pop(),
+            Speeds::default(),
+            || false,
+            || (),
+        )
+        .unwrap();
         let stream = client.connect().unwrap();
         stream.set_read_deadline(Some(Instant::now() + Duration::from_secs(10)));
         exchange(&mut stream.split(), b"hello");
@@ -679,7 +712,7 @@ mod tests {
             guarded: true,
         };
         let doorbell = bind(0, 0, true).unwrap().1.pop();
-        Client::new(route, &SECRET, doorbell, || false, || ()).unwrap()
+        Client::new(route, &SECRET, doorbell, Speeds::default(), || false, || ()).unwrap()
     }
 
     #[test]
@@ -730,7 +763,8 @@ mod tests {
         std::thread::sleep(remembers + remembers / 2);
         let route = route.unwrap();
         let doorbell = probes.doorbell(&route);
-        let client = Client::new(route, &SECRET, doorbell, || false, || ()).unwrap();
+        let client =
+            Client::new(route, &SECRET, doorbell, Speeds::default(), || false, || ()).unwrap();
         drop(probes);
         std::thread::sleep(remembers + remembers / 2);
         let stream = client.connect().unwrap();
@@ -980,7 +1014,7 @@ mod tests {
             let _ = asked.send(());
             is_better.load(Ordering::SeqCst)
         };
-        let client = Client::new(route, &SECRET, None, give_up, || ()).unwrap();
+        let client = Client::new(route, &SECRET, None, Speeds::default(), give_up, || ()).unwrap();
         let (mut reader, mut writer) = client.connect().unwrap().split();
         let mut exchange = |text: &[u8]| {
             writer.write_all(text)?;
@@ -1084,7 +1118,7 @@ mod tests {
             segment: engine::SMALL_SEGMENT,
             guarded: false,
         };
-        let client = Client::new(route, &SECRET, None, || false, || ()).unwrap();
+        let client = Client::new(route, &SECRET, None, Speeds::default(), || false, || ()).unwrap();
         let (_reader, mut writer) = client.connect().unwrap().split();
         let (full, filled) = std::sync::mpsc::channel();
         let writing = std::thread::spawn(move || {
@@ -1142,7 +1176,7 @@ mod tests {
             segment: engine::SMALL_SEGMENT,
             guarded: false,
         };
-        let client = Client::new(route, &SECRET, None, || false, || ()).unwrap();
+        let client = Client::new(route, &SECRET, None, Speeds::default(), || false, || ()).unwrap();
         // Which end the other could leave without an answer is up to chance.
         for attempt in 0..20 {
             let asking = client.connect().unwrap();
@@ -1194,7 +1228,7 @@ mod tests {
             segment: engine::SMALL_SEGMENT,
             guarded: false,
         };
-        let client = Client::new(route, &SECRET, None, || false, || ()).unwrap();
+        let client = Client::new(route, &SECRET, None, Speeds::default(), || false, || ()).unwrap();
         let (mut reader, mut writer) = client.connect().unwrap().split();
         writer.write_all(b"hello").unwrap();
         writer.flush().unwrap();

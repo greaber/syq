@@ -49,6 +49,30 @@ impl WorkBudget {
         self.limit.files = 1;
     }
 
+    /// For small files that all go over one connection, as far as their plan says. It
+    /// takes a round trip to learn from smaller batches whether larger ones are fine.
+    pub fn small_copy() -> Self {
+        let mut budget = Self::default();
+        budget.limit = WorkSize {
+            bytes: budget.max_bytes,
+            files: 512,
+        };
+        budget
+    }
+
+    /// For one of these `workers` at a distance, where all files together take so many
+    /// `bytes`, if those are known. It takes a round trip or more to learn from smaller
+    /// batches whether larger ones are fine. With these, everything can be on its way
+    /// before. No worker takes more than its share, and it can still leave most of that to
+    /// others.
+    pub fn for_plan(bytes: Option<u64>, workers: usize) -> Self {
+        let mut budget = Self::default();
+        let batches = workers.max(1) * crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH;
+        let share = bytes.map_or(0, |bytes| bytes.div_ceil(batches as u64));
+        budget.limit.bytes = share.clamp(budget.limit.bytes, budget.max_bytes);
+        budget
+    }
+
     pub fn ranges(max_bytes: u64, target: Duration, starting_bytes: Option<u64>) -> Self {
         let min_bytes = MIN_RANGE_BYTES.min(max_bytes);
         Self {
@@ -219,6 +243,19 @@ impl WorkBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_batches_get_a_whole_plan_on_its_way() {
+        let bytes = |plan, workers| WorkBudget::for_plan(plan, workers).limit.bytes;
+        let usual = WorkBudget::default().limit;
+        assert_eq!(bytes(None, 4), usual.bytes);
+        // Four batches of each of its workers are under way at a time.
+        assert_eq!(bytes(Some(10 << 20), 5), 512 << 10);
+        assert_eq!(bytes(Some(1), 4), usual.bytes);
+        assert_eq!(bytes(Some(1 << 30), 0), 1 << 20);
+        let files = WorkBudget::for_plan(Some(10 << 20), 5).limit.files;
+        assert_eq!(files, usual.files);
+    }
 
     #[test]
     fn joining_slow_readers_publish_one_file_then_adapt() {

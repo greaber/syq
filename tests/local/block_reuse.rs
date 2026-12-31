@@ -1790,6 +1790,166 @@ fn remote_equality_never_stages_the_scanned_length_after_confirmed_growth() {
     }
 }
 
+/// The output of a copy of `src` to `dst`. What `change` does happens while the copy waits
+/// at this `barrier`.
+#[cfg(debug_assertions)]
+fn copy_changed_at(t: &Tmp, barrier: &str, args: &[&str], change: impl FnOnce()) -> Output {
+    let (ready, go_on) = (t.path("ready"), t.path("continue"));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .args(["cp", "--no-progress"])
+        .args(args)
+        .args([&t.s("src"), "--as", &t.s("dst")])
+        .env(format!("SYQ_TEST_{barrier}_READY_FILE"), &ready)
+        .env(format!("SYQ_TEST_{barrier}_CONTINUE_FILE"), &go_on)
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, barrier);
+    change();
+    release_confinement_barrier(&go_on);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{args:?}: {out:?}");
+    assert!(read(&t.path("dst")) == read(&t.path("src")), "{out:?}");
+    out
+}
+
+/// By hash, with a `change` before the two are compared.
+#[cfg(debug_assertions)]
+fn copy_changed_before_comparison(t: &Tmp, args: &[&str], change: impl FnOnce()) -> Output {
+    let args = [&["--compare", "hash"], args].concat();
+    copy_changed_at(t, "EQUALITY", &args, change)
+}
+
+/// A file that gets another size before it is compared is copied as it is then.
+#[cfg(debug_assertions)]
+#[test]
+fn a_source_that_grows_or_shrinks_before_it_is_compared_is_copied() {
+    let old = prng(5 << 20, 1791);
+    let longer = [&old[..], b"more"].concat();
+    for new in [&longer[..], &old[..5_000_000]] {
+        let t = Tmp::new();
+        write(&t.path("src"), &old);
+        write(&t.path("dst"), &old);
+        set_mtime(&t.path("dst"), 1);
+        copy_changed_before_comparison(&t, &[], || write(&t.path("src"), new));
+        assert!(partial_files(&t.0).is_empty());
+    }
+}
+
+/// Such a file removes what an earlier copy left, or says that it is there, like any other.
+/// So does one that is to be updated in place, but is replaced as it changes its mode.
+#[cfg(debug_assertions)]
+#[test]
+fn a_source_that_grows_before_it_is_compared_leaves_no_earlier_partial() {
+    let in_place = [
+        "--in-place=update",
+        "--copy-metadata=permissions",
+        "--resource-limits",
+        "workers=1,bandwidth=1G",
+    ];
+    for args in [&[][..], &["--resource-limits", "bandwidth=1G"], &in_place] {
+        let t = Tmp::new();
+        let old = prng(21 << 20, 1792);
+        for path in ["src", "dst"] {
+            write(&t.path(path), &old);
+            fs::set_permissions(t.path(path), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        set_mtime(&t.path("dst"), 1);
+        let partial = t.path(".dst.syq-tmp.aaaaaaaaaaaaaaaa");
+        write(&partial, &old[..16 << 20]);
+        copy_changed_before_comparison(&t, args, || {
+            write(&t.path("src"), &[&old[..], b"more"].concat());
+            fs::set_permissions(t.path("src"), fs::Permissions::from_mode(0o600)).unwrap();
+        });
+        assert_earlier_partial_removed_where_possible(&partial);
+    }
+}
+
+/// Whether it can be updated in place depends on the mode that it has then, also if this
+/// copy has written to it already. If it cannot, what an earlier copy left goes as well.
+#[cfg(debug_assertions)]
+#[test]
+fn a_source_that_changes_is_judged_again_for_an_update_in_place() {
+    for barrier in ["EQUALITY", "SOURCE_RECHECK"] {
+        for (mode, stays) in [(0o700, true), (0o600, false)] {
+            let t = Tmp::new();
+            let old = prng(5 << 20, 1793);
+            for path in ["src", "dst"] {
+                write(&t.path(path), &old);
+                fs::set_permissions(t.path(path), fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            set_mtime(&t.path("dst"), 1);
+            let mut args = vec!["--in-place=update", "--copy-metadata=permissions"];
+            args.extend(["--resource-limits", "workers=1,bandwidth=1G"]);
+            if barrier == "EQUALITY" {
+                args.extend(["--compare", "hash"]);
+            } else {
+                write(&t.path("dst"), &prng(5 << 20, 1794));
+            }
+            let partial = t.path(".dst.syq-tmp.aaaaaaaaaaaaaaaa");
+            write(&partial, &old[..4 << 20]);
+            let inode = || fs::metadata(t.path("dst")).unwrap().ino();
+            let before = inode();
+            let out = copy_changed_at(&t, barrier, &args, || {
+                write(&t.path("src"), &[&old[..], b"more"].concat());
+                fs::set_permissions(t.path("src"), fs::Permissions::from_mode(mode)).unwrap();
+            });
+            assert_eq!(inode() == before, stays, "{barrier} {mode:o}: {out:?}");
+            if !stays {
+                assert_earlier_partial_removed_where_possible(&partial);
+            }
+        }
+    }
+}
+
+/// A file that is replaced after this copy has written to it in place is not kept open until
+/// the copy ends, whether its comparison or its preparation refuses it.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_file_replaced_after_an_update_in_place_is_let_go() {
+    for more in [&b"more"[..], &[7; 4 << 20]] {
+        let t = Tmp::new();
+        let new = prng(8 << 20, 1796);
+        write(&t.path("src"), &new);
+        write(&t.path("dst"), &prng(8 << 20, 1797));
+        for path in ["src", "dst"] {
+            fs::set_permissions(t.path(path), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command
+            .args(["cp", "--no-progress", "--in-place=update"])
+            .args(["--copy-metadata=permissions", "--resource-limits"])
+            .args(["bandwidth=1G", &t.s("src"), "--as", &t.s("dst")])
+            .stderr(Stdio::piped());
+        for barrier in ["SOURCE_RECHECK", "FINALIZATION"] {
+            for (kind, file) in [("READY", "ready"), ("CONTINUE", "continue")] {
+                let name = format!("SYQ_TEST_{barrier}_{kind}_FILE");
+                command.env(name, t.path(&format!("{barrier}-{file}")));
+            }
+        }
+        let mut child = command.start().unwrap();
+        let ready = t.path("SOURCE_RECHECK-ready");
+        wait_for_confinement_marker(&mut child, &ready, "the written file");
+        write(&t.path("src"), &[&new[..], more].concat());
+        fs::set_permissions(t.path("src"), fs::Permissions::from_mode(0o600)).unwrap();
+        release_confinement_barrier(&t.path("SOURCE_RECHECK-continue"));
+        let ready = t.path("FINALIZATION-ready");
+        wait_for_confinement_marker(&mut child, &ready, "the end of the copy");
+        // In whichever process that is.
+        let replaced = PathBuf::from(format!("{} (deleted)", t.s("dst")));
+        let processes = fs::read_dir("/proc").unwrap().flatten();
+        let open = processes.filter_map(|process| fs::read_dir(process.path().join("fd")).ok());
+        let open = open.flatten().flatten();
+        let left = open.filter(|open| fs::read_link(open.path()).is_ok_and(|to| to == replaced));
+        assert_eq!(left.count(), 0, "{}", more.len());
+        release_confinement_barrier(&t.path("FINALIZATION-continue"));
+        let out = child.wait_with_output().unwrap();
+        assert_output_ok(&out);
+        assert!(read(&t.path("dst")) == read(&t.path("src")));
+        assert_eq!(fs::metadata(t.path("dst")).unwrap().mode() & 0o777, 0o600);
+    }
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn remote_equality_retries_when_the_source_grows_before_the_tail_check() {

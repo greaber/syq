@@ -14,7 +14,7 @@ syq tuning-cache <COMMAND>
 | [`tuning-cache list`](#syq-tuning-cache-list) | List recent transfers, newest first |
 | [`tuning-cache show`](#syq-tuning-cache-show) | Show a transfer's measurements and decisions |
 | [`tuning-cache export`](#syq-tuning-cache-export) | Export history as NDJSON; omit ID for every transfer |
-| [`tuning-cache clear`](#syq-tuning-cache-clear) | Delete recorded history, so later copies choose their starting worker counts afresh |
+| [`tuning-cache clear`](#syq-tuning-cache-clear) | Delete recorded history and what is remembered of servers, so later copies start afresh |
 
 **Help (also available on subcommands)**
 
@@ -86,7 +86,8 @@ syq tuning-cache export [ID]
 
 ## syq tuning-cache clear
 
-Delete the history and the starting worker counts learned from it.
+Delete the history, the starting worker counts learned from it, and
+[what copies remember of servers](../tuning.md#remembered-connections).
 
 <!-- CLI: tuning-cache clear -->
 ```text

@@ -820,8 +820,12 @@ impl Worker {
         let mut unissued = std::collections::VecDeque::new();
         let (_, mut group_bytes) = self.compare_group_limits();
         // A file with an expected hash is not streamed, so what differs of
-        // its group must fit the source's reply.
-        if self.compact_reads() && jobs.iter().any(|job| self.opts.has_expected_for(job)) {
+        // its group must fit the source's reply. Without other workers to stream
+        // the rest, that would wait for the reply to the group.
+        let is_alone = self.lent.is_some();
+        if self.compact_reads()
+            && (is_alone || jobs.iter().any(|job| self.opts.has_expected_for(job)))
+        {
             group_bytes = group_bytes.min(COMPACT_PATCH_BYTES);
         }
         let group_files = if self.compares_whole_here() {

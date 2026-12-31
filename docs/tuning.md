@@ -103,6 +103,15 @@ streams on each one. A copy can negotiate HTTP/2 on its first listing.
 When downloading small objects, syq can use those connections to
 check the metadata of objects whose files already exist.
 
+If the directory for a prefix already exists, syq usually lists the whole
+prefix before copying. Some distant HTTP/2 services send the token for
+the next page before the object names. On a direct download, if syq
+[lists the prefix](object-storage.md#listing-large-prefixes) without
+dividing it and has two slots for the listing, it can ask for the
+next page while the current one is still arriving.
+If the listing stops, one request may go unused. Syq waits until it
+needs the page before retrying.
+
 In a batch of [stream callbacks](stream-mappings.md), syq can also share
 connections for small buffered uploads and the first read of each object
 (up to 16 KiB), even if the object is larger. This works both directly and
@@ -236,15 +245,25 @@ and can adjust the count on uploads.
 
 `--resource-limits workers=N` caps the count, while
 `--performance-tuning workers=N` fixes it and bypasses history. To turn
-history off, set `SYQ_TUNING_CACHE` to an empty value.
+history off, set `SYQ_TUNING_HISTORY` to an empty value.
 
 With automatic tuning, a small copy between two machines usually opens no
 further connections. One worker copies the files over the
 connection that planned the copy, and `--stats` reports no data connections.
-Small means up to 128 files, of which up to 16 replace existing ones, with a
-few hundred KiB of data at most, and less when uploading over TCP. Copies from
-a network filesystem keep their workers, since each file can take a while
-there, and so do copies to one on Linux.
+What counts as small depends on how the data would travel otherwise:
+
+| Route | Files | Data |
+|---|---|---|
+| TCP to a nearby server | 512 | 2 MiB |
+| UDP, or TCP to a distant server | 128 | 256 KiB for a download, 128 KiB for an upload |
+| SSH, because the [data port](server-tuning.md#make-tcp-reachable) didn't answer the last copy, or with `--no-tcp` | 2,048 | 16 MiB |
+| Not known yet | 2,048 | 4 MiB |
+
+No single file may have more than 4 MiB. The limits are lower when the copy
+replaces existing files, for downloads with some options, and with a bandwidth
+limit: an upload then sends about a second's worth that way at most. Copies from a
+network filesystem keep their workers, since each file can take a while there,
+and so do copies to one on Linux.
 
 When a larger copy's data travels over SSH, several workers can share a login
 during the copy. Those of a small update usually do, in either direction, and fewer
@@ -277,6 +296,32 @@ Commands that follow each other within five seconds can share a login, and find
 syq already running on the server. To reuse connections for longer, see
 [Keep connections open](persistence.md).
 
+## Remembered connections
+
+Copies between two machines also remember what they found out about the way to
+a server, so that the next ones needn't find it out again:
+
+- that its [data port](server-tuning.md#make-tcp-reachable) didn't answer, for a
+  day. Copies then wait less for it
+- that the port did answer, for 30 days
+- that TCP or SSH was faster than UDP, or the other way round on an
+  [explicit path](remote-reference.md#data-path-connections), for a day
+- how fast data went over UDP each way, for an hour. If a round trip still
+  takes about as long, the next copy begins near that speed, which it would
+  otherwise find out over a few round trips. If something else now uses the
+  connection too, or it has become slower, the copy sends too much at first and
+  loses a round trip or two
+
+This counts for one server as you reach it from one network, which syq tells by the
+address that the server sees you at. So a laptop that goes to another network
+starts afresh there. Through a jump host, all your networks look the same. Where
+your address changes often, each new one starts afresh, except IPv6 addresses of
+the same `/64` network.
+
+The files hold no names or addresses. `syq tuning-cache clear` deletes them along
+with the history, and an empty `SYQ_TUNING_CACHE` turns both off. What the
+machines on an explicit path remember of their links stays on those machines.
+
 ## Inspect tuning history
 
 To see why syq chose its worker counts, inspect the history on the machine
@@ -303,8 +348,8 @@ no ECN counts.
 Very short copies can leave no record. An `incomplete` entry can mean the
 copy is still running, was interrupted or couldn't save its final update.
 If several copies finish together, some records may be missing or
-incomplete. To delete the history and reset remembered counts, run
-`syq tuning-cache clear`.
+incomplete. To delete the history and reset remembered counts and connections,
+run `syq tuning-cache clear`.
 
 The history holds opaque endpoint, filesystem, and network-address
 identifiers, the UTC date, copy settings, progress numbers, and tuning

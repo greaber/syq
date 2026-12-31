@@ -4195,23 +4195,27 @@ fn a_revoked_enrollments_state_goes_while_a_session_still_writes_in_it() {
         fs::write(state.join(format!("record-{name}")), b"").unwrap();
     }
     // A session that started before the revocation keeps creating files
-    // until the directory is gone.
+    // until the directory is gone, or for a second from the start of the
+    // removal, which waits longer.
+    let (began, begin) = std::sync::mpsc::channel();
     let writer = {
         let state = state.clone();
         std::thread::spawn(move || {
+            let mut end = None;
             for name in 0.. {
-                if fs::write(state.join(format!("late-{name}")), b"").is_err() {
-                    return name;
+                let is_gone = fs::write(state.join(format!("late-{name}")), b"").is_err();
+                if is_gone || end.is_some_and(|end| std::time::Instant::now() >= end) {
+                    return;
                 }
-                if name == 2000 {
-                    return name;
-                }
+                end = end.or_else(|| {
+                    began.send(()).unwrap();
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(1))
+                });
                 std::thread::sleep(std::time::Duration::from_micros(200));
             }
-            unreachable!()
         })
     };
-    std::thread::sleep(std::time::Duration::from_millis(5));
+    begin.recv().unwrap();
     install::remove_revoked_state(&state).unwrap();
     writer.join().unwrap();
     assert!(!state.exists());

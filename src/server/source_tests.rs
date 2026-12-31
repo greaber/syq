@@ -1048,7 +1048,8 @@ fn approved_source_udp(replace: bool) {
     let wait = Duration::from_secs(3);
     let probes = udp::Probes::start(vec![address], &secret, wait, vec![]).unwrap();
     let route = probes.first(&[address], Instant::now() + wait).unwrap();
-    let client = udp::Client::new(route, &secret, None, || true, || {}).unwrap();
+    let client =
+        udp::Client::new(route, &secret, None, Default::default(), || true, || {}).unwrap();
     let stream = client.connect().unwrap();
     stream.set_read_deadline(Some(Instant::now() + wait));
     let (reader, writer) = stream.split();

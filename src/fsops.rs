@@ -989,11 +989,12 @@ struct HeldBasis {
 /// later answer may reuse it only while all of this is unchanged. Adding a
 /// name, a chmod, a chown, or a change to an ACL or extended attribute
 /// changes the ctime; the link count, owner, group and mode are compared as
-/// well, for filesystems whose ctime is coarse.
-#[derive(Clone, Copy)]
+/// well, for filesystems whose ctime is coarse. The source can have changed
+/// as well, and then so has what the file is to get.
 struct UpdateCheck {
     refused: Option<vouch::Refusal>,
     judged: (i64, i64, u64, u32, u32, u32),
+    wanted: (Meta, u8),
 }
 
 impl UpdateCheck {
@@ -1008,17 +1009,28 @@ impl UpdateCheck {
         )
     }
 
-    fn new(refused: Option<vouch::Refusal>, metadata: &fs::Metadata) -> Self {
+    fn new(
+        refused: Option<vouch::Refusal>,
+        metadata: &fs::Metadata,
+        update: &InPlaceUpdate,
+    ) -> Self {
         Self {
             refused,
             judged: Self::judged(metadata),
+            wanted: (update.meta.clone(), update.flags),
         }
     }
 
     /// The answer, if `metadata`, read since, shows the file as it was
-    /// judged.
-    fn still(&self, metadata: &fs::Metadata) -> Option<Option<vouch::Refusal>> {
-        (Self::judged(metadata) == self.judged).then_some(self.refused)
+    /// judged, for the same `update`.
+    fn still(
+        &self,
+        metadata: &fs::Metadata,
+        update: &InPlaceUpdate,
+    ) -> Option<Option<vouch::Refusal>> {
+        let (meta, flags) = &self.wanted;
+        let same = (meta, *flags) == (&update.meta, update.flags);
+        (same && Self::judged(metadata) == self.judged).then_some(self.refused)
     }
 }
 

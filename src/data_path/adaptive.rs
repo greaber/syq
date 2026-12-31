@@ -3,7 +3,11 @@
 //! stream. The other direction stays on UDP. The unused half of the encrypted
 //! TCP connection carries replies to the comparison, never application data.
 use super::pipe::{Input, Key, Output, Pipe};
-use crate::{cli::Args, conn::SlowUdp, tcp_records::RECORD_MAX};
+use crate::{
+    cli::Args,
+    conn::{Memory, UdpMemory},
+    tcp_records::RECORD_MAX,
+};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -106,19 +110,9 @@ impl Policy {
     }
 }
 
-#[derive(Default)]
-pub(super) struct History {
-    pub tcp: SlowUdp,
-    pub udp: SlowUdp,
-}
-
-impl History {
-    pub fn new(socket: &TcpStream, policy: Policy) -> Self {
-        Self {
-            tcp: SlowUdp::path(socket, &policy.id, "tcp"),
-            udp: SlowUdp::path(socket, &policy.id, "udp"),
-        }
-    }
+/// What earlier copies found out about this link.
+pub(super) fn recall(socket: &TcpStream, policy: Policy) -> UdpMemory {
+    Memory::of_link(socket, &policy.id).along()
 }
 
 // Exercise a data-sized TCP segment before entrusting any file bytes
@@ -129,7 +123,7 @@ pub(super) struct Spare {
     tcp: Pipe,
     policy: Policy,
     // The dialler looks up the same choice at setup on the next copy.
-    history: Option<History>,
+    memory: Option<UdpMemory>,
 }
 
 impl Spare {
@@ -137,16 +131,16 @@ impl Spare {
         socket: TcpStream,
         key: Key,
         policy: Policy,
-        history: Option<History>,
+        memory: Option<UdpMemory>,
     ) -> Result<Self> {
         crate::conn::keep_little_unsent(&socket);
-        let mut tcp = Pipe::tcp(socket, None, key, history.is_some())?;
+        let mut tcp = Pipe::tcp(socket, None, key, memory.is_some())?;
         tcp.timeout(Some(Duration::from_secs(2)))?;
         tcp.hello()?;
         Ok(Self {
             tcp,
             policy,
-            history,
+            memory,
         })
     }
 
@@ -218,9 +212,10 @@ impl Spare {
     }
 
     fn remember(&self, tcp: bool) {
-        if let Some(history) = &self.history {
-            let winner = if tcp { &history.tcp } else { &history.udp };
-            winner.remember();
+        match &self.memory {
+            Some(memory) if tcp => drop(memory.note_slower()),
+            Some(memory) => memory.note_faster(),
+            None => {}
         }
     }
 }
@@ -514,7 +509,7 @@ mod tests {
         };
         let key = Key::fresh();
         let mut sender =
-            Spare::open(socket, key.clone(), policy, Some(History::default())).unwrap();
+            Spare::open(socket, key.clone(), policy, Some(UdpMemory::default())).unwrap();
         let mut receiver = Spare::open(peer, key, policy.reverse(), None).unwrap();
         sender.ask().unwrap();
         // The probe's old greeting cannot authorize a switch. UDP can

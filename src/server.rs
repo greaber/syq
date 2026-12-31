@@ -2121,6 +2121,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                                 local_addrs(families)
                             },
                             congestion_control,
+                            client: interfaces::ssh_addresses().map(|(client, _)| client),
                         })?
                     }
                     Err(e) if crate::conn::is_tcp_congestion_error(&e) => {
@@ -2159,10 +2160,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                     ),
                 };
                 match listening {
-                    Ok(port) => {
-                        let client = interfaces::ssh_addresses().map(|(client, _)| client);
-                        w.write_msg(&Response::UdpListening { port, client })?
-                    }
+                    Ok(port) => w.write_msg(&Response::UdpListening { port })?,
                     Err(e) => w.write_msg(&Response::Err(format!("{e:#}")))?,
                 }
             }

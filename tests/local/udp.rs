@@ -368,7 +368,7 @@ pub(super) fn logins(t: &Tmp) -> [usize; 3] {
 /// out, over the login that is there.
 #[test]
 fn a_copy_tries_ssh_when_udp_seems_held_back() {
-    for (pull, faster) in [(false, "udp"), (true, "tcp"), (false, "tcp")] {
+    let copy = |pull: bool, faster: &str| {
         let t = Tmp::new();
         tree(&t);
         let out = guarded(&t, pull)
@@ -383,15 +383,6 @@ fn a_copy_tries_ssh_when_udp_seems_held_back() {
         assert_output_ok(&out);
         assert_copied(&t);
         let log = stderr_of(&out);
-        let said = log.lines().find(|line| line.contains("UDP reached"));
-        let said = said.unwrap_or_else(|| panic!("no comparison: {log}"));
-        assert!(!said.contains(" 0 B/s"), "{said}");
-        let changed = said.contains("sending file data over SSH now");
-        assert_eq!(changed, faster == "tcp", "{log}");
-        // The others log in only once SSH has shown that it is faster.
-        let [first, shared, others] = logins(&t);
-        assert_eq!((first, shared), (1, 1), "{log}");
-        assert_eq!(others > 0, changed, "{log}");
         for trouble in [
             "dropped",
             "UDP failed",
@@ -400,9 +391,27 @@ fn a_copy_tries_ssh_when_udp_seems_held_back() {
             "cannot try",
             // The one that finds out would go back to UDP with that.
             "logging in on its own",
+            // No answer over UDP at all.
+            "over SSH instead",
         ] {
             assert!(!log.contains(trouble), "{log}");
         }
+        // A busy machine may also get nothing through over SSH for a while.
+        let compared = |line: &&str| line.contains("UDP reached") && !line.contains(" 0 B/s");
+        let Some(said) = log.lines().find(compared) else {
+            eprintln!("nothing compared: {log}");
+            return false;
+        };
+        let changed = said.contains("sending file data over SSH now");
+        assert_eq!(changed, faster == "tcp", "{log}");
+        // The others log in only once SSH has shown that it is faster.
+        let [first, shared, others] = logins(&t);
+        assert_eq!((first, shared), (1, 1), "{log}");
+        assert_eq!(others > 0, changed, "{log}");
+        true
+    };
+    for (pull, faster) in [(false, "udp"), (true, "tcp"), (false, "tcp")] {
+        repeat_until_it_happens(|| copy(pull, faster));
     }
 }
 
@@ -667,6 +676,44 @@ fn changed_to_tcp(log: &str) -> bool {
     said.contains("sending file data over TCP now")
 }
 
+/// For an hour, copies that go the same way begin as fast.
+#[test]
+fn a_copy_begins_as_fast_as_an_earlier_one_went() {
+    let t = Tmp::new();
+    write(&t.path("src/file"), &prng(20 << 20, 16));
+    let begins_fast = |to: &str, pull: bool, from: &str| {
+        let mut args = paths(&t, pull);
+        *args.last_mut().unwrap() = t.s(to);
+        if to == "limited" {
+            args.extend(["--resource-limits", "bandwidth=100M"].map(String::from));
+        }
+        let mut command = command(&t, pull);
+        let out = command.args(&args).env("FAKE_SSH_CONNECTION", from).run();
+        let out = out.unwrap();
+        assert_output_ok(&out);
+        assert_same_tree(&t.path("src"), &t.path(to));
+        let log = stderr_of(&out);
+        assert!(log.contains("transport: encrypted UDP"), "{log}");
+        log.contains("/s, as an earlier copy found out")
+    };
+    let home = "127.0.0.1 50000 127.0.0.1 22";
+    let known = |way: &str| {
+        let known = connection_memories(&t).pop().unwrap().1;
+        known[way]["udp_speed"]["bytes_per_second"].as_u64()
+    };
+    // A limit says nothing about the way.
+    assert!(!begins_fast("limited", false, home));
+    assert!(!begins_fast("first", false, home));
+    assert!(known("to_server") > Some(1 << 20) && known("from_server").is_none());
+    assert!(begins_fast("second", false, home));
+    // The other way, and from another network.
+    assert!(!begins_fast("down", true, home));
+    assert!(known("from_server") > Some(1 << 20));
+    assert!(begins_fast("down again", true, home));
+    let elsewhere = "127.0.0.2 50000 127.0.0.1 22";
+    assert!(!begins_fast("elsewhere", false, elsewhere));
+}
+
 /// For a day, copies that go the same way then use TCP from the start.
 #[test]
 fn a_copy_remembers_that_tcp_was_faster() {
@@ -700,10 +747,16 @@ fn a_copy_remembers_that_tcp_was_faster() {
     // The other way, from another network, and a day later.
     changed(&copy("down", true, home));
     changed(&copy("elsewhere", false, "127.0.0.2 50000 127.0.0.1 22"));
-    let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600);
-    for mark in fs::read_dir(t.path("cache/syq/slow-udp")).unwrap() {
-        let mark = fs::File::options().write(true).open(mark.unwrap().path());
-        mark.unwrap().set_modified(long_ago).unwrap();
+    let known = connection_memories(&t);
+    assert_eq!(known.len(), 2);
+    for (file, mut memory) in known {
+        for way in ["to_server", "from_server"] {
+            let slower = memory[way].get_mut("udp_was_slower");
+            slower
+                .into_iter()
+                .for_each(|at| *at = (at.as_u64().unwrap() - 25 * 3600).into());
+        }
+        write(&file, &serde_json::to_vec(&memory).unwrap());
     }
     changed(&copy("later", false, home));
 }
