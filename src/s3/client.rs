@@ -309,8 +309,7 @@ impl Intercept for ControlLatency {
             if let Some(date) = response.headers().get("date") {
                 self.samples.observe_date(date);
             }
-            let mut names = response.headers().iter().map(|(name, _)| name);
-            if names.any(|name| name.starts_with("x-goog-")) {
+            if response.headers().contains_key("x-goog-metageneration") {
                 self.samples.observe_google();
             }
         }
