@@ -2,7 +2,7 @@ use super::*;
 use crate::s3::client::transport::{
     http_client_for,
     tests::{certified, get},
-    Ahead,
+    Ahead, CONNECT_TIMEOUT,
 };
 use aws_smithy_runtime_api::client::{
     http::{
@@ -1607,4 +1607,79 @@ async fn next_page_after(mode: StreamChange) {
     tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(walk, peer) })
         .await
         .expect("a deferred page must get its turn");
+}
+
+/// Without a port for another connection, a request takes a free stream of one that is open,
+/// or the first that becomes free.
+#[tokio::test]
+async fn requests_share_streams_while_there_is_no_port() {
+    for streams in [20, 1] {
+        let (config, trust) = certified();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}/bucket", listener.local_addr().unwrap());
+        let ahead = Arc::<Ahead>::default();
+        ahead.copying();
+        let mut connect = Connect::new(ahead, Some(trust), false);
+        connect.tcp.ports = Arc::new(ports::Ports::with_room(1));
+        let transport = super::super::over(connect);
+        let pools = transport.small.clone();
+        let client = SharedHttpClient::new(transport);
+        let (end, ended) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let acceptor = TlsAcceptor::from(Arc::new(config));
+            let tls = listener.accept().await.unwrap().0;
+            let tls = acceptor.accept(tls).await.unwrap();
+            let mut connection = h2::server::Builder::new()
+                .max_concurrent_streams(streams)
+                .handshake::<_, Bytes>(tls)
+                .await
+                .unwrap();
+            let (mut ended, mut first) = (Some(ended), true);
+            while let Some(Ok((_, mut respond))) = connection.accept().await {
+                let answer = http::Response::builder().body(()).unwrap();
+                let end = std::mem::take(&mut first);
+                let mut body = respond.send_response(answer, !end).unwrap();
+                if end {
+                    let ended = ended.take().unwrap();
+                    tokio::spawn(async move {
+                        ended.await.unwrap();
+                        body.send_data(Bytes::new(), true).unwrap();
+                    });
+                }
+            }
+        });
+        let first = get(&client, &format!("{url}?list-type=2")).await.unwrap();
+        let mut second = Box::pin(whole_object(4, get(&client, &url)));
+        if streams == 1 {
+            let waits = tokio::time::timeout(Duration::from_millis(300), &mut second);
+            assert!(waits.await.is_err());
+        }
+        // With room for another, it need not wait for the first.
+        let end = async {
+            if streams == 1 {
+                end.send(()).unwrap();
+                ByteStream::new(first.into_body()).collect().await.unwrap();
+                None
+            } else {
+                Some((end, first))
+            }
+        };
+        let limit = Duration::from_secs(10);
+        let (second, first) = tokio::join!(tokio::time::timeout(limit, second), end);
+        let second = second.unwrap();
+        assert!(second.is_ok(), "{streams} {second:?}");
+        drop(second);
+        if let Some((end, first)) = first {
+            end.send(()).unwrap();
+            ByteStream::new(first.into_body()).collect().await.unwrap();
+        }
+        let origins = pools.origins.lock().unwrap();
+        let origin = origins.values().next().unwrap().lock().unwrap();
+        assert_eq!(
+            (origin.active, origin.opening, origin.ready.len()),
+            (0, 0, 1)
+        );
+        assert_eq!(origin.ready[0].busy.load(Relaxed), 0);
+        server.abort();
+    }
 }

@@ -4,7 +4,7 @@ use aws_smithy_runtime_api::client::dns::{
 };
 use std::{
     collections::HashMap,
-    net::{IpAddr, ToSocketAddrs},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs, UdpSocket},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex, OnceLock, Weak,
@@ -88,6 +88,38 @@ impl CoalescingDns {
             lookups: Default::default(),
         }
     }
+    /// Whether this machine has an address from which it can reach `host`.
+    pub(super) async fn reaches(&self, host: &str) -> bool {
+        match host.trim_matches(['[', ']']).parse() {
+            Ok(address) => has_route(address),
+            Err(_) => (self.resolve_dns(host).await)
+                .is_ok_and(|addresses| addresses.into_iter().any(has_route)),
+        }
+    }
+}
+
+/// Whether there is an address on this machine from which it can reach this one.
+fn has_route(address: IpAddr) -> bool {
+    let any = match address {
+        IpAddr::V4(_) => IpAddr::from(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V6(_) => IpAddr::from(Ipv6Addr::UNSPECIFIED),
+    };
+    // This sends nothing. UDP has ports of its own, so a lack of those for TCP does not matter.
+    UdpSocket::bind((any, 0)).is_ok_and(|socket| socket.connect((address, 443)).is_ok())
+}
+
+/// The connector tries the addresses of one family after those of the other, and reports only
+/// what came of the last. So leave out a family that this machine cannot use.
+fn usable(mut addresses: Vec<IpAddr>, has_route: impl Fn(IpAddr) -> bool) -> Vec<IpAddr> {
+    let first = |v4| addresses.iter().find(move |ip| ip.is_ipv4() == v4).copied();
+    if let (Some(v4), Some(v6)) = (first(true), first(false)) {
+        match (has_route(v4), has_route(v6)) {
+            (true, false) => addresses.retain(IpAddr::is_ipv4),
+            (false, true) => addresses.retain(IpAddr::is_ipv6),
+            _ => {}
+        }
+    }
+    addresses
 }
 
 impl ResolveDns for CoalescingDns {
@@ -114,7 +146,7 @@ impl ResolveDns for CoalescingDns {
                 Err(lookup) => lookup
                     .get_or_init(|| async {
                         let addresses = self.resolver.resolve_dns(name).await.map_err(Arc::new)?;
-                        let resolved = Arc::new(Resolved::new(addresses));
+                        let resolved = Arc::new(Resolved::new(usable(addresses, has_route)));
                         if !resolved.addresses.is_empty() {
                             let mut lookups =
                                 self.lookups.lock().expect("DNS lookup lock poisoned");
@@ -553,5 +585,27 @@ mod tests {
             vec![second[0], second[1]]
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn leaves_out_only_a_family_that_this_machine_cannot_use() {
+        let all: Vec<IpAddr> = ["2001:db8::1", "192.0.2.1", "2001:db8::2", "192.0.2.2"]
+            .map(|ip| ip.parse().unwrap())
+            .into();
+        let (v4, v6): (Vec<IpAddr>, Vec<IpAddr>) = all.iter().partition(|ip| ip.is_ipv4());
+        assert_eq!(usable(all.clone(), |ip| ip.is_ipv4()), v4);
+        assert_eq!(usable(all.clone(), |ip| ip.is_ipv6()), v6);
+        assert_eq!(usable(all.clone(), |_| true), all);
+        assert_eq!(usable(all.clone(), |_| false), all);
+        assert_eq!(usable(v6.clone(), |_| false), v6);
+    }
+
+    #[tokio::test]
+    async fn tells_whether_this_machine_reaches_a_host() {
+        let resolver = CoalescingDns::default();
+        assert!(resolver.reaches("127.0.0.1").await);
+        // On Linux, a broadcast address needs a permission.
+        #[cfg(target_os = "linux")]
+        assert!(!resolver.reaches("255.255.255.255").await);
     }
 }

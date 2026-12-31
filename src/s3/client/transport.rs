@@ -122,7 +122,8 @@ fn over(connect: Connect) -> Transport {
             turn: Some(turn),
             ..tcp.clone()
         };
-        within_time(connect_to(to, tcp, https.clone(), offer))
+        let connect = connect_to(to, tcp, https.clone(), offer);
+        Box::pin(async move { ports::within_time(None, connect).await? })
     });
     let pool = |idle: usize| {
         legacy::Client::builder(TokioExecutor::new())
@@ -364,6 +365,7 @@ impl Connect {
             short_of_memory,
             ahead: Arc::downgrade(&ahead),
             ports: Arc::default(),
+            patience: None,
             turn: None,
         };
         let https = tls.map_or_else(OnceLock::new, |tls| OnceLock::from(with_http1(tls)));
@@ -456,12 +458,6 @@ async fn certificates(
         }
     })
 }
-fn within_time(
-    connect: impl Future<Output = Result<Stream, BoxError>> + Send + 'static,
-) -> Connecting<Stream> {
-    let connected = tokio::time::timeout(CONNECT_TIMEOUT, connect);
-    Box::pin(async move { connected.await.map_err(|_| ConnectTimedOut)? })
-}
 impl Service<http::Uri> for Connect {
     type Response = Stream;
     type Error = BoxError;
@@ -475,13 +471,12 @@ impl Service<http::Uri> for Connect {
         }
         let (ahead, mut opening) = (self.ahead.clone(), self.ahead.take(&uri, 0));
         let started = opening.is_some();
-        let (tcp, https) = (self.tcp.clone(), self.https.clone());
-        let taken = pool::taken();
-        let again = {
-            let (uri, tcp, https) = (uri.clone(), tcp.clone(), https.clone());
-            move || within_time(connect_to(uri.clone(), tcp.clone(), https.clone(), None))
+        let patience = pool::taken().map(ports::Patience::new);
+        let https = self.https.clone();
+        let tcp = Tcp {
+            patience: patience.clone(),
+            ..self.tcp.clone()
         };
-        let (tcp_only, to) = (self.tcp.clone(), uri.clone());
         let connect = async move {
             // The service may have refused or closed some of those that were opened ahead. Then
             // another that it has accepted is better than a new one.
@@ -502,18 +497,8 @@ impl Service<http::Uri> for Connect {
             }
             connect_to(uri, tcp, https, None).await
         };
-        let connect = within_time(pool::open(connect, started));
-        Box::pin(async move {
-            let connected = connect.await;
-            match taken {
-                Some(taken) if connected.as_ref().is_err_and(ports::are_taken) => tokio::select! {
-                    biased;
-                    () = taken => Err(pool::took_another()),
-                    connected = tcp_only.or_wait(&to, connected, again) => connected,
-                },
-                _ => connected,
-            }
-        })
+        let connect = pool::open(connect, started);
+        Box::pin(async move { ports::within_time(patience.as_ref(), connect).await? })
     }
 }
 /// Whether the service has kept its end of a `stream` open that was not used yet. It
@@ -533,36 +518,9 @@ struct Tcp {
     short_of_memory: bool,
     ahead: Weak<Ahead>,
     ports: Arc<ports::Ports>,
+    /// Without it, a connection fails if there is no port.
+    patience: Option<ports::Patience>,
     turn: Option<Turn>,
-}
-impl Tcp {
-    /// What came of a connection to `uri`. If there was no port for it, wait until there is
-    /// one, and connect `again`.
-    async fn or_wait<T, F>(
-        &self,
-        uri: &http::Uri,
-        connected: Result<T, BoxError>,
-        again: impl FnMut() -> F,
-    ) -> Result<T, BoxError>
-    where
-        F: Future<Output = Result<T, BoxError>>,
-    {
-        let host = uri.host().unwrap_or_default();
-        match connected {
-            Err(error) if ports::are_taken(&error) => {
-                let bare = host.trim_start_matches('[').trim_end_matches(']');
-                let addresses = match bare.parse() {
-                    Ok(address) => vec![address],
-                    Err(_) => self.names.resolve_dns(host).await?,
-                };
-                match ports::reaches(addresses) {
-                    true => self.ports.wait(host, again).await,
-                    false => Err(error),
-                }
-            }
-            connected => connected,
-        }
-    }
 }
 /// When the name of the service was known.
 type LookedUp = Arc<OnceLock<Instant>>;
@@ -576,6 +534,7 @@ impl Service<http::Uri> for Tcp {
     fn call(&mut self, uri: http::Uri) -> Self::Future {
         let (began, looked_up) = (Instant::now(), LookedUp::default());
         let names = Names(self.names.clone(), looked_up.clone());
+        let dns = self.names.clone();
         let mut connector = TcpConnector::new_with_resolver(names);
         connector.set_nodelay(true);
         // `connect_to` handles both kinds of addresses.
@@ -583,14 +542,21 @@ impl Service<http::Uri> for Tcp {
         connector.set_keepalive(Some(ASKS_EVERY));
         connector.set_keepalive_interval(Some(ASKS_EVERY));
         connector.set_keepalive_retries(Some(ASKS));
-        let (connected, ahead) = (connector.call(uri.clone()), self.ahead.clone());
+        let ahead = self.ahead.clone();
         let (short_of_memory, turn) = (self.short_of_memory, self.turn.clone());
-        let ports = self.ports.clone();
+        let (ports, patience) = (self.ports.clone(), self.patience.clone());
         Box::pin(async move {
             if let Some(turn) = &turn {
                 turn.starts();
             }
-            let stream = ports.connect(connected).await?;
+            let reaches = || {
+                let (dns, host) = (dns.clone(), uri.host().unwrap_or_default().to_owned());
+                async move { dns.reaches(&host).await }
+            };
+            let connect = || connector.call(uri.clone());
+            let stream = ports
+                .connect(&uri, patience.as_ref(), reaches, connect)
+                .await?;
             if short_of_memory {
                 keep_little_unsent(stream.inner());
             }

@@ -508,7 +508,8 @@ async fn small_uploads_reuse_the_connections_that_negotiated_http2() {
         let connect = super::super::Connect::new(ahead.clone(), Some(trust), false);
         let pools = super::super::multiplex::Pools::new(connect);
         for _ in 0..shared {
-            let (ready, setup) = pools.open(to.clone()).await.unwrap();
+            let never = Arc::new(|| Box::pin(std::future::pending()) as _);
+            let (ready, setup) = pools.open(to.clone(), never).await.unwrap();
             assert!(matches!(ready, Ready::Shared(_)));
             assert!(!setup.is_zero());
         }
@@ -603,6 +604,7 @@ async fn looking_up_a_name_does_not_count() {
         short_of_memory: false,
         ahead: Arc::downgrade(&ahead),
         ports: Arc::default(),
+        patience: None,
         turn: None,
     };
     tower_service::Service::call(&mut tcp, uri).await.unwrap();

@@ -47,17 +47,20 @@ pub(super) async fn request<F: Future>(
 ) -> F::Output {
     REQUEST.scope((wait, capture), response).await
 }
-/// Ends once the request that asks for a connection has taken one from the pool, which
+/// Tells when the request that asks for a connection has taken one from the pool, which
 /// leaves the one that is being opened for it in the background.
-pub(super) fn taken() -> Option<impl Future<Output = ()>> {
-    let mut request = REQUEST.try_with(|(_, request)| request.clone()).ok()?;
+pub(super) fn taken() -> Option<super::ports::Instead> {
+    let request = REQUEST.try_with(|(_, request)| request.clone()).ok()?;
     // As in `open`.
     let before = request.connection_metadata().is_some();
-    Some(async move {
-        if before || request.wait_for_connection_metadata().await.is_none() {
-            std::future::pending::<()>().await;
-        }
-    })
+    Some(Arc::new(move || {
+        let mut request = request.clone();
+        Box::pin(async move {
+            if before || request.wait_for_connection_metadata().await.is_none() {
+                std::future::pending::<()>().await;
+            }
+        })
+    }))
 }
 pub(super) fn took_another() -> BoxError {
     std::io::Error::other("request took a pooled connection").into()
