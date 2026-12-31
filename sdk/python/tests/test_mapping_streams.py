@@ -917,6 +917,77 @@ for i in range(12):
                 server.shutdown()
                 worker.join(timeout=5)
 
+    def test_s3_into_new_replaces_nothing_that_appears(self):
+        import http.server
+        import threading
+        import urllib.parse
+        objects = {}
+        late = set()
+        class Storage(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def answer(self, status, body=b""):
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("ETag", '"stored"')
+                self.end_headers()
+                self.wfile.write(body)
+
+            def key(self):
+                return urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
+
+            def do_HEAD(self):
+                self.answer(200 if self.key() in objects else 404)
+
+            def do_GET(self):
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                prefix = self.key().rstrip("/") + "/" + query["prefix"][0]
+                found = sum(key.startswith(prefix) for key in objects)
+                self.answer(200, f"<ListBucketResult><KeyCount>{found}</KeyCount><IsTruncated>false"
+                                 f"</IsTruncated></ListBucketResult>".encode())
+
+            def do_PUT(self):
+                data = self.rfile.read(int(self.headers["Content-Length"]))
+                if self.key() in late:
+                    objects[self.key()] = b"theirs"
+                if self.headers["If-None-Match"] == "*" and self.key() in objects:
+                    return self.answer(412, b"<Error><Code>PreconditionFailed</Code></Error>")
+                objects[self.key()] = data
+                self.answer(200)
+
+        source = self.root / "input"
+        source.mkdir()
+        (source / "file").write_bytes(b"ours")
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Storage) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                env = {k: v for k, v in self.env.items() if not k.startswith("AWS_")}
+                env.update(AWS_ACCESS_KEY_ID="fixture", AWS_SECRET_ACCESS_KEY="fixture",
+                           AWS_EC2_METADATA_DISABLED="true", AWS_CONFIG_FILE=os.devnull,
+                           AWS_SHARED_CREDENTIALS_FILE=os.devnull)
+                client = syq.Client(executable=self.binary, env=env, timeout=15)
+                callbacks = [syq.MappingEntry(syq.StreamSource(lambda out: out.write(b"ours")), name)
+                             for name in ("first", "second")]
+                mixed = [syq.MappingEntry("file", "ordinary"), *callbacks]
+                for entries in (callbacks, mixed):
+                    names = {f"/bucket/new/{entry.dst}" for entry in entries}
+                    for appears in (set(), names, {"/bucket/new/first"}):
+                        with self.subTest(entries=len(entries), appears=appears):
+                            objects.clear()
+                            late.clear()
+                            late.update(appears)
+                            result = client.cp(mapping=entries, cwd=source, to="s3://bucket", into_new="new",
+                                               s3_endpoint=f"http://127.0.0.1:{server.server_port}",
+                                               s3_region="fixture", s3_retries=0, check=False)
+                            self.assertEqual(result.errors, len(appears))
+                            self.assertEqual(objects, {name: b"theirs" if name in appears else b"ours"
+                                                       for name in names})
+            finally:
+                server.shutdown()
+                worker.join(timeout=5)
+
     def test_async_mapping_preserves_callback_timeout(self):
         import asyncio
         from concurrent.futures import TimeoutError as FuturesTimeoutError

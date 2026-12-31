@@ -236,8 +236,10 @@ fn run_pathname_phase(
     ordinary.streams.mapping_fd = None;
     let directory = file_upload.then(|| Arc::new(std::sync::OnceLock::new()));
     ordinary.streams.pathname_directory = directory.clone();
-    // Only storage containers have already been checked by Sessions::prepare.
-    if !file_upload && callbacks.iter().any(|e| e.dst.path().is_some()) {
+    // Only storage containers have already been checked by Sessions::prepare. One that
+    // must be new is still empty, and nothing in it may be replaced.
+    let checked = !file_upload && callbacks.iter().any(|e| e.dst.path().is_some());
+    if checked && ordinary.native.target_existence == Existence::Existing {
         ordinary.native.target_existence = Existence::Any;
     }
     if let Some(s3) = ordinary.storage.options.as_mut() {
@@ -694,7 +696,6 @@ impl Sessions {
         }
         if destinations {
             if let Some(session) = self.objects.get(&identity(destination)) {
-                session.ensure_replaces_nothing(args)?;
                 session
                     .check_container(&destination.path, args.native.target_existence)
                     .await?;

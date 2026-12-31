@@ -17,6 +17,7 @@ fn approval() -> Request {
         upload: true,
         delete: false,
         create_only: true,
+        conditional: false,
         lifetime: DEFAULT_LIFETIME,
         headers: Default::default(),
         max_delete: None,
@@ -1495,12 +1496,12 @@ fn a_create_only_copy_on_cloudflare_is_signed_with_its_own_header() {
     assert!(format!("{OWN}: tag").parse::<crate::s3::Header>().is_err());
 }
 
-/// Google Cloud Storage replaces objects even if told not to, so a signature for one
-/// that may only create an object would allow more than was approved.
+/// Google Cloud Storage keeps no condition that is signed like this. An upload would only
+/// fail once all of it is sent.
 #[tokio::test]
-async fn nothing_is_signed_to_only_create_objects_on_google() {
+async fn nothing_is_signed_for_a_copy_to_google_that_protects_objects() {
     const GOOGLE: &str = "https://storage.googleapis.com";
-    for (endpoint, create_only, upload, signs) in [
+    for (endpoint, conditional, upload, signs) in [
         (GOOGLE, true, true, false),
         (GOOGLE, false, true, true),
         // A download that must not replace files.
@@ -1510,7 +1511,7 @@ async fn nothing_is_signed_to_only_create_objects_on_google() {
         let request = Request {
             endpoint: Some(endpoint.into()),
             region: Some("auto".into()),
-            create_only,
+            conditional,
             upload,
             ..approval()
         };
@@ -1520,6 +1521,6 @@ async fn nothing_is_signed_to_only_create_objects_on_google() {
             session_token: None,
         };
         let signer = Signer::with_credentials(request, Some(credentials)).await;
-        assert_eq!(signer.is_ok(), signs, "{endpoint} {create_only} {upload}");
+        assert_eq!(signer.is_ok(), signs, "{endpoint} {conditional} {upload}");
     }
 }

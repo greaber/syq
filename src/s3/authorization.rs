@@ -87,6 +87,9 @@ pub(crate) struct Request {
     pub upload: bool,
     pub delete: bool,
     pub create_only: bool,
+    /// Some writes may have the condition that they create their object, if not all.
+    #[serde(default)]
+    pub conditional: bool,
     pub lifetime: u64,
     /// Headers the command adds with --s3-header or --s3-write-header. Other
     /// signed headers must be ones syq sends itself.
@@ -564,6 +567,7 @@ impl Signer {
             prefix,
             credentials,
             source_service: None,
+            signed_elsewhere: false,
             gateway: None,
             source_gateway: None,
             provider_rate: 0,
@@ -572,8 +576,8 @@ impl Signer {
         let (client, credentials) =
             super::client::connect_local(&mut options, Arc::default(), Arc::default()).await?;
         anyhow::ensure!(
-            !(request.create_only && request.upload && options.is_google()),
-            "cannot sign for a copy that may only create objects on Google Cloud Storage: it replaces existing objects even if told not to"
+            !(request.conditional && request.upload && options.is_google()),
+            "cannot sign for a copy to Google Cloud Storage that must not replace objects; use storage keys on the machine that copies"
         );
         let credentials = credentials
             .context("no storage credential provider configured on authorizing machine")?
@@ -1299,6 +1303,9 @@ pub(crate) fn request_for(args: &crate::cli::Args, options: &super::Options) -> 
         delete: (args.native.rm || (upload && args.delete)) && !args.dry_run,
         create_only: args.ignore_existing
             || args.native.target_existence == crate::cli::Existence::New,
+        conditional: args.ignore_existing
+            || args.native.target_existence == crate::cli::Existence::New
+            || args.protects_existing_contents(),
         lifetime: DEFAULT_LIFETIME,
         headers: command_headers(options),
         max_delete: args

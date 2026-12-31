@@ -18,12 +18,14 @@ mod dns;
 mod dst;
 mod file_body;
 pub(crate) mod find;
+mod google;
 pub(crate) mod listing;
 mod local;
 mod lookups;
 pub(crate) mod map;
 mod metadata_copy;
 pub(crate) mod metadata_fields;
+mod multipart;
 pub(crate) mod outage;
 pub(crate) mod part_sum;
 pub(crate) mod prefix;
@@ -91,6 +93,10 @@ impl std::str::FromStr for Header {
             || matches!(name, "x-amz-metadata-directive" | "x-amz-tagging-directive")
             || name.starts_with("x-amz-checksum-")
             || name.starts_with("x-amz-meta-syq-")
+            // The same in the form of Google Cloud Storage.
+            || matches!(name, "x-goog-if-generation-match" | "x-goog-metadata-directive")
+            || name.starts_with("x-goog-copy-source")
+            || name.starts_with("x-goog-meta-syq-")
         {
             return Err(format!("header {name} is managed by syq"));
         }
@@ -328,6 +334,8 @@ pub(crate) struct Options {
     pub credentials: Option<prefix::Credentials>,
     /// For a copy between two prefixes, the source's settings.
     pub source_service: Option<Box<prefix::Service>>,
+    /// Another machine signs the requests of this copy.
+    pub signed_elsewhere: bool,
     pub gateway: Option<Arc<Gateway>>,
     pub source_gateway: Option<Arc<Gateway>>,
     // Independent rates on the HTTP edges, whether a helper or this
@@ -357,6 +365,7 @@ impl Options {
             prefix: service.prefix,
             credentials: service.credentials,
             source_service: None,
+            signed_elsewhere: false,
             gateway: None,
             source_gateway: None,
             provider_rate: 0,
@@ -380,6 +389,7 @@ impl Options {
             prefix: service.prefix.clone(),
             credentials: service.credentials.clone(),
             source_service: None,
+            signed_elsewhere: false,
             gateway: self.source_gateway.clone(),
             source_gateway: None,
             provider_rate: self.source_rate,
@@ -468,30 +478,6 @@ impl Options {
 
     pub fn is_cloudflare(&self) -> bool {
         self.endpoint.as_deref().is_some_and(is_cloudflare)
-    }
-
-    /// Refuse a copy to Google Cloud Storage that must not replace objects. The
-    /// service accepts `If-None-Match: *` on a write, but replaces an object that
-    /// is there all the same. An endpoint that the AWS settings name, or another
-    /// machine, is known once the copy has connected.
-    pub fn ensure_replaces_nothing(
-        &self,
-        if_exists: Option<crate::cli::IfExists>,
-        existence: crate::cli::Existence,
-    ) -> Result<()> {
-        use crate::cli::{Existence, IfExists};
-        let option = match if_exists {
-            Some(IfExists::Keep) => "--if-exists=keep",
-            Some(IfExists::Error) => "--if-exists=error",
-            Some(IfExists::ErrorIfDifferent) => "--if-exists=error-if-different",
-            _ if existence == Existence::New => "--as-new or --into-new",
-            _ => return Ok(()),
-        };
-        anyhow::ensure!(
-            self.route == Route::Download || !self.is_google(),
-            "cannot use {option} with Google Cloud Storage: it replaces existing objects even if told not to"
-        );
-        Ok(())
     }
 
     pub fn headers_for<'a>(
@@ -1003,45 +989,6 @@ mod directory_marker_tests {
                 expected,
                 "{endpoint}"
             );
-        }
-    }
-
-    #[test]
-    fn only_uploads_to_google_are_refused_for_what_it_would_replace() {
-        use crate::cli::{Existence, IfExists};
-        const GOOGLE: &str = "https://storage.googleapis.com";
-        for (endpoint, upload, if_exists, existence, refused) in [
-            (GOOGLE, true, IfExists::Keep, Existence::Any, true),
-            (GOOGLE, true, IfExists::Error, Existence::Any, true),
-            (
-                GOOGLE,
-                true,
-                IfExists::ErrorIfDifferent,
-                Existence::Any,
-                true,
-            ),
-            (GOOGLE, true, IfExists::Update, Existence::New, true),
-            (GOOGLE, true, IfExists::Update, Existence::Any, false),
-            (GOOGLE, true, IfExists::Update, Existence::Existing, false),
-            (GOOGLE, true, IfExists::UpdateIfOlder, Existence::Any, false),
-            (GOOGLE, false, IfExists::Keep, Existence::New, false),
-            (
-                "https://t3.storage.dev",
-                true,
-                IfExists::Keep,
-                Existence::New,
-                false,
-            ),
-        ] {
-            let endpoint = format!("--s3-endpoint={endpoint}");
-            let args = match upload {
-                true => parse(&["cp", "a", "--to", "s3://bucket", "--as", "b", &endpoint]),
-                false => parse(&["cp", "a", "--from", "s3://bucket", "--as", "b", &endpoint]),
-            };
-            let options = args.unwrap().storage.options.unwrap();
-            let result = options.ensure_replaces_nothing(Some(if_exists), existence);
-            let case = format!("{endpoint} {upload} {if_exists:?} {existence:?}");
-            assert_eq!(result.is_err(), refused, "{case}");
         }
     }
 

@@ -1081,3 +1081,38 @@ fn a_new_target_is_never_what_someone_else_has_created() {
         }
     }
 }
+
+/// The marker of a directory never takes the place of an object that has contents,
+/// where these are protected. An empty one is the directory that is there already.
+#[test]
+fn a_directory_replaces_no_protected_contents() {
+    for policy in ["error", "error-if-different", "keep"] {
+        for (contents, accepted) in [(&b"contents"[..], policy == "keep"), (b"", true)] {
+            for from in [
+                &["--srcs-in", "tree"][..],
+                &["--from", "src://data", "--srcs-in", "tree"],
+                &["--from", "dst://data", "--srcs-in", "tree"],
+            ] {
+                let temp = crate::test_support::tempdir().unwrap();
+                std::fs::create_dir_all(temp.path().join("tree/directory")).unwrap();
+                let marker: Seed<'_> = ("data", "tree/directory/", b"", &[]);
+                let there: Seed<'_> = ("backup", "to/directory/", contents, &[]);
+                let store = Store::start("source-key", &[marker, there]);
+                let other = Store::start("destination-key", &[marker]);
+                let mut command = syq(temp.path());
+                configure(&mut command, &store, &other);
+                let output = command
+                    .args(["cp", "--no-progress"])
+                    .args(from)
+                    .args(["--to", "src://backup", "--into", "to"])
+                    .args(["--if-exists", policy])
+                    .capture_output()
+                    .unwrap();
+                let case = format!("{policy} {from:?} {contents:?}\n{}", output_text(&output));
+                assert_eq!(output.status.success(), accepted, "{case}");
+                let now = store.object("backup", "to/directory/").unwrap();
+                assert_eq!(now.body, contents, "{case}");
+            }
+        }
+    }
+}

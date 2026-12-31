@@ -602,44 +602,6 @@ pub(super) fn failure<E: aws_sdk_s3::error::ProvideErrorMetadata>(
     }
 }
 
-/// What Google Cloud Storage calls the version of an object. It says so in a header
-/// of its own.
-#[derive(Clone, Debug, Default)]
-struct Generation(std::sync::Arc<std::sync::Mutex<Option<String>>>);
-impl Intercept for Generation {
-    fn name(&self) -> &'static str {
-        "SyqS3Generation"
-    }
-    fn read_after_transmit(
-        &self,
-        context: &BeforeDeserializationInterceptorContextRef<'_>,
-        _: &RuntimeComponents,
-        _: &mut ConfigBag,
-    ) -> std::result::Result<(), BoxError> {
-        let generation = context.response().headers().get("x-goog-generation");
-        *self.0.lock().unwrap() = generation.map(str::to_owned);
-        Ok(())
-    }
-}
-
-/// The version of an object on Google Cloud Storage, if it still has `etag`.
-pub(super) async fn google_version(
-    client: &Client,
-    bucket: &str,
-    key: &str,
-    etag: &str,
-) -> Result<String> {
-    let generation = Generation::default();
-    let head = client.head_object().bucket(bucket).key(key).customize();
-    let head = head.interceptor(generation.clone()).send().await;
-    let head = head.map_err(|error| request_error("S3 HEAD", error))?;
-    if head.e_tag() != Some(etag) {
-        return Err(source_changed("S3 server-side copy"));
-    }
-    let version = generation.0.lock().unwrap().take();
-    version.context("Google Cloud Storage omitted the object's generation")
-}
-
 /// The source of a copy is no longer the one that the copy is for.
 pub(super) fn source_changed(operation: &str) -> anyhow::Error {
     anyhow::anyhow!("the object changed meanwhile").context(RequestFailure {
@@ -708,6 +670,7 @@ pub(super) async fn connect_authorized(
     authorization: Option<std::sync::Arc<super::authorization::Authorization>>,
     outage: Option<std::sync::Arc<super::outage::Outage>>,
 ) -> Result<Connection> {
+    options.signed_elsewhere = authorization.is_some();
     let shared = if let Some(authorization) = &authorization {
         options.endpoint = Some(authorization.configuration.endpoint.clone());
         options.region = Some(authorization.configuration.region.clone());
@@ -972,6 +935,9 @@ async fn connect_with(
     }
     if let Some(endpoint) = endpoint {
         config = config.endpoint_url(endpoint).force_path_style(true);
+    }
+    if options.is_google() {
+        config = config.push_auth_scheme(super::google::Signing::default());
     }
     Ok(connect_region(config, options, shared.region(), fixed_region).await)
 }
