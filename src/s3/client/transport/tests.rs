@@ -613,7 +613,8 @@ async fn a_response_tells_whether_its_request_had_to_wait_for_a_port() {
     let client = SharedHttpClient::new(over(connect));
     let more = async {
         tokio::time::sleep(Duration::from_millis(400)).await;
-        ports.set_room(1);
+        // The next request may come before the connection of this one is free again.
+        ports.set_room(2);
     };
     let (response, ()) = tokio::join!(get(&client, &url), more);
     assert!(response.unwrap().extension::<Held>().is_some());
