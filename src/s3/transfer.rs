@@ -3047,12 +3047,13 @@ impl Engine {
                     // that another ETag if it encrypts parts with KMS. R2 may have none if
                     // the last one failed. So these parts go once more.
                     resends -= 1;
+                    // All end before an abort could overtake one.
                     let sent: Vec<_> = stream::iter(doubtful)
                         .map(|index| part(index, true))
                         .buffer_unordered(self.part_workers())
-                        .try_collect()
-                        .await?;
-                    for part in sent {
+                        .collect()
+                        .await;
+                    for part in sent.into_iter().collect::<Result<Vec<_>>>()? {
                         let same = |p: &&mut CompletedPart| p.part_number() == part.part_number();
                         if let Some(old) = completed.iter_mut().find(same) {
                             *old = part;

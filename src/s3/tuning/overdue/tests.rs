@@ -563,6 +563,57 @@ async fn a_part_that_is_not_answered_has_a_second_try() {
     assert_eq!(run(true, 8 * MIB, 5.0).await, [1]);
 }
 
+/// Answers come at once, so four times that is no reason to send a long part again over a slow
+/// path, which takes longer than the part has waited.
+#[tokio::test(start_paused = true)]
+async fn a_part_has_no_second_try_that_would_come_later() {
+    for (waited, late) in [(1.0, vec![]), (3.0, vec![0])] {
+        let mut copy = Fixture::new(9, 100_000 * MIB);
+        for _ in 0..8 {
+            let permit = copy.budget.acquire().await;
+            let attempt = permit.attempt(32 * MIB, true);
+            let speed = 5 * MIB;
+            copy.requests.push(Request {
+                permit,
+                attempt,
+                speed,
+            });
+        }
+        copy.budget.state.lock().unwrap().overdue.done = 1 << 40;
+        copy.run(6.5).await;
+        for request in copy.requests.drain(1..) {
+            request.attempt.succeeded();
+        }
+        copy.requests[0].speed = 0;
+        copy.left.store(32 * MIB, Relaxed);
+        copy.run(waited).await;
+        assert_eq!(copy.last(), late, "after {waited} s");
+    }
+}
+
+/// Short parts only wait for their answers. They do not change what long uploads are judged by.
+#[tokio::test(start_paused = true)]
+async fn short_parts_do_not_count_as_long_uploads() {
+    let copy = Fixture::new(8, 1000 * MIB);
+    let permit = copy.budget.acquire().await;
+    let (short, long) = (permit.attempt(MIB, true), permit.attempt(8 * MIB, true));
+    short.moved(1 << 20);
+    long.moved(8 << 20);
+    {
+        let overdue = &copy.budget.state.lock().unwrap().overdue;
+        let long = overdue.long().count();
+        assert_eq!((overdue.moving.len(), long, overdue.busiest), (2, 1, 1));
+    }
+    short.succeeded();
+    let samples = || {
+        let overdue = &copy.budget.state.lock().unwrap().overdue;
+        (overdue.speeds.len(), overdue.waits.len())
+    };
+    assert_eq!(samples(), (0, 0));
+    long.succeeded();
+    assert_eq!(samples(), (1, 1));
+}
+
 /// One of both tries of an upload is in vain.
 #[tokio::test(start_paused = true)]
 async fn second_tries_count_as_sent_in_vain() {
