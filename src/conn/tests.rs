@@ -664,6 +664,13 @@ struct ExitObserved<R> {
     dropped: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
+fn source_worker(roots: Vec<RegisteredSourceRoot>) -> ConnectionRole {
+    ConnectionRole::SourceWorker {
+        roots,
+        send_budget: None,
+    }
+}
+
 #[test]
 fn local_workers_clone_the_control_descriptor_session_in_process() {
     let temporary = crate::test_support::tempdir().unwrap();
@@ -692,10 +699,10 @@ fn local_workers_clone_the_control_descriptor_session_in_process() {
     // reaches the control connection's process-local registry instead.
     std::fs::remove_file(roots[0].ticket.broker_path()).unwrap();
     endpoint
-        .connect_with_sources(false, roots.clone(), false, None)
+        .connect_with_role(false, source_worker(roots.clone()), false, None)
         .unwrap();
     let error = Endpoint::local()
-        .connect_with_sources(false, roots, false, None)
+        .connect_with_role(false, source_worker(roots), false, None)
         .err()
         .expect("a fresh local endpoint must not share another session");
     assert!(format!("{error:#}").contains("connect to descriptor broker"));
@@ -727,7 +734,7 @@ fn local_source_worker_rejects_destination_mutation_requests() {
     };
     let source_marker = roots[0].selection.join(b"marker").unwrap();
     let mut source = endpoint
-        .connect_with_sources(false, roots, false, None)
+        .connect_with_role(false, source_worker(roots), false, None)
         .unwrap();
 
     let response = source
@@ -4716,12 +4723,12 @@ fn transport_paced_receive_stops_when_scheduler_aborts() {
     assert!(receiving.join().unwrap().is_err());
 }
 
-/// A control connection paced only for the small-copy shortcut's payload
+/// A control connection paced only while it carried file data
 /// carries the rest of a restricted destination's copy as before: unpaced,
 /// and reading its replies after a failure cancels the copy, as finishing
 /// the destination's results does.
 #[test]
-fn a_control_connection_paced_for_a_shortcut_is_unpaced_after_it() {
+fn a_control_connection_paced_for_files_is_unpaced_after_them() {
     let mut connection = connection_replaying(&[Response::Ok]);
     let scheduler = std::sync::Arc::new(crate::sched::Sched::new(4 << 20, 32 << 20));
     // One byte a second: a paced send would wait, or fail once cancelled.

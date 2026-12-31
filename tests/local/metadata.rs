@@ -2865,17 +2865,6 @@ fn metadata_copy(t: &Tmp, ssh: Option<&Path>, source: &Path, dst: &Path, extra: 
     }
     let out = command.run().unwrap();
     assert_output_ok(&out);
-    if ssh.is_some() && source.is_file() {
-        let small = !extra
-            .iter()
-            .any(|arg| matches!(*arg, "-n" | "--compare=hash" | "--widen-dirs=all"));
-        assert_eq!(
-            stderr_of(&out).contains("small copy: published"),
-            small,
-            "{extra:?}: {}",
-            stderr_of(&out)
-        );
-    }
     String::from_utf8(out.stdout).unwrap()
 }
 

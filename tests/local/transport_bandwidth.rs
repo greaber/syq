@@ -202,13 +202,12 @@ fn high_network_cap_keeps_single_read_comparison() {
     }
 }
 
-/// Under a cap, the control connection shortcut sends its files only when
-/// that takes at most about a second at the cap. Without a cap it takes any
-/// payload within its size limits.
+/// Under a cap, files go over the control connection only when that takes at most about
+/// a second at the cap. Without a cap it takes any small copy.
 #[test]
-fn capped_small_push_takes_the_shortcut_only_within_a_second_at_the_cap() {
-    // Rate, file size, and whether the copy takes the shortcut.
-    for (rate, len, shortcut) in [
+fn a_capped_small_push_uses_the_control_connection_only_within_a_second() {
+    // Rate, file size, and whether the control connection takes it.
+    for (rate, len, on_control) in [
         ("256K", 192 << 10, true),
         ("256K", 320 << 10, false),
         ("0", 320 << 10, true),
@@ -217,24 +216,19 @@ fn capped_small_push_takes_the_shortcut_only_within_a_second_at_the_cap() {
         let data = prng(len, 4441);
         write(&t.path("src"), &data);
         let start = std::time::Instant::now();
-        let out = command(&t, 1, false, rate)
-            .arg("--no-compress")
+        let out = automatic_command(&t, 1, false, rate)
+            .args(["--stats", "--no-compress"])
             .args(paths(&t, false, false))
             .run()
             .unwrap();
         assert_output_ok(&out);
         assert_eq!(read(&t.path("dst")), data);
         assert_eq!(
-            tuning_observed(&out)["native_small_copies"],
-            u64::from(shortcut),
+            String::from_utf8_lossy(&out.stdout).contains("connections: none"),
+            on_control,
             "{rate} {len}: {out:?}"
         );
-        assert_eq!(
-            stderr_of(&out).contains("at the bandwidth cap; using the ordinary engine"),
-            !shortcut,
-            "{rate} {len}: {out:?}"
-        );
-        // Either path keeps to the cap: 192 KiB takes 0.75 s at 256 KiB/s.
+        // Either way keeps to the cap: 192 KiB takes 0.75 s at 256 KiB/s.
         if rate != "0" {
             assert!(
                 start.elapsed() >= Duration::from_millis(len as u64 * 900 / (256 << 10)),
@@ -244,11 +238,8 @@ fn capped_small_push_takes_the_shortcut_only_within_a_second_at_the_cap() {
     }
 }
 
-/// Existing files that match but have a newer source mtime fail the quick
-/// check. When sending them in the shortcut would take over a second at the
-/// cap, the ordinary engine compares them first and sends no contents. Files
-/// that pass the quick check need no payload, so the shortcut still takes
-/// them however large they are.
+/// Existing files that match but have a newer source mtime are compared, and no
+/// contents are sent.
 #[test]
 fn capped_push_of_touched_files_compares_them_instead_of_sending_them() {
     for touched in [true, false] {
@@ -280,11 +271,6 @@ fn capped_push_of_touched_files_compares_them_instead_of_sending_them() {
                 read(&t.path(&format!("src/{n}")))
             );
         }
-        assert_eq!(
-            tuning_observed(&out)["native_small_copies"],
-            u64::from(!touched),
-            "touched {touched}: {out:?}"
-        );
         assert!(
             String::from_utf8_lossy(&out.stdout).contains("1.00 MiB unchanged (4 files)"),
             "touched {touched}: {out:?}"
@@ -338,11 +324,10 @@ fn relay_caps_both_legs_and_keeps_comparison_pipelining() {
 }
 
 #[test]
-fn declining_small_copy_leaves_control_traffic_unpaced() {
+fn a_capped_push_leaves_control_traffic_unpaced() {
     let t = Tmp::new();
     let mut sources = Vec::new();
-    // Each file exceeds the small-copy ceiling but the destination already
-    // matches. No data should move. Long names exercise substantial control
+    // The destination already matches. No data should move. Long names exercise substantial control
     // traffic, whose actual budget charges must remain zero.
     for n in 0..64 {
         let name = format!("{n:02}-{}", "x".repeat(160));
@@ -373,7 +358,6 @@ fn declining_small_copy_leaves_control_traffic_unpaced() {
     assert_output_ok(&out);
     #[cfg(debug_assertions)]
     assert_eq!(paced_bytes(&t), 0, "control traffic was paced: {out:?}");
-    assert_eq!(tuning_observed(&out)["native_small_copies"], 0, "{out:?}");
     assert!(
         String::from_utf8_lossy(&out.stdout).contains("128 MiB unchanged (64 files)"),
         "{out:?}"

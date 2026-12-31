@@ -453,19 +453,17 @@ fn only_a_nice_copy_opens_the_session() {
     assert!(read(&t.path("dst/file")) == data);
 }
 
-/// They may go in one turn over the control connection, for which nobody asks how full the
-/// line is. That is only for as much as a nice copy may send in its first second, and at
-/// that rate. All others go over connections that ask.
+/// They go over connections for which it asks how full the line is.
 #[test]
 fn small_copies_are_nice_too() {
-    for (pull, size, slow, asks) in [
-        (false, 100_000, false, 0),
-        (false, 1 << 20, false, 1),
+    for (pull, size, slow) in [
+        (false, 100_000, false),
+        (false, 1 << 20, false),
         // As if the server had taken long to answer.
-        (false, 1 << 20, true, 1),
-        (true, 20_000, false, 1),
-        (true, 100_000, false, 1),
-        (true, 1 << 20, false, 1),
+        (false, 1 << 20, true),
+        (true, 20_000, false),
+        (true, 100_000, false),
+        (true, 1 << 20, false),
     ] {
         repeat_until_it_happens(|| {
             let t = Tmp::new();
@@ -474,7 +472,6 @@ fn small_copies_are_nice_too() {
             }
             fs::create_dir(t.path("dst")).unwrap();
             let mut args = paths(&t, pull);
-            // Only named files can go in one turn.
             args.splice(..2, (0..4).map(|n| t.s(&format!("src/{n}"))));
             let mut command = copy(&t, "TCP", pull, "exit 255");
             if slow {
@@ -499,14 +496,10 @@ fn small_copies_are_nice_too() {
             let (told, opened) = (log.matches(CANNOT_TELL).count(), logins(&t)[1]);
             assert!(told.max(opened) <= 1, "{log}");
             // If it gives up on the session at once, that may not even have begun.
-            if told != asks || (opened != asks && !slow) {
+            if told != 1 || (opened != 1 && !slow) {
                 // All was there before it could tell, or it took long to begin and so had to
                 // ask.
                 return false;
-            }
-            if asks == 0 {
-                // Nobody sets the rate, so all of it goes as slowly as it may begin.
-                assert!(paced.iter().all(|bytes| *bytes <= 2800), "{paced:?}");
             }
             true
         });

@@ -1613,11 +1613,6 @@ impl RestrictedAuthority {
                 .iter()
                 .map(|put| file(&put.path, put.data.len() as u64))
                 .collect(),
-            Request::PrepareSmallFiles(request) => request
-                .files
-                .iter()
-                .map(|small| file(&small.path, small.size))
-                .collect(),
             Request::PatchSmallBatch(patches) => patches
                 .iter()
                 .map(|patch| file(&patch.path, patch.len))
@@ -1789,32 +1784,6 @@ impl RestrictedAuthority {
                     if let Some(error) = outcome_error(index) {
                         self.record_change(&path, change, Some(error));
                     }
-                }
-                PendingOutcome::SmallCopy { index, path, size } => {
-                    let proto::Response::SmallFilesCopied(proto::SmallCopyResponse {
-                        outcome: proto::SmallCopyOutcome::Published(results),
-                        ..
-                    }) = response
-                    else {
-                        continue;
-                    };
-                    let Some(result) = results.get(index) else {
-                        continue;
-                    };
-                    let error = result.error.as_ref().map(Failure::of);
-                    let change = match result.disposition {
-                        proto::SmallCopyDisposition::Copied => Change::PublishFile { size },
-                        proto::SmallCopyDisposition::QuickChecked
-                        | proto::SmallCopyDisposition::ContentMatched
-                            if result.repair.is_some() =>
-                        {
-                            Change::SetMetadata {
-                                kind: proto::Kind::File,
-                            }
-                        }
-                        _ => continue,
-                    };
-                    self.record_change(&path, change, error);
                 }
                 PendingOutcome::Logical {
                     index,
@@ -2723,16 +2692,6 @@ impl RestrictedAuthority {
             | Request::StageBasis { .. }
             | Request::SeedBasis { .. }
             | Request::Finalize { .. } => (u64::from(file.is_some() || own_file_change), 0),
-            // A small copy counts its files when prepared: one that needs
-            // no payloads finishes in its preparation's turn.
-            Request::PrepareSmallFiles(request) => (request.files.len() as u64, 0),
-            Request::CopySmallFiles(payloads) => (
-                0,
-                payloads
-                    .iter()
-                    .map(|payload| payload.data.len() as u64)
-                    .sum(),
-            ),
             Request::WriteRange { data, .. } | Request::PatchData { data, .. } => {
                 (0, data.len() as u64)
             }
@@ -2780,12 +2739,6 @@ impl RestrictedAuthority {
         Ok(())
     }
 
-    /// Settle a request whose execution never started, as a small copy
-    /// that ended without its payloads: it fails with `reason`.
-    pub(super) fn settle_unexecuted(&self, settlement: Settlement, reason: &str) {
-        self.settle(settlement, &proto::Response::Err(reason.into()));
-    }
-
     /// Release the sizes held by the patches of a refused request.
     fn release_patch_holds(&self, outcomes: impl Iterator<Item = PendingOutcome>) {
         let mut state = self.state.lock().unwrap();
@@ -2810,33 +2763,9 @@ impl RestrictedAuthority {
         &self,
         request: &Request,
         stream: &mut Option<OpenPatchStream>,
-        small_copy: &mut Option<PreparedSmallCopy>,
         step: &mut StreamStep,
     ) -> Result<()> {
         match request {
-            Request::PrepareSmallFiles(request) => {
-                *step = StreamStep::PrepareSmallCopy {
-                    sizes: request.files.iter().map(|file| file.size).collect(),
-                };
-            }
-            // Payloads only for the files the preparation asked for, each
-            // of the size it offered.
-            Request::CopySmallFiles(payloads) => {
-                let prepared = small_copy
-                    .take()
-                    .context("no small copy is prepared on this connection")?;
-                let mut sent = vec![false; prepared.needed.len()];
-                let mismatched = payloads.iter().any(|payload| {
-                    let index = payload.index as usize;
-                    !prepared.needed.get(index).is_some_and(|needed| *needed)
-                        || std::mem::replace(&mut sent[index], true)
-                        || prepared.sizes[index] != payload.data.len() as u64
-                });
-                *step = StreamStep::CopySmallCopy(Box::new(prepared.settlement));
-                if mismatched {
-                    bail!("small copy payloads differ from what its preparation asked for");
-                }
-            }
             Request::PatchBegin {
                 patch, data_len, ..
             } => {
@@ -2867,66 +2796,6 @@ impl RestrictedAuthority {
                 *step = StreamStep::End;
             }
             _ => {}
-        }
-        Ok(())
-    }
-
-    /// The small-copy shortcut (`Request::PrepareSmallFiles`) publishes
-    /// staged files at names directly inside one directory, replacing what
-    /// it finds there, or changes a kept file's metadata in place. Each file
-    /// passes the rules a `PutSmallBatch` entry does; the payloads that
-    /// follow are held to them (`authorize_stream`), and `settle` records
-    /// what the reply reports.
-    fn authorize_small_copy(
-        &self,
-        request: &proto::SmallCopyRequest,
-        outcomes: &mut Vec<PendingOutcome>,
-    ) -> Result<()> {
-        if self.creation_policy(false) != ExistingDestinationPolicy::Replace
-            || self.rules.root_existence != RootExistence::Any
-        {
-            bail!("the small-copy shortcut replaces existing files, which this grant does not");
-        }
-        self.require_publication_mode(false, "small-copy publication")?;
-        // Contents are checked against what their preparation asked for.
-        if !request.payloads.is_empty() {
-            bail!("a restricted small copy sends contents only once they are requested");
-        }
-        if request.create_directory.is_some() {
-            bail!("a restricted small copy writes into an existing directory");
-        }
-        if request.hash_policy != self.hash_policy() {
-            bail!("hash policy differs from the authorized copy");
-        }
-        let parent = |path: &[u8]| {
-            path.iter()
-                .rposition(|byte| *byte == b'/')
-                .map(|slash| path[..slash.max(1)].to_vec())
-        };
-        let in_destination = request.directory == self.destination
-            && self.rules.copy.policy.placement != DestinationPlacement::ExactPath;
-        let at_destination = self.rules.copy.policy.placement == DestinationPlacement::ExactPath
-            && parent(&self.destination).as_deref() == Some(request.directory.as_slice());
-        if !in_destination && !at_destination {
-            bail!("small copy writes into a directory other than the signed destination");
-        }
-        // A content match also sets times the copy compares by.
-        let flags = request.flags | (request.matching_flags & proto::flags::TIMES);
-        for (index, file) in request.files.iter().enumerate() {
-            if parent(&file.path).as_deref() != Some(request.directory.as_slice()) {
-                bail!("small copy names a file outside the directory it writes into");
-            }
-            if self.expected_hash(&file.path)?.is_some() {
-                bail!("expected-hash files require checked finalization");
-            }
-            let size = usize::try_from(file.size).context("small copy file size overflow")?;
-            self.check_file_bytes(&file.path, 0, size)?;
-            self.check_metadata(&file.path, &file.meta, flags)?;
-            outcomes.push(PendingOutcome::SmallCopy {
-                index,
-                path: file.path.clone(),
-                size: file.size,
-            });
         }
         Ok(())
     }
@@ -3349,32 +3218,17 @@ impl RestrictedAuthority {
     /// response so provisional creations are forgotten when execution fails.
     /// A streamed patch needs its connection's `PatchStreamGate`.
     pub(crate) fn authorize(&self, request: &mut Request, over_ssh: bool) -> Result<Settlement> {
-        self.authorize_streaming(request, over_ssh, &mut None, &mut None)
+        self.authorize_streaming(request, over_ssh, &mut None)
     }
 
     /// `authorize`, with the streamed patch open on the request's
-    /// connection and the small copy prepared there, if any.
+    /// connection, if any.
     fn authorize_streaming(
         &self,
         request: &mut Request,
         over_ssh: bool,
         stream: &mut Option<OpenPatchStream>,
-        small_copy: &mut Option<PreparedSmallCopy>,
     ) -> Result<Settlement> {
-        // A prepared small copy ends with its payloads or with the
-        // connection's next request but a telemetry sample: then it made
-        // no change.
-        if !matches!(
-            request,
-            Request::CopySmallFiles(_) | Request::TransportStats
-        ) {
-            if let Some(prepared) = small_copy.take() {
-                self.settle_unexecuted(
-                    prepared.settlement,
-                    "the small copy ended without its payloads",
-                );
-            }
-        }
         let mut pending = Vec::new();
         let mut outcomes = Vec::new();
         // Requests the server executes and then settles; the results' end
@@ -3414,7 +3268,7 @@ impl RestrictedAuthority {
         let mut step = StreamStep::None;
         let authorized = self.authorize_inner(request, over_ssh, &mut pending, &mut outcomes);
         let authorized = authorized
-            .and_then(|()| self.authorize_stream(request, stream, small_copy, &mut step))
+            .and_then(|()| self.authorize_stream(request, stream, &mut step))
             .and_then(|()| self.charge_request(request));
         match authorized {
             Ok(()) => Ok(Settlement {
@@ -3426,11 +3280,7 @@ impl RestrictedAuthority {
             }),
             Err(error) => {
                 // Nothing of a refused request executes, including the
-                // entries authorized before the refusing one, or the small
-                // copy whose payloads it carries.
-                if let StreamStep::CopySmallCopy(prepared) = step {
-                    self.settle_unexecuted(*prepared, &format!("{error:#}"));
-                }
+                // entries authorized before the refusing one.
                 self.release_patch_holds(outcomes.into_iter());
                 // What it asked for, classified before taking the state lock:
                 // classifying may look at the destination.
@@ -4149,9 +3999,6 @@ impl RestrictedAuthority {
             | Request::ReadCompactDifferingBatch { .. } => {
                 bail!("request is not valid on a restricted destination")
             }
-            Request::PrepareSmallFiles(request) => self.authorize_small_copy(request, outcomes)?,
-            // Held to its preparation in `authorize_stream`.
-            Request::CopySmallFiles(_) => {}
             Request::ListDir { .. } => {
                 bail!("directory completion is not valid on a restricted destination")
             }
@@ -4267,23 +4114,6 @@ pub(super) enum StreamStep {
         declared: u64,
     },
     End,
-    /// Prepare a small copy of files of these sizes.
-    PrepareSmallCopy {
-        sizes: Vec<u64>,
-    },
-    /// Send the prepared small copy's payloads; its preparation settles
-    /// with their reply.
-    CopySmallCopy(Box<Settlement>),
-}
-
-/// A small copy prepared on one connection, waiting for its payloads: the
-/// files its preparation asked for, and that preparation's settlement,
-/// which the payloads' reply settles. Until then it counts as in flight.
-#[derive(Debug)]
-pub(crate) struct PreparedSmallCopy {
-    sizes: Vec<u64>,
-    needed: Vec<bool>,
-    settlement: Settlement,
 }
 
 /// A streamed patch open on one connection: the new data its pieces may
@@ -4303,7 +4133,6 @@ pub(crate) struct OpenPatchStream {
 pub(crate) struct PatchStreamGate {
     authority: std::sync::Arc<RestrictedAuthority>,
     open: Option<OpenPatchStream>,
-    small_copy: Option<PreparedSmallCopy>,
 }
 
 impl PatchStreamGate {
@@ -4311,7 +4140,6 @@ impl PatchStreamGate {
         Self {
             authority,
             open: None,
-            small_copy: None,
         }
     }
 
@@ -4326,7 +4154,7 @@ impl PatchStreamGate {
         over_ssh: bool,
     ) -> Result<Settlement> {
         self.authority
-            .authorize_streaming(request, over_ssh, &mut self.open, &mut self.small_copy)
+            .authorize_streaming(request, over_ssh, &mut self.open)
     }
 
     /// Settle an executed request. A begin whose patch the executor left
@@ -4352,22 +4180,6 @@ impl PatchStreamGate {
                     self.authority.settle(open.settlement, response);
                 }
             }
-            StreamStep::PrepareSmallCopy { sizes } => match response {
-                proto::Response::SmallFilesPrepared { needed, .. }
-                    if needed.len() == sizes.len() =>
-                {
-                    self.small_copy = Some(PreparedSmallCopy {
-                        sizes,
-                        needed: needed.clone(),
-                        settlement,
-                    });
-                }
-                _ => self.authority.settle(settlement, response),
-            },
-            StreamStep::CopySmallCopy(prepared) => {
-                self.authority.settle(settlement, response);
-                self.authority.settle(*prepared, response);
-            }
             _ => self.authority.settle(settlement, response),
         }
     }
@@ -4392,12 +4204,6 @@ impl PatchStreamGate {
 impl Drop for PatchStreamGate {
     fn drop(&mut self) {
         self.abandon("the connection closed before its streamed patch ended");
-        if let Some(prepared) = self.small_copy.take() {
-            self.authority.settle_unexecuted(
-                prepared.settlement,
-                "the connection closed before the small copy's payloads",
-            );
-        }
     }
 }
 
@@ -4479,13 +4285,6 @@ pub(super) enum PendingOutcome {
         /// releases or retains precisely this hold without affecting a
         /// concurrent preparation for the same partial.
         observation_hold: Option<ReservationHoldId>,
-    },
-    /// A file of the small-copy shortcut, which the executor reports as
-    /// published, kept with its metadata changed or not, or excluded.
-    SmallCopy {
-        index: usize,
-        path: Vec<u8>,
-        size: u64,
     },
     /// A small-file patch, which the executor reports as kept or published.
     Patch {

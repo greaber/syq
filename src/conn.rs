@@ -7155,26 +7155,6 @@ impl Endpoint {
         )
     }
 
-    /// `setups` lets a copy end this connection's setup once it is no
-    /// longer needed.
-    pub(crate) fn connect_with_sources(
-        &self,
-        compress: bool,
-        roots: Vec<RegisteredSourceRoot>,
-        first_worker: bool,
-        setups: Option<&std::sync::Arc<WorkerSetups>>,
-    ) -> Result<Box<dyn Conn>> {
-        self.connect_with_role(
-            compress,
-            ConnectionRole::SourceWorker {
-                roots,
-                send_budget: None,
-            },
-            first_worker,
-            setups,
-        )
-    }
-
     #[cfg(test)]
     pub(crate) fn connect_with_copy_capabilities(
         &self,

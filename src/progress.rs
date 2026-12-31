@@ -441,13 +441,6 @@ impl Progress {
         CopyingInterval(self)
     }
 
-    /// `copying_interval` for file work that began at `start`, before it was
-    /// known to be needed.
-    pub fn copying_interval_since(&self, start: Instant) -> CopyingInterval<'_> {
-        self.begin_transfer_at(start);
-        CopyingInterval(self)
-    }
-
     pub fn copying_elapsed_ms(&self) -> Option<u64> {
         // Preserve the tuning-history convention: no measurement until bytes
         // have transferred and at least one file-work operation has completed.

@@ -885,10 +885,6 @@ fn small_push_quick_check_uses_the_same_source_snapshot_as_the_engine() {
         assert!(!records
             .iter()
             .any(|record| record["type"] == "operation_result"));
-        assert_eq!(
-            stderr_of(&output).contains("small copy: published"),
-            !engine
-        );
     }
 }
 
@@ -1179,13 +1175,10 @@ fn dry_run_hash_mapping_reports_source_names_and_timestamp_only_changes() {
 }
 
 #[test]
-fn rejected_small_copy_payloads_reconnect_before_the_ordinary_engine() {
-    // The native small copy selects the destination directory before its
-    // payloads arrive. When the receiver rejects them, here after a simulated
-    // payload-check mismatch, the ordinary engine must start on a fresh
-    // control session and copy the file again.
-    // Without debug output they arrive with the offer itself.
-    for debug in [true, false] {
+fn contents_corrupted_on_the_way_ahead_are_sent_again() {
+    // The receiver rejects what came with the first request, here after a simulated
+    // payload-check mismatch. Then the copy sends it again as usual.
+    {
         let t = Tmp::new();
         let rsh = fake_rsh(&t);
         write(&t.path("source"), b"small copy payload");
@@ -1209,7 +1202,6 @@ fn rejected_small_copy_payloads_reconnect_before_the_ordinary_engine() {
             .env("XDG_CONFIG_HOME", t.path("config"))
             .env("XDG_CACHE_HOME", t.path("cache"))
             .env("SYQ_TEST_CORRUPT_PAYLOAD_ONCE", &marker)
-            .envs(debug.then_some(("SYQ_DEBUG", "1")))
             .run()
             .unwrap();
         assert_output_ok(&out);
@@ -1218,13 +1210,6 @@ fn rejected_small_copy_payloads_reconnect_before_the_ordinary_engine() {
         let report = String::from_utf8_lossy(&out.stdout);
         assert!(report.contains("transferred 1 file "), "{report}");
         assert!(partial_files(t.0.as_path()).is_empty());
-        let stderr = stderr_of(&out);
-        assert!(
-            !debug
-                || stderr.contains("small copy failed (")
-                    && stderr.contains("using the ordinary engine on a new control connection"),
-            "{stderr}"
-        );
     }
 }
 

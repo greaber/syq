@@ -32,8 +32,8 @@ remote filename completion reuses a persistent ordinary SSH login
 direct SSH helper sees the current SendEnv value
 restarting persistence adopts the new environment
 remote completion details use remote metadata without persistence
-small native push to an ordinary SSH destination takes one turn
+small native push to an ordinary SSH destination opens no data connection
 persistent debug output closes with the copying process
-existing small files skip TCP setup and SSH data sessions
+existing small files open no SSH data session
 native remote removal follows parents but preserves final link identity
 native remote removal requires explicit tree selection
