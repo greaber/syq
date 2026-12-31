@@ -462,11 +462,10 @@ impl Options {
     }
 
     /// Whether the service is known to refuse an upload that must not replace
-    /// anything (`If-None-Match: *`) where there is something.
+    /// anything (`If-None-Match: *`) where there is something. Not every bucket of
+    /// AWS is known to: some stand for something else, such as a function.
     pub fn keeps_what_is_there(&self) -> bool {
-        let host = self.endpoint_host();
-        self.endpoint.is_none()
-            || host.is_some_and(|host| aws::endpoint(&host).is_some())
+        listing::aws_bucket(self.endpoint.as_deref(), &self.bucket)
             || self.is_cloudflare()
             || self.is_tigris()
     }
