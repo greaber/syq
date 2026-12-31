@@ -299,6 +299,18 @@ struct ControlLimits {
 }
 
 impl ControlLimits {
+    /// Whether an upload of so many files with so many bytes to a server near by suits it,
+    /// even if it replaces all of them.
+    fn fit_near_by(opts: &Opts, (files, bytes): (usize, u64)) -> bool {
+        let limits = Self::new(opts, DataRoute::Tcp, Some(std::time::Duration::ZERO));
+        files <= limits.replaced && bytes <= limits.bytes
+    }
+
+    /// Whether an upload of so many files `in_all` does without workers on a network filesystem.
+    fn fit_on_network(opts: &Opts, in_all: (usize, u64)) -> bool {
+        in_all.0 <= 1 && Self::fit_near_by(opts, in_all)
+    }
+
     /// Measured with real `ssh` over emulated lines of 0.3 to 250 ms:
     ///
     /// - Over SSH, 16 MiB took from a quarter to two thirds less time than with several
@@ -348,6 +360,13 @@ impl ControlLimits {
     /// without this connection, but it can replace those of its workers.
     fn within(mut self, rate: u64) -> Self {
         self.bytes = self.bytes.min(rate);
+        self
+    }
+
+    /// On a network filesystem, each file may take a while (`may_be_network`), which several
+    /// workers spend at once. A single one has nothing to gain from them (`fit_on_network`).
+    fn on_network(mut self) -> Self {
+        (self.files, self.replaced) = (1, 1);
         self
     }
 
@@ -3568,6 +3587,28 @@ fn run_transfer(
         && !opts.existing
         && args.files_from.is_none()
         && args.mapping.input.is_none();
+    // Whether the copy knows better how much there is to do before it asks for what only
+    // workers need. That spares the server some milliseconds of work, which is most of
+    // what a small copy to one near by takes. Asking after all takes one more round trip.
+    let may_ask_later = uploads_whole
+        && use_tcp
+        && autotune
+        && args.transfer.tuning_options.is_none()
+        && !opts.snapshots.enabled()
+        && !widens_destination_container(&opts)
+        && args.verbose < 2
+        && args.tcp_congestion.is_none()
+        && detached_ready_file().is_none();
+    // Tests of the route and of workers.
+    #[cfg(debug_assertions)]
+    let may_ask_later = may_ask_later
+        && std::env::var_os("SYQ_TEST_REQUIRE_TCP").is_none()
+        && std::env::var_os("SYQ_TEST_DISABLE_SMALL_COPY").is_none();
+    let distance = real_remote_spec(&dst_ep).filter(|_| may_ask_later);
+    let distance = distance.map(RemoteSpec::distance);
+    let asks_later = distance
+        .as_ref()
+        .is_some_and(crate::conn::Distance::was_near);
     // Tells which files have changed since this copy was made before.
     let mut last_listing = None;
     let (mut src_ctl, mut dst_ctl, local_capacity) = {
@@ -3594,8 +3635,13 @@ fn run_transfer(
                 false,
             )
         } else {
-            // What prepares the destination of an upload follows at once.
-            copy_control(&dst_ep, &args, !opts.src_remote)
+            // What prepares the destination of an upload follows at once. The server's
+            // limits only matter to workers (`ask_for_workers`).
+            let (hashing, holds) = match asks_later {
+                true => (Request::ConfigureHashing(args.hashing), true),
+                false => (transfer_hashing(&dst_ep, &args), !opts.src_remote),
+            };
+            configured_control(&dst_ep, &args, hashing, holds)
         };
         destination_setup.exclude(
             real_remote_spec(&dst_ep).and_then(|spec| spec.diagnostics().helper_installation),
@@ -4417,7 +4463,7 @@ fn run_transfer(
         }
     };
     let tcp_ports = use_tcp.then(|| parse_ports(&args.tcp_ports)).transpose()?;
-    let mut requested_tcp_listeners = Vec::new();
+    let requested_tcp_listeners = std::cell::RefCell::new(Vec::new());
     // A shared budget needs a reply from the source before its listener.
     // Otherwise that is requested along with registering the sources, and so
     // are their scans if nothing else can come before.
@@ -4451,7 +4497,10 @@ fn run_transfer(
                 args.tcp_congestion.as_deref(),
                 None,
             ) {
-                Ok(requested) => requested_tcp_listeners.push((true, spec.clone(), requested)),
+                Ok(requested) => {
+                    let mut listeners = requested_tcp_listeners.borrow_mut();
+                    listeners.push((true, spec.clone(), requested));
+                }
                 Err(error) => handle_tcp_setup_error(&args, spec, ports, error, &sched, &progress)?,
             }
         }
@@ -4582,31 +4631,42 @@ fn run_transfer(
     };
     // The listener requests share a round trip with the destination root
     // stat; their replies are read once the stat returns.
-    if let Some(ports) = tcp_ports {
-        for (source, ep, ctl) in [
-            (true, &src_ep, &mut src_ctl),
-            (false, &dst_ep, &mut dst_ctl),
-        ] {
-            if source && source_goes_ahead {
-                continue;
+    let request_listener = |source: bool, ctl: &mut dyn Conn| -> Result<()> {
+        let ep = if source { &src_ep } else { &dst_ep };
+        let (Some(ports), Endpoint::Remote(spec)) = (tcp_ports, ep) else {
+            return Ok(());
+        };
+        let requested = spec.request_tcp_listener(
+            ctl,
+            args.no_tcp_encryption,
+            ports,
+            args.tcp_congestion.as_deref(),
+            spec.pacing.lock().unwrap().clone(),
+        );
+        match requested {
+            Ok(requested) => {
+                let mut listeners = requested_tcp_listeners.borrow_mut();
+                listeners.push((source, spec.clone(), requested));
+                Ok(())
             }
-            if let Endpoint::Remote(spec) = ep {
-                match spec.request_tcp_listener(
-                    &mut **ctl,
-                    args.no_tcp_encryption,
-                    ports,
-                    args.tcp_congestion.as_deref(),
-                    spec.pacing.lock().unwrap().clone(),
-                ) {
-                    Ok(requested) => {
-                        requested_tcp_listeners.push((source, spec.clone(), requested))
-                    }
-                    Err(error) => {
-                        handle_tcp_setup_error(&args, spec, ports, error, &sched, &progress)?
-                    }
-                }
-            }
+            Err(error) => handle_tcp_setup_error(&args, spec, ports, error, &sched, &progress),
         }
+    };
+    if !source_goes_ahead {
+        request_listener(true, &mut *src_ctl)?;
+    }
+    // Workers have to know the server's limits, and where it listens for them. A small
+    // upload does without, which saves the server from opening ports and starting threads.
+    let has_asked = std::cell::Cell::new(!asks_later);
+    let ask_for_workers = |ctl: &mut dyn Conn| -> Result<()> {
+        if !has_asked.replace(true) {
+            ctl.send_expecting_ok(transfer_hashing(&dst_ep, &args), "configure hashing")?;
+            request_listener(false, ctl)?;
+        }
+        Ok(())
+    };
+    if !asks_later {
+        request_listener(false, &mut *dst_ctl)?;
     }
     drop(setup);
     let planning = Some(progress.clock.planning.begin());
@@ -4738,8 +4798,16 @@ fn run_transfer(
     let local_estimate = || {
         *sampled.get_or_init(|| local_capacity.unwrap_or_else(crate::resources::Capacity::local))
     };
+    let is_from_network = || {
+        let roots = source_roots.get().expect("source roots registered");
+        roots
+            .iter()
+            .any(|root| may_be_network(root.filesystem.as_ref()))
+    };
     let mut foreseen = None;
     let mut root_before = None;
+    // How much the copy probably sends, if it knows.
+    let sizes = std::cell::Cell::new(None);
     // Whether one of them could not be read any more.
     let lost_source = std::cell::Cell::new(false);
     // Where the sources go. For a file that `rsync` copies, that can depend on what
@@ -4857,7 +4925,11 @@ fn run_transfer(
                 false => &opts.ignore[..],
             }),
         });
-        let (mut names, chosen) = foreseen::scan_ahead(
+        let foreseen::Foreseen {
+            mut names,
+            chosen,
+            sizes: seen,
+        } = foreseen::scan_ahead(
             src_ctl,
             dst_ctl,
             sources.collect(),
@@ -4879,8 +4951,10 @@ fn run_transfer(
                 takes_size: &|size| opts.takes_size(size),
                 hardlinks: opts.hardlinks,
                 ahead: offer,
+                takes_long: &ask_for_workers,
             },
         )?;
+        sizes.set(Some(seen));
         let goes_on = |found| {
             let how = (multiple_source_operands, missing_is_dir);
             goes_into(&args, (dst, &operator_dst_root), found, how).is_ok()
@@ -4927,6 +5001,7 @@ fn run_transfer(
         })
         .transpose()?;
     let (dst_root, mut dst_root_entry) = if expand_exact_home {
+        ask_for_workers(&mut *dst_ctl)?;
         let (entry, canonical) = stat_and_canonicalize(&mut *dst_ctl, &operator_dst_root)?;
         (canonical.as_os_str().as_bytes().to_vec(), entry)
     } else {
@@ -4969,6 +5044,13 @@ fn run_transfer(
             let (mut names, ahead) =
                 foreseen_names(&mut *src_ctl, &mut *dst_ctl, may_change, last).unzip();
             let ahead = ahead.flatten();
+            let fit = |sizes: foreseen::Sizes| {
+                ControlLimits::fit_near_by(&opts, sizes.to_send)
+                    && (!is_from_network() || ControlLimits::fit_on_network(&opts, sizes.in_all))
+            };
+            if names.is_none() || !sizes.get().is_some_and(fit) {
+                ask_for_workers(&mut *dst_ctl)?;
+            }
             if lost_source.get() && confirmed.is_some() {
                 let roots = source_roots.get().expect("source roots registered");
                 let again = confirm_sources(&mut *src_ctl, srcs, roots, &args, !confirms_sources);
@@ -5126,7 +5208,7 @@ fn run_transfer(
     }
     // Source registration and destination inspection have now consumed both
     // setup replies.
-    let endpoints = src_ctl.capacity().combine(dst_ctl.capacity());
+    let endpoints = std::cell::Cell::new(src_ctl.capacity().combine(dst_ctl.capacity()));
     let mut round_trip = None;
     for (remote, control) in [
         (opts.src_remote, &mut src_ctl),
@@ -5148,6 +5230,9 @@ fn run_transfer(
             .and_then(|ms| ms.parse().ok())
             .map_or(time, std::time::Duration::from_millis)
     });
+    if let (Some(time), Some(distance)) = (round_trip, distance) {
+        distance.note(time);
+    }
     if let Some(time) = round_trip {
         sched.worker_setups().set_round_trip(time);
         if autotune && opts.src_remote != opts.dst_remote {
@@ -5157,14 +5242,26 @@ fn run_transfer(
                 .expect("one control setup");
         }
     }
-    let mut pending_tcp_setups = Vec::new();
-    if !requested_tcp_listeners.is_empty() {
+    let pending_tcp_setups = std::cell::RefCell::new(Vec::new());
+    let over_udp = std::cell::RefCell::new(Vec::new());
+    // Read the replies about the listeners, and begin to probe the way there.
+    let begin_tcp_setups = |src_ctl: &mut dyn Conn, dst_ctl: &mut dyn Conn| -> Result<()> {
+        let requested = requested_tcp_listeners.take();
+        if requested.is_empty() {
+            return Ok(());
+        }
         let _setup = progress.clock.setup.begin();
-        for (source, spec, requested) in requested_tcp_listeners {
+        for (source, spec, requested) in requested {
             let requested = requested.for_files(source);
-            let ctl = if source { &mut src_ctl } else { &mut dst_ctl };
-            match spec.begin_requested_tcp_setup(&mut **ctl, requested) {
-                Ok(pending) => pending_tcp_setups.push((spec, pending)),
+            let pending = match source {
+                true => spec.begin_requested_tcp_setup(src_ctl, requested),
+                false => spec.begin_requested_tcp_setup(dst_ctl, requested),
+            };
+            match pending {
+                Ok(pending) => {
+                    over_udp.borrow_mut().push(pending.over_udp());
+                    pending_tcp_setups.borrow_mut().push((spec, pending));
+                }
                 Err(error) => handle_tcp_setup_error(
                     &args,
                     &spec,
@@ -5181,7 +5278,19 @@ fn run_transfer(
                 t0.elapsed().as_secs_f64()
             );
         }
-    }
+        Ok(())
+    };
+    begin_tcp_setups(&mut *src_ctl, &mut *dst_ctl)?;
+    // A copy that seemed small needs workers after all.
+    let ask_after_all = |src_ctl: &mut dyn Conn, dst_ctl: &mut dyn Conn| -> Result<()> {
+        if !has_asked.get() {
+            ask_for_workers(dst_ctl)?;
+            dst_ctl.await_deferred()?;
+            begin_tcp_setups(src_ctl, dst_ctl)?;
+            endpoints.set(src_ctl.capacity().combine(dst_ctl.capacity()));
+        }
+        Ok(())
+    };
     if let Some(reply) = destination_budget {
         let budget = send_budget(dst_ctl.take_reply(reply)?)?;
         let spec = real_remote_spec(&dst_ep).expect("a remote destination");
@@ -5964,15 +6073,13 @@ fn run_transfer(
     // workers. Let route probes overlap that scan, while preserving the early
     // worker startup used for initially missing destination trees.
     // Detached copies keep their readiness notification ahead of the scan.
-    let routes_pending = detached_ready_file().is_none() && !pending_tcp_setups.is_empty();
+    let routes_pending = detached_ready_file().is_none()
+        && !(has_asked.get() && pending_tcp_setups.borrow().is_empty());
     let defer_transport_setup =
         defer_destination_mutations && !remote_root_initially_missing && routes_pending;
     drop(planning);
     let history_context = std::cell::RefCell::new(None);
     let learned_start = std::cell::Cell::new(false);
-    let over_udp = pending_tcp_setups.iter().map(|it| it.1.over_udp());
-    let over_udp: Vec<_> = over_udp.collect();
-    let pending_tcp_setups = std::cell::RefCell::new(pending_tcp_setups);
     // Preflight and hard links keep indices across the whole plan. A receiver
     // that reports failures can also retain file claims.
     let automatic = automatic_scan && !progress.receiver_lists_failures() && !network_destination;
@@ -6098,7 +6205,7 @@ fn run_transfer(
                 }
             }
             let (estimate, local_room) = local_estimate();
-            let resources = endpoints.combine(estimate);
+            let resources = endpoints.get().combine(estimate);
             // Keep the delayed SSH scheduler fixtures independent of the
             // test runner's transient memory and task headroom.
             #[cfg(debug_assertions)]
@@ -6262,6 +6369,7 @@ fn run_transfer(
                 .map(|hint| hint.workers),
         ))
     };
+    let is_on_network = maybe_network_destination || is_from_network();
     // A small copy needs no connection besides its control connection.
     let may_copy_on_control = autotune
         && opts.src_remote != opts.dst_remote
@@ -6277,15 +6385,21 @@ fn run_transfer(
         && (!is_paced || opts.dst_remote)
         // The control restores the directories on the way at the end.
         && !destination_path_prepared
-        && !maybe_network_destination
-        && !source_roots
-            .get()
-            .expect("source roots registered")
-            .iter()
-            .any(|root| may_be_network(root.filesystem.as_ref()));
+        && (!is_on_network
+            || sizes
+                .get()
+                .is_some_and(|sizes| ControlLimits::fit_on_network(&opts, sizes.in_all)));
     #[cfg(debug_assertions)]
     let may_copy_on_control =
         may_copy_on_control && std::env::var_os("SYQ_TEST_DISABLE_SMALL_COPY").is_none();
+    // What the last copy left there is gone.
+    let sends_all = fresh_destination
+        && sizes
+            .get()
+            .is_some_and(|sizes| !ControlLimits::fit_near_by(&opts, sizes.in_all));
+    if !may_copy_on_control || sends_all {
+        ask_after_all(&mut *src_ctl, &mut *dst_ctl)?;
+    }
     // Nor does it need to know the route for data. An address that does not
     // answer, as behind a firewall that admits only SSH, would hold it up for
     // much longer than the whole copy takes. Planning goes on without the
@@ -6295,10 +6409,11 @@ fn run_transfer(
     let small_before_route = may_copy_on_control
         && routes_pending
         && args.verbose < 2
-        && pending_tcp_setups
-            .borrow()
-            .iter()
-            .any(|(_, pending)| !pending.is_settled());
+        && (!has_asked.get()
+            || pending_tcp_setups
+                .borrow()
+                .iter()
+                .any(|(_, pending)| !pending.is_settled()));
     // A test of an answer that comes while planning goes on takes one that came before.
     #[cfg(debug_assertions)]
     let small_before_route = std::env::var_os("SYQ_TEST_REQUIRE_TCP").is_none()
@@ -6311,10 +6426,19 @@ fn run_transfer(
     let uses_tcp = || transport_setup.get().is_some_and(|(tcp, _)| tcp);
     let is_far = round_trip.is_some_and(|time| time >= crate::conn::LONG_ROUND_TRIP);
     // The route for data if the server's data port answers, and by what is known now.
+    let is_over_udp = |it: &Arc<AtomicBool>| it.load(Relaxed);
+    let may_be_over_udp = || {
+        let mut remote = [&src_ep, &dst_ep].into_iter().filter_map(real_remote_spec);
+        let asks = |it: &RemoteSpec| {
+            it.asks_for_udp(args.no_tcp_encryption, args.tcp_congestion.as_deref())
+        };
+        // Nobody has asked for it yet if the server was near by the last time.
+        !has_asked.get() && remote.any(asks) || over_udp.borrow().iter().any(is_over_udp)
+    };
     let route_with_answer = || match round_trip {
         Some(_) if !is_far => DataRoute::Tcp,
         // Under a limit, a connection over UDP begins no faster than others.
-        _ if !is_paced && over_udp.iter().any(|it| it.load(Relaxed)) => DataRoute::Udp,
+        _ if !is_paced && may_be_over_udp() => DataRoute::Udp,
         _ => DataRoute::Tcp,
     };
     // What the copy does without settling the route is decided once. An answer may come at
@@ -6341,7 +6465,10 @@ fn run_transfer(
         }
     };
     let control_limits_on = |route| {
-        let limits = ControlLimits::new(&opts, route, round_trip);
+        let mut limits = ControlLimits::new(&opts, route, round_trip);
+        if is_on_network {
+            limits = limits.on_network();
+        }
         // Nothing tells how fast the data of a nice copy arrives over this connection. So
         // it sends no more this way than it may begin with.
         let rates = bandwidth
@@ -6518,7 +6645,7 @@ fn run_transfer(
         // A single new file has a login plan of its own (`plan_upload`).
         if eligible && (files > 1 || !fresh_destination) {
             opts.ssh_channels
-                .plan(initial, files, bytes, || endpoints.ssh_login_step());
+                .plan(initial, files, bytes, || endpoints.get().ssh_login_step());
             true
         } else {
             false
@@ -6552,6 +6679,7 @@ fn run_transfer(
         };
         let may_fit = || may_copy_on_control && !sched.outgrew_control();
         if small_before_route
+            && has_asked.get()
             && transport_setup.get().is_none()
             && !sched.is_aborted()
             && (!may_fit() || outgrows_control())
@@ -7002,6 +7130,7 @@ fn run_transfer(
     // What a buffered plan sends shows only once it is replayed.
     let may_need_none = || defer_destination_mutations || needs_no_route(&st, &scan_err);
     if transport_setup.get().is_none() && !(small_before_route && may_need_none()) {
+        ask_after_all(&mut *src_ctl, &mut *st.dst)?;
         settle_route()?;
         if uses_tcp() && !workers_started.get() && !suits_control(&st, likely_route()) {
             sched.open_early_connections();
@@ -7095,7 +7224,8 @@ fn run_transfer(
         scan_err.get_or_insert(error);
     }
     if transport_setup.get().is_none() && !needs_no_route(&st, &scan_err) {
-        if let Err(error) = settle_route() {
+        let asked = ask_after_all(&mut *src_ctl, &mut *st.dst);
+        if let Err(error) = asked.and_then(|()| settle_route()) {
             scan_err.get_or_insert(error);
         }
     }
