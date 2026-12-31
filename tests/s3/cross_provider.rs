@@ -1128,7 +1128,9 @@ fn serve_store(
                 let error = b"<Error><Code>InvalidArgument</Code></Error>";
                 return reply(&mut socket, 400, &[], error, false);
             }
-            let must_be_new = headers.contains_key("cf-copy-destination-if-none-match")
+            let must_be_new = headers
+                .get("cf-copy-destination-if-none-match")
+                .is_some_and(|v| v == "*")
                 && service.ends_with(".cloudflarestorage.com");
             let mut state = state.lock().unwrap();
             let there = state.objects.contains_key(&(bucket.clone(), key.clone()));

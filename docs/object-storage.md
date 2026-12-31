@@ -453,6 +453,11 @@ destination has the same contents as another kind of object, written after the
 source, such as a file in place of a symlink, or if you may no longer read an
 object that has not changed.
 
+Inside Google Cloud Storage, syq copies an object of any size in one request,
+which can take too long for a very large one between two locations or storage
+classes. It waits for up to two seconds before it copies a large object that was
+just written, and reports an error if that is replaced again meanwhile.
+
 With `--if-exists=keep` or `--only-existing`, listings show what is there, also
 between services. Syq then skips an object without asking about it, or its
 source, if it is there with `keep`, or if it is missing with `--only-existing`.

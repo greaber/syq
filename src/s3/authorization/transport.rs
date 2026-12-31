@@ -606,6 +606,21 @@ mod tests {
         );
     }
 
+    /// What a copy is sent with is what was signed for it, but for the SDK's own headers.
+    #[test]
+    fn the_conditions_of_a_copy_are_signed() {
+        for (name, signed) in [
+            ("x-amz-copy-source-if-match", true),
+            ("x-amz-copy-source-if-unmodified-since", true),
+            ("if-none-match", true),
+            ("cf-copy-destination-if-none-match", true),
+            ("x-amz-date", false),
+            ("user-agent", false),
+        ] {
+            assert_eq!(signed_header(name, "PUT"), signed, "{name}");
+        }
+    }
+
     /// Redacting a connector error keeps its mark as permanent.
     #[test]
     fn redaction_keeps_a_permanent_mark() {
