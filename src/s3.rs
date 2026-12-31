@@ -444,6 +444,11 @@ impl Options {
             .is_some_and(|host| host.ends_with(".backblazeb2.com"))
     }
 
+    pub fn is_google(&self) -> bool {
+        self.endpoint_host()
+            .is_some_and(|host| host.ends_with(".googleapis.com"))
+    }
+
     pub fn headers_for<'a>(
         &self,
         method: &str,
