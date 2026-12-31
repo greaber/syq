@@ -39,7 +39,9 @@ def server():
     program = cached_server()
     if not program.exists():
         program.parent.mkdir(parents=True, exist_ok=True)
-        created = output("docker", "create", "--network", "none", IMAGE).strip()
+        # Always this machine's own architecture, for which the file is named.
+        created = output("docker", "create", "--network", "none", IMAGE,
+                         env=dict(os.environ, DOCKER_DEFAULT_PLATFORM="")).strip()
         try:
             with tempfile.TemporaryDirectory(dir=program.parent) as scratch:
                 output("docker", "cp", "--quiet", f"{created}:/usr/bin/silo", f"{scratch}/server")

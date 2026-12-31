@@ -111,8 +111,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
 http.server.HTTPServer(("127.0.0.1", 9000), Handler).serve_forever()
 """)
         program.chmod(0o755)
-        return subprocess.Popen([sys.executable, str(SCRIPTS / "test_network.py"), "--s3", *command],
-                                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        process = subprocess.Popen([sys.executable, str(SCRIPTS / "test_network.py"), "--s3", *command],
+                                   env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        return process
 
     def test_storage_server_beside_a_command(self):
         process = self.storage("--", sys.executable, "-c", """
