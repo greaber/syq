@@ -1902,6 +1902,54 @@ fn a_source_that_changes_is_judged_again_for_an_update_in_place() {
     }
 }
 
+/// A file that is replaced after this copy has written to it in place is not kept open until
+/// the copy ends, whether its comparison or its preparation refuses it.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_file_replaced_after_an_update_in_place_is_let_go() {
+    for more in [&b"more"[..], &[7; 4 << 20]] {
+        let t = Tmp::new();
+        let new = prng(8 << 20, 1796);
+        write(&t.path("src"), &new);
+        write(&t.path("dst"), &prng(8 << 20, 1797));
+        for path in ["src", "dst"] {
+            fs::set_permissions(t.path(path), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command
+            .args(["cp", "--no-progress", "--in-place=update"])
+            .args(["--copy-metadata=permissions", "--resource-limits"])
+            .args(["bandwidth=1G", &t.s("src"), "--as", &t.s("dst")])
+            .stderr(Stdio::piped());
+        for barrier in ["SOURCE_RECHECK", "FINALIZATION"] {
+            for (kind, file) in [("READY", "ready"), ("CONTINUE", "continue")] {
+                let name = format!("SYQ_TEST_{barrier}_{kind}_FILE");
+                command.env(name, t.path(&format!("{barrier}-{file}")));
+            }
+        }
+        let mut child = command.start().unwrap();
+        let ready = t.path("SOURCE_RECHECK-ready");
+        wait_for_confinement_marker(&mut child, &ready, "the written file");
+        write(&t.path("src"), &[&new[..], more].concat());
+        fs::set_permissions(t.path("src"), fs::Permissions::from_mode(0o600)).unwrap();
+        release_confinement_barrier(&t.path("SOURCE_RECHECK-continue"));
+        let ready = t.path("FINALIZATION-ready");
+        wait_for_confinement_marker(&mut child, &ready, "the end of the copy");
+        // In whichever process that is.
+        let replaced = PathBuf::from(format!("{} (deleted)", t.s("dst")));
+        let processes = fs::read_dir("/proc").unwrap().flatten();
+        let open = processes.filter_map(|process| fs::read_dir(process.path().join("fd")).ok());
+        let open = open.flatten().flatten();
+        let left = open.filter(|open| fs::read_link(open.path()).is_ok_and(|to| to == replaced));
+        assert_eq!(left.count(), 0, "{}", more.len());
+        release_confinement_barrier(&t.path("FINALIZATION-continue"));
+        let out = child.wait_with_output().unwrap();
+        assert_output_ok(&out);
+        assert!(read(&t.path("dst")) == read(&t.path("src")));
+        assert_eq!(fs::metadata(t.path("dst")).unwrap().mode() & 0o777, 0o600);
+    }
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn remote_equality_retries_when_the_source_grows_before_the_tail_check() {
