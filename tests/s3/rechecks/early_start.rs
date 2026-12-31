@@ -20,7 +20,7 @@ fn listed_in(divides: &'static str, keys: &[&str], page: usize) -> Store {
 }
 
 impl Store {
-    fn put(&self, key: &str, bytes: &[u8], metadata: &[(&str, &str)]) {
+    pub fn put(&self, key: &str, bytes: &[u8], metadata: &[(&str, &str)]) {
         let metadata = metadata.iter();
         let object = Stored {
             bytes: bytes.to_vec(),
@@ -42,7 +42,7 @@ impl Store {
         *self.state.held.lock().unwrap() = Some(Arc::new(held));
     }
     /// The requests of the last copy.
-    fn log(&self) -> Vec<String> {
+    pub fn log(&self) -> Vec<String> {
         self.state.log.lock().unwrap().clone()
     }
     /// Check that `name` holds a file for each of `keys`, and nothing else.
