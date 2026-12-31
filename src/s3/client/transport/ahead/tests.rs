@@ -849,3 +849,34 @@ async fn a_path_only_holds_up_what_was_started_sooner() {
         assert_eq!(together.seen.lock().unwrap().spaced, spaced, "{path}");
     }
 }
+
+/// Connections that fail, as when there are not enough local ports, do not keep the others
+/// from telling how fast the path is and what one of them costs, whenever they fail.
+#[tokio::test(start_paused = true)]
+async fn connections_that_fail_do_not_count() {
+    const ROUND: Duration = Duration::from_millis(50);
+    const EACH: Duration = Duration::from_micros(10);
+    for (failed, first) in [(0, true), (70, true), (70, false), (99, true), (100, true)] {
+        let together = Together::new(100, SURE, ROUND);
+        (0..100).for_each(|place| Turn(together.clone(), place).starts());
+        let fail = || (100 - failed..100).for_each(|place| together.fails(place));
+        if first {
+            fail();
+        }
+        tokio::time::advance(ROUND).await;
+        for place in 0..100 - failed {
+            together.comes(place);
+            tokio::time::advance(EACH).await;
+        }
+        if !first {
+            fail();
+        }
+        let seen = together.seen.lock().unwrap();
+        // One alone tells nothing.
+        let tells = failed < 99;
+        assert_eq!(seen.fast, tells.then_some(true), "{failed} {first}");
+        let each = EACH * 9 / 10..EACH * 11 / 10;
+        assert_eq!(each.contains(&seen.each), tells, "{:?}", seen.each);
+        assert_eq!(seen.left(), 100 - failed);
+    }
+}

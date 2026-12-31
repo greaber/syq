@@ -132,6 +132,9 @@ struct Seen {
     /// each was there.
     started: Vec<(usize, Instant)>,
     there: Vec<Option<Instant>>,
+    /// Which will never be there, as when there are not enough local ports. The others
+    /// tell how fast the path is without them.
+    failed: Vec<bool>,
     /// Whether the path is so fast that all may go on, once that is known, and how much
     /// later each was there than the one before.
     fast: Option<bool>,
@@ -146,6 +149,12 @@ struct Seen {
     /// Let the pool claim it synchronously without extending its life.
     shared: Vec<Option<(Weak<Socket>, Duration)>>,
 }
+impl Seen {
+    /// How many have not failed.
+    fn left(&self) -> usize {
+        self.failed.iter().filter(|failed| !**failed).count()
+    }
+}
 impl Together {
     fn new(connections: usize, go_on: GoOn, round: Duration) -> Arc<Self> {
         let go: Vec<_> = (0..connections).map(|_| Notify::new()).collect();
@@ -153,6 +162,7 @@ impl Together {
         let seen = Seen {
             started: Vec::with_capacity(connections),
             there: vec![None; connections],
+            failed: vec![false; connections],
             fast: None,
             each: Duration::ZERO,
             spaced: false,
@@ -168,15 +178,32 @@ impl Together {
             round,
         })
     }
-    /// The one at `place` is there. That may show how fast the path is.
+    /// The one at `place` is there.
     fn comes(&self, place: usize) {
         let seen = &mut *self.seen.lock().unwrap();
         seen.there[place] = Some(Instant::now());
-        if seen.fast.is_some() || seen.started.len() < seen.there.len() {
+        self.judge(seen);
+    }
+    /// The one at `place` has failed.
+    fn fails(&self, place: usize) {
+        let seen = &mut *self.seen.lock().unwrap();
+        seen.failed[place] = seen.there[place].is_none();
+        self.judge(seen);
+    }
+    /// Those that are there may show how fast the path is.
+    fn judge(&self, seen: &mut Seen) {
+        if seen.fast.is_some() {
             return;
         }
-        let times: Vec<_> = seen
+        let started = seen
             .started
+            .iter()
+            .filter(|(place, _)| !seen.failed[*place]);
+        let started: Vec<_> = started.copied().collect();
+        if started.len() < seen.left() {
+            return;
+        }
+        let times: Vec<_> = started
             .iter()
             .map(|(place, _)| seen.there[*place])
             .collect();
@@ -188,7 +215,7 @@ impl Together {
             self.go.iter().for_each(Notify::notify_one);
         }
         (seen.fast, seen.each) = (Some(fast), each);
-        let started: Vec<_> = seen.started.iter().map(|(_, at)| Some(*at)).collect();
+        let started: Vec<_> = started.iter().map(|(_, at)| Some(*at)).collect();
         let pace = spread(&started).unwrap_or_default();
         seen.spaced = each >= pace * 3 / 2;
         diagnostics::connections_ahead(times.len(), each, pace, self.round, fast);
@@ -380,9 +407,9 @@ impl Ahead {
         let fast = seen.fast?;
         // On a slow path, the others wait for requests.
         let at_once = if fast {
-            seen.ready.len()
+            seen.left()
         } else {
-            together.go_on.few
+            together.go_on.few.min(seen.left())
         };
         let ready = seen.went_on.iter().map(|place| seen.ready[*place]);
         let ready = ready.chain(std::iter::repeat(None)).take(at_once);
@@ -507,7 +534,7 @@ impl Ahead {
             let (opening, together) = (open(to.clone(), turn.clone()), together.clone());
             let since = Instant::now();
             let opening = tokio::spawn(async move {
-                let stream = opening.await?;
+                let stream = opening.await.inspect_err(|_| together.fails(place))?;
                 let ready = tokio::time::timeout_at(
                     since + CONNECT_TIMEOUT,
                     Box::pin(Ready::start(stream)),
