@@ -377,7 +377,9 @@ with one HEAD request for the bucket itself.
   some directories, and which you can delete.
 - **Updates:** `--if-exists=keep`, `--into-new`, and `--as-new` protect
   individual objects against concurrent creation, as far as your storage
-  service's consistency allows, but not a whole prefix.
+  service's consistency allows, but not a whole prefix. Google Cloud Storage
+  replaces existing objects even if told not to, so syq refuses these options
+  there, as well as `--if-exists=error` and `error-if-different`.
   `--if-exists=update-if-older` compares stored file times, falling back to S3
   Last-Modified, which is the upload time rather than the file's age.
   `--in-place` is unsupported.
@@ -416,7 +418,10 @@ selecting `user-metadata` or `tags` also removes destination-only keys.
 
 Updating anything but tags rewrites the object within S3: it gets a new
 Last-Modified time, and a new version in a versioned bucket. On Google Cloud
-Storage it gets neither, so the old metadata is gone. The object keeps its
+Storage, only an object that was uploaded in parts or composed of others gets
+them. For the rest, the old metadata is gone. In a versioned bucket there, such
+an update can also bring back the contents of an object that someone else
+replaces at that moment. Theirs stay as an older version. The object keeps its
 storage class and encryption settings unless `--s3-header` or
 `--s3-write-header` overrides them, but loses its ACLs, Object Lock settings,
 and custom KMS encryption contexts.
@@ -450,6 +455,10 @@ object with `--copy-metadata`, `--where`, `--compare` with a digest,
 destination has the same contents as another kind of object, written after the
 source, such as a file in place of a symlink, or if you may no longer read an
 object that has not changed.
+
+Inside Google Cloud Storage, syq copies an object of any size in one request,
+which can take too long for a very large one between two locations or storage
+classes.
 
 With `--if-exists=keep` or `--only-existing`, listings show what is there, also
 between services. Syq then skips an object without asking about it, or its

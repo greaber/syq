@@ -61,7 +61,10 @@ use std::{
     fs::File,
     os::unix::fs::{FileExt, MetadataExt},
     pin::pin,
-    sync::{atomic::Ordering::Relaxed, Arc},
+    sync::{
+        atomic::Ordering::{Acquire, Relaxed, Release},
+        Arc,
+    },
     time::Duration,
 };
 use tokio::{io::AsyncReadExt, sync::Mutex};
@@ -743,6 +746,11 @@ impl Engine {
             Some(outage.clone()),
         )
         .await?;
+        let kept = args.ignore_existing.then_some(crate::cli::IfExists::Keep);
+        options.ensure_replaces_nothing(
+            kept.or(args.copy_policy.if_exists),
+            args.native.target_existence,
+        )?;
         anyhow::ensure!(
             authorization.is_none()
                 || args.storage.signing.is_some()
@@ -1161,7 +1169,7 @@ impl Engine {
             self.progress
                 .bytes_total
                 .store(plan.iter().map(|s| s.size).sum(), Relaxed);
-            self.progress.scan_done.store(whole, Relaxed);
+            self.progress.scan_done.store(whole, Release);
             if whole {
                 for job in &plan {
                     directories.expect(&destination.root, job, &self.args)?;
@@ -4891,11 +4899,21 @@ impl Engine {
         // new_download_state already set the length, including any trailing hole.
         if !self.args.sparse {
             let allocation = file.clone();
-            let allocated =
-                tokio::task::spawn_blocking(move || super::writer::allocate(&allocation, size))
-                    .await
-                    .map_err(anyhow::Error::from)
-                    .and_then(|allocated| allocated);
+            // Unless the listing goes on, or was wrong about this object. Each file
+            // can take up to a page more than its length.
+            let known = self.progress.scan_done.load(Acquire) && size == job.size;
+            let left = known.then(|| {
+                let pages = self
+                    .progress
+                    .files_left()
+                    .saturating_mul(super::writer::page());
+                self.progress.bytes_left().saturating_add(pages)
+            });
+            let allocate = move || super::writer::allocate(&allocation, size, left);
+            let allocated = tokio::task::spawn_blocking(allocate)
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|allocated| allocated);
             if let Err(error) = allocated {
                 abandon(&*record.lock().await);
                 return Err(explain(error));
