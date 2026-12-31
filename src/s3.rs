@@ -97,36 +97,6 @@ impl std::str::FromStr for Header {
     }
 }
 
-/// The endpoint that a client for `prefix` reaches, as far as the settings show
-/// before it connects. For `s3://` without one of its own, that is the one in the
-/// variables that the SDK reads, unless told to ignore them.
-fn known_endpoint(prefix: &str, endpoint: &Option<String>) -> Option<String> {
-    let ignored = || {
-        std::env::var("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS")
-            .is_ok_and(|value| value.eq_ignore_ascii_case("true"))
-    };
-    endpoint.clone().or_else(|| {
-        ambient(prefix, ["AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL"]).filter(|_| !ignored())
-    })
-}
-
-/// The first of these variables that is set, which only `s3://` follows.
-fn ambient(prefix: &str, names: [&str; 2]) -> Option<String> {
-    (prefix == prefix::DEFAULT)
-        .then(|| names.iter().find_map(|name| std::env::var(name).ok()))
-        .flatten()
-}
-
-fn endpoint_host(endpoint: &str) -> Option<String> {
-    let endpoint = url::Url::parse(endpoint).ok()?;
-    let host = endpoint.host_str()?;
-    Some(host.strip_suffix('.').unwrap_or(host).to_owned())
-}
-
-fn is_google(host: String) -> bool {
-    host.ends_with(".googleapis.com")
-}
-
 #[derive(clap::Args, Clone, Debug, Default)]
 pub(crate) struct Flags {
     /// S3 API endpoint URL; PREFIX=URL sets it for PREFIX:// buckets (repeatable; also SYQ_S3_ENDPOINT, and for s3:// AWS_ENDPOINT_URL_S3 or AWS_ENDPOINT_URL)
@@ -416,14 +386,27 @@ impl Options {
         else {
             return false;
         };
-        // The engine compares what its clients actually reach. A region that only
-        // a profile names is not known here, and such a client is taken to reach
-        // any AWS partition.
+        // The engine compares what its clients actually reach; this earlier
+        // check follows the variables that the SDK reads, unless told to
+        // ignore them. A region that only a profile names is not known
+        // here, and such a client is taken to reach any AWS partition.
+        let ignored = std::env::var("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS")
+            .is_ok_and(|value| value.eq_ignore_ascii_case("true"));
+        let ambient = |prefix: &str, names: [&str; 2]| {
+            (prefix == prefix::DEFAULT)
+                .then(|| names.iter().find_map(|name| std::env::var(name).ok()))
+                .flatten()
+        };
         let settings = |prefix: &str, endpoint: &Option<String>, region: &Option<String>| {
+            let endpoint = endpoint.clone().or_else(|| {
+                (!ignored)
+                    .then(|| ambient(prefix, ["AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL"]))
+                    .flatten()
+            });
             let region = region
                 .clone()
                 .or_else(|| ambient(prefix, ["AWS_REGION", "AWS_DEFAULT_REGION"]));
-            (known_endpoint(prefix, endpoint), region)
+            (endpoint, region)
         };
         let source = settings(&service.prefix, &service.endpoint, &service.region);
         let destination = settings(&self.prefix, &self.endpoint, &self.region);
@@ -441,7 +424,9 @@ impl Options {
     }
 
     fn endpoint_host(&self) -> Option<String> {
-        endpoint_host(self.endpoint.as_deref()?)
+        let endpoint = url::Url::parse(self.endpoint.as_deref()?).ok()?;
+        let host = endpoint.host_str()?;
+        Some(host.strip_suffix('.').unwrap_or(host).to_owned())
     }
 
     pub fn is_tigris(&self) -> bool {
@@ -460,13 +445,14 @@ impl Options {
     }
 
     pub fn is_google(&self) -> bool {
-        self.endpoint_host().is_some_and(is_google)
+        self.endpoint_host()
+            .is_some_and(|host| host.ends_with(".googleapis.com"))
     }
 
     /// Refuse a copy to Google Cloud Storage that must not replace objects. The
     /// service accepts `If-None-Match: *` on a write, but replaces an object that
-    /// is there all the same. An endpoint that only a profile names is known once
-    /// the copy has connected.
+    /// is there all the same. An endpoint that the AWS settings name, or another
+    /// machine, is known once the copy has connected.
     pub fn ensure_replaces_nothing(
         &self,
         if_exists: Option<crate::cli::IfExists>,
@@ -480,10 +466,8 @@ impl Options {
             _ if existence == Existence::New => "--as-new or --into-new",
             _ => return Ok(()),
         };
-        let endpoint = known_endpoint(&self.prefix, &self.endpoint);
-        let host = endpoint.as_deref().and_then(endpoint_host);
         anyhow::ensure!(
-            self.route == Route::Download || !host.is_some_and(is_google),
+            self.route == Route::Download || !self.is_google(),
             "cannot use {option} with Google Cloud Storage: it replaces existing objects even if told not to"
         );
         Ok(())

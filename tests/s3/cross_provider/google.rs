@@ -15,10 +15,12 @@ fn a_copy_to_google_that_must_replace_nothing_is_refused() {
     std::fs::write(temp.path().join("config"), profile).unwrap();
     let config = temp.path().join("config");
     let refused = |args: &[&[&str]], option: &str| {
-        // The endpoint is an option, a variable, or known once the copy connects.
+        // The endpoint is given to syq, or the AWS settings name it, which are read
+        // when the copy connects.
         for (code, variables, options) in [
             (2, &[][..], &["--s3-endpoint", ENDPOINT][..]),
-            (2, &[("AWS_ENDPOINT_URL_S3", ENDPOINT)], &[]),
+            (2, &[("SYQ_S3_ENDPOINT", ENDPOINT)], &[]),
+            (1, &[("AWS_ENDPOINT_URL_S3", ENDPOINT)], &[]),
             (
                 1,
                 &[("AWS_CONFIG_FILE", config.to_str().unwrap())],
