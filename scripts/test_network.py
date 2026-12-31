@@ -1,19 +1,50 @@
 #!/usr/bin/env python3
-"""Run a test command with only loopback on Linux. No online retry."""
+"""Run a test or benchmark in a private network with only loopback. No online retry.
+
+COMMAND and everything it starts share the network. Nothing in it can reach
+the Internet or the host's servers, or take the host's ports. A benchmark runs
+its server and syq in the same COMMAND, or uses the server that --s3 starts:
+
+  scripts/test_network.py python3 my-server-and-syq.py
+  scripts/test_network.py --s3 --rtt 50 python3 scripts/benchmark-s3.py \\
+    --syq target/release/syq --output target/s3-benchmark
+  scripts/test_network.py --s3 --rtt 50 --net-admin sh -c '
+    sysctl -qw net.ipv4.ip_local_port_range="30000 30999"
+    syq cp --srcs-in data --to s3://$SYQ_TEST_BUCKET --into copy'
+
+Every invocation gets a new network with Linux's default port range and all
+ports free. To see how copies affect the next ones, run them in one COMMAND.
+The --s3 server keeps its files in memory and ends with COMMAND.
+
+--rtt also keeps the ports of closed connections held for a minute, as they
+are towards a distant server. Loopback otherwise reuses them early. To limit
+bandwidth as well, use --net-admin and replace the delay that --rtt set. Give
+tc half the round trip, because packets take it in each direction. For 50 ms:
+
+  tc qdisc change dev lo root netem delay 25ms rate 1gbit limit 1000000
+
+On macOS COMMAND runs on the host's network.
+"""
+import argparse
 import os
 from pathlib import Path
 import sys
 
 
-def isolated(command):
+def isolated(command, *, rtt=None, net_admin=False, memory=""):
     if sys.platform != "linux":
         return command
+    # Every packet crosses loopback once, so each direction takes half the time.
+    delay = "" if rtt is None else f"{rtt / 2:f}ms"
+    capabilities = "-all,+net_admin" if net_admin else "-all"
     # Keep the host filesystem (in particular, sparse files and deep trees).
     # A network namespace alone would still let libc ask the host's resolver
     # over a Unix socket. Hide those sockets and supply local name service.
     return [
         "unshare", "--map-current-user", "--keep-caps", "--net", "--mount",
         "--propagation", "private", "sh", "-ec", r"""
+            # $1 is the delay and $2 where to put files in memory; both can be empty.
+            # Assigning them to names could change variables that COMMAND inherits.
             ip link set lo up
             test "$(ip -o link show up | wc -l)" = 1
             mount -t tmpfs -o nosuid,nodev,size=1M tmpfs /run
@@ -22,8 +53,21 @@ def isolated(command):
             mount --bind /run/hosts /etc/hosts
             mount --bind /run/nsswitch /etc/nsswitch.conf
             if [ -e /etc/resolv.conf ]; then mount --bind /dev/null /etc/resolv.conf; fi
-            exec setpriv --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all "$@"
-        """, "test-network", *command,
+            if [ -n "$2" ]; then
+                mkdir "$2"
+                mount -t tmpfs -o nosuid,nodev,mode=700 tmpfs "$2"
+            fi
+            if [ -n "$1" ]; then
+                # The usual queue of 1000 packets drops some of a fast copy's.
+                tc qdisc add dev lo root netem delay "$1" limit 1000000
+                # By default Linux reuses held ports early, but only on loopback.
+                echo 0 >/proc/sys/net/ipv4/tcp_tw_reuse
+            fi
+            shift 2
+            exec "$@"
+        """, "test-network", delay, memory,
+        "setpriv", "--no-new-privs", f"--bounding-set={capabilities}",
+        f"--inh-caps={capabilities}", f"--ambient-caps={capabilities}", *command,
     ]
 
 
@@ -91,8 +135,39 @@ def container(directory, *, mounts=(), options=(), network="none"):
             ''', "test-network", str(os.getuid())]
 
 
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
+                                     usage="%(prog)s [--rtt MS] [--s3] [--net-admin] COMMAND [ARG ...]",
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--rtt", type=float, metavar="MS",
+                        help="give loopback a round trip of MS milliseconds, like a distant server's")
+    parser.add_argument("--s3", action="store_true",
+                        help="start an empty local S3 server first and set AWS_* and SYQ_TEST_BUCKET to use it")
+    parser.add_argument("--net-admin", action="store_true",
+                        help="let COMMAND change its own network with tc, ip and sysctl")
+    parser.add_argument("command", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.command[:1] == ["--"]:
+        del args.command[0]
+    if not args.command:
+        parser.error("name a COMMAND to run")
+    if args.rtt is not None and not 0 < args.rtt < 1000:
+        parser.error("--rtt takes a number of milliseconds below 1000")
+    if sys.platform != "linux" and (args.rtt is not None or args.s3 or args.net_admin):
+        parser.error("--rtt, --s3 and --net-admin need Linux")
+    command, memory = args.command, ""
+    if args.s3:
+        # Needs a newer Python than the oldest one that runs a plain COMMAND.
+        import local_storage
+        try:
+            server = local_storage.server()
+        except local_storage.ToolError as error:
+            parser.exit(1, f"error: {error}\n")
+        command = [sys.executable, local_storage.__file__, server, *command]
+        memory = local_storage.DATA
+    command = isolated(command, rtt=args.rtt, net_admin=args.net_admin, memory=memory)
+    os.execvp(command[0], command)
+
+
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        sys.exit("usage: scripts/test_network.py COMMAND [ARG ...]")
-    args = isolated(sys.argv[1:])
-    os.execvp(args[0], args)
+    main()

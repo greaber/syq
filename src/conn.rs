@@ -263,6 +263,10 @@ pub trait Conn: Send {
         let response = self.take_reply(pending)?;
         Ok((response, std::time::Instant::now()))
     }
+    /// Read the replies to all requests that were sent without waiting.
+    fn await_deferred(&mut self) -> Result<()> {
+        Ok(())
+    }
     /// Whether `take_reply` would return `pending`'s reply without waiting:
     /// it was answered when sent, or read while taking a later reply.
     fn reply_arrived(&self, pending: &PendingReply) -> bool {
@@ -332,8 +336,8 @@ pub trait Conn: Send {
     fn reply_queue(&self) -> Option<usize> {
         None
     }
-    /// How many requests this connection has sent, when `send_pending` can
-    /// leave a reply for later. A caller that sent a request early compares
+    /// How many requests this connection has sent, except questions about workers, when
+    /// `send_pending` can leave a reply for later. A caller that sent a request early compares
     /// counts to learn whether anything was sent after it. None when each
     /// request is answered as it is sent.
     fn requests_sent(&self) -> Option<u64> {
@@ -748,7 +752,7 @@ struct DeferredReplies {
     arrived: std::collections::HashMap<u64, (Response, std::time::Instant)>,
     next: u64,
     failed: Option<String>,
-    /// Every request sent, deferred or not (`Conn::requests_sent`).
+    /// Every request sent, deferred or not, except about workers (`Conn::requests_sent`).
     sent: u64,
     /// The round trip of the last timed request whose reply was read, until
     /// taken.
@@ -2056,7 +2060,14 @@ impl Conn for RemoteConn {
             "only writes and their fence are valid during streaming writes"
         );
         self.batch_receipts.request(&req)?;
-        self.deferred.sent += 1;
+        // Questions about workers change nothing at the server.
+        let changes = !matches!(
+            req,
+            Request::ConfigureTransferHashing(_)
+                | Request::TcpListen { .. }
+                | Request::UdpListen { .. }
+        );
+        self.deferred.sent += u64::from(changes);
         // The peer may have to send replies before it reads this request.
         let _sending = self.rx.as_ref().and_then(Replies::sending);
         // It does not know this connection before the Hello. And a server that
@@ -2265,6 +2276,9 @@ impl Conn for RemoteConn {
     }
     fn wait_until_open(&mut self) -> Result<()> {
         self.read_hello(true).map(|_| ())
+    }
+    fn await_deferred(&mut self) -> Result<()> {
+        self.receive_deferred(None)
     }
     fn is_dead(&self) -> bool {
         self.dead
@@ -3401,6 +3415,21 @@ impl PendingTcpSetup {
     }
 }
 
+/// How far away a server was by the last time.
+pub(crate) struct Distance(Memory);
+
+impl Distance {
+    /// Whether an answer took less than half of what makes a server far away. A busy machine
+    /// can take longer than usual.
+    pub(crate) fn was_near(&self) -> bool {
+        self.0.was_near()
+    }
+
+    pub(crate) fn note(&self, round_trip: std::time::Duration) {
+        self.0.note_near(round_trip < LONG_ROUND_TRIP / 2);
+    }
+}
+
 /// What the route probes found.
 pub(crate) struct ProbedRoutes {
     pub(crate) candidates: Vec<TcpCandidate>,
@@ -3648,6 +3677,10 @@ impl RemoteSpec {
 
     pub fn diagnostics(&self) -> RemoteDiagnostics {
         self.diagnostics.lock().unwrap().clone()
+    }
+
+    pub(crate) fn distance(&self) -> Distance {
+        Distance(Memory::of_name(&self.host, self.port, &self.rsh))
     }
 
     /// The copy has moved all its data there or from there.

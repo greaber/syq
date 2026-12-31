@@ -183,6 +183,25 @@ pub(super) fn entry_from_root_metadata(
     }
 }
 
+/// The metadata that a scan made `entry` from, given the length it found.
+pub(crate) fn root_metadata_of(entry: &Entry, len: u64) -> RootMetadata {
+    RootMetadata {
+        dev: entry.dev,
+        ino: entry.ino,
+        mode: entry.mode,
+        nlink: entry.nlink,
+        len,
+        mtime: entry.mtime,
+        mtime_nsec: entry.mtime_nsec,
+        atime: entry.atime,
+        ctime: entry.ctime,
+        ctime_nsec: entry.ctime_nsec,
+        uid: entry.uid,
+        gid: entry.gid,
+        rdev: entry.rdev,
+    }
+}
+
 #[cfg(test)]
 pub fn lstat_entry(rel: PathBytes, full: &Path) -> io::Result<Entry> {
     let md = fs::symlink_metadata(full)?;

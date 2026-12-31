@@ -179,6 +179,9 @@ struct Facts {
     /// When there was no answer over UDP, although TCP got through. Not if one came later.
     #[serde(skip_serializing_if = "Option::is_none")]
     udp_silent: Option<Moment>,
+    /// When the server was near, whatever network it was reached from (`Memory::of_name`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    near: Option<Moment>,
     to_server: OneWay,
     from_server: OneWay,
 }
@@ -368,6 +371,26 @@ impl Memory {
             return true;
         }
         place.write(&facts).is_ok()
+    }
+
+    /// Only how far the server was that `rsh` reaches as `host` at `port`. That is known
+    /// before the server has said anything, but not from which network.
+    pub(super) fn of_name(host: &str, port: Option<u16>, rsh: &[String]) -> Self {
+        Self::look_up(
+            Directory::find(),
+            &format!("name {host:?} {port:?} {rsh:?}"),
+        )
+    }
+
+    pub(super) fn was_near(&self) -> bool {
+        self.facts.near.is_some_and(|it| it.is_within(DAY))
+    }
+
+    pub(super) fn note_near(&self, is_near: bool) {
+        // Not with every copy.
+        if self.was_near() != is_near {
+            self.note(|facts| facts.near = is_near.then(Moment::now));
+        }
     }
 
     /// Whether no data port answered within the last day.
@@ -613,6 +636,9 @@ impl Place {
 
     fn write(&self, facts: &Facts) -> Result<()> {
         let directory = self.directory.open(true)?.context("it is not there")?;
+        if *facts == Facts::default() {
+            return Ok(remove(&directory, &self.name)?);
+        }
         let is_new = self.path().symlink_metadata().is_err();
         let text = serde_json::to_vec(facts)?;
         let (publish, durability) = (Publish::Replace, Durability::RenameOnly);
@@ -718,6 +744,7 @@ mod tests {
             &mut facts.port_silent,
             &mut facts.port_late,
             &mut facts.udp_silent,
+            &mut facts.near,
             &mut to.udp_was_slower,
             &mut to.udp_was_faster,
             &mut from.udp_was_slower,
@@ -824,6 +851,21 @@ mod tests {
         assert!(to().note_slower());
         assert!(!to().may_get_through());
         assert!(look_up().going(Way::FromServer).may_get_through());
+    }
+
+    #[test]
+    fn a_near_server_is_remembered_for_a_day_or_until_it_is_far() {
+        let cache = crate::test_support::tempdir().unwrap();
+        let look_up = || Memory::for_test(cache.path(), "box");
+        look_up().note_near(false);
+        assert!(!look_up().was_near() && look_up().place.unwrap().read().is_none());
+        look_up().note_near(true);
+        assert!(look_up().was_near());
+        shift(&look_up(), -seconds(DAY));
+        assert!(!look_up().was_near());
+        look_up().note_near(true);
+        look_up().note_near(false);
+        assert!(!look_up().was_near() && look_up().place.unwrap().read().is_none());
     }
 
     #[test]
