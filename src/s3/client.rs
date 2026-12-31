@@ -23,6 +23,7 @@ use aws_smithy_runtime_api::{
         http::{http_client_fn, HttpClient, SharedHttpClient},
         interceptors::{
             context::{
+                BeforeDeserializationInterceptorContextMut,
                 BeforeDeserializationInterceptorContextRef,
                 BeforeSerializationInterceptorContextRef, BeforeTransmitInterceptorContextMut,
                 BeforeTransmitInterceptorContextRef, FinalizerInterceptorContextRef,
@@ -272,6 +273,32 @@ impl Intercept for ObserveOutage {
             );
             self.0
                 .failed(matches!(action, RetryAction::RetryIndicated(_)));
+        }
+        Ok(())
+    }
+}
+
+/// Google Cloud Storage sends the checksum of the whole object with each range
+/// of it. The SDK and [`super::transfer`] would compare it with the range, and
+/// give up every one.
+#[derive(Debug)]
+struct ChecksumsOfRanges;
+impl Intercept for ChecksumsOfRanges {
+    fn name(&self) -> &'static str {
+        "SyqS3ChecksumsOfRanges"
+    }
+    fn modify_before_deserialization(
+        &self,
+        context: &mut BeforeDeserializationInterceptorContextMut<'_>,
+        _: &RuntimeComponents,
+        _: &mut ConfigBag,
+    ) -> std::result::Result<(), BoxError> {
+        let response = context.response_mut();
+        if response.status().as_u16() == 206 && response.headers().contains_key("x-goog-hash") {
+            for sum in ["crc32", "crc32c", "crc64nvme", "sha1", "sha256"] {
+                let name = format!("x-amz-checksum-{sum}");
+                response.headers_mut().remove(name);
+            }
         }
         Ok(())
     }
@@ -866,6 +893,7 @@ async fn connect_with(
             every: options.headers.clone(),
             write: options.write_headers.clone(),
         })
+        .interceptor(ChecksumsOfRanges)
         .interceptor(ControlLatency::new(control));
     if let Some(outage) = outage {
         config = config.interceptor(ObserveOutage(outage));

@@ -105,3 +105,55 @@ async fn readable_headers_survive_metadata_replacement() {
         }
     }
 }
+
+/// The first half of an object that holds "database", with the checksum of the
+/// whole object.
+#[derive(Debug, Clone)]
+struct HalfAnObject {
+    google: bool,
+}
+
+impl HttpConnector for HalfAnObject {
+    fn call(&self, _: HttpRequest) -> HttpConnectorFuture {
+        let mut response = http::Response::builder()
+            .status(206)
+            .header("content-length", "4")
+            .header("content-range", "bytes 0-3/8")
+            .header("etag", "\"fixture\"")
+            .header("x-amz-checksum-crc32c", "5za2Bw==");
+        if self.google {
+            response = response.header("x-goog-hash", "crc32c=5za2Bw==");
+        }
+        let response = response.body(SdkBody::from("data")).unwrap();
+        HttpConnectorFuture::ready(Ok(HttpResponse::try_from(response).unwrap()))
+    }
+}
+
+#[tokio::test]
+async fn google_sends_the_checksum_of_the_object_with_a_range() {
+    for google in [true, false] {
+        let client = Client::from_conf(
+            aws_sdk_s3::config::Builder::new()
+                .behavior_version_latest()
+                .region(Region::new("auto"))
+                .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                    "test", "test", None, None, "fixture",
+                ))
+                .retry_config(RetryConfig::disabled())
+                .http_client(http_client_fn(move |_, _| {
+                    SharedHttpConnector::new(HalfAnObject { google })
+                }))
+                .interceptor(ChecksumsOfRanges)
+                .build(),
+        );
+        let get = client.get_object().bucket("bucket").key("object");
+        let answer = get.range("bytes=0-3").send().await.unwrap();
+        assert_eq!(answer.checksum_crc32_c().is_some(), !google);
+        let body = answer.body.collect().await;
+        // What another service sends with a range has to match it.
+        assert_eq!(body.is_ok(), google);
+        if let Ok(body) = body {
+            assert_eq!(body.to_vec(), b"data");
+        }
+    }
+}
