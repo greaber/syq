@@ -12,24 +12,32 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 #[cfg(target_os = "linux")]
-mod apart;
+pub(crate) mod apart;
 /// Elsewhere runs stage all files beside their names.
 #[cfg(not(target_os = "linux"))]
-mod apart {
+pub(crate) mod apart {
     use super::*;
 
-    pub(super) struct Run;
+    pub(crate) const LEAST: usize = 8;
+    pub(crate) const OTHERS: usize = 3;
+    pub(crate) const WRITES: usize = PARALLEL_WRITES;
+
+    pub(crate) fn may_be_worth_it() -> bool {
+        false
+    }
+
+    pub(crate) struct Run;
 
     impl Run {
-        pub(super) fn begin(_: &Root, _: &RelativePath) -> Self {
+        pub(crate) fn begin(_: &sidecars::ApartRuns, _: &Root, _: &RelativePath) -> Self {
             Self
         }
 
-        pub(super) fn step(&self) -> Option<()> {
+        pub(crate) fn step(&self) -> Option<()> {
             None
         }
 
-        pub(super) fn note(&self, _: usize) {}
+        pub(crate) fn note(&self, _: usize) {}
     }
 }
 mod stream;
@@ -253,6 +261,15 @@ impl TurnClock {
             *since = Instant::now();
         }
     }
+
+    fn turns(self) -> Option<crate::proto::DirectoryTurns> {
+        self.0.map(|(_, turns)| turns)
+    }
+}
+
+/// Threads that the files of a run are written on.
+pub(crate) fn small_writers() -> Option<rayon::ThreadPool> {
+    crate::resources::optional_pool("syq-small-write", PARALLEL_WRITES)
 }
 
 /// Keep each connection's network writes independent of other workers.
@@ -2261,7 +2278,7 @@ impl FsOps {
             return;
         };
         let (root, directory) = (first.root.clone(), first.relative.clone());
-        let under_way = apart::Run::begin(&root, &directory);
+        let under_way = apart::Run::begin(sidecars::apart_runs(), &root, &directory);
         #[cfg(target_os = "linux")]
         let run = if built || !sources.is_empty() {
             run
@@ -2479,7 +2496,7 @@ impl FsOps {
         for (index, result) in finished {
             results[index] = result;
         }
-        self.note_turns(clock);
+        self.note_turns(clock.turns());
         drop(burst);
         if !retry.is_empty() {
             // Other workers must publish and close their existing bursts too.
@@ -2501,14 +2518,12 @@ impl FsOps {
     /// The threads that the files of a run are written on, on a network
     /// filesystem.
     fn small_writer_pool(&self) -> Option<&rayon::ThreadPool> {
-        self.small_writers
-            .get_or_init(|| crate::resources::optional_pool("syq-small-write", PARALLEL_WRITES))
-            .as_ref()
+        self.small_writers.get_or_init(small_writers).as_ref()
     }
 
-    /// Add what `clock` shows to the turns of the batch.
-    fn note_turns(&mut self, clock: TurnClock) {
-        if let Some((_, turns)) = clock.0 {
+    /// Add `turns` to those of the batch.
+    fn note_turns(&mut self, turns: Option<crate::proto::DirectoryTurns>) {
+        if let Some(turns) = turns {
             let all = self.directory_turns.get_or_insert_default();
             all.waited += turns.waited;
             all.held += turns.held;

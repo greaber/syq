@@ -109,14 +109,12 @@ pub(super) struct Registry {
     enabled: AtomicBool,
     /// Creations begun and not yet registered, counted by thread.
     creating: [Padded<AtomicUsize>; SHARDS],
-    /// Set by the first sweep: no sidecar is created after it.
-    closed: AtomicBool,
     roots: [OnceLock<Arc<Root>>; ROOT_SLOTS],
     entries: [Padded<Mutex<Entries>>; SHARDS],
     /// Sweeps run one at a time; a later one finds what an earlier left.
     sweeping: Mutex<()>,
-    /// How many `Apart` there are.
-    apart: AtomicUsize,
+    /// Stopped by the first sweep: no sidecar is created after it.
+    apart: ApartRuns,
 }
 
 /// This thread's shard.
@@ -191,12 +189,11 @@ impl Registry {
         Self {
             enabled: AtomicBool::new(false),
             creating: [const { Padded(AtomicUsize::new(0)) }; SHARDS],
-            closed: AtomicBool::new(false),
             roots: [const { OnceLock::new() }; ROOT_SLOTS],
             entries: [const { Padded(Mutex::new(HashMap::with_hasher(BuildHasherDefault::new()))) };
                 SHARDS],
             sweeping: Mutex::new(()),
-            apart: AtomicUsize::new(0),
+            apart: ApartRuns::new(),
         }
     }
 
@@ -243,7 +240,7 @@ impl Registry {
             registry: self,
             shard: Some(shard),
         };
-        if self.closed.load(SeqCst) {
+        if self.apart.stopped.load(SeqCst) {
             bail!("the receiver is stopping");
         }
         Ok(creation)
@@ -257,10 +254,7 @@ impl Registry {
         if !self.enabled.load(std::sync::atomic::Ordering::Relaxed) {
             return None;
         }
-        // Paired with the sweep as in `begin`.
-        let others = self.apart.fetch_add(1, SeqCst);
-        let apart = Apart(self);
-        (others < most && !self.closed.load(SeqCst)).then_some(apart)
+        self.apart.begin(most)
     }
 
     /// A sidecar is usually published by the thread that created it. One
@@ -301,7 +295,7 @@ impl Registry {
     /// waiting stop at `deadline`.
     pub(super) fn sweep(&self, partials: bool, deadline: Instant) -> Swept {
         let _one = self.sweeping.lock().unwrap_or_else(PoisonError::into_inner);
-        self.closed.store(true, SeqCst);
+        self.apart.stop();
         #[cfg(debug_assertions)]
         let _ = test_race_barrier(
             "SYQ_TEST_SIDECAR_SWEEP_READY_FILE",
@@ -324,10 +318,10 @@ impl Registry {
             }
         };
         let mut swept = remove_all(&entries, &roots, deadline);
-        while self.apart.load(SeqCst) != 0 && Instant::now() < deadline {
+        while self.apart.count.load(SeqCst) != 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_micros(200));
         }
-        swept.left += self.apart.load(SeqCst);
+        swept.left += self.apart.count.load(SeqCst);
         swept
     }
 
@@ -425,15 +419,57 @@ fn remove(root: &Root, entry: &Entry, (dev, ino): (u64, u64)) -> Result<Removal>
     }
 }
 
+/// The runs of one copy that stage in directories of their own, and whether
+/// they are to stop. Whoever stops them waits until they have cleaned up.
+pub(crate) struct ApartRuns {
+    stopped: AtomicBool,
+    count: AtomicUsize,
+}
+
+impl Default for ApartRuns {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ApartRuns {
+    pub(crate) const fn new() -> Self {
+        Self {
+            stopped: AtomicBool::new(false),
+            count: AtomicUsize::new(0),
+        }
+    }
+
+    /// Let none begin, and those under way only clean up.
+    pub(crate) fn stop(&self) {
+        self.stopped.store(true, SeqCst);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn stopping(&self) -> bool {
+        self.stopped.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Begin a run as one of `most` at a time. None once they are to stop.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn begin(&self, most: usize) -> Option<Apart<'_>> {
+        // Paired with whoever stops them, who then waits: either this sees
+        // that, or this run is waited for.
+        let others = self.count.fetch_add(1, SeqCst);
+        let apart = Apart(self);
+        (others < most && !self.stopped.load(SeqCst)).then_some(apart)
+    }
+}
+
 /// Held by a run that stages in a directory of its own, from before that is
 /// there until it is gone with everything in it.
 #[cfg(target_os = "linux")]
-pub(super) struct Apart<'a>(&'a Registry);
+pub(crate) struct Apart<'a>(&'a ApartRuns);
 
 #[cfg(target_os = "linux")]
 impl Drop for Apart<'_> {
     fn drop(&mut self) {
-        self.0.apart.fetch_sub(1, SeqCst);
+        self.0.count.fetch_sub(1, SeqCst);
     }
 }
 
@@ -444,10 +480,9 @@ pub(super) fn begin_apart(most: usize) -> Option<Apart<'static>> {
     SIDECARS.begin_apart(most)
 }
 
-/// Whether a sweep has begun, so that this receiver is to stop.
-#[cfg(target_os = "linux")]
-pub(super) fn stopping() -> bool {
-    SIDECARS.closed.load(std::sync::atomic::Ordering::Relaxed)
+/// This receiver's runs, which stop once a sweep has begun.
+pub(super) fn apart_runs() -> &'static ApartRuns {
+    &SIDECARS.apart
 }
 
 /// Begin creating a sidecar; see `Registry::begin`.
@@ -681,7 +716,7 @@ mod tests {
         drop(second);
         std::thread::scope(|scope| {
             let sweep = scope.spawn(|| registry.sweep(true, far()));
-            while !registry.closed.load(SeqCst) {
+            while !registry.apart.stopping() {
                 std::thread::yield_now();
             }
             std::thread::sleep(Duration::from_millis(50));

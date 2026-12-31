@@ -334,6 +334,40 @@ async fn streamed_jobs_stop_arriving_after_an_error() {
     assert!(feed.await.unwrap() <= started + 2);
 }
 
+/// The order in which jobs begin, one after another, if `first` are there and
+/// `later` arrive.
+async fn begun(first: Waiting<&'static str>, later: &[&'static str]) -> Vec<&'static str> {
+    let (sender, receiver) = tokio::sync::mpsc::channel(8);
+    for job in later {
+        sender.try_send(*job).unwrap();
+    }
+    drop(sender);
+    let one = Concurrency {
+        objects: 1,
+        ready: usize::MAX,
+        requests: None,
+    };
+    let mut order = Vec::new();
+    parallel_stream(receiver, first, one, |job| {
+        order.push(job);
+        std::future::ready(Ok(()))
+    })
+    .await
+    .unwrap();
+    order
+}
+
+#[tokio::test]
+async fn jobs_can_be_spread_over_directories() {
+    let first = vec!["a/1", "a/2", "b/1"];
+    let later = ["b/2", "b/3", "c/1"];
+    let in_order = begun(first.clone().into(), &later).await;
+    assert_eq!(in_order, ["a/1", "a/2", "b/1", "b/2", "b/3", "c/1"]);
+    // The one with the most left is next. All that have arrived count.
+    let spread = begun(Waiting::spread(first, |job| job), &later).await;
+    assert_eq!(spread, ["b/1", "a/1", "b/2", "c/1", "a/2", "b/3"]);
+}
+
 fn asked<T, F>(lookups: impl Iterator<Item = F>) -> impl Stream<Item = Either<Result<T>, F>> {
     stream::iter(lookups.map(Either::Right))
 }

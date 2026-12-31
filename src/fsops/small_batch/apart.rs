@@ -27,11 +27,14 @@ use std::collections::BTreeMap;
 use std::sync::{PoisonError, RwLock, RwLockReadGuard};
 
 /// Fewer files than this are not worth creating and removing a directory.
-const LEAST: usize = 8;
+pub(crate) const LEAST: usize = 8;
 
 /// Two or three runs hardly wait for each other: while one writes its files,
 /// others change the directory.
-const OTHERS: usize = 3;
+pub(crate) const OTHERS: usize = 3;
+
+/// How many files of a run are written at a time.
+pub(crate) const WRITES: usize = PARALLEL_WRITES;
 
 /// How many runs may do so at a time in this process at first, at least if any
 /// may, and at most. Each can have `PARALLEL_WRITES` files open, and some
@@ -217,23 +220,19 @@ static STEPS: RwLock<()> = RwLock::new(());
 /// To be held for a step. Nothing waits for a directory's turn meanwhile,
 /// since whoever has it needs a step to go on. A step may not enter a thread
 /// pool either, where a thread that waits can begin another step.
-pub(super) type Step = (RwLockReadGuard<'static, ()>, Turn);
-
-/// Begin a step. None, without waiting, if the receiver is to stop.
-fn step() -> Option<Step> {
-    let steps = || STEPS.read().unwrap_or_else(PoisonError::into_inner);
-    (!sidecars::stopping()).then(|| (steps(), directory_gate::without_turns()))
-}
+pub(crate) type Step = (RwLockReadGuard<'static, ()>, Turn);
 
 /// A run of changes to one directory, which others count while it goes on.
-pub(super) struct Run {
+pub(crate) struct Run<'a> {
+    runs: &'a sidecars::ApartRuns,
     /// None if it is not on a network filesystem.
     directory: Option<Directory>,
     began: Instant,
 }
 
-impl Run {
-    pub(super) fn begin(root: &Root, first: &RelativePath) -> Self {
+impl<'a> Run<'a> {
+    /// Begin one that stops with `runs`.
+    pub(crate) fn begin(runs: &'a sidecars::ApartRuns, root: &Root, first: &RelativePath) -> Self {
         let parent = first.leaf().ok().filter(|_| root.on_network_file_system());
         let directory = parent.map(|(parent, _)| {
             let RootIdentity { dev, ino } = root.identity();
@@ -245,18 +244,22 @@ impl Run {
             filled.runs += 1;
         }
         Self {
+            runs,
             directory,
             began: Instant::now(),
         }
     }
 
     /// Begin a step of the run, for which it has its turn if it needs one.
-    pub(super) fn step(&self) -> Option<Step> {
-        self.directory.as_ref().and_then(|_| step())
+    /// None, without waiting, if the copy is to stop.
+    pub(crate) fn step(&self) -> Option<Step> {
+        let steps = || STEPS.read().unwrap_or_else(PoisonError::into_inner);
+        (self.directory.is_some() && !self.runs.stopping())
+            .then(|| (steps(), directory_gate::without_turns()))
     }
 
     /// How many runs may stage apart at a time, if this one may.
-    fn most(&self) -> usize {
+    pub(crate) fn most(&self) -> usize {
         let Some(directory) = &self.directory else {
             return 0;
         };
@@ -268,7 +271,7 @@ impl Run {
     }
 
     /// `files` have got their names in the directory.
-    pub(super) fn note(&self, files: usize) {
+    pub(crate) fn note(&self, files: usize) {
         let Some(directory) = &self.directory else {
             return;
         };
@@ -291,7 +294,7 @@ impl Run {
     }
 }
 
-impl Drop for Run {
+impl Drop for Run<'_> {
     fn drop(&mut self) {
         let Some(directory) = self.directory.take() else {
             return;
@@ -314,216 +317,149 @@ thread_local! {
     static CREATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// New files that a run puts in one directory, by their places in the run.
+pub(crate) trait NewFiles: Sync {
+    fn count(&self) -> usize;
+
+    fn path(&self, index: usize) -> &RelativePath;
+
+    /// The permissions to create a file with.
+    fn mode(&self, index: usize) -> u32;
+
+    /// Write a file whole, with all its metadata. Return it to be closed.
+    fn write(&self, index: usize, staged: Staged) -> Result<HeldFile>;
+}
+
+/// A new, empty file in the directory of a run's own.
+pub(crate) struct Staged {
+    pub(crate) file: File,
+    pub(super) created: fs::Metadata,
+    /// The directory's name, and the file's in it.
+    names: [String; 2],
+}
+
+impl Staged {
+    /// Its path, if that of the file it is for is `target`.
+    fn beside(&self, target: &Path) -> PathBuf {
+        let [directory, name] = &self.names;
+        target.with_file_name(directory).join(name)
+    }
+}
+
+/// A handle that keeps a staged file open nowhere (`path_handle`), and its
+/// metadata from its creation. None if it could not be staged.
+type Written = Option<(File, fs::Metadata)>;
+
 /// The directory that a run has for itself.
-struct OwnDirectory {
+pub(crate) struct OwnDirectory<'a> {
     /// Which goes when this is dropped, before `_apart`.
     directory: PrivateDirectory,
-    path: Vec<u8>,
-    label: PathBuf,
-    /// What the names in it end with.
-    suffix: String,
+    /// Its name, which those of the files in it end with.
+    name: String,
     /// Held to create a file in it. The kernel lets only one at a time do so
     /// anyway, but who waits there would keep others from being alone.
     creating: Mutex<()>,
-    _apart: sidecars::Apart<'static>,
+    run: &'a Run<'a>,
+    _apart: sidecars::Apart<'a>,
 }
 
-impl OwnDirectory {
+impl<'a> OwnDirectory<'a> {
+    /// Create one for the new `files` of `run`, if that spares time. `begin`
+    /// counts it among so many at a time.
+    pub(crate) fn create(
+        root: &Root,
+        files: &impl NewFiles,
+        run: &'a Run<'a>,
+        begin: impl FnOnce(usize) -> Option<sidecars::Apart<'a>>,
+    ) -> Option<Self> {
+        let most = run.most();
+        if files.count() < LEAST || most == 0 {
+            return None;
+        }
+        let apart = begin(most)?;
+        let created = if root.stages_apart() {
+            let _step = run.step();
+            Self::beside(root, files.path(0))
+        } else {
+            Err(anyhow!("not on this filesystem"))
+        };
+        match created {
+            Ok(created) => created.map(|(directory, name)| Self {
+                directory,
+                name,
+                creating: Mutex::new(()),
+                run,
+                _apart: apart,
+            }),
+            Err(error) => {
+                give_up(&format!("{error:#}"));
+                None
+            }
+        }
+    }
+
     /// Create one beside `target`, or none where new files inherit an access
     /// list (`Root::create_private_directory`).
-    fn create(target: &RootedTarget, apart: sidecars::Apart<'static>) -> Result<Option<Self>> {
+    fn beside(root: &Root, target: &RelativePath) -> Result<Option<(PrivateDirectory, String)>> {
         let mut random = [0; 10];
         getrandom::fill(&mut random).context("name a temporary directory")?;
         // A partial name without any of a file's (`is_stage_directory_name`).
-        let suffix = format!("{PARTIAL_MARKER}{}", base32(&random));
-        let path = match target.relative.leaf()?.0 {
-            [] => suffix.clone().into_bytes(),
-            parent => [parent, suffix.as_bytes()].join(&b'/'),
+        let name = format!("{PARTIAL_MARKER}{}", base32(&random));
+        let path = match target.leaf()?.0 {
+            [] => name.clone().into_bytes(),
+            parent => [parent, name.as_bytes()].join(&b'/'),
         };
-        let created = (target.root).create_private_directory(&RelativePath::new(&path)?)?;
-        let Some(directory) = created else {
-            return Ok(None);
-        };
+        let created = root.create_private_directory(&RelativePath::new(&path)?)?;
         #[cfg(test)]
-        CREATED.set(CREATED.get() + 1);
-        Ok(Some(Self {
-            directory,
-            path,
-            label: target.label.with_file_name(&suffix),
-            suffix,
-            creating: Mutex::new(()),
-            _apart: apart,
-        }))
+        CREATED.set(CREATED.get() + usize::from(created.is_some()));
+        Ok(created.map(|directory| (directory, name)))
     }
 
-    /// What the `index`th file of a request is called in it.
-    fn name(&self, index: usize) -> String {
-        format!(".{index}{}", self.suffix)
+    /// What the `index`th file of the run is called in it.
+    fn file_name(&self, index: usize) -> String {
+        format!(".{index}{}", self.name)
     }
 
-    /// Create the file for `put`, the `index`th of a request.
-    fn create_file(&self, index: usize, put: &SmallPut) -> Result<(File, fs::Metadata)> {
-        if sidecars::stopping() {
-            bail!("the receiver is stopping");
+    /// Create the `index`th file.
+    fn create_file(&self, index: usize, mode: u32) -> Result<(File, fs::Metadata)> {
+        if self.run.runs.stopping() {
+            bail!("the copy is stopping");
         }
-        let mode = staged_file_mode(&put.meta, put.flags);
         self.directory
-            .create_file(self.name(index).as_bytes(), mode)
+            .create_file(self.file_name(index).as_bytes(), mode)
     }
 
     fn remove_file(&self, index: usize) {
         // Whatever stays keeps the directory from going, which is reported.
-        let _ = self.directory.remove_file(self.name(index).as_bytes());
+        let _ = self.directory.remove_file(self.file_name(index).as_bytes());
     }
-}
 
-/// Let no run stage apart for a while, rather than have each one find out.
-fn give_up(why: &str) {
-    STATE.lock().unwrap().trial.give_up();
-    if crate::output::debug() {
-        crate::output::diagnostic!("syq: staging new files beside their names for now: {why}");
-    }
-}
-
-impl FsOps {
-    /// Put the new files of `run`, which all are for one directory, by way of
-    /// a directory of their own, if that spares time. Return those that are
-    /// still to be put.
-    pub(super) fn put_run_apart(
-        &mut self,
-        puts: &[SmallPut],
-        mut run: Vec<(usize, RootedTarget)>,
-        under_way: &Run,
-        results: &mut [SmallOutcome],
-    ) -> Vec<(usize, RootedTarget)> {
-        let is_new = |put: &SmallPut| {
-            let condition = put.condition;
-            !put.replaces
-                && put.expected_hash.is_none()
-                // Its source would have to be looked up again (`recheck_clones`).
-                && put.clone_of.is_none()
-                && matches!(condition, TargetCondition::Any | TargetCondition::Absent)
-        };
-        let most = under_way.most();
-        let worth_it = run.len() >= LEAST
-            && most > 0
-            && !self.restricted_destination()
-            && run.iter().all(|&(index, _)| is_new(&puts[index]))
-            && self.small_writer_pool().is_some();
-        let Some((_, first)) = run.first().filter(|_| worth_it) else {
-            return run;
-        };
-        let Some(apart) = sidecars::begin_apart(most) else {
-            return run;
-        };
-        let (root, path) = (first.root.clone(), first.relative.clone());
-        let created = if root.stages_apart() {
-            let _step = step();
-            OwnDirectory::create(first, apart)
-        } else {
-            Err(anyhow!("not on this filesystem"))
-        };
-        let own = match created {
-            Ok(Some(own)) => own,
-            Ok(None) => return run,
-            Err(error) => {
-                give_up(&format!("{error:#}"));
-                return run;
-            }
-        };
-        for (_, target) in &run {
-            self.uncache_rooted(&root, &target.relative);
-        }
-        let (this, own) = (&*self, &own);
-        let pool = this.small_writer_pool().expect("it is there");
-        let writing = this
-            .operation
-            .span(crate::transfer_observations::Stage::DestinationWrite);
-        let bytes = AtomicU64::new(0);
-        let stage = |((index, target), created): ((usize, RootedTarget), _)| {
-            let put = &puts[index];
-            let (target, staged) = this.stage_apart(own, index, put, target, created, &bytes);
-            (index, target, staged)
-        };
+    /// Write `files` in it, several at a time.
+    pub(crate) fn write(&self, files: &impl NewFiles, pool: &rayon::ThreadPool) -> Vec<Written> {
+        let stage = |(index, created)| self.stage(files, index, created);
         // Those that are open already first, so that no more than
         // `PARALLEL_WRITES` ever are.
-        let created = this.create_alone(own, puts, &run);
-        let others = run.split_off(created.len());
-        let mut staged = map_writes(Some(pool), run.into_iter().zip(created).collect(), stage);
-        let others = others.into_iter().map(|file| (file, None)).collect();
-        staged.append(&mut map_writes(Some(pool), others, stage));
-        writing.bytes(bytes.into_inner());
-        drop(writing);
-        let mut clock = TurnClock(Some((Instant::now(), Default::default())));
-        let (mut linked, mut left) = (0, Vec::new());
-        pool.in_place_scope(|scope| {
-            // A run that is to stop only cleans up, without waiting.
-            let _turn = (!sidecars::stopping()).then(|| root.mutation_turn(&path).ok());
-            clock.lap(|turns| &mut turns.waited);
-            // As it is now, like for any publication.
-            let siblings = step().and_then(|_step| root.sibling_directory(&path).ok());
-            for (index, target, staged) in staged {
-                let goes_on = step();
-                let siblings = siblings.as_ref().filter(|_| goes_on.is_some());
-                let is_linked = staged.as_ref().zip(siblings).is_some_and(|(staged, to)| {
-                    let (_, leaf) = target.relative.leaf().expect("the name of a file");
-                    own.directory.link(&staged.0, to, leaf).is_ok()
-                });
-                match &staged {
-                    Some((_, created)) if is_linked => {
-                        linked += 1;
-                        // A copy that keeps files links only those it made.
-                        if let Some(owned) = &this.owned {
-                            owned.record(created);
-                        }
-                        results[index] = Ok(known_identity(created, puts[index].flags));
-                    }
-                    _ => left.push((index, target)),
-                }
-                // Others wait for this turn, but nobody for the run's own
-                // directory.
-                if let Some((handle, _)) = staged {
-                    scope.spawn(move |_| {
-                        let _step = step();
-                        // An NFS client keeps a removed file that is in use,
-                        // under another name.
-                        drop(handle);
-                        own.remove_file(index);
-                    });
-                }
-            }
-            clock.lap(|turns| &mut turns.held);
-            under_way.note(linked);
-        });
-        if let Some((_, turns)) = &mut clock.0 {
-            turns.apart = linked > 0;
-        }
-        self.note_turns(clock);
-        if linked == 0 {
-            // Hardly because all names were taken.
-            give_up("no hard link was possible");
-        }
-        left
+        let created = self.create_alone(files);
+        let others = (created.len()..files.count()).map(|index| (index, None));
+        let created = created.into_iter().enumerate().collect();
+        let mut written = map_writes(Some(pool), created, stage);
+        written.append(&mut map_writes(Some(pool), others.collect(), stage));
+        written
     }
 
     /// If this run is to find out how long a change takes on a server that has
-    /// nothing else to do, create its first files in `own` while all others
-    /// pause. They are needed anyway. Return them.
-    fn create_alone(
-        &self,
-        own: &OwnDirectory,
-        puts: &[SmallPut],
-        run: &[(usize, RootedTarget)],
-    ) -> Vec<Option<(File, fs::Metadata)>> {
-        if sidecars::stopping() || !STATE.lock().unwrap().trial.seeks() {
+    /// nothing else to do, create its first files while all others pause. They
+    /// are needed anyway. Return them.
+    fn create_alone(&self, files: &impl NewFiles) -> Vec<Written> {
+        if self.run.runs.stopping() || !STATE.lock().unwrap().trial.seeks() {
             return Vec::new();
         }
         let _alone = STEPS.write().unwrap_or_else(PoisonError::into_inner);
         let mut took = Vec::new();
-        let first = run.iter().take(LEAST);
-        let created = first.map(|&(index, _)| {
+        let first = 0..files.count().min(LEAST);
+        let created = first.map(|index| {
             let began = Instant::now();
-            let created = own.create_file(index, &puts[index]).ok()?;
+            let created = self.create_file(index, files.mode(index)).ok()?;
             took.push(began.elapsed().as_secs_f64());
             Some(created)
         });
@@ -537,55 +473,213 @@ impl FsOps {
         created
     }
 
-    /// Write a new file with all its metadata in `own` and close it, as a
-    /// server may allow only a few open files. It can have been `created`
-    /// already. Return a handle that keeps it open nowhere (`path_handle`),
-    /// and its metadata from its creation.
-    fn stage_apart(
-        &self,
-        own: &OwnDirectory,
-        index: usize,
-        put: &SmallPut,
-        target: RootedTarget,
-        created: Option<(File, fs::Metadata)>,
-        bytes: &AtomicU64,
-    ) -> (RootedTarget, Option<(File, fs::Metadata)>) {
-        let created = created.or_else(|| {
-            let _one = own.creating.lock().unwrap_or_else(PoisonError::into_inner);
-            let _step = step();
-            own.create_file(index, put).ok()
-        });
-        let name = own.name(index);
-        let partial = RelativePath::new(&[&own.path, name.as_bytes()].join(&b'/'));
-        let (Some((file, created)), Ok(partial)) = (created, partial) else {
-            return (target, None);
+    /// Write a new file with all its metadata and close it, as a server may
+    /// allow only a few open files. It can have been `created` already.
+    fn stage(&self, files: &impl NewFiles, index: usize, created: Written) -> Written {
+        let (file, created) = created.or_else(|| {
+            let _one = self.creating.lock().unwrap_or_else(PoisonError::into_inner);
+            let _step = self.run.step();
+            self.create_file(index, files.mode(index)).ok()
+        })?;
+        let _step = self.run.step();
+        let staged = Staged {
+            file,
+            created: created.clone(),
+            names: [self.name.clone(), self.file_name(index)],
         };
-        let _step = step();
+        let handle = files.write(index, staged).ok().and_then(|file| {
+            Root::prepare_link_from(&file);
+            crate::sys::path_handle(&file).ok()
+        });
+        if handle.is_none() {
+            self.remove_file(index);
+        }
+        handle.map(|handle| (handle, created))
+    }
+
+    /// Give the files that were `written` in it their names, and remove it.
+    /// Return which files have got theirs, as they were created, and how long
+    /// they waited for their directory and held it. All others are still to be
+    /// put.
+    pub(crate) fn link(
+        self,
+        root: &Root,
+        files: &impl NewFiles,
+        written: Vec<Written>,
+        pool: &rayon::ThreadPool,
+    ) -> (Vec<Option<fs::Metadata>>, crate::proto::DirectoryTurns) {
+        let (own, run, path) = (&self, self.run, files.path(0));
+        let mut clock = TurnClock(Some((Instant::now(), Default::default())));
+        let mut linked = Vec::with_capacity(written.len());
+        pool.in_place_scope(|scope| {
+            // A run that is to stop only cleans up, without waiting.
+            let _turn = (!run.runs.stopping()).then(|| root.mutation_turn(path).ok());
+            clock.lap(|turns| &mut turns.waited);
+            // As it is now, like for any publication.
+            let siblings = run
+                .step()
+                .and_then(|_step| root.sibling_directory(path).ok());
+            for (index, written) in written.into_iter().enumerate() {
+                let goes_on = run.step();
+                let siblings = siblings.as_ref().filter(|_| goes_on.is_some());
+                let is_linked = written.as_ref().zip(siblings).is_some_and(|(file, to)| {
+                    let (_, leaf) = files.path(index).leaf().expect("the name of a file");
+                    own.directory.link(&file.0, to, leaf).is_ok()
+                });
+                let created = written.as_ref().filter(|_| is_linked);
+                linked.push(created.map(|(_, created)| created.clone()));
+                // Others wait for this turn, but nobody for the run's own
+                // directory.
+                if let Some((handle, _)) = written {
+                    scope.spawn(move |_| {
+                        let _step = own.run.step();
+                        // An NFS client keeps a removed file that is in use,
+                        // under another name.
+                        drop(handle);
+                        own.remove_file(index);
+                    });
+                }
+            }
+            clock.lap(|turns| &mut turns.held);
+            run.note(linked.iter().flatten().count());
+        });
+        let mut turns = clock.turns().unwrap_or_default();
+        turns.apart = linked.iter().any(Option::is_some);
+        if !turns.apart {
+            // Hardly because all names were taken.
+            give_up("no hard link was possible");
+        }
+        (linked, turns)
+    }
+}
+
+/// Whether runs may stage apart, as far as is known.
+pub(crate) fn may_be_worth_it() -> bool {
+    STATE.lock().unwrap().trial.most > 0
+}
+
+/// Forget what other copies showed.
+#[cfg(test)]
+pub(crate) fn start_over_for_test() {
+    *STATE.lock().unwrap() = State::new();
+}
+
+#[cfg(test)]
+pub(crate) fn give_up_for_test() {
+    give_up("a test asks for it");
+}
+
+/// Let no run stage apart for a while, rather than have each one find out.
+fn give_up(why: &str) {
+    STATE.lock().unwrap().trial.give_up();
+    if crate::output::debug() {
+        crate::output::diagnostic!("syq: staging new files beside their names for now: {why}");
+    }
+}
+
+/// The files of a run of small puts.
+struct SmallPuts<'a> {
+    ops: &'a FsOps,
+    puts: &'a [SmallPut],
+    run: &'a [(usize, RootedTarget)],
+    bytes: AtomicU64,
+}
+
+impl NewFiles for SmallPuts<'_> {
+    fn count(&self) -> usize {
+        self.run.len()
+    }
+
+    fn path(&self, index: usize) -> &RelativePath {
+        &self.run[index].1.relative
+    }
+
+    fn mode(&self, index: usize) -> u32 {
+        let put = &self.puts[self.run[index].0];
+        staged_file_mode(&put.meta, put.flags)
+    }
+
+    fn write(&self, index: usize, staged: Staged) -> Result<HeldFile> {
+        let (index, target) = &self.run[index];
+        let partial = staged.beside(&target.relative.to_path_buf());
         let stage = SmallStage {
-            target,
-            partial,
-            label: own.label.join(name),
-            file: file.into(),
+            target: target.clone(),
+            partial: RelativePath::new(partial.as_os_str().as_bytes())?,
+            label: staged.beside(&target.label),
+            file: staged.file.into(),
             cloned: false,
-            created,
+            created: staged.created,
             replaced: None,
         };
-        let written = self.write_small_stage(put, None, &stage, Some(bytes));
-        let handle = written.ok().and_then(|()| {
-            crate::rooted::Root::prepare_link_from(&stage.file);
-            crate::sys::path_handle(&stage.file).ok()
-        });
-        let SmallStage {
-            target,
-            file,
-            created,
-            ..
-        } = stage;
-        drop(file);
-        if handle.is_none() {
-            own.remove_file(index);
+        let put = &self.puts[*index];
+        self.ops
+            .write_small_stage(put, None, &stage, Some(&self.bytes))?;
+        Ok(stage.file)
+    }
+}
+
+impl FsOps {
+    /// Put the new files of `run`, which all are for one directory, by way of
+    /// a directory of their own, if that spares time. Return those that are
+    /// still to be put.
+    pub(super) fn put_run_apart(
+        &mut self,
+        puts: &[SmallPut],
+        run: Vec<(usize, RootedTarget)>,
+        under_way: &Run,
+        results: &mut [SmallOutcome],
+    ) -> Vec<(usize, RootedTarget)> {
+        let is_new = |put: &SmallPut| {
+            let condition = put.condition;
+            !put.replaces
+                && put.expected_hash.is_none()
+                // Its source would have to be looked up again (`recheck_clones`).
+                && put.clone_of.is_none()
+                && matches!(condition, TargetCondition::Any | TargetCondition::Absent)
+        };
+        let may = under_way.most() > 0
+            && !self.restricted_destination()
+            && run.iter().all(|&(index, _)| is_new(&puts[index]))
+            && self.small_writer_pool().is_some();
+        let Some((_, first)) = run.first().filter(|_| may) else {
+            return run;
+        };
+        let root = first.root.clone();
+        for (_, target) in &run {
+            self.uncache_rooted(&root, &target.relative);
         }
-        (target, handle.map(|handle| (handle, created)))
+        let files = SmallPuts {
+            ops: self,
+            puts,
+            run: &run,
+            bytes: AtomicU64::new(0),
+        };
+        let begin = |most| sidecars::begin_apart(most);
+        let Some(own) = OwnDirectory::create(&root, &files, under_way, begin) else {
+            return run;
+        };
+        let pool = self.small_writer_pool().expect("it is there");
+        let writing = self
+            .operation
+            .span(crate::transfer_observations::Stage::DestinationWrite);
+        let written = own.write(&files, pool);
+        writing.bytes(files.bytes.load(Ordering::Relaxed));
+        drop(writing);
+        let (linked, turns) = own.link(&root, &files, written, pool);
+        self.note_turns(Some(turns));
+        let mut left = Vec::new();
+        for ((index, target), linked) in run.into_iter().zip(linked) {
+            let Some(created) = linked else {
+                left.push((index, target));
+                continue;
+            };
+            // A copy that keeps files links only those it made.
+            if let Some(owned) = &self.owned {
+                owned.record(&created);
+            }
+            results[index] = Ok(known_identity(&created, puts[index].flags));
+        }
+        left
     }
 }
 
@@ -634,10 +728,12 @@ mod tests {
     }
 
     /// So many other runs are under way in `many`.
-    fn others(root: &Root, count: usize) -> Vec<Run> {
+    fn others(root: &Root, count: usize) -> Vec<Run<'static>> {
         CREATED.set(0);
         let name = RelativePath::new(b"many/name").unwrap();
-        (0..count).map(|_| Run::begin(root, &name)).collect()
+        (0..count)
+            .map(|_| Run::begin(sidecars::apart_runs(), root, &name))
+            .collect()
     }
 
     /// The names of the files in `many`, each with its own path in it, and how
@@ -850,9 +946,9 @@ mod tests {
         let done = std::sync::atomic::AtomicBool::new(false);
         let (begun, begins) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
-            let done = &done;
+            let (done, other) = (&done, &others[0]);
             scope.spawn(move || {
-                let _step = step();
+                let _step = other.step();
                 begun.send(()).unwrap();
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 done.store(true, Ordering::SeqCst);
@@ -910,7 +1006,8 @@ mod tests {
                 });
             }
             taken.wait();
-            let _step = step();
+            let others = others(&root, 1);
+            let _step = others[0].step();
             drop(turn());
             done.wait();
         });

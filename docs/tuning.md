@@ -52,16 +52,16 @@ Syq adds workers while that makes a copy clearly faster. When it copies
 small files from slow storage, such as a network mount, to a disk of
 the same machine, it can reach 256 workers within a second or two.
 
-On a network mount, changes to one directory happen one after another. On
-Linux, a copy within one machine therefore spreads its workers over the
-directories when it writes small files there, unless it writes them in
-place. On NFS and FUSE mounts such as SSHFS, workers that add many new files
-to the same directory put their temporary files in hidden directories of
-their own there, and remove those again. That is often much faster. If files
-arrive too slowly that way, for example because the server has too much to do,
-syq does it less, or not at all for a while. Thousands of files in a single
-directory still take much longer than the same files in several, and more
-workers help little.
+On a network mount, changes to one directory happen one after another. A
+download from object storage therefore fills several directories at a time.
+On Linux, so does a copy within one machine when it writes small files
+there, unless it writes them in place. On NFS and FUSE mounts such as SSHFS,
+both put the temporary files of many new small files for the same directory
+in hidden directories of their own there, and remove those again. That is
+often much faster. If files arrive too slowly that way, for example because
+the server has too much to do, syq does it less, or not at all for a while.
+Thousands of files in a single directory still take much longer than the
+same files in several, and more workers help little.
 
 To limit workers while keeping automatic adjustments for
 [low memory](resource-limits.md#when-resources-are-scarce) and slow

@@ -7,6 +7,7 @@ mod directory_permissions;
 mod discovery;
 mod early_start;
 mod fast;
+mod new_files;
 mod one_bucket;
 mod pruning;
 mod recall;
@@ -20,7 +21,7 @@ mod upload_hashes;
 
 use super::seen::Seen;
 use super::{
-    admission::parallel,
+    admission::{parallel, Waiting},
     checksum::{Algorithm, ComparisonAlgorithm, ComparisonDigest},
     client::{self, Metadata, Object, ObjectKind},
     file_body::SentSum,
@@ -56,7 +57,7 @@ use futures_util::{
 use serde::{Deserialize, Serialize};
 use std::sync::{OnceLock, RwLock};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs::File,
     os::unix::fs::{FileExt, MetadataExt},
     pin::pin,
@@ -328,6 +329,8 @@ pub(super) struct Engine {
     content_md5: std::sync::atomic::AtomicBool,
     /// What new downloaded files' directories let them have.
     file_permissions: std::sync::Mutex<local::CreationPermissions>,
+    /// New small files on a network filesystem.
+    gathering: Arc<new_files::Gathering>,
     outage: Arc<super::outage::Outage>,
     /// For a copy between two prefixes, the source service, with its own
     /// client, request limit and outage stop.
@@ -784,6 +787,7 @@ impl Engine {
             comparison_buffers: Default::default(),
             content_md5: content_md5.into(),
             file_permissions: Default::default(),
+            gathering: Default::default(),
             copy_tagging_unsupported: Default::default(),
             source_version: Arc::new(source_version),
             outage,
@@ -845,6 +849,7 @@ impl Engine {
         self.cancelled.store(true, Relaxed);
         self.cancel_wake.notify_waiters();
         self.uploads.cancel();
+        self.gathering.runs.stop();
     }
     fn check_cancelled(&self) -> Result<()> {
         anyhow::ensure!(!self.cancelled.load(Relaxed), "S3 copy cancelled");
@@ -1263,7 +1268,14 @@ impl Engine {
                 let paths = plan.iter().filter(|_| moves);
                 let paths = paths.map(|job| (job.path.as_bytes(), job.kind == ObjectKind::Dir));
                 let alike = lookalikes::among(paths);
-                let mut timed = |job| (job, service_times.next().flatten());
+                let timed = |job| (job, service_times.next().flatten());
+                // Files for one directory of a network filesystem wait for each
+                // other, so go on with others meanwhile.
+                let spreads = destination.root.on_network_file_system();
+                let queue = |jobs: Vec<Planned>| match spreads {
+                    true => Waiting::spread(jobs, |(job, _)| &job.path),
+                    false => jobs.into(),
+                };
                 let mut end_if_failed = |result: Result<()>| {
                     if result.is_err() && !self.cancelled.load(Relaxed) {
                         // The rest cannot be copied, which ends the copy. The
@@ -1278,19 +1290,24 @@ impl Engine {
                     let signing =
                         async { end_if_failed(self.authorize_downloads(plan, ready).await) };
                     let copy = |job| copy((job, None));
-                    let copying =
-                        super::admission::parallel_stream(signed, Vec::new(), workers, copy);
+                    let none = match spreads {
+                        true => Waiting::spread(Vec::new(), |job: &Download| &job.path),
+                        false => Vec::new().into(),
+                    };
+                    let copying = super::admission::parallel_stream(signed, none, workers, copy);
                     let (signing, copying) = tokio::join!(signing, copying);
                     signing.and(copying)?;
                 } else if let Some(arriving) = arriving.filter(|_| !whole) {
                     let planning = async { end_if_failed(self.plan_rest(planning).await) };
-                    let first = plan.into_iter().map(timed).collect();
+                    let first = queue(plan.into_iter().map(timed).collect());
                     let copying =
                         super::admission::parallel_stream(arriving.jobs, first, workers, copy);
                     let (planning, copying) = tokio::join!(planning, copying);
                     early_start::ended(planning, copying)?;
                 } else {
-                    parallel(plan, workers, |job| copy(timed(job))).await?;
+                    let plan = queue(plan.into_iter().map(timed).collect());
+                    let (_, nothing) = tokio::sync::mpsc::channel(1);
+                    super::admission::parallel_stream(nothing, plan, workers, copy).await?;
                 }
                 finishes = true;
                 self.progress.finish_transfer();
@@ -5244,44 +5261,19 @@ impl Engine {
                 expected.verify(&hasher.finalize())?;
             }
             self.check_cancelled()?;
-            let engine = self.clone();
-            let root = root.clone();
-            let path = path.clone();
-            let metadata = metadata.clone();
             let size = object.size;
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                engine.check_cancelled()?;
-                let file = root.create_file(&partial, 0o600)?;
-                let m = file.metadata()?;
-                let identity = (m.dev(), m.ino());
-                let cleanup = PartialCleanup::new(&root, partial.clone(), identity);
-                if engine.args.sparse {
-                    file.set_len(size)?;
-                    crate::sparse::write_at(&file, &chunks.concat(), 0, false)?;
-                } else {
-                    super::writer::write_chunks(&file, &chunks)?;
-                }
-                crate::fsops::check_destination_writes(&file, &path_buf)?;
-                local::apply_file_metadata(
-                    &file,
-                    &metadata,
-                    &engine.args,
-                    replaced,
-                    explicit,
-                    || {
-                        local::CreationPermissions::shared_for_file(
-                            &engine.file_permissions,
-                            &root,
-                            &path,
-                        )
-                    },
-                )?;
-                engine.check_cancelled()?;
-                engine.publish_download(&root, &partial, &path, identity, replaces)?;
-                cleanup.disarm();
-                Ok(())
-            })
-            .await??;
+            let file = new_files::NewFile {
+                engine: self.clone(),
+                root: root.clone(),
+                path: path.clone(),
+                is_new: replaced.is_none() && replaces.is_none(),
+                chunks,
+                size,
+                metadata: metadata.clone(),
+                replaced,
+                explicit,
+            };
+            file.place(partial, replaces).await?;
             return Ok(Some(size));
         }
         let SingleBody::Request(initial, initial_slot) = body else {
@@ -6516,6 +6508,7 @@ mod tests {
             comparison_buffers: Default::default(),
             content_md5: Default::default(),
             file_permissions: Default::default(),
+            gathering: Default::default(),
             copy_tagging_unsupported: Default::default(),
             source_version: Arc::new(source_version),
             outage,

@@ -13,7 +13,9 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 mod paths;
+mod spreading;
 pub use paths::{JobPathSpellings, JobPaths, JobRoots};
+pub(crate) use spreading::Spreading;
 
 pub(crate) use syq_tune::TuningWork;
 
@@ -1104,6 +1106,21 @@ impl Spread {
     /// With so many workers for a directory, the receiver can stage the files
     /// of new requests apart (`fsops::small_batch`).
     const APART: usize = 4;
+
+    /// Any number of workers may enter a directory, with files of any size.
+    fn without_limit() -> Self {
+        Self {
+            batched: u64::MAX,
+            inside: HashMap::new(),
+            entries: 0,
+            busy: Duration::ZERO,
+            held: Duration::ZERO,
+            files: 0.0,
+            planning: false,
+            most: usize::MAX,
+            batch: None,
+        }
+    }
 
     fn workers_in(&self, directory: usize) -> usize {
         let inside = self.inside.values();

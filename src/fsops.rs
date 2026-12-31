@@ -229,7 +229,9 @@ mod paths;
 mod receiver_mode;
 mod sidecars;
 mod small_batch;
-pub(crate) use small_batch::{reproduces_basis, PARALLEL_WRITES};
+#[cfg(target_os = "linux")]
+pub(crate) use small_batch::small_writers;
+pub(crate) use small_batch::{apart, reproduces_basis, PARALLEL_WRITES};
 mod source_selection;
 mod stages;
 mod stop;
@@ -258,7 +260,7 @@ pub(crate) use receiver_mode::warm_unmapped_ids;
 pub(crate) use receiver_mode::{with_kept_set_id, Replaced};
 use sidecars::Sidecar;
 pub(crate) use sidecars::{
-    forget as forget_sidecar, sweep as sweep_sidecars, track as track_sidecars, Swept,
+    forget as forget_sidecar, sweep as sweep_sidecars, track as track_sidecars, ApartRuns, Swept,
     RESUMABLE_PARTIAL_MIN,
 };
 #[cfg(all(test, target_os = "linux"))]
