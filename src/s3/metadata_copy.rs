@@ -537,8 +537,9 @@ async fn copy_object(
         .send()
         .await
         .map_err(|error| {
-            let status = error.raw_response().map(|r| r.status().as_u16());
-            if by_version && status == Some(404) {
+            use aws_sdk_s3::error::ProvideErrorMetadata as _;
+            let code = error.as_service_error().and_then(|error| error.code());
+            if by_version && code == Some("NoSuchKey") {
                 return client::source_changed("S3 server-side copy");
             }
             copy_error(error, source_only)
