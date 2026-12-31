@@ -1849,6 +1849,8 @@ struct Given<'a, 'b> {
     /// How many are directly under the prefix, and whether `keys` leaves any out.
     direct: usize,
     forgotten: bool,
+    /// Whether the listing divides even a prefix with many of them.
+    divides: bool,
 }
 impl Given<'_, '_> {
     /// Give `entry` to `each` if the listing `offers` it, or return it. What was
@@ -1876,7 +1878,7 @@ impl Given<'_, '_> {
         // listed by directory, now or later. So it will not start over, and
         // where these are is of no use.
         self.direct += usize::from(!entry.key[prefix.len()..].contains('/'));
-        self.forgotten |= self.direct > super::listing::engine::split::PAGE;
+        self.forgotten |= !self.divides && self.direct > super::listing::engine::split::PAGE;
         if self.forgotten {
             self.keys = Vec::new();
         } else {
@@ -2076,9 +2078,9 @@ pub(super) async fn list_limited(
         bucket: bucket.into(),
         divides: listing::lists_in_byte_order(endpoint, bucket),
     };
-    // A listing in parts, and any of a directory bucket, can reach what is in a
-    // directory before its marker.
-    let each = each.filter(|_| !inner.divides && !inner.slash_only());
+    // A listing of a directory bucket can reach what is in a directory before its
+    // marker.
+    let each = each.filter(|_| !inner.slash_only());
     let overlap_pages = overlap_pages
         && concurrency > 1
         && !inner.divides
@@ -2113,6 +2115,7 @@ pub(super) async fn list_limited(
         before: Vec::new(),
         direct: 0,
         forgotten: false,
+        divides: inner.divides,
     };
     let subtree = |key: &str, directory: bool| match exclusion(
         matcher,
@@ -2821,6 +2824,7 @@ mod tests {
             before: Vec::new(),
             direct: 0,
             forgotten: false,
+            divides: false,
         };
         let offer = |given: &mut Given, key: &str, offers| {
             let entry = Entry {

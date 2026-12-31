@@ -17,6 +17,8 @@ struct Memory {
     peak: Cell<usize>,
     /// Milliseconds a page of keys takes; a page of children takes one.
     key_delay: Cell<u64>,
+    /// Unless this is 0, pages take from one to thirty instead, at random.
+    random: Cell<u64>,
     /// Whether the store is taken to list in byte order (`Store::divides`).
     divides: Cell<bool>,
     /// Make Tigris's mistake: after a page of children that ends with the
@@ -32,6 +34,7 @@ impl Memory {
             active: Cell::new(0),
             peak: Cell::new(0),
             key_delay: Cell::new(1),
+            random: Cell::new(0),
             divides: Cell::new(true),
             skips: Cell::new(false),
         }
@@ -77,7 +80,11 @@ impl Store for Memory {
         self.active.set(self.active.get() + 1);
         let active = Active(&self.active);
         self.peak.set(self.peak.get().max(self.active.get()));
-        let delay = if delimiter { 1 } else { self.key_delay.get() };
+        let delay = match (random(&self.random), delimiter) {
+            (Some(random), _) => 1 + random % 30,
+            (None, true) => 1,
+            (None, false) => self.key_delay.get(),
+        };
         tokio::time::sleep(Duration::from_millis(delay)).await;
         drop(active);
         // A token names its query and where the next page starts: after a
@@ -138,6 +145,16 @@ impl Store for Memory {
         }
         Ok(page)
     }
+}
+
+/// The next of a sequence of random numbers, unless its `state` is 0.
+fn random(state: &Cell<u64>) -> Option<u64> {
+    let mut next = state.get();
+    next ^= next << 13;
+    next ^= next >> 7;
+    next ^= next << 17;
+    state.set(next);
+    (next != 0).then_some(next)
 }
 
 /// List everything under `prefix`, checking the keys against the store.
@@ -1519,4 +1536,55 @@ async fn an_empty_page_settles_nothing_about_a_skipped_key() {
         assert_eq!(keys.len(), 1001);
         assert_eq!(keys.iter().filter(|key| *key == "edge/p0").count(), 1);
     }
+}
+
+/// A copy begins while the listing goes on, and a directory's marker can make it
+/// private. So whichever page comes first, each marker is reported before anything that
+/// is in its directory.
+#[tokio::test(start_paused = true)]
+async fn markers_come_before_what_is_in_their_directories() {
+    let mut divided = 0;
+    for seed in 1..=60 {
+        let numbers = Cell::new(0x9e37_79b9_7f4a_7c15 ^ seed);
+        let number = |below: u64| random(&numbers).unwrap() % below;
+        let mut keys = Vec::new();
+        let mut directories = vec!["d/".to_owned()];
+        for _ in 0..5 + number(40) {
+            // Some names begin like others, and some directories hold no more than others.
+            let parent = &directories[number(directories.len() as u64) as usize];
+            let name = ["a", "b", "ba", "bb", "c-", "c0"][number(6) as usize];
+            directories.push(format!("{parent}{name}{}/", number(12)));
+        }
+        directories.sort();
+        directories.dedup();
+        for directory in &directories {
+            if number(4) > 0 {
+                keys.push(directory.clone());
+            }
+            let files = [0, 3, 300, 2500][number(4) as usize];
+            keys.extend((0..files).map(|file| format!("{directory}{file:04}")));
+        }
+        let store = Memory::new(keys);
+        store.random.set(number(u64::MAX - 1) + 1);
+        let mut reported = BTreeSet::new();
+        let concurrency = 2 + number(60) as usize;
+        engine::enumerate_prefix(&store, "d/", concurrency, None, |entry| {
+            for (slash, _) in entry.key.match_indices('/') {
+                let marker = &entry.key[..=slash];
+                let early = store.keys.contains(marker) && !reported.contains(marker);
+                assert!(
+                    !early || marker == entry.key,
+                    "{} before {marker}, seed {seed}",
+                    entry.key
+                );
+            }
+            reported.insert(entry.key);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(reported == store.keys, "seed {seed}");
+        divided += usize::from(store.listings().0.len() > 1);
+    }
+    assert!(divided > 30, "{divided} listings in parts");
 }
