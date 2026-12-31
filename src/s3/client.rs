@@ -309,6 +309,10 @@ impl Intercept for ControlLatency {
             if let Some(date) = response.headers().get("date") {
                 self.samples.observe_date(date);
             }
+            let mut names = response.headers().iter().map(|(name, _)| name);
+            if names.any(|name| name.starts_with("x-goog-")) {
+                self.samples.observe_google();
+            }
         }
         if let Some(ControlStart(start)) = cfg.load::<ControlStart>() {
             if (200..300).contains(&status) || status == 404 {

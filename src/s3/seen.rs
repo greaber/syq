@@ -138,7 +138,7 @@ struct Record {
     /// The last day a copy used this.
     day: u16,
     /// How much earlier an upload's Last-Modified time can be. 0 for an
-    /// object that was read.
+    /// object that was read, if a listing would show that its metadata changed.
     span: u8,
     kind: ObjectKind,
     /// Whether the object has metadata stored by syq.
@@ -834,6 +834,13 @@ impl Seen {
         });
         if !same {
             self.learned.lock().unwrap().push(record);
+        }
+    }
+    /// Have a copy that needs the metadata of what this one learned ask again: no
+    /// listing of this service shows that only the metadata changed.
+    pub fn doubt_metadata(&self) {
+        for record in self.learned.lock().unwrap().iter_mut() {
+            record.span = record.span.max(1);
         }
     }
     /// Save what this copy learned. A failure costs only the next copy's time.

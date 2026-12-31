@@ -356,7 +356,8 @@ with one HEAD request for the bucket itself.
   with `--auth-from`, `--compare hash`, `--integrity-checking`, `--copy-if`,
   `--only-existing` or any `--if-exists` other than `update`, and `syq mv`,
   look at each object. So does the first repeat after an upload with
-  `--copy-metadata`.
+  `--copy-metadata`, and on Google Cloud Storage each copy with that option:
+  if only an object's metadata changes there, listings don't show it.
 
   To save time over long distances, a repeated copy of a directory with 500
   objects or more asks for its directories' listings at the same time. It
@@ -414,10 +415,10 @@ A selected attribute absent on the source is cleared at the destination, and
 selecting `user-metadata` or `tags` also removes destination-only keys.
 
 Updating anything but tags rewrites the object within S3: it gets a new
-Last-Modified time, and a new version in a versioned bucket. It keeps its
-storage class and encryption settings unless `--s3-header` or
-`--s3-write-header` overrides them, but loses its ACLs, Object Lock settings,
-and custom KMS encryption contexts.
+Last-Modified time, except on Google Cloud Storage, and a new version in a
+versioned bucket. It keeps its storage class and encryption settings unless
+`--s3-header` or `--s3-write-header` overrides them, but loses its ACLs, Object
+Lock settings, and custom KMS encryption contexts.
 
 New uploads and bucket copies use the provider's storage and encryption
 defaults unless overridden with `--s3-write-header` or, for bucket copies,

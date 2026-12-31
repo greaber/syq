@@ -72,6 +72,9 @@ struct State {
     /// Refuse to list a narrower prefix than this, but not to name what is
     /// directly in it.
     only: Mutex<Option<&'static str>>,
+    /// As Google Cloud Storage does, keep an object's time when only its metadata
+    /// is replaced.
+    google: AtomicBool,
 }
 
 /// Told what is requested, as in the log, and for a later page how many keys come
@@ -332,7 +335,10 @@ fn respond(
             let source = decoded(copied.unwrap());
             let source = source.trim_start_matches('/').strip_prefix("bucket/");
             let mut object = objects[source.unwrap()].clone();
-            object.modified = now;
+            let google = state.google.load(Ordering::Relaxed);
+            if !google || source != Some(&key) {
+                object.modified = now;
+            }
             object.parts = false;
             if headers
                 .get("x-amz-metadata-directive")
@@ -375,6 +381,9 @@ fn respond(
             if let Some(range) = &range {
                 let shown = format!("bytes {}-{}/{size}", range.start, range.end - 1);
                 fields.push(("Content-Range".into(), shown));
+            }
+            if state.google.load(Ordering::Relaxed) {
+                fields.push(("x-goog-metageneration".into(), "1".into()));
             }
             for (name, value) in &object.metadata {
                 fields.push((format!("x-amz-meta-{name}"), value.clone()));
@@ -427,6 +436,7 @@ impl Store {
             held: Mutex::default(),
             refused: AtomicUsize::new(usize::MAX),
             only: Mutex::default(),
+            google: AtomicBool::new(false),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let address = format!("http://{}", listener.local_addr().unwrap());
@@ -629,6 +639,40 @@ fn replace_two(store: &Store) {
         object.metadata.insert("syq-mtime".into(), "6".into());
         object.metadata.remove("syq-blake3");
     });
+}
+
+/// On Google Cloud Storage, an object whose metadata is replaced keeps its time,
+/// so a listing cannot show that to another machine. The contents still need no
+/// requests.
+#[test]
+fn new_metadata_that_no_listing_shows_is_asked_about() {
+    for google in [false, true] {
+        let store = uploaded(40);
+        store.state.google.store(google, Ordering::Relaxed);
+        // How many files a download asks about.
+        let asks = |options: &[&str]| {
+            store.cp(&[&DOWNLOAD[..], options].concat());
+            let log = store.state.log.lock().unwrap();
+            let files = log.iter().filter(|r| r.starts_with("HEAD backup/tree/"));
+            files.count()
+        };
+        store.wait(60);
+        asks(&TIMES);
+        for _ in 0..2 {
+            assert_eq!(asks(&TIMES), if google { 40 } else { 0 });
+            assert_eq!(asks(&[]), 0);
+        }
+        for i in 0..40 {
+            set_time(&store.path(&format!("tree/{i:05}")), START + 7);
+        }
+        assert_eq!(asked(&store.upload(&TIMES), "COPY"), 40);
+        store.wait(60);
+        asks(&TIMES);
+        for i in 0..40 {
+            let found = time(&store.path(&format!("out/{i:05}")));
+            assert_eq!(found, START + 7, "{google}");
+        }
+    }
 }
 
 /// A download from a distant service starts with many requests. Each needs a
