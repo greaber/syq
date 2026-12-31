@@ -839,6 +839,7 @@ mod tests {
             let send = |name: String| {
                 let channel = channel.clone();
                 async move {
+                    let preview = continuations::previewing();
                     let request = http::Request::get(format!(
                         "https://example.test/?list-type=2&continuation-token={name}"
                     ))
@@ -853,6 +854,9 @@ mod tests {
                             ..Page::default()
                         })
                     } else {
+                        // The server can't see a request queued behind its
+                        // stream limit. Check when this attempt began too.
+                        assert_eq!(preview, early, "delay {lag_ms}, streams {streams}");
                         assert!(data.is_empty());
                         Ok(Page {
                             complete: true,
