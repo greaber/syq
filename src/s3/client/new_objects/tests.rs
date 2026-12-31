@@ -28,6 +28,8 @@ impl HttpConnector for Service {
         assert!(request.headers().get("authorization").is_some());
         let uri = request.uri().split('?').next().unwrap().to_owned();
         let method = request.method().to_owned();
+        // As the client does that observes outages.
+        tuning::sends(&method);
         let looks = method == "HEAD";
         self.requests.lock().unwrap().push((method, uri));
         let status = match self.head {
