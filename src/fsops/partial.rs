@@ -623,7 +623,8 @@ impl FsOps {
             // holds while the file is as it was then, which the metadata
             // just read through the descriptor to write shows. Anything else
             // is checked again before a byte is written.
-            checked = compared.update_check.and_then(|check| check.still(&opened));
+            checked =
+                (compared.update_check.as_ref()).and_then(|check| check.still(&opened, update));
         }
         let refused = match checked {
             Some(refused) => refused,
@@ -1325,7 +1326,7 @@ impl FsOps {
                 update.flags,
                 || self.inherited_acl(&target),
             )?;
-            update_check = Some(UpdateCheck::new(refused, &current));
+            update_check = Some(UpdateCheck::new(refused, &current, update));
         }
         #[cfg(debug_assertions)]
         record_test_event(
@@ -1333,6 +1334,7 @@ impl FsOps {
             format_args!("hash {off} {len}"),
         )?;
         let hashes = self.hash_file_blocks(&file, off, block, len)?;
+        let refused = update_check.as_ref().and_then(|check| check.refused);
         self.held_basis = Some(HeldBasis {
             location,
             label,
@@ -1358,13 +1360,7 @@ impl FsOps {
             .file
             .metadata()?
             .len();
-        Ok((
-            hashes,
-            held_len,
-            update_check
-                .and_then(|check| check.refused)
-                .map(|(reason, _)| reason),
-        ))
+        Ok((hashes, held_len, refused.map(|(reason, _)| reason)))
     }
 
     /// What a new file at `target` gets of its directory's ACL, read once

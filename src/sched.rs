@@ -489,6 +489,8 @@ pub struct Jobs {
     /// One bit for each job a worker has asked the destination to prepare
     /// (`first_preparation`).
     prepared: Vec<u64>,
+    /// One bit for each job whose first attempt prepared nothing (`only_compared`).
+    only_compared: Vec<u64>,
     /// One bit for each job whose first preparation found partials earlier
     /// copies left for it (`found_earlier_partials`).
     earlier_partials: Vec<u64>,
@@ -611,6 +613,20 @@ impl Jobs {
     /// earlier one made.
     pub fn first_preparation(&mut self, idx: usize) -> bool {
         mark(&mut self.prepared, idx)
+    }
+
+    /// The first attempt at job `idx` ends with its comparison, if it has prepared
+    /// nothing before.
+    pub fn only_compared(&mut self, idx: usize) {
+        if !is_marked(&self.prepared, idx) {
+            mark(&mut self.only_compared, idx);
+        }
+    }
+
+    /// Whether an attempt at job `idx` before this one can have left something at
+    /// the destination.
+    pub fn may_have_written(&self, idx: usize, attempt: u32) -> bool {
+        attempt > u32::from(is_marked(&self.only_compared, idx))
     }
 
     /// Record that job `idx`'s first preparation found partials earlier

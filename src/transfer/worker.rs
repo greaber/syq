@@ -25,12 +25,12 @@ pub(super) enum SmallPutResult {
 
 type SmallPutOutcome = Result<SmallPutResult>;
 
-/// The source of a file could not be hashed to its end, and a recheck found a regular
-/// file of another size. That size must replace the scanned one before staging.
+/// The source of a file could not be hashed to its end, and a recheck found that it has
+/// changed. What is there now must replace what the scan found before staging.
 #[derive(Debug)]
-struct SourceResized(Entry);
+struct ComparedSourceChanged(Entry);
 
-impl std::fmt::Display for SourceResized {
+impl std::fmt::Display for ComparedSourceChanged {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("source changed during transfer")
     }
@@ -3066,9 +3066,12 @@ impl Worker {
     /// A source retry or a switch to replacement absorbs the error.
     /// A lost transport still has to be reported to the worker.
     fn end_failed_probe(&self, idx: usize, error: &anyhow::Error) -> bool {
-        if let Some(SourceResized(now)) = error.downcast_ref() {
+        if let Some(ComparedSourceChanged(now)) = error.downcast_ref() {
             let job = self.job(idx);
             if job.attempt + 1 < MAX_ATTEMPTS {
+                if job.attempt == 0 {
+                    self.sched.jobs.lock().unwrap().only_compared(idx);
+                }
                 self.refresh_unpublished(idx, &job, now.clone());
                 self.sched.requeue_probed(idx);
                 return true;
@@ -3375,12 +3378,16 @@ impl Worker {
         );
         // Workers can split one file into ranges or work on separate files.
         // Read the planned count before the RPC so no lock spans the copy.
-        let allow_sequential_local_fallback = self.sched.jobs.lock().unwrap().multiple_files();
+        let (allow_sequential_local_fallback, replace_partial) = {
+            let jobs = self.sched.jobs.lock().unwrap();
+            let replaces = jobs.may_have_written(idx, job.attempt);
+            (jobs.multiple_files(), replaces)
+        };
         let mut credited = 0;
         let resp = self.dst.copy_local(
             Request::CopyLocal {
                 source: job.source(),
-                replace_partial: job.attempt > 0,
+                replace_partial,
                 dst: job.dst(),
                 inplace,
                 allow_sequential_nfs_fallback: self.opts.allow_sequential_nfs_fallback,
@@ -3435,7 +3442,8 @@ impl Worker {
         }
         {
             let mut jobs = self.sched.jobs.lock().unwrap();
-            if !jobs.first_preparation(idx) || job.attempt > 0 || !found {
+            let repeated = jobs.may_have_written(idx, job.attempt);
+            if !jobs.first_preparation(idx) || repeated || !found {
                 return;
             }
             jobs.found_earlier_partials(idx);
@@ -3741,10 +3749,10 @@ impl Worker {
                 attempt: job.attempt,
             })?;
             let source = self.src.recv();
-            let destination = self.dst.recv();
+            // What failed there matters more than a source that has changed.
+            let destination = ok(self.dst.recv()?, "hash and retain destination basis")?;
+            let (destination, held_len, refused) = Self::destination_hashes(destination)?;
             let source = self.source_hashes(job, len, source?, "hash source")?;
-            let (destination, held_len, refused) =
-                Self::destination_hashes(ok(destination?, "hash and retain destination basis")?)?;
             if off == 0 {
                 diff.refused = refused;
             }
@@ -3787,15 +3795,16 @@ impl Worker {
             Some(reply) => self.src.take_reply(reply),
             None => self.src.recv(),
         };
-        let destination_response = self.dst.recv();
-        let source = self.source_hashes(job, size, source_response?, "hash source")?;
+        // What failed there matters more than a source that has changed.
+        let destination_response = self.dst.recv()?;
         // Seeding a basis prepares the file; the other requests only read.
         let destination_response = if seeds {
-            change_ok(destination_response?, destination_label)
+            change_ok(destination_response, destination_label)
         } else {
-            ok(destination_response?, destination_label)
+            ok(destination_response, destination_label)
         };
         let (destination, held_len, refused) = Self::destination_hashes(destination_response?)?;
+        let source = self.source_hashes(job, size, source_response?, "hash source")?;
         Ok(BlockDiff {
             ranges: Self::different_ranges(&source, &destination, block, size),
             source_hashes: source,
@@ -3814,18 +3823,20 @@ impl Worker {
     ) -> Result<Vec<ContentDigest>> {
         // A short hash is valid only at the source's current EOF. Another
         // size than the scan found invalidates the request, even for a file
-        // whose first block already differs. Retry immediately if the size is
-        // confirmed. The original source might be back by the publication
-        // check, hiding the use of a stale length.
+        // whose first block already differs. Retry immediately if a change is
+        // confirmed, also if the file has its old size again. The original
+        // source might be back by the publication check, hiding the use of a
+        // stale length.
         if !len.is_multiple_of(self.opts.block)
             && matches!(response, Response::Err(_) | Response::EndpointError(_))
         {
             let request = super::publication::source_recheck_request(std::slice::from_ref(job));
             let now = super::publication::single_recheck_reply(self.src.call(request)?)?;
-            if let Some(now) =
-                now.filter(|entry| entry.kind == Kind::File && entry.size != job.entry.size)
-            {
-                return Err(anyhow::Error::msg(SourceResized(now)));
+            let has_changed = |now: &Entry| {
+                now.kind == Kind::File && self.opts.source_changed(&job.entry, Some(now))
+            };
+            if let Some(now) = now.filter(has_changed) {
+                return Err(anyhow::Error::msg(ComparedSourceChanged(now)));
             }
         }
         Self::hashes(ok(response, label)?)

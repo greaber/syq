@@ -7659,16 +7659,23 @@ fn equality_windows_do_not_discard_a_tail_error_on_an_unchanged_source() {
     assert_eq!(dst.lock().unwrap().received, 2);
 }
 
-/// A source that is longer or shorter than the scan found is looked at again, however it
-/// is compared.
+/// A source that has changed since the scan is looked at again, however it is compared,
+/// unless the destination has failed.
 #[test]
-fn a_comparison_notices_a_source_of_another_size() {
+fn a_comparison_notices_a_source_that_has_changed() {
     let size = (8 << 20) + 5;
     for windows in [false, true] {
-        for now in [size - 3, size, size + 4] {
+        for (now, later, fails, expected) in [
+            (size, 0, false, "no hash at the end"),
+            (size, 1, false, "source changed during transfer"),
+            (size - 3, 0, false, "source changed during transfer"),
+            (size + 4, 0, false, "source changed during transfer"),
+            (size + 4, 0, true, "destination failed"),
+        ] {
             let (sched, _, job) = pipeline_ranges(&[(0, size)]);
             let mut found = job.entry.to_entry();
             found.size = now;
+            found.mtime += later;
             let src = Arc::new(Mutex::new(PipelineState {
                 defers: true,
                 replies: [
@@ -7679,10 +7686,14 @@ fn a_comparison_notices_a_source_of_another_size() {
                 ..Default::default()
             }));
             let dst = Arc::new(Mutex::new(PipelineState {
-                replies: [Response::HeldHashes {
-                    hashes: vec![[1; 32]; 3],
-                    len: size,
-                    refused: None,
+                replies: [if fails {
+                    Response::Err("destination failed".into())
+                } else {
+                    Response::HeldHashes {
+                        hashes: vec![[1; 32]; 3],
+                        len: size,
+                        refused: None,
+                    }
                 }]
                 .into(),
                 ..Default::default()
@@ -7695,11 +7706,6 @@ fn a_comparison_notices_a_source_of_another_size() {
                 worker.diff_final_and_hold(&job)
             };
             let error = diff.err().unwrap();
-            let expected = if now == size {
-                "no hash at the end"
-            } else {
-                "source changed during transfer"
-            };
             assert!(error.to_string().contains(expected), "{now}: {error:#}");
             // The destination has answered as well.
             assert_eq!(dst.lock().unwrap().received, 1);

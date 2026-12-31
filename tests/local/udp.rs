@@ -383,17 +383,6 @@ fn a_copy_tries_ssh_when_udp_seems_held_back() {
         assert_output_ok(&out);
         assert_copied(&t);
         let log = stderr_of(&out);
-        // A busy machine may also get nothing through over SSH for a while.
-        let compared = |line: &&str| line.contains("UDP reached") && !line.contains(" 0 B/s");
-        let Some(said) = log.lines().find(compared) else {
-            return false;
-        };
-        let changed = said.contains("sending file data over SSH now");
-        assert_eq!(changed, faster == "tcp", "{log}");
-        // The others log in only once SSH has shown that it is faster.
-        let [first, shared, others] = logins(&t);
-        assert_eq!((first, shared), (1, 1), "{log}");
-        assert_eq!(others > 0, changed, "{log}");
         for trouble in [
             "dropped",
             "UDP failed",
@@ -405,6 +394,18 @@ fn a_copy_tries_ssh_when_udp_seems_held_back() {
         ] {
             assert!(!log.contains(trouble), "{log}");
         }
+        // A busy machine may also get nothing through over SSH for a while.
+        let compared = |line: &&str| line.contains("UDP reached") && !line.contains(" 0 B/s");
+        let Some(said) = log.lines().find(compared) else {
+            eprintln!("nothing compared: {log}");
+            return false;
+        };
+        let changed = said.contains("sending file data over SSH now");
+        assert_eq!(changed, faster == "tcp", "{log}");
+        // The others log in only once SSH has shown that it is faster.
+        let [first, shared, others] = logins(&t);
+        assert_eq!((first, shared), (1, 1), "{log}");
+        assert_eq!(others > 0, changed, "{log}");
         true
     };
     for (pull, faster) in [(false, "udp"), (true, "tcp"), (false, "tcp")] {
