@@ -21,7 +21,7 @@ mod upload_hashes;
 
 use super::seen::Seen;
 use super::{
-    admission::{parallel, Waiting},
+    admission::{parallel, parallel_waiting, Waiting},
     checksum::{Algorithm, ComparisonAlgorithm, ComparisonDigest},
     client::{self, Metadata, Object, ObjectKind},
     file_body::SentSum,
@@ -1215,9 +1215,10 @@ impl Engine {
                     let engine = self.clone();
                     let dst = destination.clone();
                     let dirs = directories.clone();
-                    // Admission invokes this closure in plan order. Preparing
-                    // here keeps queued downloads' directories untouched and
-                    // needs no lock shared by the running file transfers.
+                    // Admission invokes this closure for one job after another.
+                    // Preparing here keeps queued downloads' directories
+                    // untouched and needs no lock shared by the running file
+                    // transfers.
                     let prepared = self
                         .check_cancelled()
                         .and_then(|()| directory_access.prepare(&dst, std::slice::from_ref(&job)));
@@ -1297,10 +1298,11 @@ impl Engine {
                 let paths = plan.iter().filter(|_| moves);
                 let paths = paths.map(|job| (job.path.as_bytes(), job.kind == ObjectKind::Dir));
                 let alike = lookalikes::among(paths);
-                let timed = |job| (job, service_times.next().flatten());
+                let has_times = service_times.len() != 0;
+                let mut timed = |job| (job, service_times.next().flatten());
                 // Files for one directory of a network filesystem wait for each
                 // other, so go on with others meanwhile.
-                let spreads = destination.root.on_network_file_system();
+                let spreads = !self.args.dry_run && destination.root.on_network_file_system();
                 let queue = |jobs: Vec<Planned>| match spreads {
                     true => Waiting::spread(jobs, |(job, _)| &job.path),
                     false => jobs.into(),
@@ -1333,10 +1335,15 @@ impl Engine {
                         super::admission::parallel_stream(arriving.jobs, first, workers, copy);
                     let (planning, copying) = tokio::join!(planning, copying);
                     early_start::ended(planning, copying)?;
-                } else {
+                } else if spreads && has_times {
                     let plan = queue(plan.into_iter().map(timed).collect());
-                    let (_, nothing) = tokio::sync::mpsc::channel(1);
-                    super::admission::parallel_stream(nothing, plan, workers, copy).await?;
+                    parallel_waiting(plan, workers, copy).await?;
+                } else if spreads {
+                    // The plan is large. Pairs would take the same room again.
+                    let plan = Waiting::spread(plan, |job| &job.path);
+                    parallel_waiting(plan, workers, |job| copy((job, None))).await?;
+                } else {
+                    parallel(plan, workers, |job| copy(timed(job))).await?;
                 }
                 finishes = true;
                 self.progress.finish_transfer();

@@ -76,17 +76,13 @@ impl<T> Waiting<T> {
     /// `jobs`, spread over the directories of a destination where every change
     /// of a directory waits a round trip for the one before.
     pub(super) fn spread(jobs: Vec<T>, path: fn(&T) -> &str) -> Self {
-        let mut waiting = Self::Spread(Box::default(), path);
-        jobs.into_iter().for_each(|job| waiting.push(job));
-        waiting
+        let jobs = Spreading::new(jobs, |job| path(job).as_bytes());
+        Self::Spread(Box::new(jobs), path)
     }
     fn push(&mut self, job: T) {
         match self {
             Self::InOrder(jobs) => jobs.push_back(job),
-            Self::Spread(jobs, path) => {
-                let path = path(&job).as_bytes().to_vec();
-                jobs.push(&path, job);
-            }
+            Self::Spread(jobs, path) => jobs.push(job, |job| path(job).as_bytes()),
         }
     }
     /// The next job, with its number if it is to be told when that is `done`.
@@ -125,6 +121,19 @@ impl<T> Waiting<T> {
 // when the copy is cancelled; detached uploads must never outlive the command.
 pub(super) async fn parallel<T, F, Fut>(
     jobs: Vec<T>,
+    concurrency: Concurrency,
+    work: F,
+) -> Result<()>
+where
+    F: FnMut(T) -> Fut,
+    Fut: Future<Output = Result<()>> + Send + 'static,
+{
+    parallel_waiting(jobs.into(), concurrency, work).await
+}
+
+/// As [`parallel`], for jobs in the order that `jobs` gives them.
+pub(super) async fn parallel_waiting<T, F, Fut>(
+    jobs: Waiting<T>,
     concurrency: Concurrency,
     work: F,
 ) -> Result<()>

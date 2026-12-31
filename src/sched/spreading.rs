@@ -2,57 +2,73 @@
 
 use super::{FileOrder, FileQueue, Spread};
 use std::cmp::Reverse;
-use std::collections::HashMap;
 
 /// Jobs in the order of `Sched::spread_over_directories`: the next one is for
 /// the directory with the fewest under way, and among those for the one with
-/// the most left. Those for one directory stay in the order they came in.
+/// the most left. Those for one directory stay in order if all are there from
+/// the beginning, and mostly if others come.
 pub(crate) struct Spreading<T> {
     queue: FileQueue,
-    waiting: HashMap<usize, T>,
-    came: usize,
+    /// Those that wait, by their numbers.
+    jobs: Vec<Option<T>>,
+    /// The numbers of jobs that are done, for others that come.
+    free: Vec<usize>,
 }
 
-impl<T> Default for Spreading<T> {
-    fn default() -> Self {
+impl<T> Spreading<T> {
+    /// Each of `jobs` changes the directory of its `destination`.
+    pub(crate) fn new(jobs: Vec<T>, destination: impl Fn(&T) -> &[u8]) -> Self {
         let mut queue = FileQueue {
             in_order: Some(0),
             ..FileQueue::default()
         };
         queue.spread = Some(Spread::without_limit());
-        Self {
+        let mut spreading = Self {
             queue,
-            waiting: HashMap::new(),
-            came: 0,
+            // A plan can be large. This leaves the jobs where they are.
+            jobs: jobs.into_iter().map(Some).collect(),
+            free: Vec::new(),
+        };
+        for number in 0..spreading.jobs.len() {
+            let job = spreading.jobs[number].as_ref().expect("it waits");
+            spreading.queue.add(number, destination(job));
         }
+        spreading
     }
-}
 
-impl<T> Spreading<T> {
-    /// Add a job that changes the directory of `destination`.
-    pub(crate) fn push(&mut self, destination: &[u8], job: T) {
-        let index = self.came;
-        self.came += 1;
-        self.queue.register(index, destination);
-        self.queue.push((0, Reverse(FileOrder::new(index))));
-        self.waiting.insert(index, job);
+    pub(crate) fn push(&mut self, job: T, destination: impl Fn(&T) -> &[u8]) {
+        let number = self.free.pop().unwrap_or(self.jobs.len());
+        self.queue.add(number, destination(&job));
+        match self.jobs.get_mut(number) {
+            Some(place) => *place = Some(job),
+            None => self.jobs.push(Some(job)),
+        }
     }
 
     /// Begin the next job. Its number is for `done`.
     pub(crate) fn next(&mut self) -> Option<(usize, T)> {
         let (_, Reverse(order)) = self.queue.pop()?;
-        let index = order.index();
-        self.queue.enter(index, 0);
-        Some((index, self.waiting.remove(&index)?))
+        let number = order.index();
+        self.queue.enter(number, 0);
+        Some((number, self.jobs[number].take()?))
     }
 
     /// A job that was begun has ended.
     pub(crate) fn done(&mut self, number: usize) {
         self.queue.leave(number, None);
+        self.free.push(number);
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         self.queue.is_empty()
+    }
+}
+
+impl FileQueue {
+    /// Add a file whose size does not matter.
+    fn add(&mut self, index: usize, destination: &[u8]) {
+        self.register(index, destination);
+        self.push((0, Reverse(FileOrder::new(index))));
     }
 }
 
@@ -62,13 +78,10 @@ mod tests {
 
     /// The directories of the jobs that begin, as many as `room` at a time.
     fn begun(files: &[(&str, usize)], room: usize) -> Vec<String> {
-        let mut jobs = Spreading::default();
-        for (directory, count) in files {
-            for index in 0..*count {
-                let path = format!("{directory}/{index}");
-                jobs.push(path.as_bytes(), path.clone());
-            }
-        }
+        let all = files.iter().flat_map(|(directory, count)| {
+            (0..*count).map(move |index| format!("{directory}/{index}"))
+        });
+        let mut jobs = Spreading::new(all.collect(), |path: &String| path.as_bytes());
         let (mut under_way, mut order) = (std::collections::VecDeque::new(), Vec::new());
         loop {
             while under_way.len() < room {
@@ -97,16 +110,18 @@ mod tests {
 
     #[test]
     fn jobs_that_come_later_are_spread_with_those_that_wait() {
-        let mut jobs = Spreading::default();
-        for path in ["a/1", "a/2"] {
-            jobs.push(path.as_bytes(), path);
+        fn path<'a>(job: &'a &'static str) -> &'a [u8] {
+            job.as_bytes()
         }
-        let (first, path) = jobs.next().unwrap();
-        assert_eq!(path, "a/1");
-        jobs.push(b"b/1", "b/1");
+        let mut jobs = Spreading::new(vec!["a/1", "a/2"], path);
+        let (first, job) = jobs.next().unwrap();
+        assert_eq!(job, "a/1");
+        jobs.push("b/1", path);
         assert_eq!(jobs.next().unwrap().1, "b/1");
         jobs.done(first);
-        jobs.push(b"b/2", "b/2");
+        // It gets the number that is free now.
+        jobs.push("b/2", path);
+        assert_eq!(jobs.jobs.len(), 3);
         assert_eq!(jobs.next().unwrap().1, "a/2");
         assert_eq!(jobs.next().unwrap().1, "b/2");
         assert!(jobs.next().is_none() && jobs.is_empty());
