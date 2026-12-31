@@ -1835,6 +1835,29 @@ async fn a_request_that_got_a_closed_connection_takes_a_stream() {
     }
 }
 
+/// Without a port for long, a request only waits for a stream any more, and hears of the first
+/// that is free.
+#[tokio::test]
+async fn a_request_gets_a_stream_after_there_was_no_port_for_long() {
+    let peer = Peer::serve(1, Duration::ZERO, ports::Ports::with_room(1)).await;
+    let first = peer.start_sharing().await;
+    let request = || whole_object(4096, get(&peer.client, &peer.url));
+    tokio::time::pause();
+    // The shortage begins with another request, which is given up.
+    let other = tokio::time::timeout(Duration::from_secs(85), request()).await;
+    assert!(other.is_err());
+    let mut request = std::pin::pin!(request());
+    let waits = tokio::time::timeout(Duration::from_secs(7), &mut request).await;
+    assert!(waits.is_err());
+    tokio::time::resume();
+    peer.bodies.add_permits(2);
+    let first = ByteStream::new(first.into_body());
+    first.collect().await.unwrap();
+    let limit = Duration::from_secs(10);
+    let answer = tokio::time::timeout(limit, request).await.unwrap();
+    assert!(answer.unwrap().extension::<ports::Held>().is_some());
+}
+
 /// Requests that wait for a stream and for a connection of the usual pool are sent over one of
 /// them, also if one task sends so many that Tokio makes it pause.
 #[tokio::test]

@@ -598,6 +598,8 @@ impl Turn {
         // task pause that does much at a time, and the request must not be sent twice.
         let first = poll_fn(|cx| {
             if let Poll::Ready(response) = response.as_mut().poll(cx) {
+                // It must not be told of the stream that the request may wait for below.
+                instead.set(None);
                 return Poll::Ready(Err(response));
             }
             // Once it has got a port, it must keep to that, which would be held for a minute.
