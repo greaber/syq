@@ -2,7 +2,7 @@ use super::*;
 use crate::s3::client::transport::{
     http_client_for,
     tests::{certified, get},
-    Ahead,
+    Ahead, CONNECT_TIMEOUT,
 };
 use aws_smithy_runtime_api::client::{
     http::{
@@ -45,6 +45,10 @@ impl Peer {
     }
 
     async fn delayed(streams: u32, first: Duration) -> Self {
+        Self::serve(streams, first, ports::Ports::default()).await
+    }
+
+    async fn serve(streams: u32, first: Duration, ports: ports::Ports) -> Self {
         let (config, trust) = certified();
         let tls = TlsAcceptor::from(Arc::new(config));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -117,8 +121,10 @@ impl Peer {
         });
         let ahead = Arc::<Ahead>::default();
         ahead.copying();
+        let mut connect = Connect::new(ahead.clone(), Some(trust), false);
+        connect.tcp.ports = Arc::new(ports);
         Self {
-            client: http_client_for(ahead.clone(), Some(trust), false),
+            client: SharedHttpClient::new(super::super::over(connect)),
             ahead,
             url,
             bodies,
@@ -1607,4 +1613,160 @@ async fn next_page_after(mode: StreamChange) {
     tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(walk, peer) })
         .await
         .expect("a deferred page must get its turn");
+}
+
+/// Without a port for another connection, a request takes a free stream of one that is open,
+/// or the first that becomes free.
+#[tokio::test]
+async fn requests_share_streams_while_there_is_no_port() {
+    for streams in [20, 1] {
+        let (config, trust) = certified();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}/bucket", listener.local_addr().unwrap());
+        let ahead = Arc::<Ahead>::default();
+        ahead.copying();
+        let mut connect = Connect::new(ahead, Some(trust), false);
+        let ports = Arc::new(ports::Ports::with_room(1));
+        connect.tcp.ports = ports.clone();
+        let transport = super::super::over(connect);
+        let pools = transport.small.clone();
+        let client = SharedHttpClient::new(transport);
+        let (end, ended) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let acceptor = TlsAcceptor::from(Arc::new(config));
+            let tls = listener.accept().await.unwrap().0;
+            let tls = acceptor.accept(tls).await.unwrap();
+            let mut connection = h2::server::Builder::new()
+                .max_concurrent_streams(streams)
+                .handshake::<_, Bytes>(tls)
+                .await
+                .unwrap();
+            let (mut ended, mut first) = (Some(ended), true);
+            while let Some(Ok((_, mut respond))) = connection.accept().await {
+                let answer = http::Response::builder().body(()).unwrap();
+                let end = std::mem::take(&mut first);
+                let mut body = respond.send_response(answer, !end).unwrap();
+                if end {
+                    let ended = ended.take().unwrap();
+                    tokio::spawn(async move {
+                        ended.await.unwrap();
+                        body.send_data(Bytes::new(), true).unwrap();
+                    });
+                }
+            }
+        });
+        let first = get(&client, &format!("{url}?list-type=2")).await.unwrap();
+        let mut second = Box::pin(whole_object(4, get(&client, &url)));
+        if streams == 1 {
+            let waits = tokio::time::timeout(Duration::from_millis(300), &mut second);
+            assert!(waits.await.is_err());
+        }
+        // With room for another, it need not wait for the first.
+        let end = async {
+            if streams == 1 {
+                end.send(()).unwrap();
+                ByteStream::new(first.into_body()).collect().await.unwrap();
+                None
+            } else {
+                Some((end, first))
+            }
+        };
+        let limit = Duration::from_secs(10);
+        let (second, first) = tokio::join!(tokio::time::timeout(limit, second), end);
+        let second = second.unwrap();
+        let second = second.unwrap();
+        assert!(second.extension::<ports::Held>().is_some());
+        // Whoever has to do without another connection says why.
+        assert!(ports.told());
+        drop(second);
+        if let Some((end, first)) = first {
+            end.send(()).unwrap();
+            ByteStream::new(first.into_body()).collect().await.unwrap();
+        }
+        let origins = pools.origins.lock().unwrap();
+        let origin = origins.values().next().unwrap().lock().unwrap();
+        assert_eq!(
+            (origin.active, origin.opening, origin.ready.len()),
+            (0, 0, 1)
+        );
+        assert_eq!(origin.ready[0].busy.load(Relaxed), 0);
+        server.abort();
+    }
+}
+
+/// If all streams are in use as well, a request does not wait for a port, which can take
+/// a minute. It fails, and gets a stream when it is tried again.
+#[tokio::test]
+async fn requests_beyond_all_streams_do_not_wait_for_a_port() {
+    let one = ports::Ports::with_room(1);
+    let peer = Peer::serve(4, Duration::ZERO, one).await;
+    let finish = async |response: HttpResponse| {
+        let body = ByteStream::new(response.into_body());
+        body.collect().await.unwrap();
+    };
+    peer.bodies.add_permits(1);
+    finish(peer.start_sharing().await).await;
+    let answers = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            peer.bodies.add_permits(4);
+        }
+    };
+    let requests = (0..60).map(|_| async {
+        loop {
+            match whole_object(4096, get(&peer.client, &peer.url)).await {
+                Ok(response) => break finish(response).await,
+                Err(error) => assert!(error.is_io(), "{error:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    let all = tokio::time::timeout(
+        Duration::from_secs(10),
+        futures_util::future::join_all(requests),
+    );
+    tokio::select! {
+        all = all => drop(all.unwrap()),
+        () = answers => {}
+    }
+}
+
+/// Without a port for the first HTTP/2 connection, a batch of small objects goes on with the
+/// HTTP/1.1 connections that there are.
+#[tokio::test]
+async fn small_objects_share_other_connections_while_there_is_no_port() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (config, trust) = certified();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}/bucket/one", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let socket = listener.accept().await.unwrap().0;
+        let mut connection = acceptor.accept(socket).await.unwrap();
+        let mut head = Vec::new();
+        while let Ok(byte) = connection.read_u8().await {
+            head.push(byte);
+            if head.ends_with(b"\r\n\r\n") {
+                head.clear();
+                let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                connection.write_all(answer).await.unwrap();
+                connection.flush().await.unwrap();
+            }
+        }
+    });
+    let mut connect = Connect::new(Arc::default(), Some(trust), false);
+    let ports = Arc::new(ports::Ports::with_room(1));
+    connect.tcp.ports = ports.clone();
+    let client = SharedHttpClient::new(super::super::over(connect));
+    get(&client, &url).await.unwrap();
+    assert!(!ports.told());
+    let batch = (0..4 * INDEPENDENT).map(|_| whole_object(4, get(&client, &url)));
+    let limit = Duration::from_secs(10);
+    let batch = futures_util::future::join_all(batch);
+    let batch = tokio::time::timeout(limit, batch).await.unwrap();
+    assert!(batch.iter().all(Result::is_ok), "{batch:?}");
+    // Also of the one that looked for a port for HTTP/2.
+    let held = |response: &HttpResponse| response.extension::<ports::Held>().is_some();
+    assert!(batch.iter().flatten().any(held));
+    server.abort();
 }
