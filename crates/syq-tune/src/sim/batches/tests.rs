@@ -350,8 +350,9 @@ fn the_history_shows_why_a_remembered_count_was_dropped() {
     );
     // The doubt does not end the measurement of the count.
     let segments = list(
-        "SELECT CAST(COUNT(DISTINCT segment) AS TEXT) FROM measurements
-         WHERE run=2 AND workers=256 AND usable",
+        "SELECT CAST(COUNT(DISTINCT json_extract(data,'$.data.segment')) AS TEXT) FROM events
+         WHERE run=2 AND json_extract(data,'$.kind')='observation'
+         AND json_extract(data,'$.data.active')=256 AND json_extract(data,'$.data.usable')",
     );
     assert_eq!(segments, ["1"]);
 }
@@ -462,6 +463,22 @@ fn a_first_score_covers_all_of_the_first_reads() {
     assert!((before - after).abs() < 0.5, "{before} and {after} s");
 }
 
+/// How the counts that a run measured did, in order.
+fn scores(db: &rusqlite::Connection, run: i64) -> Vec<(String, usize)> {
+    let mut scores = db
+        .prepare(
+            "SELECT iif(json_extract(data,'$.data.usable'),
+                 ifnull(json_extract(data,'$.data.verdict'),'measured'),'unusable'),
+                 json_extract(data,'$.data.active') FROM events
+             WHERE run=?1 AND json_extract(data,'$.kind')='observation' ORDER BY sequence",
+        )
+        .unwrap();
+    let scores = scores.query_map([run], |row| {
+        Ok((row.get(0)?, row.get::<_, u32>(1)? as usize))
+    });
+    scores.unwrap().map(Result::unwrap).collect()
+}
+
 #[test]
 fn a_first_copy_gives_up_a_count_from_better_times() {
     let tmp = crate::test_support::tempdir().unwrap();
@@ -482,13 +499,12 @@ fn a_first_copy_gives_up_a_count_from_better_times() {
     assert!(ratio < 1.3, "{ratio}: {:?}, {:?}", next.path, alone.path);
     // The two scores that dropped the count are no evidence of its speed.
     let db = rusqlite::Connection::open(&path).unwrap();
-    let mut scores = db
-        .prepare("SELECT usable, workers FROM measurements WHERE run=2 ORDER BY sequence LIMIT 3")
-        .unwrap();
-    let scores = scores.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
-    let scores: Vec<(i64, i64)> = scores.unwrap().map(Result::unwrap).collect();
-    let start = next.path[0].1 as i64;
-    assert_eq!(scores, [(0, start), (0, start), (4, 32)]);
+    let start = next.path[0].1;
+    let expected = [("unusable", start), ("unusable", start), ("came_down", 32)];
+    assert_eq!(
+        scores(&db, 2)[..3],
+        expected.map(|(how, n)| (how.into(), n))
+    );
 }
 
 #[test]
@@ -824,12 +840,11 @@ fn first_files_teach_the_next_copy() {
     assert!(first.elapsed_us < 2_500_000, "{first:?}");
     // Its history has the scores of the search.
     let db = rusqlite::Connection::open(&path).unwrap();
-    let mut scores = db
-        .prepare("SELECT usable, workers FROM measurements WHERE usable>1 ORDER BY sequence")
-        .unwrap();
-    let scores = scores.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
-    let scores: Vec<(i64, i64)> = scores.unwrap().map(Result::unwrap).collect();
-    assert_eq!(scores, [(2, 32), (2, 64), (2, 128), (2, 256)]);
+    let stayed = scores(&db, 1)
+        .into_iter()
+        .filter(|(how, _)| how == "stayed");
+    let stayed: Vec<_> = stayed.map(|(_, workers)| workers).collect();
+    assert_eq!(stayed, [32, 64, 128, 256]);
     let update = Spec {
         new: false,
         ..first_copy(4000)

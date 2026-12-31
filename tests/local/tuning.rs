@@ -2330,30 +2330,17 @@ fn tuning_history_infers_start_from_measurements_and_honors_explicit_controls() 
     // Saved recommendations are misleading; only ordered measurements count.
     db.execute("UPDATE runs SET eligible=1,workers=99", [])
         .unwrap();
-    db.execute("DELETE FROM measurements WHERE run=1", [])
-        .unwrap();
-    let mut sequence = 0;
+    let mut taught = Vec::new();
     let mut seed_samples = |workers: usize| {
-        db.execute("UPDATE runs SET eligible=4 WHERE id=1", [])
-            .unwrap();
         let rate = if workers == 2 { 99.0 } else { 100.0 };
-        for (n, rate) in [(6, 50.0), (workers, rate)] {
-            for _ in 0..2 {
-                sequence += 1;
-                db.execute(
-                    "INSERT INTO measurements VALUES(1,?1,?2,0,?3,2.5,?4,1)",
-                    rusqlite::params![sequence, sequence * 2500000, n as i64, rate],
-                )
-                .unwrap();
-            }
-        }
+        taught.extend([(6, 50.0), (workers, rate)]);
+        teach(&db, 1, &taught);
     };
     seed_samples(3);
     let copy_with_hint = |name: &str, controls: &[&str]| {
         // Even these small copies can complete a tuning comparison on a slow
         // host. Keep later results from superseding the seeded run under test.
-        db.execute("UPDATE runs SET lost=1 WHERE id!=1", [])
-            .unwrap();
+        db.execute("DELETE FROM learned WHERE run!=1", []).unwrap();
         copy(name, controls)
     };
     assert_output_ok(&copy_with_hint(
@@ -2472,21 +2459,8 @@ fn a_small_copy_starts_only_the_learned_workers_that_it_has_files_for() {
         write_all(0);
         copy(false);
         let db = rusqlite::Connection::open(t.path("history.sqlite")).unwrap();
-        db.execute("DELETE FROM measurements", []).unwrap();
-        db.execute("UPDATE runs SET eligible=4", []).unwrap();
         // This copy taught 256 workers.
-        for (sequence, workers, rate) in [
-            (1, 128, 50.0),
-            (2, 128, 50.0),
-            (3, 256, 100.0),
-            (4, 256, 100.0),
-        ] {
-            db.execute(
-                "INSERT INTO measurements VALUES(1,?1,?2,0,?3,2.5,?4,1)",
-                rusqlite::params![sequence, sequence * 2_500_000, workers, rate],
-            )
-            .unwrap();
-        }
+        teach(&db, 1, &[(128, 50.0), (256, 100.0)]);
         write_all(1000);
         copy(named);
         let workers = |kind: &str| -> i64 {
@@ -2774,36 +2748,31 @@ fn whole_file_progress_reaches_tuner_before_completion() {
     }
 }
 
-/// Seed ordered measurements under the context established by a real
-/// command. Tests must not depend on the implementation of opaque route tokens.
+/// Have later copies learn from this `run`, and from no other, that it was so fast with these
+/// counts of workers. Tests must not depend on the implementation of opaque route tokens.
+fn teach(db: &rusqlite::Connection, run: i64, speeds: &[(usize, f64)]) {
+    let segments = speeds.iter().map(|(workers, rate)| {
+        serde_json::json!({"segment":
+            {"workers":workers, "seconds":5.0, "rate":rate, "speed":null}})
+    });
+    let measured = serde_json::Value::from_iter(segments);
+    let learned = serde_json::json!({"searches": [], "measured": measured}).to_string();
+    db.execute("DELETE FROM learned", []).unwrap();
+    let taught = db.execute(
+        "INSERT INTO learned(run,day,route,mode,source_fs,destination_fs,data)
+         SELECT id,day,route,mode,source_fs,destination_fs,?2 FROM runs WHERE id=?1",
+        rusqlite::params![run, learned],
+    );
+    assert_eq!(taught.unwrap(), 1);
+}
+
+/// The same for the last copy.
 pub(super) fn seed_start_from_last_run(cache: &std::path::Path, workers: usize) {
     let db = rusqlite::Connection::open(cache.with_extension("history-v1.sqlite")).unwrap();
     let id: i64 = db
         .query_row("SELECT max(id) FROM runs", [], |r| r.get(0))
         .unwrap();
-    db.execute("DELETE FROM events WHERE run=?1", [id]).unwrap();
-    db.execute("DELETE FROM measurements WHERE run=?1", [id])
-        .unwrap();
-    db.execute(
-        "UPDATE runs SET status='success',eligible=4,workers=NULL,lost=0 WHERE id=?1",
-        [id],
-    )
-    .unwrap();
-    for (i, (n, rate)) in [
-        (workers, 100.0),
-        (workers, 100.0),
-        (workers + 1, 50.0),
-        (workers + 1, 50.0),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        db.execute(
-            "INSERT INTO measurements VALUES(?1,?2,?3,0,?4,2.5,?5,1)",
-            rusqlite::params![id, i as i64, (i as i64 + 1) * 2500000, n as i64, rate],
-        )
-        .unwrap();
-    }
+    teach(&db, id, &[(workers, 100.0), (workers + 1, 50.0)]);
 }
 
 #[cfg(debug_assertions)]
@@ -3685,23 +3654,8 @@ fn network_destinations_keep_remembered_starting_counts() {
     );
     let db = rusqlite::Connection::open(t.path("history.sqlite")).unwrap();
     // Measurements in which `best` workers beat six.
-    let remember = |best: i64| {
-        db.execute("DELETE FROM measurements", []).unwrap();
-        db.execute("UPDATE runs SET lost=1 WHERE id!=1", [])
-            .unwrap();
-        db.execute("UPDATE runs SET eligible=4 WHERE id=1", [])
-            .unwrap();
-        let mut sequence = 0;
-        for (workers, rate) in [(6, 50.0), (best, 100.0)] {
-            for _ in 0..2 {
-                sequence += 1;
-                db.execute(
-                    "INSERT INTO measurements VALUES(1,?1,?2,0,?3,2.5,?4,1)",
-                    rusqlite::params![sequence, sequence * 2500000, workers, rate],
-                )
-                .unwrap();
-            }
-        }
+    let remember = |best: usize| {
+        teach(&db, 1, &[(6, 50.0), (best, 100.0)]);
     };
     // A remembered count can lower a small tree's start...
     remember(2);

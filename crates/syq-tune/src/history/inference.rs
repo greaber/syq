@@ -1,15 +1,27 @@
 //! Derive a starting choice at read time; saved recommendations are not inputs.
+//!
+//! What a copy measured is condensed as it ends (`Learned`), to some hundred bytes. The
+//! log of the same copy can take thousands of times as much, and goes much sooner.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
-// Original run indexes already partition by eligibility. Older formats remain
-// inspectable, but only runs with ordered measurement rows seed new starts.
-pub(super) const MEASUREMENTS: i64 = 4;
+/// The `eligible` value of a run from which later copies learn. Others are from earlier
+/// formats.
+pub(super) const LEARNED_FROM: i64 = 5;
 
-// Startup looks at up to 64 of the newest matching runs and the last 240
-// observations (about two minutes at half-second intervals) of each.
+// Startup looks at up to 64 of the newest matching runs. Each tells of its last 240
+// observations (about two minutes at half-second intervals).
 const RUN_LIMIT: usize = 64;
 const OBSERVATION_LIMIT: usize = 240;
+/// With more runs than this, what the oldest ones taught goes. That is about 2 MB.
+const MOST_LEARNED: i64 = 4096;
+/// What copies `Learned`.
+pub(super) const LEARNED: &str = "
+    CREATE TABLE IF NOT EXISTS learned (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, run INTEGER NOT NULL, day INTEGER NOT NULL,
+        route TEXT NOT NULL, mode TEXT NOT NULL, source_fs TEXT, destination_fs TEXT,
+        data TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS learned_by_route ON learned(route,mode,id DESC);";
 
 #[derive(Clone, Copy)]
 struct Edge {
@@ -65,8 +77,8 @@ fn above_floor_penalty(nf: f64, floor: f64, profile: crate::TransportProfile) ->
 }
 
 impl PooledInference {
-    fn push_run(&mut self, run: i64, decay: f64, evidence: RunEvidence) {
-        let edges = evidence.edges();
+    fn push_run(&mut self, run: i64, decay: f64, segments: &[Segment]) {
+        let edges = edges(segments);
         if edges.is_empty() {
             return;
         }
@@ -355,8 +367,8 @@ pub(super) fn starting_count(
             "AND ?3 IS NULL AND ?4 IS NULL"
         };
         let mut statement = db.prepare(&format!(
-            "SELECT id,day,(status='success' AND lost=0) FROM runs WHERE route=?1 AND mode=?2
-             AND eligible={MEASUREMENTS} {filesystem_match} ORDER BY id DESC LIMIT {RUN_LIMIT}"
+            "SELECT run,day,data FROM learned WHERE route=?1 AND mode=?2 {filesystem_match}
+             ORDER BY id DESC LIMIT {RUN_LIMIT}"
         ))?;
         let mut runs = statement.query(params![
             key.route,
@@ -368,85 +380,53 @@ pub(super) fn starting_count(
                 .then_some(key.destination_filesystem.as_deref())
                 .flatten(),
         ])?;
-        // Seek to the beginning of this run's bounded tail, then replay it in
-        // sequence order. Older runs remain unread once we have 32 comparisons.
-        let mut measurements = db.prepare(&format!(
-            "SELECT sequence,segment,workers,seconds,rate,usable FROM measurements
-             WHERE run=?1 AND sequence>=COALESCE((SELECT sequence FROM measurements
-                 WHERE run=?1 ORDER BY sequence DESC LIMIT 1 OFFSET {}),0)
-             ORDER BY sequence",
-            OBSERVATION_LIMIT - 1
-        ))?;
         let mut pooled = PooledInference::default();
-        let mut found: Option<Search> = None;
+        let mut found: Option<(i64, Search)> = None;
         let mut local = Vec::new();
         let today = day();
         'runs: while let Some(row) = runs.next()? {
-            if !row.get::<_, bool>(2)? {
-                continue;
-            }
             let run: i64 = row.get(0)?;
-            let when: i64 = row.get(1)?;
-            let mut evidence = RunEvidence {
-                run,
-                usual: default_start,
-                ..RunEvidence::default()
-            };
-            let mut rows = measurements.query([run])?;
-            while let Some(row) = rows.next()? {
-                evidence.sequence = row.get(0)?;
-                let stored_use: i64 = row.get(5)?;
-                evidence.push(Observation {
-                    segment: row.get(1)?,
-                    workers: row.get::<_, u32>(2)? as usize,
-                    seconds: row.get(3)?,
-                    rate: row.get(4)?,
-                    usable: stored_use != 0,
-                    verdict: Verdict::stored(stored_use),
-                });
-            }
-            evidence.finish_segment();
-            let age = today.saturating_sub(when).max(0) as f64;
+            let age = today.saturating_sub(row.get(1)?).max(0) as f64;
             let decay = 2.0_f64.powf(-age / 7.0);
-            if decay > 0.0 {
-                if profile == crate::TransportProfile::Local {
-                    local.push((run, evidence.clone()));
+            // Another version can have written something else.
+            let learned = serde_json::from_str(row.get_ref(2)?.as_str()?);
+            let Some(learned) = learned.ok().filter(|_| decay > 0.0) else {
+                continue;
+            };
+            let (searches, segments) = Learned::apart(learned, default_start);
+            pooled.push_run(run, decay, &segments);
+            if profile == crate::TransportProfile::Local {
+                local.push(segments);
+            }
+            let searches = searches.into_iter().rev();
+            for search in searches.filter(|search| search.counts(default_start)) {
+                if !pooled.runs.is_empty() {
+                    // Newer comparisons decide. Most of them began where
+                    // this search ended.
+                    break 'runs;
                 }
-                let searches = std::mem::take(&mut evidence.searches);
-                pooled.push_run(run, decay, evidence);
-                let searches = searches.into_iter().rev();
-                for search in searches.filter(|search| search.counts(default_start)) {
-                    if !pooled.runs.is_empty() {
-                        // Newer comparisons decide. Most of them began where
-                        // this search ended.
-                        break 'runs;
-                    }
-                    let limit = !search.rejected.is_empty();
-                    if (found.as_ref()).is_none_or(|found| found.workers < search.workers) {
-                        found = Some(search);
-                    }
-                    // Without a limit, it only says that so many workers pay.
-                    if limit {
-                        break 'runs;
-                    }
+                let limit = !search.rejected.is_empty();
+                if (found.as_ref()).is_none_or(|(_, found)| found.workers < search.workers) {
+                    found = Some((run, search));
                 }
-                if pooled.runs.len() == 32 {
-                    break;
+                // Without a limit, it only says that so many workers pay.
+                if limit {
+                    break 'runs;
                 }
+            }
+            if pooled.runs.len() == 32 {
+                break;
             }
         }
         let hint = pooled.solve(specific, default_start, profile);
         let others = hint.as_ref().map_or(0, |hint| hint.workers);
-        if let Some(search) = found.filter(|search| search.workers > others) {
-            let place = (search.sequence, search.sequence);
+        if let Some((run, search)) = found.filter(|(_, search)| search.workers > others) {
             return Ok(Some(Hint {
-                run: search.run,
+                run,
                 workers: search.workers,
                 matched: if specific { "filesystems" } else { "route" }.into(),
                 refine: false,
-                speed: (search.workers > default_start)
-                    .then(|| speed_of(db, search.run, search.rate, place))
-                    .flatten(),
+                speed: search.speed.filter(|_| search.workers > default_start),
             }));
         }
         if let Some(mut hint) = hint {
@@ -454,10 +434,8 @@ pub(super) fn starting_count(
             // that did as well with fewer workers, on storage that has become
             // slow, says little about the speed that speaks for this many.
             if hint.workers > default_start {
-                hint.speed = local.iter().find_map(|(run, evidence)| {
-                    let (rate, span) =
-                        evidence.best_segment(hint.workers, default_start, profile)?;
-                    speed_of(db, *run, rate, span)
+                hint.speed = local.iter().find_map(|segments| {
+                    best_segment(segments, hint.workers, default_start, profile)?.speed
                 });
             }
             return Ok(Some(hint));
@@ -466,33 +444,44 @@ pub(super) fn starting_count(
     Ok(None)
 }
 
-/// Split the speed of a segment into bytes and files, by what arrived in the
-/// last of its observations. Only their full records tell these apart.
-fn speed_of(
-    db: &Connection,
-    run: i64,
-    rate: f64,
-    (first, last): (i64, i64),
-) -> Option<super::Speed> {
-    let mut records = db
-        .prepare(
-            "SELECT data FROM measurements JOIN events USING (run,sequence)
-             WHERE run=?1 AND sequence BETWEEN ?2 AND ?3 AND rate>0
-             ORDER BY sequence DESC LIMIT 20",
-        )
-        .ok()?;
-    let mut records = records.query(params![run, first, last]).ok()?;
-    let (mut bytes, mut files) = (0.0, 0.0);
-    while let Some(record) = records.next().ok()? {
-        let record: Value = serde_json::from_str(record.get_ref(0).ok()?.as_str().ok()?).ok()?;
-        bytes += record["data"]["bytes"].as_f64()?;
-        files += record["data"]["files"].as_f64()?;
+/// Remember what the run `id` has taught, and no more than that many runs.
+pub(super) fn learn(db: &Connection, id: i64, key: &ContextKey, learned: &Learned) -> Result<()> {
+    db.execute(
+        "INSERT INTO learned(run,day,route,mode,source_fs,destination_fs,data)
+         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        params![
+            id,
+            day(),
+            key.route,
+            key.mode,
+            key.source_filesystem,
+            key.destination_filesystem,
+            serde_json::to_string(learned)?
+        ],
+    )?;
+    // A place that is copied between often must not push out the others.
+    db.execute(
+        &format!(
+            "DELETE FROM learned WHERE route=?1 AND mode=?2 AND source_fs IS ?3
+             AND destination_fs IS ?4 AND id <= (SELECT id FROM learned
+                 WHERE route=?1 AND mode=?2 AND source_fs IS ?3 AND destination_fs IS ?4
+                 ORDER BY id DESC LIMIT 1 OFFSET {RUN_LIMIT})"
+        ),
+        params![
+            key.route,
+            key.mode,
+            key.source_filesystem,
+            key.destination_filesystem
+        ],
+    )?;
+    let count: i64 = db.query_row("SELECT count(*) FROM learned", [], |row| row.get(0))?;
+    if count > MOST_LEARNED {
+        db.execute(
+            "DELETE FROM learned WHERE id IN (SELECT id FROM learned ORDER BY id LIMIT ?1)",
+            [count - MOST_LEARNED],
+        )?;
     }
-    let activity = bytes + files * crate::FILE_CREDIT as f64;
-    (activity > 0.0).then(|| super::Speed {
-        bytes: rate * bytes / activity,
-        files: rate * files / activity,
-    })
+    Ok(())
 }
 
 /// Run facts for diagnostics, plus the same bounded tail that startup
@@ -522,7 +511,7 @@ impl Eligibility {
                 self.positive |= observation.rate > 0.0;
             }
             // Unusable intervals interrupt a measurement. Include them
-            // across periodic saves just as the measurements table does.
+            // across periodic saves.
             if self.tail.len() == OBSERVATION_LIMIT {
                 self.tail.pop_front();
             }
@@ -530,20 +519,20 @@ impl Eligibility {
         }
     }
 
-    pub(super) fn reusable(&self) -> bool {
+    /// None if there is nothing to learn from this run.
+    pub(super) fn learned(&self) -> Option<Learned> {
         if !self.consistent || self.incompatible || !self.has_comparison() {
-            return false;
+            return None;
         }
-        let mut evidence = RunEvidence {
-            usual: crate::start_local(),
-            ..RunEvidence::default()
-        };
+        let mut evidence = RunEvidence::default();
         for observation in &self.tail {
             evidence.push(*observation);
         }
         evidence.finish_segment();
-        let mut searches = evidence.searches.iter();
-        searches.any(|search| search.counts(evidence.usual)) || !evidence.edges().is_empty()
+        let usual = crate::start_local();
+        let (searches, segments) = evidence.learned.clone().apart(usual);
+        let tells = searches.iter().any(|search| search.counts(usual));
+        (tells || !edges(&segments).is_empty()).then_some(evidence.learned)
     }
 
     pub(super) fn has_comparison(&self) -> bool {
@@ -560,6 +549,9 @@ pub(super) struct Observation {
     pub usable: bool,
     /// Only for a score from first files.
     pub verdict: Option<Verdict>,
+    /// What arrived meanwhile.
+    pub bytes: f64,
+    pub files: f64,
 }
 
 /// What a copy did with a count after a score from its first files.
@@ -572,21 +564,14 @@ pub(crate) enum Verdict {
 }
 
 impl Verdict {
-    const ALL: [(Self, i64, &str); 3] = [
-        (Self::Stayed, 2, "stayed"),
-        (Self::GivenUp, 3, "given_up"),
-        (Self::CameDown, 4, "came_down"),
+    const ALL: [(Self, &str); 3] = [
+        (Self::Stayed, "stayed"),
+        (Self::GivenUp, "given_up"),
+        (Self::CameDown, "came_down"),
     ];
 
-    /// How the `usable` column says it. Older builds read all of them as
-    /// usable, and too short to count.
-    fn stored(usable: i64) -> Option<Self> {
-        let known = Self::ALL.iter().find(|known| known.1 == usable);
-        known.map(|known| known.0)
-    }
-
     pub(crate) fn name(self) -> &'static str {
-        Self::ALL[self as usize].2
+        Self::ALL[self as usize].1
     }
 }
 
@@ -609,16 +594,11 @@ impl Observation {
                 .unwrap_or(-1.0),
             usable: data["usable"] == true,
             verdict: (Verdict::ALL.iter())
-                .find(|known| data["verdict"] == known.2)
+                .find(|known| data["verdict"] == known.1)
                 .map(|known| known.0),
+            bytes: data["bytes"].as_f64().unwrap_or(0.0),
+            files: data["files"].as_f64().unwrap_or(0.0),
         })
-    }
-
-    pub(super) fn stored_use(&self) -> i64 {
-        match self.verdict.filter(|_| self.usable) {
-            Some(verdict) => Verdict::ALL[verdict as usize].1,
-            None => i64::from(self.usable),
-        }
     }
 
     fn valid(&self) -> bool {
@@ -631,8 +611,38 @@ impl Observation {
     }
 }
 
+/// What later copies learn from a run.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(super) struct Learned {
+    searches: Vec<Search>,
+    measured: Vec<Measured>,
+}
+
+/// In the order in which it happened.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Measured {
+    Segment(Segment),
+    /// First files were scored. What was measured before does not count any more if the
+    /// search does (`Search::counts`), as storage can have changed. This is the most
+    /// workers that it stood at, and whether it told more than that.
+    Scores {
+        workers: usize,
+        tells: bool,
+    },
+}
+
+/// Ordinary measurements with one count of workers.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct Segment {
+    workers: usize,
+    seconds: f64,
+    rate: f64,
+    speed: Option<Speed>,
+}
+
 /// Where a search by first files ended (`first_files`).
-#[derive(Clone)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Search {
     workers: usize,
     /// Larger counts that did not pay, and how fast they were. Without any, it
@@ -640,16 +650,47 @@ struct Search {
     rejected: BTreeMap<usize, f64>,
     /// Whether the copy began with more workers, and fewer were faster.
     came_down: bool,
-    /// The score of this count, and its place in the history.
+    /// The score of this count.
     rate: f64,
-    run: i64,
-    sequence: i64,
+    speed: Option<Speed>,
+}
+
+impl Learned {
+    /// The searches, and the ordinary measurements since the last one that counts.
+    /// `usual` is the start without a history.
+    fn apart(self, usual: usize) -> (Vec<Search>, Vec<Segment>) {
+        let mut segments = Vec::new();
+        for measured in self.measured {
+            match measured {
+                Measured::Segment(segment) => segments.push(segment),
+                Measured::Scores { workers, tells } if workers >= usual || tells => {
+                    segments.clear();
+                }
+                Measured::Scores { .. } => {}
+            }
+        }
+        (self.searches, segments)
+    }
+}
+
+/// The part of `rate` that is bytes, and that which is files, by what arrived.
+fn speed_of(rate: f64, arrived: impl Iterator<Item = (f64, f64)>) -> Option<Speed> {
+    let (bytes, files) = arrived.fold((0.0, 0.0), |sum, it| (sum.0 + it.0, sum.1 + it.1));
+    let activity = bytes + files * crate::FILE_CREDIT as f64;
+    (activity > 0.0).then(|| Speed {
+        bytes: rate * bytes / activity,
+        files: rate * files / activity,
+    })
 }
 
 impl Search {
     /// Whether it says anything about the next start.
     fn counts(&self, usual: usize) -> bool {
-        self.workers >= usual || self.came_down || self.crowded()
+        self.workers >= usual || self.tells()
+    }
+
+    fn tells(&self) -> bool {
+        self.came_down || self.crowded()
     }
 
     /// Whether storage serves only so few requests at once. Small copies begin
@@ -664,23 +705,18 @@ impl Search {
     }
 }
 
-#[derive(Clone, Default)]
+/// How many of the last observations of a segment tell how fast bytes and files came.
+const ARRIVALS: usize = 20;
+
+#[derive(Default)]
 struct RunEvidence {
-    /// The start without a history.
-    usual: usize,
-    searches: Vec<Search>,
-    /// Ordinary measurements since the last search that counts.
-    segments: Vec<(usize, f64, f64)>,
-    /// The place in the history of the next observation, and of the first and
-    /// the last one of every segment.
-    run: i64,
-    sequence: i64,
-    span: Option<(i64, i64)>,
-    spans: Vec<(i64, i64)>,
+    learned: Learned,
     current: Option<(i64, usize)>,
     current_rate: Option<f64>,
     reference: f64,
     recent: std::collections::VecDeque<(f64, f64)>,
+    /// What came with each observation of this segment.
+    arrived: std::collections::VecDeque<(f64, f64)>,
     total_secs: f64,
     total_activity: f64,
     total_intervals: usize,
@@ -697,23 +733,29 @@ impl RunEvidence {
         {
             // Only probe-length segments prioritize a recent severe collapse;
             // long settled segments keep their mean despite a brief tail dip.
-            self.segments.push((workers, 2.5, collapse_rate));
-            self.current_rate = Some(collapse_rate);
+            self.segment(workers, 2.5, collapse_rate);
         } else if self.total_intervals >= 2
             && self.total_secs >= 2.5 - 1e-6
             && self.total_activity > 0.0
         {
             let mean = self.total_activity / self.total_secs;
-            self.segments.push((workers, self.total_secs, mean));
-            self.current_rate = Some(mean);
+            self.segment(workers, self.total_secs, mean);
         }
-        if let Some(span) = (self.span.take()).filter(|_| self.spans.len() < self.segments.len()) {
-            self.spans.push(span);
-        }
+        self.arrived.clear();
         self.recent.clear();
         self.total_secs = 0.0;
         self.total_activity = 0.0;
         self.total_intervals = 0;
+    }
+
+    fn segment(&mut self, workers: usize, seconds: f64, rate: f64) {
+        self.learned.measured.push(Measured::Segment(Segment {
+            workers,
+            seconds,
+            rate,
+            speed: speed_of(rate, self.arrived.iter().copied()),
+        }));
+        self.current_rate = Some(rate);
     }
 
     fn severe_loss_rate(&self) -> Option<f64> {
@@ -754,8 +796,13 @@ impl RunEvidence {
             self.finish_segment();
             return;
         }
-        let first = self.span.map_or(self.sequence, |span| span.0);
-        self.span = Some((first, self.sequence));
+        if observation.rate > 0.0 {
+            if self.arrived.len() == ARRIVALS {
+                self.arrived.pop_front();
+            }
+            self.arrived
+                .push_back((observation.bytes, observation.files));
+        }
         self.recent
             .push_back((observation.rate, observation.seconds));
         self.total_secs += observation.seconds;
@@ -778,97 +825,94 @@ impl RunEvidence {
     fn first_files(&mut self, score: Observation, verdict: Verdict, begins: bool) {
         let stayed = verdict != Verdict::GivenUp;
         let came_down = verdict == Verdict::CameDown;
-        let last = self.searches.last_mut();
+        let arrived = Some((score.bytes, score.files)).filter(|_| score.rate > 0.0);
+        let speed = speed_of(score.rate, arrived.into_iter());
+        let Learned { searches, measured } = &mut self.learned;
+        let last = searches.last_mut();
         match last.filter(|last| !begins && last.workers != score.workers) {
             Some(last) if stayed => {
                 last.rejected.insert(last.workers, last.rate);
                 last.rejected.retain(|&workers, _| workers > score.workers);
                 last.came_down = came_down;
-                (last.workers, last.rate) = (score.workers, score.rate);
-                last.sequence = self.sequence;
+                (last.workers, last.rate, last.speed) = (score.workers, score.rate, speed);
             }
             Some(last) if score.workers > last.workers => {
                 last.rejected.insert(score.workers, score.rate);
             }
-            None if stayed => self.searches.push(Search {
+            None if stayed => searches.push(Search {
                 workers: score.workers,
                 rejected: BTreeMap::new(),
                 came_down,
                 rate: score.rate,
-                run: self.run,
-                sequence: self.sequence,
+                speed,
             }),
             // Fewer were slower, or its start is not among the observations.
             _ => {}
         }
-        let counts = |search: &Search| search.counts(self.usual);
-        if self.searches.last().is_some_and(counts) {
-            // Storage can have changed since.
-            self.segments.clear();
-            self.spans.clear();
-        }
-    }
-
-    /// The best segment at a count, unless this run alone would recommend fewer
-    /// workers: its speed, and its observations.
-    fn best_segment(
-        &self,
-        workers: usize,
-        default_start: usize,
-        profile: crate::TransportProfile,
-    ) -> Option<(f64, (i64, i64))> {
-        let best = (self.segments.iter().zip(&self.spans))
-            .filter(|(segment, _)| segment.0 == workers)
-            .map(|(segment, &span)| (segment.2, span))
-            .max_by(|a, b| a.0.total_cmp(&b.0))?;
-        if self.segments.iter().any(|segment| segment.0 < workers) {
-            let mut alone = PooledInference::default();
-            alone.push_run(0, 1.0, self.clone());
-            let hint = alone.solve_up_to(workers, false, default_start, profile)?;
-            if hint.workers != workers {
-                return None;
-            }
-        }
-        Some(best)
-    }
-
-    fn edges(&self) -> Vec<Edge> {
-        let mut out = Vec::new();
-        for pair in self.segments.windows(2) {
-            let (n_a, t_a, r_a) = pair[0];
-            let (n_b, t_b, r_b) = pair[1];
-            if n_a == n_b || r_a <= 0.0 || r_b <= 0.0 {
-                continue;
-            }
-            let ta = t_a.min(10.0);
-            let tb = t_b.min(10.0);
-            out.push(Edge {
-                a: n_a,
-                b: n_b,
-                diff: (r_b / r_a).ln(),
-                weight: (ta * tb) / (ta + tb),
+        let Some(last) = searches.last() else {
+            return;
+        };
+        let (now, now_tells) = (last.workers, last.tells());
+        if let Some(Measured::Scores { workers, tells }) = measured.last_mut() {
+            (*workers, *tells) = (now.max(*workers), now_tells || *tells);
+        } else {
+            measured.push(Measured::Scores {
+                workers: now,
+                tells: now_tells,
             });
         }
-        out
     }
+}
+
+/// The best segment at a count, unless this run alone would recommend fewer workers.
+fn best_segment(
+    segments: &[Segment],
+    workers: usize,
+    default_start: usize,
+    profile: crate::TransportProfile,
+) -> Option<Segment> {
+    let best = (segments.iter())
+        .filter(|segment| segment.workers == workers)
+        .max_by(|a, b| a.rate.total_cmp(&b.rate))?;
+    if segments.iter().any(|segment| segment.workers < workers) {
+        let mut alone = PooledInference::default();
+        alone.push_run(0, 1.0, segments);
+        let hint = alone.solve_up_to(workers, false, default_start, profile)?;
+        if hint.workers != workers {
+            return None;
+        }
+    }
+    Some(*best)
+}
+
+fn edges(segments: &[Segment]) -> Vec<Edge> {
+    let mut out = Vec::new();
+    for pair in segments.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if a.workers == b.workers || a.rate <= 0.0 || b.rate <= 0.0 {
+            continue;
+        }
+        let ta = a.seconds.min(10.0);
+        let tb = b.seconds.min(10.0);
+        out.push(Edge {
+            a: a.workers,
+            b: b.workers,
+            diff: (b.rate / a.rate).ln(),
+            weight: (ta * tb) / (ta + tb),
+        });
+    }
+    out
 }
 
 #[cfg(test)]
 fn infer_run(events: &[Value]) -> Option<(usize, bool)> {
-    let mut evidence = RunEvidence::default();
     let mut eligibility = Eligibility::default();
     for event in events {
         eligibility.push(event);
-        if let Some(observation) = Observation::from_event(event) {
-            evidence.push(observation);
-        }
     }
-    evidence.finish_segment();
-    if !eligibility.reusable() {
-        return None;
-    }
+    let (_, segments) = eligibility.learned()?.apart(0);
     let mut pooled = PooledInference::default();
-    pooled.push_run(1, 1.0, evidence);
+    pooled.push_run(1, 1.0, &segments);
     pooled
         .solve(true, 1, crate::TransportProfile::Ssh)
         .map(|h| (h.workers, h.refine))
@@ -997,19 +1041,6 @@ mod tests {
             let db = Connection::open(&path).unwrap();
             let saved = super::read_run(&db, 2).unwrap();
             assert_eq!(saved["summary"]["measurement_totals"], Value::Null);
-            let stored = db
-                .prepare(
-                    "SELECT rate FROM measurements WHERE run=2 AND workers=16 ORDER BY sequence",
-                )
-                .unwrap()
-                .query_map([], |r| r.get::<_, f64>(0))
-                .unwrap()
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .unwrap();
-            assert_eq!(
-                stored, rates,
-                "store every interval, including the transient"
-            );
             let next = super::super::tests::recorder(&path);
             assert_eq!(
                 next.starting_count(&key, false, 1, crate::TransportProfile::Ssh)
@@ -1166,41 +1197,6 @@ mod tests {
     }
 
     #[test]
-    fn old_measurement_format_is_inspectable_but_not_a_starting_input() {
-        let temp = crate::test_support::tempdir().unwrap();
-        let path = temp.path().join("history.sqlite");
-        let key = super::super::tests::key("a");
-        let writer = record(&path, &key, None, true, &[(8, 100.0), (16, 200.0)]);
-        // Unchanged summary representation from #548. No conversion or fallback
-        // should turn an unordered summary into ordered measurements.
-        let old = json!({"measured_worker_counts":2,"measurement_totals":{
-            "observations":{"8":[500.0,5.0,2],"16":[1000.0,5.0,2]},
-            "consistent":true,"incompatible":false}});
-        let db = Connection::open(&path).unwrap();
-        db.execute("UPDATE runs SET eligible=2,summary=?1", [old.to_string()])
-            .unwrap();
-        assert!(writer
-            .starting_count(&key, false, 1, crate::TransportProfile::Ssh)
-            .is_none());
-        assert_eq!(super::read_run(&db, 1).unwrap()["summary"], old);
-        let current = record(&path, &key, None, true, &[(8, 100.0), (16, 200.0)]);
-        assert_eq!(
-            current
-                .starting_count(&key, false, 1, crate::TransportProfile::Ssh)
-                .unwrap()
-                .workers,
-            16
-        );
-        // The historical recommendation query also excludes the new marker.
-        assert_eq!(
-            db.query_row("SELECT count(*) FROM runs WHERE eligible=1", [], |r| r
-                .get::<_, i64>(0))
-                .unwrap(),
-            0
-        );
-    }
-
-    #[test]
     fn capped_comparisons_support_lower_bounds_and_winners_below_the_cap() {
         let temp = crate::test_support::tempdir().unwrap();
         let path = temp.path().join("history.sqlite");
@@ -1287,7 +1283,7 @@ mod tests {
                     64
                 );
                 let db = Connection::open(&path).unwrap();
-                db.execute("UPDATE runs SET day=day-42 WHERE id=1", [])
+                db.execute("UPDATE learned SET day=day-42 WHERE run=1", [])
                     .unwrap();
                 // Only the evidence age changed. An old high lower bound must
                 // not veto every lower candidate until it leaves the window.
@@ -1347,14 +1343,14 @@ mod tests {
             }
         }
         let db = Connection::open(&path).unwrap();
-        let (eligible, observations): (i64, i64) = db
+        let (eligible, learned): (i64, i64) = db
             .query_row(
-                "SELECT count(*),(SELECT count(*) FROM measurements) FROM runs WHERE eligible=?1",
-                [MEASUREMENTS],
+                "SELECT count(*),(SELECT count(*) FROM learned) FROM runs WHERE eligible=?1",
+                [LEARNED_FROM],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!((eligible, observations), (1, 4 + 128 * 6));
+        assert_eq!((eligible, learned), (1, 1));
     }
 
     #[test]
@@ -1402,7 +1398,7 @@ mod tests {
             let marker: i64 = db
                 .query_row("SELECT eligible FROM runs WHERE id=?1", [id], |r| r.get(0))
                 .unwrap();
-            assert_eq!(marker == MEASUREMENTS, expected, "scenario {i}");
+            assert_eq!(marker == LEARNED_FROM, expected, "scenario {i}");
             assert_eq!(
                 writer
                     .starting_count(&key, false, 1, crate::TransportProfile::Ssh)
@@ -1410,14 +1406,15 @@ mod tests {
                 expected,
                 "scenario {i}"
             );
-            let measured: i64 = db
+            let logged: i64 = db
                 .query_row(
-                    "SELECT count(*) FROM measurements WHERE run=?1",
+                    "SELECT count(*) FROM events WHERE run=?1
+                     AND json_extract(data,'$.kind')='observation'",
                     [id],
                     |r| r.get(0),
                 )
                 .unwrap();
-            assert_eq!(measured, rows);
+            assert_eq!(logged, rows);
         }
     }
 
@@ -1504,23 +1501,24 @@ mod tests {
         assert_eq!(evidence.current_rate, Some(105.0));
     }
 
+    /// However long it was, and with whatever log.
     #[test]
-    fn long_runs_read_only_the_indexed_tail_of_measurements() {
+    fn a_lookup_reads_little() {
         let temp = crate::test_support::tempdir().unwrap();
         let path = temp.path().join("old.sqlite");
         let key = super::super::tests::key("a");
-        let writer = record(&path, &key, None, true, &[(8, 100.0), (16, 200.0)]);
-        let db = Connection::open(&path).unwrap();
-        db.execute_batch(
-            "DELETE FROM measurements;
-            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 50000)
-            INSERT INTO measurements SELECT 1,i,i,0,4,0.5,50,1 FROM n;
-            INSERT INTO measurements VALUES
-                (1,50001,0,1,8,2.5,100,1),(1,50002,0,1,8,2.5,100,1),
-                (1,50003,0,2,16,2.5,200,1),(1,50004,0,2,16,2.5,200,1);",
-        )
-        .unwrap();
-        drop(writer);
+        for _ in 0..RUN_LIMIT {
+            let writer = super::super::tests::recorder(&path);
+            writer.context(&key);
+            writer.event("learning_context", context()["data"].clone());
+            for row in 0..600 {
+                let (workers, rate) = [(8, 100.0), (16, 200.0)][row / 5 % 2];
+                let mut data = observation(workers, rate, true)["data"].clone();
+                data["seconds"] = json!(0.5);
+                writer.event("observation", data);
+            }
+            writer.complete(true, json!({}));
+        }
         let reader = Connection::open(&path).unwrap();
         assert_eq!(
             starting_count(&reader, &key, false, 1, crate::TransportProfile::Ssh,)
@@ -1530,11 +1528,73 @@ mod tests {
             16
         );
         let pages = super::super::tests::pages_read(&reader);
-        assert!(pages < 40, "lookup fetched {pages} pages for one run");
+        assert!(pages < 100, "lookup fetched {pages} pages");
     }
 
     #[test]
-    fn startup_reads_measurement_rows_without_parsing_diagnostics() {
+    fn what_a_copy_taught_outlives_its_log() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let path = temp.path().join("history.sqlite");
+        let key = super::super::tests::key("a");
+        record(&path, &key, None, true, &[(8, 100.0), (16, 200.0)]);
+        // Copies that measure nothing fill the history.
+        let other = super::super::tests::key("b");
+        let writer = record(&path, &other, None, true, &[]);
+        let db = Connection::open(&path).unwrap();
+        db.pragma_update(None, "foreign_keys", true).unwrap();
+        super::super::prune(&db, 1, 2).unwrap();
+        let logged: i64 = db
+            .query_row("SELECT count(*) FROM runs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(logged, 1);
+        let hint = writer.starting_count(&key, false, 1, crate::TransportProfile::Ssh);
+        assert_eq!(hint.unwrap().workers, 16);
+    }
+
+    #[test]
+    fn a_place_that_is_copied_often_leaves_room_for_others() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let db = super::super::open(&temp.path().join("history.sqlite")).unwrap();
+        let segment = |workers| {
+            Measured::Segment(Segment {
+                workers,
+                seconds: 2.5,
+                rate: 100.0 * workers as f64,
+                speed: None,
+            })
+        };
+        let learned = Learned {
+            searches: Vec::new(),
+            measured: vec![segment(8), segment(16)],
+        };
+        let key = super::super::tests::key;
+        let count = |of: Option<&ContextKey>| -> i64 {
+            let destination = of.and_then(|key| key.destination_filesystem.as_deref());
+            db.query_row(
+                "SELECT count(*) FROM learned WHERE ?1 IS NULL OR destination_fs=?1",
+                [destination],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        db.execute_batch("BEGIN").unwrap();
+        learn(&db, 1, &key("rare"), &learned).unwrap();
+        for run in 0..3 * RUN_LIMIT as i64 {
+            learn(&db, run, &key("often"), &learned).unwrap();
+        }
+        assert_eq!(count(Some(&key("often"))), RUN_LIMIT as i64);
+        assert_eq!(count(Some(&key("rare"))), 1);
+        // There is an end to that. The oldest ones go.
+        for place in 0..MOST_LEARNED {
+            learn(&db, 1, &key(&format!("place {place}")), &learned).unwrap();
+        }
+        assert_eq!(count(None), MOST_LEARNED);
+        assert_eq!(count(Some(&key("rare"))), 0);
+        assert_eq!(count(Some(&key("place 0"))), 1);
+    }
+
+    #[test]
+    fn startup_does_not_need_the_log() {
         let temp = crate::test_support::tempdir().unwrap();
         let path = temp.path().join("history.sqlite");
         let key = super::super::tests::key("a");
@@ -1581,12 +1641,15 @@ mod tests {
                         rate,
                         usable: true,
                         verdict: None,
+                        bytes: 0.0,
+                        files: 0.0,
                     });
                 }
             }
             run.finish_segment();
-            run.best_segment(16, 1, crate::TransportProfile::Local)
-                .map(|(rate, _)| rate)
+            let (_, segments) = run.learned.apart(1);
+            best_segment(&segments, 16, 1, crate::TransportProfile::Local)
+                .map(|segment| segment.rate)
         };
         // The storage became faster at 32 workers. All counts did equally well.
         let faster = [
@@ -1672,10 +1735,6 @@ mod tests {
         );
         // Over a network, speed is not looked up.
         assert_eq!(hint(&slow, &key, Ssh), (5, 16, None));
-        // Without the full records there is only the count.
-        let db = Connection::open(&path).unwrap();
-        db.execute("DROP TABLE events", []).unwrap();
-        assert_eq!(hint(&slow, &key, Local), (5, 16, None));
     }
 
     #[test]
@@ -1711,17 +1770,6 @@ mod tests {
             assert_eq!(hint.as_ref().map(|hint| hint.workers), expected);
             // Its speed is known too.
             assert_eq!(hint.is_some_and(|hint| hint.speed.is_some()), first_files);
-            // To older builds they are just usable observations.
-            let stored: Vec<i64> = Connection::open(&path)
-                .unwrap()
-                .prepare("SELECT usable FROM measurements ORDER BY sequence")
-                .unwrap()
-                .query_map([], |row| row.get(0))
-                .unwrap()
-                .map(Result::unwrap)
-                .collect();
-            let first = if first_files { [2, 2, 2, 3] } else { [1; 4] };
-            assert_eq!(stored, [&first[..], &[1; 6]].concat());
         }
     }
 
@@ -1869,37 +1917,6 @@ mod tests {
         let same = search(&[8, -16, -4]);
         assert_eq!(taught(&[few.clone(), same.clone()]), Some(8));
         assert_eq!(taught(&[[few, same].concat()]), Some(8));
-    }
-
-    #[test]
-    fn old_summaries_remain_inspectable_without_startup_backfill() {
-        let temp = crate::test_support::tempdir().unwrap();
-        let path = temp.path().join("history.sqlite");
-        let key = super::super::tests::key("a");
-        let writer = record(&path, &key, None, true, &[(8, 100.0), (16, 200.0)]);
-        let db = Connection::open(&path).unwrap();
-        let run = super::read_run(&db, 1).unwrap();
-        assert_eq!(run["recommendation_eligible"], true);
-        assert!(run.get("selected_workers").is_none());
-        assert_eq!(
-            writer
-                .starting_count(&key, false, 1, crate::TransportProfile::Ssh)
-                .unwrap()
-                .workers,
-            16
-        );
-        // Earlier writers used 0 (no evidence), 1 (recommendation), or 2
-        // (measurement totals, with bounds added in 3). None is backfilled.
-        for old_eligibility in [0, 1, 2, 3] {
-            db.execute("UPDATE runs SET eligible=?1", [old_eligibility])
-                .unwrap();
-            assert!(writer
-                .starting_count(&key, false, 1, crate::TransportProfile::Ssh)
-                .is_none());
-            let run = super::read_run(&db, 1).unwrap();
-            assert_eq!(run["recommendation_eligible"], false);
-            assert_eq!(run["summary"], json!({}));
-        }
     }
 
     #[test]
@@ -2153,11 +2170,14 @@ mod tests {
                             rate: n as f64,
                             usable: true,
                             verdict: None,
+                            bytes: 0.0,
+                            files: 0.0,
                         });
                     }
                 }
                 evidence.finish_segment();
-                pooled.push_run(r as i64 + 1, 1.0, evidence);
+                let (_, segments) = evidence.learned.apart(1);
+                pooled.push_run(r as i64 + 1, 1.0, &segments);
             }
             pooled
         };

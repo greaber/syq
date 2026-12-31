@@ -359,7 +359,10 @@ no ECN counts.
 Very short copies can leave no record. An `incomplete` entry can mean the
 copy is still running, was interrupted or couldn't save its final update.
 If several copies finish together, some records may be missing or
-incomplete. To delete the history and reset remembered counts and connections,
+incomplete. Once the history is full, its oldest entries go. What later copies
+learn from them is kept apart, so it outlasts any number of small copies.
+
+To delete the history and reset remembered counts and connections,
 run `syq tuning-cache clear`.
 
 The history holds opaque endpoint, filesystem, and network-address

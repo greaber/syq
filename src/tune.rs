@@ -206,7 +206,9 @@ mod integration_tests {
         let db = Connection::open(path).unwrap();
         let first = db
             .query_row(
-                "SELECT workers,usable FROM measurements ORDER BY sequence LIMIT 1",
+                "SELECT json_extract(data,'$.data.active'),json_extract(data,'$.data.usable')
+                 FROM events WHERE json_extract(data,'$.kind')='observation'
+                 ORDER BY sequence LIMIT 1",
                 [],
                 |row| Ok((row.get::<_, u32>(0)?, row.get::<_, bool>(1)?)),
             )

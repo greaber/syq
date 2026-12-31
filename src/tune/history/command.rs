@@ -179,7 +179,7 @@ fn run_with_history(matches: &clap::ArgMatches, path: Option<std::path::PathBuf>
             }
         }
         Some(("clear", _)) => {
-            db.execute("DELETE FROM runs", [])?;
+            db.execute_batch("DELETE FROM runs; DELETE FROM learned;")?;
             // Return the freed space; VACUUM's cost follows the kept data.
             db.execute_batch("VACUUM;")?;
             writeln!(output, "Cleared tuning history.")?;
