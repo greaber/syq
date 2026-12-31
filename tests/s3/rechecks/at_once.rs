@@ -170,32 +170,66 @@ fn refused_files_are_copied_as_usual() {
     assert_eq!(copy(true), copy(false));
 }
 
-/// A file that fails for another reason fails as usual, without another try.
+/// A single refused file is looked up as one of several, with a listing.
 #[test]
-fn a_failed_file_is_not_sent_again() {
+fn one_refused_file_is_looked_up_in_the_listing() {
+    let store = store();
+    store.put("backup/b", b"other", &[]);
+    succeeds(&store, store.upload_to_known(&[]));
+    let log = store.log();
+    let asked = log.iter().position(|sent| is_question(sent)).unwrap();
+    assert_eq!((asked, &log[asked][..]), (FILES.len() + 1, "LIST backup/*"));
+    assert_eq!(store.contents("b"), b"b");
+}
+
+/// A file that fails for another reason gets its usual attempts, and fails as usual.
+#[test]
+fn a_failed_file_gets_its_usual_attempts() {
     let store = store();
     *store.state.unwritable.lock().unwrap() = Some("backup/b");
     let output = store.upload_to_known(&["--s3-retries", "0"]);
     assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
-    assert_eq!(store.about("b"), ["PUT"]);
+    let sent = store.about("b").into_iter().filter(|sent| sent == "PUT");
+    assert_eq!(sent.count(), 2);
     for name in ["a", "c"] {
         assert_eq!(store.contents(name), name.as_bytes());
     }
 }
 
-/// What makes all of a copy fail is still one failure, not one for each file.
+/// What makes all of a copy fail is still one failure, not one for each file, and counts
+/// the same files.
 #[test]
 fn a_copy_fails_as_a_whole() {
-    let store = store();
-    store.state.expired_token.store(true, Ordering::Relaxed);
-    let at_once = store.upload_to_known(&[]);
-    assert!(store.log()[0].starts_with("PUT"), "{:?}", store.log());
-    store.forget();
-    let asks_first = store.upload_to_known(&[]);
-    assert!(is_question(&store.log()[0]), "{:?}", store.log());
-    assert_eq!(at_once.status.code(), Some(1));
-    assert_eq!(asks_first.status.code(), Some(1));
-    assert_eq!(output_text(&at_once), output_text(&asks_first));
+    for (status, code) in [
+        (400, "ExpiredToken"),
+        (500, "InternalError"),
+        (403, "AccessDenied"),
+    ] {
+        let store = store();
+        *store.state.refuses.lock().unwrap() = Some((status, code));
+        let copy = || {
+            let options = ["--s3-retries=1", "--results=results"];
+            let output = store.upload_to_known(&options);
+            assert_eq!(output.status.code(), Some(1), "{code}");
+            let results = std::fs::read_to_string(store.path("results")).unwrap();
+            std::fs::remove_file(store.path("results")).unwrap();
+            let last = results.lines().last().unwrap().to_owned();
+            (output_text(&output), without_times(&last), store.log())
+        };
+        let (at_once, asks_first) = (copy(), {
+            store.forget();
+            copy()
+        });
+        assert!(at_once.2[0].starts_with("PUT"), "{:?}", at_once.2);
+        assert!(is_question(&asks_first.2[0]), "{:?}", asks_first.2);
+        assert_eq!((at_once.0, at_once.1), (asks_first.0, asks_first.1));
+    }
+}
+fn without_times(record: &str) -> serde_json::Value {
+    let mut record: serde_json::Value = serde_json::from_str(record).unwrap();
+    let fields = record.as_object_mut().unwrap();
+    fields.remove("timings");
+    record
 }
 
 /// Syq remembers these files as well as others, though it has not heard from the

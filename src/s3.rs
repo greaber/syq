@@ -492,6 +492,11 @@ impl Options {
         self.endpoint.as_deref().is_some_and(is_cloudflare)
     }
 
+    /// Whether the user has given headers for any requests.
+    pub fn has_headers(&self) -> bool {
+        !self.headers.is_empty() || !self.write_headers.is_empty()
+    }
+
     pub fn headers_for<'a>(
         &self,
         method: &str,

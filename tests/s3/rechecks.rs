@@ -57,8 +57,8 @@ struct State {
     unreadable: Mutex<Option<&'static str>>,
     /// An object that cannot be written, as if the service had a problem.
     unwritable: Mutex<Option<&'static str>>,
-    /// Refuse all requests for their credentials.
-    expired_token: AtomicBool,
+    /// Refuse all requests with this status and code.
+    refuses: Mutex<Option<(u16, &'static str)>>,
     /// The marker of the directory that is listed has expired.
     expired: AtomicBool,
     /// Leave out that a page is the last.
@@ -229,9 +229,9 @@ fn respond(
     }
     let mut objects = state.objects.lock().unwrap();
     state.log.lock().unwrap().push(request);
-    if state.expired_token.load(Ordering::Relaxed) {
-        let text = b"<Error><Code>ExpiredToken</Code></Error>";
-        return reply_and_stay(socket, 400, &[date], text, method == "HEAD");
+    if let Some((status, code)) = *state.refuses.lock().unwrap() {
+        let text = format!("<Error><Code>{code}</Code></Error>");
+        return reply_and_stay(socket, status, &[date], text.as_bytes(), method == "HEAD");
     }
     let metadata = || {
         let given = headers.iter();
@@ -458,7 +458,7 @@ impl Store {
             undivided: AtomicUsize::new(0),
             unreadable: Mutex::default(),
             unwritable: Mutex::default(),
-            expired_token: AtomicBool::new(false),
+            refuses: Mutex::default(),
             expired: AtomicBool::new(false),
             undecided: AtomicBool::new(false),
             empty_token: AtomicBool::new(false),

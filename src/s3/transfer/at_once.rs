@@ -2,9 +2,9 @@
 //!
 //! That question takes a round trip and what the service needs to answer it. For a
 //! few small files that is much of the copy. So they are sent on the condition that
-//! nothing has their name yet. Where something has, the service refuses them, and
-//! they are copied like any others after that: compared with what is there, and kept
-//! or replaced.
+//! nothing has their name yet. Where something has, the service refuses them. Files
+//! that were not stored, for this or any other reason, are then copied as if this had
+//! not happened: compared with what is there, and kept or replaced.
 //!
 //! That needs a service that keeps to the condition. Some ignore it, and would
 //! replace what is there.
@@ -55,6 +55,8 @@ impl Engine {
             && discovery::trusts_absence(&self.args)
             && self.bandwidth.is_none()
             && !self.paced_link()
+            // A request with Google's condition can have no headers of others.
+            && !(self.options.is_google() && self.options.has_headers())
             // Without notes, each repetition would send them in vain.
             && self.are_new(plan).unwrap_or(false)
     }
@@ -67,26 +69,22 @@ impl Engine {
         let keys = plan.iter().map(|source| source.key.as_str());
         note(&directory.join("syq/s3-sent"), &bucket, keys)
     }
-    /// Upload the files of `plan` if nothing has their keys. Returns those that the
-    /// service refuses, for that or another reason that may go for all of them, such as
-    /// the credentials, and the bytes of the others.
-    pub(super) async fn send_new(
-        self: &Arc<Self>,
-        plan: Vec<Source>,
-    ) -> Result<(Vec<Source>, u64)> {
+    /// Upload the files of `plan` if nothing has their keys. Returns those that were not
+    /// stored, for whatever reason. Each has just one attempt, which says nothing about
+    /// the service, since the usual ones follow.
+    pub(super) async fn send_new(self: &Arc<Self>, plan: Vec<Source>) -> Result<Vec<Source>> {
         let sizes = plan.iter().map(|source| source.meta.len);
         let workers = self.batch_workers(sizes, |_| Some(Listed::Unknown))?;
-        let left = Arc::new(Mutex::new((Vec::new(), 0)));
+        let left = Arc::new(Mutex::new(Vec::new()));
         parallel(plan, workers, |source| {
             let (engine, left) = (self.clone(), left.clone());
             async move {
                 match engine.send_if_new(source.clone()).await {
-                    Some(result) => {
-                        left.lock().await.1 += source.meta.len;
+                    Ok(outcome) => {
                         let (label, key) = (&source.label, &source.key);
-                        engine.settle(label, key, source.kind(), &result, None);
+                        engine.settle(label, key, source.kind(), &Ok(outcome), None);
                     }
-                    None => left.lock().await.0.push(source),
+                    Err(_) => left.lock().await.push(source),
                 }
                 Ok(())
             }
@@ -96,21 +94,13 @@ impl Engine {
         let left = std::mem::take(&mut *left.lock().await);
         Ok(left)
     }
-    async fn send_if_new(self: &Arc<Self>, source: Source) -> Option<Result<Outcome>> {
-        let prepared = self.prepare_upload(source, Listed::Absent, 0, None).await;
-        let mut prepared = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) => return Some(Err(error)),
-        };
+    async fn send_if_new(self: &Arc<Self>, source: Source) -> Result<Outcome> {
+        let prepared = self.prepare_upload(source, Listed::Absent, 0, None);
+        let mut prepared = prepared.await?;
         if let UploadPreparation::Ready(upload) = &mut prepared {
-            upload.must_be_new = true;
+            (upload.must_be_new, upload.once) = (true, true);
         }
-        let result = self.execute_upload(prepared).await;
-        let refused = |error: &anyhow::Error| {
-            let failure = error.downcast_ref::<client::RequestFailure>();
-            failure.is_some_and(client::RequestFailure::refused)
-        };
-        (!result.as_ref().is_err_and(refused)).then_some(result)
+        self.execute_upload(prepared).await
     }
 }
 

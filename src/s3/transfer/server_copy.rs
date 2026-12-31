@@ -356,8 +356,10 @@ impl Engine {
                     .await?;
             }
         } else {
-            self.discover_destination(&mut plan, &prune.scopes, copy_destination_key)
-                .await?;
+            if plan.len() >= 2 {
+                self.discover_destination(&mut plan, &prune.scopes, copy_destination_key)
+                    .await?;
+            }
             copied = self.compare_plan(&plan).await?;
         }
         let places = self.copied_places(&plan, copied && !larger)?;
