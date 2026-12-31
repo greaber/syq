@@ -1881,8 +1881,9 @@ pub(super) async fn list_limited(
     /// Notes refusals of requests that an exact-prefix IAM policy may deny.
     struct Checked<'a> {
         continuations: Option<continuations::Continuations<'a>>,
-        /// A second request for the root transferred a full page of objects.
-        full_probe: AtomicBool,
+        /// The spare has carried a substantial response or the previous
+        /// listing was long enough to make up for a slow start.
+        use_spare: AtomicBool,
         inner: &'a listing::S3,
         root: &'a str,
         discovery_denied: AtomicBool,
@@ -1971,8 +1972,8 @@ pub(super) async fn list_limited(
                         let page = stream.page(token, |next| async move {
                             source.page(root, false, Some(&next), None).await
                         });
-                        return transport::FULL_PROBE
-                            .scope(self.full_probe.load(Relaxed), page)
+                        return transport::USE_SPARE
+                            .scope(self.use_spare.load(Relaxed), page)
                             .await;
                     }
                 }
@@ -2000,12 +2001,12 @@ pub(super) async fn list_limited(
                     self.note(&page, prefix, first);
                 } else if self.continuations.is_none()
                     && prefix == self.root
-                    && page.entries.len() >= engine::split::PAGE
+                    && page.entries.len() >= engine::split::PAGE / 2
                 {
                     // A short reply naming only directories can leave the
                     // idle connection several round trips behind the one
                     // already sending full pages.
-                    self.full_probe.store(true, Relaxed);
+                    self.use_spare.store(true, Relaxed);
                 }
                 Ok(page)
             })
@@ -2035,7 +2036,11 @@ pub(super) async fn list_limited(
         && !beside;
     let mut store = Checked {
         continuations: None,
-        full_probe: AtomicBool::new(false),
+        // On a repeat, the idle connection may have carried only a
+        // metadata check. Allow several pages for it to get up to speed.
+        use_spare: AtomicBool::new(
+            places.is_some_and(|seen| seen.len() >= 8 * engine::split::PAGE),
+        ),
         inner: &inner,
         root: prefix,
         discovery_denied: AtomicBool::new(false),
@@ -2143,7 +2148,7 @@ pub(super) async fn list_limited(
                 Err(_) => {
                     // A discarded split can leave a cold metadata socket
                     // idle, even if it got a full page on a different one.
-                    store.full_probe.store(false, Relaxed);
+                    store.use_spare.store(false, Relaxed);
                     fallback = store.discovery_denied.load(Relaxed);
                     places = None;
                     forget();

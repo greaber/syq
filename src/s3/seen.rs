@@ -544,7 +544,7 @@ impl Seen {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.current.len()
     }
     fn at(&self, index: usize) -> &[u8] {

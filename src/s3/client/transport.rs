@@ -265,14 +265,14 @@ impl Transport {
 }
 
 tokio::task_local! {
-    /// The parallel directory lookup returned a full page of objects.
-    pub(super) static FULL_PROBE: bool;
+    /// This listing is likely to benefit from an idle HTTP/1.1 connection.
+    pub(super) static USE_SPARE: bool;
 }
 
 fn on_spare(request: &http::Request<SdkBody>) -> bool {
     // Both dispatch and response handling must agree on which requests
     // can use the idle pool while the earlier page is still in flight.
-    FULL_PROBE.try_with(|full| *full).unwrap_or(false) && continuations::listing(request)
+    USE_SPARE.try_with(|use_spare| *use_spare).unwrap_or(false) && continuations::listing(request)
 }
 
 /// Give a request that could have a body, but has none, a length of zero, as

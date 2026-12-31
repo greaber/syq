@@ -652,7 +652,7 @@ async fn an_http1_listing_can_start_the_next_page_on_an_idle_connection() {
                 next.unwrap();
             }
         };
-        let walk = super::FULL_PROBE.scope(spare != Spare::Cold, walk);
+        let walk = super::USE_SPARE.scope(spare != Spare::Cold, walk);
         tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(wire, walk) })
             .await
             .expect("listing did not finish");
@@ -667,12 +667,10 @@ async fn an_http1_listing_can_start_the_next_page_on_an_idle_connection() {
     }
 }
 
-// Only an ordinary listing that keeps the first page from the parallel
-// check can count on its spare. A fallback starts over with another socket.
 #[tokio::test]
-async fn only_a_full_parallel_probe_allows_http1_page_overlap() {
+async fn a_warm_spare_or_a_long_previous_listing_allows_http1_page_overlap() {
     use crate::s3::{
-        client::{list_limited, throttling_tests::client, ListOptions},
+        client::{list_limited, throttling_tests::client, ListOptions, Object},
         listing::{engine::split::Expected, S3},
         seen::Seen,
     };
@@ -687,10 +685,11 @@ async fn only_a_full_parallel_probe_allows_http1_page_overlap() {
             let uri = request.uri();
             let probe = uri.contains("delimiter=");
             let (n, truncated) = if uri.contains("continuation-token=") {
-                self.used
-                    .lock()
-                    .unwrap()
-                    .push(super::FULL_PROBE.try_with(|full| *full).unwrap_or(false));
+                self.used.lock().unwrap().push(
+                    super::USE_SPARE
+                        .try_with(|use_spare| *use_spare)
+                        .unwrap_or(false),
+                );
                 (0, false)
             } else if probe {
                 (self.entries, true)
@@ -714,13 +713,36 @@ async fn only_a_full_parallel_probe_allows_http1_page_overlap() {
         }
     }
 
-    for (entries, old_plan, allowed) in [
-        (1000, false, true),
-        (999, false, false),
-        (1000, true, false),
+    for (entries, old_plan, previous, allowed) in [
+        (1000, false, 0, true),
+        (500, false, 0, true),
+        (499, false, 0, false),
+        (1000, true, 0, false),
+        (0, false, 8000, true),
+        (0, false, 7999, false),
+        (1000, true, 8000, false),
     ] {
         let temp = crate::test_support::tempdir().unwrap();
+        if previous != 0 {
+            let seen = Seen::open_in(temp.path(), "dir/");
+            for i in 0..previous {
+                seen.learn(
+                    &Object {
+                        key: format!("dir/{i:04}"),
+                        size: 1,
+                        etag: "\"a\"".into(),
+                        version: None,
+                        metadata: None,
+                        checksums: Default::default(),
+                        mtime: 1,
+                    },
+                    100,
+                );
+            }
+            seen.save();
+        }
         let seen = Seen::open_in(temp.path(), "dir/");
+        assert_eq!(seen.len(), previous);
         let used = Arc::new(Mutex::new(Vec::new()));
         let service = client(Flat {
             entries,
@@ -747,7 +769,7 @@ async fn only_a_full_parallel_probe_allows_http1_page_overlap() {
             ListOptions {
                 overlap_pages: true,
                 seen: Some(&seen),
-                again: true,
+                again: previous == 0,
                 ..Default::default()
             },
         )
@@ -757,7 +779,7 @@ async fn only_a_full_parallel_probe_allows_http1_page_overlap() {
         assert_eq!(
             *used.lock().unwrap(),
             [allowed],
-            "entries {entries}, previous plan {old_plan}"
+            "entries {entries}, previous plan {old_plan}, records {previous}"
         );
     }
 }
