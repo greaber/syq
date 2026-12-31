@@ -25,12 +25,12 @@ pub(super) enum SmallPutResult {
 
 type SmallPutOutcome = Result<SmallPutResult>;
 
-/// A failed tail probe whose recheck found a larger regular source.
-/// The observed size must replace the scanned one before staging.
+/// The source of a file could not be hashed to its end, and a recheck found a regular
+/// file of another size. That size must replace the scanned one before staging.
 #[derive(Debug)]
-struct SourceGrew(Entry);
+struct SourceResized(Entry);
 
-impl std::fmt::Display for SourceGrew {
+impl std::fmt::Display for SourceResized {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("source changed during transfer")
     }
@@ -3066,7 +3066,7 @@ impl Worker {
     /// A source retry or a switch to replacement absorbs the error.
     /// A lost transport still has to be reported to the worker.
     fn end_failed_probe(&self, idx: usize, error: &anyhow::Error) -> bool {
-        if let Some(SourceGrew(now)) = error.downcast_ref() {
+        if let Some(SourceResized(now)) = error.downcast_ref() {
             let job = self.job(idx);
             if job.attempt + 1 < MAX_ATTEMPTS {
                 self.refresh_unpublished(idx, &job, now.clone());
@@ -3225,14 +3225,14 @@ impl Worker {
                 Some(pair)
             };
             if let Some((bytes, reply)) = ready {
-                matched = self.equal_window_reply(job, bytes, reply, false);
+                matched = self.equal_window_reply(job, bytes, reply);
             }
             if failed || !matches!(matched, Ok(true)) {
                 break;
             }
         }
         if let Some((bytes, reply)) = pending {
-            let last = self.equal_window_reply(job, bytes, reply, true);
+            let last = self.equal_window_reply(job, bytes, reply);
             matched = matched.and_then(|prior| last.map(|same| prior && same));
         }
         matched
@@ -3243,7 +3243,6 @@ impl Worker {
         job: &WorkerJob,
         len: u64,
         source: Result<crate::conn::PendingReply>,
-        speculative: bool,
     ) -> Result<bool> {
         // Drain both endpoints even when one reports an ordinary file error.
         let source = source.and_then(|pending| self.src.take_reply(pending));
@@ -3251,24 +3250,7 @@ impl Worker {
         let source = source?;
         let (destination, held_len, _) =
             Self::destination_hashes(ok(destination?, "hash retained equality window")?)?;
-        // A short hash is valid only at the source's current EOF. Growth
-        // since scanning can invalidate the early tail request, even for
-        // a file whose first block already differs. Retry immediately on
-        // confirmed growth. The original source might be back by the
-        // publication check, hiding the use of a stale length.
-        if speculative
-            && !len.is_multiple_of(self.opts.block)
-            && matches!(source, Response::Err(_) | Response::EndpointError(_))
-        {
-            let request = super::publication::source_recheck_request(std::slice::from_ref(job));
-            let now = super::publication::single_recheck_reply(self.src.call(request)?)?;
-            if let Some(now) =
-                now.filter(|entry| entry.kind == Kind::File && entry.size > job.entry.size)
-            {
-                return Err(anyhow::Error::msg(SourceGrew(now)));
-            }
-        }
-        let source = Self::hashes(ok(source, "hash equality window")?)?;
+        let source = self.source_hashes(job, len, source, "hash equality window")?;
         Ok(held_len == Some(job.entry.size)
             && source.len() as u64 == len.div_ceil(self.opts.block)
             && source == destination)
@@ -3720,7 +3702,7 @@ impl Worker {
 
     /// `diff_final_and_hold` in windows of as many blocks as one response
     /// carries; the receiver holds the file from the first window on.
-    fn diff_final_windows(&mut self, job: &WorkerJob) -> Result<BlockDiff> {
+    pub(super) fn diff_final_windows(&mut self, job: &WorkerJob) -> Result<BlockDiff> {
         let block = self.opts.block;
         let size = job.entry.size;
         let window = self.hash_window();
@@ -3760,7 +3742,7 @@ impl Worker {
             })?;
             let source = self.src.recv();
             let destination = self.dst.recv();
-            let source = Self::hashes(ok(source?, "hash source")?)?;
+            let source = self.source_hashes(job, len, source?, "hash source")?;
             let (destination, held_len, refused) =
                 Self::destination_hashes(ok(destination?, "hash and retain destination basis")?)?;
             if off == 0 {
@@ -3806,7 +3788,7 @@ impl Worker {
             None => self.src.recv(),
         };
         let destination_response = self.dst.recv();
-        let source = Self::hashes(ok(source_response?, "hash source")?)?;
+        let source = self.source_hashes(job, size, source_response?, "hash source")?;
         // Seeding a basis prepares the file; the other requests only read.
         let destination_response = if seeds {
             change_ok(destination_response?, destination_label)
@@ -3820,6 +3802,33 @@ impl Worker {
             held_len,
             refused,
         })
+    }
+
+    /// The hashes of `len` bytes of the source, which can end at the end of the file.
+    fn source_hashes(
+        &mut self,
+        job: &WorkerJob,
+        len: u64,
+        response: Response,
+        label: &str,
+    ) -> Result<Vec<ContentDigest>> {
+        // A short hash is valid only at the source's current EOF. Another
+        // size than the scan found invalidates the request, even for a file
+        // whose first block already differs. Retry immediately if the size is
+        // confirmed. The original source might be back by the publication
+        // check, hiding the use of a stale length.
+        if !len.is_multiple_of(self.opts.block)
+            && matches!(response, Response::Err(_) | Response::EndpointError(_))
+        {
+            let request = super::publication::source_recheck_request(std::slice::from_ref(job));
+            let now = super::publication::single_recheck_reply(self.src.call(request)?)?;
+            if let Some(now) =
+                now.filter(|entry| entry.kind == Kind::File && entry.size != job.entry.size)
+            {
+                return Err(anyhow::Error::msg(SourceResized(now)));
+            }
+        }
+        Self::hashes(ok(response, label)?)
     }
 
     fn source_hash_request(&self, job: &WorkerJob) -> Request {

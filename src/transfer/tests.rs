@@ -7659,6 +7659,54 @@ fn equality_windows_do_not_discard_a_tail_error_on_an_unchanged_source() {
     assert_eq!(dst.lock().unwrap().received, 2);
 }
 
+/// A source that is longer or shorter than the scan found is looked at again, however it
+/// is compared.
+#[test]
+fn a_comparison_notices_a_source_of_another_size() {
+    let size = (8 << 20) + 5;
+    for windows in [false, true] {
+        for now in [size - 3, size, size + 4] {
+            let (sched, _, job) = pipeline_ranges(&[(0, size)]);
+            let mut found = job.entry.to_entry();
+            found.size = now;
+            let src = Arc::new(Mutex::new(PipelineState {
+                defers: true,
+                replies: [
+                    Response::Err("no hash at the end".into()),
+                    Response::Stats(vec![Some(found)]),
+                ]
+                .into(),
+                ..Default::default()
+            }));
+            let dst = Arc::new(Mutex::new(PipelineState {
+                replies: [Response::HeldHashes {
+                    hashes: vec![[1; 32]; 3],
+                    len: size,
+                    refused: None,
+                }]
+                .into(),
+                ..Default::default()
+            }));
+            let mut worker = pipeline_worker(&sched, &src, &dst, true);
+            Arc::get_mut(&mut worker.opts).unwrap().block = 4 << 20;
+            let diff = if windows {
+                worker.diff_final_windows(&job)
+            } else {
+                worker.diff_final_and_hold(&job)
+            };
+            let error = diff.err().unwrap();
+            let expected = if now == size {
+                "no hash at the end"
+            } else {
+                "source changed during transfer"
+            };
+            assert!(error.to_string().contains(expected), "{now}: {error:#}");
+            // The destination has answered as well.
+            assert_eq!(dst.lock().unwrap().received, 1);
+        }
+    }
+}
+
 #[test]
 fn comparing_pull_pipelines_remote_reads_with_a_synchronous_destination() {
     for final_basis in [false, true] {

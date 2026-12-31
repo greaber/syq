@@ -1790,6 +1790,36 @@ fn remote_equality_never_stages_the_scanned_length_after_confirmed_growth() {
     }
 }
 
+/// A file that gets another size before it is compared is copied as it is then.
+#[cfg(debug_assertions)]
+#[test]
+fn a_source_that_grows_or_shrinks_before_it_is_compared_is_copied() {
+    let old = prng(5 << 20, 1791);
+    let longer = [&old[..], b"more"].concat();
+    for new in [&longer[..], &old[..5_000_000]] {
+        let t = Tmp::new();
+        write(&t.path("src"), &old);
+        write(&t.path("dst"), &old);
+        set_mtime(&t.path("dst"), 1);
+        let (ready, go_on) = (t.path("ready"), t.path("continue"));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args(["cp", "--no-progress", "--compare", "hash"])
+            .args([&t.s("src"), "--as", &t.s("dst")])
+            .env("SYQ_TEST_EQUALITY_READY_FILE", &ready)
+            .env("SYQ_TEST_EQUALITY_CONTINUE_FILE", &go_on)
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "the start of equality comparison");
+        write(&t.path("src"), new);
+        release_confinement_barrier(&go_on);
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}: {out:?}", new.len());
+        assert!(read(&t.path("dst")) == new, "{}: {out:?}", new.len());
+        assert!(partial_files(&t.0).is_empty());
+    }
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn remote_equality_retries_when_the_source_grows_before_the_tail_check() {
