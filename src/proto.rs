@@ -3663,9 +3663,9 @@ impl<W: Write> FrameWriter<W> {
         self.holds
     }
 
-    /// Returns whether there were any.
+    /// Returns whether there may have been any.
     pub(crate) fn release(&mut self) -> io::Result<bool> {
-        let held = std::mem::take(&mut self.holds) && !self.w.buffer().is_empty();
+        let held = std::mem::take(&mut self.holds);
         if held {
             self.w.flush()?;
         }

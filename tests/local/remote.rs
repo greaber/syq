@@ -7867,6 +7867,26 @@ fn contents_go_ahead_only_where_that_can_save_time() {
     }
 }
 
+/// A connection that only compared files was there all the same.
+#[cfg(debug_assertions)]
+#[test]
+fn statistics_tell_of_a_connection_that_found_nothing_to_send() {
+    let t = Tmp::new();
+    for side in ["src", "dst"] {
+        write(&t.path(&format!("{side}/file")), &prng(100_000, 3));
+    }
+    set_mtime(&t.path("dst/file"), 1_600_000_000);
+    let out = named_file_push(&t, &["file".into()])
+        .args(["--compare=hash", "--performance-tuning=workers=1"])
+        .arg("--stats")
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    let stats = String::from_utf8_lossy(&out.stdout);
+    assert!(stats.contains("files unchanged: 1"), "{stats}");
+    assert!(stats.contains("  connections: 1\n"), "{stats}");
+}
+
 /// Contents that went ahead beside a file that failed are neither lost nor counted twice.
 #[cfg(debug_assertions)]
 #[test]

@@ -73,6 +73,7 @@ fn tcp_connection_ids_fail_at_nonce_space_exhaustion() {
 use super::*;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
+use std::sync::atomic::AtomicUsize;
 
 pub(crate) fn hello_ok() -> Response {
     Response::HelloOk {
@@ -3916,44 +3917,100 @@ fn overlay_addresses_are_recognized_in_both_families() {
     assert!(!is_overlay_address("gpu01.example.net"));
 }
 
+fn preamble() -> Vec<u8> {
+    let mut preamble = Vec::new();
+    let mut writer = FrameWriter::new(&mut preamble, false);
+    writer.write_preamble().unwrap();
+    drop(writer);
+    preamble
+}
+
 /// Each write of a connection can take a packet of its own.
 #[test]
 fn held_requests_go_together_once_one_is_waited_for() {
-    #[derive(Clone, Default)]
-    struct Writes(std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>);
-    impl Write for Writes {
+    /// Answers all requests of a write.
+    #[derive(Clone)]
+    struct Peer {
+        writes: std::sync::Arc<AtomicUsize>,
+        replies: std::sync::mpsc::Sender<Vec<u8>>,
+    }
+    impl Write for Peer {
         fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().push(data.to_vec());
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            let requests = [&preamble(), data].concat();
+            let mut requests = FrameReader::new(&requests[..]);
+            let mut replies = Vec::new();
+            while requests.read_msg::<Request>().is_ok() {
+                FrameWriter::with_preamble_written(&mut replies, false).write_msg(&Response::Ok)?;
+            }
+            self.replies.send(replies).unwrap();
             Ok(data.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
     }
-    let writes = Writes::default();
-    let count = || writes.0.lock().unwrap().len();
-    let mut conn = connection_replaying(&[Response::Ok, Response::Ok, Response::Ok]);
-    conn.w = FrameWriter::with_preamble_written(Box::new(writes.clone()), false);
-    conn.hold_requests();
-    let began = std::time::Instant::now();
-    conn.send_timing_ok(Request::Shutdown, "first").unwrap();
-    let pending = conn.send_pending(Request::Shutdown).unwrap();
-    // The first has no reply before it is sent.
-    assert_eq!((conn.timed_round_trip(), count()), (None, 0));
-    assert_eq!(conn.released(), None);
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    let release = std::time::Instant::now();
-    conn.take_reply(pending).unwrap();
-    assert_eq!(count(), 1);
-    assert!(conn.released().is_some_and(|released| released >= release));
-    // That it waited does not count as part of the round trip. These replies were there
-    // before that.
-    let round_trip = conn.timed_round_trip().unwrap();
-    assert!(round_trip < release - began, "{round_trip:?}");
-    // Others go at once again.
-    conn.send(Request::Shutdown).unwrap();
-    assert_eq!(count(), 2);
-    conn.recv().unwrap();
+    let held = std::time::Duration::from_secs(1);
+    let copy = std::sync::Arc::new(crate::sched::Sched::new(64, 128));
+    for paces in [false, true] {
+        let (replies, input) = std::sync::mpsc::channel();
+        let mut hello = Vec::new();
+        let mut writer = FrameWriter::new(&mut hello, false);
+        writer.write_msg(&hello_ok()).unwrap();
+        drop(writer);
+        replies.send(hello).unwrap();
+        let peer = Peer {
+            writes: Default::default(),
+            replies,
+        };
+        let writes = || peer.writes.load(Ordering::SeqCst);
+        let mut conn = connection_replaying(&[]);
+        let (rx, reader) = spawn_reader(Box::new(Received(input, Default::default())), 4);
+        rx.recv().unwrap().unwrap();
+        (conn.rx, conn.reader) = (Some(rx), Some(reader));
+        conn.w = FrameWriter::with_preamble_written(Box::new(peer.clone()), false);
+        conn.dead = false;
+        conn.hold_requests();
+        conn.send_timing_ok(Request::ReceiverUser, "timed").unwrap();
+        let pending = conn.send_pending(Request::ReceiverUser).unwrap();
+        std::thread::sleep(held);
+        // There can be no reply yet.
+        assert_eq!((conn.timed_round_trip(), writes()), (None, 0));
+        assert_eq!(conn.released(), None);
+        if paces {
+            let budget = std::sync::Arc::new(crate::bwlimit::transport::Budget::new(1 << 30));
+            conn.pace_outgoing(budget, std::sync::Arc::downgrade(&copy))
+                .unwrap();
+            assert_eq!(writes(), 1);
+        }
+        conn.take_reply(pending).unwrap();
+        assert_eq!(writes(), 1);
+        assert!(conn.released().is_some());
+        // Only from when they went out.
+        let round_trip = conn.timed_round_trip().unwrap();
+        assert!(round_trip < held, "{paces}: {round_trip:?}");
+        // Others go at once again.
+        if !paces {
+            conn.send(Request::ReceiverUser).unwrap();
+            assert_eq!(writes(), 2);
+            conn.recv().unwrap();
+        }
+    }
+}
+
+/// What comes through a channel.
+struct Received(std::sync::mpsc::Receiver<Vec<u8>>, std::io::Cursor<Vec<u8>>);
+
+impl Read for Received {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        while self.1.position() == self.1.get_ref().len() as u64 {
+            match self.0.recv() {
+                Ok(more) => self.1 = std::io::Cursor::new(more),
+                Err(_) => return Ok(0),
+            }
+        }
+        self.1.read(out)
+    }
 }
 
 /// A connection whose peer sends these replies and is gone, whatever it is
@@ -5721,13 +5778,15 @@ fn a_copy_that_ends_before_the_probes_do_remembers_that_no_answer_came_in_time()
     let now = std::time::Instant::now();
     let later = now + std::time::Duration::from_secs(60);
     ends("box", later);
-    assert!(!look_up("box").is_port_blocked());
+    assert!(!look_up("box").is_port_late());
     ends("box", now);
-    assert!(look_up("box").is_port_blocked());
+    // Larger copies wait as long as before.
+    assert!(look_up("box").is_port_late() && !look_up("box").is_port_blocked());
+    look_up("box").port_answered();
+    assert!(!look_up("box").is_port_late());
     // Once it is late, that says little of one that has answered before.
-    look_up("other").port_answered();
-    ends("other", now);
-    assert!(look_up("other").may_port_answer() && !look_up("other").is_port_blocked());
+    ends("box", now);
+    assert!(look_up("box").may_port_answer() && !look_up("box").is_port_late());
 }
 
 /// From a firewall that drops packets, to an open port, to one behind a relay

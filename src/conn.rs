@@ -1768,6 +1768,8 @@ impl RemoteConn {
     }
 
     fn read_deferred(&mut self, until: Option<u64>, wait: bool) -> Result<bool> {
+        // While they are all still known, as some are timed.
+        self.release_requests()?;
         if !self.read_hello(wait)? {
             return Ok(false);
         }
@@ -1931,6 +1933,7 @@ impl Conn for RemoteConn {
             self.transport_stop.is_none() && self.data_socket.is_none(),
             "sender budget already configured or not an SSH control connection"
         );
+        self.release_requests()?;
         let old = std::mem::replace(
             &mut self.w,
             FrameWriter::new(Box::new(std::io::sink()), false),
@@ -2151,12 +2154,12 @@ impl Conn for RemoteConn {
         self.w.hold();
     }
     fn release_requests(&mut self) -> Result<()> {
+        let now = std::time::Instant::now();
         match self.w.release() {
             Ok(false) => return Ok(()),
             Ok(true) => {}
             Err(error) => return Err(self.io_err(error.into())),
         }
-        let now = std::time::Instant::now();
         for deferred in &mut self.deferred.pending {
             if let Deferred::Ok { timed, .. } = deferred {
                 *timed = timed.map(|_| now);
@@ -3303,6 +3306,7 @@ pub(crate) struct PendingTcpSetup {
     probe: std::thread::JoinHandle<Result<ProbedRoutes>>,
     /// Told what the probes found.
     memory: Memory,
+    /// See `over_udp`.
     over_udp: std::sync::Arc<AtomicBool>,
     /// How long they would wait if it knew nothing.
     usual_wait: std::time::Duration,
@@ -3352,9 +3356,9 @@ impl PendingTcpSetup {
     }
 
     /// Wait until `finish_tcp_setup` would not, but no longer than an answer usually
-    /// takes.
+    /// takes. Not if that was in vain lately.
     pub(crate) fn await_soon(&self) {
-        loop {
+        while !self.memory.is_port_late() {
             let left = self
                 .answers_by
                 .saturating_duration_since(std::time::Instant::now());
@@ -3369,11 +3373,9 @@ impl PendingTcpSetup {
     /// known by now for the next one.
     pub(crate) fn remember(self) {
         if !self.is_settled() {
-            // None came in the usual time. That is all that a short copy can find out, and
-            // the next one need not wait again.
-            let is_late = std::time::Instant::now() > self.answers_by;
-            if is_late && !self.memory.may_port_answer() && !self.memory.is_port_blocked() {
-                self.memory.port_did_not_answer();
+            // That is all that a short copy can find out.
+            if std::time::Instant::now() > self.answers_by && !self.memory.may_port_answer() {
+                self.memory.port_was_late();
             }
             return;
         }

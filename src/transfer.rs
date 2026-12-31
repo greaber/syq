@@ -3807,6 +3807,7 @@ fn run_transfer(
         Arc::new(Mutex::new(Vec::new()));
     let connect_after_file_plan = Arc::new(AtomicBool::new(false));
     let transport_stats: Arc<Mutex<Vec<TcpPairStats>>> = Arc::new(Mutex::new(Vec::new()));
+    let any_connected = Arc::new(AtomicBool::new(false));
     let spawn_worker: Arc<dyn Fn(usize) + Send + Sync> = {
         let (
             src_ep,
@@ -3820,6 +3821,7 @@ fn run_transfer(
             source_roots,
             bwlimit,
             transport_stats,
+            any_connected,
             connect_after_file_plan,
         ) = (
             src_ep.clone(),
@@ -3833,6 +3835,7 @@ fn run_transfer(
             source_roots.clone(),
             bwlimit.clone(),
             transport_stats.clone(),
+            any_connected.clone(),
             connect_after_file_plan.clone(),
         );
         let compress = args.compress;
@@ -3849,6 +3852,7 @@ fn run_transfer(
                 source_roots,
                 bwlimit,
                 transport_stats,
+                any_connected,
                 connect_after_file_plan,
             ) = (
                 src_ep.clone(),
@@ -3861,6 +3865,7 @@ fn run_transfer(
                 source_roots.clone(),
                 bwlimit.clone(),
                 transport_stats.clone(),
+                any_connected.clone(),
                 connect_after_file_plan.clone(),
             );
             if !gate.connection_needed(id) {
@@ -4178,6 +4183,7 @@ fn run_transfer(
                         closing: false,
                     };
                     worker.pair_connections();
+                    any_connected.store(true, Relaxed);
                     #[cfg(debug_assertions)]
                     crate::fsops::record_test_event(
                         "SYQ_TEST_WORKER_EVENTS",
@@ -6311,7 +6317,13 @@ fn run_transfer(
         _ if !is_paced && over_udp.iter().any(|it| it.load(Relaxed)) => DataRoute::Udp,
         _ => DataRoute::Tcp,
     };
+    // What the copy does without settling the route is decided once. An answer may come at
+    // any time.
+    let decided_route = std::cell::Cell::new(None);
     let likely_route = || {
+        if let (None, Some(route)) = (transport_setup.get(), decided_route.get()) {
+            return route;
+        }
         let pending = pending_tcp_setups.borrow();
         let is_settled = || pending.iter().all(|it| it.1.is_settled());
         // Tests of an answer that comes while planning goes on.
@@ -6980,7 +6992,12 @@ fn run_transfer(
             let pending = pending_tcp_setups.borrow();
             pending.iter().for_each(|it| it.1.await_soon());
         }
-        suits(likely_route())
+        let route = likely_route();
+        let suits = suits(route);
+        if suits {
+            decided_route.set(Some(route));
+        }
+        suits
     };
     // What a buffered plan sends shows only once it is replayed.
     let may_need_none = || defer_destination_mutations || needs_no_route(&st, &scan_err);
@@ -7713,12 +7730,11 @@ fn run_transfer(
         let lent = opts.ssh_channels.worker_control(0);
         let was_lost = lent.is_some_and(|lent| lent.was_lost.load(Relaxed));
         let on_control = lent.is_some() && !was_lost;
-        // Workers connect once there is a file for them (`connect_after_file_plan`).
         let sent_nothing = lent.is_none()
             && (transport_setup.get().is_none()
                 || (src_ep.is_remote() || dst_ep.is_remote())
-                    && !destination_path_prepared
-                    && progress.files_total.load(Relaxed) == 0);
+                    && !opts.dry_run
+                    && !any_connected.load(Relaxed));
         let connections = match &tuned {
             _ if on_control => COPIED_ON_CONTROL.to_owned(),
             // Its worker is the only one, and has opened another one.

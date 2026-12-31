@@ -517,6 +517,8 @@ impl UdpRoute {
         if unanswered {
             route.listener.memory.did_not_answer();
             *route.unsaid.lock().unwrap() = Some(Trouble::NoAnswer);
+        } else {
+            route.listener.memory.answered();
         }
         Ok(route)
     }
@@ -645,9 +647,11 @@ impl UdpRoute {
                 memory.note_route(route, matches!(self.instead, Instead::Tcp(_)));
             }
             Choice::Near(_) => memory.answered(),
-            Choice::Open(_) => {
+            Choice::Open(probes) => {
                 let (since, round_trip) = self.probed;
-                if since.elapsed() > self.listener.answer_time_after(round_trip) {
+                let is_late = since.elapsed() > self.listener.answer_time_after(round_trip);
+                // The probes can still find out what firewall is on the way.
+                if is_late && !probes.has_any_answer() {
                     memory.did_not_answer();
                 }
             }

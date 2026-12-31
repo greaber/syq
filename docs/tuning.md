@@ -313,7 +313,7 @@ a server, so that the next ones needn't find it out again:
   still gets through. If it doesn't, that copy takes TCP or SSH instead, which
   can cost it a second or two, and the one after it waits again
 - that UDP didn't get through while TCP did, for a day or until it does. [Small
-  copies](#remembered-connection-counts) then don't wait to use it
+  copies](#remembered-connection-counts) then don't wait for UDP
 - that TCP or SSH was faster than UDP, or the other way round on an
   [explicit path](remote-reference.md#data-path-connections), for a day
 - how fast data went over UDP each way, for an hour. If a round trip still
