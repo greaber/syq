@@ -292,6 +292,17 @@ fn http1(
     patience: bool,
 ) -> HttpConnectorFuture {
     let connection = capture_connection(&mut request);
+    ask(pool, request, connection, reuse, patience.then_some(None))
+}
+/// `connection` tells which one the request gets. With `patience` it waits for a port, and
+/// that tells while it does if somebody wants to know.
+fn ask(
+    pool: &legacy::Client<Connect, SdkBody>,
+    request: http::Request<SdkBody>,
+    connection: CaptureConnection,
+    reuse: Option<pool::Wait>,
+    patience: Option<Option<ports::Waits>>,
+) -> HttpConnectorFuture {
     if let Some(capture) = request.extensions().get::<CaptureSmithyConnection>() {
         let connection = connection.clone();
         capture.set_connection_retriever(move || metadata(&connection));
@@ -302,7 +313,7 @@ fn http1(
         let asks = pool::Asks {
             wait: reuse,
             capture: connection,
-            held: patience.then(|| held.clone()),
+            patience: patience.map(|waits| (held.clone(), waits)),
         };
         let mut response = asks.request(response).await.map_err(classify)?;
         if held.load(Relaxed) {
