@@ -709,10 +709,16 @@ fn a_copy_remembers_that_tcp_was_faster() {
     // The other way, from another network, and a day later.
     changed(&copy("down", true, home));
     changed(&copy("elsewhere", false, "127.0.0.2 50000 127.0.0.1 22"));
-    let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600);
-    for mark in fs::read_dir(t.path("cache/syq/slow-udp")).unwrap() {
-        let mark = fs::File::options().write(true).open(mark.unwrap().path());
-        mark.unwrap().set_modified(long_ago).unwrap();
+    let known = connection_memories(&t);
+    assert_eq!(known.len(), 2);
+    for (file, mut memory) in known {
+        for way in ["to_server", "from_server"] {
+            let slower = memory[way].get_mut("udp_was_slower");
+            slower
+                .into_iter()
+                .for_each(|at| *at = (at.as_u64().unwrap() - 25 * 3600).into());
+        }
+        write(&file, &serde_json::to_vec(&memory).unwrap());
     }
     changed(&copy("later", false, home));
 }

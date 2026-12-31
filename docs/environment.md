@@ -31,7 +31,7 @@ ignores them, although it runs a copy and a removal of its own.
 | `SYQ_AUTH_FROM` | Set `--auth-from` for a shell or script, as in `SYQ_AUTH_FROM=@laptop ./agent-task.sh`; see [Authorization defaults](persistence-reference.md#authorization-defaults) |
 | `SSL_CERT_FILE`, `SSL_CERT_DIR` | Replace the system CA roots for HTTPS; see [HTTPS certificates](security.md#https-certificates) |
 | `SYQ_NO_UPDATE_CHECK`, `DO_NOT_TRACK` | Disable update reminders; see [Updates](install.md#updates) |
-| `SYQ_TUNING_CACHE` | Base path for tuning history; empty turns history off, even when `SYQ_TUNING_HISTORY` is set. See [Remembered connection counts](tuning.md#remembered-connection-counts) |
+| `SYQ_TUNING_CACHE` | Base path for tuning history and [remembered connections](tuning.md#remembered-connections); empty turns both off, even when `SYQ_TUNING_HISTORY` is set |
 | `SYQ_TUNING_HISTORY` | Tuning history file to use instead; empty turns history off. See [Tuning history](tuning.md#inspect-tuning-history) |
 | `SYQ_TUNING_HISTORY_SIZE` | Size to keep tuning history to; default and minimum `10M` |
 | `SYQ_DEBUG` | Add internal diagnostics to stderr |
@@ -56,9 +56,7 @@ shell itself, run `eval "$(tmux show-environment -s SSH_AUTH_SOCK)"`.
 | `~/.cache/syq/tuning.history-v1.sqlite` | Tuning timelines and filesystem startup hints |
 | `~/.cache/syq/completion-endpoints.json` | Hosts offered by completion |
 | `~/.cache/syq/last-listings` | When the files of your last 256 uploads and downloads over SSH had last changed, so that the next one can send or ask for what has changed since right away. It has no names |
-| `~/.cache/syq/no-tcp/` | Servers whose [data ports](server-tuning.md#make-tcp-reachable) did not answer, which counts for a day |
-| `~/.cache/syq/data-port/` | Servers whose data ports answered, which counts for 30 days |
-| `~/.cache/syq/slow-udp/` | Servers that syq [reached faster over TCP or SSH than over UDP](server-tuning.md#make-tcp-reachable), which counts for a day |
+| `~/.cache/syq/tuning.memory/` | [What copies found out](tuning.md#remembered-connections) about each server from each of your networks |
 | `~/.cache/syq/s3/` | Records of interrupted [object storage](object-storage.md#filesystem-differences) uploads, downloads and bucket copies, which a rerun resumes from |
 | `~/.cache/syq/http/` | Records of interrupted [downloads from a URL](copy-files.md#download-a-url), which a rerun resumes from |
 | `~/.cache/syq/s3-seen/` | What the last copies saw of objects in [object storage](object-storage.md#filesystem-differences), so that a rerun needn't ask about unchanged ones |

@@ -2,7 +2,7 @@
 //! introduces neighbours. Only the adjacent machines carry payloads. Control
 //! messages stay off the data connections, including during negotiation.
 use super::{
-    adaptive::{History, Policy, Spare},
+    adaptive::{recall, Policy, Spare},
     pipe::{Key, Login, Pipe},
     Hop, Link, Transport,
 };
@@ -156,7 +156,7 @@ struct State {
     login: Option<super::login::Waiting>,
     pending: Option<Pipe>,
     spare: Option<Spare>,
-    remembered: Option<(crate::conn::SlowUdp, Policy)>,
+    remembered: Option<(crate::conn::UdpMemory, Policy)>,
     connected: Vec<Pipe>,
     control: bool,
 }
@@ -245,14 +245,12 @@ impl State {
                         ),
                         PathConnection::Udp(client, stream, spare) => {
                             if let Some((socket, policy)) = spare.zip(compare) {
-                                let history = History::new(&socket, policy);
+                                let memory = recall(&socket, policy);
                                 // Leave room for setup if a new, lower
                                 // cap would take most of the deadline to
                                 // pay for the data-sized TCP greeting.
-                                if history.tcp.is_remembered()
-                                    && policy.probe_cost() < SETUP_TIMEOUT / 2
-                                {
-                                    self.remembered = Some((history.tcp, policy));
+                                if memory.was_slower() && policy.probe_cost() < SETUP_TIMEOUT / 2 {
+                                    self.remembered = Some((memory, policy));
                                     if !policy.quiet {
                                         crate::output::diagnostic!(
                                             "syq: data link {}: using encrypted TCP because UDP was slower within the last day", policy.number
@@ -260,9 +258,9 @@ impl State {
                                     }
                                     (Pipe::tcp(socket, None, key, true)?, Transport::Tcp)
                                 } else {
-                                    if !history.udp.is_remembered() {
+                                    if !memory.was_faster() {
                                         self.spare =
-                                            Spare::open(socket, key, policy, Some(history)).ok();
+                                            Spare::open(socket, key, policy, Some(memory)).ok();
                                     }
                                     (Pipe::udp(stream, client), Transport::Udp)
                                 }
@@ -368,8 +366,8 @@ impl State {
                 self.login = None;
                 self.pending = None;
                 self.spare = None;
-                if let Some((history, _)) = self.remembered.take() {
-                    history.forget();
+                if let Some((memory, _)) = self.remembered.take() {
+                    memory.forget();
                     return Ok(Some(Address::RetryUdp));
                 }
             }

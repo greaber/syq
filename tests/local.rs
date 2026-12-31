@@ -426,6 +426,16 @@ fn private_temporary_leftovers(tmp: &Path) -> Vec<String> {
     left
 }
 
+/// What copies remember of each server that they went to from one network, if their
+/// cache is in `t`.
+fn connection_memories(t: &Tmp) -> Vec<(PathBuf, serde_json::Value)> {
+    let files = fs::read_dir(t.path("cache/syq/tuning.memory"));
+    let files = files.into_iter().flatten().map(|file| file.unwrap().path());
+    files
+        .map(|file| (file.clone(), serde_json::from_slice(&read(&file)).unwrap()))
+        .collect()
+}
+
 fn partial_files(dir: &Path) -> Vec<PathBuf> {
     fs::read_dir(dir)
         .into_iter()

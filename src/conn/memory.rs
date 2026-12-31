@@ -1,0 +1,779 @@
+//! What copies remember of the way to a server, for the next ones.
+//!
+//! It is a small file for each server as it is reached from one network, in the
+//! tuning memory (`directory`). A copy works without it. What is wrong by now costs
+//! time only: every fact counts for a while, and a copy that finds something else
+//! says so.
+//!
+//! **The data port.** A firewall that drops packets looks like a slow network. To be
+//! sure, a copy waits for an answer much longer than one usually takes, and then sends
+//! its data over SSH. Where that happened within the last day, a copy waits only as
+//! long as an answer usually takes. So it still notices if the port has been opened. An
+//! answer that comes later than that is for the next copy. A small copy would be over
+//! by then. It waits that long only if an answer came before (`may_answer`). Otherwise
+//! it goes over SSH soon, or at once if none came lately (`ControlLimits`).
+//!
+//! **UDP.** Some networks let only little of it through. A copy finds that out and
+//! changes to TCP or SSH, but only after some slow seconds. So within a day, copies that
+//! go the same way leave UDP out from the start.
+
+use crate::state_file::{
+    is_own_temp_name, open_private_dir, read_private_at, write_atomic_at, DirRule, Durability,
+    FileRule, Publish,
+};
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::ffi::{CString, OsStr, OsString};
+use std::fs::File;
+use std::io::ErrorKind;
+use std::net::{IpAddr, Ipv6Addr};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const HOUR: Duration = Duration::from_secs(60 * 60);
+const DAY: Duration = Duration::from_secs(24 * HOUR.as_secs());
+
+/// What an answer may take beyond a round trip over SSH on a busy machine.
+const MARGIN: Duration = Duration::from_millis(20);
+
+/// How long an answer of the data port is remembered. If none comes then, a small copy
+/// waits in vain once. If this was forgotten too soon, one is slower than it could be.
+const ANSWERED: Duration = Duration::from_secs(30 * DAY.as_secs());
+
+/// More than one of these files ever takes.
+const MOST_BYTES: usize = 16 << 10;
+/// With more files than this, the oldest ones go.
+const MOST_FILES: usize = 1000;
+
+/// How long an answer usually takes at most.
+pub(super) fn answer_time(round_trip: Duration) -> Duration {
+    round_trip
+        .saturating_add(round_trip / 2)
+        .saturating_add(MARGIN)
+}
+
+/// Where the files are.
+#[derive(Clone, Debug)]
+struct Directory {
+    path: PathBuf,
+    /// It is in syq's own cache directory. If not, the user has chosen a place for it, and
+    /// what else is there is none of our business.
+    in_cache: bool,
+}
+
+impl Directory {
+    /// None if the user has turned tuning's memory off.
+    fn find() -> Option<Self> {
+        Some(Self {
+            path: syq_tune::memory_path_in(crate::user_dirs::cache_dir)?,
+            in_cache: std::env::var_os("SYQ_TUNING_CACHE").is_none(),
+        })
+    }
+
+    /// Open it, if only this user can change what is in it. None if it is not there and is
+    /// not to be `created`.
+    fn open(&self, create: bool) -> Result<Option<File>> {
+        let mut rule = DirRule::NoGroupOther;
+        if create {
+            let parent = self.path.parent().context("no place for it")?;
+            if self.in_cache {
+                // Like the other caches here.
+                std::fs::create_dir_all(parent.parent().context("no cache directory")?)?;
+                open_private_dir(parent, "cache directory", true, DirRule::Tighten)?;
+                rule = DirRule::Tighten;
+            } else if !parent.as_os_str().is_empty() {
+                let mut missing = std::fs::DirBuilder::new();
+                missing.recursive(true).mode(0o700).create(parent)?;
+            }
+        }
+        open_private_dir(&self.path, "tuning memory", create, rule)
+    }
+
+    /// The names of our files there, of which nobody else has any.
+    fn files(&self) -> Result<Vec<OsString>> {
+        self.names(is_name)
+    }
+
+    fn names(&self, which: impl Fn(&OsStr) -> bool) -> Result<Vec<OsString>> {
+        let names = std::fs::read_dir(&self.path)?.map(|file| Ok(file?.file_name()));
+        let names = names.collect::<Result<Vec<_>>>()?;
+        Ok(names.into_iter().filter(|name| which(name)).collect())
+    }
+}
+
+/// How the name of a file begins. Others may name theirs by such digits, too.
+const PREFIX: &str = "syq-";
+/// What follows is a part of a hash, in so many hexadecimal digits.
+const DIGITS: usize = 32;
+
+/// Whether `name` is one that we give a file.
+fn is_name(name: &OsStr) -> bool {
+    let is_digit = |it: &u8| matches!(it, b'0'..=b'9' | b'a'..=b'f');
+    let digits = name.as_bytes().strip_prefix(PREFIX.as_bytes());
+    digits.is_some_and(|digits| digits.len() == DIGITS && digits.iter().all(is_digit))
+}
+
+/// Whether it is the new version of one that is being written, or was as a copy was killed.
+fn is_unfinished(name: &OsStr) -> bool {
+    name.as_bytes().starts_with(b".syq-tmp-") && is_own_temp_name(name)
+}
+
+/// Whether anything is remembered.
+pub(crate) fn is_on() -> bool {
+    Directory::find().is_some()
+}
+
+/// Which way the data goes. A network may limit only one, and the ends may differ
+/// in how TCP deals with loss.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Way {
+    ToServer,
+    FromServer,
+}
+
+/// When something was so, in seconds since 1970.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Moment(u64);
+
+impl Moment {
+    fn now() -> Self {
+        Self(UNIX_EPOCH.elapsed().unwrap_or_default().as_secs())
+    }
+
+    /// Whether that is no longer ago than this. One in the future was noted before the
+    /// clock was set back.
+    fn is_within(self, time: Duration) -> bool {
+        let age = Self::now().0.checked_sub(self.0);
+        age.is_some_and(|age| age < time.as_secs())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Facts {
+    /// When a data port last answered, over TCP or UDP. Not if none did later.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    port_answered: Option<Moment>,
+    /// When none did in the usual time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    port_silent: Option<Moment>,
+    to_server: OneWay,
+    from_server: OneWay,
+}
+
+/// Of the data that goes one way.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct OneWay {
+    /// When UDP was slower than something else, or faster.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    udp_was_slower: Option<Moment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    udp_was_faster: Option<Moment>,
+}
+
+/// What is remembered of one server, as it is reached from one network. The default is
+/// nothing, and forgets everything.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Memory {
+    place: Option<Place>,
+    /// Whether it is known through which network. If not, a port that did not answer there
+    /// only means a shorter wait here, but UDP would be left out for a day.
+    tells_networks: bool,
+    /// As it was looked up.
+    facts: Facts,
+}
+
+#[derive(Clone, Debug)]
+struct Place {
+    directory: Directory,
+    name: OsString,
+}
+
+impl Memory {
+    /// The server that SSH reaches as `host` at `port`, with data `ports`, at the
+    /// `addresses` it says it has. It sees this machine at `client`, which tells one
+    /// network from another, even if both give this machine the same address.
+    pub(super) fn of_server<'a>(
+        host: &str,
+        port: Option<u16>,
+        ports: (u16, u16),
+        addresses: impl Iterator<Item = &'a str>,
+        client: Option<IpAddr>,
+    ) -> Self {
+        let mut addresses: Vec<_> = addresses.collect();
+        addresses.sort_unstable();
+        addresses.dedup();
+        let client = client.map(network);
+        let of = format!("server {host:?} {port:?} {ports:?} {addresses:?} {client:?}");
+        Self {
+            tells_networks: client.is_some(),
+            ..Self::look_up(Directory::find(), &of)
+        }
+    }
+
+    /// One link of an explicit path. It is remembered only for this ordered pair of
+    /// neighbours, apart from copies with connections of their own.
+    pub(crate) fn of_link(sender: &std::net::TcpStream, link: &[u8; 32]) -> Self {
+        let (Ok(here), Ok(peer)) = (sender.local_addr(), sender.peer_addr()) else {
+            return Self::default();
+        };
+        let (here, peer) = (network(here.ip()), peer.ip().to_canonical());
+        let of = format!("link {link:?} {here} {peer}");
+        Self::look_up(Directory::find(), &of)
+    }
+
+    fn look_up(directory: Option<Directory>, of: &str) -> Self {
+        let Some(directory) = directory else {
+            return Self::default();
+        };
+        let digits = &blake3::hash(of.as_bytes()).to_hex()[..DIGITS];
+        let name = format!("{PREFIX}{digits}").into();
+        let place = Place { directory, name };
+        Self {
+            facts: place.read().unwrap_or_default(),
+            place: Some(place),
+            tells_networks: true,
+        }
+    }
+
+    /// With this as the cache directory of the user.
+    #[cfg(test)]
+    pub(super) fn for_test(cache: &std::path::Path, of: &str) -> Self {
+        Self::look_up(Some(Directory::for_test(cache)), of)
+    }
+
+    /// Change what is remembered, as it is by now. Another copy may do so at the same
+    /// time. What gets lost then is found out and noted again. Returns whether it is there.
+    fn note(&self, change: impl FnOnce(&mut Facts)) -> bool {
+        let Some(place) = &self.place else {
+            return false;
+        };
+        let before = place.read();
+        let mut facts = before.clone().unwrap_or_default();
+        change(&mut facts);
+        if before.unwrap_or_default() == facts {
+            return true;
+        }
+        place.write(&facts).is_ok()
+    }
+
+    /// Whether no data port answered within the last day.
+    pub(super) fn is_port_blocked(&self) -> bool {
+        self.facts.port_silent.is_some_and(|it| it.is_within(DAY))
+    }
+
+    /// Whether an answer is likely, as one came before. Or that is not known here, as
+    /// nothing is remembered.
+    pub(super) fn may_port_answer(&self) -> bool {
+        let answered = self.facts.port_answered;
+        self.place.is_none() || answered.is_some_and(|it| it.is_within(ANSWERED))
+    }
+
+    /// How long to wait for an answer: `usual`, or less if none came last time.
+    pub(super) fn wait_for_port(&self, round_trip: Option<Duration>, usual: Duration) -> Duration {
+        match round_trip {
+            Some(time) if self.is_port_blocked() => answer_time(time).min(usual),
+            _ => usual,
+        }
+    }
+
+    /// An address accepted a connection, or answered over UDP.
+    pub(super) fn port_answered(&self) {
+        self.note(|facts| {
+            // Not with every copy.
+            if !facts.port_answered.is_some_and(|it| it.is_within(DAY)) {
+                facts.port_answered = Some(Moment::now());
+            }
+            facts.port_silent = None;
+        });
+    }
+
+    /// No address did in the usual time.
+    pub(super) fn port_did_not_answer(&self) {
+        self.note(|facts| {
+            facts.port_silent = Some(Moment::now());
+            facts.port_answered = None;
+        });
+    }
+
+    /// What it tells of data that goes this `way`.
+    pub(super) fn going(&self, way: Way) -> UdpMemory {
+        let memory = self.tells_networks.then(|| self.clone());
+        UdpMemory {
+            memory: memory.unwrap_or_default(),
+            way,
+        }
+    }
+
+    /// The same for an explicit path, whose links have one direction each.
+    pub(crate) fn along(self) -> UdpMemory {
+        self.going(Way::ToServer)
+    }
+}
+
+/// How UDP did beside the other ways to the same server, in one direction.
+#[derive(Clone, Debug)]
+pub(crate) struct UdpMemory {
+    memory: Memory,
+    way: Way,
+}
+
+impl Default for UdpMemory {
+    fn default() -> Self {
+        Self {
+            memory: Memory::default(),
+            way: Way::ToServer,
+        }
+    }
+}
+
+impl UdpMemory {
+    fn facts(&self) -> &OneWay {
+        match self.way {
+            Way::ToServer => &self.memory.facts.to_server,
+            Way::FromServer => &self.memory.facts.from_server,
+        }
+    }
+
+    fn note(&self, change: impl FnOnce(&mut OneWay)) -> bool {
+        self.memory.note(|facts| {
+            change(match self.way {
+                Way::ToServer => &mut facts.to_server,
+                Way::FromServer => &mut facts.from_server,
+            })
+        })
+    }
+
+    pub(crate) fn was_slower(&self) -> bool {
+        self.facts()
+            .udp_was_slower
+            .is_some_and(|it| it.is_within(DAY))
+    }
+
+    pub(crate) fn was_faster(&self) -> bool {
+        self.facts()
+            .udp_was_faster
+            .is_some_and(|it| it.is_within(DAY))
+    }
+
+    /// Returns whether later copies will know.
+    pub(crate) fn note_slower(&self) -> bool {
+        self.note(|it| (it.udp_was_slower, it.udp_was_faster) = (Some(Moment::now()), None))
+    }
+
+    pub(crate) fn note_faster(&self) {
+        self.note(|it| (it.udp_was_slower, it.udp_was_faster) = (None, Some(Moment::now())));
+    }
+
+    pub(crate) fn forget(&self) {
+        self.note(|it| (it.udp_was_slower, it.udp_was_faster) = (None, None));
+    }
+}
+
+/// The second half of an IPv6 address may change every day.
+fn network(address: IpAddr) -> IpAddr {
+    match address.to_canonical() {
+        IpAddr::V6(address) => Ipv6Addr::from_bits(address.to_bits() >> 64 << 64).into(),
+        address => address,
+    }
+}
+
+impl Place {
+    fn read(&self) -> Option<Facts> {
+        let directory = self.directory.open(false).ok()??;
+        let (label, rule) = ("tuning memory", FileRule::NoGroupOther);
+        let text = read_private_at(&directory, &self.name, label, MOST_BYTES, rule).ok()??;
+        // What an earlier version wrote may not make sense here.
+        serde_json::from_slice(&text).ok()
+    }
+
+    fn write(&self, facts: &Facts) -> Result<()> {
+        let directory = self.directory.open(true)?.context("it is not there")?;
+        let is_new = self.path().symlink_metadata().is_err();
+        let text = serde_json::to_vec(facts)?;
+        let (publish, durability) = (Publish::Replace, Durability::RenameOnly);
+        write_atomic_at(&directory, &self.name, &text, 0o600, publish, durability)?;
+        if is_new {
+            self.make_room(&directory)?;
+        }
+        Ok(())
+    }
+
+    fn path(&self) -> PathBuf {
+        self.directory.path.join(&self.name)
+    }
+
+    /// If there are too many files, remove a tenth of them, the oldest ones, but not this
+    /// one.
+    fn make_room(&self, directory: &File) -> Result<()> {
+        let mut files = self.directory.files()?;
+        if files.len() <= MOST_FILES {
+            return Ok(());
+        }
+        files.retain(|name| *name != self.name);
+        let changed = |name: &OsString| {
+            let file = self.directory.path.join(name).symlink_metadata();
+            file.and_then(|it| it.modified())
+        };
+        let files = files.into_iter();
+        let mut files: Vec<_> = files
+            .map(|name| (changed(&name).unwrap_or(SystemTime::UNIX_EPOCH), name))
+            .collect();
+        files.sort_unstable();
+        for (_, name) in &files[..MOST_FILES / 10] {
+            let _ = remove(directory, name);
+        }
+        Ok(())
+    }
+}
+
+/// Forget all servers.
+pub(crate) fn clear() -> Result<()> {
+    Directory::find().map_or(Ok(()), |directory| directory.clear())
+}
+
+impl Directory {
+    #[cfg(test)]
+    fn for_test(cache: &std::path::Path) -> Self {
+        Self {
+            path: cache.join("syq/tuning.memory"),
+            in_cache: true,
+        }
+    }
+
+    /// Remove our files. What else is there stays, and so does the directory then.
+    fn clear(&self) -> Result<()> {
+        // As a copy would, make it private again if it is in our cache.
+        let is_there = self.path.symlink_metadata().is_ok();
+        let Some(directory) = self.open(self.in_cache && is_there)? else {
+            return Ok(());
+        };
+        let mut result = Ok(());
+        for name in self.names(|name| is_name(name) || is_unfinished(name))? {
+            // If one cannot go, the others do all the same.
+            result = remove(&directory, &name).and(result);
+        }
+        let _ = std::fs::remove_dir(&self.path);
+        Ok(result?)
+    }
+}
+
+/// Remove the file with this name in `directory`, wherever that is by now, if it is there.
+fn remove(directory: &File, name: &OsStr) -> std::io::Result<()> {
+    let name = CString::new(name.as_bytes())?;
+    // SAFETY: a valid descriptor and a terminated name for the call.
+    if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    match error.kind() {
+        ErrorKind::NotFound => Ok(()),
+        _ => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    /// As if what is remembered of it had been noted so much earlier or later.
+    fn shift(of: &Memory, seconds: i64) {
+        let place = of.place.as_ref().unwrap();
+        let mut facts = place.read().unwrap();
+        let (to, from) = (&mut facts.to_server, &mut facts.from_server);
+        let moments = [
+            &mut facts.port_answered,
+            &mut facts.port_silent,
+            &mut to.udp_was_slower,
+            &mut to.udp_was_faster,
+            &mut from.udp_was_slower,
+            &mut from.udp_was_faster,
+        ];
+        for moment in moments.into_iter().flatten() {
+            moment.0 = moment.0.checked_add_signed(seconds).unwrap();
+        }
+        place.write(&facts).unwrap();
+    }
+
+    const fn seconds(time: Duration) -> i64 {
+        time.as_secs() as i64
+    }
+
+    #[test]
+    fn a_blocked_port_is_remembered_for_a_day_or_until_it_answers() {
+        let cache = crate::test_support::tempdir().unwrap();
+        // It makes the directories that it needs.
+        let cache = cache.path().join("new/cache");
+        let look_up = || Memory::for_test(&cache, "box");
+        let first = look_up();
+        assert!(!first.is_port_blocked());
+        first.port_did_not_answer();
+        assert!(look_up().is_port_blocked());
+        assert!(!Memory::for_test(&cache, "other").is_port_blocked());
+        shift(&look_up(), -seconds(DAY - HOUR));
+        assert!(look_up().is_port_blocked());
+        shift(&look_up(), -2 * seconds(HOUR));
+        assert!(!look_up().is_port_blocked());
+        look_up().port_did_not_answer();
+        // The clock was set back since. The next answer still counts.
+        shift(&look_up(), seconds(HOUR));
+        assert!(!look_up().is_port_blocked());
+        look_up().port_answered();
+        assert!(look_up().may_port_answer() && !look_up().is_port_blocked());
+    }
+
+    #[test]
+    fn an_answer_is_likely_once_one_came() {
+        let cache = crate::test_support::tempdir().unwrap();
+        let look_up = |of: &str| Memory::for_test(cache.path(), of);
+        assert!(!look_up("box").may_port_answer());
+        look_up("box").port_answered();
+        assert!(look_up("box").may_port_answer());
+        assert!(!look_up("other").may_port_answer());
+        shift(&look_up("box"), -seconds(ANSWERED - DAY));
+        assert!(look_up("box").may_port_answer());
+        // Every now and then it is noted again.
+        look_up("box").port_answered();
+        shift(&look_up("box"), -seconds(ANSWERED - DAY));
+        assert!(look_up("box").may_port_answer());
+        shift(&look_up("box"), -2 * seconds(DAY));
+        assert!(!look_up("box").may_port_answer());
+        look_up("box").port_answered();
+        look_up("box").port_did_not_answer();
+        assert!(!look_up("box").may_port_answer() && look_up("box").is_port_blocked());
+        // Copies at the same time. The last one is right.
+        let (one, two) = (look_up("busy"), look_up("busy"));
+        one.port_did_not_answer();
+        two.port_answered();
+        assert!(look_up("busy").may_port_answer() && !look_up("busy").is_port_blocked());
+        // Without a memory, that is not known.
+        let nothing = Memory::default();
+        nothing.port_did_not_answer();
+        assert!(nothing.may_port_answer() && !nothing.is_port_blocked());
+    }
+
+    #[test]
+    fn a_copy_waits_less_for_a_port_that_did_not_answer() {
+        let cache = crate::test_support::tempdir().unwrap();
+        let look_up = || Memory::for_test(cache.path(), "box");
+        let (round_trip, usual) = (Duration::from_millis(100), Duration::from_secs(1));
+        assert_eq!(look_up().wait_for_port(Some(round_trip), usual), usual);
+        look_up().port_did_not_answer();
+        let less = look_up().wait_for_port(Some(round_trip), usual);
+        assert_eq!(less, Duration::from_millis(170));
+        assert_eq!(look_up().wait_for_port(None, usual), usual);
+        let long = look_up().wait_for_port(Some(usual), usual);
+        assert_eq!(long, usual);
+    }
+
+    #[test]
+    fn udp_is_remembered_for_each_way() {
+        let cache = crate::test_support::tempdir().unwrap();
+        let look_up = |way| Memory::for_test(cache.path(), "box").going(way);
+        let (to, from) = (|| look_up(Way::ToServer), || look_up(Way::FromServer));
+        assert!(!to().was_slower());
+        assert!(to().note_slower());
+        assert!(to().was_slower() && !to().was_faster());
+        assert!(!from().was_slower());
+        from().note_faster();
+        assert!(from().was_faster() && !from().was_slower());
+        // The last one counts.
+        assert!(from().note_slower());
+        assert!(from().was_slower() && !from().was_faster());
+        to().forget();
+        assert!(!to().was_slower() && from().was_slower());
+        shift(&from().memory, -seconds(DAY));
+        assert!(!from().was_slower());
+        // It is one memory with what else is known of the server.
+        Memory::for_test(cache.path(), "box").port_answered();
+        assert!(Memory::for_test(cache.path(), "box").may_port_answer());
+        assert_eq!(Directory::for_test(cache.path()).files().unwrap().len(), 1);
+        // Nothing can be remembered without a place for it.
+        assert!(!UdpMemory::default().note_slower());
+    }
+
+    #[test]
+    fn a_server_is_told_from_others_and_from_another_network() {
+        let of = |port, ports, addresses: &[&str], client: &str| {
+            let client = Some(client.parse().unwrap());
+            let addresses = addresses.iter().copied();
+            let memory = Memory::of_server("box", port, ports, addresses, client);
+            memory.place.map(|place| place.name)
+        };
+        if !is_on() {
+            // Whoever runs this has turned it off.
+            return;
+        }
+        let (ports, addresses) = ((47_600, 47_699), ["10.0.0.7", "2001:db8::7"]);
+        let known = of(None, ports, &addresses, "198.51.100.4");
+        assert!(known.is_some());
+        let reversed = ["2001:db8::7", "10.0.0.7"];
+        assert_eq!(of(None, ports, &reversed, "198.51.100.4"), known);
+        assert_eq!(of(None, ports, &addresses, "::ffff:198.51.100.4"), known);
+        for other in [
+            of(Some(22), ports, &addresses, "198.51.100.4"),
+            of(None, (50_000, 50_010), &addresses, "198.51.100.4"),
+            of(None, ports, &["10.0.0.8"], "198.51.100.4"),
+            of(None, ports, &addresses, "198.51.100.5"),
+        ] {
+            assert_ne!(other, known);
+        }
+        // The same network the next day, and another one.
+        let home = of(None, ports, &addresses, "2001:db8:0:1:2:3:4:5");
+        assert_eq!(of(None, ports, &addresses, "2001:db8:0:1:6:7:8:9"), home);
+        assert_ne!(of(None, ports, &addresses, "2001:db8:0:2:2:3:4:5"), home);
+    }
+
+    #[test]
+    fn a_damaged_or_foreign_file_is_replaced() {
+        let cache = crate::test_support::tempdir().unwrap();
+        let look_up = || Memory::for_test(cache.path(), "box");
+        look_up().port_did_not_answer();
+        let place = look_up().place.unwrap().path();
+        std::fs::write(&place, b"{\"port_silent\":").unwrap();
+        assert!(!look_up().is_port_blocked());
+        look_up().port_did_not_answer();
+        assert!(look_up().is_port_blocked());
+        // From a version that knows more.
+        let more = format!(
+            "{{\"port_silent\":{},\"weather\":\"fine\"}}",
+            Moment::now().0
+        );
+        std::fs::write(&place, more).unwrap();
+        assert!(look_up().is_port_blocked());
+        // Nobody else may have written it.
+        std::fs::set_permissions(&place, std::fs::Permissions::from_mode(0o660)).unwrap();
+        assert!(!look_up().is_port_blocked());
+    }
+
+    #[test]
+    fn the_oldest_files_make_room() {
+        let cache = crate::test_support::tempdir().unwrap();
+        let directory = Directory::for_test(cache.path());
+        drop(directory.open(true).unwrap());
+        let old = |n: usize| directory.path.join(format!("{PREFIX}{n:032x}"));
+        let write = |file: PathBuf, seconds: u64| {
+            std::fs::write(&file, b"{}").unwrap();
+            let changed = SystemTime::now() - Duration::from_secs(seconds);
+            let file = File::options().write(true).open(&file).unwrap();
+            file.set_modified(changed).unwrap();
+        };
+        (0..MOST_FILES).for_each(|n| write(old(n), 10_000 - n as u64));
+        // These are not ours, however old.
+        let theirs = ["theirs", "0123456789abcdef0123456789abcdef"];
+        let theirs = theirs.map(|name| directory.path.join(name));
+        theirs.iter().for_each(|it| write(it.clone(), 100_000));
+        Memory::for_test(cache.path(), "box").port_answered();
+        let left = directory.files().unwrap().len();
+        assert_eq!(left, MOST_FILES + 1 - MOST_FILES / 10);
+        assert!(Memory::for_test(cache.path(), "box").may_port_answer());
+        assert!(!old(MOST_FILES / 10 - 1).exists() && old(MOST_FILES / 10).exists());
+        assert!(theirs.iter().all(|it| it.exists()));
+    }
+
+    #[test]
+    fn a_place_that_is_not_ours_stays_as_it_is() {
+        let temporary = crate::test_support::tempdir().unwrap();
+        let path = |name: &str| temporary.path().join(name);
+        let mode = |name: &str| path(name).metadata().unwrap().permissions().mode() & 0o777;
+        let set_mode = |name: &str, mode| {
+            std::fs::set_permissions(path(name), std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        // One that the user has chosen, among other things.
+        std::fs::create_dir(path("project")).unwrap();
+        set_mode("project", 0o755);
+        let chosen = |name: &str| Directory {
+            path: path(name),
+            in_cache: false,
+        };
+        let look_up = |name: &str| Memory::look_up(Some(chosen(name)), "box");
+        look_up("project/some.memory").port_did_not_answer();
+        assert!(look_up("project/some.memory").is_port_blocked());
+        assert_eq!(
+            (mode("project"), mode("project/some.memory")),
+            (0o755, 0o700)
+        );
+        // Only what we made goes.
+        let unfinished = path("project/some.memory/.syq-tmp-1f-2e");
+        std::fs::write(&unfinished, b"{}").unwrap();
+        for name in ["notes", "0123456789abcdef0123456789abcdef", ".tmpAb12xy"] {
+            std::fs::write(path("project/some.memory").join(name), b"kept").unwrap();
+        }
+        std::fs::create_dir(path("project/some.memory/photos")).unwrap();
+        chosen("project/some.memory").clear().unwrap();
+        assert!(!look_up("project/some.memory").is_port_blocked() && !unfinished.exists());
+        let left = std::fs::read_dir(path("project/some.memory")).unwrap();
+        assert_eq!(left.count(), 4);
+        // Nothing is written to a directory of somebody else's, or through a link.
+        std::fs::create_dir(path("project/their.memory")).unwrap();
+        set_mode("project/their.memory", 0o755);
+        symlink(path("project/some.memory"), path("project/link.memory")).unwrap();
+        std::fs::write(path("project/file.memory"), b"kept").unwrap();
+        for name in ["their", "link", "file"] {
+            let name = format!("project/{name}.memory");
+            look_up(&name).port_did_not_answer();
+            assert!(!look_up(&name).is_port_blocked(), "{name}");
+            assert!(chosen(&name).clear().is_err(), "{name}");
+        }
+        assert_eq!(mode("project/their.memory"), 0o755);
+        assert_eq!(
+            std::fs::read_dir(path("project/their.memory"))
+                .unwrap()
+                .count(),
+            0
+        );
+        chosen("project/missing.memory").clear().unwrap();
+        // The directory goes if nothing is left in it.
+        look_up("project/other.memory").port_did_not_answer();
+        chosen("project/other.memory").clear().unwrap();
+        assert!(!path("project/other.memory").exists());
+    }
+
+    #[test]
+    fn a_copy_works_without_a_cache_of_its_own() {
+        let temporary = crate::test_support::tempdir().unwrap();
+        let path = |name: &str| temporary.path().join(name);
+        std::fs::write(path("file"), "").unwrap();
+        let of = Memory::for_test(&path("file"), "box");
+        of.port_did_not_answer();
+        assert!(!Memory::for_test(&path("file"), "box").is_port_blocked());
+        // A directory that others can write to is not believed, until it is ours again.
+        let look_up = || Memory::for_test(&path("own"), "box");
+        look_up().port_did_not_answer();
+        let ours = Directory::for_test(&path("own")).path;
+        std::fs::set_permissions(&ours, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(!look_up().is_port_blocked());
+        look_up().port_did_not_answer();
+        assert!(look_up().is_port_blocked());
+        // Nor does that keep it from being cleared.
+        std::fs::set_permissions(&ours, std::fs::Permissions::from_mode(0o777)).unwrap();
+        Directory::for_test(&path("own")).clear().unwrap();
+        assert!(!ours.exists());
+    }
+
+    #[test]
+    fn udp_is_not_left_out_in_a_network_that_nobody_knows() {
+        let cache = crate::test_support::tempdir().unwrap();
+        let known = Memory::for_test(cache.path(), "box");
+        let unknown = Memory {
+            tells_networks: false,
+            ..known.clone()
+        };
+        assert!(!unknown.going(Way::ToServer).note_slower());
+        assert!(known.going(Way::ToServer).note_slower());
+        let known = Memory::for_test(cache.path(), "box");
+        let unknown = Memory {
+            tells_networks: false,
+            ..known.clone()
+        };
+        assert!(known.going(Way::ToServer).was_slower());
+        assert!(!unknown.going(Way::ToServer).was_slower());
+        unknown.port_did_not_answer();
+        assert!(Memory::for_test(cache.path(), "box").is_port_blocked());
+    }
+}
