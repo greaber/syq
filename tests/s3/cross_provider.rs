@@ -2962,6 +2962,9 @@ mod resume;
 #[path = "cross_provider/new_directory.rs"]
 mod new_directory;
 
+#[path = "cross_provider/google.rs"]
+mod google;
+
 #[path = "cross_provider/unreadable_versions.rs"]
 mod unreadable_versions;
 

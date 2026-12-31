@@ -714,6 +714,11 @@ impl Engine {
             Some(outage.clone()),
         )
         .await?;
+        let kept = args.ignore_existing.then_some(crate::cli::IfExists::Keep);
+        options.ensure_replaces_nothing(
+            kept.or(args.copy_policy.if_exists),
+            args.native.target_existence,
+        )?;
         anyhow::ensure!(
             authorization.is_none()
                 || args.storage.signing.is_some()
@@ -2032,6 +2037,18 @@ impl Engine {
         })
     }
 
+    /// Check that a source which needs no upload is still the one planned and
+    /// can be opened, without reading its contents. A preview skips this.
+    fn check_unchanged(&self, source: &Source) -> Result<()> {
+        if self.args.dry_run {
+            return Ok(());
+        }
+        match source.kind() {
+            ObjectKind::File => source.open().map(drop),
+            _ => source.bytes().map(drop),
+        }
+    }
+
     // Keep the large futures for checking and updating existing objects
     // out of every pending upload. A match can return before either is
     // needed, and those waiting for a request slot need neither yet.
@@ -2333,13 +2350,7 @@ impl Engine {
             if known {
                 basis = MatchBasis::StoredHash;
             }
-            if source.kind() == ObjectKind::File {
-                // Opening validates the pinned scan identity without reading the
-                // body. Explicit content checks still take the hashing path.
-                source.open()?;
-            } else {
-                source.bytes()?;
-            }
+            self.check_unchanged(&source)?;
             return self
                 .prepare_accepted_upload(
                     source,
@@ -2365,6 +2376,19 @@ impl Engine {
         let mut part_size = self.part_size(size);
         if part_size > 5 * 1024 * 1024 * 1024 {
             bail!("file exceeds the S3 multipart size limit");
+        }
+        // A preview reads a source only to compare its contents. Like that of
+        // any other copy, it does not tell whether the others can be read.
+        let compares = comparison_algorithm.is_some() && (self.args.checksum || !quick);
+        if self.args.dry_run && !compares {
+            if quick {
+                let object = (existing.as_ref().unwrap(), head.as_ref());
+                return self
+                    .prepare_accepted_upload(source, object, false, basis)
+                    .await;
+            }
+            self.progress.add_bytes(size);
+            return Ok(UploadPreparation::Finished(Outcome::Copied(size)));
         }
         if size > part_size && source.kind() == ObjectKind::File && !self.args.dry_run {
             part_size = self.resumable_part(&source.key, size, part_size);
@@ -6620,6 +6644,18 @@ mod tests {
         assert!(engine.tuning.retain_upload_file().is_none());
         drop(retained);
         assert!(engine.tuning.retain_upload_file().is_some());
+    }
+
+    #[test]
+    fn google_is_told_by_its_address_before_it_responds() {
+        let hides = |endpoint| {
+            let to = ["cp", "a", "--to", "s3://bucket", "--as", "b"];
+            let engine = engine(&[&to[..], &["--s3-endpoint", endpoint]].concat());
+            engine.tuning.hides_new_metadata()
+        };
+        assert!(hides("https://storage.googleapis.com"));
+        assert!(hides("https://storage.me-central2.rep.googleapis.com"));
+        assert!(!hides("https://storage.example.com"));
     }
 
     /// There is one for each file that is sent at once, as far as the copy can tell
