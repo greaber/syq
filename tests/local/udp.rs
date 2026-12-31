@@ -775,6 +775,7 @@ fn a_copy_goes_another_way_where_udp_got_through_before() {
             if to == "second" {
                 // Its first connection opens before it hears of the firewall.
                 command.env("SYQ_TEST_UDP_ANSWER_UNHEARD", "1");
+                command.env("SYQ_DEBUG", "1");
             }
             if !if blocked { over_tcp } else { before } {
                 command.env("SYQ_TEST_TCP_BLOCKED", "1");
@@ -798,6 +799,7 @@ fn a_copy_goes_another_way_where_udp_got_through_before() {
 
         let log = copy("second", true);
         assert!(log.contains("used at once"), "{log}");
+        assert!(log.contains("data connection via udp"), "{log}");
         let other = if over_tcp { "TCP" } else { "SSH" };
         let said = format!("sending file data over {other} from now on");
         assert_eq!(log.matches(&said).count(), 1, "{log}");

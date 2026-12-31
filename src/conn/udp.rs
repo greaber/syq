@@ -913,12 +913,8 @@ impl UdpRoute {
             let mut doorbell = probes.as_ref().and_then(|probes| probes.doorbell(route));
             if let Some(untested) = &self.untested {
                 // Before looking for an answer, as the last one may just be coming in.
-                let is_over = untested.is_over();
-                let answer = untested.answer(route);
-                #[cfg(debug_assertions)]
-                let answer =
-                    answer.filter(|_| std::env::var_os("SYQ_TEST_UDP_ANSWER_UNHEARD").is_none());
-                match answer {
+                let is_over = untested.is_over() && !is_unheard();
+                match untested.answer(route).filter(|_| !is_unheard()) {
                     Some(answer) => *route = answer,
                     // It has taken a while until there was something to send.
                     None if is_over => {
@@ -1335,6 +1331,12 @@ pub(super) fn tcp_blocked() -> bool {
 /// Tests of a network that lets no UDP through.
 fn blocked() -> bool {
     cfg!(debug_assertions) && std::env::var_os("SYQ_TEST_UDP_BLOCKED").is_some()
+}
+
+/// Tests in which data goes an earlier copy's way before the probes of it have found anything,
+/// however long that takes.
+fn is_unheard() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("SYQ_TEST_UDP_ANSWER_UNHEARD").is_some()
 }
 
 impl RemoteSpec {
