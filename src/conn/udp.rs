@@ -121,6 +121,11 @@ impl UdpListener {
         self
     }
 
+    /// Whether data is likely to go over UDP, as far as anything is known.
+    pub(super) fn may_get_through(&self) -> bool {
+        self.memory.may_get_through()
+    }
+
     /// Ask at the server's `addresses` whether UDP gets through, unless they
     /// are too near to use it, or something else was faster lately.
     pub(super) fn probe(
@@ -510,7 +515,10 @@ impl UdpRoute {
         let unanswered = matches!(choice, Choice::Tcp);
         let route = Self::with(listener, instead, choice);
         if unanswered {
+            route.listener.memory.did_not_answer();
             *route.unsaid.lock().unwrap() = Some(Trouble::NoAnswer);
+        } else {
+            route.listener.memory.answered();
         }
         Ok(route)
     }
@@ -622,11 +630,38 @@ impl UdpRoute {
             // SSH takes longer, over a detour or because the server is busy.
             Some(route) => Choice::Near(route),
             None if last => {
+                self.listener.memory.did_not_answer();
                 *self.unsaid.lock().unwrap() = Some(Trouble::NoAnswer);
                 Choice::Tcp
             }
             None => return,
         };
+    }
+
+    /// The copy went another way. Remember what the probes have found for the next one.
+    pub(super) fn remember_answer(&self) {
+        self.choose(Instant::now(), false);
+        let memory = &self.listener.memory;
+        match &*self.choice.lock().unwrap() {
+            Choice::Udp(route, ..) => {
+                memory.note_route(route, matches!(self.instead, Instead::Tcp(_)));
+            }
+            Choice::Near(_) => memory.answered(),
+            Choice::Open(probes) => {
+                let (since, round_trip) = self.probed;
+                let is_late = since.elapsed() > self.listener.answer_time_after(round_trip);
+                let Instead::Tcp(addresses) = &self.instead else {
+                    return;
+                };
+                // One can have come that does not show yet whether data gets through.
+                let addresses = self.listener.at(addresses.iter().copied());
+                let is_silent = probes.validation_time(&addresses, Duration::ZERO).is_zero();
+                if is_late && is_silent {
+                    memory.did_not_answer();
+                }
+            }
+            _ => {}
+        }
     }
 
     /// What the probes found so far.
@@ -1990,6 +2025,34 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_that_did_without_udp_remembers_whether_it_answered() {
+        let cache = crate::test_support::tempdir().unwrap();
+        let memory = || Memory::for_test(cache.path(), "example").going(Way::ToServer);
+        let mut server = Server::silent(true);
+        let probed = |server: &Server| {
+            let listener = UdpListener {
+                way: Some(Way::ToServer),
+                memory: memory(),
+                ..server.listener(20, 0)
+            };
+            server.probed(&["127.0.0.1"], listener).udp.unwrap()
+        };
+        let silent = probed(&server);
+        std::thread::sleep(Duration::from_millis(100));
+        silent.remember_answer();
+        assert!(!memory().may_get_through());
+        server.answer();
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, server.port));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while memory().route(&[address]).is_none() {
+            // On a busy machine it can come too late for one copy.
+            assert!(Instant::now() < deadline);
+            probed(&server).remember_answer();
+        }
+        assert!(memory().may_get_through());
+    }
+
+    #[test]
     fn a_data_port_is_remembered_until_udp_answers() {
         let cache = crate::test_support::tempdir().unwrap();
         let spec = RemoteSpec::new(None, "example".into(), None, vec!["ssh".into()]);
@@ -2006,6 +2069,7 @@ mod tests {
                 remote_congestion_control: None,
                 probe: std::thread::spawn(move || Ok(probed)),
                 memory: look_up(),
+                over_udp: Default::default(),
                 usual_wait: TCP_PROBE_CEILING,
                 answers_by: std::time::Instant::now(),
                 _lookup: None,

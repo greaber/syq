@@ -4780,8 +4780,6 @@ impl FsOps {
                 }
                 Ok(Response::DestinationPrepared(Box::new(prepared)))
             })(),
-            Request::PrepareSmallFiles(request) => self.prepare_small_files(request),
-            Request::CopySmallFiles(payloads) => self.copy_small_files(payloads),
             Request::DestinationFilesystemInfo {
                 check_empty,
                 target,

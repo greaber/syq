@@ -217,8 +217,6 @@ pub(crate) struct CopyRoute {
     pub(crate) direct_destination: Option<Box<crate::conn::RemoteSpec>>,
     /// Source SSH connection opened while choosing automatic authorization.
     pub(crate) direct_source: Option<Box<crate::conn::RemoteSpec>>,
-    /// Local source work overlapped with the automatic authorization SSH attempt.
-    pub(crate) prepared_source: Option<Arc<crate::transfer::PreparedSource>>,
     /// A native remote coordinator's standard input comes from the attached
     /// syq that started it: this many mapping manifest bytes, then a marker,
     /// then end of input when that syq ends.

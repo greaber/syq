@@ -808,88 +808,79 @@ fn quick_skipped_file_still_claims_destination() {
     );
 }
 
-/// Quick checks use the scan-time snapshot in both transfer paths, even if
-/// the source changes while the receiver is repairing destination metadata.
+/// Quick checks use the scan-time snapshot, even if the source changes while the
+/// receiver is repairing destination metadata.
 #[cfg(debug_assertions)]
 #[test]
-fn small_push_quick_check_uses_the_same_source_snapshot_as_the_engine() {
-    for engine in [false, true] {
-        let t = Tmp::new();
-        let ssh = fake_ssh(&t);
-        write(&t.path("source"), b"old");
-        write(&t.path("remote-home/dest/source"), b"old");
-        for path in ["source", "remote-home/dest/source"] {
-            set_mtime(&t.path(path), 1_700_000_000);
-        }
-        fs::set_permissions(t.path("source"), fs::Permissions::from_mode(0o600)).unwrap();
-        fs::set_permissions(
-            t.path("remote-home/dest/source"),
-            fs::Permissions::from_mode(0o644),
-        )
-        .unwrap();
-        let ready = t.path("ready");
-        let continuation = t.path("continue");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
-        command
-            .args([
-                "cp",
-                "--syq-path",
-                env!("CARGO_BIN_EXE_syq"),
-                "--copy-metadata=permissions",
-                "--no-progress",
-            ])
-            .arg(t.path("source"))
-            .args(["--to", "fake.example", "--into", &t.s("remote-home/dest")])
-            .args(["--results", &t.s("results.ndjson")])
-            .env("XDG_CONFIG_HOME", t.path("config"))
-            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
-            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
-            .env("FAKE_RSH_LOG", t.path("rsh.log"))
-            .env(
-                "PATH",
-                format!("{}:/usr/bin:/bin", ssh.parent().unwrap().display()),
-            )
-            .env("SYQ_TEST_QUICK_META_READY_FILE", &ready)
-            .env("SYQ_TEST_QUICK_META_CONTINUE_FILE", &continuation)
-            .env("SYQ_DEBUG", "1")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if engine {
-            command.env("SYQ_TEST_DISABLE_SMALL_COPY", "1");
-        }
-        let mut child = command.start().unwrap();
-        wait_for_confinement_marker(&mut child, &ready, "quick metadata repair");
-        write(&t.path("source"), b"new contents");
-        set_mtime(&t.path("source"), 1_700_000_001);
-        release_confinement_barrier(&continuation);
-        let output = child.wait_with_output().unwrap();
-        assert_output_ok(&output);
-        assert_eq!(read(&t.path("remote-home/dest/source")), b"old");
-        assert_eq!(
-            fs::metadata(t.path("remote-home/dest/source"))
-                .unwrap()
-                .mode()
-                & 0o7777,
-            0o600
-        );
-        let records: Vec<serde_json::Value> = fs::read_to_string(t.path("results.ndjson"))
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        let terminal = records.last().unwrap();
-        assert_eq!(terminal["files_unchanged"], 1);
-        assert_eq!(terminal["bytes_unchanged"], 3);
-        assert_eq!(terminal["files_transferred"], 0);
-        assert_eq!(terminal["errors"], 0);
-        assert!(!records
-            .iter()
-            .any(|record| record["type"] == "operation_result"));
-        assert_eq!(
-            stderr_of(&output).contains("small copy: published"),
-            !engine
-        );
+fn a_quick_check_uses_the_scan_time_snapshot_of_the_source() {
+    let t = Tmp::new();
+    let ssh = fake_ssh(&t);
+    write(&t.path("source"), b"old");
+    write(&t.path("remote-home/dest/source"), b"old");
+    for path in ["source", "remote-home/dest/source"] {
+        set_mtime(&t.path(path), 1_700_000_000);
     }
+    fs::set_permissions(t.path("source"), fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(
+        t.path("remote-home/dest/source"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    let ready = t.path("ready");
+    let continuation = t.path("continue");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+    command
+        .args([
+            "cp",
+            "--syq-path",
+            env!("CARGO_BIN_EXE_syq"),
+            "--copy-metadata=permissions",
+            "--no-progress",
+        ])
+        .arg(t.path("source"))
+        .args(["--to", "fake.example", "--into", &t.s("remote-home/dest")])
+        .args(["--results", &t.s("results.ndjson")])
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+        .env("FAKE_RSH_LOG", t.path("rsh.log"))
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", ssh.parent().unwrap().display()),
+        )
+        .env("SYQ_TEST_QUICK_META_READY_FILE", &ready)
+        .env("SYQ_TEST_QUICK_META_CONTINUE_FILE", &continuation)
+        .env("SYQ_DEBUG", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.start().unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "quick metadata repair");
+    write(&t.path("source"), b"new contents");
+    set_mtime(&t.path("source"), 1_700_000_001);
+    release_confinement_barrier(&continuation);
+    let output = child.wait_with_output().unwrap();
+    assert_output_ok(&output);
+    assert_eq!(read(&t.path("remote-home/dest/source")), b"old");
+    assert_eq!(
+        fs::metadata(t.path("remote-home/dest/source"))
+            .unwrap()
+            .mode()
+            & 0o7777,
+        0o600
+    );
+    let records: Vec<serde_json::Value> = fs::read_to_string(t.path("results.ndjson"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let terminal = records.last().unwrap();
+    assert_eq!(terminal["files_unchanged"], 1);
+    assert_eq!(terminal["bytes_unchanged"], 3);
+    assert_eq!(terminal["files_transferred"], 0);
+    assert_eq!(terminal["errors"], 0);
+    assert!(!records
+        .iter()
+        .any(|record| record["type"] == "operation_result"));
 }
 
 #[test]
@@ -1179,53 +1170,40 @@ fn dry_run_hash_mapping_reports_source_names_and_timestamp_only_changes() {
 }
 
 #[test]
-fn rejected_small_copy_payloads_reconnect_before_the_ordinary_engine() {
-    // The native small copy selects the destination directory before its
-    // payloads arrive. When the receiver rejects them, here after a simulated
-    // payload-check mismatch, the ordinary engine must start on a fresh
-    // control session and copy the file again.
-    // Without debug output they arrive with the offer itself.
-    for debug in [true, false] {
-        let t = Tmp::new();
-        let rsh = fake_rsh(&t);
-        write(&t.path("source"), b"small copy payload");
-        let marker = t.path("corrupted-once");
-        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
-            .args([
-                "cp",
-                &t.s("source"),
-                "--to",
-                "host",
-                "--as",
-                &t.s("destination"),
-            ])
-            .args(["--rsh", rsh.to_str().unwrap()])
-            .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
-            .args(["--no-tcp", "--no-progress"])
-            .args(["--integrity-checking", "transfer=blake3"])
-            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
-            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
-            .env("FAKE_RSH_LOG", t.path("rsh.log"))
-            .env("XDG_CONFIG_HOME", t.path("config"))
-            .env("XDG_CACHE_HOME", t.path("cache"))
-            .env("SYQ_TEST_CORRUPT_PAYLOAD_ONCE", &marker)
-            .envs(debug.then_some(("SYQ_DEBUG", "1")))
-            .run()
-            .unwrap();
-        assert_output_ok(&out);
-        assert!(marker.exists(), "the payload check never ran");
-        assert_eq!(read(&t.path("destination")), b"small copy payload");
-        let report = String::from_utf8_lossy(&out.stdout);
-        assert!(report.contains("transferred 1 file "), "{report}");
-        assert!(partial_files(t.0.as_path()).is_empty());
-        let stderr = stderr_of(&out);
-        assert!(
-            !debug
-                || stderr.contains("small copy failed (")
-                    && stderr.contains("using the ordinary engine on a new control connection"),
-            "{stderr}"
-        );
-    }
+fn contents_corrupted_on_the_way_ahead_are_sent_again() {
+    // The receiver rejects what came with the first request, here after a simulated
+    // payload-check mismatch. Then the copy sends it again as usual.
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    write(&t.path("source"), b"small copy payload");
+    let marker = t.path("corrupted-once");
+    let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .args([
+            "cp",
+            &t.s("source"),
+            "--to",
+            "host",
+            "--as",
+            &t.s("destination"),
+        ])
+        .args(["--rsh", rsh.to_str().unwrap()])
+        .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+        .args(["--no-tcp", "--no-progress"])
+        .args(["--integrity-checking", "transfer=blake3"])
+        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+        .env("FAKE_RSH_LOG", t.path("rsh.log"))
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
+        .env("SYQ_TEST_CORRUPT_PAYLOAD_ONCE", &marker)
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert!(marker.exists(), "the payload check never ran");
+    assert_eq!(read(&t.path("destination")), b"small copy payload");
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert!(report.contains("transferred 1 file "), "{report}");
+    assert!(partial_files(t.0.as_path()).is_empty());
 }
 
 #[cfg(debug_assertions)]

@@ -316,7 +316,6 @@ wait $copy"#;
             format!("{hook}_SUFFIX=dst"),
             format!("{hook}_READY_FILE={}", t.s("ready")),
             format!("{hook}_CONTINUE_FILE={}", t.s("continue")),
-            format!("SYQ_TEST_OFFERED_CONTENTS={}", t.s("offered")),
             format!("FAKE_REMOTE_HOME={}", t.s("remote-home")),
             format!("FAKE_REMOTE_BIN={}", t.s("remote-bin")),
             format!("FAKE_RSH_LOG={}", t.s("rsh.log")),
@@ -345,8 +344,6 @@ wait $copy"#;
             "{case}"
         );
         assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 0);
-        let offered = upload && placement == "--into";
-        assert_eq!(t.path("offered").exists(), offered, "{case}");
     }
 }
 

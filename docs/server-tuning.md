@@ -83,8 +83,8 @@ round trip while syq chooses how to send the data, even if the check fails.
 Later connections in the same copy can use the address right away.
 
 Where that doesn't work, data goes over TCP if it gets through, and else over SSH.
-Syq tries UDP and TCP at the same time, or uses UDP at once if an earlier copy's
-data [got through that way](tuning.md#remembered-connections). This technique can fail if your network
+Syq tries UDP and TCP at the same time, or uses UDP at once if it [got through
+for an earlier copy](tuning.md#remembered-connections). This technique can fail if your network
 changes the ports your machine sends from, as some mobile and company networks
 do, or if a firewall on either side blocks outgoing UDP.
 

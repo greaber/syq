@@ -2248,7 +2248,7 @@ fn vanished_source_is_not_published_by_a_relay() {
 #[cfg(debug_assertions)]
 #[test]
 fn changed_small_source_retries_before_replacement() {
-    for startup_shortcut in [false, true] {
+    for remote in [false, true] {
         for original_size in [0, 1024] {
             let t = Tmp::new();
             write(&t.path("src/file"), &vec![b'a'; original_size]);
@@ -2257,7 +2257,7 @@ fn changed_small_source_retries_before_replacement() {
             set_mtime(&t.path("dst/file"), 1_500_000_000);
             let ready = t.path("source-recheck-ready");
             let continuation = t.path("source-recheck-continue");
-            let mut command = if startup_shortcut {
+            let mut command = if remote {
                 let rsh = fake_rsh(&t);
                 let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
                 command.args([
@@ -2298,18 +2298,7 @@ fn changed_small_source_retries_before_replacement() {
             assert_output_ok(&output);
             assert_eq!(read(&t.path("dst/file")), changed);
             assert!(partial_files(&t.path("dst")).is_empty());
-            if startup_shortcut {
-                assert!(
-                    stderr_of(&output).contains("small copy: offering 1 files"),
-                    "{output:?}"
-                );
-                assert!(
-                    !stderr_of(&output).contains("small copy: sending"),
-                    "changed payload must not reach the startup receiver: {output:?}"
-                );
-            } else {
-                assert!(tuning_observed(&output)["small_batches"].as_u64().unwrap() >= 1);
-            }
+            assert!(tuning_observed(&output)["small_batches"].as_u64().unwrap() >= 1);
         }
     }
 }
@@ -2855,8 +2844,8 @@ fn concurrent_small_pushes_publish_independent_files() {
         let ready = t.path("ready");
         let continuation = t.path("continue");
         let mut first = command("first")
-            .env("SYQ_TEST_SMALL_COPY_READY_FILE", &ready)
-            .env("SYQ_TEST_SMALL_COPY_CONTINUE_FILE", &continuation)
+            .env("SYQ_TEST_SMALL_STAGE_READY_FILE", &ready)
+            .env("SYQ_TEST_SMALL_STAGE_CONTINUE_FILE", &continuation)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .start()
@@ -2867,8 +2856,6 @@ fn concurrent_small_pushes_publish_independent_files() {
         let first = first.wait_with_output().unwrap();
         assert_output_ok(&second);
         assert_output_ok(&first);
-        assert!(stderr_of(&first).contains("small copy: published"));
-        assert!(stderr_of(&second).contains("small copy: published"));
         assert_eq!(
             read(&t.path("remote-home/dst/file")),
             b"first complete file"

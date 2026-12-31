@@ -271,6 +271,7 @@ pub(super) mod tests {
                 remote_congestion_control: None,
                 probe: std::thread::spawn(move || probed),
                 memory: Default::default(),
+                over_udp: Default::default(),
                 usual_wait: WAIT,
                 answers_by: std::time::Instant::now(),
                 _lookup: None,

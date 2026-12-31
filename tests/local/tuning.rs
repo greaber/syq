@@ -71,11 +71,6 @@ fn small_remote_transfer_strategies_honor_replacement_and_reuse() {
                     "{strategy} changed={changed} protected={protected}: {summary}"
                 );
                 assert_eq!(summary["bytes_unchanged"], (512 << 10) - transferred);
-                assert_eq!(
-                    tuning_observed(&output)["native_small_copies"],
-                    u64::from(strategy == "whole-file"),
-                    "{output:?}"
-                );
                 if strategy == "whole-file" && !protected {
                     assert_ne!(
                         fs::metadata(t.path("destination")).unwrap().ino(),
@@ -88,7 +83,7 @@ fn small_remote_transfer_strategies_honor_replacement_and_reuse() {
 }
 
 #[test]
-fn small_remote_multiblock_files_keep_shortcut_when_no_reuse_is_needed() {
+fn small_remote_multiblock_files_send_only_the_blocks_that_differ() {
     for strategy in [
         None,
         Some("whole-file"),
@@ -121,7 +116,6 @@ fn small_remote_multiblock_files_keep_shortcut_when_no_reuse_is_needed() {
                 }
             }
             let result = t.path("result.ndjson");
-            let connections = t.path("connections");
             let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
             command
                 .args([
@@ -139,7 +133,7 @@ fn small_remote_multiblock_files_keep_shortcut_when_no_reuse_is_needed() {
                 .arg(&result)
                 .env("FAKE_REMOTE_HOME", t.path("remote-home"))
                 .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
-                .env("FAKE_RSH_LOG", &connections)
+                .env("FAKE_RSH_LOG", t.path("connections"))
                 .env("XDG_CACHE_HOME", t.path("cache"))
                 .env("SYQ_DEBUG", "1");
             if let Some(strategy) = strategy {
@@ -149,19 +143,6 @@ fn small_remote_multiblock_files_keep_shortcut_when_no_reuse_is_needed() {
             assert_output_ok(&output);
             for name in ["one", "two"] {
                 assert_eq!(read(&t.path(&format!("destination/{name}"))), data);
-            }
-            let shortcut = case != "mixed-changed" || strategy == Some("whole-file");
-            assert_eq!(
-                tuning_observed(&output)["native_small_copies"],
-                u64::from(shortcut),
-                "{strategy:?} {case}: {output:?}"
-            );
-            if shortcut {
-                assert_eq!(
-                    fs::read_to_string(&connections).unwrap().lines().count(),
-                    1,
-                    "{strategy:?} {case}: {output:?}"
-                );
             }
             let records = fs::read_to_string(&result).unwrap();
             let summary: serde_json::Value =
@@ -905,7 +886,7 @@ fn tuning_options_batch_limits_include_the_first_file() {
 }
 
 #[test]
-fn tuning_options_control_the_native_small_copy_shortcut() {
+fn tuning_options_choose_how_a_small_file_is_copied() {
     let t = Tmp::new();
     let rsh = fake_rsh(&t);
     write(&t.path("source"), b"native small copy");
@@ -916,7 +897,6 @@ fn tuning_options_control_the_native_small_copy_shortcut() {
         "batch-files=2,batch-bytes=512",
     ] {
         let destination = t.s(&format!("destination-{}", options.len()));
-        let history = t.path(&format!("history-{options}.sqlite"));
         let out = Command::new(env!("CARGO_BIN_EXE_syq"))
             .args([
                 "cp",
@@ -941,7 +921,6 @@ fn tuning_options_control_the_native_small_copy_shortcut() {
             .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
             .env("FAKE_RSH_LOG", t.path("rsh.log"))
             .env("SYQ_TUNING_CACHE", t.path("cache.json"))
-            .env("SYQ_TUNING_HISTORY", &history)
             .env("XDG_CONFIG_HOME", t.path("config"))
             .env("XDG_CACHE_HOME", t.path("cache"))
             .run()
@@ -949,15 +928,9 @@ fn tuning_options_control_the_native_small_copy_shortcut() {
         assert_output_ok(&out);
         let observed = tuning_observed(&out);
         let counter = match options {
-            "copy-path=auto" | "copy-path=auto-streaming" => "native_small_copies",
             "copy-path=ranges" => "range_requests",
             _ => "small_batches",
         };
-        assert_eq!(
-            history.exists(),
-            counter != "native_small_copies",
-            "the control copy must finish without even opening SQLite"
-        );
         assert_eq!(observed[counter], 1, "{observed}");
         assert_eq!(read(Path::new(&destination)), b"native small copy");
     }
@@ -1289,7 +1262,9 @@ fn small_pushes_take_one_turn_and_match_the_engine() {
             )
             .env("SYQ_DEBUG", "1");
         if engine {
-            command.env("SYQ_TEST_DISABLE_SMALL_COPY", "1");
+            command
+                .env("SYQ_TEST_DISABLE_SMALL_COPY", "1")
+                .env("SYQ_TEST_NO_SENT_AHEAD", "1");
         }
         let output = command.run().unwrap();
         let records: Vec<serde_json::Value> = String::from_utf8(read(Path::new(&results)))
@@ -1345,16 +1320,6 @@ fn small_pushes_take_one_turn_and_match_the_engine() {
     let (engine, engine_records) = push("engine", true, &sources, &["--into", &t.s("dest-engine")]);
     assert_output_ok(&fast);
     assert_output_ok(&engine);
-    assert!(
-        stderr_of(&fast).contains("small copy: published"),
-        "{}",
-        stderr_of(&fast)
-    );
-    assert!(
-        !stderr_of(&engine).contains("small copy"),
-        "{}",
-        stderr_of(&engine)
-    );
     assert_eq!(
         summary(&fast),
         "syq: transferred 3 files (4.00 KiB), 0 B unchanged (0 files), 0 dirs created"
@@ -1376,20 +1341,22 @@ fn small_pushes_take_one_turn_and_match_the_engine() {
         fs::metadata(t.path("dest-fast/one.txt")).unwrap().mtime(),
         1_700_000_000
     );
-    let listed: Vec<String> = String::from_utf8_lossy(&fast.stdout)
+    // In the order in which their scans arrived.
+    let mut listed: Vec<String> = String::from_utf8_lossy(&fast.stdout)
         .lines()
         .filter(|line| !line.starts_with("syq:"))
         .map(str::to_string)
         .collect();
+    listed.sort();
     assert_eq!(
         listed,
-        ["one.txt", "two.txt", "three.bin"].map(|name| format!(
+        ["one.txt", "three.bin", "two.txt"].map(|name| format!(
             "{} → fake.example:{}",
             t.s(&format!("src/{name}")),
             t.s(&format!("dest-fast/{name}"))
         ))
     );
-    // One ssh session carried the whole copy: no route probe, no data worker.
+    // One ssh session carried the whole copy: no data worker.
     assert_eq!(
         fs::read_to_string(t.path("fast.rsh.log"))
             .unwrap()
@@ -1413,7 +1380,6 @@ fn small_pushes_take_one_turn_and_match_the_engine() {
     );
     assert_output_ok(&exact);
     assert_output_ok(&exact_engine);
-    assert!(stderr_of(&exact).contains("small copy: published"));
     assert_eq!(read(&t.path("dest-fast/renamed.txt")), b"one");
     assert_eq!(summary(&exact), summary(&exact_engine));
     assert_eq!(
@@ -1501,11 +1467,6 @@ fn small_pushes_take_one_turn_and_match_the_engine() {
         );
         assert_output_ok(&fast);
         assert_output_ok(&engine);
-        assert!(
-            stderr_of(&fast).contains("small copy: published"),
-            "{}",
-            stderr_of(&fast)
-        );
         assert_eq!(read(&t.path("remote-home").join(&fast_name)), b"one");
         assert_eq!(summary(&fast), summary(&engine));
         assert_eq!(comparable(&fast_records), comparable(&engine_records));
@@ -1518,8 +1479,8 @@ fn small_pushes_take_one_turn_and_match_the_engine() {
         );
     }
 
-    // A mixed update and quick-check finishes without TCP discovery or
-    // additional SSH data sessions, and matches the general engine.
+    // A mixed update and quick-check finishes without additional SSH data
+    // sessions, and matches the general engine.
     write(&t.path("dest-fast/one.txt"), b"stale");
     write(&t.path("dest-engine/one.txt"), b"stale");
     let (fast_existing, fast_existing_records) = push(
@@ -1536,9 +1497,6 @@ fn small_pushes_take_one_turn_and_match_the_engine() {
     );
     assert_output_ok(&fast_existing);
     assert_output_ok(&engine_existing);
-    let declined = stderr_of(&fast_existing);
-    assert!(declined.contains("small copy: published"), "{declined}");
-    assert!(!declined.contains("TCP route probes started"), "{declined}");
     assert_eq!(
         fs::read_to_string(t.path("fast-existing.rsh.log"))
             .unwrap()
@@ -1588,8 +1546,6 @@ fn small_pushes_take_one_turn_and_match_the_engine() {
             fs::metadata(t.path("dest-fast/one.txt")).unwrap().mtime(),
             fs::metadata(t.path("dest-engine/one.txt")).unwrap().mtime()
         );
-        assert!(stderr_of(&fast).contains("small copy: published"));
-        assert!(!stderr_of(&fast).contains("TCP route probes started"));
         assert_eq!(
             fs::read_to_string(t.path(format!("{label}.rsh.log").as_str()))
                 .unwrap()
@@ -1619,11 +1575,6 @@ fn small_pushes_take_one_turn_and_match_the_engine() {
         );
         assert_output_ok(&fast);
         assert_output_ok(&engine);
-        assert!(
-            stderr_of(&fast).contains("small copy: published"),
-            "{}",
-            stderr_of(&fast)
-        );
         let engine_summary = summary(&engine).replace("dest-engine", "dest-fast");
         assert_eq!(summary(&fast), engine_summary, "{label}");
         assert_eq!(comparable(&fast_records), comparable(&engine_records));
@@ -1643,10 +1594,10 @@ fn small_pushes_take_one_turn_and_match_the_engine() {
     }
 }
 
-/// The one-turn push refuses, fails, warns, and explains itself exactly as
-/// the engine does: the fresh-destination capacity preflight, a staging
-/// failure that publishes nothing, a source named like a sidecar, and the
-/// -vv route report.
+/// Files that go along with the first request, or behind it over the same
+/// connection, fail and warn exactly as those of workers: a capacity that seems
+/// too small, a staging failure that publishes nothing, a source named like a
+/// sidecar, and the -vv route report.
 #[test]
 fn small_push_refusals_and_failures_match_the_engine() {
     let t = Tmp::new();
@@ -1689,7 +1640,9 @@ fn small_push_refusals_and_failures_match_the_engine() {
             command.env(key, value);
         }
         if engine {
-            command.env("SYQ_TEST_DISABLE_SMALL_COPY", "1");
+            command
+                .env("SYQ_TEST_DISABLE_SMALL_COPY", "1")
+                .env("SYQ_TEST_NO_SENT_AHEAD", "1");
         }
         let output = command.run().unwrap();
         let records: Vec<serde_json::Value> = String::from_utf8(read(Path::new(results.as_str())))
@@ -1779,11 +1732,6 @@ fn small_push_refusals_and_failures_match_the_engine() {
         &sources,
         &["--into", &t.s("stage-engine")],
     );
-    assert!(
-        stderr_of(&fast).contains("staging failed"),
-        "{}",
-        stderr_of(&fast)
-    );
     assert_eq!(fast.status.code(), Some(23));
     assert_eq!(engine.status.code(), Some(23));
     assert_eq!(
@@ -1809,11 +1757,6 @@ fn small_push_refusals_and_failures_match_the_engine() {
         &["--into", &t.s("side")],
     );
     assert_output_ok(&side);
-    assert!(
-        !stderr_of(&side).contains("small copy: sending"),
-        "{}",
-        stderr_of(&side)
-    );
     assert!(
         stderr_of(&side).contains("recognizable SYQ partial path"),
         "{}",
@@ -1843,8 +1786,8 @@ fn small_push_refusals_and_failures_match_the_engine() {
         assert_eq!(partial_files(&t.path(dir)).len(), 1, "{dir}");
     }
 
-    // The engine goes on in a directory that the offer created, and the copy
-    // still reports that it did.
+    // The copy goes on in a directory that the first request created, and still
+    // reports that it did.
     let missing: Vec<_> = [false, true]
         .into_iter()
         .map(|engine| {
@@ -1886,7 +1829,7 @@ fn small_push_refusals_and_failures_match_the_engine() {
         assert_eq!(records.last().unwrap()["container_created"], true, "{dir}");
     }
 
-    // -vv explains the helper and the route.
+    // -vv explains the helper, the route and why there are no data connections.
     fs::create_dir_all(t.path("verbose")).unwrap();
     let (verbose, _) = push(
         "verbose",
@@ -1898,11 +1841,10 @@ fn small_push_refusals_and_failures_match_the_engine() {
     );
     assert_output_ok(&verbose);
     let report = stderr_of(&verbose);
-    assert!(report.contains("small copy: published"), "{report}");
     for line in [
         "  helper: ",
-        "  transport: control connection",
-        "syq: concurrency: no data connections",
+        "  transport: ",
+        "small copy: one worker sends the files on the control connection",
     ] {
         assert!(report.contains(line), "{line} missing from:\n{report}");
     }
@@ -2183,6 +2125,9 @@ fn tuning_history_records_short_copy_and_exports_interactive_timeline() {
     assert!(records
         .iter()
         .any(|r| r["event"]["kind"] == "workers_start"));
+    let ready =
+        |event: &serde_json::Value| event["kind"] == "worker" && event["data"]["state"] == "ready";
+    assert!(records.iter().any(|r| ready(&r["event"])));
     assert_eq!(
         fs::metadata(t.path("history.sqlite")).unwrap().mode() & 0o777,
         0o600
@@ -2865,7 +2810,7 @@ pub(super) fn seed_start_from_last_run(cache: &std::path::Path, workers: usize) 
 #[test]
 fn resource_pressure_keeps_copying_with_bounded_parallelism() {
     let t = Tmp::new();
-    // Enough files to exercise workers instead of the small-copy shortcut.
+    // Enough files to exercise workers instead of the control connection.
     for index in 0..512 {
         write(
             &t.path(&format!("source/d{}/f{index:04}", index % 8)),
@@ -3047,7 +2992,7 @@ fn assert_resource_pressure_case(
 #[cfg(debug_assertions)]
 #[test]
 fn resource_pressure_accounts_for_low_tcp_open_file_limit() {
-    // 512 files exceeds the 128-file control-copy shortcut and supplies two
+    // 512 files are too many for the control connection and supply two
     // full batches for each of the two admitted workers.
     assert_resource_pressure_case("tcp-low", 128, true, false, 512, 2..=2, true);
 }

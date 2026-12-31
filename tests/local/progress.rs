@@ -882,10 +882,8 @@ fn dry_run_summary_resolves_path_semantics() {
     );
 }
 
-/// A native push of a few small local files into a remote directory travels
-/// as one control-connection request. Its destination state, summary, and
-/// results records must match the ordinary engine's for the same copy, and
-/// anything the one-turn path declines must reach the engine unchanged.
+/// The fractions of a second that a destination has kept decide in the same way
+/// with any of these options whether a file is unchanged.
 #[test]
 fn small_push_mtime_precision_matches_stats_dry_run_and_hash() {
     for (source_seconds, source_nsec, destination_nsec, same_size, matches) in [
@@ -949,12 +947,6 @@ fn small_push_mtime_precision_matches_stats_dry_run_and_hash() {
             }
             let output = command.run().unwrap();
             assert_output_ok(&output);
-            assert_eq!(
-                stderr_of(&output).contains("small copy: published"),
-                matches!(option, None | Some("--stats")),
-                "wrong dispatch for {option:?}: {}",
-                stderr_of(&output)
-            );
             if option == Some("--stats") {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 assert!(
@@ -968,9 +960,11 @@ fn small_push_mtime_precision_matches_stats_dry_run_and_hash() {
                     "{stdout}"
                 );
                 assert!(
-                    stdout.contains(
+                    stdout.contains(if matches {
+                        "  connections: none (no files to send)\n  tcp statistics: unavailable (no data was sent)\n"
+                    } else {
                         "  connections: none (small files sent on the control connection)\n  tcp statistics: unavailable (data used the control connection)\n"
-                    ),
+                    }),
                     "{stdout}"
                 );
                 assert!(stdout.contains("timing: setup"), "{stdout}");

@@ -780,7 +780,7 @@ fn fresh_dry_run_estimates_count_copy_if_selected_leaves() {
 
 #[cfg(debug_assertions)]
 #[test]
-fn tiny_expression_pushes_use_fused_copy_and_preserve_excluded_files() {
+fn small_expression_pushes_preserve_excluded_files() {
     for force_planner in [false, true] {
         let t = Tmp::new();
         let rsh = fake_rsh(&t);
@@ -825,12 +825,6 @@ fn tiny_expression_pushes_use_fused_copy_and_preserve_excluded_files() {
         }
         let output = command.run().unwrap();
         assert_output_ok(&output);
-        assert_eq!(
-            stderr_of(&output).contains("small copy: published"),
-            !force_planner,
-            "{}",
-            stderr_of(&output)
-        );
         assert_eq!(read(&t.path("dst/keep")), b"new contents");
         assert!(!t.path("dst/skip").exists());
         assert_eq!(read(&t.path("dst/existing")), b"keep destination unchanged");
@@ -885,11 +879,6 @@ fn tiny_copy_if_sees_original_source_and_renamed_destination() {
         .run()
         .unwrap();
     assert_output_ok(&output);
-    assert!(
-        stderr_of(&output).contains("small copy: published"),
-        "{}",
-        stderr_of(&output)
-    );
     assert_eq!(read(&t.path("renamed")), b"contents");
 }
 
@@ -925,11 +914,6 @@ fn tiny_copy_if_rejection_and_errors_leave_missing_targets_absent() {
             .unwrap();
         if predicate == "dst.exists" {
             assert_output_ok(&output);
-            assert!(
-                stderr_of(&output).contains("small copy: published"),
-                "{}",
-                stderr_of(&output)
-            );
         } else {
             assert!(!output.status.success(), "{}", stderr_of(&output));
             assert!(
@@ -1001,7 +985,7 @@ fn remote_copy_if_batches_directory_and_leaf_observations() {
 
 #[test]
 #[cfg(debug_assertions)]
-fn tiny_offer_does_not_read_rejected_sources() {
+fn a_small_push_does_not_read_rejected_sources() {
     for all_rejected in [false, true] {
         let t = Tmp::new();
         let rsh = fake_rsh(&t);
@@ -1037,18 +1021,6 @@ fn tiny_offer_does_not_read_rejected_sources() {
             .run()
             .unwrap();
         assert_output_ok(&output);
-        let stderr = stderr_of(&output);
-        assert!(stderr.contains("small copy: published"), "{stderr}");
-        assert_eq!(
-            stderr.contains("small copy: sending 1 selected files (8 bytes)"),
-            !all_rejected,
-            "{stderr}"
-        );
-        assert_eq!(
-            stderr.contains("small copy: sending"),
-            !all_rejected,
-            "{stderr}"
-        );
         assert_eq!(read(&t.path("dst/rejected")), b"keep existing");
         assert_eq!(
             read(&t.path("dst/selected")),

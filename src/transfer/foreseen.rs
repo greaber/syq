@@ -29,7 +29,7 @@ const PATH_BYTES: usize = 64 << 10;
 /// before them, that fits in the ten packets that TCP sends before it waits
 /// for a first reply. So the reply of a destination that has no use for them,
 /// as it is new, takes no more round trips.
-pub(super) const SENT_BYTES: usize = 12 << 10;
+pub(super) const SENT_BYTES: usize = 12_800;
 
 /// The same if the copy was made before, and the destination does not have to answer
 /// with the hashes of so many files. Then it probably has a use for them, and one or
@@ -105,8 +105,13 @@ pub(super) fn scan_ahead(
     loop {
         match src.peek_scans(most, std::time::Instant::now() + LOOK_EVERY) {
             Peeked::All(_) => break,
-            Peeked::NotYet if is_worth_waiting(began.elapsed(), dst.timed_round_trip()) => {}
-            Peeked::NotYet | Peeked::No => return None,
+            Peeked::NotYet => {
+                dst.release_requests().ok()?;
+                if !is_worth_waiting(began.elapsed(), dst.timed_round_trip()) {
+                    return None;
+                }
+            }
+            Peeked::No => return None,
         }
     }
     let Peeked::All(found) = src.peek_scans(most, began) else {

@@ -131,24 +131,6 @@ pub(super) fn print_remote_control_diagnostics(spec: &RemoteSpec, args: &Args) {
     }
 }
 
-/// What -vv explains for a copy whose files travelled on the control
-/// connection: the same helper lines, and a route that involved no data
-/// connection at all.
-pub(super) fn print_small_copy_diagnostics(args: &Args, dst_ep: &Endpoint) {
-    if args.quiet || args.verbose < 2 {
-        return;
-    }
-    if let Endpoint::Remote(spec) = dst_ep {
-        print_remote_control_diagnostics(spec, args);
-        crate::output::diagnostic!(
-            "  transport: control connection (small files sent in one request)"
-        );
-    }
-    crate::output::diagnostic!(
-        "syq: concurrency: no data connections (small files sent on the control connection)"
-    );
-}
-
 pub(super) fn print_remote_diagnostics(spec: &RemoteSpec, args: &Args) {
     print_remote_control_diagnostics(spec, args);
     if spec.file_path.is_some() {
