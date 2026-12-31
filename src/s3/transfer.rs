@@ -77,6 +77,29 @@ struct MarkerMetadata {
     update_source: Option<String>,
 }
 
+/// A directory as it was before this download wrote anything in it. That
+/// changes its times, and new subdirectories its links.
+#[derive(Clone, Copy)]
+struct Original(crate::rooted::RootMetadata);
+
+impl Original {
+    /// `current`, with what has changed since as it was, if it is this one.
+    fn restore(&self, current: crate::rooted::RootMetadata) -> crate::rooted::RootMetadata {
+        let Self(was) = self;
+        if (was.dev, was.ino) != (current.dev, current.ino) {
+            return current;
+        }
+        crate::rooted::RootMetadata {
+            mtime: was.mtime,
+            mtime_nsec: was.mtime_nsec,
+            ctime: was.ctime,
+            ctime_nsec: was.ctime_nsec,
+            nlink: was.nlink,
+            ..current
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct DirectoryTime {
     identity: (u64, u64),
@@ -102,9 +125,9 @@ type Unmarked = std::sync::Mutex<HashSet<Vec<u8>>>;
 
 /// The directories of one download.
 struct Directories {
-    /// Only for reporting a requested marker time. A child write can
-    /// populate this even when no pruning took place.
-    original_times: RwLock<HashMap<Vec<u8>, OnceLock<Option<DirectoryTime>>>>,
+    /// Only for reporting a requested marker time and for --copy-if. A child
+    /// write can populate this even when no pruning took place.
+    originals: RwLock<HashMap<Vec<u8>, OnceLock<Option<Original>>>>,
     reports_times: bool,
     /// For --copy-if, only the parents of successful early deletions.
     pruned_times: OnceLock<HashMap<Vec<u8>, DirectoryTime>>,
@@ -130,7 +153,7 @@ impl Directories {
     /// before everything is (`all_known`).
     fn new(args: &Args, report: bool, early: bool) -> Self {
         Self {
-            original_times: Default::default(),
+            originals: Default::default(),
             reports_times: report && !args.dry_run,
             pruned_times: OnceLock::new(),
             metadata: Mutex::new(Vec::new()),
@@ -150,12 +173,14 @@ impl Directories {
         if job.kind != ObjectKind::Dir {
             return Ok(());
         }
-        if self.reports_times
+        let reports = self.reports_times
             && (args.copy_policy.copy_mtime_metadata
-                || job.metadata().is_some_and(|m| m.mtime.is_some()))
-        {
-            let mut times = self.original_times.write().unwrap();
-            times.entry(job.path.as_bytes().to_vec()).or_default();
+                || job.metadata().is_some_and(|m| m.mtime.is_some()));
+        // What is in it can be written before its marker is judged.
+        let judges = !args.dry_run && args.selection.expressions.update.is_some();
+        if reports || judges {
+            let mut originals = self.originals.write().unwrap();
+            originals.entry(job.path.as_bytes().to_vec()).or_default();
         }
         if job.path.is_empty() {
             return Ok(());
@@ -193,15 +218,19 @@ impl Directories {
         self.markers.read().unwrap().contains(path)
     }
 
-    /// Reuse the directory lookup from the prune walk or the marker itself.
-    /// Early pruning may be the first operation to change a directory.
-    fn observe_time(&self, path: &[u8], current: crate::rooted::RootMetadata) -> (i64, u32) {
-        let times = self.original_times.read().unwrap();
-        times
+    /// The directory at `path`, which is `current` now, as it was at first.
+    /// Reuse the lookup from the prune walk or the marker itself. Early
+    /// pruning may be the first operation to change a directory.
+    fn observe(
+        &self,
+        path: &[u8],
+        current: crate::rooted::RootMetadata,
+    ) -> crate::rooted::RootMetadata {
+        let originals = self.originals.read().unwrap();
+        originals
             .get(path)
-            .and_then(|first| first.get_or_init(|| Some(current.into())).as_ref())
-            .and_then(|saved| saved.for_directory(current))
-            .unwrap_or((current.mtime, current.mtime_nsec))
+            .and_then(|first| first.get_or_init(|| Some(Original(current))).as_ref())
+            .map_or(current, |original| original.restore(current))
     }
 
     fn time_before_pruning(
@@ -216,8 +245,8 @@ impl Directories {
     /// runs. Only then take one local observation per unobserved ancestor.
     /// A display lookup cannot fail the copy.
     fn before_write(&self, root: &Root, path: &RelativePath) {
-        let times = self.original_times.read().unwrap();
-        if times.is_empty() || path.is_empty() {
+        let originals = self.originals.read().unwrap();
+        if originals.is_empty() || path.is_empty() {
             return;
         }
         let bytes = path.as_bytes();
@@ -228,13 +257,13 @@ impl Directories {
                 .filter_map(|(i, &b)| (b == b'/').then_some(i)),
         ) {
             let parent = &bytes[..end];
-            if let Some(first) = times.get(parent) {
+            if let Some(first) = originals.get(parent) {
                 first.get_or_init(|| {
                     let relative = RelativePath::new(parent).ok()?;
                     root.metadata(&relative)
                         .ok()
                         .filter(|m| m.is_dir())
-                        .map(Into::into)
+                        .map(Original)
                 });
             }
         }
@@ -4155,12 +4184,18 @@ impl Engine {
         } else {
             existing
         };
+        // Whatever is decided about a directory goes by how it was before
+        // others wrote in it.
+        let existing = existing.map(|m| match m.is_dir() {
+            true => directories.observe(path.as_bytes(), m),
+            false => m,
+        });
         let original_directory =
             existing
                 .filter(|m| m.is_dir())
                 .map(|m| local::OriginalDirectory {
                     mode: m.mode & 0o7777,
-                    mtime: directories.observe_time(path.as_bytes(), m),
+                    mtime: (m.mtime, m.mtime_nsec),
                 });
         if (self.args.ignore_existing && existing.is_some())
             || (self.args.existing && existing.is_none())
@@ -6452,6 +6487,61 @@ mod tests {
         orchestrator::{HttpRequest, HttpResponse},
     };
     use futures_util::FutureExt;
+
+    #[test]
+    fn a_directory_is_judged_as_it_was_before_anything_was_written_in_it() {
+        let tree = crate::test_support::tempdir().unwrap();
+        let root = Root::open(tree.path()).unwrap();
+        let relative = |path: &str| RelativePath::new(path.as_bytes()).unwrap();
+        let now = |path: &str| root.metadata(&relative(path)).unwrap();
+        let marker = |path: &str| Download {
+            expression_path: path.into(),
+            expression_destination_path: path.into(),
+            kind: ObjectKind::Dir,
+            key: format!("{path}/"),
+            path: path.into(),
+            size: 0,
+            mapping: None,
+            copy_source: None,
+            source_object: None,
+        };
+        let command = [
+            "cp",
+            "--from",
+            "s3://bucket",
+            "--srcs-in",
+            "prefix",
+            "--into",
+        ];
+        let judged = ["target", "--copy-if", "not dst.exists"];
+        for (more, original) in [(&judged[..], true), (&judged[..1], false)] {
+            let engine = engine(&[&command[..], more].concat());
+            let directories = Directories::new(&engine.args, false, false);
+            let path = if original { "judged" } else { "other" };
+            std::fs::create_dir(tree.path().join(path)).unwrap();
+            let long_ago = std::time::UNIX_EPOCH + Duration::from_secs(5);
+            let directory = File::open(tree.path().join(path)).unwrap();
+            directory.set_modified(long_ago).unwrap();
+            directories
+                .expect(&root, &marker(path), &engine.args)
+                .unwrap();
+            let before = now(path);
+            let child = relative(&format!("{path}/new/child"));
+            directories.create_missing_parents(&root, &child).unwrap();
+            let after = now(path);
+            assert_ne!((after.mtime, after.nlink), (5, before.nlink));
+            let seen = directories.observe(path.as_bytes(), after);
+            let times = |m: crate::rooted::RootMetadata| (m.mtime, m.ctime, m.ctime_nsec, m.nlink);
+            let expected = if original { before } else { after };
+            assert_eq!(times(seen), times(expected));
+            // Another one in its place is not what was there.
+            let replaced = crate::rooted::RootMetadata {
+                ino: after.ino + 1,
+                ..after
+            };
+            assert_eq!(directories.observe(path.as_bytes(), replaced), replaced);
+        }
+    }
 
     // A listing can start a request on its very first poll. Keep it
     // pending here without ever resolving a provider's hostname.
