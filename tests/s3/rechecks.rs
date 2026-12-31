@@ -785,6 +785,114 @@ fn new_files_beside_remembered_ones_need_no_request_each() {
     }
 }
 
+/// Let the owner read the files under `tree`, or nobody.
+fn set_readable(store: &Store, readable: bool) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = if readable { 0o600 } else { 0o000 };
+    for entry in std::fs::read_dir(store.path("tree")).unwrap() {
+        let permissions = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(entry.unwrap().path(), permissions).unwrap();
+    }
+}
+
+/// A preview opens a file only to compare its contents. As without S3, it does
+/// not tell whether the others can be read. So with files that nobody can read,
+/// it fails for exactly those that it compares.
+#[test]
+fn an_upload_preview_opens_only_the_files_it_compares() {
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: needs an account other than root");
+        return;
+    }
+    let store = Store::new();
+    store.files(8);
+    std::os::unix::fs::symlink("00001", store.path("tree/link")).unwrap();
+    let large = store.path("tree/large");
+    std::fs::File::create(&large)
+        .unwrap()
+        .set_len(11 << 20)
+        .unwrap();
+    let preview = |options: &[&str]| {
+        let args = ["tree", "--to", "s3://bucket", "--into", "backup"];
+        let more = ["--s3-directory-markers", "none", "--dry-run"];
+        let output = store.run(&[&args[..], &more, options].concat());
+        (output.status.code(), output_text(&output))
+    };
+    const HASH: [&str; 2] = ["--compare", "hash"];
+    const CHECKED: [&str; 2] = ["--integrity-checking", "transfer=blake3"];
+    const PROTECTED: [&str; 2] = ["--if-exists", "error-if-different"];
+    const PARTS: [&str; 2] = ["--performance-tuning", "s3-part-size=5M"];
+
+    // Nothing is there to compare new files with.
+    set_readable(&store, false);
+    for options in [&[][..], &HASH, &CHECKED, &PROTECTED, &PARTS] {
+        let (code, said) = preview(options);
+        assert_eq!(code, Some(0), "{options:?} {said}");
+        assert!(said.contains("Would upload 10 objects"), "{said}");
+    }
+
+    // Size and time tell that these are unchanged.
+    std::fs::remove_file(&large).unwrap();
+    set_readable(&store, true);
+    store.upload(&CHECKED);
+    set_readable(&store, false);
+    for options in [&[][..], &CHECKED, &PROTECTED, &TIMES] {
+        let (code, said) = preview(options);
+        assert_eq!(code, Some(0), "{options:?} {said}");
+        assert!(!said.contains("Would upload"), "{options:?} {said}");
+    }
+
+    // Another size means other contents. Of the same size and time, but with
+    // other contents, only a comparison finds the second file.
+    set_readable(&store, true);
+    std::fs::write(store.path("tree/00003"), "longer contents").unwrap();
+    let changed = store.path("tree/00005");
+    std::fs::write(&changed, "CONTENTS 5").unwrap();
+    set_time(&changed, 1_700_000_005);
+    let (code, said) = preview(&HASH);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains("Would upload 2 objects"), "{said}");
+    set_readable(&store, false);
+    for options in [&[][..], &CHECKED] {
+        let (code, said) = preview(options);
+        assert_eq!(code, Some(0), "{options:?} {said}");
+        assert!(said.contains("Would upload 1 object"), "{said}");
+    }
+    let (code, said) = preview(&HASH);
+    assert_eq!(code, Some(23), "{said}");
+    assert!(said.contains("7 errors"), "{said}");
+
+    // The same without being asked to, where only the times differ.
+    set_readable(&store, true);
+    for i in 0..8 {
+        set_time(&store.path(&format!("tree/{i:05}")), 1_500_000_000);
+    }
+    let (code, said) = preview(&[]);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains("Would upload 2 objects"), "{said}");
+    set_readable(&store, false);
+    let (code, said) = preview(&[]);
+    assert_eq!(code, Some(23), "{said}");
+    assert!(said.contains("7 errors"), "{said}");
+}
+
+/// Records of the last upload and a listing show that nothing has changed.
+/// Without records, a preview asks about each object.
+#[test]
+fn an_upload_preview_opens_no_unchanged_file() {
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: needs an account other than root");
+        return;
+    }
+    let store = uploaded(20);
+    set_readable(&store, false);
+    // This fails if the preview reports a file that it could not open.
+    only_lists(&store.upload(&["--dry-run"]));
+    store.forget();
+    let asks = store.upload(&["--dry-run"]);
+    assert_eq!(asked(&asks, "HEAD"), 20, "{asks:?}");
+}
+
 /// Only what a listing shows is relied on, so its order does not matter.
 #[test]
 fn an_unordered_listing_costs_requests_and_nothing_else() {
