@@ -568,22 +568,20 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
                 if let Some(directory) = directory {
                     let first = stack.len();
                     ignored_count += reader.take_whole(&directory, |found| {
-                        let path = match &found {
-                            Ok((entry, ..)) => &entry.path,
-                            Err((path, _)) => path,
-                        };
-                        let label = crate::fsops::join(&selected_label, path);
-                        let shown = || format!("source {:?}", OsStr::from_bytes(&label));
-                        let name = path.rsplit(|&byte| byte == b'/').next().unwrap_or(path);
-                        let name = key_path(name).with_context(shown);
+                        let label = |path: &[u8]| crate::fsops::join(&selected_label, path);
+                        let shown =
+                            |path: &[u8]| format!("source {:?}", OsStr::from_bytes(&label(path)));
                         let (entry, below, _, len) =
-                            found.map_err(|(_, error)| error.context(shown()))?;
+                            found.map_err(|(path, error)| error.context(shown(&path)))?;
+                        let path = &entry.path;
+                        let name = path.rsplit(|&byte| byte == b'/').next().unwrap_or(path);
+                        let name = key_path(name).with_context(|| shown(path))?;
                         let child = Source {
                             root: source.root.clone(),
                             meta: crate::fsops::root_metadata_of(&entry, len),
+                            key: join(&source.key, &name),
+                            label: label(path),
                             path: entry.path,
-                            key: join(&source.key, &name?),
-                            label,
                             mapped: false,
                             open_noatime: source.open_noatime,
                             metadata: None,
