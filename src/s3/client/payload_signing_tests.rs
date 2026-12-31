@@ -72,6 +72,7 @@ async fn precomputed_payload_detects_corruption_in_buffered_and_streamed_puts() 
             .interceptor(Headers {
                 every: vec![],
                 write: vec![],
+                stall: None,
             })
             .http_client(http_client_fn(|_, _| {
                 SharedHttpConnector::new(ValidatePayload)

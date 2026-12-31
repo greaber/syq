@@ -2,17 +2,19 @@ use super::*;
 use crate::s3::{
     cancel::{Cancellation, Sleep},
     client::{
-        long_response_timeouts, request_timeouts, upload_config, without_sdk_retries, Throttling,
+        long_response_timeouts, request_timeouts, upload_config, without_sdk_retries, Headers,
+        Throttling,
     },
 };
 use aws_sdk_s3::{
-    config::{retry::RetryConfig, Credentials, Region, SharedAsyncSleep},
+    config::{
+        retry::RetryConfig, Credentials, Region, RequestChecksumCalculation, SharedAsyncSleep,
+    },
     primitives::ByteStream,
     Client,
 };
-use aws_smithy_runtime_api::client::{
-    http::{http_client_fn, HttpConnector, HttpConnectorFuture, SharedHttpConnector},
-    orchestrator::HttpResponse,
+use aws_smithy_runtime_api::client::http::{
+    http_client_fn, HttpConnector, HttpConnectorFuture, SharedHttpConnector,
 };
 
 const RETRIES: u32 = 99;
@@ -25,6 +27,7 @@ enum Reply {
     Error(i32),
     /// It takes the body, and answers after so many seconds with 200.
     After(u64),
+    /// No answer comes, as if there were no connection.
     Never,
     /// It answers, and the connection breaks before the end of the body.
     Broken,
@@ -77,7 +80,7 @@ impl Body for Breaks {
         Poll::Ready(Some(Err(io::ErrorKind::ConnectionReset.into())))
     }
 }
-/// Gives a chunk whenever so many seconds have passed.
+/// Gives a byte whenever so many seconds have passed.
 struct Slow {
     every: u64,
     left: u32,
@@ -102,10 +105,10 @@ impl Body for Slow {
         std::task::ready!(std::future::Future::poll(self.next.as_mut(), cx));
         self.left -= 1;
         self.next = Box::pin(tokio::time::sleep(Duration::from_secs(self.every)));
-        Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(&[0; CHUNK])))))
+        Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"x")))))
     }
     fn size_hint(&self) -> SizeHint {
-        SizeHint::with_exact(u64::from(self.left) * CHUNK as u64)
+        SizeHint::with_exact(self.left.into())
     }
 }
 
@@ -136,6 +139,8 @@ impl Copy {
         let service = Service { start, script };
         let transport = http_client_fn(move |_, _| SharedHttpConnector::new(service.clone()));
         let cancellation = Arc::<Cancellation>::default();
+        let mut headers = Headers::default();
+        headers.stall = Some(watch.clone());
         let config = aws_sdk_s3::config::Builder::new()
             .behavior_version_latest()
             .region(Region::new("us-east-1"))
@@ -144,8 +149,9 @@ impl Copy {
             .retry_partition(crate::s3::retry::partition())
             .retry_classifier(Throttling)
             .timeout_config(request_timeouts())
+            .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
             .sleep_impl(SharedAsyncSleep::new(Sleep(cancellation.clone())))
-            .interceptor(Observe(watch.clone()))
+            .interceptor(headers)
             .http_client(crate::s3::cancel::client(transport, cancellation));
         Self {
             client: Client::from_conf(config.build()),
@@ -250,8 +256,17 @@ async fn quiet_work_is_no_stall() {
     assert!(copy.upload("key", Slow::body(200, 3)).await);
     assert_eq!(copy.said(), []);
 
+    // The transport waits for a connection, which it says itself.
+    let copy = Copy::new(|_, _| Reply::Never);
+    tokio::select! {
+        _ = copy.upload("key", ByteStream::from_static(b"data")) => panic!("no answer comes"),
+        () = copy.until(85) => {}
+    }
+    assert_eq!(copy.said(), []);
+
     // Nothing is under way for some minutes.
-    copy.until(1200).await;
+    let copy = Copy::new(|_, _| Reply::Status(200));
+    copy.until(400).await;
     assert!(copy.head("key").await);
     assert_eq!(copy.said(), []);
 }
@@ -329,8 +344,8 @@ async fn a_download_that_breaks_off_waits_as_well() {
     };
     assert!(get("bytes=0-99").await.is_err());
     assert!(get("bytes=100-199").await.is_err());
-    assert_eq!(copy.watch.failing.load(Relaxed), 2);
-    assert_eq!(copy.watch.in_flight.load(Relaxed), 0);
+    assert_eq!(copy.watch.shared.failing.load(Relaxed), 2);
+    assert_eq!(copy.watch.sum(|counters| &counters.short), 0);
     copy.until(12).await;
     let said = copy.said();
     assert_eq!(said.len(), 1, "{said:?}");
@@ -342,9 +357,9 @@ async fn a_download_that_breaks_off_waits_as_well() {
         _ = get("bytes=50-99") => panic!("no answer comes"),
         () = copy.until(25) => {}
     }
-    assert_eq!(copy.watch.failing.load(Relaxed), 1);
+    assert_eq!(copy.watch.shared.failing.load(Relaxed), 1);
     copy.until(70).await;
-    assert_eq!(copy.watch.failing.load(Relaxed), 0);
+    assert_eq!(copy.watch.shared.failing.load(Relaxed), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -382,8 +397,9 @@ async fn a_request_without_retries_left_holds_nothing_up() {
     let watch = Watch::with(|_| (), HashMap::new, 1);
     let fails = || {
         let error = io::Error::from_raw_os_error(libc::ECONNRESET);
-        watch.fails(7, Failure::new(None, &ConnectorError::io(error.into())));
-        watch.failing.load(Relaxed)
+        let failure = Failure::new(None, &ConnectorError::io(error.into()));
+        watch.shared.fails(7, failure);
+        watch.shared.failing.load(Relaxed)
     };
     assert_eq!([fails(), fails(), fails()], [1, 0, 1]);
 }

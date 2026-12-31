@@ -23,6 +23,7 @@ use aws_smithy_runtime_api::{
         http::{http_client_fn, HttpClient, SharedHttpClient},
         interceptors::{
             context::{
+                BeforeDeserializationInterceptorContextMut,
                 BeforeDeserializationInterceptorContextRef,
                 BeforeSerializationInterceptorContextRef, BeforeTransmitInterceptorContextMut,
                 BeforeTransmitInterceptorContextRef, FinalizerInterceptorContextRef,
@@ -332,10 +333,13 @@ impl Intercept for ControlLatency {
     }
 }
 
-#[derive(Debug)]
-struct Headers {
+/// The headers that the user adds. It also tells diagnostics and the copy's watch, if
+/// it has one, of each attempt.
+#[derive(Debug, Default)]
+pub(super) struct Headers {
     every: Vec<Header>,
     write: Vec<Header>,
+    pub(super) stall: Option<std::sync::Arc<super::stall::Watch>>,
 }
 impl Intercept for Headers {
     fn name(&self) -> &'static str {
@@ -350,6 +354,9 @@ impl Intercept for Headers {
         if let Some(attempt) = super::diagnostics::request(context.request()) {
             cfg.interceptor_state().store_put(attempt);
         }
+        if let Some(stall) = &self.stall {
+            stall.begins(context.request(), cfg);
+        }
         Ok(())
     }
     fn modify_before_transmit(
@@ -360,6 +367,9 @@ impl Intercept for Headers {
     ) -> std::result::Result<(), BoxError> {
         if let Some(attempt) = cfg.load::<super::diagnostics::Attempt>() {
             attempt.sends(context.request_mut());
+        }
+        if let Some(stall) = &self.stall {
+            stall.leaves(context.request_mut(), cfg);
         }
         Ok(())
     }
@@ -374,16 +384,30 @@ impl Intercept for Headers {
         }
         Ok(())
     }
+    fn modify_before_deserialization(
+        &self,
+        context: &mut BeforeDeserializationInterceptorContextMut<'_>,
+        _: &RuntimeComponents,
+        cfg: &mut ConfigBag,
+    ) -> std::result::Result<(), BoxError> {
+        if let Some(stall) = &self.stall {
+            stall.arrives(context.response_mut(), cfg);
+        }
+        Ok(())
+    }
     fn read_after_attempt(
         &self,
         context: &FinalizerInterceptorContextRef<'_>,
-        _: &RuntimeComponents,
+        components: &RuntimeComponents,
         cfg: &mut ConfigBag,
     ) -> std::result::Result<(), BoxError> {
         if let Some(attempt) = cfg.load::<super::diagnostics::Attempt>() {
             if let Some(Err(error)) = context.output_or_error() {
                 attempt.failed(error);
             }
+        }
+        if let Some(stall) = &self.stall {
+            stall.ends(context, components, cfg);
         }
         Ok(())
     }
@@ -890,13 +914,11 @@ async fn connect_with(
         .interceptor(Headers {
             every: options.headers.clone(),
             write: options.write_headers.clone(),
+            stall,
         })
         .interceptor(ControlLatency::new(control));
     if let Some(outage) = outage {
         config = config.interceptor(ObserveOutage(outage));
-    }
-    if let Some(stall) = stall {
-        config = config.interceptor(super::stall::Observe(stall));
     }
     if let Some(endpoint) = endpoint {
         config = config.endpoint_url(endpoint).force_path_style(true);

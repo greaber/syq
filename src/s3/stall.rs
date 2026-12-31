@@ -23,27 +23,16 @@
 //! if every upload in flight has failed before and requests go on failing: a service
 //! may take all of an upload each time, and then fail.
 //!
-//! It costs next to nothing while requests succeed: they set a flag, and once a
-//! second a task looks at it.
-use super::{
-    client,
-    file_body::{ReadFailure, CHUNK},
-    outage::transient_status,
-    retry,
-};
+//! It costs next to nothing while requests succeed: they set a flag and count
+//! themselves, and once a second a task looks at that.
+use super::{client, file_body::ReadFailure, outage::transient_status, retry};
 use aws_credential_types::provider::error::CredentialsError;
 use aws_smithy_runtime_api::{
     box_error::BoxError,
     client::{
         dns::ResolveDnsError,
-        interceptors::{
-            context::{
-                BeforeDeserializationInterceptorContextMut, BeforeTransmitInterceptorContextMut,
-                BeforeTransmitInterceptorContextRef, FinalizerInterceptorContextRef,
-            },
-            Intercept,
-        },
-        orchestrator::HttpRequest,
+        interceptors::context::FinalizerInterceptorContextRef,
+        orchestrator::{HttpRequest, HttpResponse},
         result::ConnectorError,
         retries::classifiers::RetryAction,
         runtime_components::RuntimeComponents,
@@ -84,24 +73,52 @@ type Sockets = HashMap<crate::conn::SocketId, u64>;
 
 /// What a copy knows about its requests.
 pub(in crate::s3) struct Watch {
+    shared: Arc<Shared>,
+    /// One for each thread, or a few of them. A request uses that of the thread it began
+    /// on. If all changed the same counters, each would wait for the others.
+    counters: Vec<Arc<Counters>>,
+}
+const COUNTERS: usize = 32;
+struct Shared {
     tell: Box<dyn Fn(String) + Send + Sync>,
     sockets: Box<dyn Fn() -> Sockets + Send + Sync>,
     /// Whether the copy has made progress since the last look, and whether a
     /// connection has taken more of an upload.
     progress: AtomicBool,
     sent: AtomicBool,
-    /// Requests in flight, with downloads until their end. Those of them that may
-    /// take any time or long to be answered, and bodies of uploads for which the
-    /// source has given nothing more yet.
-    in_flight: AtomicUsize,
-    uploads: AtomicUsize,
-    long: AtomicUsize,
-    starved: AtomicUsize,
     /// How often a request that fails is sent again.
     retries: u32,
     /// How many `failed` holds.
     failing: AtomicUsize,
     failed: Mutex<Failed>,
+}
+/// How many requests are in flight, in sum. One of these alone may have gone below zero.
+#[repr(align(128))]
+struct Counters {
+    /// Those that may take any time or long to be answered, and the others, with
+    /// downloads until their end.
+    uploads: AtomicUsize,
+    long: AtomicUsize,
+    short: AtomicUsize,
+    /// Uploads of which no connection has taken anything yet, and those whose source
+    /// has nothing more for theirs.
+    unsent: AtomicUsize,
+    starved: AtomicUsize,
+    shared: Arc<Shared>,
+}
+impl Counters {
+    fn of(&self, kind: Kind) -> &AtomicUsize {
+        match kind {
+            Kind::Upload => &self.uploads,
+            Kind::Long => &self.long,
+            Kind::Short => &self.short,
+        }
+    }
+}
+impl std::fmt::Debug for Counters {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("stall counters")
+    }
 }
 #[derive(Default)]
 struct Failed {
@@ -144,57 +161,57 @@ impl Watch {
         sockets: impl Fn() -> Sockets + Send + Sync + 'static,
         retries: u32,
     ) -> Arc<Self> {
-        let watch = Arc::new(Self {
+        let shared = Arc::new(Shared {
             tell: Box::new(tell),
             sockets: Box::new(sockets),
             progress: Default::default(),
             sent: Default::default(),
-            in_flight: Default::default(),
-            uploads: Default::default(),
-            long: Default::default(),
-            starved: Default::default(),
             retries,
             failing: Default::default(),
             failed: Default::default(),
         });
+        let counters = || Counters {
+            uploads: Default::default(),
+            long: Default::default(),
+            short: Default::default(),
+            unsent: Default::default(),
+            starved: Default::default(),
+            shared: shared.clone(),
+        };
+        let counters = (0..COUNTERS).map(|_| Arc::new(counters())).collect();
+        let watch = Arc::new(Self { shared, counters });
         tokio::spawn(look(Arc::downgrade(&watch)));
         watch
     }
 
+    /// Those of the current thread.
+    fn counters(&self) -> &Arc<Counters> {
+        static THREADS: AtomicUsize = AtomicUsize::new(0);
+        thread_local! {
+            static THREAD: usize = THREADS.fetch_add(1, Relaxed);
+        }
+        &self.counters[THREAD.with(|thread| *thread) % COUNTERS]
+    }
+    fn sum(&self, count: impl Fn(&Counters) -> &AtomicUsize) -> usize {
+        let counts = self.counters.iter().map(|c| count(c).load(Relaxed));
+        // Requests go on meanwhile, so it may miss that one began and see it end.
+        let sum = counts.fold(0, usize::wrapping_add);
+        (sum as isize).max(0) as usize
+    }
+}
+
+impl Shared {
     fn failed(&self) -> std::sync::MutexGuard<'_, Failed> {
         // It holds no invariant that a panic could break.
         self.failed.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// An attempt at `request` begins.
-    fn sends(self: &Arc<Self>, request: u64, limit: Option<Duration>, get: bool) -> Attempt {
-        let kind = match limit {
-            None => Kind::Upload,
-            Some(limit) if limit > client::HEADER_TIMEOUT => Kind::Long,
-            Some(_) => Kind::Short,
-        };
-        self.in_flight.fetch_add(1, Relaxed);
-        if let Some(count) = self.count(kind) {
-            count.fetch_add(1, Relaxed);
-        }
+    fn sends(&self, request: u64, kind: Kind) {
         if self.failing.load(Relaxed) > 0 {
             if let Some(again) = self.failed().requests.get_mut(&request) {
                 again.sent = Some(kind);
             }
-        }
-        Attempt {
-            watch: self.clone(),
-            request,
-            kind,
-            get,
-            ended: AtomicBool::new(false),
-        }
-    }
-    fn count(&self, kind: Kind) -> Option<&AtomicUsize> {
-        match kind {
-            Kind::Upload => Some(&self.uploads),
-            Kind::Long => Some(&self.long),
-            Kind::Short => None,
         }
     }
 
@@ -243,7 +260,7 @@ enum Kind {
 /// One attempt at a request, kept with it until the next.
 #[derive(Debug)]
 struct Attempt {
-    watch: Arc<Watch>,
+    counters: Arc<Counters>,
     request: u64,
     kind: Kind,
     get: bool,
@@ -256,10 +273,7 @@ impl Attempt {
     fn ends(&self) -> bool {
         let ends = !self.ended.swap(true, Relaxed);
         if ends {
-            self.watch.in_flight.fetch_sub(1, Relaxed);
-            if let Some(count) = self.watch.count(self.kind) {
-                count.fetch_sub(1, Relaxed);
-            }
+            self.counters.of(self.kind).fetch_sub(1, Relaxed);
         }
         ends
     }
@@ -268,7 +282,7 @@ impl Drop for Attempt {
     fn drop(&mut self) {
         if self.ends() {
             // Syq does not need it any more.
-            self.watch.settles(self.request);
+            self.counters.shared.settles(self.request);
         }
     }
 }
@@ -287,80 +301,68 @@ fn identity(request: &HttpRequest) -> u64 {
     hash.finish()
 }
 
-/// Every request passes this, whoever retries it.
-#[derive(Debug)]
-pub(in crate::s3) struct Observe(pub Arc<Watch>);
-impl Intercept for Observe {
-    fn name(&self) -> &'static str {
-        "SyqS3Stall"
-    }
-    fn read_before_attempt(
-        &self,
-        context: &BeforeTransmitInterceptorContextRef<'_>,
-        _: &RuntimeComponents,
-        cfg: &mut ConfigBag,
-    ) -> Result<(), BoxError> {
-        let request = context.request();
+/// What `client::Headers` calls for each attempt at each request, whoever retries it.
+/// Another interceptor would cost more than all that this does.
+impl Watch {
+    pub(super) fn begins(&self, request: &HttpRequest, cfg: &mut ConfigBag) {
         let limit = cfg.load::<TimeoutConfig>().and_then(|t| t.read_timeout());
+        let kind = match limit {
+            None => Kind::Upload,
+            Some(limit) if limit > client::HEADER_TIMEOUT => Kind::Long,
+            Some(_) => Kind::Short,
+        };
         let get = request.method() == "GET";
-        let attempt = self.0.sends(identity(request), limit, get);
-        cfg.interceptor_state().store_put(attempt);
-        Ok(())
+        let request = identity(request);
+        self.shared.sends(request, kind);
+        let counters = self.counters().clone();
+        counters.of(kind).fetch_add(1, Relaxed);
+        cfg.interceptor_state().store_put(Attempt {
+            counters,
+            request,
+            kind,
+            get,
+            ended: AtomicBool::new(false),
+        });
     }
-    fn modify_before_transmit(
-        &self,
-        context: &mut BeforeTransmitInterceptorContextMut<'_>,
-        _: &RuntimeComponents,
-        cfg: &mut ConfigBag,
-    ) -> Result<(), BoxError> {
-        let request = context.request_mut();
-        // A small body is in memory, so it never waits for its source.
-        let length = request.headers().get("content-length");
-        let small = length
-            .and_then(|length| length.parse().ok())
-            .is_some_and(|length: u64| length <= CHUNK as u64);
-        if request.method() == "PUT" && !small && cfg.load::<Attempt>().is_some() {
-            let watch = self.0.clone();
+    /// It goes to the transport next.
+    pub(super) fn leaves(&self, request: &mut HttpRequest, cfg: &ConfigBag) {
+        let upload = |attempt: &Attempt| attempt.kind == Kind::Upload;
+        if request.method() == "PUT" && cfg.load::<Attempt>().is_some_and(upload) {
+            let counters = self.counters().clone();
+            counters.unsent.fetch_add(1, Relaxed);
             let body = std::mem::replace(request.body_mut(), SdkBody::empty());
-            *request.body_mut() = body.map_preserve_contents(move |body| {
-                SdkBody::from_body_1_x(Sending {
-                    body,
-                    watch: watch.clone(),
-                    starved: false,
-                })
+            // The SDK keeps another copy of the body in case it sends it again.
+            *request.body_mut() = SdkBody::from_body_1_x(Sending {
+                body,
+                counters,
+                waits: Some(Waits::Connection),
             });
         }
-        Ok(())
     }
-    fn modify_before_deserialization(
-        &self,
-        context: &mut BeforeDeserializationInterceptorContextMut<'_>,
-        _: &RuntimeComponents,
-        cfg: &mut ConfigBag,
-    ) -> Result<(), BoxError> {
+    /// The headers of an answer are there.
+    pub(super) fn arrives(&self, response: &mut HttpResponse, cfg: &ConfigBag) {
         let Some(attempt) = cfg.load::<Attempt>().filter(|attempt| attempt.get) else {
-            return Ok(());
+            return;
         };
-        let response = context.response_mut();
         if response.status().is_success() && !response.body().is_end_stream() {
             let body = std::mem::replace(response.body_mut(), SdkBody::empty());
-            self.0.in_flight.fetch_add(1, Relaxed);
+            let counters = self.counters().clone();
+            counters.short.fetch_add(1, Relaxed);
             *response.body_mut() = SdkBody::from_body_1_x(Arriving {
                 body,
-                watch: self.0.clone(),
+                counters,
                 request: attempt.request,
             });
         }
-        Ok(())
     }
-    fn read_after_attempt(
+    pub(super) fn ends(
         &self,
         context: &FinalizerInterceptorContextRef<'_>,
         components: &RuntimeComponents,
-        cfg: &mut ConfigBag,
-    ) -> Result<(), BoxError> {
+        cfg: &ConfigBag,
+    ) {
         let Some(attempt) = cfg.load::<Attempt>().filter(|attempt| attempt.ends()) else {
-            return Ok(());
+            return;
         };
         let status = context.response().map(|r| r.status().as_u16());
         let error = context.output_or_error().and_then(Result::err);
@@ -377,40 +379,53 @@ impl Intercept for Observe {
             Some(status) => transient_status(status) || (200..300).contains(&status),
             None => true,
         });
+        let shared = &self.shared;
         let Some(error) = error else {
-            self.0.settles(attempt.request);
-            self.0.progresses();
-            return Ok(());
+            shared.settles(attempt.request);
+            return shared.progresses();
         };
         let failure = Failure::new(status, error);
         if failure.passes {
-            self.0.fails(attempt.request, failure);
+            shared.fails(attempt.request, failure);
         } else {
-            self.0.settles(attempt.request);
+            shared.settles(attempt.request);
         }
-        Ok(())
     }
 }
 
 /// The body of an upload on its way out.
 struct Sending {
     body: SdkBody,
-    watch: Arc<Watch>,
-    starved: bool,
+    counters: Arc<Counters>,
+    waits: Option<Waits>,
+}
+/// What an upload waits for before it can be sent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Waits {
+    Connection,
+    Source,
 }
 impl Sending {
-    fn starves(&mut self, starved: bool) {
-        if std::mem::replace(&mut self.starved, starved) != starved {
-            match starved {
-                true => self.watch.starved.fetch_add(1, Relaxed),
-                false => self.watch.starved.fetch_sub(1, Relaxed),
-            };
+    fn waits(&mut self, waits: Option<Waits>) {
+        let before = std::mem::replace(&mut self.waits, waits);
+        if before == waits {
+            return;
+        }
+        let count = |waits| match waits {
+            Waits::Connection => &self.counters.unsent,
+            Waits::Source => &self.counters.starved,
+        };
+        if let Some(before) = before {
+            count(before).fetch_sub(1, Relaxed);
+        }
+        if let Some(waits) = waits {
+            count(waits).fetch_add(1, Relaxed);
         }
     }
 }
 impl Drop for Sending {
     fn drop(&mut self) {
-        self.starves(false);
+        self.waits(None);
     }
 }
 impl Body for Sending {
@@ -421,9 +436,9 @@ impl Body for Sending {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
         let frame = Pin::new(&mut self.body).poll_frame(cx);
-        self.starves(frame.is_pending());
-        if matches!(frame, Poll::Ready(Some(Ok(_)))) && !self.watch.sent.load(Relaxed) {
-            self.watch.sent.store(true, Relaxed);
+        self.waits(frame.is_pending().then_some(Waits::Source));
+        if matches!(frame, Poll::Ready(Some(Ok(_)))) && !self.counters.shared.sent.load(Relaxed) {
+            self.counters.shared.sent.store(true, Relaxed);
         }
         frame
     }
@@ -438,12 +453,12 @@ impl Body for Sending {
 /// What a download gets.
 struct Arriving {
     body: SdkBody,
-    watch: Arc<Watch>,
+    counters: Arc<Counters>,
     request: u64,
 }
 impl Drop for Arriving {
     fn drop(&mut self) {
-        self.watch.in_flight.fetch_sub(1, Relaxed);
+        self.counters.short.fetch_sub(1, Relaxed);
     }
 }
 impl Body for Arriving {
@@ -455,12 +470,12 @@ impl Body for Arriving {
     ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
         let frame = Pin::new(&mut self.body).poll_frame(cx);
         match &frame {
-            Poll::Ready(Some(Ok(_))) => self.watch.progresses(),
+            Poll::Ready(Some(Ok(_))) => self.counters.shared.progresses(),
             Poll::Ready(Some(Err(error))) => {
                 let failure = Failure::new(None, error.as_ref());
                 super::diagnostics::body_failed(&failure);
                 if failure.passes {
-                    self.watch.fails(self.request, failure);
+                    self.counters.shared.fails(self.request, failure);
                 }
             }
             _ => {}
@@ -601,7 +616,7 @@ fn causes<'a>(error: &'a (dyn Error + 'static)) -> impl Iterator<Item = &'a (dyn
 }
 
 const LOST: &str = "a connection to the service was lost";
-const TIMED_OUT: &str = "the service took too long to accept a connection or to answer";
+const TIMED_OUT: &str = "there was no connection to the service or no answer from it in time";
 
 /// The class and the words for an error of the system, or of syq in its place.
 fn from_system(error: &io::Error) -> Option<(&'static str, String)> {
@@ -663,7 +678,7 @@ async fn look(watch: Weak<Watch>) {
             } else {
                 ""
             };
-            (watch.tell)(format!("{message}{last}"));
+            (watch.shared.tell)(format!("{message}{last}"));
         }
     }
 }
@@ -671,23 +686,24 @@ async fn look(watch: Weak<Watch>) {
 impl Look {
     /// What to say now, if anything.
     fn at(&mut self, watch: &Watch, now: Instant) -> Option<String> {
-        let sent = watch.sent.swap(false, Relaxed);
-        if watch.progress.swap(false, Relaxed) {
+        let shared = &watch.shared;
+        let sent = shared.sent.swap(false, Relaxed);
+        if shared.progress.swap(false, Relaxed) {
             self.since = now;
             self.sockets = None;
             self.told = false;
             return None;
         }
-        let uploads = watch.uploads.load(Relaxed);
-        let starved = watch.starved.load(Relaxed);
-        let long = watch.long.load(Relaxed);
-        let (failing, again, last) = if watch.failing.load(Relaxed) > 0 {
-            let mut failed = watch.failed();
+        let uploads = watch.sum(|counters| &counters.uploads);
+        let starved = watch.sum(|counters| &counters.starved);
+        let long = watch.sum(|counters| &counters.long);
+        let (failing, again, last) = if shared.failing.load(Relaxed) > 0 {
+            let mut failed = shared.failed();
             // Syq can also decide not to send one again.
             failed
                 .requests
                 .retain(|_, again| again.sent.is_some() || now - again.since < LONGEST_BACKOFF);
-            watch.failing.store(failed.requests.len(), Relaxed);
+            shared.failing.store(failed.requests.len(), Relaxed);
             let again = |kind| {
                 let requests = failed.requests.values();
                 requests.filter(|again| again.sent == Some(kind)).count()
@@ -697,7 +713,8 @@ impl Look {
         } else {
             (0, (0, 0), None)
         };
-        if failing + watch.in_flight.load(Relaxed) == 0 {
+        let short = watch.sum(|counters| &counters.short);
+        if failing + uploads + long + short == 0 {
             // It may be busy on this machine.
             self.since = now;
         }
@@ -709,7 +726,7 @@ impl Look {
         if self.told || self.notices == MOST_NOTICES {
             return None;
         }
-        let sockets = (watch.sockets)();
+        let sockets = (shared.sockets)();
         let unseen = sockets.is_empty();
         let grows = |before: &Sockets| {
             let mut sockets = sockets.iter();
@@ -745,7 +762,9 @@ impl Look {
                 "no progress for {seconds} s: {failing} {requests} failed and {are} being tried again{why}"
             ));
         }
-        let waiting = uploads.saturating_sub(starved);
+        // The transport says by itself if it has to wait for a connection.
+        let unsent = watch.sum(|counters| &counters.unsent);
+        let waiting = uploads.saturating_sub(starved + unsent);
         if waiting == 0 || quiet < LONG_PATIENCE {
             return None;
         }
