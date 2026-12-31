@@ -160,6 +160,11 @@ impl Session {
     pub(crate) fn ends(&self) -> impl Drop + use<> {
         window::Ends(self.window.clone())
     }
+    /// The callbacks of a mapping to this destination don't know of its placement.
+    pub(crate) fn ensure_replaces_nothing(&self, args: &crate::cli::Args) -> Result<()> {
+        self.options
+            .ensure_replaces_nothing(args.copy_policy.if_exists, args.native.target_existence)
+    }
     pub(crate) async fn check_container(
         &self,
         path: &[u8],

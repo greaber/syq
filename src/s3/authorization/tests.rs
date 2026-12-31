@@ -1464,15 +1464,19 @@ async fn a_signer_uses_the_access_keys_it_is_given() {
 /// that may only create an object would allow more than was approved.
 #[tokio::test]
 async fn nothing_is_signed_to_only_create_objects_on_google() {
-    for (endpoint, create_only, signs) in [
-        ("https://storage.googleapis.com", true, false),
-        ("https://storage.googleapis.com", false, true),
-        ("https://t3.storage.dev", true, true),
+    const GOOGLE: &str = "https://storage.googleapis.com";
+    for (endpoint, create_only, upload, signs) in [
+        (GOOGLE, true, true, false),
+        (GOOGLE, false, true, true),
+        // A download that must not replace files.
+        (GOOGLE, true, false, true),
+        ("https://t3.storage.dev", true, true, true),
     ] {
         let request = Request {
             endpoint: Some(endpoint.into()),
             region: Some("auto".into()),
             create_only,
+            upload,
             ..approval()
         };
         let credentials = crate::s3::prefix::Credentials {
@@ -1481,6 +1485,6 @@ async fn nothing_is_signed_to_only_create_objects_on_google() {
             session_token: None,
         };
         let signer = Signer::with_credentials(request, Some(credentials)).await;
-        assert_eq!(signer.is_ok(), signs, "{endpoint} {create_only}");
+        assert_eq!(signer.is_ok(), signs, "{endpoint} {create_only} {upload}");
     }
 }
