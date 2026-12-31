@@ -80,7 +80,7 @@ use std::{
     collections::VecDeque,
     future::Future,
     sync::{
-        atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed},
         Arc, Mutex,
     },
     time::Duration,
@@ -298,6 +298,10 @@ impl Tuning {
         control: Arc<ControlSamples>,
         available: impl FnOnce() -> u64,
     ) -> Self {
+        // Before the first response, for an upload that would list for its records.
+        if options.is_google() {
+            control.observe_google();
+        }
         let fixed = args
             .transfer
             .tuning_options
@@ -498,6 +502,11 @@ impl Tuning {
     pub fn service_clock(&self) -> i64 {
         self.control.clock.load(Relaxed)
     }
+    /// Whether an object keeps its Last-Modified time when only its metadata is
+    /// replaced, so that listings don't show that. Google Cloud Storage does so.
+    pub fn hides_new_metadata(&self) -> bool {
+        self.control.google.load(Relaxed)
+    }
     pub fn control_latency(&self) -> Option<Duration> {
         let ns = self.control.fastest();
         (ns != u64::MAX).then(|| Duration::from_nanos(ns))
@@ -524,6 +533,8 @@ pub(super) struct ControlSamples {
     /// The latest `Date` of a response: the service's clock, in seconds since
     /// the epoch, and no later than it was when the response arrived.
     clock: AtomicI64,
+    /// Whether the service is Google Cloud Storage, by its address or a response.
+    google: AtomicBool,
 }
 impl Default for ControlSamples {
     fn default() -> Self {
@@ -532,6 +543,7 @@ impl Default for ControlSamples {
             first: AtomicU64::new(u64::MAX),
             warm: AtomicU64::new(u64::MAX),
             clock: AtomicI64::new(i64::MIN),
+            google: AtomicBool::new(false),
         }
     }
 }
@@ -541,6 +553,9 @@ impl ControlSamples {
         if let Ok(date) = DateTime::from_str(date, Format::HttpDate) {
             self.clock.fetch_max(date.secs(), Relaxed);
         }
+    }
+    pub fn observe_google(&self) {
+        self.google.store(true, Relaxed);
     }
     /// Records a client's first control response.
     pub fn observe_first(&self, elapsed: Duration) {

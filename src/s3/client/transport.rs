@@ -236,12 +236,13 @@ impl HttpConnector for Transport {
 }
 impl Transport {
     pub(super) fn send(&self, request: HttpRequest, pool: Pool) -> HttpConnectorFuture {
-        let request = match request.try_into_http1x() {
+        let mut request = match request.try_into_http1x() {
             Ok(request) => request,
             Err(error) => {
                 return HttpConnectorFuture::ready(Err(ConnectorError::user(error.into())))
             }
         };
+        say_empty(&mut request);
         // A copy can prune through this client too. Keep deletion
         // requests on the usual pool without making them wait.
         let reuse = self.ahead.asked(request.uri()).filter(|_| {
@@ -268,6 +269,19 @@ impl Transport {
             None if pool == Pool::Apart => http1(&self.apart, request, None, true),
             None => http1(&self.usual, request, reuse, true),
         }
+    }
+}
+
+/// Give a request that could have a body, but has none, a length of zero, as
+/// HTTP asks for. Neither the SDK nor hyper does, and Google Cloud Storage
+/// refuses such a request without it (HTTP 411): it starts an upload in parts
+/// or copies an object.
+fn say_empty(request: &mut http::Request<SdkBody>) {
+    if matches!(*request.method(), http::Method::POST | http::Method::PUT)
+        && request.body().content_length() == Some(0)
+    {
+        let length = request.headers_mut().entry(http::header::CONTENT_LENGTH);
+        length.or_insert(http::HeaderValue::from_static("0"));
     }
 }
 

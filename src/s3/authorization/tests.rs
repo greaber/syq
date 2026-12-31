@@ -1459,3 +1459,32 @@ async fn a_signer_uses_the_access_keys_it_is_given() {
     assert_eq!(signer.credentials.access_key_id(), "syq-variable-key");
     assert_eq!(signer.credentials.secret_access_key(), "c2VjcmV0==");
 }
+
+/// Google Cloud Storage replaces objects even if told not to, so a signature for one
+/// that may only create an object would allow more than was approved.
+#[tokio::test]
+async fn nothing_is_signed_to_only_create_objects_on_google() {
+    const GOOGLE: &str = "https://storage.googleapis.com";
+    for (endpoint, create_only, upload, signs) in [
+        (GOOGLE, true, true, false),
+        (GOOGLE, false, true, true),
+        // A download that must not replace files.
+        (GOOGLE, true, false, true),
+        ("https://t3.storage.dev", true, true, true),
+    ] {
+        let request = Request {
+            endpoint: Some(endpoint.into()),
+            region: Some("auto".into()),
+            create_only,
+            upload,
+            ..approval()
+        };
+        let credentials = crate::s3::prefix::Credentials {
+            access_key_id: "key".into(),
+            secret_access_key: "secret".into(),
+            session_token: None,
+        };
+        let signer = Signer::with_credentials(request, Some(credentials)).await;
+        assert_eq!(signer.is_ok(), signs, "{endpoint} {create_only} {upload}");
+    }
+}

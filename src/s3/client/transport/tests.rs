@@ -267,6 +267,34 @@ async fn connections_ask_for_signs_of_life() {
     assert_eq!(options, [30, 30, 30]);
 }
 
+/// Google Cloud Storage refuses a request that starts an upload in parts or
+/// copies an object if it leaves its length out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_could_have_a_body_says_that_it_has_none() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/bucket/object", listener.local_addr().unwrap());
+    let methods = ["POST", "PUT", "GET"];
+    let heads = thread::spawn(move || {
+        methods.map(|_| {
+            let (mut socket, _) = listener.accept().unwrap();
+            let head = request(&mut socket).unwrap();
+            let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            socket.write_all(answer).unwrap();
+            head.to_ascii_lowercase()
+        })
+    });
+    let client = http_client();
+    for method in methods {
+        let request = http::Request::builder().method(method).uri(&url);
+        let request = request.body(SdkBody::empty()).unwrap();
+        let request = HttpRequest::try_from(request).unwrap();
+        connector(&client).call(request).await.unwrap();
+    }
+    let heads = heads.join().unwrap();
+    let says = heads.map(|head| head.matches("\r\ncontent-length: 0\r\n").count());
+    assert_eq!(says, [1, 1, 0]);
+}
+
 /// Plain HTTP S3 requests must not trigger system certificate loading, while
 /// HTTPS requests on the same client lazily load system roots, enforce trust,
 /// and negotiate HTTP/1.1.
