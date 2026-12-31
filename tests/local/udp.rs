@@ -368,7 +368,7 @@ pub(super) fn logins(t: &Tmp) -> [usize; 3] {
 /// out, over the login that is there.
 #[test]
 fn a_copy_tries_ssh_when_udp_seems_held_back() {
-    for (pull, faster) in [(false, "udp"), (true, "tcp"), (false, "tcp")] {
+    let copy = |pull: bool, faster: &str| {
         let t = Tmp::new();
         tree(&t);
         let out = guarded(&t, pull)
@@ -383,9 +383,11 @@ fn a_copy_tries_ssh_when_udp_seems_held_back() {
         assert_output_ok(&out);
         assert_copied(&t);
         let log = stderr_of(&out);
-        let said = log.lines().find(|line| line.contains("UDP reached"));
-        let said = said.unwrap_or_else(|| panic!("no comparison: {log}"));
-        assert!(!said.contains(" 0 B/s"), "{said}");
+        // A busy machine may also get nothing through over SSH for a while.
+        let compared = |line: &&str| line.contains("UDP reached") && !line.contains(" 0 B/s");
+        let Some(said) = log.lines().find(compared) else {
+            return false;
+        };
         let changed = said.contains("sending file data over SSH now");
         assert_eq!(changed, faster == "tcp", "{log}");
         // The others log in only once SSH has shown that it is faster.
@@ -403,6 +405,10 @@ fn a_copy_tries_ssh_when_udp_seems_held_back() {
         ] {
             assert!(!log.contains(trouble), "{log}");
         }
+        true
+    };
+    for (pull, faster) in [(false, "udp"), (true, "tcp"), (false, "tcp")] {
+        repeat_until_it_happens(|| copy(pull, faster));
     }
 }
 

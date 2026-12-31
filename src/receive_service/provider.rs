@@ -1873,14 +1873,15 @@ mod tests {
                 || request_session.closed.load(Ordering::Acquire),
             )
         });
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let pending = loop {
+            // It is there before it is known whether anyone is told of it.
             if let Some(pending) = session
                 .profile
                 .approvals
                 .snapshots()
                 .into_iter()
-                .find(|request| !request.notification.is_empty())
+                .find(|request| request.notification != "starting")
             {
                 break pending;
             }

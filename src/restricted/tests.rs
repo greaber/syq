@@ -4195,20 +4195,18 @@ fn a_revoked_enrollments_state_goes_while_a_session_still_writes_in_it() {
         fs::write(state.join(format!("record-{name}")), b"").unwrap();
     }
     // A session that started before the revocation keeps creating files
-    // until the directory is gone.
+    // until the directory is gone, or for a second. The removal waits longer.
     let writer = {
         let state = state.clone();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(1);
         std::thread::spawn(move || {
             for name in 0.. {
-                if fs::write(state.join(format!("late-{name}")), b"").is_err() {
-                    return name;
-                }
-                if name == 2000 {
-                    return name;
+                let is_gone = fs::write(state.join(format!("late-{name}")), b"").is_err();
+                if is_gone || std::time::Instant::now() >= end {
+                    return;
                 }
                 std::thread::sleep(std::time::Duration::from_micros(200));
             }
-            unreachable!()
         })
     };
     std::thread::sleep(std::time::Duration::from_millis(5));

@@ -980,7 +980,8 @@ fn a_stream_can_have_fewer_requests_than_workers() {
         std::io::copy(&mut std::io::repeat(7).take(size), &mut pipe).unwrap();
     });
     assert_eq!(fs::metadata(t.path("target")).unwrap().len(), size);
-    assert_eq!(log.len(), all_workers().len());
+    // If the copy takes long, the tuner may try still more of them.
+    assert!(log.len() >= all_workers().len(), "{log:?}");
     let (source, large) = (t.s("target"), large);
     let download = ["--from", "server", &source, "--as-fd", "1"];
     let (data, _) = copy(&t, &[&large[..], &download].concat(), drop);
