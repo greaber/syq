@@ -188,6 +188,21 @@ pub(super) fn scan_ahead(
     };
     let sent = sent_bytes(&names, telling.compress, stamps);
     let since = telling.ahead.as_ref().and_then(|offer| offer.since);
+    let again = since.is_some() && telling.rule.trusts_time;
+    let is_new = |entry: &Entry| !again || since < Some((entry.ctime, entry.ctime_nsec));
+    let mut sizes = Sizes {
+        to_send: (0, 0),
+        in_all: (0, 0),
+    };
+    for (source, (_, entry)) in names.sources.iter().zip(&others) {
+        if let LeafSource::File { size, .. } = source {
+            let add = |sum: &mut (usize, u64)| *sum = (sum.0 + 1, sum.1 + size);
+            add(&mut sizes.in_all);
+            if is_new(entry) {
+                add(&mut sizes.to_send);
+            }
+        }
+    }
     if let (Some(since), true) = (
         since,
         telling.rule.trusts_time && sent + stamps > SENT_BYTES,
@@ -203,21 +218,6 @@ pub(super) fn scan_ahead(
         }
         stamps -= unchanged.len() * STAMP_BYTES;
         names.unchanged = Some(crate::proto::stamps(unchanged.into_iter()));
-    }
-    let again = since.is_some() && telling.rule.trusts_time;
-    let is_new = |entry: &Entry| !again || since < Some((entry.ctime, entry.ctime_nsec));
-    let mut sizes = Sizes {
-        to_send: (0, 0),
-        in_all: (0, 0),
-    };
-    for (source, (_, entry)) in names.sources.iter().zip(&others) {
-        if let LeafSource::File { size, .. } = source {
-            let add = |sum: &mut (usize, u64)| *sum = (sum.0 + 1, sum.1 + size);
-            add(&mut sizes.in_all);
-            if is_new(entry) {
-                add(&mut sizes.to_send);
-            }
-        }
     }
     let most = if again { SENT_BYTES_AGAIN } else { SENT_BYTES };
     // Only the names would be sent later in any case.

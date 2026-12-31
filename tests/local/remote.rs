@@ -3709,7 +3709,7 @@ fn a_small_upload_asks_for_what_workers_need_only_if_it_gets_some() {
         let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
         command
             .args(["cp", "--srcs-in", &t.s("src"), "--to", "127.0.0.1"])
-            .args(["--stats", "--no-udp", "--no-progress"])
+            .args(["--stats", "--no-progress"])
             .args(["--into", &t.s("dst"), "--rsh"])
             .arg(&rsh)
             .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
@@ -3749,10 +3749,16 @@ fn a_small_upload_asks_for_what_workers_need_only_if_it_gets_some() {
     write(&t.path("src/a"), &prng(10_000, 4));
     assert_eq!(copy(&far), (false, false));
     assert_eq!(copy(&far), (true, false));
-    // Now that it is far, more goes over UDP, or to workers.
-    copy(&near);
-    write(&t.path("src/b"), &prng(100_000, 5));
-    assert!(copy(&far).0);
+    // Now that it is far, more goes over UDP if it may.
+    for (seed, options, asks) in [(5, &[][..], true), (6, &["--no-udp"][..], false)] {
+        copy(&near);
+        write(&t.path("src/b"), &prng(100_000, seed));
+        let far = |command: &mut Command| {
+            far(command);
+            command.args(options);
+        };
+        assert_eq!(copy(&far).0, asks, "{options:?}");
+    }
 
     // On a network filesystem, one worker copies a single file by itself.
     for (step, files, ms, expected) in [
@@ -3779,10 +3785,24 @@ fn a_small_upload_asks_for_what_workers_need_only_if_it_gets_some() {
     for file in 0..3 {
         write(&t.path(&format!("src/large{file}")), &prng(3 << 20, file));
     }
+    for file in 0..80 {
+        let name: String = prng(120, file)
+            .iter()
+            .map(|it| format!("{it:02x}"))
+            .collect();
+        write(&t.path(&format!("src/{name}")), b"one of many");
+    }
     copy(&near);
     fs::remove_dir_all(t.path("dst")).unwrap();
     fs::create_dir(t.path("dst")).unwrap();
-    assert_eq!(copy(&near), (true, true));
+    let noted = |command: &mut Command| {
+        near(command);
+        command.env("SYQ_TEST_SETUP_EVENTS", t.path("events"));
+    };
+    assert_eq!(copy(&noted), (true, true));
+    // Nor does planning go on for long before it knows.
+    let events = fs::read_to_string(t.path("events")).unwrap();
+    assert_eq!(events, "transport_ready\nscan_complete\n");
 }
 
 /// A copy that would have used TCP says once that it could not.

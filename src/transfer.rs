@@ -3590,11 +3590,8 @@ fn run_transfer(
     // Whether the copy knows better how much there is to do before it asks for what only
     // workers need. That spares the server some milliseconds of work, which is most of
     // what a small copy to one near by takes. Asking after all takes one more round trip.
-    let distance = real_remote_spec(&dst_ep).filter(|_| uploads_whole && use_tcp);
-    let distance = distance.map(RemoteSpec::distance);
-    let asks_later = distance
-        .as_ref()
-        .is_some_and(crate::conn::Distance::was_near)
+    let may_ask_later = uploads_whole
+        && use_tcp
         && autotune
         && args.transfer.tuning_options.is_none()
         && !opts.snapshots.enabled()
@@ -3604,9 +3601,14 @@ fn run_transfer(
         && detached_ready_file().is_none();
     // Tests of the route and of workers.
     #[cfg(debug_assertions)]
-    let asks_later = asks_later
+    let may_ask_later = may_ask_later
         && std::env::var_os("SYQ_TEST_REQUIRE_TCP").is_none()
         && std::env::var_os("SYQ_TEST_DISABLE_SMALL_COPY").is_none();
+    let distance = real_remote_spec(&dst_ep).filter(|_| may_ask_later);
+    let distance = distance.map(RemoteSpec::distance);
+    let asks_later = distance
+        .as_ref()
+        .is_some_and(crate::conn::Distance::was_near);
     // Tells which files have changed since this copy was made before.
     let mut last_listing = None;
     let (mut src_ctl, mut dst_ctl, local_capacity) = {
@@ -6425,8 +6427,14 @@ fn run_transfer(
     let is_far = round_trip.is_some_and(|time| time >= crate::conn::LONG_ROUND_TRIP);
     // The route for data if the server's data port answers, and by what is known now.
     let is_over_udp = |it: &Arc<AtomicBool>| it.load(Relaxed);
-    // Nobody has asked for UDP yet if the server was near by the last time.
-    let may_be_over_udp = || !has_asked.get() || over_udp.borrow().iter().any(is_over_udp);
+    let may_be_over_udp = || {
+        let mut remote = [&src_ep, &dst_ep].into_iter().filter_map(real_remote_spec);
+        let asks = |it: &RemoteSpec| {
+            it.asks_for_udp(args.no_tcp_encryption, args.tcp_congestion.as_deref())
+        };
+        // Nobody has asked for it yet if the server was near by the last time.
+        !has_asked.get() && remote.any(asks) || over_udp.borrow().iter().any(is_over_udp)
+    };
     let route_with_answer = || match round_trip {
         Some(_) if !is_far => DataRoute::Tcp,
         // Under a limit, a connection over UDP begins no faster than others.

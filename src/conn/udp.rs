@@ -1341,8 +1341,14 @@ impl RemoteSpec {
             && (forced().is_some() || round_trip >= LONG_ROUND_TRIP)
     }
 
-    /// Ask for a UDP listener too unless the user chose TCP or how it should
-    /// be used. A restricted server independently checks the signed choices.
+    /// Whether a copy asks for a UDP listener too: not if the user chose TCP or how it should
+    /// be used.
+    pub(crate) fn asks_for_udp(&self, plain: bool, congestion_control: Option<&str>) -> bool {
+        let is_chosen = plain || congestion_control.is_some();
+        self.no_udp_option.is_some() && !is_chosen && !self.local_process
+    }
+
+    /// Ask for one if so. A restricted server independently checks the signed choices.
     pub(super) fn request_udp_listener(
         &self,
         ctl: &mut dyn Conn,
@@ -1352,11 +1358,7 @@ impl RemoteSpec {
         token: &[u8],
         send_rate: Option<u64>,
     ) -> Result<Option<RequestedUdp>> {
-        if self.no_udp_option.is_none()
-            || plain
-            || congestion_control.is_some()
-            || self.local_process
-        {
+        if !self.asks_for_udp(plain, congestion_control) {
             return Ok(None);
         }
         let secret = crate::tcp_records::random_bytes(udp::SECRET_LEN);

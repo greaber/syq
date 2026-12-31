@@ -98,7 +98,9 @@ fn files_of_an_upload_go_to_workers_before_the_last_directory_exists() {
             .arg(fake_rsh(t))
             .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
             .env("FAKE_REMOTE_HOME", t.path("remote-home"))
-            .env("FAKE_REMOTE_BIN", t.path("remote-bin"));
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("XDG_CACHE_HOME", t.path("cache"));
         command
     });
 }
