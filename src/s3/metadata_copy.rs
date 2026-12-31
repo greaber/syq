@@ -18,16 +18,31 @@ use std::{
     sync::atomic::{AtomicBool, Ordering::Relaxed},
 };
 
-pub(super) const SINGLE_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
+const SINGLE_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
+
+const IF_MATCH: &str = "x-amz-copy-source-if-match";
 
 /// The headers of a copy request that only a single CopyObject or
 /// UploadPartCopy takes, not CreateMultipartUpload.
 const COPY_HEADERS: [&str; 4] = [
     "x-amz-copy-source",
-    "x-amz-copy-source-if-match",
+    IF_MATCH,
     "x-amz-metadata-directive",
     "x-amz-tagging-directive",
 ];
+
+/// The largest object that `options` have copied in one request, where its parts
+/// would be of `part_size`. Google Cloud Storage takes one of any size, and cannot
+/// copy parts.
+pub(super) fn single_limit(options: &super::Options, part_size: u64) -> u64 {
+    if options.is_google() {
+        u64::MAX
+    } else if options.automatic_part_size {
+        SINGLE_LIMIT
+    } else {
+        part_size.min(SINGLE_LIMIT)
+    }
+}
 
 pub(super) struct Desired {
     pub head: HeadObjectOutput,
@@ -119,6 +134,11 @@ pub(crate) struct Prepared {
     /// The single CopyObject request. A multipart copy takes its copy source
     /// and source condition for every part.
     request: Unsigned,
+    /// The ETag of the source.
+    etag: String,
+    /// Whether the request names the version of its source, which is gone once
+    /// another object replaces it.
+    by_version: bool,
     pub(super) size: u64,
     /// The condition CompleteMultipartUpload carries in place of the single
     /// request's own destination condition.
@@ -175,9 +195,12 @@ impl Prepared {
                 .header("x-amz-tagging-directive", "REPLACE")
                 .header("x-amz-tagging", &encode_tags(tags));
         }
-        let etag = request.headers["x-amz-copy-source-if-match"].clone();
-        let mut prepared = Self::new(request, size, Some(Condition::Unchanged(etag)));
-        if size <= single_limit.min(SINGLE_LIMIT) {
+        let unchanged = Condition::Unchanged(request.headers[IF_MATCH].clone());
+        let mut prepared = Self::new(request, size, Some(unchanged));
+        if prepared.needs_version(options) {
+            prepared.name_version(client, (bucket, key)).await?;
+        }
+        if size <= single_limit {
             return Ok(prepared);
         }
         // Enlarge parts for large objects without depending on upload tuning.
@@ -207,15 +230,44 @@ impl Prepared {
         Ok(prepared)
     }
 
-    /// A copy whose single form is `request`. `complete` is the condition a
-    /// multipart form completes under.
+    /// A copy whose single form is `request`, of a source that it names by its ETag.
+    /// `complete` is the condition a multipart form completes under.
     pub(super) fn new(request: Unsigned, size: u64, complete: Option<Condition>) -> Self {
+        let etag = request.headers[IF_MATCH].clone();
         Self {
             request,
+            etag,
+            by_version: false,
             size,
             complete,
             multipart: None,
         }
+    }
+
+    /// Whether the service cannot tell the source by its ETag. Google Cloud Storage
+    /// refuses any but an MD5 digest there. But it copies the version of an object
+    /// that a request names, and no other.
+    pub(super) fn needs_version(&self, options: &super::Options) -> bool {
+        options.is_google() && !super::seen::can_be_md5(&self.etag)
+    }
+
+    /// Name the version of the source, `key` in `bucket`, if the request does not. The
+    /// caller holds a request permit.
+    pub(super) async fn name_version(
+        &mut self,
+        client: &Client,
+        (bucket, key): (&str, &str),
+    ) -> Result<()> {
+        if !self.header("x-amz-copy-source").contains("?versionId=") {
+            let version = client::google_version(client, bucket, key, &self.etag).await?;
+            let source = copy_source(bucket, key, Some(&version));
+            self.request
+                .headers
+                .insert("x-amz-copy-source".into(), source);
+        }
+        self.request.headers.remove(IF_MATCH);
+        self.by_version = true;
+        Ok(())
     }
 
     /// Copy in parts instead, creating the destination with `headers` and
@@ -266,7 +318,7 @@ impl Prepared {
     }
 
     pub(super) fn matches(&self, etag: &str) -> bool {
-        self.request.headers["x-amz-copy-source-if-match"] == etag
+        self.etag == etag
     }
 
     fn header(&self, name: &str) -> &str {
@@ -285,10 +337,7 @@ impl Prepared {
                     .query("uploadId", id)
                     .query("partNumber", &number.to_string())
                     .header("x-amz-copy-source", self.header("x-amz-copy-source"))
-                    .header(
-                        "x-amz-copy-source-if-match",
-                        self.header("x-amz-copy-source-if-match"),
-                    )
+                    .header(IF_MATCH, self.header(IF_MATCH))
                     .header("x-amz-copy-source-range", &format!("bytes={start}-{end}")),
             );
         }
@@ -355,7 +404,12 @@ impl Prepared {
         let Some(Multipart { id, part_size }) = &self.multipart else {
             let mut permit = acquire().await?;
             permit
-                .run(copy_object(client, bucket, self.request.clone()))
+                .run(copy_object(
+                    client,
+                    bucket,
+                    self.request.clone(),
+                    self.by_version,
+                ))
                 .await?;
             copied(&mut permit, self.size);
             return Ok(());
@@ -380,7 +434,7 @@ impl Prepared {
                             .upload_id(id)
                             .part_number(number)
                             .copy_source(self.header("x-amz-copy-source"))
-                            .copy_source_if_match(self.header("x-amz-copy-source-if-match"))
+                            .copy_source_if_match(self.header(IF_MATCH))
                             .copy_source_range(format!("bytes={start}-{end}"))
                             .customize()
                             .config_override(super::client::long_response_timeouts())
@@ -451,7 +505,12 @@ impl Prepared {
 }
 
 /// Send a single CopyObject with exactly the described headers.
-async fn copy_object(client: &Client, bucket: &str, request: Unsigned) -> Result<()> {
+async fn copy_object(
+    client: &Client,
+    bucket: &str,
+    request: Unsigned,
+    by_version: bool,
+) -> Result<()> {
     // If both ends have preconditions, a 412 could be a destination
     // policy refusal. Only identify a changed source when unambiguous.
     let source_only =
@@ -471,7 +530,14 @@ async fn copy_object(client: &Client, bucket: &str, request: Unsigned) -> Result
         })
         .send()
         .await
-        .map_err(|error| copy_error(error, source_only))?;
+        .map_err(|error| {
+            use aws_sdk_s3::error::ProvideErrorMetadata as _;
+            let code = error.as_service_error().and_then(|error| error.code());
+            if by_version && code == Some("NoSuchKey") {
+                return client::source_changed("S3 server-side copy");
+            }
+            copy_error(error, source_only)
+        })?;
     Ok(())
 }
 
