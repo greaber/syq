@@ -68,7 +68,7 @@ struct Common {
     unread: [AtomicU64; MOST_THREADS],
     /// Since when and until when something arrived, without a long pause.
     arriving: [AtomicU64; 2],
-    /// Bytes of data that have arrived, and what that says of the other end's way here.
+    /// Bytes of data that a client has got, and what that says of the server's way here.
     received: AtomicU64,
     incoming: Mutex<Incoming>,
 }
@@ -360,13 +360,15 @@ impl Engine {
         if let Packet::Data { after, bytes, .. } = &packet {
             self.pause |= *after != After::More;
             let bytes = bytes.len() as u64;
-            common.received.fetch_add(bytes, Ordering::Relaxed);
             // A client remembers it.
-            if self.side == Side::Client && now >= self.weighed_at + MILLISECOND {
-                self.weighed_at = now;
-                let mut incoming = common.incoming.lock().unwrap();
-                // Another thread may have had to wait here meanwhile, so look only now.
-                incoming.add(arrival, common.received.load(Ordering::Relaxed));
+            if self.side == Side::Client {
+                common.received.fetch_add(bytes, Ordering::Relaxed);
+                if now >= self.weighed_at + MILLISECOND {
+                    self.weighed_at = now;
+                    let mut incoming = common.incoming.lock().unwrap();
+                    // Another thread may have had to wait here meanwhile, so look only now.
+                    incoming.add(arrival, common.received.load(Ordering::Relaxed));
+                }
             }
         }
         if let Err(broken) = connection.receive(now, arrival, number, packet, &common.path) {

@@ -222,6 +222,7 @@ impl UdpSpeed {
         };
         is_close(self.bytes_per_second, earlier.bytes_per_second)
             && is_close(self.proven, earlier.proven)
+            && (self.proven < self.bytes_per_second) == (earlier.proven < earlier.bytes_per_second)
             && before.is_of(Duration::from_micros(self.round_trip_us))
             && self.smooth == earlier.smooth
             && earlier.at.is_within(FAST_FOR / 4)
@@ -708,6 +709,17 @@ mod tests {
         let before = written();
         to().note_speed(speed(29.0, false));
         assert_eq!(written(), before);
+        // About as fast, but no guess any more, or again.
+        let guess = Speed {
+            proven: 25e6,
+            ..speed(30.0, false)
+        };
+        let to_guess = || shift(&to().memory, -2 * seconds(HOUR));
+        to_guess();
+        to().note_speed(guess);
+        assert_eq!(to().speed(), Some(guess));
+        to().note_speed(speed(28.0, false));
+        assert_eq!(to().speed(), Some(speed(28.0, false)));
         // As fast, but on another path.
         let elsewhere = Speed {
             round_trip: Duration::from_millis(30),

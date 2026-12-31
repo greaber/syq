@@ -1988,6 +1988,41 @@ fn a_later_copy_takes_fewer_round_trips() {
     }
 }
 
+/// Paths that carry less than one pulse in a round trip, or whose queue holds less.
+#[test]
+fn a_later_copy_is_no_slower_on_a_slow_path() {
+    // The times in milliseconds, and how many times as fast it has to be at least.
+    for (size, megabits, round_trip, queue, least) in [
+        (900 << 10, 10.0, 40, 5, 1.05),
+        (900 << 10, 20.0, 40, 4, 1.0),
+        (900 << 10, 5.0, 10, 20, 0.94),
+        (100 << 10, 5.0, 10, 200, 0.94),
+        (200 << 10, 20.0, 10, 20, 1.3),
+    ] {
+        let copy = |speed| {
+            let times = [round_trip, queue].map(|time| time * MILLISECOND);
+            let mut copy = Copy::new(size, megabits, times[0], times[1]);
+            copy.speed = speed;
+            let outcome = copy.run();
+            assert_eq!(outcome.failed, None);
+            outcome
+        };
+        let first = copy(None);
+        let mut speed = first.speed;
+        for _ in 0..3 {
+            let later = copy(speed);
+            assert!(
+                first.seconds > least * later.seconds,
+                "{size} bytes at {megabits} Mbit/s, {round_trip} ms, {queue} ms queue: {:.0} ms, then {:.0} ms",
+                first.seconds * 1000.0,
+                later.seconds * 1000.0
+            );
+            let is_better = |now: &Speed| !speed.is_some_and(|before| before.outlasts(now));
+            speed = later.speed.filter(is_better).or(speed);
+        }
+    }
+}
+
 /// They do not change between what is known and a guess, either, which would be too fast for
 /// every other one.
 #[test]
