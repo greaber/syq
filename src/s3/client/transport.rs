@@ -246,14 +246,14 @@ impl Transport {
             return http1(&self.apart, request, None);
         }
         let turn = self.small.choose(&request);
-        if let Some(resume) =
+        if let Some(mut resume) =
             super::continuations::defer(turn.as_ref().is_some_and(multiplex::Turn::has_stream))
         {
             // Release any reservation and choose again once the previous
             // page is done. A formerly full connection can now be reused.
             let transport = self.clone();
             return HttpConnectorFuture::new(async move {
-                resume.notified().await;
+                let _ = resume.changed().await;
                 transport
                     .dispatch(transport.small.choose(&request), request, reuse)
                     .await

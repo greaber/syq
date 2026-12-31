@@ -103,14 +103,13 @@ streams on each one. A copy can negotiate HTTP/2 on its first listing.
 When downloading small objects, syq can use those connections to
 check the metadata of objects whose files already exist.
 
-When you download one prefix directly into an existing directory,
-syq can speed up a [sequential listing](object-storage.md#listing-large-prefixes)
-over a distant HTTP/2 connection. Some services send the token for the
-next page before the object names. From the second page on, if two
-request slots are available for listing, syq can ask for the next page
-while the current one is still arriving. If the listing stops, that
-request may go unused. Syq waits until it needs the page before retrying.
-This does not apply to AWS buckets or to listings that run beside a copy.
+If the directory for a prefix already exists, syq usually lists the whole
+prefix before copying. Some distant HTTP/2 services send the token for
+the next page before the object names. On a direct download with two
+request slots available for a [sequential listing](object-storage.md#listing-large-prefixes),
+syq can ask for the next page while the current one is still arriving.
+If the listing stops, one request may go unused. Syq waits until it
+needs the page before retrying.
 
 In a batch of [stream callbacks](stream-mappings.md), syq can also share
 connections for small buffered uploads and the first read of each object

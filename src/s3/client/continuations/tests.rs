@@ -309,8 +309,8 @@ async fn only_the_first_shared_attempt_can_start_before_the_previous_page_finish
                     return listing(Some("B"));
                 }
                 for _ in 0..2 {
-                    if let Some(resume) = defer(spare) {
-                        resume.notified().await;
+                    if let Some(mut resume) = defer(spare) {
+                        let _ = resume.changed().await;
                     }
                     times.lock().unwrap().push(began.elapsed().as_millis());
                 }

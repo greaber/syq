@@ -10,10 +10,10 @@ use anyhow::Result;
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use std::{
-    cell::Cell,
-    sync::{Arc, Mutex},
+    cell::{Cell, OnceCell},
+    sync::Mutex,
 };
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::{oneshot, watch};
 
 tokio::task_local! {
     static INTERESTED: Cell<Option<oneshot::Sender<String>>>;
@@ -30,14 +30,26 @@ pub(super) fn interested() -> bool {
 #[derive(Default)]
 struct Preview {
     started: Cell<bool>,
-    resume: Arc<Notify>,
+    // Dropping the preview releases both waits. The walk polls the
+    // request again only if it needs the page.
+    resume: OnceCell<watch::Sender<()>>,
 }
 
-pub(super) fn defer(has_stream: bool) -> Option<Arc<Notify>> {
+pub(super) fn defer(has_stream: bool) -> Option<watch::Receiver<()>> {
     EARLY
         .try_with(|preview| {
-            (preview.started.replace(true) || !has_stream).then(|| preview.resume.clone())
+            (preview.started.replace(true) || !has_stream)
+                .then(|| preview.resume.get_or_init(Default::default).subscribe())
         })
+        .ok()
+        .flatten()
+}
+
+/// The header timer starts after the transport has had its first poll.
+/// A deferred request has not gone on the wire yet.
+pub(in crate::s3) fn deferred_page() -> Option<watch::Receiver<()>> {
+    EARLY
+        .try_with(|preview| preview.resume.get().map(watch::Sender::subscribe))
         .ok()
         .flatten()
 }
@@ -157,20 +169,17 @@ impl<'a> Continuations<'a> {
             return current.result.await;
         };
         let mut next = start(value);
-        let preview = Preview::default();
-        let resume = preview.resume.clone();
         // The next page can finish first, including with an error.
         // Keep its answer until the caller asks for that exact token.
         let page = tokio::select! {
             biased;
             page = &mut current.result => page,
-            answer = EARLY.scope(preview, &mut next.result) => {
+            answer = EARLY.scope(Preview::default(), &mut next.result) => {
                 next.result = Box::pin(std::future::ready(answer));
                 current.result.await
             }
         }?;
         if page.next.as_ref() == Some(&next.token) {
-            resume.notify_one();
             *self.saved.lock().unwrap() = Some(next);
         }
         Ok(page)

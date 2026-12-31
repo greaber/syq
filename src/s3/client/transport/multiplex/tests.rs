@@ -1274,7 +1274,8 @@ async fn the_next_listing_page_can_use_the_same_connection_before_the_previous_o
                 .sleep_impl(aws_sdk_s3::config::SharedAsyncSleep::new(
                     crate::s3::cancel::Sleep(Arc::default()),
                 ))
-                .http_client(for_copy(trust))
+                .timeout_config(crate::s3::client::request_timeouts())
+                .http_client(crate::s3::cancel::client(for_copy(trust), Arc::default()))
                 .build(),
         );
         let (done, ended) = tokio::sync::oneshot::channel::<()>();
@@ -1415,14 +1416,18 @@ async fn the_next_listing_page_can_use_the_same_connection_before_the_previous_o
     }
 }
 
-// The listing asks for another page just after the peer withdrew the spare
-// stream. Reuse the current connection when its stream becomes free.
+// The peer can withdraw the spare stream before the token arrives.
 #[tokio::test]
 async fn the_peer_can_reduce_the_limit_while_a_page_is_in_flight() {
+    withdraw_stream(false).await;
+    withdraw_stream(true).await;
+}
+
+async fn withdraw_stream(drain: bool) {
     use crate::s3::{client::continuations::Continuations, listing::engine::Page};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (config, trust) = certified();
-    let client = for_copy(trust);
+    let client = crate::s3::cancel::client(for_copy(trust), Arc::default());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!(
         "https://{}/bucket?list-type=2",
@@ -1460,15 +1465,24 @@ async fn the_peer_can_reduce_the_limit_while_a_page_is_in_flight() {
                 (1, _, 3) => {
                     tokio::time::sleep(crate::s3::tuning::HIGH_LATENCY + Duration::from_millis(5))
                         .await;
-                    // Status 200, then lower the limit while this body is open.
+                    // Status 200. Change the limit or keep two streams
+                    // advertised and drain the connection with GOAWAY.
                     wire.write_all(&[0, 0, 1, 1, 4, 0, 0, 0, 3, 0x88])
                         .await
                         .unwrap();
-                    wire.write_all(&limit(1)).await.unwrap();
+                    wire.write_all(&limit(if drain { 2 } else { 1 }))
+                        .await
+                        .unwrap();
                 }
                 (4, 1, _) => {
                     acknowledged += 1;
                     if acknowledged == 2 {
+                        if drain {
+                            // GOAWAY with last stream 3 and NO_ERROR.
+                            wire.write_all(&[0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0])
+                                .await
+                                .unwrap();
+                        }
                         let head = b"<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>B</NextContinuationToken><Contents>";
                         wire.write_all(&[0, 0, head.len() as u8, 0, 0, 0, 0, 0, 3])
                             .await
@@ -1476,11 +1490,49 @@ async fn the_peer_can_reduce_the_limit_while_a_page_is_in_flight() {
                         wire.write_all(head).await.unwrap();
                         wire.flush().await.unwrap();
                         following.notified().await;
+                        // Spend longer on the current body than the next
+                        // request is allowed to wait for its own headers.
+                        tokio::time::pause();
+                        tokio::time::advance(Duration::from_secs(2)).await;
+                        tokio::task::yield_now().await;
+                        tokio::time::resume();
+                        if drain {
+                            tokio::select! {
+                                _ = listener.accept() => panic!("opened a connection before finishing the preceding page"),
+                                _ = tokio::time::sleep(crate::s3::tuning::HIGH_LATENCY) => {}
+                            }
+                        }
                         let end = b"</Contents></ListBucketResult>";
                         wire.write_all(&[0, 0, end.len() as u8, 0, 1, 0, 0, 0, 3])
                             .await
                             .unwrap();
                         wire.write_all(end).await.unwrap();
+                        if drain {
+                            // Now the request can use another connection
+                            // with its full response timeout.
+                            use tokio::io::{AsyncBufReadExt, BufReader};
+                            wire.flush().await.unwrap();
+                            let socket = tls
+                                .accept(listener.accept().await.unwrap().0)
+                                .await
+                                .unwrap();
+                            let mut next = BufReader::new(socket);
+                            let mut line = String::new();
+                            next.read_line(&mut line).await.unwrap();
+                            assert!(
+                                line.starts_with("GET /bucket?list-type=2&continuation-token=B ")
+                            );
+                            while line != "\r\n" {
+                                line.clear();
+                                assert_ne!(next.read_line(&mut line).await.unwrap(), 0);
+                            }
+                            next.get_mut()
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                                .await
+                                .unwrap();
+                            next.get_mut().flush().await.unwrap();
+                            break;
+                        }
                     }
                 }
                 (1, _, 5) => {
@@ -1501,12 +1553,23 @@ async fn the_peer_can_reduce_the_limit_while_a_page_is_in_flight() {
         let pages = Continuations::default();
         let (client, base, following) = (&client, &base, &following);
         let request = |name: String| async move {
-            if name == "B" {
+            let url = format!("{base}&continuation-token={name}");
+            let reply = if name == "B" {
+                let connector = client.http_connector(
+                    &HttpConnectorSettings::builder()
+                        .read_timeout(Duration::from_secs(1))
+                        .build(),
+                    &RuntimeComponentsBuilder::for_tests().build().unwrap(),
+                );
+                let get = Request::get(url).body(SdkBody::empty()).unwrap();
                 following.notify_one();
-            }
-            let reply = get(client, &format!("{base}&continuation-token={name}"))
-                .await
-                .unwrap();
+                connector
+                    .call(HttpRequest::try_from(get).unwrap())
+                    .await
+                    .unwrap()
+            } else {
+                get(client, &url).await.unwrap()
+            };
             ByteStream::new(reply.into_body()).collect().await.unwrap();
             Ok(Page {
                 next: (name == "A").then(|| "B".into()),

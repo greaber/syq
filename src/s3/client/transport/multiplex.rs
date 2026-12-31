@@ -608,6 +608,10 @@ impl Turn {
         let streams = sender.current_max_send_streams();
         if ready.is_err() || streams == 0 {
             socket.retired.store(true, Relaxed);
+            // The peer can drain the connection after we reserve a stream.
+            if let Some(mut resume) = continuations::defer(false) {
+                let _ = resume.changed().await;
+            }
             return http1(&usual, request, reuse).await;
         }
         let upload = put_size(&request);
