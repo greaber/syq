@@ -39,6 +39,19 @@ fn resource_ceilings_bound_initial_and_adaptive_s3_concurrency() {
 }
 
 #[test]
+fn only_downloads_go_on_while_more_requests_could_be_sent() {
+    let idle = |route, more: &[&str]| {
+        let mut engine = planning_engine(more);
+        engine.options.route = route;
+        let workers = engine.object_workers(std::iter::repeat_n(1024, 1024));
+        workers.unwrap().idle
+    };
+    assert_eq!(idle(Route::Download, &[]), DOWNLOADS);
+    // More files to upload would only take memory while they wait.
+    assert_eq!(idle(Route::Upload, &[]), 0);
+}
+
+#[test]
 fn explicit_small_uploads_can_fit_as_a_whole() {
     // At 257 slots, assuming every file is the largest would exceed
     // the 256 MiB budget. The actual batch fits exactly, counting one

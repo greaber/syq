@@ -95,6 +95,10 @@ Other metadata requests count only for individual objects in copies between
 buckets. When `syq mv` moves objects out of S3, its removal step also keeps to
 the count, both to list the sources and to delete them.
 
+A file that has arrived needs no more requests, but writing it can take longer,
+as on a network mount. So a download can have up to 256 files in progress even
+if you allow only a few requests. Set `s3-objects` to keep fewer.
+
 Each request counts once, even when several share a connection. With HTTPS
 services that offer HTTP/2, syq can spread small whole-object downloads and
 nonempty buffered uploads (up to about 14 KB each) over several connections.

@@ -930,6 +930,10 @@ struct State {
     progress: Instant,
     /// When the task that runs `Budget::keep_time` looks again, if one does.
     alarm: Option<Instant>,
+    /// Whether a request of the batch has ended, and how many new ones wait for
+    /// a slot.
+    begun: bool,
+    waiting: usize,
     /// Refused requests that will be sent again.
     refused: usize,
     /// Those of them that may go in the next free slot, in order: the ones
@@ -1501,6 +1505,14 @@ impl Drop for Permit {
     }
 }
 
+/// A new request that waits for a slot, until it has one or is given up.
+struct Waits<'a>(&'a Budget);
+impl Drop for Waits<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap().waiting -= 1;
+    }
+}
+
 /// Leaves the line if the wait is given up.
 struct InLine<'a>(&'a Arc<Turn>);
 impl Drop for InLine<'_> {
@@ -1613,6 +1625,8 @@ impl Budget {
                 persistent: super::DEFAULT_RETRIES >= ENOUGH_RETRIES,
                 progress: now,
                 alarm: None,
+                begun: false,
+                waiting: 0,
                 refused: 0,
                 room: limit,
                 due: VecDeque::new(),
@@ -1712,6 +1726,7 @@ impl Budget {
     fn start(&self, initial: usize, ceiling: usize, with: impl FnOnce(&mut Control)) {
         self.objects.store(0, Relaxed);
         let mut state = self.state.lock().unwrap();
+        state.begun = false;
         let Some(control) = &mut state.control else {
             return;
         };
@@ -1812,6 +1827,13 @@ impl Budget {
     pub fn room(&self) -> usize {
         *self.room.borrow()
     }
+    /// Whether requests have ended, and another could be sent at once, so that
+    /// it is not the limit that holds the copy back.
+    pub fn is_idle(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        let waiting = state.waiting + state.refused;
+        state.begun && waiting == 0 && state.active < state.limit
+    }
     /// Move the limit as a measurement would.
     #[cfg(test)]
     pub fn set_limit(&self, after: usize) {
@@ -1850,7 +1872,9 @@ impl Budget {
                     self.pass_on(&state, now);
                     break permit;
                 }
+                state.waiting += 1;
             }
+            let _waits = Waits(self);
             ready.await;
         };
         permit.turn.enter_shared().await;
@@ -1971,6 +1995,7 @@ impl Budget {
         let mut state = self.state.lock().unwrap();
         let mut place = permit.turn.place.lock().unwrap();
         let (now, before) = (Instant::now(), state.limit);
+        state.begun = true;
         place.shared = None;
         if place.status == Status::Sent {
             state.advance(now);

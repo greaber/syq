@@ -840,6 +840,7 @@ impl Engine {
         let workers = Concurrency {
             objects,
             ready: usize::MAX,
+            idle: 0,
             requests: None,
         };
         parallel(sources, workers, |source| {

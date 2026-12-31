@@ -4,7 +4,7 @@ use super::{
     *,
 };
 use crate::s3::{
-    admission::Concurrency,
+    admission::{Concurrency, DOWNLOADS},
     tuning::{self, FIRST_TRIP},
     writer,
 };
@@ -470,6 +470,7 @@ impl Engine {
             return Ok(Concurrency {
                 objects: 1,
                 ready: usize::MAX,
+                idle: 0,
                 requests: None,
             });
         }
@@ -668,6 +669,10 @@ impl Engine {
         let concurrency = Concurrency {
             objects,
             ready,
+            idle: match route {
+                Route::Download if copying => DOWNLOADS,
+                _ => 0,
+            },
             requests: fixed_workers
                 .is_none()
                 .then(|| self.tuning.requests.clone()),
