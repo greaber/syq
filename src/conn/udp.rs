@@ -914,7 +914,11 @@ impl UdpRoute {
             if let Some(untested) = &self.untested {
                 // Before looking for an answer, as the last one may just be coming in.
                 let is_over = untested.is_over();
-                match untested.answer(route) {
+                let answer = untested.answer(route);
+                #[cfg(debug_assertions)]
+                let answer =
+                    answer.filter(|_| std::env::var_os("SYQ_TEST_UDP_ANSWER_UNHEARD").is_none());
+                match answer {
                     Some(answer) => *route = answer,
                     // It has taken a while until there was something to send.
                     None if is_over => {
