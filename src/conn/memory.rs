@@ -188,8 +188,9 @@ struct OneWay {
 struct UdpSpeed {
     at: Moment,
     bytes_per_second: u64,
+    /// `Speed::proven`
+    proven: u64,
     round_trip_us: u64,
-    at_least: bool,
     smooth: bool,
 }
 
@@ -198,8 +199,8 @@ impl UdpSpeed {
         Self {
             at: Moment::now(),
             bytes_per_second: speed.rate as u64,
+            proven: speed.proven as u64,
             round_trip_us: speed.round_trip.as_micros() as u64,
-            at_least: speed.at_least,
             smooth: speed.smooth,
         }
     }
@@ -207,18 +208,23 @@ impl UdpSpeed {
     fn get(&self) -> Option<Speed> {
         self.at.is_within(FAST_FOR).then(|| Speed {
             rate: self.bytes_per_second as f64,
+            proven: self.proven as f64,
             round_trip: Duration::from_micros(self.round_trip_us),
-            at_least: self.at_least,
             smooth: self.smooth,
         })
     }
 
     /// Whether this one says nothing new after another one that is still young.
     fn repeats(&self, earlier: &Self) -> bool {
-        let (now, before) = (self.bytes_per_second, earlier.bytes_per_second);
-        let same = now.abs_diff(before) <= before / 4
-            && (self.at_least, self.smooth) == (earlier.at_least, earlier.smooth);
-        same && earlier.at.is_within(FAST_FOR / 4)
+        let is_close = |now: u64, before: u64| now.abs_diff(before) <= before / 4;
+        let Some(before) = earlier.get() else {
+            return false;
+        };
+        is_close(self.bytes_per_second, earlier.bytes_per_second)
+            && is_close(self.proven, earlier.proven)
+            && before.is_of(Duration::from_micros(self.round_trip_us))
+            && self.smooth == earlier.smooth
+            && earlier.at.is_within(FAST_FOR / 4)
     }
 }
 
@@ -669,11 +675,11 @@ mod tests {
         let cache = crate::test_support::tempdir().unwrap();
         let look_up = |way| Memory::for_test(cache.path(), "box").going(way);
         let (to, from) = (|| look_up(Way::ToServer), || look_up(Way::FromServer));
-        let speed = |megabytes: f64, at_least| Speed {
+        let speed = |megabytes: f64, guess| Speed {
             rate: megabytes * 1e6,
+            proven: megabytes * if guess { 4e5 } else { 1e6 },
             round_trip: Duration::from_millis(100),
-            at_least,
-            smooth: at_least,
+            smooth: guess,
         };
         assert_eq!(to().speed(), None);
         to().note_speed(speed(80.0, false));
@@ -702,6 +708,13 @@ mod tests {
         let before = written();
         to().note_speed(speed(29.0, false));
         assert_eq!(written(), before);
+        // As fast, but on another path.
+        let elsewhere = Speed {
+            round_trip: Duration::from_millis(30),
+            ..speed(30.0, false)
+        };
+        to().note_speed(elsewhere);
+        assert_eq!(to().speed(), Some(elsewhere));
         assert_eq!(UdpMemory::default().speed(), None);
     }
 

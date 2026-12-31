@@ -297,10 +297,11 @@ a server, so that the next ones needn't find it out again:
 - that the port did answer, for 30 days
 - that TCP or SSH was faster than UDP, or the other way round on an
   [explicit path](remote-reference.md#data-path-connections), for a day
-- how fast data went over UDP each way, for an hour. The next copy begins at
-  that speed, where it would have had to find it out over a few round trips. If
-  something else now uses the connection too, or it has become slower, the copy
-  sends too much in its first round trip and then slows down
+- how fast data went over UDP each way, for an hour. If a round trip still
+  takes about as long, the next copy begins near that speed, which it would
+  otherwise find out over a few round trips. If something else now uses the
+  connection too, or it has become slower, the copy sends too much at first and
+  loses a round trip or two
 
 This counts for one server as you reach it from one network, which syq tells by the
 address that the server sees you at. So a laptop that goes to another network

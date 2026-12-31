@@ -26,6 +26,8 @@ struct Exchanges {
     /// From this time on nothing gets through that this end sends on the
     /// connection with this id.
     muted: Option<(Time, usize, u32)>,
+    /// How fast the server can begin, as an earlier client has found out.
+    speed: Option<Speed>,
 }
 
 /// What came of them.
@@ -35,6 +37,8 @@ struct Exchanged {
     pause: Time,
     /// When a connection failed, at which end and why.
     failures: Vec<(Time, usize, &'static str)>,
+    /// For a later client.
+    speed: Option<Speed>,
 }
 
 /// How many round trips the slowest connection's exchanges took.
@@ -50,6 +54,7 @@ fn exchanges(count: usize, request: usize, reply: usize, loss: f64, seed: u64) -
         loss,
         seed,
         muted: None,
+        speed: None,
     };
     exchanges.round_trips()
 }
@@ -75,6 +80,7 @@ impl Exchanges {
             loss,
             seed,
             muted,
+            speed,
         } = self;
         let mut links = [(); 2].map(|()| Link::new(megabits, round_trip / 2, 30 * MILLISECOND));
         for link in &mut links {
@@ -85,6 +91,7 @@ impl Exchanges {
             Engine::new(Side::Client, &[9; 32], 0, Some(round_trip), None, 1472),
             Engine::new(Side::Server, &[9; 32], 0, None, None, 1472),
         ];
+        engines[0].path().tell(speed);
         for id in 0..connections {
             engines[0].open(0, id as u32 + 1);
             engines[0].connection(id).write(vec![1; request]);
@@ -174,6 +181,7 @@ impl Exchanges {
             time: now,
             pause,
             failures,
+            speed: engines[0].speedometer().receiving(),
         }
     }
 }
@@ -198,6 +206,7 @@ fn a_connection_muted_one_way_fails_and_leaves_the_path_to_others() {
             loss: 0.0,
             seed: 1,
             muted: Some((2 * SECOND, by, 1)),
+            speed: None,
         };
         let done = exchanges.run();
         let ends: Vec<_> = done.failures.iter().map(|failure| failure.1).collect();
@@ -262,12 +271,7 @@ fn a_slow_reader_holds_up_the_sender_and_not_much_memory_stalled() {
 fn a_slow_reader_holds_up_the_sender_and_not_much_memory_stalled_at_once() {
     // An earlier copy found the path fast.
     let mut copy = Copy::new(200 << 20, 1000.0, 150 * MILLISECOND, 30 * MILLISECOND);
-    copy.speed = Some(Speed {
-        rate: 125e6,
-        round_trip: std::time::Duration::from_millis(150),
-        at_least: false,
-        smooth: false,
-    });
+    copy.speed = Some(Speed::known(125e6, 150 * MILLISECOND));
     copy.connections = 16;
     copy.stall = Some((0, 4 * SECOND));
     check_slow_reader(copy, 30e6);
@@ -617,6 +621,7 @@ fn a_reply_goes_on_as_soon_as_its_start_has_arrived() {
             loss: 0.0,
             seed: 1,
             muted: None,
+            speed: None,
         };
         // Two and the time it takes to send the data are the least possible.
         let round_trips = exchanges.round_trips();
@@ -1866,12 +1871,7 @@ fn later_copies_report() {
                 speed = now.or(speed);
             }
             let wrong = |times: f64| {
-                let speed = Speed {
-                    rate: megabits * 125_000.0 * times,
-                    round_trip: std::time::Duration::from_millis(round_trip),
-                    at_least: false,
-                    smooth: false,
-                };
+                let speed = Speed::known(megabits * 125_000.0 * times, round_trip * MILLISECOND);
                 let outcome = copy((times > 0.0).then_some(speed), 9);
                 let trips = outcome.seconds * 1000.0 / round_trip as f64;
                 format!(
@@ -1919,12 +1919,8 @@ fn joining_report() {
                     for seed in 1..=4 {
                         let mut crowd = crowd(megabits, times, 0, tcp, 0);
                         crowd.copies = vec![20 * SECOND; copies];
-                        crowd.speed = speed.then_some(Speed {
-                            rate: megabits * 125_000.0,
-                            round_trip: std::time::Duration::from_millis(times.0),
-                            at_least: false,
-                            smooth: false,
-                        });
+                        crowd.speed = speed
+                            .then_some(Speed::known(megabits * 125_000.0, times.0 * MILLISECOND));
                         crowd.counted = 20 * SECOND;
                         crowd.time = (20 + seconds) * SECOND;
                         crowd.seed = seed;
@@ -1961,6 +1957,7 @@ fn round_trips_of_each(size: u64, megabits: f64, connections: usize) -> Vec<f64>
         let mut copy = Copy::new(size, megabits, 100 * MILLISECOND, 50 * MILLISECOND);
         (copy.speed, copy.connections) = (speed, connections);
         let outcome = copy.run();
+        assert_eq!(outcome.failed, None);
         trips.push(outcome.seconds * 10.0);
         let now = outcome
             .speed
@@ -1991,24 +1988,57 @@ fn a_later_copy_takes_fewer_round_trips() {
     }
 }
 
+/// They do not change between what is known and a guess, either, which would be too fast for
+/// every other one.
+#[test]
+fn every_later_download_is_as_fast_as_the_second() {
+    for (megabits, reply) in [(100.0, 900 << 10), (100.0, 3 << 20), (30.0, 900 << 10)] {
+        let mut speed = None;
+        let mut trips = Vec::new();
+        for seed in 1..=6 {
+            let exchanges = Exchanges {
+                round_trip: 100 * MILLISECOND,
+                megabits,
+                connections: 8,
+                idle: 0,
+                count: 1,
+                request: 200,
+                reply: reply / 8,
+                loss: 0.0,
+                seed,
+                muted: None,
+                speed,
+            };
+            let done = exchanges.run();
+            assert!(done.failures.is_empty());
+            trips.push(done.time as f64 / 1e8);
+            let is_better = |now: &Speed| !speed.is_some_and(|before| before.outlasts(now));
+            speed = done.speed.filter(is_better).or(speed);
+        }
+        let said = format!("{reply} bytes at {megabits} Mbit/s: {trips:.2?}");
+        let slowest = trips[2..].iter().copied().fold(0.0, f64::max);
+        assert!(slowest < trips[1] + 0.2 && slowest < trips[0], "{said}");
+    }
+}
+
 /// The path is slower than it was, or an earlier copy shared it with others.
 #[test]
 fn a_wrong_speed_costs_little() {
-    for (size, megabits) in [(900 << 10, 50.0), (900 << 10, 300.0), (4 << 20, 300.0)] {
+    let copies = [(900 << 10, 50.0), (900 << 10, 300.0), (4 << 20, 300.0)];
+    let queues = [10, 50];
+    for ((size, megabits), queue) in copies.into_iter().flat_map(|it| queues.map(|q| (it, q))) {
         for times in [0.1, 4.0, 20.0] {
             let copy = |speed: Option<Speed>| {
-                let mut copy = Copy::new(size, megabits, 100 * MILLISECOND, 50 * MILLISECOND);
+                let mut copy = Copy::new(size, megabits, 100 * MILLISECOND, queue * MILLISECOND);
                 copy.speed = speed;
-                copy.run().seconds * 10.0
+                let outcome = copy.run();
+                assert_eq!(outcome.failed, None);
+                outcome.seconds * 10.0
             };
-            let wrong = Speed {
-                rate: megabits * 125_000.0 * times,
-                round_trip: std::time::Duration::from_millis(100),
-                at_least: false,
-                smooth: false,
-            };
+            let wrong = Speed::known(megabits * 125_000.0 * times, 100 * MILLISECOND);
             let (without, with) = (copy(None), copy(Some(wrong)));
-            let said = format!("{size} bytes at {megabits} Mbit/s, {times} times that:");
+            let said =
+                format!("{size} bytes at {megabits} Mbit/s, {queue} ms, {times} times that:");
             assert!(
                 with < without + 2.0,
                 "{said} {with:.2} round trips instead of {without:.2}"

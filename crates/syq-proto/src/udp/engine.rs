@@ -360,11 +360,13 @@ impl Engine {
         if let Packet::Data { after, bytes, .. } = &packet {
             self.pause |= *after != After::More;
             let bytes = bytes.len() as u64;
-            let received = common.received.fetch_add(bytes, Ordering::Relaxed) + bytes;
+            common.received.fetch_add(bytes, Ordering::Relaxed);
             // A client remembers it.
             if self.side == Side::Client && now >= self.weighed_at + MILLISECOND {
                 self.weighed_at = now;
-                common.incoming.lock().unwrap().add(arrival, received);
+                let mut incoming = common.incoming.lock().unwrap();
+                // Another thread may have had to wait here meanwhile, so look only now.
+                incoming.add(arrival, common.received.load(Ordering::Relaxed));
             }
         }
         if let Err(broken) = connection.receive(now, arrival, number, packet, &common.path) {
@@ -532,7 +534,8 @@ impl Engine {
         self.turn = slot + 1;
         let keys = &self.common.keys;
         let connection = self.connections[slot].as_mut().expect("an open connection");
-        if connection.wants_window(&path) || self.side == Side::Server && path.has_news() {
+        let has_news = self.side == Side::Server && path.has_news();
+        if has_news || connection.wants_window(&path) {
             connection.push_ping(now, out, self.segment, &mut path, keys);
             return Some(slot);
         }
@@ -842,12 +845,7 @@ mod tests {
 
     #[test]
     fn a_client_says_how_fast_a_server_can_begin_and_hears_how_fast_it_went() {
-        let of_an_earlier_copy = Speed {
-            rate: 5e6,
-            round_trip: std::time::Duration::from_millis(100),
-            at_least: false,
-            smooth: false,
-        };
+        let of_an_earlier_copy = Speed::known(5e6, 100 * MILLISECOND);
         let mut sent = [0, 0];
         for (known, sent) in [None, Some(of_an_earlier_copy)].into_iter().zip(&mut sent) {
             let mut ends = Ends::new(100 * MILLISECOND);
@@ -876,10 +874,26 @@ mod tests {
         ends.run(60 * MILLISECOND, |_| 50 * MILLISECOND, |_| false);
         let speedometer = ends.engines[0].speedometer();
         assert!(speedometer.receiving().is_none());
-        *ends.engines[1].path() = Controller::cruising(100 * MILLISECOND, 5e6);
+        // So slow that it needs no larger window, for which it would ask again anyway.
+        *ends.engines[1].path() = Controller::cruising(100 * MILLISECOND, 1e6);
+        ends.write(1, 0, 10_000);
+        // If that is lost, it says so again with what it sends next.
+        let mut sent = 0;
+        ends.pass(
+            300 * MILLISECOND,
+            |_| 50 * MILLISECOND,
+            |end, _| {
+                sent += end;
+                end == 0 || sent > 1
+            },
+        );
+        assert!(speedometer
+            .receiving()
+            .is_none_or(|speed| speed.proven < speed.rate));
         ends.write(1, 0, 1000);
         ends.run(60 * MILLISECOND, |_| 50 * MILLISECOND, |_| false);
-        assert_eq!(speedometer.receiving(), Some(of_an_earlier_copy));
+        let found = Speed::known(1e6, 100 * MILLISECOND);
+        assert_eq!(speedometer.receiving(), Some(found));
     }
 
     #[test]

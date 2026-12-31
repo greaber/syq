@@ -1599,6 +1599,7 @@ pub struct Sched {
     /// published: it lists each as failed if the copy ends without it.
     receiver_holds: Mutex<HashSet<usize>>,
     worker_setups: Arc<crate::conn::WorkerSetups>,
+    planned_bytes: std::sync::OnceLock<u64>,
 }
 
 /// First slow read epoch and latest elapsed offset (ms) for lock-free updates.
@@ -2050,6 +2051,7 @@ impl Sched {
             min_split: min_split.max(2 * block),
             receiver_holds: Mutex::new(HashSet::new()),
             worker_setups: Default::default(),
+            planned_bytes: Default::default(),
         }
     }
 
@@ -2706,7 +2708,8 @@ impl Sched {
     /// How much all files take, once those are known.
     pub fn planned_bytes(&self) -> Option<u64> {
         let is_known = self.inner.lock().unwrap().scan_done;
-        is_known.then(|| self.jobs.lock().unwrap().planned_size().1)
+        let count = || self.jobs.lock().unwrap().planned_size().1;
+        is_known.then(|| *self.planned_bytes.get_or_init(count))
     }
 
     pub fn scan_done(&self) {

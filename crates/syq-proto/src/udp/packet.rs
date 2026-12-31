@@ -261,20 +261,18 @@ pub(super) fn push_ping(out: &mut Vec<u8>, demand: u64, segment: u16, speed: Opt
     out.extend_from_slice(&segment.to_be_bytes());
     if let Some(speed) = speed {
         out.extend_from_slice(&(speed.rate as u64).to_be_bytes());
+        out.extend_from_slice(&(speed.proven as u64).to_be_bytes());
         out.extend_from_slice(&(speed.round_trip.as_nanos() as u64).to_be_bytes());
-        out.push(u8::from(speed.at_least) | u8::from(speed.smooth) << 1);
+        out.push(speed.smooth.into());
     }
 }
 
 fn take_speed(rest: &mut &[u8]) -> Option<Speed> {
-    let rate = take_u64(rest)? as f64;
-    let round_trip = Duration::from_nanos(take_u64(rest)?);
-    let [flags] = take(rest)?;
     Some(Speed {
-        rate,
-        round_trip,
-        at_least: flags & 1 != 0,
-        smooth: flags & 2 != 0,
+        rate: take_u64(rest)? as f64,
+        proven: take_u64(rest)? as f64,
+        round_trip: Duration::from_nanos(take_u64(rest)?),
+        smooth: take::<1>(rest)? != [0],
     })
 }
 
@@ -536,12 +534,11 @@ mod tests {
     fn a_ping_can_say_how_fast_the_path_is() {
         let speed = Speed {
             rate: 12_500_000.0,
+            proven: 4_000_000.0,
             round_trip: Duration::from_micros(100_250),
-            at_least: true,
             smooth: false,
         };
         let other = Speed {
-            at_least: false,
             smooth: true,
             ..speed
         };

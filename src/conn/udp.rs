@@ -75,9 +75,19 @@ impl UdpListener {
         self
     }
 
-    /// How fast the data of files can begin to come or go.
-    fn speeds(&self) -> udp::Speeds {
-        let speed = self.memory.speed();
+    /// How fast the data of files can begin to come or go, if a round trip still takes as
+    /// long.
+    fn speed(&self, round_trip: Duration) -> Option<udp::Speed> {
+        let speed = self.memory.speed().filter(|it| it.is_of(round_trip))?;
+        Some(udp::Speed {
+            round_trip,
+            ..speed
+        })
+    }
+
+    /// The same for each way.
+    fn speeds(&self, round_trip: Duration) -> udp::Speeds {
+        let speed = self.speed(round_trip);
         match self.way {
             Some(Way::ToServer) => udp::Speeds {
                 to_server: speed,
@@ -507,8 +517,7 @@ impl UdpRoute {
         match &*self.choice.lock().unwrap() {
             Choice::Open(_) => format!("UDP port {port}: no answer yet"),
             Choice::Udp(route, ..) => {
-                let speed = self.listener.memory.speed();
-                let speed = speed.filter(|speed| speed.is_of(route.round_trip));
+                let speed = self.listener.speed(route.round_trip);
                 let known = speed.map_or_else(String::new, |speed| {
                     let speed = crate::progress::human(speed.rate as u64);
                     format!("; beginning at {speed}/s, as an earlier copy found out")
@@ -741,7 +750,7 @@ impl UdpRoute {
                     *route,
                     secret,
                     doorbell,
-                    self.listener.speeds(),
+                    self.listener.speeds(route.round_trip),
                     tcp_works,
                     self.when_held_back(route.round_trip),
                 )
@@ -770,7 +779,7 @@ impl UdpRoute {
             Some(Way::FromServer) => speeds.from_server,
             None => None,
         };
-        if let Some(speed) = speed.filter(|_| !self.gave_up()) {
+        if let Some(speed) = speed.filter(|_| !self.comparison.is_udp_ruled_out()) {
             self.listener.memory.note_speed(speed);
         }
     }

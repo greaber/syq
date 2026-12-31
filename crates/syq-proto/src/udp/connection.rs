@@ -718,7 +718,8 @@ impl Connection {
             path.lost(&packet.stamp, packet.size);
             if packet.ping {
                 self.asked_window = INITIAL_WINDOW;
-                self.introduce = self.side == Side::Client;
+                // It may have said how fast the path is.
+                self.introduce = self.side == Side::Client || path.to_tell().is_some();
             }
             let resend = &mut self.resend;
             self.acked.gaps(packet.start, packet.end, |start, end| {

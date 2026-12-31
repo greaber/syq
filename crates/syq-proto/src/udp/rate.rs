@@ -54,7 +54,7 @@ pub(super) const MOST_AT_FIRST: u64 = 8 << 20;
 /// And at least this, however slow it was.
 const LEAST_AT_FIRST: u64 = 16 * PACKET;
 /// What a server believes of what its client says of a round trip.
-const LONGEST_ROUND_TRIP: Duration = Duration::from_secs(5);
+const ROUND_TRIPS: [Duration; 2] = [Duration::from_micros(100), Duration::from_secs(5)];
 /// What one connection sends of it at once, and the most it sends at once of
 /// the pulses that follow.
 const FIRST_QUANTUM: u64 = 32 * PACKET;
@@ -182,17 +182,39 @@ pub(super) struct Stamp {
 /// How fast a path is, for a later copy to begin with.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Speed {
-    /// In bytes per second.
+    /// What to begin with, in bytes per second.
     pub rate: f64,
+    /// How fast data did arrive. If that is less, there was too little of it to find out
+    /// more, and the path may well be this much faster.
+    pub proven: f64,
     /// Without a queue. Another path takes another time, most likely.
     pub round_trip: Duration,
-    /// The path may well be faster. There was too little to send to find out.
-    pub at_least: bool,
     /// A queue on the way is too short for many packets at once.
     pub smooth: bool,
 }
 
 impl Speed {
+    #[cfg(test)]
+    pub(super) fn known(rate: f64, round_trip: Time) -> Self {
+        Self {
+            rate,
+            proven: rate,
+            round_trip: Duration::from_nanos(round_trip),
+            smooth: false,
+        }
+    }
+
+    /// Whether a copy begins without pulses. They tell how fast the path is, but where a queue
+    /// on the way is short, it drops a part of each. If this is no guess, they tell nothing
+    /// new.
+    fn begins_smoothly(&self) -> bool {
+        self.smooth || !self.is_guess()
+    }
+
+    fn is_guess(&self) -> bool {
+        self.proven < self.rate
+    }
+
     /// Whether this may be the same path, as a round trip takes about as long.
     pub fn is_of(&self, round_trip: Duration) -> bool {
         let before = self.round_trip;
@@ -202,7 +224,7 @@ impl Speed {
     /// What to send in the first `round_trip`.
     fn window(&self, round_trip: Time) -> u64 {
         let window = self.rate * round_trip as f64 / SECOND as f64;
-        let least = if self.at_least {
+        let least = if self.is_guess() {
             FIRST_WINDOW
         } else {
             LEAST_AT_FIRST
@@ -210,10 +232,16 @@ impl Speed {
         (window as u64).clamp(least, MOST_AT_FIRST)
     }
 
-    /// Whether this is still all that is known after a later copy has found out `now`. That
-    /// one may have had no need to go as fast.
+    /// Whether this is still the best that is known after a later copy has found out `now`.
+    /// That one may have had no need to go as fast. What is no guess gives way to a guess only
+    /// once data has arrived faster.
     pub fn outlasts(&self, now: &Speed) -> bool {
-        now.at_least && self.is_of(now.round_trip) && self.rate > now.rate
+        let is_better = if self.is_guess() {
+            self.rate > now.rate
+        } else {
+            now.proven < 1.25 * self.rate
+        };
+        now.is_guess() && self.is_of(now.round_trip) && is_better
     }
 }
 
@@ -411,7 +439,7 @@ impl Controller {
             .zip(round_trip)
             .filter(|(speed, time)| speed.is_of(Duration::from_nanos(*time)));
         let first_window = known.map_or(FIRST_WINDOW, |(speed, time)| speed.window(time));
-        let smooth = known.is_some_and(|(speed, _)| speed.smooth);
+        let smooth = known.is_some_and(|(speed, _)| speed.begins_smoothly());
         let assumed = round_trip.unwrap_or(100 * MILLISECOND).max(1);
         Self {
             latest: now,
@@ -489,18 +517,19 @@ impl Controller {
     /// An earlier copy has found out this `speed`, as the other end says. It knows how long
     /// a round trip takes.
     pub(super) fn begin_with(&mut self, speed: Speed) {
-        let is_new = self.delivered == 0 && self.inflight == 0 && self.first_window == FIRST_WINDOW;
+        // An answer to another connection may be on its way already.
+        let is_new = self.delivered == 0 && self.untried() && self.first_window == FIRST_WINDOW;
         if !is_new {
             return;
         }
         if !self.measured_round_trip {
-            let round_trip = speed.round_trip.min(LONGEST_ROUND_TRIP);
-            self.min_round_trip = (round_trip.as_nanos() as Time).max(1);
+            let [least, most] = ROUND_TRIPS;
+            self.min_round_trip = speed.round_trip.clamp(least, most).as_nanos() as Time;
             self.round_trip = self.min_round_trip;
             self.deviation = self.round_trip / 2;
         }
         self.first_window = speed.window(self.min_round_trip);
-        self.smooth = speed.smooth;
+        self.smooth = speed.begins_smoothly();
         self.pulse = if self.smooth {
             FIRST_QUANTUM
         } else {
@@ -524,7 +553,7 @@ impl Controller {
     /// Whether the other end should hear how fast the path is, since it has turned out to be
     /// so fast and no faster, or since that has changed.
     pub(super) fn has_news(&mut self) -> bool {
-        let Some(speed) = self.speed().filter(|speed| !speed.at_least) else {
+        let Some(speed) = self.speed().filter(|speed| !speed.is_guess()) else {
             return false;
         };
         let told = self.to_tell.map_or(0.0, |told| told.rate);
@@ -541,15 +570,21 @@ impl Controller {
         if self.outage || !self.measured_round_trip || measured <= 0.0 {
             return None;
         }
-        let growing = self.phase == Phase::Start;
-        Some(Speed {
-            rate: if growing {
-                self.grown_from(measured.max(self.proven))
+        let (rate, proven) = if self.phase == Phase::Start {
+            let proven = measured.max(self.proven);
+            let grown = if self.takes_turns() {
+                2.0 * proven
             } else {
-                measured
-            },
+                self.grown_from(proven)
+            };
+            (grown.max(proven), proven)
+        } else {
+            (measured, measured)
+        };
+        Some(Speed {
+            rate,
+            proven,
             round_trip: Duration::from_nanos(self.min_round_trip),
-            at_least: growing,
             smooth: self.smooth,
         })
     }
@@ -1187,6 +1222,7 @@ impl Controller {
         let half = self.measured_rate() / 2.0;
         self.rates = MaxRate::default();
         self.rates.add(self.round, now, half);
+        self.proven = 0.0;
         self.ceiling = f64::INFINITY;
         self.bursts = Bursts::default();
         self.queueing = Queueing::new(now);
@@ -1388,7 +1424,8 @@ impl Controller {
                     .iter()
                     .filter_map(Tally::loss)
                     .any(|loss| loss.exceeds(self.loss_floor + self.loss_doubt + 0.05));
-                if overfull && !self.smooth {
+                let known = self.untried() && self.first_window > FIRST_WINDOW;
+                if overfull && (!self.smooth || known) {
                     // Perhaps only the pulses were too much. Their loss does
                     // not count against what is sent without them.
                     self.smooth = true;
@@ -1870,7 +1907,7 @@ pub(super) struct Incoming {
 }
 
 impl Incoming {
-    /// So many bytes have arrived by now.
+    /// So many bytes have arrived by now. They must not be fewer than those before.
     pub(super) fn add(&mut self, now: Time, received: u64) {
         if let Some(rate) = self.arrivals.add(now, received, INCOMING_WINDOW) {
             self.proven = self.proven.max(rate);
@@ -1885,8 +1922,8 @@ impl Incoming {
         }
         (self.proven > 0.0).then_some(Speed {
             rate: START_GAIN * self.proven,
+            proven: self.proven,
             round_trip,
-            at_least: true,
             smooth: false,
         })
     }
@@ -2068,14 +2105,12 @@ mod tests {
         path
     }
 
-    /// Of a path with a round trip of 100 ms.
-    fn known(megabytes: f64, at_least: bool) -> Speed {
-        Speed {
-            rate: megabytes * 1e6,
-            round_trip: Duration::from_millis(100),
-            at_least,
-            smooth: false,
-        }
+    /// Of a path with a round trip of 100 ms, on which half as much arrived if it is a
+    /// `guess`.
+    fn known(megabytes: f64, guess: bool) -> Speed {
+        let mut speed = Speed::known(megabytes * 1e6, 100 * MILLISECOND);
+        speed.proven /= if guess { 2.0 } else { 1.0 };
+        speed
     }
 
     #[test]
@@ -2098,24 +2133,37 @@ mod tests {
         for other in [Some(20), Some(60), Some(200), None] {
             assert_eq!(first(other, Some(known(20.0, false))), FIRST_WINDOW);
         }
-        // What was too much for a queue on the way at once still is.
-        let smooth = Speed {
-            smooth: true,
-            ..known(20.0, false)
+        // It goes without pulses, unless they can still tell something. What was too much for
+        // a queue on the way at once still is.
+        let is_smooth = |speed| {
+            let path = Controller::new(0, Some(100 * MILLISECOND), Some(speed));
+            assert_eq!(path.smooth, path.pulse == FIRST_QUANTUM);
+            path.smooth
         };
-        let path = Controller::new(0, Some(100 * MILLISECOND), Some(smooth));
-        assert!(path.smooth && path.pulse == FIRST_QUANTUM);
+        let guess = known(20.0, true);
+        assert!(is_smooth(known(20.0, false)) && !is_smooth(guess));
+        assert!(is_smooth(Speed {
+            smooth: true,
+            ..guess
+        }));
     }
 
     #[test]
-    fn a_copy_that_had_little_to_send_does_not_make_the_path_seem_slower() {
-        let (fast, at_least) = (known(100.0, false), known(10.0, true));
-        assert!(fast.outlasts(&at_least));
-        assert!(!fast.outlasts(&known(10.0, false)));
-        assert!(!known(5.0, false).outlasts(&at_least));
+    fn a_copy_that_had_little_to_send_does_not_change_what_is_known() {
+        let (fast, slow) = (known(100.0, false), known(10.0, false));
+        assert!(fast.outlasts(&known(10.0, true)));
+        // Fifty megabytes per second arrived. That is more than what was known.
+        let guess = known(100.0, true);
+        assert!(!slow.outlasts(&guess));
+        // Here it is not. A guess says nothing against it, or copies would change between
+        // the two again and again.
+        assert!(known(45.0, false).outlasts(&guess));
+        assert!(guess.outlasts(&known(90.0, true)) && !guess.outlasts(&known(110.0, true)));
+        // Whoever has found it out is right, and so is who is elsewhere.
+        assert!(!fast.outlasts(&slow) && !guess.outlasts(&slow));
         let elsewhere = Speed {
             round_trip: Duration::from_millis(30),
-            ..at_least
+            ..known(10.0, true)
         };
         assert!(!fast.outlasts(&elsewhere));
     }
@@ -2129,9 +2177,10 @@ mod tests {
         // The first thing that it says counts.
         path.begin_with(known(50.0, false));
         assert_eq!(path.wanted_in_flight(), 2_000_000);
-        // And only before there is data on its way.
+        // And only until some data is known to have arrived.
         let mut path = Controller::new(0, None, None);
-        let _ = path.sent(0, 1000);
+        let stamp = path.sent(0, 1000);
+        path.acknowledged(&stamp, 1000);
         path.begin_with(known(20.0, false));
         assert_eq!(path.wanted_in_flight(), FIRST_WINDOW);
         // Whatever it says, this stays within bounds.
@@ -2139,11 +2188,10 @@ mod tests {
         path.begin_with(Speed {
             rate: u64::MAX as f64,
             round_trip: Duration::from_nanos(u64::MAX),
-            at_least: false,
-            smooth: false,
+            ..known(1.0, false)
         });
         assert_eq!(path.wanted_in_flight(), MOST_AT_FIRST);
-        assert_eq!(path.round_trip, LONGEST_ROUND_TRIP.as_nanos() as Time);
+        assert_eq!(path.round_trip, 5 * SECOND);
     }
 
     #[test]
@@ -2176,7 +2224,7 @@ mod tests {
             incoming.add(n * MILLISECOND, 400_000 + n);
         }
         let speed = incoming.speed(round_trip).unwrap();
-        assert!(speed.at_least && speed.round_trip == Duration::from_millis(100));
+        assert!(speed.is_guess() && speed.round_trip == Duration::from_millis(100));
         assert!(
             (speed.rate / (START_GAIN * 1e7) - 1.0).abs() < 0.1,
             "{speed:?}"

@@ -684,6 +684,9 @@ fn a_copy_begins_as_fast_as_an_earlier_one_went() {
     let begins_fast = |to: &str, pull: bool, from: &str| {
         let mut args = paths(&t, pull);
         *args.last_mut().unwrap() = t.s(to);
+        if to == "limited" {
+            args.extend(["--resource-limits", "bandwidth=100M"].map(String::from));
+        }
         let mut command = command(&t, pull);
         let out = command.args(&args).env("FAKE_SSH_CONNECTION", from).run();
         let out = out.unwrap();
@@ -698,6 +701,8 @@ fn a_copy_begins_as_fast_as_an_earlier_one_went() {
         let known = connection_memories(&t).pop().unwrap().1;
         known[way]["udp_speed"]["bytes_per_second"].as_u64()
     };
+    // A limit says nothing about the way.
+    assert!(!begins_fast("limited", false, home));
     assert!(!begins_fast("first", false, home));
     assert!(known("to_server") > Some(1 << 20) && known("from_server").is_none());
     assert!(begins_fast("second", false, home));
