@@ -7,7 +7,6 @@ SYQ_TEST_S3_TREAT_HTTP_AS_HTTPS. SYQ_S3_TEST_TIMEOUT raises the 1800-second
 overall check deadline for slow hosts.
 """
 import argparse
-import importlib.util
 import os
 from pathlib import Path
 import re
@@ -17,14 +16,11 @@ import sys
 import tempfile
 import time
 
+from local_storage import IMAGE, create_bucket
 from test_network import container
 from tooling import ForwardSignals
 
 ROOT = Path(os.path.abspath(__file__)).parent.parent
-# PGSTY Silo, a maintained community fork of the MinIO server, release
-# RELEASE.2026-09-03T13-18-01Z (multi-architecture index digest).
-IMAGE = ("docker.io/pgsty/silo@sha256:"
-         "b616a0cf8cb281e7e6bb3c9b1fb53875b4016a2878223925541c18f82d6c5ca3")
 
 
 def pid_scope():
@@ -60,15 +56,6 @@ def cleanup_stale(labels):
             pass
 
 
-def create_bucket(binary, children):
-    # The shared checks read the syq binary from their command line.
-    sys.argv[1:] = [binary]
-    spec = importlib.util.spec_from_file_location("checks", "tests/object-storage/check.py")
-    checks = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(checks)
-    checks.create_fixture_bucket(60, children.check)
-
-
 def linux_checks(binary, server, children, label_args):
     # Join the server's loopback-only network. Neither process has a route to
     # the host or the Internet. No Docker socket or host ports are needed.
@@ -100,7 +87,7 @@ def main():
                for _, name in socket.if_nameindex() if name != "lo"):
             raise SystemExit("S3 checks require an isolated loopback interface")
         children = ForwardSignals()
-        create_bucket(args.binary, children)
+        create_bucket(args.binary, children.check)
         os.execv(sys.executable, [sys.executable, "tests/object-storage/run.py", args.binary])
     scope = pid_scope()
     labels = ["syq.ephemeral=true", "syq.script=test-s3.py"]
@@ -146,7 +133,7 @@ def main():
         if status:
             return status
         os.environ["AWS_ENDPOINT_URL_S3"] = f"http://127.0.0.1:{port.strip()}"
-        create_bucket(binary, children)
+        create_bucket(binary, children.check)
         # The fault server owns its endpoint and cache; overlap it with the server checks.
         status, _ = children.run(sys.executable, "tests/object-storage/run.py", binary)
         return status
