@@ -668,6 +668,7 @@ impl Engine {
     }
 
     pub async fn new(args: Arc<Args>, progress: Arc<Progress>) -> Result<Arc<Self>> {
+        super::stall::watch(args.quiet);
         let setup = super::diagnostics::start();
         let (engine, note) = Self::connect(args, progress).await?;
         let (args, progress) = (&engine.args, &engine.progress);

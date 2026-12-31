@@ -617,6 +617,10 @@ impl Turn {
         let socket = loop {
             let alone = self.is_alone();
             if held && !alone {
+                if let Some(ports::Waited(waited)) = request.extensions().get() {
+                    waited.store(true, Relaxed);
+                }
+                let _waits = crate::s3::stall::waits_for_port();
                 let available = self.origin.lock().unwrap().available.clone();
                 let upload = request.method() == Method::PUT;
                 self.socket = self.spare(available, ports::PAUSE, upload).await;

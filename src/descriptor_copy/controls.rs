@@ -59,6 +59,10 @@ pub(crate) struct Controls {
     quiet: bool,
 }
 impl Controls {
+    pub fn quiet(&self) -> bool {
+        self.quiet
+    }
+
     // A recorder opens a database on a background thread. Only start
     // one for a mapping entry if it really needs range workers.
     pub(super) fn record_ranges(args: &Args, progress: &Progress, request_size: usize) {

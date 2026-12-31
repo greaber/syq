@@ -623,6 +623,23 @@ async fn a_response_tells_whether_its_request_had_to_wait_for_a_port() {
     assert!(response.extension::<Held>().is_none());
 }
 
+/// Some requests have a time limit that is shorter than the wait.
+#[tokio::test(start_paused = true)]
+async fn a_request_that_ends_without_a_port_has_waited_for_one() {
+    for room in [0, 1] {
+        let (client, _) = with_ports(room, None);
+        let mut request = HttpRequest::empty();
+        // Nobody answers there.
+        request.set_uri("http://127.0.0.1:8000/").unwrap();
+        let waited = Waited::default();
+        request.add_extension(waited.clone());
+        let answer = connector(&client).call(request);
+        let ended = tokio::time::timeout(Duration::from_secs(10), answer).await;
+        assert!(room == 1 || ended.is_err());
+        assert_eq!(waited.0.load(Relaxed), room == 0);
+    }
+}
+
 /// The wait for a port has one end for all requests, and later ones do not begin another.
 #[tokio::test(start_paused = true)]
 async fn requests_do_not_wait_for_a_port_forever() {
