@@ -114,13 +114,18 @@ pub(super) enum Listed {
 }
 
 impl super::Engine {
-    /// What is `listed` of a key, unless the target must be new. Nothing was there when
-    /// syq looked, so an object that is there now is someone else's, whatever it holds.
-    /// The write is refused then, and nobody hears twice that a new one was made.
+    /// Whether the target must be new. Nothing was there when syq looked, so an object
+    /// that is there now is someone else's, whatever it holds. Only the write may find
+    /// it: that is refused then, and nobody hears twice that a new one was made.
+    pub(super) fn target_is_new(&self) -> bool {
+        self.args.native.target_existence == Existence::New
+    }
+    /// What is `listed` of a key, unless nothing can be there.
     pub(super) fn or_absent(&self, listed: Listed) -> Listed {
-        match self.args.native.target_existence {
-            Existence::New => Listed::Absent,
-            Existence::Any | Existence::Existing => listed,
+        if self.target_is_new() {
+            Listed::Absent
+        } else {
+            listed
         }
     }
 }

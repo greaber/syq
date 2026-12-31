@@ -1958,6 +1958,9 @@ impl Engine {
     /// What `listed` will say about `key`, if the listings have already
     /// decided it.
     fn known(&self, position: usize, key: &str) -> Option<Listed> {
+        if self.target_is_new() {
+            return Some(Listed::Absent);
+        }
         discovery::known(
             &self.args,
             self.upload_keys.get(),

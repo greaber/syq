@@ -357,6 +357,10 @@ fn respond(
             objects.insert(key, object);
             reply_and_stay(socket, 200, &[date], text.as_bytes(), false);
         }
+        "PUT" if headers.contains_key("if-none-match") && objects.contains_key(&key) => {
+            let text = b"<Error><Code>PreconditionFailed</Code></Error>";
+            reply_and_stay(socket, 412, &[date], text, false);
+        }
         "PUT" => {
             let object = Stored {
                 bytes: body,
@@ -742,6 +746,41 @@ fn a_rerun_of_an_upload_needs_only_the_listing() {
         let again = store.upload(&[]);
         assert_eq!(asked(&again, "PUT"), 100, "{again:?}");
         assert!(divides == "0" || asked(&again, "HEAD") == 0, "{again:?}");
+    }
+}
+
+/// What syq remembers of a target from before it was gone says nothing about who has
+/// made it anew, right after syq has found none.
+#[test]
+fn a_new_target_is_not_what_an_earlier_copy_has_left() {
+    const AWAY: &str = "away/";
+    for prune in [&[][..], &["--prune"]] {
+        for late in [false, true] {
+            let store = uploaded(20);
+            let mut objects = store.state.objects.lock().unwrap();
+            let moved = std::mem::take(&mut *objects).into_iter();
+            *objects = moved.map(|(key, o)| (format!("{AWAY}{key}"), o)).collect();
+            drop(objects);
+            if late {
+                *store.state.then.lock().unwrap() = Some(|_, objects| {
+                    for (key, object) in std::mem::take(objects) {
+                        let key = key.strip_prefix(AWAY).unwrap_or(&key);
+                        objects.insert(key.to_owned(), object);
+                    }
+                });
+            }
+            store.state.log.lock().unwrap().clear();
+            let new = ["tree", "--to", "s3://bucket", "--into-new", "backup"];
+            let markers = ["--s3-directory-markers", "none"];
+            let output = store.run(&[&new[..], &markers, prune].concat());
+            let log = store.state.log.lock().unwrap().clone();
+            let case = format!("{prune:?} {late}\n{}\n{log:?}", output_text(&output));
+            assert_eq!(output.status.success(), !late, "{case}");
+            assert!(!case.contains("matched"), "{case}");
+            let count = |kind| log.iter().filter(|r| r.starts_with(kind)).count();
+            assert_eq!(count("PUT backup/tree/"), 20, "{case}");
+            assert_eq!(count("HEAD backup/tree/"), 0, "{case}");
+        }
     }
 }
 
