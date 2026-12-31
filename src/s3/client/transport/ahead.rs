@@ -128,13 +128,14 @@ struct Together {
     round: Duration,
 }
 struct Seen {
-    /// The places of those that have been started, in that order, with the time. And when
-    /// each was there.
+    /// The places of those that have been started and have not failed, in that order, with
+    /// the time. And when each was there.
     started: Vec<(usize, Instant)>,
     there: Vec<Option<Instant>>,
     /// Which will never be there, as when there are not enough local ports. The others
-    /// tell how fast the path is without them.
+    /// tell how fast the path is without them. And how many others there are.
     failed: Vec<bool>,
+    left: usize,
     /// Whether the path is so fast that all may go on, once that is known, and how much
     /// later each was there than the one before.
     fast: Option<bool>,
@@ -149,13 +150,6 @@ struct Seen {
     /// Let the pool claim it synchronously without extending its life.
     shared: Vec<Option<(Weak<Socket>, Duration)>>,
 }
-impl Seen {
-    /// How many of the `first` ones have not failed.
-    fn left(&self, first: usize) -> usize {
-        let failed = self.failed.iter().take(first);
-        failed.filter(|failed| !**failed).count()
-    }
-}
 impl Together {
     fn new(connections: usize, go_on: GoOn, round: Duration) -> Arc<Self> {
         let go: Vec<_> = (0..connections).map(|_| Notify::new()).collect();
@@ -164,6 +158,7 @@ impl Together {
             started: Vec::with_capacity(connections),
             there: vec![None; connections],
             failed: vec![false; connections],
+            left: connections,
             fast: None,
             each: Duration::ZERO,
             spaced: false,
@@ -188,26 +183,21 @@ impl Together {
     /// The one at `place` has failed.
     fn fails(&self, place: usize) {
         let seen = &mut *self.seen.lock().unwrap();
-        seen.failed[place] = seen.there[place].is_none();
-        self.judge(seen);
+        if seen.there[place].is_none() {
+            seen.failed[place] = true;
+            seen.left -= 1;
+            seen.started.retain(|(started, _)| *started != place);
+            self.judge(seen);
+        }
     }
-    /// Those that are there may show how fast the path is.
+    /// Those that are there may show how fast the path is. The others wait meanwhile to note
+    /// when they are there, so more work here would make the path look slower.
     fn judge(&self, seen: &mut Seen) {
-        if seen.fast.is_some() {
+        if seen.fast.is_some() || seen.started.len() < seen.left {
             return;
         }
-        let started = seen
-            .started
-            .iter()
-            .filter(|(place, _)| !seen.failed[*place]);
-        let started: Vec<_> = started.copied().collect();
-        if started.len() < seen.left(self.go.len()) {
-            return;
-        }
-        let times: Vec<_> = started
-            .iter()
-            .map(|(place, _)| seen.there[*place])
-            .collect();
+        let started = seen.started.iter();
+        let times: Vec<_> = started.map(|(place, _)| seen.there[*place]).collect();
         let Some(each) = spread(&times) else {
             return;
         };
@@ -216,7 +206,7 @@ impl Together {
             self.go.iter().for_each(Notify::notify_one);
         }
         (seen.fast, seen.each) = (Some(fast), each);
-        let started: Vec<_> = started.iter().map(|(_, at)| Some(*at)).collect();
+        let started: Vec<_> = seen.started.iter().map(|(_, at)| Some(*at)).collect();
         let pace = spread(&started).unwrap_or_default();
         seen.spaced = each >= pace * 3 / 2;
         diagnostics::connections_ahead(times.len(), each, pace, self.round, fast);
@@ -407,15 +397,16 @@ impl Ahead {
         let together = self.state.lock().unwrap().together.clone()?;
         let seen = together.seen.lock().unwrap();
         let fast = seen.fast?;
-        if seen.left(together.go.len()) < FEW {
+        if seen.left < FEW {
             return None;
         }
         // On a slow path, the others wait for requests.
-        let at_once = seen.left(if fast {
-            together.go.len()
+        let at_once = if fast {
+            seen.left
         } else {
-            together.go_on.few
-        });
+            let few = seen.failed.iter().take(together.go_on.few);
+            few.filter(|failed| !**failed).count()
+        };
         let ready = seen.went_on.iter().map(|place| seen.ready[*place]);
         let ready = ready.chain(std::iter::repeat(None)).take(at_once);
         let all = spread(&ready.collect::<Vec<_>>());

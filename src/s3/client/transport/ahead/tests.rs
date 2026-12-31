@@ -877,7 +877,7 @@ async fn connections_that_fail_do_not_count() {
         assert_eq!(seen.fast, tells.then_some(true), "{failed} {first}");
         let each = EACH * 9 / 10..EACH * 11 / 10;
         assert_eq!(each.contains(&seen.each), tells, "{:?}", seen.each);
-        assert_eq!(seen.left(100), 100 - failed);
+        assert_eq!(seen.left, 100 - failed);
     }
 }
 
