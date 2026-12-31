@@ -24,6 +24,7 @@ IMAGE = ("docker.io/pgsty/silo@sha256:"
 # Files are kept in memory here, and are gone with the private network.
 DATA = "/run/storage"
 PR_SET_CHILD_SUBREAPER = 36
+CHILDREN = Path("/proc/thread-self/children")
 # What would send a command to another service, or through a proxy.
 ELSEWHERE = re.compile(r"AWS_|SYQ_S3_(ENDPOINT|REGION|PROFILE|ACCESS_KEY|SECRET|SESSION|HEADER|WRITE_HEADER)"
                        r"|SYQ_TEST_HEADERS$|.*_proxy$", re.IGNORECASE)
@@ -59,10 +60,18 @@ def create_bucket(binary, check):
     checks.create_fixture_bucket(60, check)
 
 
+def adopt_orphans():
+    """Make what a child leaves behind a child of this process, for end_children."""
+    if ctypes.CDLL(None).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0):
+        raise ToolError("cannot adopt the processes that the command leaves behind")
+    # The numbers in another PID namespace's /proc are those of other processes.
+    if os.readlink("/proc/self") != str(os.getpid()) or not CHILDREN.exists():
+        raise ToolError("cannot list child processes: /proc is of another PID namespace or lacks them")
+
+
 def end_children():
     """Kill all children, and theirs, which become children of this process."""
-    children = Path(f"/proc/self/task/{os.getpid()}/children")
-    while running := children.read_text().split():
+    while running := CHILDREN.read_text().split():
         for pid in running:
             os.kill(int(pid), signal.SIGKILL)
             os.waitpid(int(pid), 0)
@@ -80,7 +89,7 @@ def main():
     children = ForwardSignals()
     # Adopt what the command leaves behind, such as a benchmark's workers. If
     # this process is killed itself, at least the server and the command end.
-    ctypes.CDLL(None, use_errno=True).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
+    adopt_orphans()
     tied = ["setpriv", "--pdeathsig", "KILL"]
     process = subprocess.Popen(
         [*tied, program, "server", "--quiet", "--address", "127.0.0.1:9000", DATA],

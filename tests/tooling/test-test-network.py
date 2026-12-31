@@ -40,6 +40,16 @@ with socket.socket() as listener:
         parent = str(os.stat("/proc/self/ns/net").st_ino)
         subprocess.run(isolated([sys.executable, "-c", probe, parent]), check=True, timeout=15)
 
+    def test_arguments_and_environment_reach_the_command_unchanged(self):
+        probe = "import json, os, sys; print(json.dumps([sys.argv[1:], dict(os.environ)]))"
+        arguments = ["", "two words", "$1", "--rtt", "'"]
+        env = dict(os.environ, delay="mine", memory="mine", capabilities="mine")
+        # A plain shell adds a few variables of its own, such as PWD.
+        plain = ["sh", "-c", 'exec "$@"', "sh", sys.executable, "-c", probe, *arguments]
+        expected = json.loads(subprocess.check_output(plain, env=env))
+        result = json.loads(subprocess.check_output(isolated([sys.executable, "-c", probe, *arguments]), env=env))
+        self.assertEqual(result, expected)
+
     def test_setup_failure_does_not_run_the_command(self):
         with tempfile.TemporaryDirectory() as work:
             sentinel = Path(work, "ran")

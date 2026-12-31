@@ -42,8 +42,8 @@ def isolated(command, *, rtt=None, net_admin=False, memory=""):
     return [
         "unshare", "--map-current-user", "--keep-caps", "--net", "--mount",
         "--propagation", "private", "sh", "-ec", r"""
-            delay=$1 capabilities=$2 memory=$3
-            shift 3
+            # $1 is the delay and $2 where to put files in memory; both can be empty.
+            # Assigning them to names could change variables that COMMAND inherits.
             ip link set lo up
             test "$(ip -o link show up | wc -l)" = 1
             mount -t tmpfs -o nosuid,nodev,size=1M tmpfs /run
@@ -52,19 +52,21 @@ def isolated(command, *, rtt=None, net_admin=False, memory=""):
             mount --bind /run/hosts /etc/hosts
             mount --bind /run/nsswitch /etc/nsswitch.conf
             if [ -e /etc/resolv.conf ]; then mount --bind /dev/null /etc/resolv.conf; fi
-            if [ -n "$memory" ]; then
-                mkdir "$memory"
-                mount -t tmpfs -o nosuid,nodev,mode=700 tmpfs "$memory"
+            if [ -n "$2" ]; then
+                mkdir "$2"
+                mount -t tmpfs -o nosuid,nodev,mode=700 tmpfs "$2"
             fi
-            if [ -n "$delay" ]; then
+            if [ -n "$1" ]; then
                 # The usual queue of 1000 packets drops some of a fast copy's.
-                tc qdisc add dev lo root netem delay "$delay" limit 1000000
+                tc qdisc add dev lo root netem delay "$1" limit 1000000
                 # By default Linux reuses held ports early, but only on loopback.
                 echo 0 >/proc/sys/net/ipv4/tcp_tw_reuse
             fi
-            exec setpriv --no-new-privs --bounding-set="$capabilities" \
-                --inh-caps="$capabilities" --ambient-caps="$capabilities" "$@"
-        """, "test-network", delay, capabilities, memory, *command,
+            shift 2
+            exec "$@"
+        """, "test-network", delay, memory,
+        "setpriv", "--no-new-privs", f"--bounding-set={capabilities}",
+        f"--inh-caps={capabilities}", f"--ambient-caps={capabilities}", *command,
     ]
 
 
