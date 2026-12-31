@@ -96,11 +96,12 @@ pub(super) fn signing() -> Counts {
     Counts::on(&SIGNING)
 }
 
-/// Look after the copy that is about to begin, until this process ends.
+/// Look after the copy that is about to begin, until this process ends. If it is to be
+/// `quiet`, only diagnostics hear of a stall.
 pub(super) fn watch(quiet: bool) {
     static WATCHED: AtomicBool = AtomicBool::new(false);
-    let tells = !quiet || crate::output::debug();
-    if (tells || super::diagnostics::enabled()) && !WATCHED.swap(true, Relaxed) {
+    if !WATCHED.swap(true, Relaxed) {
+        let tells = !quiet || crate::output::debug();
         tokio::spawn(look(move |message| {
             if tells {
                 crate::output::diagnostic!("syq: {message}");
