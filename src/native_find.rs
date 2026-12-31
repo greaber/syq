@@ -811,7 +811,7 @@ impl<W: Sink> Walk<'_, W> {
         pending.reserve(entries.iter().map(Vec::len).sum());
         for found in entries.into_iter().flatten() {
             match found {
-                Ok((entry, below, selected)) => pending.push(Work::Entry(Pending {
+                Ok((entry, below, selected, _)) => pending.push(Work::Entry(Pending {
                     entry,
                     directory: below,
                     selected,
@@ -902,7 +902,7 @@ impl<W: Sink> Walk<'_, W> {
             let directory = (&*children.directory, &*children.path);
             let inspected = reading.entries(&file, directory, chunk, true, true);
             for (name, inspected) in chunk.iter().zip(inspected) {
-                let (entry, below, selected) = match inspected {
+                let (entry, below, selected, _) = match inspected {
                     Ok(inspected) => inspected,
                     Err((path, error)) => {
                         // The walk may reach its last match before this name.
