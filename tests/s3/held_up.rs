@@ -254,8 +254,11 @@ fn a_part_that_is_not_answered_goes_again() {
     assert_eq!(answers("CompleteMultipartUpload"), [400, 200], "{text}");
     assert_eq!(answers("UploadPart"), [200; PARTS + 1], "{text}");
     // The try without an answer is there as well. None of this is a stall.
-    let given_up = events(&text).filter(|event| event["error"] == "given_up");
-    assert_eq!(given_up.count(), 1, "{text}");
+    let silent =
+        |event: &serde_json::Value| event["operation"] == "UploadPart" && event["status"].is_null();
+    let silent: Vec<_> = events(&text).filter(silent).collect();
+    assert_eq!(silent.len(), 1, "{text}");
+    assert_eq!(silent[0]["error"], "given_up", "{text}");
     assert!(text.contains(r#""stalled_s":0.0"#), "{text}");
     // It does not count twice.
     let records = parsed_results(temp.path());

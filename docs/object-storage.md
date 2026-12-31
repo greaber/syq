@@ -130,16 +130,17 @@ that the service can't store or read doesn't stop the others by itself, however
 many parts it has.
 
 If requests keep failing for about 10 seconds and none succeeds meanwhile, syq
-says so on stderr, with how many it is trying again and the last error:
+says so on stderr, with how many it is trying again and the last error. It does
+the same if they wait for a [local port](tuning.md#s3-copies).
 
 ```text
 syq: no S3 request has succeeded for 10 s: 32 failed and are being tried again. Last error: a connection was refused
 ```
 
 It also tells you if large uploads have waited a minute for an answer. On a slow
-connection, they may still be on their way. You see each message once, and again
-only if the copy gets further and then stops once more, up to five times.
-`--quiet` turns these messages off.
+connection, they may still be on their way. After one of these messages, you see
+another only if the copy gets further and then stops once more, and no more than
+five in all. `--quiet` turns them off.
 
 A few requests can be much slower than the others, for example on a crowded
 network. At the end of a download, connections that have nothing left to do

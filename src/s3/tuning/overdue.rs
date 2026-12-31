@@ -202,10 +202,11 @@ struct Moved {
     /// When its first bytes moved, for how long it then waited for the file, and
     /// since when it has been.
     began: Option<Instant>,
-    /// When a connection last took any, whichever try it is for, and whether that waits for
-    /// the file now.
+    /// When a connection last took any, whichever try it is for.
     last: Option<Instant>,
-    starved: bool,
+    /// Whether the first and the second try have begun, and wait neither for the file nor
+    /// have an answer: then the service is to go on.
+    with_service: [bool; 2],
     /// While the service leaves it waiting for so long that it is worth telling.
     long_wait: Option<stall::Unanswered>,
     away: Duration,
@@ -256,7 +257,7 @@ impl Moving {
     fn note_wait(&self, now: Instant) {
         let moved = &mut *self.progress();
         let quiet = |last| now - last >= stall::UNANSWERED;
-        let waits = !moved.starved && moved.last.is_some_and(quiet);
+        let waits = moved.with_service.contains(&true) && moved.last.is_some_and(quiet);
         let before = moved.long_wait.take().filter(|_| waits);
         moved.long_wait = before.or_else(|| waits.then(stall::unanswered));
     }
@@ -730,6 +731,7 @@ impl Permit {
         let sent = budget.sends(false);
         let first = async {
             let result = send(attempt.report()).await;
+            attempt.over(0);
             budget.answers(sent, matches!(result, Ok(Ok(_))));
             result
         };
@@ -749,7 +751,9 @@ impl Permit {
             // The first one counts as the request.
             slot.unused = true;
             let sending = SECOND_TRY.scope((), send(attempt.report_second()));
-            slot.run(sending).await
+            let result = slot.run(sending).await;
+            attempt.over(1);
+            result
         });
         Some(tokio::select! {
             biased;
@@ -855,6 +859,12 @@ impl Attempt {
             ..self.report()
         }
     }
+    /// This one of its tries has an answer, or has failed.
+    fn over(&self, which: usize) {
+        if let Some(followed) = &self.0 {
+            followed.moving.progress().with_service[which] = false;
+        }
+    }
     fn is_part(&self) -> bool {
         self.0.as_ref().is_some_and(|followed| followed.moving.part)
     }
@@ -917,7 +927,12 @@ impl Report {
         };
         ByteStream::new(body.into_inner().map_preserve_contents(move |body| {
             let moving = moving.clone();
-            SdkBody::from_body_1_x(Reporting { body, moving, sent })
+            SdkBody::from_body_1_x(Reporting {
+                body,
+                moving,
+                sent,
+                begun: false,
+            })
         }))
     }
 }
@@ -927,11 +942,17 @@ struct Reporting {
     /// The first try, if this is the second one, which has `sent` so much.
     moving: Arc<Moving>,
     sent: Option<u64>,
+    /// The SDK keeps other copies of a body, which it does not send.
+    begun: bool,
 }
 impl Drop for Reporting {
     fn drop(&mut self) {
-        // The other try does not wait for this one's file.
-        self.moving.progress().starved = false;
+        let mut progress = self.moving.progress();
+        // A try that has sent all still waits for its answer.
+        let all = self.sent.unwrap_or(progress.bytes) >= self.moving.size;
+        if self.begun && !all {
+            progress.with_service[usize::from(self.sent.is_some())] = false;
+        }
     }
 }
 impl http_body::Body for Reporting {
@@ -941,7 +962,10 @@ impl http_body::Body for Reporting {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        let Self { body, moving, sent } = &mut *self;
+        self.begun = true;
+        let Self {
+            body, moving, sent, ..
+        } = &mut *self;
         let mut progress = moving.progress();
         let ends = |why| Poll::Ready(Some(Err(stall::GivenUp(why).into())));
         // The service must not get two whole files, nor one that will be sent again.
@@ -957,7 +981,7 @@ impl http_body::Body for Reporting {
             Poll::Ready(Some(Ok(piece))) => piece.data_ref().map_or(0, bytes::Bytes::len),
             _ => 0,
         };
-        progress.starved = frame.is_pending();
+        progress.with_service[usize::from(sent.is_some())] = !frame.is_pending();
         if taken > 0 {
             progress.last = Some(Instant::now());
             if !moving.failed {

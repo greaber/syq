@@ -1365,3 +1365,44 @@ async fn both_tries_of_a_part_are_told_as_one() {
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
+
+/// Each of two tries can wait for its file, which says nothing about the other.
+#[tokio::test(start_paused = true)]
+async fn a_try_that_waits_for_its_file_does_not_hide_the_other() {
+    let said = stall::tests::Said::listen();
+    let copy = Fixture::new(4, 100 * 8 * MIB);
+    let permit = copy.budget.acquire().await;
+    let start = |attempt: &Attempt, first, second| {
+        attempt.0.as_ref().unwrap().moving.progress().second_try = true;
+        let first = pieces(attempt.report(), first);
+        (first, pieces(attempt.report_second(), second))
+    };
+    // The service has all of the first one. The second one ends before its file gave any.
+    let attempt = permit.attempt(8 * MIB, true);
+    let (mut first, mut second) = start(&attempt, true, false);
+    while takes(&mut first) {}
+    drop(first);
+    assert!(!takes(&mut second));
+    said.until(65).await;
+    said.once();
+    drop((attempt, second));
+
+    // Here, the first one waits for its file, and the second one is cut off.
+    stall::progress();
+    let attempt = permit.attempt(8 * MIB, true);
+    let (mut first, mut second) = start(&attempt, false, true);
+    assert!(!takes(&mut first) && takes(&mut second));
+    drop(second);
+    said.until(200).await;
+    assert_eq!(said.all().len(), 1);
+    drop((attempt, first));
+
+    // The first one was refused after it had sent all.
+    let attempt = permit.attempt(8 * MIB, true);
+    let (mut first, mut second) = start(&attempt, true, false);
+    while takes(&mut first) {}
+    attempt.over(0);
+    assert!(!takes(&mut second));
+    said.until(300).await;
+    assert_eq!(said.all().len(), 1);
+}

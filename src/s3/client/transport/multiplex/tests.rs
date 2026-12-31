@@ -1731,6 +1731,32 @@ async fn requests_beyond_all_streams_do_not_wait_for_a_port() {
     }
 }
 
+/// Whoever wants to know why such a request took so long hears of it also if it fails.
+#[tokio::test]
+async fn a_request_that_fails_for_want_of_a_stream_has_waited_for_a_port() {
+    let one = ports::Ports::with_room(1);
+    let peer = Peer::serve(4, Duration::ZERO, one).await;
+    peer.bodies.add_permits(1);
+    let first = ByteStream::new(peer.start_sharing().await.into_body());
+    first.collect().await.unwrap();
+    // No answer ends from now on, so the first four keep the streams.
+    let requests = (0..60).map(|_| async {
+        let mut request = HttpRequest::empty();
+        request.set_uri(peer.url.as_str()).unwrap();
+        let waited = ports::Waited::default();
+        request.add_extension(waited.clone());
+        let answer = whole_object(4096, async { peer.connector().call(request).await });
+        let answer = tokio::time::timeout(Duration::from_secs(3), answer).await;
+        (answer, waited.0.load(Relaxed))
+    });
+    let all = futures_util::future::join_all(requests).await;
+    let failed = all
+        .iter()
+        .filter(|(answer, _)| matches!(answer, Ok(Err(_))));
+    let waited: Vec<_> = failed.map(|(_, waited)| *waited).collect();
+    assert!(!waited.is_empty() && !waited.contains(&false), "{all:?}");
+}
+
 /// Without a port for the first HTTP/2 connection, a batch of small objects goes on with the
 /// HTTP/1.1 connections that there are.
 #[tokio::test]

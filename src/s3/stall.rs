@@ -5,7 +5,7 @@
 //!
 //! - Each request that failed counts while it waits to be sent again, and then until its
 //!   answer begins to arrive. What syq does in between, such as to keep to a bandwidth
-//!   limit, or to get a signature or a local port, is no stall. If there has been one all the time for
+//!   limit or to get a signature, is no stall. A wait for a local port is one. If there has been one all the time for
 //!   [`FAILING`], and no request succeeded and no data came, the copy stands still. The
 //!   first four backoffs of a request take three seconds at most, so a hiccup is over by
 //!   then.
@@ -66,8 +66,9 @@ pub(super) fn failed(failure: Failure) {
 pub(super) fn any_failed() -> bool {
     ANY_FAILED.load(Relaxed)
 }
-/// For how long in all requests kept failing, and none succeeded. If uploads have no answer,
-/// it may also be that a slow connection still sends them, so that is not in it.
+/// For how long in all requests kept failing or had no local port, and none succeeded. If
+/// uploads have no answer, it may also be that a slow connection still sends them, so that is
+/// not in it.
 pub(super) fn stalled() -> Duration {
     Duration::from_millis(STALLED_MS.load(Relaxed))
 }
@@ -100,8 +101,7 @@ pub(super) type Unanswered = Counts;
 pub(super) fn unanswered() -> Unanswered {
     Counts::on(&UPLOADS)
 }
-/// A request that waits for a local port. The transport has told the user, and lets the
-/// request fail if there is none for too long.
+/// A request that waits for a local port. It fails if there is none for too long.
 pub(super) fn waits_for_port() -> Counts {
     Counts::on(&PORTS)
 }
@@ -134,20 +134,30 @@ async fn look(tell: impl Fn(String)) {
     loop {
         tokio::time::sleep(OFTEN).await;
         let progress = PROGRESS.swap(false, Relaxed);
-        let (mut again, uploads) = (AGAIN.load(Relaxed), UPLOADS.load(Relaxed));
-        if PORTS.load(Relaxed) > 0 {
-            again = 0;
-        }
-        if let Some(message) = look.at(Instant::now(), progress, again, uploads) {
-            super::diagnostics::stall(again, uploads);
+        let waiting = Waiting {
+            again: AGAIN.load(Relaxed),
+            ports: PORTS.load(Relaxed),
+            uploads: UPLOADS.load(Relaxed),
+        };
+        if let Some(message) = look.at(Instant::now(), progress, waiting) {
+            super::diagnostics::stall(waiting);
             tell(message);
         }
     }
 }
 
+/// How many requests are sent again, how many wait for a local port, and how many uploads
+/// have no answer.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Waiting {
+    pub again: usize,
+    pub ports: usize,
+    pub uploads: usize,
+}
 struct Look {
     last: Instant,
-    /// When the copy last made progress, and since when requests have been failing.
+    /// When the copy last made progress, and since when requests have been failing or had
+    /// no port.
     progress: Instant,
     failing: Instant,
     /// Until when [`STALLED_MS`] has the time.
@@ -167,9 +177,13 @@ impl Look {
             notices: 0,
         }
     }
-    /// What to say now, if anything. So many requests are sent `again`, and so many
-    /// `uploads` have no answer.
-    fn at(&mut self, now: Instant, progress: bool, again: usize, uploads: usize) -> Option<String> {
+    /// What to say now, if anything.
+    fn at(&mut self, now: Instant, progress: bool, waiting: Waiting) -> Option<String> {
+        let Waiting {
+            again,
+            ports,
+            uploads,
+        } = waiting;
         let since = now - std::mem::replace(&mut self.last, now);
         if progress {
             self.told = false;
@@ -177,7 +191,7 @@ impl Look {
         if progress || since > PAUSED {
             (self.progress, self.failing) = (now, now);
         }
-        if again == 0 {
+        if again + ports == 0 {
             self.failing = now;
         }
         let (failing, silent) = (now - self.failing, now - self.progress);
@@ -188,9 +202,16 @@ impl Look {
             let last = LAST.lock().unwrap();
             let why = last.as_ref().map(|last| format!(". Last error: {last}"));
             let why = why.unwrap_or_default();
-            let are = if again == 1 { "is" } else { "are" };
-            let seconds = failing.as_secs();
-            format!("no S3 request has succeeded for {seconds} s: {again} failed and {are} being tried again{why}")
+            let what = match (again, ports) {
+                (0, 1) => "1 waits for a local port".into(),
+                (0, _) => format!("{ports} wait for a local port"),
+                (1, _) => format!("1 failed and is being tried again{why}"),
+                _ => format!("{again} failed and are being tried again{why}"),
+            };
+            format!(
+                "no S3 request has succeeded for {} s: {what}",
+                failing.as_secs()
+            )
         } else if uploads > 0 && silent >= UNANSWERED {
             let (seconds, s) = (silent.as_secs(), if uploads == 1 { "" } else { "s" });
             format!("still waiting for the service to answer {uploads} upload{s} after {seconds} s")

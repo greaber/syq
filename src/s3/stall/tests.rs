@@ -299,21 +299,42 @@ async fn requests_that_wait_for_signatures_do_not_hide_others_that_fail() {
     assert!(message.contains(": 1 failed and is being"), "{message}");
 }
 
-/// The transport says that by itself. If it waits in vain, requests fail.
+/// The transport says that there is none, but not that nothing gets through at all.
 #[tokio::test(start_paused = true)]
-async fn a_wait_for_a_local_port_is_told_only_once() {
+async fn a_copy_that_only_waits_for_local_ports_stands_still() {
     let said = Said::listen();
-    failed(Failure::new(
-        None,
-        &io::Error::from(io::ErrorKind::AddrNotAvailable),
-    ));
-    let (_again, waits) = (again(), waits_for_port());
-    said.until(90).await;
-    assert_eq!(said.all(), []);
-    drop(waits);
-    said.until(102).await;
-    let (_, message) = said.once();
-    let end = "Last error: no local port was free for another connection";
+    let ports: Vec<_> = (0..12).map(|_| waits_for_port()).collect();
+    said.until(60).await;
+    let (at, message) = said.once();
+    assert!((9..=12).contains(&at), "{at}");
+    assert_eq!(
+        message,
+        "no S3 request has succeeded for 10 s: 12 wait for a local port"
+    );
+    assert!((58..=61).contains(&stalled().as_secs()), "{:?}", stalled());
+    // Others go on.
+    progress();
+    drop(ports);
+    let _one = waits_for_port();
+    said.until(75).await;
+    let message = &said.all()[1].1;
+    assert!(
+        message.ends_with("10 s: 1 waits for a local port"),
+        "{message}"
+    );
+}
+
+/// One service can refuse requests while there is no port for the other.
+#[tokio::test(start_paused = true)]
+async fn a_wait_for_a_local_port_does_not_hide_requests_that_fail() {
+    let copy = Copy::new(|_, _| Reply::Status(503));
+    let _waits = waits_for_port();
+    tokio::select! {
+        _ = copy.head() => panic!("it still has retries"),
+        () = copy.said.until(15) => {}
+    }
+    let (_, message) = copy.said.once();
+    let end = "1 failed and is being tried again. Last error: the service refuses requests for now (HTTP 503)";
     assert!(message.ends_with(end), "{message}");
 }
 
@@ -373,13 +394,21 @@ async fn requests_that_fail_while_others_succeed_are_no_stall() {
     assert_eq!(copy.said.all(), []);
 }
 
+fn waiting(again: usize, uploads: usize) -> Waiting {
+    Waiting {
+        again,
+        uploads,
+        ..Default::default()
+    }
+}
+
 #[test]
 fn a_pause_of_the_process_starts_the_time_again() {
     let mut now = Instant::now();
     let mut look = Look::new(now);
     let mut after = |seconds, again, uploads| {
         now += Duration::from_secs(seconds);
-        look.at(now, false, again, uploads)
+        look.at(now, false, waiting(again, uploads))
     };
     assert_eq!(after(1, 1, 0), None);
     assert_eq!(after(11, 1, 1), None);
@@ -401,7 +430,7 @@ fn each_moment_of_a_stall_counts_once() {
     let mut looks = |seconds: u64, progress, again, uploads| {
         for _ in 0..seconds {
             now += Duration::from_secs(1);
-            look.at(now, progress, again, uploads);
+            look.at(now, progress, waiting(again, uploads));
         }
     };
     looks(30, false, 0, 1);
@@ -428,7 +457,7 @@ fn a_copy_says_so_only_so_often() {
     let mut said = Vec::new();
     for second in 0..600 {
         now += Duration::from_secs(1);
-        said.extend(look.at(now, second % 40 == 0, 1, 0));
+        said.extend(look.at(now, second % 40 == 0, waiting(1, 0)));
     }
     let last: Vec<_> = said.iter().map(|m| m.ends_with(" again")).collect();
     assert_eq!(last.len(), MOST_NOTICES as usize, "{said:?}");

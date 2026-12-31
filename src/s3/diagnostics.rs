@@ -202,7 +202,8 @@ impl Attempt {
     /// It is over, with this `error` unless it succeeded. The body of an object is still to
     /// come then. Other answers are there, and some that began well end with an error.
     pub(super) fn ends(&self, error: Option<&(dyn std::error::Error + 'static)>) {
-        self.record(error.map(|error| super::stall::Failure::new(None, error)));
+        let status = self.answer.get().map(|(status, _)| *status);
+        self.record(error.map(|error| super::stall::Failure::new(status, error)));
     }
     fn record(&self, failure: Option<super::stall::Failure>) {
         if self.ended.swap(true, Relaxed) {
@@ -363,15 +364,15 @@ pub(super) fn no_data(failure: super::stall::Failure) {
     }
 }
 /// The user was told that the copy stands still, or would have been without `--quiet`.
-/// So many requests are being sent `again`, and so many `uploads` have no answer.
-pub(super) fn stall(again: usize, uploads: usize) {
+pub(super) fn stall(waiting: super::stall::Waiting) {
     if let Some(trace) = trace() {
         trace.record(
             json!({
                 "phase": "stall",
                 "at_s": trace.start.elapsed().as_secs_f64(),
-                "again": again,
-                "uploads": uploads,
+                "again": waiting.again,
+                "ports": waiting.ports,
+                "uploads": waiting.uploads,
             }),
             false,
         );
@@ -638,7 +639,7 @@ mod event_tests {
             [
                 [json!(503), none.clone(), none.clone()],
                 [json!(400), none.clone(), none.clone()],
-                [json!(200), json!("other"), none.clone()],
+                [json!(200), json!("service_error"), none.clone()],
                 [json!(404), none.clone(), none.clone()],
                 [json!(200), none.clone(), none.clone()],
                 [none.clone(), json!("timeout"), none.clone()],
