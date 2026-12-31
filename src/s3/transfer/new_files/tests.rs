@@ -294,7 +294,9 @@ async fn files_that_cannot_be_linked_go_on_like_any_others() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn any_number_of_waiting_downloads_can_be_dropped() {
     let copy = Copy::new(&[]);
-    for gave_up in [false, true] {
+    // Those that go on first are dropped first, or last, when all others in
+    // the queue are gone already.
+    for (gave_up, last_first) in [(false, false), (false, true), (true, false), (true, true)] {
         if gave_up {
             apart::give_up_for_test();
         }
@@ -304,6 +306,9 @@ async fn any_number_of_waiting_downloads_can_be_dropped() {
             let _ = futures_util::poll!(join);
         }
         assert!(copy.waiting() > 19_000);
+        if last_first {
+            waiting.reverse();
+        }
         let small = std::thread::Builder::new().stack_size(256 << 10);
         std::thread::scope(|scope| {
             small.spawn_scoped(scope, || drop(waiting)).unwrap();

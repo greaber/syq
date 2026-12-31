@@ -54,14 +54,17 @@ the same machine, it can reach 256 workers within a second or two.
 
 On a network mount, changes to one directory happen one after another. On
 Linux, a download from object storage therefore fills several directories at
-a time, and so does a copy within one machine when it writes small files
-there, unless it writes them in place. On NFS and FUSE mounts such as SSHFS,
-both put the temporary files of many new small files for the same directory
-in hidden directories of their own there, and remove those again. That is
-often much faster. If files arrive too slowly that way, for example because
-the server has too much to do, syq does it less, or not at all for a while.
-Thousands of files in a single directory still take much longer than the
-same files in several, and more workers help little.
+a time, unless you use `--copy-if`. So does a copy within one machine when
+it writes small files there, unless it writes them in place. On NFS and FUSE
+mounts such as SSHFS, both put the temporary files of many new small files
+for the same directory in hidden directories of their own there, and remove
+those again. That is often much faster. If files arrive too slowly that way,
+for example because the server has too much to do, syq does it less, or not
+at all for a while. Thousands of files in a single directory still take much
+longer than the same files in several, and more workers help little.
+
+Unless you use `--copy-if`, a download puts at most 64 small files at a time
+on a network mount. A higher `s3-objects` does not raise that.
 
 To limit workers while keeping automatic adjustments for
 [low memory](resource-limits.md#when-resources-are-scarce) and slow
