@@ -129,6 +129,20 @@ time grows with the number of retries. In an upload or a download, one object
 that the service can't store or read doesn't stop the others by itself, however
 many parts it has.
 
+If a copy makes no progress for about 10 seconds while failed requests wait to
+be tried again, syq says so on stderr, with the number of those requests and the
+last error:
+
+```text
+syq: no progress for 10 s: 32 requests failed and are being tried again. Last error: this machine has no free network port for another connection
+```
+
+It waits a minute if a copy inside the service is still running, since that can
+take long without a sign. It also tells you when uploads have had no answer for a
+minute and nothing more of them reaches the service. You see each message once,
+and again only if the copy gets further and then stops once more, up to five
+times. `--quiet` turns these messages off.
+
 A few requests can be much slower than the others, for example on a crowded
 network. At the end of a download, connections that have nothing left to do
 fetch part of what the slowest requests still lack. Before that, syq only

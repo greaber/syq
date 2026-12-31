@@ -341,14 +341,25 @@ impl Intercept for Headers {
     fn name(&self) -> &'static str {
         "SyqS3Headers"
     }
+    fn read_before_attempt(
+        &self,
+        context: &BeforeTransmitInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        cfg: &mut ConfigBag,
+    ) -> std::result::Result<(), BoxError> {
+        if let Some(attempt) = super::diagnostics::request(context.request()) {
+            cfg.interceptor_state().store_put(attempt);
+        }
+        Ok(())
+    }
     fn modify_before_transmit(
         &self,
         context: &mut BeforeTransmitInterceptorContextMut<'_>,
         _: &RuntimeComponents,
         cfg: &mut ConfigBag,
     ) -> std::result::Result<(), BoxError> {
-        if let Some(attempt) = super::diagnostics::request(context.request_mut()) {
-            cfg.interceptor_state().store_put(attempt);
+        if let Some(attempt) = cfg.load::<super::diagnostics::Attempt>() {
+            attempt.sends(context.request_mut());
         }
         Ok(())
     }
@@ -359,7 +370,20 @@ impl Intercept for Headers {
         cfg: &mut ConfigBag,
     ) -> std::result::Result<(), BoxError> {
         if let Some(attempt) = cfg.load::<super::diagnostics::Attempt>() {
-            super::diagnostics::response(attempt, context.response().status().as_u16());
+            attempt.answered(context.response().status().as_u16());
+        }
+        Ok(())
+    }
+    fn read_after_attempt(
+        &self,
+        context: &FinalizerInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        cfg: &mut ConfigBag,
+    ) -> std::result::Result<(), BoxError> {
+        if let Some(attempt) = cfg.load::<super::diagnostics::Attempt>() {
+            if let Some(Err(error)) = context.output_or_error() {
+                attempt.failed(error);
+            }
         }
         Ok(())
     }
@@ -840,6 +864,7 @@ async fn connect_with(
             options.provider_rate,
         ),
     };
+    let stall = uploads.stall.clone();
     let transport = super::cancel::client(transport, uploads);
     let transport = match authorization {
         Some(authorization) => super::authorization::http_client(transport, authorization),
@@ -869,6 +894,9 @@ async fn connect_with(
         .interceptor(ControlLatency::new(control));
     if let Some(outage) = outage {
         config = config.interceptor(ObserveOutage(outage));
+    }
+    if let Some(stall) = stall {
+        config = config.interceptor(super::stall::Observe(stall));
     }
     if let Some(endpoint) = endpoint {
         config = config.endpoint_url(endpoint).force_path_style(true);

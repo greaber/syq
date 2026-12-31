@@ -700,7 +700,10 @@ impl Engine {
                 .or_else(|| std::env::var("AWS_ENDPOINT_URL").ok());
         }
         let control = Arc::<super::tuning::ControlSamples>::default();
-        let uploads = Arc::new(super::cancel::Cancellation::default());
+        let uploads = Arc::new(super::cancel::Cancellation::of_copy(
+            args.quiet,
+            options.retries,
+        ));
         let authorization = super::authorization::connect(&args, &options).await?;
         let outage = Arc::new(super::outage::Outage::new(options.retries));
         let (client, note, discovered_region) = client::connect_authorized(

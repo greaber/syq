@@ -79,6 +79,8 @@ fn grace(under_way: bool) -> Option<Duration> {
 pub(in crate::s3) struct Cancellation {
     state: Mutex<State>,
     changed: Arc<Notify>,
+    /// Looks after the same requests, if anyone wants to know when they get nowhere.
+    pub(in crate::s3) stall: Option<Arc<super::stall::Watch>>,
 }
 
 fn interrupted() -> io::Error {
@@ -106,6 +108,15 @@ fn stalled(limit: Duration) -> io::Error {
 }
 
 impl Cancellation {
+    /// For the requests of a copy, which are sent again up to `retries` times. It says
+    /// so when it gets nowhere, unless it is to be `quiet`.
+    pub fn of_copy(quiet: bool, retries: u32) -> Self {
+        Self {
+            stall: super::stall::Watch::start(quiet, retries),
+            ..Self::default()
+        }
+    }
+
     pub fn cancel(&self) {
         self.state
             .lock()
