@@ -1825,8 +1825,8 @@ pub(super) struct ListOptions<'a> {
     /// The listing then returns only the others.
     ///
     /// A directory's marker comes before anything in the directory. So this gets
-    /// nothing from a store whose listings are divided otherwise than by
-    /// directory. Once a page is out of order, it only gets more markers.
+    /// nothing from a directory bucket, which lists in any order. Once a page is out
+    /// of order, it only gets more markers.
     pub each: Option<&'a mut Each<'a>>,
     /// The request limit that all pages but the first count against, as copies
     /// can run beside them.
@@ -2801,6 +2801,45 @@ mod tests {
             ),
             Some(Exclusion::File)
         );
+    }
+
+    /// A listing in parts can start over after more objects than a page shows. It shows
+    /// them all again, and none is given twice.
+    #[test]
+    fn a_listing_in_parts_that_starts_over_gives_nothing_twice() {
+        use super::{super::listing::engine::Entry, Given};
+        let mut got = Vec::new();
+        let mut each = |entry: &Entry| {
+            got.push(entry.key.clone());
+            Ok(())
+        };
+        let mut given = Given {
+            each: Some(&mut each),
+            any: false,
+            failed: false,
+            kept: false,
+            keys: Vec::new(),
+            before: Vec::new(),
+            direct: 0,
+            forgotten: false,
+            divides: true,
+        };
+        let keys: Vec<_> = (0..1500).map(|key| format!("p/{key:04}")).collect();
+        for listed in [&keys[..1200], &keys[..1300], &keys[..]] {
+            for key in listed {
+                let entry = Entry {
+                    key: key.clone(),
+                    size: 1,
+                    last_modified: None,
+                    etag: None,
+                    storage_class: None,
+                };
+                assert!(given.offer(entry, "p/", true).unwrap().is_none());
+            }
+            assert!(!given.forgotten);
+            given.start_over();
+        }
+        assert!(got == keys);
     }
 
     /// Whoever gets a file early has got every marker that was listed by then. So

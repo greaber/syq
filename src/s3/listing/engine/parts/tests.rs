@@ -17,7 +17,8 @@ struct Memory {
     peak: Cell<usize>,
     /// Milliseconds a page of keys takes; a page of children takes one.
     key_delay: Cell<u64>,
-    /// Unless this is 0, pages take from one to thirty instead, at random.
+    /// Unless this is 0, pages take from one to thirty instead, at random, and some
+    /// have no keys.
     random: Cell<u64>,
     /// Whether the store is taken to list in byte order (`Store::divides`).
     divides: Cell<bool>,
@@ -93,6 +94,7 @@ impl Store for Memory {
         let mut cursor = match token {
             Some(token) => {
                 let position = token
+                    .trim_start_matches('e')
                     .strip_prefix(&marker)
                     .expect("token must stay with its original query");
                 match position.split_at(1) {
@@ -103,6 +105,13 @@ impl Store for Memory {
             None => Bound::Included(prefix.to_owned()),
         };
         let mut page = Page::default();
+        if !delimiter && random(&self.random).is_some_and(|random| random % 3 == 0) {
+            // A service can answer without keys although more follow. The next page
+            // starts at the same place, but has another token.
+            let start = format!("{marker}+{prefix}");
+            page.next = Some(format!("e{}", token.unwrap_or(&start)));
+            return Ok(page);
+        }
         loop {
             let Some(key) = self.keys.range((cursor.clone(), Bound::Unbounded)).next() else {
                 break;
@@ -1561,19 +1570,37 @@ async fn markers_come_before_what_is_in_their_directories() {
             if number(4) > 0 {
                 keys.push(directory.clone());
             }
+            // Before what is in other directories, and after it.
             let files = [0, 3, 300, 2500][number(4) as usize];
-            keys.extend((0..files).map(|file| format!("{directory}{file:04}")));
+            keys.extend((0..files).map(|file| {
+                let last = if file % 3 == 0 { "z" } else { "" };
+                format!("{directory}{last}{file:04}")
+            }));
         }
         let store = Memory::new(keys);
         store.random.set(number(u64::MAX - 1) + 1);
         let mut reported = BTreeSet::new();
         let concurrency = 2 + number(60) as usize;
-        engine::enumerate_prefix(&store, "d/", concurrency, None, |entry| {
+        // Leave some directories out, or none.
+        let ignored = ["a", "bb", "none"][number(3) as usize];
+        let left_out = |key: &str, _: bool| {
+            let mut names = key.split_inclusive('/').scan(0, |end, name| {
+                *end += name.len();
+                Some((*end, name))
+            });
+            let at = names.find(|(_, name)| name.starts_with(ignored) && name.ends_with('/'));
+            at.map(|(end, _)| end)
+        };
+        let prune = engine::Prune {
+            subtree: &left_out,
+            probes: 4.into(),
+        };
+        engine::enumerate_prefix(&store, "d/", concurrency, Some(&prune), |entry| {
             for (slash, _) in entry.key.match_indices('/') {
                 let marker = &entry.key[..=slash];
                 let early = store.keys.contains(marker) && !reported.contains(marker);
                 assert!(
-                    !early || marker == entry.key,
+                    !early || marker == entry.key || left_out(marker, true).is_some(),
                     "{} before {marker}, seed {seed}",
                     entry.key
                 );
@@ -1583,7 +1610,13 @@ async fn markers_come_before_what_is_in_their_directories() {
         })
         .await
         .unwrap();
-        assert!(reported == store.keys, "seed {seed}");
+        let wanted = |key: &&String| left_out(key, false).is_none();
+        let missing = store
+            .keys
+            .iter()
+            .filter(wanted)
+            .find(|key| !reported.contains(*key));
+        assert_eq!(missing, None, "seed {seed}");
         divided += usize::from(store.listings().0.len() > 1);
     }
     assert!(divided > 30, "{divided} listings in parts");

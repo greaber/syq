@@ -17,14 +17,11 @@
 //! A prefix is first listed without a delimiter. When the first page leaves
 //! more to list and shows directories that are not tiny, the page is held and
 //! the first page of the delimiter listing is asked for. If that page says
-//! that the listing ends there and passes every check, the directories are
-//! listed instead. Otherwise the listing goes on from the held page, having
-//! cost one request. A prefix with a single directory may be followed down a
-//! few levels while the page stays held. Only a few pages are held at once.
-//!
-//! What is on a held page is reported right away, so that a copy can begin with
-//! it. Listing the directories returns it again, and then it is left out. Only
-//! where directories are left out is it reported afterwards.
+//! that the listing ends there and passes every check, the held page is
+//! dropped and the directories are listed instead. Otherwise the held page is
+//! reported and the listing goes on from it, having cost one request. A
+//! prefix with a single directory may be followed down a few levels while the
+//! page stays held. Only a few pages are held at once.
 //!
 //! When there are more directories than listings worth starting, neighboring
 //! directories are listed together under the start of their names that they
@@ -126,8 +123,6 @@ struct Split {
     descended: usize,
     /// Objects directly in the levels the listing followed down from.
     direct: Vec<Entry>,
-    /// Whether what is on the page is reported.
-    reported: bool,
 }
 
 enum Task {
@@ -820,8 +815,6 @@ struct Lister<'a, F> {
     /// reported, if the caller asks about any that seem empty. The listing of
     /// one can come from a server that does not know of it yet.
     awaited: Option<HashSet<String>>,
-    /// Keys reported from held pages that the listings of a split return again.
-    again: HashSet<String>,
     pruned: Vec<String>,
     pending: VecDeque<Task>,
     splits: usize,
@@ -848,7 +841,6 @@ impl<'a, F: FnMut(Entry) -> Result<()>> Lister<'a, F> {
             held: 0,
             unproven: 0,
             awaited: None,
-            again: HashSet::new(),
             pruned: Vec::new(),
             pending: VecDeque::new(),
             splits: 0,
@@ -857,20 +849,12 @@ impl<'a, F: FnMut(Entry) -> Result<()>> Lister<'a, F> {
         }
     }
 
-    /// The directories that hold `key` are not empty.
-    fn shows(&mut self, key: &str) {
-        if let Some(awaited) = self.awaited.as_mut().filter(|names| !names.is_empty()) {
-            for (slash, _) in key.match_indices('/') {
-                awaited.remove(&key[..=slash]);
-            }
-        }
-    }
-
     fn report(&mut self, entries: Vec<Entry>) -> Result<()> {
         for entry in entries {
-            self.shows(&entry.key);
-            if !self.again.is_empty() && self.again.remove(&entry.key) {
-                continue;
+            if let Some(awaited) = self.awaited.as_mut().filter(|names| !names.is_empty()) {
+                for (slash, _) in entry.key.match_indices('/') {
+                    awaited.remove(&entry.key[..=slash]);
+                }
             }
             if self
                 .pattern
@@ -979,14 +963,6 @@ impl<'a, F: FnMut(Entry) -> Result<()>> Lister<'a, F> {
         Ok(())
     }
 
-    /// Go on with the listing of a held page.
-    fn go_on(&mut self, mut split: Split) -> Result<()> {
-        if split.reported {
-            split.page.entries.clear();
-        }
-        self.stream(split.node, split.page)
-    }
-
     /// The first page of a directory's listing, which goes on: ask for its
     /// directories if the page shows some that are not tiny.
     fn hold(&mut self, node: Node, page: Page, requests: usize, busy: bool) -> Result<()> {
@@ -995,17 +971,12 @@ impl<'a, F: FnMut(Entry) -> Result<()>> Lister<'a, F> {
         {
             return self.stream(node, page);
         }
-        let reported = self.prune.is_none();
-        if reported {
-            self.report(page.entries.clone())?;
-        }
         self.hold_page(Split {
             level: node.prefix.clone(),
             node,
             page,
             descended: 0,
             direct: Vec::new(),
-            reported,
         });
         Ok(())
     }
@@ -1052,16 +1023,13 @@ impl<'a, F: FnMut(Entry) -> Result<()>> Lister<'a, F> {
         self.held -= 1;
         let Some(delimited) = page.filter(|page| agrees(&split.level, &split.page.entries, page))
         else {
-            return self.go_on(split);
+            return self.stream(split.node, split.page);
         };
         let mut names = delimited.prefixes;
         names.sort_unstable();
         names.dedup();
         if let Some(awaited) = &mut self.awaited {
             awaited.extend(names.iter().cloned());
-            if split.reported {
-                split.page.entries.iter().for_each(|e| self.shows(&e.key));
-            }
         }
         let pruned: Vec<bool> = names.iter().map(|child| self.pruned(child)).collect();
         let kept: Vec<String> = names
@@ -1087,13 +1055,13 @@ impl<'a, F: FnMut(Entry) -> Result<()>> Lister<'a, F> {
                 self.hold_page(split);
                 return Ok(());
             }
-            return self.go_on(split);
+            return self.stream(split.node, split.page);
         }
         let expected = estimate(&split.level, &split.page.entries, kept.len(), |child| {
             !self.pruned(child)
         });
         if !any_pruned && (kept.len() < 2 || expected < SPLIT_PAGES * PAGE) {
-            return self.go_on(split);
+            return self.stream(split.node, split.page);
         }
         let (target, most) = listings_for(expected, self.listings);
         // Directories left out are not counted and may hold many more keys,
@@ -1109,13 +1077,9 @@ impl<'a, F: FnMut(Entry) -> Result<()>> Lister<'a, F> {
             (kept.len() <= most).then(|| each(kept))
         };
         let Some(groups) = groups.filter(|groups| self.may_start(requests, groups.len())) else {
-            return self.go_on(split);
+            return self.stream(split.node, split.page);
         };
         self.keys -= split.page.entries.len();
-        if split.reported {
-            let keys = split.page.entries.into_iter().map(|entry| entry.key);
-            self.again.extend(keys);
-        }
         let mut direct = split.direct;
         direct.extend(delimited.entries);
         self.keys += direct.len();
