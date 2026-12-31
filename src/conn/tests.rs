@@ -5652,10 +5652,7 @@ fn a_blocked_data_port_is_remembered_until_an_address_answers() {
     let spec = RemoteSpec::new(None, "example".into(), None, vec!["ssh".into()]);
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = server.local_addr().unwrap().port();
-    let look_up = || {
-        let addresses = ["127.0.0.1"].into_iter();
-        data_port::DataPort::look_up_in(cache.path(), "example", None, (1, 2), addresses)
-    };
+    let look_up = || Memory::for_test(cache.path(), "example");
     let usual_wait = std::time::Duration::from_secs(1);
     let finish = |answers: bool| {
         let candidate = TcpCandidate {
@@ -5683,7 +5680,7 @@ fn a_blocked_data_port_is_remembered_until_an_address_answers() {
             congestion_control: None,
             remote_congestion_control: None,
             probe: std::thread::spawn(move || Ok(probed)),
-            data_port: look_up(),
+            memory: look_up(),
             answers_by: std::time::Instant::now(),
             usual_wait,
             _lookup: None,
@@ -5691,16 +5688,16 @@ fn a_blocked_data_port_is_remembered_until_an_address_answers() {
         .is_ok()
     };
     assert!(!finish(false));
-    assert!(look_up().is_blocked());
+    assert!(look_up().is_port_blocked());
     assert!(finish(true));
-    assert!(!look_up().is_blocked());
+    assert!(!look_up().is_port_blocked());
 
     assert!(!finish(false));
-    assert!(look_up().is_blocked());
+    assert!(look_up().is_port_blocked());
     // It goes over SSH as well, but by now the address answers.
     assert!(!finish(false));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while look_up().is_blocked() {
+    while look_up().is_port_blocked() {
         assert!(std::time::Instant::now() < deadline);
         std::thread::sleep(std::time::Duration::from_millis(5));
     }

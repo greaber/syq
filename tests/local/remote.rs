@@ -3653,18 +3653,22 @@ fn a_copy_waits_for_a_data_route_that_answered_before() {
         assert_output_ok(out);
         String::from_utf8_lossy(&out.stdout).contains("tcp retransmissions (loss signal):")
     };
-    let marks =
-        |kind: &str| fs::read_dir(t.path(&format!("cache/syq/{kind}"))).map_or(0, Iterator::count);
+    // How many servers have answered, and how many have not.
+    let marks = || {
+        let known = connection_memories(&t);
+        let count = |fact: &str| known.iter().filter(|(_, it)| !it[fact].is_null()).count();
+        (count("port_answered"), count("port_silent"))
+    };
     let goes_at_once = |name: &str| {
         let out = wait_for_child_output(held(name), std::time::Duration::from_secs(20));
         assert!(!used_tcp(&out), "{name}: {out:?}");
     };
     goes_at_once("unknown");
-    assert_eq!((marks("data-port"), marks("no-tcp")), (0, 0));
+    assert_eq!(marks(), (0, 0));
 
     let large = 5 << 20;
     assert!(used_tcp(&copy(large, "answered").run().unwrap()));
-    assert_eq!((marks("data-port"), marks("no-tcp")), (1, 0));
+    assert_eq!(marks(), (1, 0));
     let mut child = held("waits");
     wait_for_confinement_marker(&mut child, &ready, "the route probe");
     std::thread::sleep(std::time::Duration::from_millis(300));
@@ -3678,15 +3682,15 @@ fn a_copy_waits_for_a_data_route_that_answered_before() {
         .run()
         .unwrap();
     assert!(!used_tcp(&out), "{out:?}");
-    assert_eq!((marks("data-port"), marks("no-tcp")), (0, 1));
+    assert_eq!(marks(), (0, 1));
     goes_at_once("blocked");
     // A copy that does not wait for an answer notices it, if that comes in time.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while marks("data-port") == 0 {
+    while marks().0 == 0 {
         assert!(std::time::Instant::now() < deadline);
         assert_output_ok(&copy(middle, "next").run().unwrap());
     }
-    assert_eq!(marks("no-tcp"), 0);
+    assert_eq!(marks().1, 0);
 }
 
 /// A copy that would have used TCP says once that it could not.
@@ -3760,7 +3764,7 @@ fn a_copy_waits_less_for_a_data_route_that_did_not_answer_the_last_one() {
     let rsh = fake_rsh(&t);
     // Much smaller ones would not wait at all.
     write(&t.path("src/file"), &prng(17 << 20, 5));
-    let copy = |name: &str| {
+    let copy_from = |network: &str, name: &str, cache: Option<&str>| {
         let out = compat_command()
             .arg("-e")
             .arg(&rsh)
@@ -3775,8 +3779,13 @@ fn a_copy_waits_less_for_a_data_route_that_did_not_answer_the_last_one() {
             .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
             .env("FAKE_RSH_LOG", t.path("rsh.log"))
             .envs(UNANSWERED_TCP)
+            .env(
+                "FAKE_SSH_CONNECTION",
+                format!("{network} 50000 127.0.0.1 22"),
+            )
             .env("XDG_CONFIG_HOME", t.path("config"))
             .env("XDG_CACHE_HOME", t.path("cache"))
+            .envs(cache.map(|cache| ("SYQ_TUNING_CACHE", cache)))
             .run()
             .unwrap();
         assert_output_ok(&out);
@@ -3786,7 +3795,11 @@ fn a_copy_waits_less_for_a_data_route_that_did_not_answer_the_last_one() {
             .unwrap_or_else(|| panic!("{stderr}"));
         rest.split_once("s;").unwrap().0.parse::<f64>().unwrap()
     };
-    let remembered = || fs::read_dir(t.path("cache/syq/no-tcp")).map_or(0, Iterator::count);
+    let copy = |name: &str| copy_from("127.0.0.1", name, None);
+    let remembered = || connection_memories(&t).len();
+    // An empty value turns it off.
+    copy_from("127.0.0.1", "none", Some(""));
+    assert_eq!(remembered(), 0);
     let first = copy("first");
     assert!(first >= 0.2, "{first}");
     assert_eq!(remembered(), 1);
@@ -3796,6 +3809,19 @@ fn a_copy_waits_less_for_a_data_route_that_did_not_answer_the_last_one() {
         .fold(first, f64::min);
     assert!(shortest < 0.2, "{shortest}");
     assert_eq!(remembered(), 1);
+    // Another network may have no such firewall.
+    let elsewhere = copy_from("127.0.0.2", "elsewhere", None);
+    assert!(elsewhere >= 0.2, "{elsewhere}");
+    assert_eq!(remembered(), 2);
+    let cleared = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .args(["tuning-cache", "clear"])
+        .env("XDG_CACHE_HOME", t.path("cache"))
+        .run()
+        .unwrap();
+    assert_output_ok(&cleared);
+    assert_eq!(remembered(), 0);
+    let again = copy("again");
+    assert!(again >= 0.2, "{again}");
 }
 
 /// `ssh -G` runs `Match exec` commands, which can take a while. A copy that

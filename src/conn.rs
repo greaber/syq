@@ -30,15 +30,15 @@ mod replies;
 mod reverse_tcp;
 pub(crate) mod ssh_auth;
 pub(crate) use ssh_auth::{login_rejection, Failure as SshLoginFailure};
-mod data_port;
 mod kept_login;
-mod mark;
+mod memory;
 mod opening;
 mod path;
-pub(crate) use path::{path_connection, PathConnection};
-mod slow_udp;
 pub(crate) use kept_login::{end as end_open_login, kept as login_kept};
-pub(crate) use slow_udp::SlowUdp;
+pub(crate) use memory::{
+    clear as forget_connections, is_on as remembers_connections, Memory, UdpMemory,
+};
+pub(crate) use path::{path_connection, PathConnection};
 mod ssh_multiplexer;
 mod tcp_socket;
 mod tested;
@@ -3225,9 +3225,9 @@ impl RequestedTcpListener {
     /// It is for the data of files, which the server sends if it has the `source`.
     pub(crate) fn for_files(mut self, source: bool) -> Self {
         let way = if source {
-            slow_udp::Way::FromServer
+            memory::Way::FromServer
         } else {
-            slow_udp::Way::ToServer
+            memory::Way::ToServer
         };
         self.udp.iter_mut().for_each(|udp| udp.way = Some(way));
         self
@@ -3256,7 +3256,7 @@ pub(crate) struct PendingTcpSetup {
     remote_congestion_control: Option<String>,
     probe: std::thread::JoinHandle<Result<ProbedRoutes>>,
     /// Told what the probes found.
-    data_port: data_port::DataPort,
+    memory: Memory,
     /// How long they would wait if it knew nothing.
     usual_wait: std::time::Duration,
     /// When an answer has usually come.
@@ -3290,12 +3290,12 @@ impl PendingTcpSetup {
 
     /// Whether the server is likely to answer, as it did before.
     pub(crate) fn may_answer(&self) -> bool {
-        self.data_port.may_answer()
+        self.memory.may_port_answer()
     }
 
     /// Whether it did not answer lately.
     pub(crate) fn is_blocked(&self) -> bool {
-        self.data_port.is_blocked()
+        self.memory.is_port_blocked()
     }
 
     /// Wait until `finish_tcp_setup` would not, but no longer than an answer usually
@@ -3327,9 +3327,9 @@ impl PendingTcpSetup {
                 .iter()
                 .any(|it| it.reachable == Some(true))
         {
-            self.data_port.answered();
-        } else if routes.unanswered_after.is_some() && !self.data_port.is_blocked() {
-            self.data_port.did_not_answer();
+            self.memory.port_answered();
+        } else if routes.unanswered_after.is_some() && !self.memory.is_port_blocked() {
+            self.memory.port_did_not_answer();
         }
     }
 }
@@ -5091,26 +5091,28 @@ impl RemoteSpec {
             Some(udp) => self.udp_listener(ctl, udp, round_trip)?,
             None => None,
         };
-        let (port, advertised, remote_congestion_control) = match reply {
+        let (port, advertised, remote_congestion_control, client) = match reply {
             Response::TcpCongestionRejected(error) => return Err(TcpCongestionError(error).into()),
             response => match ok(response, "tcp listen")? {
                 Response::TcpListening {
                     port,
                     addrs,
                     congestion_control,
-                } => (port, addrs, congestion_control),
+                    client,
+                } => (port, addrs, congestion_control, client),
                 other => bail!("unexpected response {other:?}"),
             },
         };
         validate_advertised_tcp_port(port, ports)?;
-        let data_port = if self.local_process {
+        let memory = if self.local_process {
             Default::default()
         } else {
             let addresses = advertised.iter().map(|(address, _)| address.as_str());
-            data_port::DataPort::look_up(&self.host, self.port, ports, addresses)
+            Memory::of_server(&self.host, self.port, ports, addresses, client)
         };
+        let udp = udp.map(|udp| udp.remembering(&memory));
         let usual_wait = self.route_probe_wait(Some(round_trip));
-        let wait = data_port.wait(Some(round_trip), usual_wait);
+        let wait = memory.wait_for_port(Some(round_trip), usual_wait);
         // A shorter wait has no time for that.
         let again = wait == usual_wait;
         let spec = self.clone();
@@ -5171,9 +5173,9 @@ impl RemoteSpec {
             congestion_control,
             remote_congestion_control,
             probe,
-            data_port,
+            memory,
             usual_wait,
-            answers_by: std::time::Instant::now() + data_port::answer_time(round_trip),
+            answers_by: std::time::Instant::now() + memory::answer_time(round_trip),
             _lookup: Some(lookup),
         })
     }
@@ -5269,7 +5271,7 @@ impl RemoteSpec {
             congestion_control,
             remote_congestion_control,
             probe,
-            data_port,
+            memory,
             usual_wait,
             answers_by: _,
             _lookup,
@@ -5304,15 +5306,15 @@ impl RemoteSpec {
                 slow_udp,
             };
             match unanswered_after {
-                Some(_) if !data_port.is_blocked() => data_port.did_not_answer(),
+                Some(_) if !memory.is_port_blocked() => memory.port_did_not_answer(),
                 Some(waited) if waited < usual_wait => {
-                    await_late_answer(data_port, candidates, port, usual_wait, tried_udp);
+                    await_late_answer(memory, candidates, port, usual_wait, tried_udp);
                 }
                 _ => {}
             }
             return Err(no_route.into());
         }
-        data_port.answered();
+        memory.port_answered();
         if crate::output::debug() {
             crate::output::diagnostic!(
                 "syq: {}: data paths {:?} (advertised {:?})",
@@ -6018,7 +6020,7 @@ fn signal_udp(
 /// so that the next copy waits for it. More than that copy's `usual` wait would
 /// be of no use.
 fn await_late_answer(
-    data_port: data_port::DataPort,
+    memory: Memory,
     candidates: Vec<TcpCandidate>,
     port: u16,
     usual: std::time::Duration,
@@ -6027,23 +6029,23 @@ fn await_late_answer(
     // Each on its own, since the copy may end before the last one. That leaves
     // nothing behind.
     if let Some(udp) = udp {
-        let data_port = data_port.clone();
+        let memory = memory.clone();
         let _ = std::thread::Builder::new()
             .name("syq-late-answer".into())
             .spawn(move || {
                 if udp.comes_within(usual) {
-                    data_port.answered();
+                    memory.port_answered();
                 }
             });
     }
     for candidate in candidates {
-        let data_port = data_port.clone();
+        let memory = memory.clone();
         let _ = std::thread::Builder::new()
             .name("syq-late-answer".into())
             .spawn(move || {
                 let answers = probe_candidates(vec![candidate], port, usual, true, None);
                 if answers.is_ok_and(|found| found.candidates[0].reachable == Some(true)) {
-                    data_port.answered();
+                    memory.port_answered();
                 }
             });
     }

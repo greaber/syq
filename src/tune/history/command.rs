@@ -49,7 +49,7 @@ pub(crate) fn command_for_help() -> Command {
                     ),
             )
             .subcommand(
-                Command::new("clear").about("Delete recorded history, so later copies choose their starting worker counts afresh"),
+                Command::new("clear").about("Delete recorded history and what is remembered of servers, so later copies start afresh"),
             ),
     )
 }
@@ -66,7 +66,15 @@ pub(crate) fn run(args: &[std::ffi::OsString]) -> Result<i32> {
         }
     };
     crate::fsops::reserve_startup_descriptors();
-    let path = path().context("tuning persistence is disabled")?;
+    let clears = matches.subcommand_name() == Some("clear");
+    if clears {
+        crate::conn::forget_connections().context("clear the tuning memory")?;
+    }
+    let path = match path() {
+        // Only the history is turned off.
+        None if clears && crate::conn::remembers_connections() => return Ok(0),
+        path => path.context("tuning persistence is disabled")?,
+    };
     if !path.exists() {
         if matches.subcommand_name() == Some("clear") || matches.subcommand_name() == Some("list") {
             return Ok(0);

@@ -287,6 +287,22 @@ Commands that follow each other within five seconds can share a login, and find
 syq already running on the server. To reuse connections for longer, see
 [Keep connections open](persistence.md).
 
+## Remembered connections
+
+Copies between two machines also remember what they found out about the way to
+a server, so that the next ones needn't find it out again:
+
+- that its [data port](server-tuning.md#make-tcp-reachable) didn't answer, for a
+  day. Copies then wait less for it
+- that the port did answer, for 30 days
+- that TCP or SSH was faster than UDP, or the other way round on an
+  [explicit path](remote-reference.md#data-path-connections), for a day
+
+This counts for one server as you reach it from one network. A laptop that
+goes to another network starts afresh there. The files hold no names or
+addresses. `syq tuning-cache clear` deletes them along with the history, and an
+empty `SYQ_TUNING_CACHE` turns both off.
+
 ## Inspect tuning history
 
 To see why syq chose its worker counts, inspect the history on the machine
@@ -313,8 +329,8 @@ no ECN counts.
 Very short copies can leave no record. An `incomplete` entry can mean the
 copy is still running, was interrupted or couldn't save its final update.
 If several copies finish together, some records may be missing or
-incomplete. To delete the history and reset remembered counts, run
-`syq tuning-cache clear`.
+incomplete. To delete the history and reset remembered counts and connections,
+run `syq tuning-cache clear`.
 
 The history holds opaque endpoint, filesystem, and network-address
 identifiers, the UTC date, copy settings, progress numbers, and tuning
