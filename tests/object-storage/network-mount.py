@@ -94,7 +94,9 @@ def shared(remote, root):
     """While one name of a file is replaced by a copy of it that differs only in
     its mode, another job replaces the other name. Each gets what it is to."""
     source, prefix = root / 'shared', c.PREFIX + '/shared'
-    for name, contents in (('a/first', b'same'), ('b/last', b'newer')):
+    # In several parts, as only such a download can be held before it is published.
+    newer = b'newer' * (6 << 18)
+    for name, contents in (('a/first', b'same'), ('b/last', newer)):
         (source / name).parent.mkdir(parents=True)
         (source / name).write_bytes(contents)
         (source / name).chmod(0o755)
@@ -109,16 +111,21 @@ def shared(remote, root):
         first.chmod(0o644)
         os.utime(first, (2_000, 2_000))
         os.link(first, last)
+        # The second name is replaced once the first one's copy has begun, and that
+        # goes on once the second is replaced.
         env = {**os.environ, 'SYQ_TEST_S3_LOCAL_COPY_READY_FILE': str(ready),
-               'SYQ_TEST_S3_LOCAL_COPY_CONTINUE_FILE': str(go_on)}
+               'SYQ_TEST_S3_LOCAL_COPY_CONTINUE_FILE': str(go_on),
+               'SYQ_TEST_S3_PUBLISH_READY_FILE': str(root / 'publishes'),
+               'SYQ_TEST_S3_PUBLISH_CONTINUE_FILE': str(ready)}
         with concurrent.futures.ThreadPoolExecutor() as pool:
             copy = pool.submit(c.run, [
                 '--from', remote, '--srcs-in', prefix, '--into', target, '--copy-metadata=permissions',
                 '--resource-limits=s3-objects=3'], ok=not changed, env=env, capture=True)
             deadline = time.monotonic() + 60
-            while not (ready.exists() and last.read_bytes() == b'newer'):
+            while last.stat().st_size != len(newer):
                 assert not copy.done() and time.monotonic() < deadline, copy
                 time.sleep(0.01)
+            assert ready.exists() and first.read_bytes() == b'same'
             if changed:
                 # Somebody else writes to it, which is still an error.
                 first.write_bytes(b'mine')
@@ -128,7 +135,7 @@ def shared(remote, root):
             assert 'changed while it was copied' in stderr, stderr
             assert first.read_bytes() == b'mine'
         else:
-            assert (first.read_bytes(), last.read_bytes()) == (b'same', b'newer')
+            assert first.read_bytes() == b'same' and last.read_bytes() == newer
             modes = [path.stat().st_mode & 0o777 for path in (first, last)]
             assert modes == [0o755, 0o755], modes
 
