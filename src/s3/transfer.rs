@@ -4837,11 +4837,13 @@ impl Engine {
         // new_download_state already set the length, including any trailing hole.
         if !self.args.sparse {
             let allocation = file.clone();
-            let allocated =
-                tokio::task::spawn_blocking(move || super::writer::allocate(&allocation, size))
-                    .await
-                    .map_err(anyhow::Error::from)
-                    .and_then(|allocated| allocated);
+            let listed = self.progress.scan_done.load(Relaxed);
+            let left = listed.then(|| self.progress.bytes_left());
+            let allocate = move || super::writer::allocate(&allocation, size, left);
+            let allocated = tokio::task::spawn_blocking(allocate)
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|allocated| allocated);
             if let Err(error) = allocated {
                 abandon(&*record.lock().await);
                 return Err(explain(error));
