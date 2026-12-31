@@ -259,7 +259,7 @@ impl Prepared {
         (bucket, key): (&str, &str),
     ) -> Result<()> {
         if !self.header("x-amz-copy-source").contains("?versionId=") {
-            let version = client::google_version(client, bucket, key, &self.etag).await?;
+            let version = super::google::version(client, bucket, key, &self.etag).await?;
             let source = copy_source(bucket, key, Some(&version));
             self.request
                 .headers

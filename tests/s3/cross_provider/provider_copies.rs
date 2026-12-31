@@ -1,7 +1,7 @@
 //! Copies inside a service that takes other conditions than most do.
 use super::*;
 
-const GOOGLE: &str = "storage.googleapis.com";
+pub(super) const GOOGLE: &str = "storage.googleapis.com";
 const CLOUDFLARE: &str = "account.r2.cloudflarestorage.com";
 const PARTS: &str = "\"5534f1b09fbb75c5390fdccfe0391d5e-2\"";
 const COMPOSED: &str = "\"-CPKMieGe/pgDEAE=\"";
@@ -17,7 +17,11 @@ const TREE: &[&str] = &[
 ];
 
 /// A store that passes for one at `host`, with objects that have these ETags.
-fn store_at(host: &'static str, objects: &[Seed<'_>], etags: &[(&str, &str)]) -> (Store, String) {
+pub(super) fn store_at(
+    host: &'static str,
+    objects: &[Seed<'_>],
+    etags: &[(&str, &str)],
+) -> (Store, String) {
     let store = Store::start("source-key", objects);
     for ((bucket, key), object) in store.state.lock().unwrap().objects.iter_mut() {
         // Equal objects of the same time would be taken for one.

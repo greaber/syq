@@ -381,9 +381,9 @@ with one HEAD request for the bucket itself.
   some directories, and which you can delete.
 - **Updates:** `--if-exists=keep`, `--into-new`, and `--as-new` protect
   individual objects against concurrent creation, as far as your storage
-  service's consistency allows, but not a whole prefix. Google Cloud Storage
-  replaces existing objects even if told not to, so syq refuses these options
-  there, as well as `--if-exists=error` and `error-if-different`.
+  service's consistency allows, but not a whole prefix. See
+  [New objects on Google Cloud Storage](#new-objects-on-google-cloud-storage)
+  for what is different there.
   `--if-exists=update-if-older` compares stored file times, falling back to S3
   Last-Modified, which is the upload time rather than the file's age.
   `--in-place` is unsupported.
@@ -395,6 +395,28 @@ with one HEAD request for the bucket itself.
   also removes what a killed copy leaves of small objects, and of others it
   had begun in the last 10 seconds, all of which start over. If you abandon an
   upload, remove its unfinished parts with provider tools or a lifecycle rule.
+
+### New objects on Google Cloud Storage
+
+`--if-exists=keep`, `error` and `error-if-different`, `--as-new` and
+`--into-new` protect existing objects on Google Cloud Storage as they do
+elsewhere, but large files take another way there. Google can't check that an
+object is new when an upload in parts ends. So syq uploads such a file under a
+temporary name beside its own, `.NAME.syq-tmp.` and 16 characters. Then it
+copies the object to its name, which takes a moment whatever the size, and
+deletes the temporary one.
+
+- Your keys must also allow reading and deleting objects. If syq may not delete
+  the temporary object, it names it in a warning.
+- Google charges for the temporary object as for any that you delete: for 7 days
+  unless you change how long the bucket keeps deleted objects, and longer for a
+  storage class with a minimum storage duration.
+- If syq is killed right before the end, the temporary object can stay. Delete it
+  yourself if a repeat of the upload doesn't.
+
+Another machine can't sign for such copies, large or small. So syq refuses these
+options there with `--auth-from`, and for a copy that runs on a server but uses
+the storage keys of your machine, such as one from an SSH server.
 
 <a id="copy-between-buckets-or-prefixes"></a>
 

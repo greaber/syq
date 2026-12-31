@@ -1,0 +1,238 @@
+//! Uploads in parts, and how one creates an object that must be new.
+//!
+//! Services refuse to complete such an upload if another object has its name by
+//! then. Google Cloud Storage does not: it replaces that object, also with the
+//! condition that it keeps for all other writes (see [`super::google`]). So there the
+//! parts become an object with a temporary name first. syq copies that to the name it
+//! is for, which Google does at once whatever the size, and removes it.
+//!
+//! All requests about an upload need its temporary name. What syq calls the ID of the
+//! upload has the end of that name before the one that the service gave.
+use super::{cancel, client, google, metadata_copy::copy_source, Options};
+use crate::fsops::{base32, PARTIAL_MARKER};
+use anyhow::{Context, Result};
+use aws_sdk_s3::{
+    error::{ErrorMetadata, ProvideErrorMetadata, SdkError},
+    operation::{
+        complete_multipart_upload::{
+            CompleteMultipartUploadError, CompleteMultipartUploadOutput as Completed,
+        },
+        copy_object::CopyObjectOutput,
+    },
+    types::{CompletedMultipartUpload, CompletedPart, StorageClass},
+    Client,
+};
+use aws_smithy_runtime_api::client::result::CreateUnhandledError;
+use std::borrow::Cow;
+
+/// The most that the name of an object can have.
+const LONGEST_KEY: usize = 1024;
+
+/// An upload about to begin.
+pub(super) struct New {
+    /// Where its object goes when it is complete.
+    pub key: String,
+    suffix: Option<String>,
+}
+impl New {
+    /// An upload of an object that is to be `key`, and may have to be new.
+    pub fn of(options: &Options, key: &str, must_be_new: bool) -> Result<Self> {
+        let suffix = needs_other_name(options, must_be_new).then(random_suffix);
+        let suffix = suffix.transpose()?;
+        let key = match &suffix {
+            Some(suffix) => temporary_key(key, suffix),
+            None => key.to_owned(),
+        };
+        Ok(Self { key, suffix })
+    }
+
+    /// What syq calls the upload, of which the service calls the ID `id`.
+    pub fn id(self, id: &str) -> String {
+        match self.suffix {
+            Some(suffix) => format!("{suffix}{PARTIAL_MARKER}{id}"),
+            None => id.to_owned(),
+        }
+    }
+}
+
+/// Nobody can guess it.
+fn random_suffix() -> Result<String> {
+    let mut bytes = [0; 10];
+    getrandom::fill(&mut bytes).context("choose a temporary name")?;
+    Ok(base32(&bytes))
+}
+
+fn needs_other_name(options: &Options, must_be_new: bool) -> bool {
+    must_be_new && options.is_google()
+}
+
+/// Whether an upload that syq has begun can create an object that may have to be new.
+pub(super) fn fits(options: &Options, upload: &str, must_be_new: bool) -> bool {
+    needs_other_name(options, must_be_new) == upload.contains(PARTIAL_MARKER)
+}
+
+/// Like the name of an unfinished file: beside `key`, and hidden.
+fn temporary_key(key: &str, suffix: &str) -> String {
+    let (parent, name) = key.split_at(key.rfind('/').map_or(0, |slash| slash + 1));
+    let mut start = format!("{parent}.{name}");
+    let room = LONGEST_KEY - PARTIAL_MARKER.len() - suffix.len();
+    start.truncate(start.floor_char_boundary(room));
+    format!("{start}{PARTIAL_MARKER}{suffix}")
+}
+
+/// Where an upload that syq has begun is.
+pub(super) struct Place<'a> {
+    pub key: Cow<'a, str>,
+    /// As the service calls it.
+    pub id: &'a str,
+}
+impl<'a> Place<'a> {
+    /// Where `upload` is, which is for `key`.
+    pub fn of(key: &'a str, upload: &'a str) -> Self {
+        match upload.split_once(PARTIAL_MARKER) {
+            Some((suffix, id)) => Self {
+                key: temporary_key(key, suffix).into(),
+                id,
+            },
+            None => Self {
+                key: key.into(),
+                id: upload,
+            },
+        }
+    }
+
+    pub fn is_temporary(&self) -> bool {
+        matches!(self.key, Cow::Owned(_))
+    }
+}
+
+/// Make the object `key` of the `parts` of an `upload`.
+pub(super) async fn complete(
+    client: &Client,
+    bucket: &str,
+    key: &str,
+    upload: &str,
+    parts: Vec<CompletedPart>,
+    must_be_new: bool,
+) -> Result<Completed, SdkError<CompleteMultipartUploadError>> {
+    let place = Place::of(key, upload);
+    let parts = CompletedMultipartUpload::builder().set_parts(Some(parts));
+    let complete = client
+        .complete_multipart_upload()
+        .bucket(bucket)
+        .key(&*place.key)
+        .upload_id(place.id)
+        .multipart_upload(parts.build())
+        .set_if_none_match((must_be_new && !place.is_temporary()).then(|| "*".into()))
+        .customize()
+        .config_override(client::long_response_timeouts())
+        .send();
+    if !place.is_temporary() {
+        return complete.await;
+    }
+    // Whether there is an object to remove depends on the answer.
+    cancel::to_its_end(complete).await?;
+    let copied = rename(client, bucket, &place.key, key, must_be_new).await?;
+    let etag = copied.copy_object_result.and_then(|result| result.e_tag);
+    Ok(Completed::builder().set_e_tag(etag).build())
+}
+
+/// Copy the object `temporary` to `key`, and remove it, also if that fails.
+async fn rename(
+    client: &Client,
+    bucket: &str,
+    temporary: &str,
+    key: &str,
+    must_be_new: bool,
+) -> Result<CopyObjectOutput, SdkError<CompleteMultipartUploadError>> {
+    let mut version = None;
+    let result = async {
+        let found = google::find(client, bucket, temporary).await;
+        let found = found.map_err(|error| explained(error, temporary))?;
+        version = found.generation;
+        let copy = client
+            .copy_object()
+            .bucket(bucket)
+            .key(key)
+            .copy_source(copy_source(bucket, temporary, version.as_deref()))
+            // Google would have to copy the contents to change the class, and refuses
+            // that for a large object. Without this it takes that of the bucket.
+            .set_storage_class(found.class.as_deref().map(StorageClass::from))
+            .set_if_none_match(must_be_new.then(|| "*".into()))
+            .customize()
+            .config_override(client::long_response_timeouts())
+            .send()
+            .await;
+        copy.map_err(|error| explained(error, temporary))
+    }
+    .await;
+    remove(client, bucket, temporary, version).await;
+    result
+}
+
+/// An error about an object that the user does not know of. What concerns only the
+/// one that it is for stays as it is.
+fn explained<E: ProvideErrorMetadata>(
+    error: SdkError<E>,
+    temporary: &str,
+) -> SdkError<CompleteMultipartUploadError> {
+    let status = error.raw_response().map(|r| r.status().as_u16());
+    error.map_service_error(|error| {
+        let said = error.meta();
+        let mut meta = ErrorMetadata::builder();
+        if let Some(code) = said.code() {
+            meta = meta.code(code);
+        }
+        let message = said.message().unwrap_or("no reason given");
+        CompleteMultipartUploadError::generic(
+            meta.message(match status {
+                Some(412) => message.to_owned(),
+                _ => format!("could not copy the temporary object {temporary:?} to its name, for which syq must be allowed to read it: {message}"),
+            })
+            .build(),
+        )
+    })
+}
+
+/// Remove the object that an upload for `key` may have become under a temporary name,
+/// if it was to have one.
+pub(super) async fn remove_leftover(client: &Client, bucket: &str, key: &str, upload: &str) {
+    let place = Place::of(key, upload);
+    if place.is_temporary() {
+        remove(client, bucket, &place.key, None).await;
+    }
+}
+
+/// Remove an object with a temporary name, if it is there. Its `version`, which this
+/// looks up if need be, also removes it from a bucket that keeps old ones.
+async fn remove(client: &Client, bucket: &str, temporary: &str, version: Option<String>) {
+    let removed = cancel::cleaning_up(async {
+        let version = match version {
+            Some(version) => Some(version),
+            None => {
+                let found = google::find(client, bucket, temporary).await;
+                let found = found.map_err(|error| unless_gone("S3 HEAD", error))?;
+                found.generation
+            }
+        };
+        let delete = client.delete_object().bucket(bucket).key(temporary);
+        let delete = delete.set_version_id(version).send().await;
+        delete.map_err(|error| unless_gone("S3 DELETE", error))
+    });
+    if let Err(Some(error)) = removed.await {
+        crate::output::diagnostic!(
+            "syq: warning: could not remove the temporary object {temporary:?}: {error:#}"
+        );
+    }
+}
+
+fn unless_gone<E>(operation: &str, error: SdkError<E>) -> Option<anyhow::Error>
+where
+    E: ProvideErrorMetadata + CreateUnhandledError + std::error::Error + Send + Sync + 'static,
+{
+    let status = error.raw_response().map(|r| r.status().as_u16());
+    (status != Some(404)).then(|| client::request_error(operation, error))
+}
+
+#[cfg(test)]
+mod tests;

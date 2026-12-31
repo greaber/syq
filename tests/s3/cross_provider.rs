@@ -75,6 +75,43 @@ impl Request {
     }
 }
 
+/// What Google Cloud Storage takes for the class of an object.
+fn class<'a>(headers: &'a BTreeMap<String, String>, faults: &Mutex<Faults>) -> &'a str {
+    let default = faults.lock().unwrap().default_class.unwrap_or("STANDARD");
+    let class = headers.get("x-amz-storage-class").map(String::as_str);
+    class.unwrap_or(default)
+}
+
+/// The headers of a request in Google's own form as those that the store knows. It
+/// can have none of the others beside them.
+fn from_google(headers: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    if !headers.keys().any(|name| name.starts_with("x-goog-")) {
+        return headers;
+    }
+    let signature = &headers["authorization"];
+    assert!(signature.starts_with("GOOG4-HMAC-SHA256 "), "{headers:?}");
+    let signed = signature.split("SignedHeaders=").nth(1).unwrap();
+    let signed: Vec<_> = signed.split(',').next().unwrap().split(';').collect();
+    for name in headers.keys() {
+        assert!(!name.starts_with("x-amz-"), "{headers:?}");
+        let own = name == "host" || name.starts_with("x-goog-");
+        assert!(!own || signed.contains(&name.as_str()), "{headers:?}");
+    }
+    let generation = headers.get("x-goog-copy-source-generation").cloned();
+    let mut headers: BTreeMap<_, _> = headers
+        .into_iter()
+        .map(|(name, value)| match name.strip_prefix("x-goog-") {
+            Some(name) if name != "if-generation-match" => (format!("x-amz-{name}"), value),
+            _ => (name, value),
+        })
+        .collect();
+    if let Some(generation) = generation {
+        let source = headers.get_mut("x-amz-copy-source").unwrap();
+        source.push_str(&format!("?versionId={generation}"));
+    }
+    headers
+}
+
 /// A number for each version of an object, as Google Cloud Storage has.
 fn generation(object: &Stored) -> String {
     let made_of = format!("{:?} {}", object.headers, object.etag);
@@ -139,10 +176,18 @@ struct Faults {
     after_listing: Option<(&'static [&'static str], Change)>,
     /// `If-None-Match` is ignored.
     ignore_conditions: bool,
-    /// Copies inside the store take the conditions that this service does.
+    /// Writes and copies inside the store take the conditions that this service does.
     copies_of: Option<&'static str>,
     /// What other clients do right before the next copy inside the store.
     before_copy: Option<Change>,
+    /// The same right before the next PutObject.
+    before_put: Option<Change>,
+    /// Copies inside the store wait until this is set, and are then refused.
+    hold_copy: Option<Arc<AtomicBool>>,
+    /// Objects may not be deleted.
+    refuse_delete: bool,
+    /// The class of what is written without one, on Google Cloud Storage.
+    default_class: Option<&'static str>,
     /// Listings of the bucket `backup` that ask for objects name the directories
     /// instead that these are in.
     name_directories: bool,
@@ -530,6 +575,13 @@ fn serve_store(
         return;
     }
     state.lock().unwrap().log.push(request.clone());
+    let service = faults.lock().unwrap().copies_of.unwrap_or_default();
+    let google = service.ends_with(".googleapis.com");
+    let headers = if google {
+        from_google(headers)
+    } else {
+        headers
+    };
     if method == "PUT"
         && faults.lock().unwrap().require_content_md5
         && !headers.contains_key("content-md5")
@@ -624,7 +676,17 @@ fn serve_store(
             }
         }
     }
-    let conditional = !faults.lock().unwrap().ignore_conditions;
+    // Google keeps only its own condition, and not even that for an upload in parts.
+    let must_be_new = match google {
+        true => {
+            let condition = headers.get("x-goog-if-generation-match");
+            condition.is_some_and(|v| v == "0") && method == "PUT"
+        }
+        false => {
+            let conditional = !faults.lock().unwrap().ignore_conditions;
+            conditional && headers.get("if-none-match").is_some_and(|v| v == "*")
+        }
+    };
     match method.as_str() {
         "GET"
             if query.contains_key("list-type") && {
@@ -816,8 +878,10 @@ fn serve_store(
                 Some(stored) => {
                     let mut fields = object_fields(&stored);
                     fields.push(("Content-Length".into(), stored.body.len().to_string()));
-                    if faults.lock().unwrap().copies_of.is_some() {
+                    if google {
                         fields.push(("x-goog-generation".into(), generation(&stored)));
+                        let class = class(&stored.headers, faults).to_owned();
+                        fields.push(("x-goog-storage-class".into(), class));
                     }
                     let reports = faults.lock().unwrap().report_checksums;
                     if reports && headers.contains_key("x-amz-checksum-mode") {
@@ -1100,25 +1164,27 @@ fn serve_store(
                 None => (source.as_str(), None),
             };
             let (source_bucket, source_key) = source.split_once('/').unwrap();
-            let (service, change) = {
-                let mut faults = faults.lock().unwrap();
-                (
-                    faults.copies_of.unwrap_or_default(),
-                    faults.before_copy.take(),
-                )
-            };
+            let held = faults.lock().unwrap().hold_copy.clone();
+            if held.is_some() {
+                wait_for_release(held);
+                let error = b"<Error><Code>InvalidArgument</Code></Error>";
+                return reply(&mut socket, 400, &[], error, false);
+            }
+            let change = faults.lock().unwrap().before_copy.take();
             if let Some(change) = change {
                 change(&mut state.lock().unwrap());
             }
             let etag = headers.get("x-amz-copy-source-if-match");
-            if service.ends_with(".googleapis.com") && etag.is_some_and(|etag| etag.contains('-')) {
+            if google && etag.is_some_and(|etag| etag.contains('-')) {
                 let error = b"<Error><Code>InvalidArgument</Code></Error>";
                 return reply(&mut socket, 400, &[], error, false);
             }
-            let must_be_new = headers
-                .get("cf-copy-destination-if-none-match")
-                .is_some_and(|v| v == "*")
-                && service.ends_with(".cloudflarestorage.com");
+            let must_be_new = if service.ends_with(".cloudflarestorage.com") {
+                let condition = headers.get("cf-copy-destination-if-none-match");
+                condition.is_some_and(|v| v == "*")
+            } else {
+                google && must_be_new
+            };
             let mut state = state.lock().unwrap();
             let there = state.objects.contains_key(&(bucket.clone(), key.clone()));
             let Some(mut copy) = state
@@ -1145,6 +1211,17 @@ fn serve_store(
             {
                 copy.headers = object_headers(&headers);
             }
+            if google {
+                // It only takes a moment if the class stays the same.
+                let (old, new) = (class(&copy.headers, faults), class(&headers, faults));
+                if old != new && copy.body.len() > 5 << 20 {
+                    drop(state);
+                    let error = b"<Error><Code>EntityTooLarge</Code></Error>";
+                    return reply(&mut socket, 413, &[], error, false);
+                }
+                copy.headers
+                    .insert("x-amz-storage-class".into(), new.into());
+            }
             copy.last_modified = WRITE_TIME;
             let etag = copy.etag.clone();
             state.objects.insert((bucket, key), copy);
@@ -1156,15 +1233,16 @@ fn serve_store(
             reply(&mut socket, 200, &[], result.as_bytes(), false);
         }
         "PUT" => {
+            let change = faults.lock().unwrap().before_put.take();
+            if let Some(change) = change {
+                change(&mut state.lock().unwrap());
+            }
             if let Some(md5) = headers.get("content-md5") {
                 assert_eq!(*md5, content_md5(&body));
             }
             let mut state = state.lock().unwrap();
             let id = (bucket, key);
-            if conditional
-                && headers.get("if-none-match").is_some_and(|v| v == "*")
-                && state.objects.contains_key(&id)
-            {
+            if must_be_new && state.objects.contains_key(&id) {
                 drop(state);
                 return reply(
                     &mut socket,
@@ -1243,10 +1321,7 @@ fn serve_store(
                 "complete names every uploaded part, in order"
             );
             let id = (bucket, key);
-            if conditional
-                && headers.get("if-none-match").is_some_and(|v| v == "*")
-                && state.objects.contains_key(&id)
-            {
+            if must_be_new && state.objects.contains_key(&id) {
                 drop(state);
                 return reply(
                     &mut socket,
@@ -1312,8 +1387,21 @@ fn serve_store(
             drop(state);
             reply(&mut socket, 204, &[], b"", false);
         }
+        "DELETE" if faults.lock().unwrap().refuse_delete => {
+            let error = b"<Error><Code>AccessDenied</Code></Error>";
+            reply(&mut socket, 403, &[], error, false);
+        }
         "DELETE" => {
-            state.lock().unwrap().objects.remove(&(bucket, key));
+            let mut state = state.lock().unwrap();
+            let id = (bucket, key);
+            let version = query.get("versionId").filter(|_| google);
+            let there = state.objects.get(&id);
+            if google && there.is_none_or(|o| version.is_some_and(|v| *v != generation(o))) {
+                drop(state);
+                return not_found(&mut socket);
+            }
+            state.objects.remove(&id);
+            drop(state);
             reply(&mut socket, 204, &[], b"", false);
         }
         _ => panic!("unexpected {method} {target}"),

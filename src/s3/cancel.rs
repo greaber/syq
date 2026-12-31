@@ -1,4 +1,5 @@
 //! Cancel every S3 request and streaming response.
+use super::multipart::Place;
 use aws_sdk_s3::{
     error::SdkError,
     operation::abort_multipart_upload::{AbortMultipartUploadError, AbortMultipartUploadOutput},
@@ -40,26 +41,38 @@ pub(super) const ABORT_GRACE: Duration = Duration::from_secs(5);
 const LONGEST_BACKOFF: Duration = Duration::from_secs(25);
 
 tokio::task_local! {
-    /// Present while the current task begins or aborts a multipart upload, and
-    /// true if it aborts one.
+    /// Present while the current task begins or aborts a multipart upload, or
+    /// removes what one has left behind, and false if it begins one.
     static ABORTING: bool;
 }
 
-/// Abort multipart upload `id` of `key`. Cancellation ends all other requests
+/// Abort multipart `upload` of `key`. Cancellation ends all other requests
 /// and their waits at once, but leaves this one `ABORT_GRACE`.
-pub(super) fn abort_upload(
+pub(super) async fn abort_upload(
     client: &aws_sdk_s3::Client,
     bucket: &str,
     key: &str,
-    id: &str,
-) -> impl Future<Output = Result<AbortMultipartUploadOutput, SdkError<AbortMultipartUploadError>>> {
+    upload: &str,
+) -> Result<AbortMultipartUploadOutput, SdkError<AbortMultipartUploadError>> {
+    let place = Place::of(key, upload);
     let abort = client
         .abort_multipart_upload()
         .bucket(bucket)
-        .key(key)
-        .upload_id(id)
+        .key(&*place.key)
+        .upload_id(place.id)
         .send();
-    ABORTING.scope(true, abort)
+    let aborted = cleaning_up(abort).await;
+    // Google confirms this too if the upload is complete.
+    if aborted.is_ok() {
+        super::multipart::remove_leftover(client, bucket, key, upload).await;
+    }
+    aborted
+}
+
+/// Leave the requests of `cleanup`, which removes what a failed copy would leave
+/// behind, `ABORT_GRACE` after cancellation.
+pub(super) fn cleaning_up<F: Future>(cleanup: F) -> impl Future<Output = F::Output> {
+    ABORTING.scope(true, cleanup)
 }
 
 /// Let `request` go on for `ABORT_GRACE` after cancellation if it is under way

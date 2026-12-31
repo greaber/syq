@@ -573,7 +573,7 @@ impl Signer {
             super::client::connect_local(&mut options, Arc::default(), Arc::default()).await?;
         anyhow::ensure!(
             !(request.create_only && request.upload && options.is_google()),
-            "cannot sign for a copy that may only create objects on Google Cloud Storage: it replaces existing objects even if told not to"
+            "cannot sign for a copy to Google Cloud Storage that must not replace objects; use storage keys on the machine that copies"
         );
         let credentials = credentials
             .context("no storage credential provider configured on authorizing machine")?

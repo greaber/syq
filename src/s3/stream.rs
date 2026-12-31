@@ -3,17 +3,14 @@
 mod authorization;
 mod window;
 pub(crate) use super::tuning::connection_room;
-use super::{checksum::Algorithm, client, source_version::SourceVersion, Options};
+use super::{checksum::Algorithm, client, multipart, source_version::SourceVersion, Options};
 use crate::descriptor_copy::batch::BYTES as SHORT;
 use crate::descriptor_copy::fd::{Descriptor, Source};
 use anyhow::{bail, Context, Result};
 pub(crate) use authorization::request as authorization_request;
 pub(crate) use authorization::Prepared;
 use aws_sdk_s3::{
-    operation::head_object::HeadObjectOutput,
-    primitives::ByteStream,
-    types::{CompletedMultipartUpload, CompletedPart},
-    Client,
+    operation::head_object::HeadObjectOutput, primitives::ByteStream, types::CompletedPart, Client,
 };
 use bytes::Bytes;
 use futures_util::{
@@ -159,11 +156,6 @@ impl Session {
     /// One of the streams `in_all` has ended once this is dropped.
     pub(crate) fn ends(&self) -> impl Drop + use<> {
         window::Ends(self.window.clone())
-    }
-    /// The callbacks of a mapping to this destination don't know of its placement.
-    pub(crate) fn ensure_replaces_nothing(&self, args: &crate::cli::Args) -> Result<()> {
-        self.options
-            .ensure_replaces_nothing(args.copy_policy.if_exists, args.native.target_existence)
     }
     pub(crate) async fn check_container(
         &self,
@@ -606,9 +598,6 @@ async fn check_placement(client: &Client, plan: &Plan<'_>) -> Result<()> {
     use crate::cli::Existence;
     let existence = plan.placement.existence;
     let report = &plan.controls.report;
-    let kept = report.only_new.then_some(crate::cli::IfExists::Keep);
-    plan.options
-        .ensure_replaces_nothing(kept.or(plan.controls.metadata.if_exists), existence)?;
     let policy = report.only_new || report.only_existing;
     let inspect_placement = existence != Existence::Any || policy;
     let reject_existing = plan.controls.metadata.if_exists == Some(crate::cli::IfExists::Error);
@@ -891,12 +880,7 @@ async fn upload(
                                 algorithm.header(Algorithm::Sha256, checksum.as_deref()),
                             )
                             .set_content_md5(content_md5)
-                            .set_if_none_match(
-                                (plan.placement.existence == crate::cli::Existence::New
-                                    || plan.controls.report.only_new
-                                    || protects_existing(plan))
-                                .then(|| "*".into()),
-                            )
+                            .set_if_none_match(must_be_new(plan).then(|| "*".into()))
                             .body(body)
                             .customize()
                             .config_override(client::upload_config())
@@ -940,11 +924,12 @@ async fn upload(
     let id = if let Some(id) = upload_id.as_ref() {
         id.clone()
     } else {
+        let new = multipart::New::of(options, &plan.key, must_be_new(plan))?;
         let create = client
             .create_multipart_upload()
             .set_metadata(metadata.clone())
             .bucket(&options.bucket)
-            .key(&plan.key)
+            .key(&new.key)
             .set_checksum_algorithm(
                 algorithm
                     .is_sha256()
@@ -955,11 +940,7 @@ async fn upload(
             .await
             .map_err(|e| e.into_service_error())
             .context("create multipart upload")?;
-        let id = created
-            .upload_id()
-            .context("S3 omitted upload ID")?
-            .to_owned();
-        id
+        new.id(created.upload_id().context("S3 omitted upload ID")?)
     };
     *upload_id = Some(id.clone());
     let mut pending = FuturesUnordered::new();
@@ -1008,25 +989,14 @@ async fn upload(
     completed.sort_by_key(|p| p.0.part_number());
     crate::descriptor_copy::fd::await_commit(commit).await?;
     drop(slot);
-    let publish = client
-        .complete_multipart_upload()
-        .bucket(&options.bucket)
-        .key(&plan.key)
-        .upload_id(&id)
-        .set_if_none_match(
-            (plan.placement.existence == crate::cli::Existence::New
-                || plan.controls.report.only_new
-                || protects_existing(plan))
-            .then(|| "*".into()),
-        )
-        .multipart_upload(
-            CompletedMultipartUpload::builder()
-                .set_parts(Some(completed.iter().map(|p| p.0.clone()).collect()))
-                .build(),
-        )
-        .customize()
-        .config_override(client::long_response_timeouts())
-        .send();
+    let publish = multipart::complete(
+        client,
+        &options.bucket,
+        &plan.key,
+        &id,
+        completed.iter().map(|part| part.0.clone()).collect(),
+        must_be_new(plan),
+    );
     let published = plan.session.window.request(publish).await;
     if let Err(error) = published {
         if protects_existing(plan)
@@ -1054,6 +1024,12 @@ async fn upload(
     }
     *upload_id = None;
     Ok(())
+}
+
+fn must_be_new(plan: &Plan<'_>) -> bool {
+    plan.placement.existence == crate::cli::Existence::New
+        || plan.controls.report.only_new
+        || protects_existing(plan)
 }
 
 fn protects_existing(plan: &Plan<'_>) -> bool {
@@ -1296,6 +1272,7 @@ async fn upload_part(
     algorithm: Algorithm,
 ) -> Result<(CompletedPart, Option<String>, u64)> {
     let controls = plan.controls;
+    let place = &multipart::Place::of(&plan.key, id);
     let length = data.len() as u64;
     plan.session.pace(length).await;
     let checksum = plan.session.checksum(algorithm, &data).await?;
@@ -1319,8 +1296,8 @@ async fn upload_part(
                     Ok(client
                         .upload_part()
                         .bucket(&plan.options.bucket)
-                        .key(&plan.key)
-                        .upload_id(id)
+                        .key(&*place.key)
+                        .upload_id(place.id)
                         .part_number(number)
                         .set_checksum_sha256(
                             algorithm.header(Algorithm::Sha256, checksum.as_deref()),

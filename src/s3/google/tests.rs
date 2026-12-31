@@ -1,0 +1,193 @@
+use super::*;
+use aws_sdk_s3::config::{Builder, Region, RequestChecksumCalculation};
+use aws_smithy_runtime_api::client::{
+    http::{http_client_fn, HttpConnector, HttpConnectorFuture, SharedHttpConnector},
+    orchestrator::HttpResponse,
+};
+use aws_smithy_types::body::SdkBody;
+
+fn credentials() -> Credentials {
+    Credentials::new("fixture-key", "fixture-secret", None, None, "test")
+}
+
+/// The signature was made by a separate program, whose requests Google accepts.
+#[test]
+fn a_signature_is_what_google_expects() {
+    let headers = BTreeMap::from([
+        ("content-type", "text/plain"),
+        ("host", "storage.googleapis.com"),
+        ("x-goog-content-sha256", "UNSIGNED-PAYLOAD"),
+        ("x-goog-date", "20261231T235959Z"),
+        ("x-goog-if-generation-match", "0"),
+        ("x-goog-meta-note", " two  words\tmore "),
+    ]);
+    let time = headers["x-goog-date"];
+    let path = "/bucket/a%20b/c%2Bd";
+    assert_eq!(
+        sign(path, &headers, time, "auto", &credentials()).unwrap(),
+        "GOOG4-HMAC-SHA256 Credential=fixture-key/20261231/auto/storage/goog4_request, \
+         SignedHeaders=content-type;host;x-goog-content-sha256;x-goog-date;\
+         x-goog-if-generation-match;x-goog-meta-note, \
+         Signature=0c48a057d4a81f1fc1a8ee2f2fbc76c17444d23a7ded425ebeccfe4324b92502"
+    );
+}
+
+/// Keeps the last request.
+#[derive(Clone, Debug, Default)]
+struct Keep(Arc<Mutex<Option<http::Request<()>>>>);
+impl HttpConnector for Keep {
+    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+        let request = request.try_into_http1x().unwrap().map(|_| ());
+        *self.0.lock().unwrap() = Some(request);
+        let answer = HttpResponse::new(200.try_into().unwrap(), SdkBody::empty());
+        HttpConnectorFuture::ready(Ok(answer))
+    }
+}
+
+/// The request that a client of Google sends if `send` is what it is to do.
+async fn sent(send: impl AsyncFnOnce(Client)) -> Option<http::Request<()>> {
+    let keep = Keep::default();
+    let connector = SharedHttpConnector::new(keep.clone());
+    let config = Builder::new()
+        .behavior_version_latest()
+        .region(Region::new("europe-west3"))
+        .endpoint_url("https://storage.googleapis.com:443")
+        .force_path_style(true)
+        .credentials_provider(credentials())
+        .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
+        .http_client(http_client_fn(move |_, _| connector.clone()))
+        .push_auth_scheme(Signing::default());
+    send(Client::from_conf(config.build())).await;
+    let request = keep.0.lock().unwrap().take();
+    request
+}
+
+fn headers(request: &http::Request<()>, start: &str) -> Vec<(String, String)> {
+    let headers = request.headers().iter();
+    let text = headers.map(|(name, value)| (name.to_string(), value.to_str().unwrap().into()));
+    let mut found: Vec<_> = text.filter(|(name, _)| name.starts_with(start)).collect();
+    found.sort();
+    found
+}
+
+#[tokio::test]
+async fn an_upload_that_must_be_new_is_one_of_google() {
+    let request = sent(async |client| {
+        let put = client.put_object().bucket("bucket").key("a b/ü+c");
+        let put = put
+            .metadata("syq-mtime", "7")
+            .storage_class("NEARLINE".into());
+        let put = put
+            .acl("private".into())
+            .checksum_sha256("sum")
+            .tagging("a=b");
+        let _ = put.content_type("text/x").if_none_match("*").send().await;
+    });
+    let request = request.await.unwrap();
+    assert_eq!(
+        request.uri(),
+        "https://storage.googleapis.com:443/bucket/a%20b/%C3%BC%2Bc"
+    );
+    assert_eq!(headers(&request, "x-amz-"), []);
+    assert_eq!(headers(&request, "if-none-match"), []);
+    let own = headers(&request, "x-goog-");
+    let time = request.headers()["x-goog-date"].to_str().unwrap();
+    let expected = [
+        ("x-goog-acl", "private"),
+        ("x-goog-content-sha256", "UNSIGNED-PAYLOAD"),
+        ("x-goog-date", time),
+        ("x-goog-if-generation-match", "0"),
+        ("x-goog-meta-syq-mtime", "7"),
+        ("x-goog-storage-class", "NEARLINE"),
+    ];
+    assert_eq!(
+        own,
+        expected.map(|(name, value)| (name.into(), value.into()))
+    );
+    // All of it is signed, and for the address without the usual port.
+    let signature = request.headers()["authorization"].to_str().unwrap();
+    let scope = format!("fixture-key/{}/europe-west3/storage/", &time[..8]);
+    assert!(signature.starts_with(&format!("GOOG4-HMAC-SHA256 Credential={scope}")));
+    let names = signature.split("SignedHeaders=").nth(1).unwrap();
+    let names: Vec<_> = names.split(", ").next().unwrap().split(';').collect();
+    let must = own.iter().map(|(name, _)| name.as_str());
+    for name in must.chain(["host", "content-type"]) {
+        assert!(names.contains(&name), "{name} is not in {signature}");
+    }
+    let mut signed = BTreeMap::from([("host", "storage.googleapis.com")]);
+    for name in names.into_iter().filter(|name| *name != "host") {
+        signed.insert(name, request.headers()[name].to_str().unwrap());
+    }
+    let path = request.uri().path();
+    let expected = sign(path, &signed, time, "europe-west3", &credentials());
+    assert_eq!(signature, expected.unwrap());
+}
+
+#[tokio::test]
+async fn a_copy_that_must_be_new_names_its_source_as_google_does() {
+    for (source, etag, expected) in [
+        (
+            "bucket/a%2Fb?versionId=17",
+            None,
+            [
+                ("x-goog-copy-source", "bucket/a%2Fb"),
+                ("x-goog-copy-source-generation", "17"),
+            ],
+        ),
+        (
+            "bucket/a%2Fb",
+            Some("\"tag\""),
+            [
+                ("x-goog-copy-source", "bucket/a%2Fb"),
+                ("x-goog-copy-source-if-match", "\"tag\""),
+            ],
+        ),
+    ] {
+        let request = sent(async |client| {
+            let copy = client.copy_object().bucket("bucket").key("to");
+            let copy = copy
+                .copy_source(source)
+                .set_copy_source_if_match(etag.map(Into::into));
+            let copy = copy.tagging_directive("COPY".into()).if_none_match("*");
+            let _ = copy.metadata_directive("COPY".into()).send().await;
+        });
+        let request = request.await.unwrap();
+        assert_eq!(headers(&request, "x-amz-"), []);
+        let own = expected.map(|(name, value)| (name.to_owned(), value.to_owned()));
+        assert_eq!(headers(&request, "x-goog-copy-source"), own);
+        assert_eq!(request.headers()["x-goog-metadata-directive"], "COPY");
+        assert_eq!(request.headers()["x-goog-if-generation-match"], "0");
+    }
+}
+
+#[tokio::test]
+async fn other_requests_stay_as_they_are() {
+    let put = sent(async |client| {
+        let put = client.put_object().bucket("bucket").key("key");
+        let _ = put.metadata("a", "b").send().await;
+    });
+    let get = sent(async |client| {
+        let get = client.get_object().bucket("bucket").key("key");
+        let _ = get.if_none_match("\"tag\"").send().await;
+    });
+    for request in [put.await.unwrap(), get.await.unwrap()] {
+        assert_eq!(headers(&request, "x-goog-"), []);
+        let signature = request.headers()["authorization"].to_str().unwrap();
+        assert!(signature.starts_with("AWS4-HMAC-SHA256 "), "{signature}");
+    }
+}
+
+/// Google would complete it, and replace what is there.
+#[tokio::test]
+async fn a_condition_that_google_would_ignore_is_not_sent() {
+    let request = sent(async |client| {
+        let complete = client
+            .complete_multipart_upload()
+            .bucket("bucket")
+            .key("key");
+        let error = complete.upload_id("id").if_none_match("*").send().await;
+        let error = aws_sdk_s3::error::DisplayErrorContext(error.unwrap_err()).to_string();
+        assert!(error.contains("no form of this request"), "{error}");
+    });
+    assert!(request.await.is_none());
+}

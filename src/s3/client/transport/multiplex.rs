@@ -147,6 +147,7 @@ pub(in crate::s3::client) fn short_object<B>(
             (whole || batched) && {
                 put_size(request).is_some()
                     && !headers.contains_key("x-amz-copy-source")
+                    && !headers.contains_key("x-goog-copy-source")
                     && !request.uri().query().is_some_and(|query| {
                         query.split('&').any(|pair| pair.starts_with("uploadId="))
                     })
