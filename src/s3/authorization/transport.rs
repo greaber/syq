@@ -212,7 +212,10 @@ pub(in crate::s3) fn signed_header(name: &str, method: &str) -> bool {
                 | "x-amz-checksum-mode"
                 | "x-amz-user-agent"
         ))
-        || matches!(name, "content-md5" | "if-match" | "if-none-match")
+        || matches!(
+            name,
+            "content-md5" | "if-match" | "if-none-match" | "cf-copy-destination-if-none-match"
+        )
         || (method == "PUT" && name == "content-length")
 }
 

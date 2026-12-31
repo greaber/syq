@@ -555,6 +555,17 @@ pub(super) fn failure<E: aws_sdk_s3::error::ProvideErrorMetadata>(
     }
 }
 
+/// The source of a copy that the service has made was not the one it is made for.
+pub(super) fn source_changed(operation: &str) -> anyhow::Error {
+    anyhow::anyhow!("the object changed at the same time").context(RequestFailure {
+        operation: operation.into(),
+        status: None,
+        region: None,
+        // A fresh run can read the source again.
+        classification: ("conflict", "unknown", None),
+    })
+}
+
 /// Keep the HTTP response status even when the provider sent no error body.
 /// Converting an SDK failure to its service error alone loses that status.
 pub(super) fn request_error<E>(

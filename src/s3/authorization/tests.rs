@@ -1459,3 +1459,32 @@ async fn a_signer_uses_the_access_keys_it_is_given() {
     assert_eq!(signer.credentials.access_key_id(), "syq-variable-key");
     assert_eq!(signer.credentials.secret_access_key(), "c2VjcmV0==");
 }
+
+/// Cloudflare R2 ignores `If-None-Match` on a copy, so a signature for one that may
+/// only create its object takes the header that R2 does enforce, and binds it.
+#[test]
+fn a_create_only_copy_on_cloudflare_is_signed_with_its_own_header() {
+    const OWN: &str = "cf-copy-destination-if-none-match";
+    let copy = Unsigned::new("PUT", "allowed/copy")
+        .header("x-amz-copy-source", "source/key")
+        .header("if-none-match", "*");
+    let request = Request {
+        source: Some(ReadAccess {
+            bucket: "source".into(),
+            scopes: vec![Scope {
+                key: "key".into(),
+                descendants: false,
+            }],
+        }),
+        ..approval()
+    };
+    let mut signer = Signer::fixture(request);
+    assert!(signer.sign(&copy).is_ok());
+    signer.configuration.endpoint = "https://account.r2.cloudflarestorage.com".into();
+    assert!(signer.sign(&copy).is_err());
+    assert!(signer.sign(&copy.clone().header(OWN, "tag")).is_err());
+    let signed = signer.sign(&copy.header(OWN, "*")).unwrap();
+    assert!(signed.contains(OWN), "{signed}");
+    // Nor can a command replace it.
+    assert!(format!("{OWN}: tag").parse::<crate::s3::Header>().is_err());
+}

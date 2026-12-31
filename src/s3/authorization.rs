@@ -412,9 +412,11 @@ fn sent_by_syq(name: &str) -> bool {
                 | "expires"
                 | "if-match"
                 | "if-none-match"
+                | "cf-copy-destination-if-none-match"
                 | "x-amz-acl"
                 | "x-amz-copy-source"
                 | "x-amz-copy-source-if-match"
+                | "x-amz-copy-source-if-unmodified-since"
                 | "x-amz-copy-source-range"
                 | "x-amz-metadata-directive"
                 | "x-amz-tagging-directive"
@@ -659,6 +661,17 @@ impl Signer {
             SigningSettings, UriPathNormalizationMode,
         };
         self.request.permits(request)?;
+        // Cloudflare R2 ignores `If-None-Match` on a copy.
+        anyhow::ensure!(
+            !self.request.create_only
+                || !request.headers.contains_key("x-amz-copy-source")
+                || !super::is_cloudflare(&self.configuration.endpoint)
+                || request
+                    .headers
+                    .get("cf-copy-destination-if-none-match")
+                    .is_some_and(|v| v == "*"),
+            "storage authorization requires create-only copies"
+        );
         self.count_deletion(request)?;
         let remaining = self
             .configuration

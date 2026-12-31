@@ -8,6 +8,7 @@ use super::{authorization::Unsigned, client, tuning::Slot};
 use anyhow::{Context, Result};
 use aws_sdk_s3::{
     operation::head_object::HeadObjectOutput,
+    primitives::{DateTime, DateTimeFormat},
     types::{CompletedMultipartUpload, CompletedPart, Tag},
     Client,
 };
@@ -18,16 +19,45 @@ use std::{
     sync::atomic::{AtomicBool, Ordering::Relaxed},
 };
 
-pub(super) const SINGLE_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
+const SINGLE_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
+
+const IF_MATCH: &str = "x-amz-copy-source-if-match";
+const IF_UNMODIFIED: &str = "x-amz-copy-source-if-unmodified-since";
 
 /// The headers of a copy request that only a single CopyObject or
 /// UploadPartCopy takes, not CreateMultipartUpload.
-const COPY_HEADERS: [&str; 4] = [
+const COPY_HEADERS: [&str; 5] = [
     "x-amz-copy-source",
-    "x-amz-copy-source-if-match",
+    IF_MATCH,
+    IF_UNMODIFIED,
     "x-amz-metadata-directive",
     "x-amz-tagging-directive",
 ];
+
+/// The largest object that `options` have copied in one request, where its parts
+/// would be of `part_size`. Google Cloud Storage takes one of any size, and cannot
+/// copy parts.
+pub(super) fn single_limit(options: &super::Options, part_size: u64) -> u64 {
+    if options.is_google() {
+        u64::MAX
+    } else if options.automatic_part_size {
+        SINGLE_LIMIT
+    } else {
+        part_size.min(SINGLE_LIMIT)
+    }
+}
+
+/// Whether `etag` is that of an object uploaded at once (`Some(false)`), which is an
+/// MD5 digest, or in parts (`Some(true)`), which is one followed by their number.
+fn in_parts(etag: &str) -> Option<bool> {
+    let etag = etag.strip_prefix('"')?.strip_suffix('"')?;
+    let (digest, parts) = etag
+        .split_once('-')
+        .map_or((etag, None), |(digest, parts)| (digest, Some(parts)));
+    let digest = digest.len() == 32 && digest.bytes().all(|b| b.is_ascii_hexdigit());
+    let number = |parts: &str| parts.parse::<u32>().is_ok();
+    (digest && parts.is_none_or(number)).then_some(parts.is_some())
+}
 
 pub(super) struct Desired {
     pub head: HeadObjectOutput,
@@ -119,6 +149,9 @@ pub(crate) struct Prepared {
     /// The single CopyObject request. A multipart copy takes its copy source
     /// and source condition for every part.
     request: Unsigned,
+    /// The ETag of the source, and whether the copy must have it too.
+    etag: String,
+    keeps_etag: bool,
     pub(super) size: u64,
     /// The condition CompleteMultipartUpload carries in place of the single
     /// request's own destination condition.
@@ -175,9 +208,10 @@ impl Prepared {
                 .header("x-amz-tagging-directive", "REPLACE")
                 .header("x-amz-tagging", &encode_tags(tags));
         }
-        let etag = request.headers["x-amz-copy-source-if-match"].clone();
-        let mut prepared = Self::new(request, size, Some(Condition::Unchanged(etag)));
-        if size <= single_limit.min(SINGLE_LIMIT) {
+        let unchanged = Condition::Unchanged(request.headers[IF_MATCH].clone());
+        let modified = head.last_modified();
+        let mut prepared = Self::new(options, request, modified, size, Some(unchanged))?;
+        if size <= single_limit {
             return Ok(prepared);
         }
         // Enlarge parts for large objects without depending on upload tuning.
@@ -207,15 +241,45 @@ impl Prepared {
         Ok(prepared)
     }
 
-    /// A copy whose single form is `request`. `complete` is the condition a
+    /// A copy whose single form is `request`, of a source that it names by its ETag
+    /// and that was last written at `modified`. `complete` is the condition a
     /// multipart form completes under.
-    pub(super) fn new(request: Unsigned, size: u64, complete: Option<Condition>) -> Self {
-        Self {
+    pub(super) fn new(
+        options: &super::Options,
+        mut request: Unsigned,
+        modified: Option<&DateTime>,
+        size: u64,
+        complete: Option<Condition>,
+    ) -> Result<Self> {
+        let etag = request.headers[IF_MATCH].clone();
+        let mut keeps_etag = false;
+        // Google Cloud Storage refuses any ETag here but an MD5 digest, though it
+        // enforces that the source has not been written since. That leaves what
+        // was written in the same second.
+        if options.is_google() && in_parts(&etag) != Some(false) {
+            let modified = modified.context("S3 omitted Last-Modified")?;
+            let modified = modified.fmt(DateTimeFormat::HttpDate)?;
+            request.headers.remove(IF_MATCH);
+            request.headers.insert(IF_UNMODIFIED.into(), modified);
+            // A copy of all of the source is good even then. One with metadata of
+            // its own must be of the contents that these belong to. It has the ETag
+            // of its source if that was uploaded in parts, and otherwise a new one.
+            let replaces = request.headers.get("x-amz-metadata-directive");
+            keeps_etag = replaces.is_some_and(|directive| directive == "REPLACE");
+            anyhow::ensure!(
+                !keeps_etag || in_parts(&etag) == Some(true),
+                "cannot change the metadata of S3 object {:?}: Google Cloud Storage cannot tell whether its contents stay the same meanwhile, since it was put together from other objects or is encrypted with a key of yours",
+                request.key
+            );
+        }
+        Ok(Self {
             request,
+            etag,
+            keeps_etag,
             size,
             complete,
             multipart: None,
-        }
+        })
     }
 
     /// Copy in parts instead, creating the destination with `headers` and
@@ -266,7 +330,7 @@ impl Prepared {
     }
 
     pub(super) fn matches(&self, etag: &str) -> bool {
-        self.request.headers["x-amz-copy-source-if-match"] == etag
+        self.etag == etag
     }
 
     fn header(&self, name: &str) -> &str {
@@ -285,10 +349,7 @@ impl Prepared {
                     .query("uploadId", id)
                     .query("partNumber", &number.to_string())
                     .header("x-amz-copy-source", self.header("x-amz-copy-source"))
-                    .header(
-                        "x-amz-copy-source-if-match",
-                        self.header("x-amz-copy-source-if-match"),
-                    )
+                    .header(IF_MATCH, self.header(IF_MATCH))
                     .header("x-amz-copy-source-range", &format!("bytes={start}-{end}")),
             );
         }
@@ -355,7 +416,12 @@ impl Prepared {
         let Some(Multipart { id, part_size }) = &self.multipart else {
             let mut permit = acquire().await?;
             permit
-                .run(copy_object(client, bucket, self.request.clone()))
+                .run(copy_object(
+                    client,
+                    bucket,
+                    self.request.clone(),
+                    self.keeps_etag.then_some(&self.etag),
+                ))
                 .await?;
             copied(&mut permit, self.size);
             return Ok(());
@@ -380,7 +446,7 @@ impl Prepared {
                             .upload_id(id)
                             .part_number(number)
                             .copy_source(self.header("x-amz-copy-source"))
-                            .copy_source_if_match(self.header("x-amz-copy-source-if-match"))
+                            .copy_source_if_match(self.header(IF_MATCH))
                             .copy_source_range(format!("bytes={start}-{end}"))
                             .customize()
                             .config_override(super::client::long_response_timeouts())
@@ -450,13 +516,19 @@ impl Prepared {
     }
 }
 
-/// Send a single CopyObject with exactly the described headers.
-async fn copy_object(client: &Client, bucket: &str, request: Unsigned) -> Result<()> {
+/// Send a single CopyObject with exactly the described headers. The copy must have
+/// the ETag `keeps`, if any.
+async fn copy_object(
+    client: &Client,
+    bucket: &str,
+    request: Unsigned,
+    keeps: Option<&String>,
+) -> Result<()> {
     // If both ends have preconditions, a 412 could be a destination
     // policy refusal. Only identify a changed source when unambiguous.
     let source_only =
         !request.headers.contains_key("if-none-match") && !request.headers.contains_key("if-match");
-    client
+    let copied = client
         .copy_object()
         .bucket(bucket)
         .key(&request.key)
@@ -472,6 +544,10 @@ async fn copy_object(client: &Client, bucket: &str, request: Unsigned) -> Result
         .send()
         .await
         .map_err(|error| copy_error(error, source_only))?;
+    let etag = copied.copy_object_result().and_then(|copy| copy.e_tag());
+    if keeps.is_some_and(|keeps| etag != Some(keeps)) {
+        return Err(client::source_changed("S3 server-side copy"));
+    }
     Ok(())
 }
 
@@ -514,6 +590,52 @@ mod tests {
         let update =
             super::client::metadata_update_request("my-bucket", "a/b", &head, &head, &[]).unwrap();
         assert_eq!(update.headers["x-amz-copy-source"], "my-bucket/a%2Fb");
+    }
+
+    #[test]
+    fn a_copy_names_its_source_as_the_service_can_compare_it() {
+        use super::*;
+        const MD5: &str = "\"398533d48111e9f664b1f64cb10c4b63\"";
+        const PARTS: &str = "\"5534f1b09fbb75c5390fdccfe0391d5e-2\"";
+        const COMPOSED: &str = "\"-CPKMieGe/pgDEAE=\"";
+        const GOOGLE: &str = "https://storage.googleapis.com";
+        const OTHER: &str = "https://t3.storage.dev";
+        let modified = DateTime::from_secs(1_600_000_000);
+        // Whether the source is named by its ETag, and whether the copy must have it.
+        // There is none that would bring its own metadata to a composed object.
+        for (endpoint, etag, directive, expected) in [
+            (GOOGLE, MD5, "COPY", Some((true, false))),
+            (GOOGLE, MD5, "REPLACE", Some((true, false))),
+            (GOOGLE, PARTS, "COPY", Some((false, false))),
+            (GOOGLE, PARTS, "REPLACE", Some((false, true))),
+            (GOOGLE, COMPOSED, "COPY", Some((false, false))),
+            (GOOGLE, COMPOSED, "REPLACE", None),
+            (OTHER, PARTS, "REPLACE", Some((true, false))),
+        ] {
+            let endpoint = format!("--s3-endpoint={endpoint}");
+            let command = ["cp", "a", "--to", "s3://bucket", "--as", "b", &endpoint];
+            let args = crate::cli::Args::parse_args(&command.map(Into::into)).unwrap();
+            let options = args.storage.options.unwrap();
+            let request = Unsigned::new("PUT", "key")
+                .header(IF_MATCH, etag)
+                .header("x-amz-metadata-directive", directive);
+            let copy = Prepared::new(&options, request, Some(&modified), 1, None);
+            let case = format!("{endpoint} {etag} {directive}");
+            let Some((named, keeps)) = expected else {
+                assert!(copy.is_err(), "{case}");
+                continue;
+            };
+            let copy = copy.unwrap();
+            let headers = &copy.request.headers;
+            let (name, value) = match named {
+                true => (IF_MATCH, etag),
+                false => (IF_UNMODIFIED, "Sun, 13 Sep 2020 12:26:40 GMT"),
+            };
+            assert_eq!(headers.get(name).map(String::as_str), Some(value), "{case}");
+            assert_eq!(headers.contains_key(IF_MATCH), named, "{case}");
+            assert_eq!(copy.keeps_etag, keeps, "{case}");
+            assert!(copy.matches(etag), "{case}");
+        }
     }
 
     #[test]
