@@ -2,7 +2,7 @@
 
 use super::connection::{Broken, Connection, Counters, PAUSE};
 use super::packet::{self, After, Keys, Packet, Side, UDP_OVERHEAD};
-use super::rate::Controller;
+use super::rate::{Controller, Incoming, Speed};
 use super::{Time, MILLISECOND};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -42,6 +42,21 @@ pub(super) struct PortRequest {
 /// The most threads that share one end's connections.
 const MOST_THREADS: usize = 4;
 
+pub(super) struct Speedometer(Arc<Common>);
+
+impl Speedometer {
+    /// How fast this end would go on sending.
+    pub(super) fn sending(&self) -> Option<Speed> {
+        self.0.path.lock().unwrap().speed()
+    }
+
+    /// How fast the other end could go on.
+    pub(super) fn receiving(&self) -> Option<Speed> {
+        let round_trip = self.0.path.lock().unwrap().known_round_trips()?.1;
+        self.0.incoming.lock().unwrap().speed(round_trip)
+    }
+}
+
 /// What the threads that share one end's connections have in common.
 struct Common {
     keys: Keys,
@@ -53,6 +68,9 @@ struct Common {
     unread: [AtomicU64; MOST_THREADS],
     /// Since when and until when something arrived, without a long pause.
     arriving: [AtomicU64; 2],
+    /// Bytes of data that have arrived, and what that says of the other end's way here.
+    received: AtomicU64,
+    incoming: Mutex<Incoming>,
 }
 
 impl Common {
@@ -100,6 +118,8 @@ pub(super) struct Engine {
     turn: usize,
     /// Until then no connection has anything to do but send data.
     attention: Time,
+    /// When it was last noted how much had arrived.
+    weighed_at: Time,
     /// A packet arrived that the other end's writer sent nothing after.
     pause: bool,
     /// Connections that failed since the owner last asked.
@@ -112,6 +132,7 @@ impl Engine {
         secret: &[u8],
         now: Time,
         round_trip: Option<Time>,
+        speed: Option<Speed>,
         segment: usize,
     ) -> Self {
         Self {
@@ -119,11 +140,13 @@ impl Engine {
             coordinator: false,
             common: Arc::new(Common {
                 keys: Keys::new(secret, side),
-                path: Mutex::new(Controller::new(now, round_trip)),
+                path: Mutex::new(Controller::new(now, round_trip, speed)),
                 threads: AtomicUsize::new(1),
                 hungry: Default::default(),
                 unread: Default::default(),
                 arriving: [now, now].map(AtomicU64::new),
+                received: AtomicU64::new(0),
+                incoming: Default::default(),
             }),
             thread: 0,
             segment,
@@ -135,6 +158,7 @@ impl Engine {
             used: std::collections::HashSet::new(),
             turn: 0,
             attention: 0,
+            weighed_at: 0,
             pause: false,
             failed: Vec::new(),
         }
@@ -164,9 +188,15 @@ impl Engine {
             used: std::collections::HashSet::new(),
             turn: 0,
             attention: 0,
+            weighed_at: 0,
             pause: false,
             failed: Vec::new(),
         })
+    }
+
+    /// What tells how fast the path is, also once this engine has gone to a thread.
+    pub(super) fn speedometer(&self) -> Speedometer {
+        Speedometer(self.common.clone())
     }
 
     pub(super) fn path(&self) -> MutexGuard<'_, Controller> {
@@ -186,7 +216,9 @@ impl Engine {
 
     /// Start connection `id`, which must not have been used before.
     pub(super) fn open(&mut self, now: Time, id: u32) -> usize {
-        self.adopt(Connection::new(id, self.side, now, self.coordinator))
+        let mut connection = Connection::new(id, self.side, now, self.coordinator);
+        connection.may_send(self.path().first_window());
+        self.adopt(connection)
     }
 
     /// Hand a connection over to another thread's engine.
@@ -325,7 +357,16 @@ impl Engine {
         });
         let connection = self.connections[slot].as_mut().expect("an open connection");
         let from_peer = connection.is_looked_for(number);
-        self.pause |= matches!(packet, Packet::Data { after, .. } if after != After::More);
+        if let Packet::Data { after, bytes, .. } = &packet {
+            self.pause |= *after != After::More;
+            let bytes = bytes.len() as u64;
+            let received = common.received.fetch_add(bytes, Ordering::Relaxed) + bytes;
+            // A client remembers it.
+            if self.side == Side::Client && now >= self.weighed_at + MILLISECOND {
+                self.weighed_at = now;
+                common.incoming.lock().unwrap().add(arrival, received);
+            }
+        }
         if let Err(broken) = connection.receive(now, arrival, number, packet, &common.path) {
             self.failed.push((slot, broken));
         }
@@ -333,6 +374,15 @@ impl Engine {
         if let Some(segment) = connection.told_segment() {
             if self.side == Side::Server {
                 self.segment = segment.clamp(SMALL_SEGMENT / 2, self.segment_limit);
+            }
+        }
+        if let Some(speed) = connection.told_speed() {
+            if self.side == Side::Server {
+                let mut path = common.path.lock().unwrap();
+                path.begin_with(speed);
+                connection.may_send(path.first_window());
+            } else {
+                common.incoming.lock().unwrap().told = Some(speed);
             }
         }
         // Timers are looked at once for all that has arrived.
@@ -482,7 +532,7 @@ impl Engine {
         self.turn = slot + 1;
         let keys = &self.common.keys;
         let connection = self.connections[slot].as_mut().expect("an open connection");
-        if connection.wants_window(&path) {
+        if connection.wants_window(&path) || self.side == Side::Server && path.has_news() {
             connection.push_ping(now, out, self.segment, &mut path, keys);
             return Some(slot);
         }
@@ -579,7 +629,7 @@ mod tests {
     #[test]
     fn a_late_request_from_an_old_address_cannot_replace_the_new_challenge() {
         let client = packet::Keys::new(&[2; 32], Side::Client);
-        let mut server = Engine::new(Side::Server, &[2; 32], 0, None, SMALL_SEGMENT);
+        let mut server = Engine::new(Side::Server, &[2; 32], 0, None, None, SMALL_SEGMENT);
         let mut old = packet::probe(&client, 10, 5, packet::Probe::Ask, SMALL_SEGMENT);
         let mut new = packet::let_in(&client, 11, 40001, None, true);
         // The new address's request reaches the server first. Both
@@ -607,7 +657,7 @@ mod tests {
 
     #[test]
     fn time_counts_as_lost_only_while_some_thread_has_data() {
-        let mut client = Engine::new(Side::Client, &[3; 32], 0, None, SMALL_SEGMENT);
+        let mut client = Engine::new(Side::Client, &[3; 32], 0, None, None, SMALL_SEGMENT);
         let mut other = client.another(2).unwrap();
         client.open(0, 7);
         other.open(0, 8);
@@ -633,7 +683,7 @@ mod tests {
 
     #[test]
     fn what_is_missing_after_a_long_queue_is_asked_for_once_nothing_arrives() {
-        let mut client = Engine::new(Side::Client, &[3; 32], 0, None, SMALL_SEGMENT);
+        let mut client = Engine::new(Side::Client, &[3; 32], 0, None, None, SMALL_SEGMENT);
         client.open(0, 7);
         client.connection(0).write(vec![0; 10_000]);
         let mut out = Vec::new();
@@ -658,8 +708,8 @@ mod tests {
 
     #[test]
     fn only_one_of_a_servers_engines_takes_connections_and_probes() {
-        let mut client = Engine::new(Side::Client, &[3; 32], 0, None, SMALL_SEGMENT);
-        let mut server = Engine::new(Side::Server, &[3; 32], 0, None, SMALL_SEGMENT);
+        let mut client = Engine::new(Side::Client, &[3; 32], 0, None, None, SMALL_SEGMENT);
+        let mut server = Engine::new(Side::Server, &[3; 32], 0, None, None, SMALL_SEGMENT);
         let mut helper = server.another(2).unwrap();
         assert!(server.another(2).is_none());
         client.open(0, 7);
@@ -686,8 +736,8 @@ mod tests {
 
     #[test]
     fn a_server_looks_for_a_client_until_an_answer_gets_there() {
-        let mut client = Engine::new(Side::Client, &[3; 32], 0, None, SMALL_SEGMENT);
-        let mut server = Engine::new(Side::Server, &[3; 32], 0, None, SMALL_SEGMENT);
+        let mut client = Engine::new(Side::Client, &[3; 32], 0, None, None, SMALL_SEGMENT);
+        let mut server = Engine::new(Side::Server, &[3; 32], 0, None, None, SMALL_SEGMENT);
         client.open(0, 7);
         let ask = |client: &mut Engine, now| {
             client.connection(0).write(b"hello".to_vec());
@@ -728,7 +778,8 @@ mod tests {
 
     impl Ends {
         fn new(round_trip: Time) -> Self {
-            let engine = |side| Engine::new(side, &[3; 32], 0, Some(round_trip), SMALL_SEGMENT);
+            let engine =
+                |side| Engine::new(side, &[3; 32], 0, Some(round_trip), None, SMALL_SEGMENT);
             Self {
                 engines: [Side::Client, Side::Server].map(engine),
                 now: 0,
@@ -778,13 +829,57 @@ mod tests {
                     self.engines[end].receive(self.now, self.now, &mut datagram);
                 }
                 // Readers keep up.
-                for slot in 0..self.engines[1].connections.len() {
-                    let connection = self.engines[1].connection(slot);
-                    while connection.take().is_some() {}
-                    connection.read_to(self.now, connection.taken());
+                for engine in &mut self.engines {
+                    for slot in 0..engine.connections.len() {
+                        let connection = engine.connection(slot);
+                        while connection.take().is_some() {}
+                        connection.read_to(self.now, connection.taken());
+                    }
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_client_says_how_fast_a_server_can_begin_and_hears_how_fast_it_went() {
+        let of_an_earlier_copy = Speed {
+            rate: 5e6,
+            round_trip: std::time::Duration::from_millis(100),
+            at_least: false,
+            smooth: false,
+        };
+        let mut sent = [0, 0];
+        for (known, sent) in [None, Some(of_an_earlier_copy)].into_iter().zip(&mut sent) {
+            let mut ends = Ends::new(100 * MILLISECOND);
+            ends.engines[0].path().tell(known);
+            ends.engines[0].open(0, 7);
+            ends.write(0, 0, 100);
+            ends.run(51 * MILLISECOND, |_| 50 * MILLISECOND, |_| false);
+            ends.write(1, 0, 1 << 20);
+            // Before the client can have said that anything arrived.
+            ends.pass(
+                99 * MILLISECOND,
+                |_| 50 * MILLISECOND,
+                |end, _| {
+                    *sent += end;
+                    true
+                },
+            );
+        }
+        let bytes = sent.map(|packets| packets * SMALL_SEGMENT);
+        assert!((150_000..250_000).contains(&bytes[0]), "{bytes:?}");
+        assert!((400_000..520_000).contains(&bytes[1]), "{bytes:?}");
+
+        let mut ends = Ends::new(100 * MILLISECOND);
+        ends.engines[0].open(0, 7);
+        ends.write(0, 0, 100);
+        ends.run(60 * MILLISECOND, |_| 50 * MILLISECOND, |_| false);
+        let speedometer = ends.engines[0].speedometer();
+        assert!(speedometer.receiving().is_none());
+        *ends.engines[1].path() = Controller::cruising(100 * MILLISECOND, 5e6);
+        ends.write(1, 0, 1000);
+        ends.run(60 * MILLISECOND, |_| 50 * MILLISECOND, |_| false);
+        assert_eq!(speedometer.receiving(), Some(of_an_earlier_copy));
     }
 
     #[test]

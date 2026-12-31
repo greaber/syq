@@ -115,7 +115,8 @@ pub(crate) fn path_connection(
                 .first(&addresses, until)
                 .filter(|route| stream.is_none() || route.round_trip >= shortest)
                 .context("no eligible UDP address for the selected data link")?;
-            let client = datagrams::Client::new(route, &secret, None, || false, || {})?;
+            let client =
+                datagrams::Client::new(route, &secret, None, Default::default(), || false, || {})?;
             let connection = client.connect()?;
             Ok((client, connection, route.address))
         };

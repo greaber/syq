@@ -8587,6 +8587,11 @@ fn run_transfer(
     for (_, pending) in pending_tcp_setups.take() {
         pending.remember();
     }
+    for endpoint in [&src_ep, &dst_ep] {
+        if let Some(spec) = real_remote_spec(endpoint) {
+            spec.remember_speed();
+        }
+    }
     args.transfer.connections = connections.get();
     if let Some(dst_ctl) = &mut dst_ctl {
         // Every change is settled: end the destination's results, which also

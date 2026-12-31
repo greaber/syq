@@ -9,6 +9,7 @@ mod paths;
 
 use super::engine::{Engine, Received};
 use super::packet::Side;
+use super::rate::Speed;
 use super::{Time, MILLISECOND, SECOND};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -508,6 +509,8 @@ struct Copy {
     sends_once: bool,
     /// How late the client's and the server's timers are. What arrives wakes them in time.
     late: [Time; 2],
+    /// What an earlier copy has found out.
+    speed: Option<Speed>,
     seed: u64,
     limit: Time,
     /// Print what the sender is doing every tenth of a second.
@@ -530,6 +533,8 @@ struct Outcome {
     held: u64,
     /// Why the first connection failed, if one did.
     failed: Option<&'static str>,
+    /// For a later copy.
+    speed: Option<Speed>,
 }
 
 fn pattern(connection: usize, offset: u64) -> u8 {
@@ -553,6 +558,7 @@ impl Copy {
             writer: None,
             sends_once: false,
             late: [0; 2],
+            speed: None,
             seed: 1,
             limit: 600 * SECOND,
             trace: false,
@@ -578,6 +584,7 @@ impl Copy {
             writer,
             sends_once,
             late,
+            speed,
             seed,
             limit,
             trace,
@@ -586,8 +593,8 @@ impl Copy {
         let round_trip = there.delay + back.delay;
         let mut links = [back, there];
         let mut engines = [
-            Engine::new(Side::Client, &[9; 32], 0, Some(round_trip), 1472),
-            Engine::new(Side::Server, &[9; 32], 0, None, 1472),
+            Engine::new(Side::Client, &[9; 32], 0, Some(round_trip), speed, 1472),
+            Engine::new(Side::Server, &[9; 32], 0, None, None, 1472),
         ];
         // The receiver's clock has an origin of its own.
         let skew = 1_000_000 * SECOND;
@@ -817,6 +824,7 @@ impl Copy {
             resent += counters.packets_resent;
         }
         let rival_packets: u64 = cubic.iter().map(|rival| rival.delivered).sum();
+        let speed = engines[0].path().speed();
         Outcome {
             seconds,
             rate: total as f64 / seconds,
@@ -827,6 +835,7 @@ impl Copy {
             rival_rate: rival_packets as f64 * 1500.0 / seconds,
             held,
             failed: failed.map(|(_, super::connection::Broken(reason))| reason),
+            speed,
         }
     }
 }
@@ -837,8 +846,9 @@ impl Copy {
 struct Crowd {
     there: Link,
     back: Link,
-    /// When each copy begins.
+    /// When each copy begins, and what an earlier one has found out.
     copies: Vec<Time>,
+    speed: Option<Speed>,
     /// How many connections each has, every other of which takes so much longer there.
     connections: usize,
     longer: Time,
@@ -876,6 +886,7 @@ impl Crowd {
             there,
             back,
             copies,
+            speed,
             connections,
             longer,
             cubic,
@@ -891,14 +902,20 @@ impl Crowd {
         let mut engines: Vec<[Engine; 2]> = copies
             .iter()
             .map(|began| {
-                let mut client =
-                    Engine::new(Side::Client, &[9; 32], *began, Some(round_trip), 1472);
+                let mut client = Engine::new(
+                    Side::Client,
+                    &[9; 32],
+                    *began,
+                    Some(round_trip),
+                    speed,
+                    1472,
+                );
                 for id in 0..connections {
                     client.open(*began, id as u32 + 1);
                 }
                 [
                     client,
-                    Engine::new(Side::Server, &[9; 32], *began, None, 1472),
+                    Engine::new(Side::Server, &[9; 32], *began, None, None, 1472),
                 ]
             })
             .collect();

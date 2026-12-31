@@ -2,11 +2,12 @@
 
 use super::connection::{Broken, Connection, STUCK};
 use super::doorbell::{Doorbell, AHEAD, REPEATS};
-use super::engine::{Engine, Received};
+use super::engine::{Engine, Received, Speedometer};
 use super::packet::{Side, CHALLENGE_SIZE};
 use super::peers::Peers;
 use super::socket::{self, now, Arrival, Peer, Receiver, Sender};
 use super::stream::{Mailbox, Message, Report, Shared, Stream, CLOSED};
+use super::Speeds;
 use super::{Coordinator, Time, MILLISECOND, SECOND};
 use std::collections::HashMap;
 use std::io;
@@ -957,15 +958,17 @@ impl Drop for Reactor {
 pub(super) fn start(
     side: Side,
     secret: &[u8],
-    round_trip: Option<Time>,
+    (round_trip, speeds): (Option<Time>, Speeds),
     segment: usize,
     accepting: Option<Accepting>,
     doubts: Option<Coordinator>,
     doorbell: Option<Doorbell>,
-) -> io::Result<Arc<Mailbox>> {
-    let mut engine = Engine::new(side, secret, now(), round_trip, segment);
+) -> io::Result<(Arc<Mailbox>, Speedometer)> {
+    let mut engine = Engine::new(side, secret, now(), round_trip, speeds.to_server, segment);
+    engine.path().tell(speeds.from_server);
     engine.coordinator = doubts.is_some();
-    spawn(engine, accepting, doubts, doorbell)
+    let speedometer = engine.speedometer();
+    Ok((spawn(engine, accepting, doubts, doorbell)?, speedometer))
 }
 
 fn spawn(
@@ -989,7 +992,7 @@ mod tests {
     #[test]
     fn a_reactor_does_without_pauses_for_packets_where_timers_are_late() {
         let new = || {
-            let engine = Engine::new(Side::Client, &[1; 32], now(), None, 1200);
+            let engine = Engine::new(Side::Client, &[1; 32], now(), None, None, 1200);
             Reactor::new(engine, Mailbox::new().unwrap(), None, None, None)
         };
         let mut reactor = new();
@@ -1023,7 +1026,14 @@ mod tests {
         let address = server.local_addr().unwrap();
         let secret = &[1; 32];
         let initial = now() - 610 * MILLISECOND;
-        let engine = Engine::new(Side::Client, secret, initial, Some(600 * MILLISECOND), 1200);
+        let engine = Engine::new(
+            Side::Client,
+            secret,
+            initial,
+            Some(600 * MILLISECOND),
+            None,
+            1200,
+        );
         let mailbox = Mailbox::new().unwrap();
         let bell = Doorbell::new(
             socket::unconnected(address).unwrap(),
@@ -1077,7 +1087,7 @@ mod tests {
                 },
                 unasked_since,
             };
-            let engine = Engine::new(Side::Server, &[1; 32], now(), None, 1200);
+            let engine = Engine::new(Side::Server, &[1; 32], now(), None, None, 1200);
             let mailbox = Mailbox::new().unwrap();
             Reactor::new(engine, mailbox, Some(accepting), None, None).stopped()
         };

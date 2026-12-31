@@ -32,6 +32,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use syq_proto::udp::Speed;
 
 const HOUR: Duration = Duration::from_secs(60 * 60);
 const DAY: Duration = Duration::from_secs(24 * HOUR.as_secs());
@@ -42,6 +43,10 @@ const MARGIN: Duration = Duration::from_millis(20);
 /// How long an answer of the data port is remembered. If none comes then, a small copy
 /// waits in vain once. If this was forgotten too soon, one is slower than it could be.
 const ANSWERED: Duration = Duration::from_secs(30 * DAY.as_secs());
+
+/// How long a copy begins as fast as an earlier one went on. If the path is slower by then,
+/// it carries too much for a round trip or two.
+const FAST_FOR: Duration = HOUR;
 
 /// More than one of these files ever takes.
 const MOST_BYTES: usize = 16 << 10;
@@ -173,6 +178,48 @@ struct OneWay {
     udp_was_slower: Option<Moment>,
     #[serde(skip_serializing_if = "Option::is_none")]
     udp_was_faster: Option<Moment>,
+    /// How fast UDP can begin.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    udp_speed: Option<UdpSpeed>,
+}
+
+/// `syq_proto::udp::Speed`, and when it was so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct UdpSpeed {
+    at: Moment,
+    bytes_per_second: u64,
+    round_trip_us: u64,
+    at_least: bool,
+    smooth: bool,
+}
+
+impl UdpSpeed {
+    fn new(speed: Speed) -> Self {
+        Self {
+            at: Moment::now(),
+            bytes_per_second: speed.rate as u64,
+            round_trip_us: speed.round_trip.as_micros() as u64,
+            at_least: speed.at_least,
+            smooth: speed.smooth,
+        }
+    }
+
+    fn get(&self) -> Option<Speed> {
+        self.at.is_within(FAST_FOR).then(|| Speed {
+            rate: self.bytes_per_second as f64,
+            round_trip: Duration::from_micros(self.round_trip_us),
+            at_least: self.at_least,
+            smooth: self.smooth,
+        })
+    }
+
+    /// Whether this one says nothing new after another one that is still young.
+    fn repeats(&self, earlier: &Self) -> bool {
+        let (now, before) = (self.bytes_per_second, earlier.bytes_per_second);
+        let same = now.abs_diff(before) <= before / 4
+            && (self.at_least, self.smooth) == (earlier.at_least, earlier.smooth);
+        same && earlier.at.is_within(FAST_FOR / 4)
+    }
 }
 
 /// What is remembered of one server, as it is reached from one network. The default is
@@ -372,6 +419,24 @@ impl UdpMemory {
     pub(crate) fn forget(&self) {
         self.note(|it| (it.udp_was_slower, it.udp_was_faster) = (None, None));
     }
+
+    /// How fast its data can begin to go.
+    pub(super) fn speed(&self) -> Option<Speed> {
+        self.facts().udp_speed.as_ref()?.get()
+    }
+
+    /// It would go on at this `speed` now.
+    pub(super) fn note_speed(&self, speed: Speed) {
+        self.note(|it| {
+            let now = UdpSpeed::new(speed);
+            let is_known = it.udp_speed.is_some_and(|before| {
+                before.get().is_some_and(|it| it.outlasts(&speed)) || now.repeats(&before)
+            });
+            if !is_known {
+                it.udp_speed = Some(now);
+            }
+        });
+    }
 }
 
 /// The second half of an IPv6 address may change every day.
@@ -479,7 +544,7 @@ fn remove(directory: &File, name: &OsStr) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 
     /// As if what is remembered of it had been noted so much earlier or later.
     fn shift(of: &Memory, seconds: i64) {
@@ -494,7 +559,9 @@ mod tests {
             &mut from.udp_was_slower,
             &mut from.udp_was_faster,
         ];
-        for moment in moments.into_iter().flatten() {
+        let speeds = [&mut to.udp_speed, &mut from.udp_speed];
+        let speeds = speeds.into_iter().flatten().map(|speed| &mut speed.at);
+        for moment in moments.into_iter().flatten().chain(speeds) {
             moment.0 = moment.0.checked_add_signed(seconds).unwrap();
         }
         place.write(&facts).unwrap();
@@ -595,6 +662,47 @@ mod tests {
         assert_eq!(Directory::for_test(cache.path()).files().unwrap().len(), 1);
         // Nothing can be remembered without a place for it.
         assert!(!UdpMemory::default().note_slower());
+    }
+
+    #[test]
+    fn a_speed_is_remembered_for_each_way_and_for_an_hour() {
+        let cache = crate::test_support::tempdir().unwrap();
+        let look_up = |way| Memory::for_test(cache.path(), "box").going(way);
+        let (to, from) = (|| look_up(Way::ToServer), || look_up(Way::FromServer));
+        let speed = |megabytes: f64, at_least| Speed {
+            rate: megabytes * 1e6,
+            round_trip: Duration::from_millis(100),
+            at_least,
+            smooth: at_least,
+        };
+        assert_eq!(to().speed(), None);
+        to().note_speed(speed(80.0, false));
+        assert_eq!(to().speed(), Some(speed(80.0, false)));
+        assert_eq!(from().speed(), None);
+        from().note_speed(speed(9.0, true));
+        assert_eq!(from().speed(), Some(speed(9.0, true)));
+        // A copy with too little to send to find out does not count against it.
+        to().note_speed(speed(20.0, true));
+        assert_eq!(to().speed(), Some(speed(80.0, false)));
+        // Nor does it confirm that. So another one finds out again after an hour.
+        shift(&to().memory, -seconds(HOUR / 2));
+        to().note_speed(speed(20.0, true));
+        assert_eq!(to().speed(), Some(speed(80.0, false)));
+        shift(&to().memory, -seconds(HOUR / 2));
+        assert_eq!(to().speed(), None);
+        to().note_speed(speed(20.0, true));
+        assert_eq!(to().speed(), Some(speed(20.0, true)));
+        // Another copy finds it slower.
+        to().note_speed(speed(70.0, false));
+        to().note_speed(speed(30.0, false));
+        assert_eq!(to().speed(), Some(speed(30.0, false)));
+        // One that finds nothing new does not write.
+        let file = to().memory.place.unwrap().path();
+        let written = || std::fs::metadata(&file).unwrap().ino();
+        let before = written();
+        to().note_speed(speed(29.0, false));
+        assert_eq!(written(), before);
+        assert_eq!(UdpMemory::default().speed(), None);
     }
 
     #[test]

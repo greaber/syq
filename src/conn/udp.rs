@@ -75,6 +75,22 @@ impl UdpListener {
         self
     }
 
+    /// How fast the data of files can begin to come or go.
+    fn speeds(&self) -> udp::Speeds {
+        let speed = self.memory.speed();
+        match self.way {
+            Some(Way::ToServer) => udp::Speeds {
+                to_server: speed,
+                ..Default::default()
+            },
+            Some(Way::FromServer) => udp::Speeds {
+                from_server: speed,
+                ..Default::default()
+            },
+            None => Default::default(),
+        }
+    }
+
     #[cfg(debug_assertions)]
     pub(crate) fn for_test(mut self, wait_for_answer: bool) -> Self {
         self.shortest = Duration::ZERO;
@@ -490,7 +506,16 @@ impl UdpRoute {
         };
         match &*self.choice.lock().unwrap() {
             Choice::Open(_) => format!("UDP port {port}: no answer yet"),
-            Choice::Udp(route, ..) | Choice::Reverse(route) => answered(route),
+            Choice::Udp(route, ..) => {
+                let speed = self.listener.memory.speed();
+                let speed = speed.filter(|speed| speed.is_of(route.round_trip));
+                let known = speed.map_or_else(String::new, |speed| {
+                    let speed = crate::progress::human(speed.rate as u64);
+                    format!("; beginning at {speed}/s, as an earlier copy found out")
+                });
+                answered(route) + &known
+            }
+            Choice::Reverse(route) => answered(route),
             Choice::Near(route) => {
                 let shortest = self.listener.shortest.as_millis();
                 format!("{}; used from {shortest} ms on", answered(route))
@@ -716,6 +741,7 @@ impl UdpRoute {
                     *route,
                     secret,
                     doorbell,
+                    self.listener.speeds(),
                     tcp_works,
                     self.when_held_back(route.round_trip),
                 )
@@ -731,6 +757,22 @@ impl UdpRoute {
             }
         }
         Some((client.clone()?, *route))
+    }
+
+    /// The copy has moved all its data. Remember for the next one how fast that went.
+    pub(crate) fn remember_speed(&self) {
+        let Choice::Udp(_, _, Some(client)) = &*self.choice.lock().unwrap() else {
+            return;
+        };
+        let speeds = client.speeds();
+        let speed = match self.listener.way {
+            Some(Way::ToServer) => speeds.to_server,
+            Some(Way::FromServer) => speeds.from_server,
+            None => None,
+        };
+        if let Some(speed) = speed.filter(|_| !self.gave_up()) {
+            self.listener.memory.note_speed(speed);
+        }
     }
 
     /// Go the other way from now on after `error` ended a connection.

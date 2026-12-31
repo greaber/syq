@@ -82,8 +82,8 @@ impl Exchanges {
         }
         let mut rng = Rng::new(seed);
         let mut engines = [
-            Engine::new(Side::Client, &[9; 32], 0, Some(round_trip), 1472),
-            Engine::new(Side::Server, &[9; 32], 0, None, 1472),
+            Engine::new(Side::Client, &[9; 32], 0, Some(round_trip), None, 1472),
+            Engine::new(Side::Server, &[9; 32], 0, None, None, 1472),
         ];
         for id in 0..connections {
             engines[0].open(0, id as u32 + 1);
@@ -256,6 +256,21 @@ fn a_slow_reader_holds_up_the_sender_and_not_much_memory_stalled() {
     copy.connections = 16;
     copy.stall = Some((SECOND, 4 * SECOND));
     check_slow_reader(copy, 35e6);
+}
+
+#[test]
+fn a_slow_reader_holds_up_the_sender_and_not_much_memory_stalled_at_once() {
+    // An earlier copy found the path fast.
+    let mut copy = Copy::new(200 << 20, 1000.0, 150 * MILLISECOND, 30 * MILLISECOND);
+    copy.speed = Some(Speed {
+        rate: 125e6,
+        round_trip: std::time::Duration::from_millis(150),
+        at_least: false,
+        smooth: false,
+    });
+    copy.connections = 16;
+    copy.stall = Some((0, 4 * SECOND));
+    check_slow_reader(copy, 30e6);
 }
 
 #[test]
@@ -1061,6 +1076,7 @@ fn crowd(megabits: f64, times: (u64, u64), copies: u64, cubic: usize, bbr: usize
         there: link.clone(),
         back: link,
         copies: (0..copies).map(|n| n * 1500 * MILLISECOND).collect(),
+        speed: None,
         connections: 8,
         longer: 0,
         cubic,
@@ -1811,4 +1827,192 @@ fn a_slow_path_with_a_short_queue_is_used_well_50m_120ms_q2() {
 #[test]
 fn a_slow_path_with_a_short_queue_is_used_well_2m_8ms_q20() {
     check_slow_short_queue(2.0, 8, 20);
+}
+
+/// Copies of a few sizes, one after the other, and after one over a path that was faster.
+/// Print it with `scripts/test.py -p syq-proto --lib --run-ignored only --no-capture
+/// udp::sim::paths::later_copies_report`.
+#[test]
+#[ignore = "a report"]
+fn later_copies_report() {
+    println!("megabits rtt queue loss      size |  first second  third fourth |  cold (lost, queued ms)  wrong: x2                x4                  x20                 x0.1");
+    for (megabits, round_trip, queue, loss) in [
+        (1000.0, 100, 50, 0.0),
+        (1000.0, 30, 30, 0.0),
+        (300.0, 100, 20, 0.0),
+        (50.0, 100, 100, 0.0),
+        (50.0, 100, 10, 0.0),
+        (20.0, 40, 200, 0.0),
+        (20.0, 100, 20, 0.0),
+        (300.0, 100, 30, 0.01),
+        (5.0, 60, 100, 0.0),
+        (5.0, 100, 50, 0.0),
+    ] {
+        for size in [100 << 10, 900 << 10, 4 << 20, 40 << 20] {
+            let copy = |speed, seed| {
+                let times = [round_trip, queue].map(|time| time * MILLISECOND);
+                let mut copy = Copy::new(size, megabits, times[0], times[1]).loss(loss);
+                (copy.speed, copy.seed) = (speed, seed);
+                copy.run()
+            };
+            let mut speed: Option<Speed> = None;
+            let mut trips = Vec::new();
+            for seed in 1..=4 {
+                let outcome = copy(speed, seed);
+                trips.push(outcome.seconds * 1000.0 / round_trip as f64);
+                let now = outcome
+                    .speed
+                    .filter(|now| !speed.is_some_and(|before| before.outlasts(now)));
+                speed = now.or(speed);
+            }
+            let wrong = |times: f64| {
+                let speed = Speed {
+                    rate: megabits * 125_000.0 * times,
+                    round_trip: std::time::Duration::from_millis(round_trip),
+                    at_least: false,
+                    smooth: false,
+                };
+                let outcome = copy((times > 0.0).then_some(speed), 9);
+                let trips = outcome.seconds * 1000.0 / round_trip as f64;
+                format!(
+                    "{trips:6.2} ({:4.1}%, {:5.1})",
+                    outcome.overflow * 100.0,
+                    outcome.queued
+                )
+            };
+            println!(
+                "{megabits:8} {round_trip:3} {queue:5} {loss:4} {size:9} | {} | {} {} {} {} {}",
+                trips
+                    .iter()
+                    .map(|it| format!("{it:6.2}"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                wrong(0.0),
+                wrong(2.0),
+                wrong(4.0),
+                wrong(20.0),
+                wrong(0.1),
+            );
+        }
+    }
+}
+
+/// What a copy does to established TCP connections in its first seconds, if it knows nothing
+/// of the path, and if an earlier one had it for itself.
+/// Print it with `scripts/test.py -p syq-proto --lib --run-ignored only --no-capture
+/// udp::sim::paths::joining_report`.
+#[test]
+#[ignore = "a report"]
+fn joining_report() {
+    println!("megabits rtt queue tcp seconds | knows nothing: copy   tcp  dropped queued | knows it alone: copy   tcp  dropped queued | alone: tcp");
+    for (megabits, times) in [
+        (100.0, (60, 15)),
+        (100.0, (60, 60)),
+        (1000.0, (30, 20)),
+        (50.0, (100, 100)),
+        (20.0, (40, 200)),
+    ] {
+        for tcp in [1, 8] {
+            for seconds in [1, 4] {
+                let run = |copies: usize, speed: bool| {
+                    let mut outcomes = Vec::new();
+                    for seed in 1..=4 {
+                        let mut crowd = crowd(megabits, times, 0, tcp, 0);
+                        crowd.copies = vec![20 * SECOND; copies];
+                        crowd.speed = speed.then_some(Speed {
+                            rate: megabits * 125_000.0,
+                            round_trip: std::time::Duration::from_millis(times.0),
+                            at_least: false,
+                            smooth: false,
+                        });
+                        crowd.counted = 20 * SECOND;
+                        crowd.time = (20 + seconds) * SECOND;
+                        crowd.seed = seed;
+                        outcomes.push(crowd.run());
+                    }
+                    outcomes
+                };
+                let show = |outcomes: &[Shares]| {
+                    let copies = mean(outcomes.iter().map(|it| it.copies.iter().sum()));
+                    let tcp = mean(outcomes.iter().map(|it| it.cubic));
+                    let dropped = mean(outcomes.iter().map(|it| it.dropped * 100.0));
+                    let queued = mean(outcomes.iter().map(|it| it.queued));
+                    format!("{copies:6.1} {tcp:6.1} {dropped:6.1}% {queued:6.1}")
+                };
+                println!(
+                    "{megabits:8} {:3} {:5} {tcp:3} {seconds:3} | {} | {} | {}",
+                    times.0,
+                    times.1,
+                    show(&run(1, false)),
+                    show(&run(1, true)),
+                    show(&run(0, false)),
+                );
+            }
+        }
+    }
+}
+
+/// The round trips that copies one after the other take, each of which knows what the ones
+/// before found out.
+fn round_trips_of_each(size: u64, megabits: f64, connections: usize) -> Vec<f64> {
+    let mut speed: Option<Speed> = None;
+    let mut trips = Vec::new();
+    for _ in 0..3 {
+        let mut copy = Copy::new(size, megabits, 100 * MILLISECOND, 50 * MILLISECOND);
+        (copy.speed, copy.connections) = (speed, connections);
+        let outcome = copy.run();
+        trips.push(outcome.seconds * 10.0);
+        let now = outcome
+            .speed
+            .filter(|now| !speed.is_some_and(|before| before.outlasts(now)));
+        speed = now.or(speed);
+    }
+    trips
+}
+
+#[test]
+fn a_later_copy_takes_fewer_round_trips() {
+    // How many the third one takes at most, and how many fewer than the first at least.
+    for (size, megabits, most, fewer) in [
+        (900 << 10, 1000.0, 0.9, 0.9),
+        (4 << 20, 1000.0, 1.2, 1.5),
+        (900 << 10, 50.0, 2.3, 0.5),
+        // The path has no more to give, or everything goes out at first anyway.
+        (900 << 10, 5.0, 19.5, -0.5),
+        (50 << 10, 1000.0, 0.6, -0.1),
+    ] {
+        for connections in [1, 8] {
+            let trips = round_trips_of_each(size, megabits, connections);
+            assert!(
+                trips[2] < most && trips[2] < trips[0] - fewer,
+                "{size} bytes at {megabits} Mbit/s, {connections} connections: {trips:.2?}"
+            );
+        }
+    }
+}
+
+/// The path is slower than it was, or an earlier copy shared it with others.
+#[test]
+fn a_wrong_speed_costs_little() {
+    for (size, megabits) in [(900 << 10, 50.0), (900 << 10, 300.0), (4 << 20, 300.0)] {
+        for times in [0.1, 4.0, 20.0] {
+            let copy = |speed: Option<Speed>| {
+                let mut copy = Copy::new(size, megabits, 100 * MILLISECOND, 50 * MILLISECOND);
+                copy.speed = speed;
+                copy.run().seconds * 10.0
+            };
+            let wrong = Speed {
+                rate: megabits * 125_000.0 * times,
+                round_trip: std::time::Duration::from_millis(100),
+                at_least: false,
+                smooth: false,
+            };
+            let (without, with) = (copy(None), copy(Some(wrong)));
+            let said = format!("{size} bytes at {megabits} Mbit/s, {times} times that:");
+            assert!(
+                with < without + 2.0,
+                "{said} {with:.2} round trips instead of {without:.2}"
+            );
+        }
+    }
 }

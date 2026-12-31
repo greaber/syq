@@ -9,9 +9,11 @@
 //! packet number on a connection, so no nonce is used twice under a key.
 
 use super::ranges::RangeSet;
+use super::rate::Speed;
 use super::Time;
 use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use aws_lc_rs::hkdf;
+use std::time::Duration;
 
 pub(super) const HEADER: usize = 12;
 const TAG: usize = 16;
@@ -185,7 +187,7 @@ pub(super) struct Ack {
     pub(super) spread_ns: u32,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub(super) enum Packet<'a> {
     Data {
         offset: u64,
@@ -196,10 +198,12 @@ pub(super) enum Packet<'a> {
     /// Followed by the packet numbers that arrived, newest first.
     Ack(Ack, AckRanges<'a>),
     /// `demand` is how much unread data the sender wants room for, and
-    /// `segment` the largest datagram it found the path to take.
+    /// `segment` the largest datagram it found the path to take. A client also says how
+    /// fast the server can begin to send, if it knows, and a server how fast it can go on.
     Ping {
         demand: u64,
         segment: u16,
+        speed: Option<Speed>,
     },
     Reset,
     Probe {
@@ -251,10 +255,27 @@ pub(super) fn push_data(out: &mut Vec<u8>, offset: u64, after: After, held: bool
     out.extend_from_slice(&offset.to_be_bytes());
 }
 
-pub(super) fn push_ping(out: &mut Vec<u8>, demand: u64, segment: u16) {
+pub(super) fn push_ping(out: &mut Vec<u8>, demand: u64, segment: u16, speed: Option<Speed>) {
     out.push(KIND_PING);
     out.extend_from_slice(&demand.to_be_bytes());
     out.extend_from_slice(&segment.to_be_bytes());
+    if let Some(speed) = speed {
+        out.extend_from_slice(&(speed.rate as u64).to_be_bytes());
+        out.extend_from_slice(&(speed.round_trip.as_nanos() as u64).to_be_bytes());
+        out.push(u8::from(speed.at_least) | u8::from(speed.smooth) << 1);
+    }
+}
+
+fn take_speed(rest: &mut &[u8]) -> Option<Speed> {
+    let rate = take_u64(rest)? as f64;
+    let round_trip = Duration::from_nanos(take_u64(rest)?);
+    let [flags] = take(rest)?;
+    Some(Speed {
+        rate,
+        round_trip,
+        at_least: flags & 1 != 0,
+        smooth: flags & 2 != 0,
+    })
 }
 
 pub(super) fn push_reset(out: &mut Vec<u8>) {
@@ -390,6 +411,11 @@ pub(super) fn parse(plain: &[u8]) -> Option<Packet<'_>> {
         KIND_PING => Packet::Ping {
             demand: take_u64(&mut rest)?,
             segment: u16::from_be_bytes(take(&mut rest)?),
+            speed: if rest.is_empty() {
+                None
+            } else {
+                Some(take_speed(&mut rest)?)
+            },
         },
         KIND_RESET => Packet::Reset,
         KIND_PROBE => Packet::Probe {
@@ -503,6 +529,34 @@ mod tests {
         }
         for len in 0..packet.len() {
             assert!(server.open(&mut packet[..len].to_vec()).is_none());
+        }
+    }
+
+    #[test]
+    fn a_ping_can_say_how_fast_the_path_is() {
+        let speed = Speed {
+            rate: 12_500_000.0,
+            round_trip: Duration::from_micros(100_250),
+            at_least: true,
+            smooth: false,
+        };
+        let other = Speed {
+            at_least: false,
+            smooth: true,
+            ..speed
+        };
+        for speed in [None, Some(speed), Some(other)] {
+            let mut packet = Vec::new();
+            push_ping(&mut packet, 1 << 20, 1472, speed);
+            let ping = Packet::Ping {
+                demand: 1 << 20,
+                segment: 1472,
+                speed,
+            };
+            assert_eq!(parse(&packet), Some(ping));
+            // Part of a speed is no packet.
+            packet.pop();
+            assert_eq!(parse(&packet), None);
         }
     }
 
