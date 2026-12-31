@@ -16,7 +16,7 @@
 //! to use what the others leave. So a late upload gets a second try there, on a
 //! new connection, and the first one goes on beside it. The one that comes to its
 //! last piece first cuts the other, so the service never has two whole ones.
-use super::{Budget, ControlSamples, InLine, Permit, Status};
+use super::{super::stall, Budget, ControlSamples, InLine, Permit, Status};
 use aws_sdk_s3::{error::SdkError, primitives::ByteStream};
 use aws_smithy_runtime_api::box_error::BoxError;
 use aws_smithy_types::body::SdkBody;
@@ -167,6 +167,8 @@ struct Moving {
     /// The seconds that earlier attempts took, and when this one was sent.
     spent: f64,
     sent: Instant,
+    /// Whether the request failed before. What it sends may be in vain again.
+    failed: bool,
     progress: Mutex<Moved>,
     /// Wakes the request when it is to go again, or to have a second try.
     overdue: Notify,
@@ -178,6 +180,8 @@ struct Moved {
     /// When its first bytes moved, for how long it then waited for the file, and
     /// since when it has been.
     began: Option<Instant>,
+    /// When the last ones did.
+    last: Option<Instant>,
     away: Duration,
     since: Option<Instant>,
     trail: Trail,
@@ -194,9 +198,8 @@ struct Moved {
 impl Moved {
     fn add(&mut self, bytes: usize) {
         self.bytes += bytes as u64;
-        if self.began.is_none() {
-            self.began = Some(Instant::now());
-        }
+        self.last = Some(Instant::now());
+        self.began = self.began.or(self.last);
     }
     fn pause(&mut self) {
         if self.began.is_some() && self.since.is_none() {
@@ -218,6 +221,15 @@ impl Moved {
 impl Moving {
     fn progress(&self) -> std::sync::MutexGuard<'_, Moved> {
         self.progress.lock().unwrap()
+    }
+    /// Whether the service has not answered, and the connection has taken nothing more,
+    /// for so long that it is worth telling. That is no matter of the file.
+    fn waits(&self, now: Instant) -> bool {
+        let moved = self.progress();
+        let quiet = moved
+            .last
+            .is_some_and(|last| now - last >= stall::UNANSWERED);
+        quiet && moved.since.is_none()
     }
     /// How long this attempt will still take, if that is so long that the
     /// request had better go again.
@@ -550,6 +562,13 @@ impl Budget {
     fn look(&self) -> Option<Duration> {
         let job = self.job.get()?;
         let mut state = self.state.lock().unwrap();
+        let now = Instant::now();
+        let waits = state
+            .overdue
+            .moving
+            .iter()
+            .filter(|moving| moving.waits(now));
+        stall::unanswered(waits.count());
         if state.overdue.moving.is_empty() {
             state.overdue.watched = false;
             return None;
@@ -559,7 +578,7 @@ impl Budget {
         if state.pressure.is_none() {
             let (left, slots) = ((job.left)().0, (state.active, state.limit));
             let round = round.as_secs_f64();
-            state.overdue.look(Instant::now(), round, left, slots);
+            state.overdue.look(now, round, left, slots);
         }
         Some(round.clamp(OFTEN, SELDOM))
     }
@@ -579,14 +598,15 @@ impl Permit {
         if size < LONG || budget.job.get().is_none() || state.control.is_none() {
             return Attempt(None);
         }
-        let (spent, sent) = {
+        let (spent, sent, failed) = {
             let place = self.turn.place.lock().unwrap();
-            (place.spent.as_secs_f64(), place.since)
+            (place.spent.as_secs_f64(), place.since, place.failed)
         };
         let moving = Arc::new(Moving {
             size,
             spent,
             sent,
+            failed,
             progress: Default::default(),
             overdue: Notify::new(),
             late: Notify::new(),
@@ -860,6 +880,9 @@ impl http_body::Body for Reporting {
             (None, Poll::Ready(Some(Ok(_)))) => {
                 progress.resume();
                 progress.add(taken);
+                if !moving.failed {
+                    stall::progress();
+                }
             }
             (None, Poll::Ready(_)) => {}
         }

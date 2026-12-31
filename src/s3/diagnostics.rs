@@ -50,14 +50,14 @@ struct Kind {
 }
 impl Events {
     fn add(&mut self, event: Value) {
-        let kind = ["error", "phase", "operation"]
-            .into_iter()
-            .find(|name| !event[name].is_null());
-        let kind = match kind {
-            // Its place says that it failed, not how.
-            Some("error") => "failed",
-            Some(name) => event[name].as_str().unwrap_or("other"),
-            None => "other",
+        // So successes cannot take the room of what failed or was refused.
+        let refused = |status| u16::try_from(status).is_ok_and(super::outage::transient_status);
+        let failed = !event["error"].is_null() || event["status"].as_u64().is_some_and(refused);
+        let name = event["phase"].as_str().or(event["operation"].as_str());
+        let kind = if failed {
+            "failed"
+        } else {
+            name.unwrap_or("other")
         };
         if !self.kinds.contains_key(kind) {
             self.kinds.insert(kind.to_owned(), Kind::default());
@@ -102,6 +102,8 @@ pub(super) struct Attempt {
     operation: &'static str,
     length: Option<u64>,
     upload: OnceLock<UploadProgress>,
+    /// The status and when it arrived, by the time since the request was sent.
+    answer: OnceLock<(u16, Duration)>,
     ended: AtomicBool,
 }
 impl std::fmt::Debug for Trace {
@@ -116,6 +118,10 @@ pub(super) fn request(
     request: &aws_smithy_runtime_api::client::orchestrator::HttpRequest,
 ) -> Option<Attempt> {
     trace().map(|trace| Attempt::new(trace, request))
+}
+/// The attempt that `cfg` is for.
+pub(super) fn attempt(cfg: &aws_smithy_types::config_bag::ConfigBag) -> Option<&Attempt> {
+    enabled().then(|| cfg.load::<Attempt>()).flatten()
 }
 impl Attempt {
     fn new(
@@ -146,6 +152,7 @@ impl Attempt {
             operation,
             length: length.and_then(|s| s.parse().ok()),
             upload: OnceLock::new(),
+            answer: OnceLock::new(),
             ended: AtomicBool::new(false),
         }
     }
@@ -171,52 +178,65 @@ impl Attempt {
             })
         });
     }
-    fn event(&self) -> (Instant, Value) {
-        let start = *self.sent.get().unwrap_or(&self.began);
-        let at = start.saturating_duration_since(self.trace.start);
-        let event = json!({"operation":self.operation,"start_s":at.as_secs_f64(),"request_bytes":self.length});
-        (start, event)
+    fn start(&self) -> Instant {
+        *self.sent.get().unwrap_or(&self.began)
     }
     /// The headers of an answer arrived.
     pub(super) fn answered(&self, status: u16) {
-        self.ended.store(true, Relaxed);
-        let (start, mut event) = self.event();
-        event["headers_s"] = json!(start.elapsed().as_secs_f64());
-        event["status"] = json!(status);
+        let _ = self.answer.set((status, self.start().elapsed()));
+    }
+    /// It is over, with this `error` unless it succeeded. The body of an object is still to
+    /// come then. Other answers are there, and some that began well end with an error.
+    pub(super) fn ends(&self, error: Option<&(dyn std::error::Error + 'static)>) {
+        self.record(error.map(|error| super::stall::Failure::new(None, error)));
+    }
+    fn record(&self, failure: Option<super::stall::Failure>) {
+        if self.ended.swap(true, Relaxed) {
+            return;
+        }
+        let start = self.start();
+        let at = start.saturating_duration_since(self.trace.start);
+        let mut event = json!({
+            "operation": self.operation,
+            "start_s": at.as_secs_f64(),
+            "elapsed_s": start.elapsed().as_secs_f64(),
+            "request_bytes": self.length,
+        });
+        let answer = self.answer.get();
+        if let Some((status, headers)) = answer {
+            event["status"] = json!(status);
+            event["headers_s"] = json!(headers.as_secs_f64());
+        }
+        // Another status says it all.
+        let explains = answer.is_none_or(|(status, _)| (200..300).contains(status));
+        if let Some(failure) = failure.filter(|_| explains) {
+            event["error"] = json!(failure.class);
+            event["os_error"] = json!(failure.os_error);
+            // Without this, it failed before it could be sent.
+            event["sent"] = json!(self.sent.get().is_some());
+        }
         if let Some(progress) = self.upload.get() {
             let body = progress.state.lock().unwrap();
             event["body_handoff_bytes"] = json!(body.bytes);
             event["body_handoff_s"] = json!(body.finished.map(|d| d.as_secs_f64()));
-            event["after_body_handoff_s"] = json!(body
-                .finished
-                .map(|d| start.elapsed().saturating_sub(d).as_secs_f64()));
-        }
-        self.trace.record(event);
-    }
-    /// It ended with `error`. There is an event already if it was answered.
-    pub(super) fn failed(&self, error: &(dyn std::error::Error + 'static)) {
-        if !self.ended.swap(true, Relaxed) {
-            self.no_answer(&super::stall::Failure::new(None, error));
-        }
-    }
-    fn no_answer(&self, failure: &super::stall::Failure) {
-        let (start, mut event) = self.event();
-        event["elapsed_s"] = json!(start.elapsed().as_secs_f64());
-        event["error"] = json!(failure.class);
-        event["os_error"] = json!(failure.os_error);
-        // Without this, it failed before it could be sent.
-        event["sent"] = json!(self.sent.get().is_some());
-        if let Some(progress) = self.upload.get() {
-            event["body_handoff_bytes"] = json!(progress.state.lock().unwrap().bytes);
+            let after = |(_, headers): &(u16, Duration)| {
+                let after = headers.saturating_sub(body.finished?);
+                Some(after.as_secs_f64())
+            };
+            event["after_body_handoff_s"] = json!(answer.and_then(after));
         }
         self.trace.record(event);
     }
 }
 impl Drop for Attempt {
     fn drop(&mut self) {
-        if !self.ended.swap(true, Relaxed) {
-            self.no_answer(&super::stall::Failure::given_up());
-        }
+        // Syq reads with a time limit of its own, too. Uploads have none.
+        let limit = super::client::HEADER_TIMEOUT;
+        let late = self.upload.get().is_none() && self.start().elapsed() >= limit;
+        self.record(Some(match late {
+            true => super::stall::Failure::TIMEOUT,
+            false => super::stall::Failure::GIVEN_UP,
+        }));
     }
 }
 
@@ -308,26 +328,25 @@ pub(super) fn record(value: Value) {
         trace.record(value);
     }
 }
-/// The body of an answer broke off.
-pub(super) fn body_failed(failure: &super::stall::Failure) {
+/// No more data came, although an answer or the rest of one was due.
+pub(super) fn no_data(failure: super::stall::Failure) {
     if let Some(trace) = trace() {
         trace.record(json!({
-            "phase": "response_body",
+            "phase": "no_data",
             "at_s": trace.start.elapsed().as_secs_f64(),
             "error": failure.class,
             "os_error": failure.os_error,
         }));
     }
 }
-/// The copy has made no progress for so long, while so many requests are to be sent
-/// again and so many uploads are in flight. The user is told as well.
-pub(super) fn stall(quiet: Duration, failing: usize, uploads: usize) {
+/// The user was told that the copy stands still, or would have been without `--quiet`.
+/// So many requests are being sent `again`, and so many `uploads` have no answer.
+pub(super) fn stall(again: usize, uploads: usize) {
     if let Some(trace) = trace() {
         trace.record(json!({
             "phase": "stall",
             "at_s": trace.start.elapsed().as_secs_f64(),
-            "quiet_s": quiet.as_secs_f64(),
-            "failing": failing,
+            "again": again,
             "uploads": uploads,
         }));
     }
@@ -375,7 +394,7 @@ pub(super) fn finish() {
         let (events, left_out) = events.report();
         crate::output::diagnostic!(
             "S3_DIAGNOSTICS {}",
-            json!({"events":events,"events_left_out":left_out,"elapsed_s":trace.start.elapsed().as_secs_f64()})
+            json!({"events":events,"events_left_out":left_out,"stalled_s":super::stall::stalled().as_secs_f64(),"elapsed_s":trace.start.elapsed().as_secs_f64()})
         );
     }
 }
@@ -519,9 +538,9 @@ mod event_tests {
         let mut put = request("PUT");
         let attempt = Attempt::new(trace, &put);
         attempt.sends(&mut put);
-        attempt.failed(&unplugged());
+        attempt.ends(Some(&unplugged()));
         // It leaves one event only.
-        attempt.failed(&unplugged());
+        attempt.ends(Some(&unplugged()));
         drop(attempt);
         buffers(3 * KEPT);
         let events = trace.events.lock().unwrap();
@@ -552,19 +571,43 @@ mod event_tests {
             attempt.sends(&mut request);
             attempt
         };
-        let answered = sent("HEAD");
-        answered.answered(503);
+        let refused = sent("HEAD");
+        refused.answered(503);
         // The SDK then makes an error of the answer.
-        answered.failed(&unplugged());
-        drop(answered);
+        refused.ends(Some(&unplugged()));
+        drop(refused);
+        // A copy inside the service can fail after an answer that began well.
+        let late = sent("POST");
+        late.answered(200);
+        late.ends(Some(&std::io::Error::other("InternalError")));
+        let fine = sent("GET");
+        fine.answered(200);
+        fine.ends(None);
         drop(sent("GET"));
-        Attempt::new(trace, &request("PUT")).failed(&unplugged());
+        let mut hangs = sent("GET");
+        let minute = super::super::client::HEADER_TIMEOUT;
+        hangs.sent = OnceLock::from(Instant::now() - minute);
+        drop(hangs);
+        Attempt::new(trace, &request("PUT")).ends(Some(&unplugged()));
+        let unknown = std::io::Error::from_raw_os_error(libc::EPROTO);
+        sent("PUT").ends(Some(&unknown));
+
         let events = trace.events.lock().unwrap();
+        // None of these makes room for successes.
+        assert_eq!(events.kinds["failed"].first.len(), 6);
         let (events, left_out) = events.report();
         assert!(left_out.is_empty());
-        assert_eq!(events.len(), 3, "{events:?}");
-        assert_eq!(events[0]["status"], 503);
-        assert_eq!(events[1]["error"], "given_up");
-        assert_eq!(events[2]["sent"], false);
+        let is = |place: usize| {
+            let field = |name: &str| events[place][name].clone();
+            (field("status"), field("error"), field("os_error"))
+        };
+        assert_eq!(events.len(), 7, "{events:?}");
+        assert_eq!(is(0), (json!(503), Value::Null, Value::Null));
+        assert_eq!(is(1), (json!(200), json!("other"), Value::Null));
+        assert_eq!(is(2), (json!(200), Value::Null, Value::Null));
+        assert_eq!(is(3).1, json!("given_up"));
+        assert_eq!(is(4).1, json!("timeout"));
+        assert_eq!(events[5]["sent"], false);
+        assert_eq!(is(6), (Value::Null, json!("other"), json!(libc::EPROTO)));
     }
 }

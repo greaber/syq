@@ -43,11 +43,6 @@ fn named(machine: Option<&str>) -> (&str, &'static str) {
     }
 }
 
-/// How to name the machine that this process runs on.
-pub(crate) fn here() -> &'static str {
-    HERE.get().map_or("this machine", String::as_str)
-}
-
 /// `machine`, or the one this process runs on, has room for only so many `workers`.
 pub(crate) fn few_workers(machine: Option<&str>, limit: u64, workers: usize) -> String {
     let (machine, doctor) = named(machine);

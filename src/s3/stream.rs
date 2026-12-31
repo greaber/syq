@@ -60,10 +60,8 @@ impl Session {
         connections: usize,
         authorization: Option<Arc<super::authorization::Authorization>>,
     ) -> Result<Self> {
-        let cancellation = Arc::new(super::cancel::Cancellation::of_copy(
-            controls.quiet(),
-            options.retries,
-        ));
+        super::stall::watch(controls.quiet());
+        let cancellation = Arc::new(super::cancel::Cancellation::default());
         let streams = streams.min(controls.s3_objects);
         options.short_of_memory = window::short_of_memory(streams);
         let (client, _, _) = client::connect_authorized(

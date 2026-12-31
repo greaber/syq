@@ -97,7 +97,9 @@ impl HttpConnector for Connector {
             let unsigned = describe(&mut request, &authorization).map_err(Permanent::connector)?;
             let payload = unsigned.payload_sha256().map_err(Permanent::connector)?;
             let signing = tokio::time::Instant::now();
+            let waits = crate::s3::stall::signing();
             let signed = sign(authorization, unsigned).await?;
+            drop(waits);
             let signing = SigningWait(signing.elapsed());
             *request.uri_mut() = signed
                 .parse()

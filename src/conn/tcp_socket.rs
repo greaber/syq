@@ -1,5 +1,4 @@
 use super::*;
-use std::os::fd::RawFd;
 
 /// While there is nothing to send, the system asks the other end for a sign of
 /// life this often, and ends the connection after so many times in vain, a
@@ -108,7 +107,7 @@ impl Traffic {
 /// None once either end has closed it, too.
 #[cfg(target_os = "linux")]
 pub(super) fn tcp_traffic(stream: &TcpStream) -> Option<Traffic> {
-    let (info, len) = linux_info(stream.as_raw_fd())?;
+    let (info, len) = linux_info(stream)?;
     let has_counts = len >= std::mem::offset_of!(libc::tcp_info, tcpi_segs_in) + 4;
     let is_open = info.tcpi_state == 1; // TCP_ESTABLISHED
     (has_counts && is_open).then(|| Traffic {
@@ -281,35 +280,13 @@ pub(super) fn connect_tcp_stream(
     }
 }
 
-/// A socket among those that this process has open, now and later.
-pub(crate) type SocketId = (RawFd, u64);
-
-/// How many bytes each open TCP connection of this process has moved, whoever
-/// uses it. Empty if there is none, or the system does not tell.
-pub(crate) fn moved_by_each_socket() -> std::collections::HashMap<SocketId, u64> {
-    let descriptors = std::fs::read_dir("/dev/fd").into_iter().flatten().flatten();
-    let numbers = descriptors.filter_map(|entry| entry.file_name().to_str()?.parse().ok());
-    // Another thread may close any of them meanwhile, or open another in its place. This
-    // only asks, and the identity then shows that it is another.
-    let moved = |descriptor: RawFd| {
-        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        let found = unsafe { libc::fstat(descriptor, &mut stat) } == 0;
-        if !found || stat.st_mode & libc::S_IFMT != libc::S_IFSOCK {
-            return None;
-        }
-        let moved = descriptor_stats(descriptor)?.bytes_delivered?;
-        Some(((descriptor, stat.st_ino), moved))
-    };
-    numbers.filter_map(moved).collect()
-}
-
 #[cfg(target_os = "linux")]
-fn linux_info(descriptor: RawFd) -> Option<(libc::tcp_info, usize)> {
+fn linux_info(stream: &TcpStream) -> Option<(libc::tcp_info, usize)> {
     let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
     let result = unsafe {
         libc::getsockopt(
-            descriptor,
+            stream.as_raw_fd(),
             libc::IPPROTO_TCP,
             libc::TCP_INFO,
             &mut info as *mut _ as *mut libc::c_void,
@@ -321,12 +298,7 @@ fn linux_info(descriptor: RawFd) -> Option<(libc::tcp_info, usize)> {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn tcp_socket_info(stream: &TcpStream) -> Option<TcpSocketStats> {
-    descriptor_stats(stream.as_raw_fd())
-}
-
-#[cfg(target_os = "linux")]
-fn descriptor_stats(descriptor: RawFd) -> Option<TcpSocketStats> {
-    let (info, len) = linux_info(descriptor)?;
+    let (info, len) = linux_info(stream)?;
     macro_rules! field {
         ($name:ident, $value:expr) => {
             (len >= std::mem::offset_of!(libc::tcp_info, $name)
@@ -407,12 +379,12 @@ pub(super) struct DarwinTcpConnectionInfo {
 }
 
 #[cfg(target_os = "macos")]
-fn darwin_info(descriptor: RawFd) -> Option<(DarwinTcpConnectionInfo, usize)> {
+fn darwin_info(stream: &TcpStream) -> Option<(DarwinTcpConnectionInfo, usize)> {
     let mut info: DarwinTcpConnectionInfo = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<DarwinTcpConnectionInfo>() as libc::socklen_t;
     let result = unsafe {
         libc::getsockopt(
-            descriptor,
+            stream.as_raw_fd(),
             libc::IPPROTO_TCP,
             libc::TCP_CONNECTION_INFO,
             &mut info as *mut _ as *mut libc::c_void,
@@ -425,18 +397,13 @@ fn darwin_info(descriptor: RawFd) -> Option<(DarwinTcpConnectionInfo, usize)> {
 /// All of it, or none.
 #[cfg(target_os = "macos")]
 fn tcp_connection_info(stream: &TcpStream) -> Option<DarwinTcpConnectionInfo> {
-    let (info, len) = darwin_info(stream.as_raw_fd())?;
+    let (info, len) = darwin_info(stream)?;
     (len == std::mem::size_of_val(&info)).then_some(info)
 }
 
 #[cfg(target_os = "macos")]
 pub(crate) fn tcp_socket_stats(stream: &TcpStream) -> Option<TcpSocketStats> {
-    descriptor_stats(stream.as_raw_fd())
-}
-
-#[cfg(target_os = "macos")]
-fn descriptor_stats(descriptor: RawFd) -> Option<TcpSocketStats> {
-    let (info, len) = darwin_info(descriptor)?;
+    let (info, len) = darwin_info(stream)?;
     macro_rules! field {
         ($name:ident, $value:expr) => {
             (len >= std::mem::offset_of!(DarwinTcpConnectionInfo, $name)
@@ -472,10 +439,5 @@ fn descriptor_stats(descriptor: RawFd) -> Option<TcpSocketStats> {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn tcp_socket_stats(_stream: &TcpStream) -> Option<TcpSocketStats> {
-    None
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn descriptor_stats(_descriptor: RawFd) -> Option<TcpSocketStats> {
     None
 }

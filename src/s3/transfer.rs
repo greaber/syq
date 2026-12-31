@@ -690,6 +690,7 @@ impl Engine {
     }
     /// An engine with its connections, and what to tell the user about them.
     async fn connect(args: Arc<Args>, progress: Arc<Progress>) -> Result<(Self, Option<String>)> {
+        super::stall::watch(args.quiet);
         let mut options = args.storage.options.clone().unwrap();
         // A delegated signing request carries the caller's endpoint. For a
         // local client, leave environment and profile resolution to the SDK.
@@ -700,10 +701,7 @@ impl Engine {
                 .or_else(|| std::env::var("AWS_ENDPOINT_URL").ok());
         }
         let control = Arc::<super::tuning::ControlSamples>::default();
-        let uploads = Arc::new(super::cancel::Cancellation::of_copy(
-            args.quiet,
-            options.retries,
-        ));
+        let uploads = Arc::new(super::cancel::Cancellation::default());
         let authorization = super::authorization::connect(&args, &options).await?;
         let outage = Arc::new(super::outage::Outage::new(options.retries));
         let (client, note, discovered_region) = client::connect_authorized(

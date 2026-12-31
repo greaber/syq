@@ -1091,3 +1091,45 @@ async fn a_copy_does_not_wait_for_starved_connections() {
     assert!(followed < 3.0, "{followed} {requests}");
     assert!(requests < 256 + 64, "{followed} {requests}");
 }
+
+/// The user hears of uploads that the service leaves waiting for a minute.
+#[tokio::test(start_paused = true)]
+async fn uploads_without_an_answer_are_told() {
+    let said = stall::tests::Said::listen();
+    let mut copy = Fixture::new(16, 100 * 8 * MIB);
+    for _ in 0..5 {
+        copy.send(8 * MIB, 0).await;
+    }
+    // One has no connection, and one waits for its file.
+    for request in &copy.requests[1..] {
+        request.attempt.moved(MIB as usize);
+    }
+    let waits = |request: &Request| {
+        request
+            .attempt
+            .0
+            .as_ref()
+            .unwrap()
+            .moving
+            .progress()
+            .pause()
+    };
+    waits(&copy.requests[1]);
+    // A slow path takes the next piece after 40 seconds.
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    copy.requests[4].attempt.moved(MIB as usize);
+    stall::progress();
+    tokio::time::sleep(Duration::from_secs(55)).await;
+    assert_eq!(said.all(), []);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let (at, message) = said.once();
+    assert!((100..=102).contains(&at), "{at} {message}");
+    assert!(
+        message.starts_with("still waiting for the service to answer 2 uploads after 6"),
+        "{message}"
+    );
+    // They have their answers.
+    copy.requests.clear();
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert_eq!(said.all().len(), 1);
+}

@@ -10,6 +10,7 @@ use super::{
 use anyhow::{bail, Context, Result};
 use aws_sdk_s3::{
     config::{retry::RetryConfig, timeout::TimeoutConfig, Region, RequestChecksumCalculation},
+    operation::get_object::GetObjectOutput,
     Client,
 };
 use aws_smithy_http_client::{
@@ -136,6 +137,13 @@ impl std::fmt::Display for BodyStalled {
 }
 impl std::error::Error for BodyStalled {}
 
+/// The error for that, which is also noted.
+pub(super) fn body_stalled() -> BodyStalled {
+    super::stall::failed(super::stall::Failure::TIMEOUT);
+    super::diagnostics::no_data(super::stall::Failure::TIMEOUT);
+    BodyStalled
+}
+
 /// Await `read`, one read of a response body, for at most
 /// [`BODY_IDLE_TIMEOUT`]. The limit is on each read, so a body that keeps
 /// arriving may take any time in all.
@@ -144,7 +152,7 @@ pub(super) async fn body_read<F: std::future::Future>(
 ) -> std::result::Result<F::Output, BodyStalled> {
     tokio::time::timeout(BODY_IDLE_TIMEOUT, read)
         .await
-        .map_err(|_| BodyStalled)
+        .map_err(|_| body_stalled())
 }
 
 /// Default per-request timeouts: bounded connection setup and header wait, with
@@ -235,7 +243,7 @@ impl Intercept for ObserveOutage {
         &self,
         context: &FinalizerInterceptorContextRef<'_>,
         _: &RuntimeComponents,
-        _: &mut ConfigBag,
+        cfg: &mut ConfigBag,
     ) -> std::result::Result<(), BoxError> {
         let response = context.response();
         let status = response.map(|response| response.status().as_u16());
@@ -252,6 +260,16 @@ impl Intercept for ObserveOutage {
             self.0.refused();
         }
         super::tuning::Peers::attempted(accepted, refused);
+        match context.output_or_error() {
+            // The data of an object has yet to come.
+            Some(Ok(output)) if output.downcast_ref::<GetObjectOutput>().is_some() => {}
+            Some(Err(error)) if !status.is_some_and(super::stall::is_final) => {
+                super::stall::failed(super::stall::Failure::new(status, error));
+                // The SDK keeps this until the request is over, if it sends it again.
+                cfg.interceptor_state().store_put(super::stall::again());
+            }
+            _ => super::stall::progress(),
+        }
         Ok(())
     }
     fn read_after_execution(
@@ -380,13 +398,10 @@ impl Intercept for ControlLatency {
     }
 }
 
-/// The headers that the user adds. It also tells diagnostics and the copy's watch, if
-/// it has one, of each attempt.
-#[derive(Debug, Default)]
-pub(super) struct Headers {
+#[derive(Debug)]
+struct Headers {
     every: Vec<Header>,
     write: Vec<Header>,
-    pub(super) stall: Option<std::sync::Arc<super::stall::Watch>>,
 }
 impl Intercept for Headers {
     fn name(&self) -> &'static str {
@@ -401,9 +416,6 @@ impl Intercept for Headers {
         if let Some(attempt) = super::diagnostics::request(context.request()) {
             cfg.interceptor_state().store_put(attempt);
         }
-        if let Some(stall) = &self.stall {
-            stall.begins(context.request(), cfg);
-        }
         Ok(())
     }
     fn modify_before_transmit(
@@ -412,11 +424,8 @@ impl Intercept for Headers {
         _: &RuntimeComponents,
         cfg: &mut ConfigBag,
     ) -> std::result::Result<(), BoxError> {
-        if let Some(attempt) = cfg.load::<super::diagnostics::Attempt>() {
+        if let Some(attempt) = super::diagnostics::attempt(cfg) {
             attempt.sends(context.request_mut());
-        }
-        if let Some(stall) = &self.stall {
-            stall.leaves(context.request_mut(), cfg);
         }
         Ok(())
     }
@@ -426,35 +435,20 @@ impl Intercept for Headers {
         _: &RuntimeComponents,
         cfg: &mut ConfigBag,
     ) -> std::result::Result<(), BoxError> {
-        if let Some(attempt) = cfg.load::<super::diagnostics::Attempt>() {
+        if let Some(attempt) = super::diagnostics::attempt(cfg) {
             attempt.answered(context.response().status().as_u16());
-        }
-        Ok(())
-    }
-    fn modify_before_deserialization(
-        &self,
-        context: &mut BeforeDeserializationInterceptorContextMut<'_>,
-        _: &RuntimeComponents,
-        cfg: &mut ConfigBag,
-    ) -> std::result::Result<(), BoxError> {
-        if let Some(stall) = &self.stall {
-            stall.arrives(context.response_mut(), cfg);
         }
         Ok(())
     }
     fn read_after_attempt(
         &self,
         context: &FinalizerInterceptorContextRef<'_>,
-        components: &RuntimeComponents,
+        _: &RuntimeComponents,
         cfg: &mut ConfigBag,
     ) -> std::result::Result<(), BoxError> {
-        if let Some(attempt) = cfg.load::<super::diagnostics::Attempt>() {
-            if let Some(Err(error)) = context.output_or_error() {
-                attempt.failed(error);
-            }
-        }
-        if let Some(stall) = &self.stall {
-            stall.ends(context, components, cfg);
+        if let Some(attempt) = super::diagnostics::attempt(cfg) {
+            let error = context.output_or_error().and_then(|result| result.err());
+            attempt.ends(error.map(|error| error as _));
         }
         Ok(())
     }
@@ -935,7 +929,6 @@ async fn connect_with(
             options.provider_rate,
         ),
     };
-    let stall = uploads.stall.clone();
     let transport = super::cancel::client(transport, uploads);
     let transport = match authorization {
         Some(authorization) => super::authorization::http_client(transport, authorization),
@@ -961,7 +954,6 @@ async fn connect_with(
         .interceptor(Headers {
             every: options.headers.clone(),
             write: options.write_headers.clone(),
-            stall,
         })
         .interceptor(ChecksumsOfRanges)
         .interceptor(ControlLatency::new(control));
