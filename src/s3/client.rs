@@ -187,7 +187,7 @@ pub(super) fn long_response_timeouts() -> aws_sdk_s3::config::Builder {
 }
 
 /// Time HEAD and LIST responses to their headers, less any wait for a
-/// signature. Each is one small exchange, unlike data requests, whose duration
+/// signature or a local port. Each is one small exchange, unlike data requests, whose duration
 /// follows their bodies. Only an answer about the object or listing counts:
 /// errors and throttling describe the service, and a redirect comes from a
 /// region that does not hold the bucket.
@@ -315,7 +315,10 @@ impl Intercept for ControlLatency {
                 let signing = response
                     .extension::<super::authorization::SigningWait>()
                     .map_or(Duration::ZERO, |wait| wait.0);
-                let elapsed = start.elapsed().saturating_sub(signing);
+                let port = response
+                    .extension::<transport::PortWait>()
+                    .map_or(Duration::ZERO, |wait| wait.0);
+                let elapsed = start.elapsed().saturating_sub(signing + port);
                 // The first response may include connection setup; see
                 // `ControlSamples`.
                 if self

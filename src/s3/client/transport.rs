@@ -54,6 +54,7 @@ use ahead::Turn;
 pub(in crate::s3) use ahead::{Ahead, Cost};
 pub(in crate::s3) use multiplex::{callback_request, whole_object};
 pub(super) use multiplex::{shareable, short_object};
+pub(super) use ports::PortWait;
 
 /// Keep this distinct through the helper, where only a private error
 /// code crosses the data path. Repeating the PUT can turn a premature
@@ -258,17 +259,19 @@ impl Transport {
         }
         match turn {
             Some(turn) => HttpConnectorFuture::new(turn.send(request, self.usual.clone(), reuse)),
-            None if pool == Pool::Fresh => http1(&self.fresh, request, None),
-            None if pool == Pool::Apart => http1(&self.apart, request, None),
-            None => http1(&self.usual, request, reuse),
+            None if pool == Pool::Fresh => http1(&self.fresh, request, None, true),
+            None if pool == Pool::Apart => http1(&self.apart, request, None, true),
+            None => http1(&self.usual, request, reuse, true),
         }
     }
 }
 
+/// Without `patience`, the request fails if there is no port for a connection of its own.
 fn http1(
     pool: &legacy::Client<Connect, SdkBody>,
     mut request: http::Request<SdkBody>,
     reuse: Option<pool::Wait>,
+    patience: bool,
 ) -> HttpConnectorFuture {
     let connection = capture_connection(&mut request);
     if let Some(capture) = request.extensions().get::<CaptureSmithyConnection>() {
@@ -277,9 +280,16 @@ fn http1(
     }
     let response = pool.request(request);
     HttpConnectorFuture::new(async move {
-        let response = pool::request(reuse, connection, response)
-            .await
-            .map_err(classify)?;
+        let waited = ports::Waited::default();
+        let asks = pool::Asks {
+            wait: reuse,
+            capture: connection,
+            waited: patience.then(|| waited.clone()),
+        };
+        let mut response = asks.request(response).await.map_err(classify)?;
+        response
+            .extensions_mut()
+            .insert(ports::PortWait(waited.total()));
         // Its connection is free once the task that runs it has noticed. The next
         // request would open another one before that.
         if response.body().is_end_stream() {
@@ -471,7 +481,7 @@ impl Service<http::Uri> for Connect {
         }
         let (ahead, mut opening) = (self.ahead.clone(), self.ahead.take(&uri, 0));
         let started = opening.is_some();
-        let patience = pool::taken().map(ports::Patience::new);
+        let patience = pool::patience();
         let https = self.https.clone();
         let tcp = Tcp {
             patience: patience.clone(),

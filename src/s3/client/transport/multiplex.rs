@@ -458,12 +458,13 @@ impl Pools {
         &self,
         uri: Uri,
         instead: ports::Instead,
+        waited: ports::Waited,
     ) -> Result<(Ready, Duration), ConnectorError> {
         if let Some((socket, setup)) = self.prepared(&uri) {
             return Ok((Ready::Shared(socket), setup));
         }
         let started = Instant::now();
-        let patience = ports::Patience::new(instead);
+        let patience = ports::Patience::new(instead, waited.clone());
         let tcp = Tcp {
             patience: Some(patience.clone()),
             ..self.connect.tcp.clone()
@@ -476,7 +477,7 @@ impl Pools {
         let ready = ports::within_time(Some(&patience), connect)
             .await
             .map_err(|error| ConnectorError::timeout(error.into()))??;
-        Ok((ready, started.elapsed()))
+        Ok((ready, started.elapsed().saturating_sub(waited.total())))
     }
 }
 
@@ -548,6 +549,14 @@ impl Turn {
         }
     }
 
+    /// Whether no other connection has streams. If one has, but all are in use, the
+    /// request is better off to try again soon than to wait for a port, as nobody gives
+    /// a connection for HTTP/1.1 back.
+    fn is_alone(&self) -> bool {
+        let state = self.origin.lock().unwrap();
+        state.http1 || state.ready.is_empty()
+    }
+
     /// Take a stream of another connection to `origin` for as long as this is asked for,
     /// and tell when there is one.
     fn instead(
@@ -582,10 +591,11 @@ impl Turn {
                 .spare(available, wait, request.method() == Method::PUT)
                 .await;
         }
+        let waited = ports::Waited::default();
         if let Some(pools) = self.opening.clone() {
             let upload = request.method() == Method::PUT;
             let (instead, found) = Self::instead(&self.origin, upload);
-            let opened = pools.open(request.uri().clone(), instead).await;
+            let opened = (pools.open(request.uri().clone(), instead, waited.clone())).await;
             // The request that got a stream instead must return it, so nothing may wait
             // before the turn has it.
             let found = found.lock().unwrap().take();
@@ -609,7 +619,8 @@ impl Turn {
                             request.uri().authority().unwrap().clone(),
                             Mutex::new(Some(stream)),
                         );
-                        return HTTP1.scope(handoff, http1(&usual, request, reuse)).await;
+                        let response = http1(&usual, request, reuse, true);
+                        return HTTP1.scope(handoff, response).await;
                     }
                 };
                 Origin::add(&self.origin, socket.clone(), setup);
@@ -618,7 +629,7 @@ impl Turn {
             self.opening = None;
         }
         let Some(socket) = &self.socket else {
-            return http1(&usual, request, reuse).await;
+            return http1(&usual, request, reuse, self.is_alone()).await;
         };
         if let Some(capture) = request.extensions().get::<CaptureSmithyConnection>() {
             let weak = Arc::downgrade(socket);
@@ -658,7 +669,7 @@ impl Turn {
             return std::future::pending().await;
         }
         if drained {
-            return http1(&usual, request, reuse).await;
+            return http1(&usual, request, reuse, self.is_alone()).await;
         }
         let upload = put_size(&request);
         let follow =
@@ -704,6 +715,10 @@ impl Turn {
                 .and_then(|v| v.to_str().ok()?.parse().ok())
         };
         let follow = continuations::can_watch(follow, &response);
+        let mut response = response;
+        response
+            .extensions_mut()
+            .insert(ports::PortWait(waited.total()));
         HttpResponse::try_from(response.map(|body| {
             let answer = Answer {
                 body,

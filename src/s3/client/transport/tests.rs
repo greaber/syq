@@ -573,6 +573,23 @@ async fn requests_connect_once_there_are_ports() {
     }
 }
 
+/// What a request waited for a port says nothing about how far away the service is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_response_tells_how_long_its_request_waited_for_a_port() {
+    let (url, _) = slow_service();
+    let (client, ports) = with_ports(0, None);
+    let more = async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        ports.set_room(1);
+    };
+    let began = Instant::now();
+    let (response, ()) = tokio::join!(get(&client, &url), more);
+    let PortWait(waited) = *response.unwrap().extension().unwrap();
+    assert!((Duration::from_millis(300)..began.elapsed()).contains(&waited));
+    let PortWait(waited) = *get(&client, &url).await.unwrap().extension().unwrap();
+    assert!(waited < Duration::from_millis(300), "{waited:?}");
+}
+
 /// The wait for a port has one end for all requests, and later ones do not begin another.
 #[tokio::test(start_paused = true)]
 async fn requests_do_not_wait_for_a_port_forever() {

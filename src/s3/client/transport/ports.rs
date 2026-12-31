@@ -40,12 +40,31 @@ pub(super) const LONGEST: Duration = Duration::from_secs(90);
 /// Ends once a request has got something else than a connection of its own.
 pub(super) type Instead = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
+/// How long a request has waited for a port, and since when it does now.
+#[derive(Clone, Default)]
+pub(super) struct Waited(Arc<Mutex<(Duration, Option<Instant>)>>);
+impl Waited {
+    pub fn total(&self) -> Duration {
+        let (before, since) = *self.0.lock().unwrap();
+        before + since.map_or(Duration::ZERO, |since| since.elapsed())
+    }
+    fn begin(&self) {
+        self.0.lock().unwrap().1 = Some(Instant::now());
+    }
+    fn end(&self) {
+        let (before, since) = &mut *self.0.lock().unwrap();
+        *before += since.take().map_or(Duration::ZERO, |since| since.elapsed());
+    }
+}
+/// How long the request waited for a port. That says nothing about the service.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::s3) struct PortWait(pub Duration);
+
 /// How a request waits for a port.
 #[derive(Clone)]
 pub(super) struct Patience {
     instead: Instead,
-    /// How long it has waited, and since when it does now.
-    waited: Arc<Mutex<(Duration, Option<Instant>)>>,
+    waited: Waited,
 }
 impl std::fmt::Debug for Patience {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -53,15 +72,8 @@ impl std::fmt::Debug for Patience {
     }
 }
 impl Patience {
-    pub fn new(instead: Instead) -> Self {
-        Self {
-            instead,
-            waited: Arc::default(),
-        }
-    }
-    fn waited(&self) -> Duration {
-        let (before, since) = *self.waited.lock().unwrap();
-        before + since.map_or(Duration::ZERO, |since| since.elapsed())
+    pub fn new(instead: Instead, waited: Waited) -> Self {
+        Self { instead, waited }
     }
 }
 
@@ -71,7 +83,7 @@ pub(super) async fn within_time<T>(
     connect: impl Future<Output = T>,
 ) -> Result<T, ConnectTimedOut> {
     let end = Instant::now() + CONNECT_TIMEOUT;
-    let end = || end + patience.map_or(Duration::ZERO, Patience::waited);
+    let end = || end + patience.map_or(Duration::ZERO, |patience| patience.waited.total());
     tokio::pin!(connect);
     loop {
         tokio::select! {
@@ -245,7 +257,7 @@ impl Towards {
     /// Wait until it is worth it to look for a port again. Returns whether it is, or an
     /// error if the request got something else.
     async fn wait(&self, patience: &Patience) -> Result<bool, BoxError> {
-        patience.waited.lock().unwrap().1 = Some(Instant::now());
+        patience.waited.begin();
         let turn = async {
             let _first = self.line.lock().await;
             loop {
@@ -278,10 +290,7 @@ impl Towards {
             () = too_long => Ok(false),
             () = turn => Ok(true),
         };
-        let mut before = patience.waited.lock().unwrap();
-        if let Some(since) = before.1.take() {
-            before.0 += since.elapsed();
-        }
+        patience.waited.end();
         waited
     }
 }

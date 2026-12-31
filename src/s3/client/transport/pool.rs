@@ -2,7 +2,7 @@
 //! one, the request takes the free one. Hyper finishes opening the other
 //! in the background. On a long path many small requests can do this
 //! before even the first new connection is ready.
-use super::{BoxError, CaptureConnection};
+use super::{ports, BoxError, CaptureConnection};
 use std::{
     future::Future,
     sync::{
@@ -36,31 +36,43 @@ impl Wait {
 
 tokio::task_local! {
     /// Hyper asks the connector for a URI without passing the request.
-    static REQUEST: (Option<Wait>, CaptureConnection);
+    static REQUEST: Asks;
 }
-/// Get the `response` to a request on the connection that `capture` tells. The request
-/// may `wait` for one that is still being opened for another.
-pub(super) async fn request<F: Future>(
-    wait: Option<Wait>,
-    capture: CaptureConnection,
-    response: F,
-) -> F::Output {
-    REQUEST.scope((wait, capture), response).await
+/// A request that asks for a connection.
+#[derive(Clone)]
+pub(super) struct Asks {
+    /// It may wait for one that is still being opened for another.
+    pub wait: Option<Wait>,
+    /// Tells which one it got.
+    pub capture: CaptureConnection,
+    /// If there is no port for one, it waits, and this tells how long. Without it, the
+    /// request fails.
+    pub waited: Option<ports::Waited>,
 }
-/// Tells when the request that asks for a connection has taken one from the pool, which
-/// leaves the one that is being opened for it in the background.
-pub(super) fn taken() -> Option<super::ports::Instead> {
-    let request = REQUEST.try_with(|(_, request)| request.clone()).ok()?;
+impl Asks {
+    pub async fn request<F: Future>(self, response: F) -> F::Output {
+        REQUEST.scope(self, response).await
+    }
+}
+/// How the request that asks for a connection waits for a port: until it has taken another
+/// from the pool, which leaves the one that is being opened for it in the background.
+pub(super) fn patience() -> Option<ports::Patience> {
+    let Asks {
+        capture: request,
+        waited,
+        ..
+    } = REQUEST.try_with(Clone::clone).ok()?;
     // As in `open`.
     let before = request.connection_metadata().is_some();
-    Some(Arc::new(move || {
+    let taken: ports::Instead = Arc::new(move || {
         let mut request = request.clone();
         Box::pin(async move {
             if before || request.wait_for_connection_metadata().await.is_none() {
                 std::future::pending::<()>().await;
             }
         })
-    }))
+    });
+    Some(ports::Patience::new(taken, waited?))
 }
 pub(super) fn took_another() -> BoxError {
     std::io::Error::other("request took a pooled connection").into()
@@ -78,7 +90,12 @@ pub(super) async fn open<T>(
     connect: impl Future<Output = Result<T, BoxError>>,
     started: bool,
 ) -> Result<T, BoxError> {
-    let Ok((Some(wait), mut request)) = REQUEST.try_with(Clone::clone) else {
+    let Ok(Asks {
+        wait: Some(wait),
+        capture: mut request,
+        ..
+    }) = REQUEST.try_with(Clone::clone)
+    else {
         return connect.await;
     };
     // Hyper can retry after a pooled connection failed before sending
@@ -164,7 +181,12 @@ mod tests {
             let capture = capture_connection(&mut http::Request::new(()));
             let next = |started| {
                 let connection = open(async { Ok(()) }, started);
-                request(Some(openings.clone()), capture.clone(), connection)
+                let asks = Asks {
+                    wait: Some(openings.clone()),
+                    capture: capture.clone(),
+                    waited: None,
+                };
+                asks.request(connection)
             };
             let start = Instant::now();
             // Take a connection opened ahead immediately, even with a spare.

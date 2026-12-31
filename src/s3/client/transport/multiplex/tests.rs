@@ -45,6 +45,10 @@ impl Peer {
     }
 
     async fn delayed(streams: u32, first: Duration) -> Self {
+        Self::serve(streams, first, ports::Ports::default()).await
+    }
+
+    async fn serve(streams: u32, first: Duration, ports: ports::Ports) -> Self {
         let (config, trust) = certified();
         let tls = TlsAcceptor::from(Arc::new(config));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -117,8 +121,10 @@ impl Peer {
         });
         let ahead = Arc::<Ahead>::default();
         ahead.copying();
+        let mut connect = Connect::new(ahead.clone(), Some(trust), false);
+        connect.tcp.ports = Arc::new(ports);
         Self {
-            client: http_client_for(ahead.clone(), Some(trust), false),
+            client: SharedHttpClient::new(super::super::over(connect)),
             ahead,
             url,
             bodies,
@@ -1681,5 +1687,42 @@ async fn requests_share_streams_while_there_is_no_port() {
         );
         assert_eq!(origin.ready[0].busy.load(Relaxed), 0);
         server.abort();
+    }
+}
+
+/// If all streams are in use as well, a request does not wait for a port, which can take
+/// a minute. It fails, and gets a stream when it is tried again.
+#[tokio::test]
+async fn requests_beyond_all_streams_do_not_wait_for_a_port() {
+    let one = ports::Ports::with_room(1);
+    let peer = Peer::serve(4, Duration::ZERO, one).await;
+    let finish = async |response: HttpResponse| {
+        let body = ByteStream::new(response.into_body());
+        body.collect().await.unwrap();
+    };
+    peer.bodies.add_permits(1);
+    finish(peer.start_sharing().await).await;
+    let answers = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            peer.bodies.add_permits(4);
+        }
+    };
+    let requests = (0..60).map(|_| async {
+        loop {
+            match whole_object(4096, get(&peer.client, &peer.url)).await {
+                Ok(response) => break finish(response).await,
+                Err(error) => assert!(error.is_io(), "{error:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    let all = tokio::time::timeout(
+        Duration::from_secs(10),
+        futures_util::future::join_all(requests),
+    );
+    tokio::select! {
+        all = all => drop(all.unwrap()),
+        () = answers => {}
     }
 }
