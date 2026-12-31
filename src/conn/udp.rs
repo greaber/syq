@@ -1726,7 +1726,15 @@ mod tests {
                     same_as_ssh_target: false,
                 })
                 .collect();
-            probe_candidates(candidates, self.port, wait, true, Some(listener)).unwrap()
+            probe_candidates(
+                candidates,
+                self.port,
+                wait,
+                true,
+                Some(listener),
+                &Memory::default(),
+            )
+            .unwrap()
         }
     }
 
@@ -2139,7 +2147,14 @@ mod tests {
             };
             let started = Instant::now();
             let port = address.port();
-            let probed = probe_candidates(vec![candidate], port, wait, false, Some(listener));
+            let probed = probe_candidates(
+                vec![candidate],
+                port,
+                wait,
+                false,
+                Some(listener),
+                &Memory::default(),
+            );
             (probed.unwrap(), started.elapsed())
         };
         let (probed, took) = probe(server.listener(20, 0));

@@ -13,6 +13,11 @@
 //! by then. It waits that long only if an answer came before (`may_answer`). Otherwise
 //! it goes over SSH soon, or at once if none came lately (`ControlLimits`).
 //!
+//! **The server's addresses.** It may have some that lead nowhere from here, such as its
+//! address in a private network. To be sure, a copy waits for these as well once another
+//! one has answered. Copies within a day do not wait for them again. But they still ask,
+//! and one that gets an answer after all says so.
+//!
 //! **UDP.** Some networks let only little of it through. A copy finds that out and
 //! changes to TCP or SSH, but only after some slow seconds. So within a day, copies that
 //! go the same way leave UDP out from the start.
@@ -23,6 +28,7 @@ use crate::state_file::{
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
 use std::io::ErrorKind;
@@ -173,6 +179,9 @@ struct Facts {
     /// When a copy ended before that, and had waited for an answer. It may be just slow.
     #[serde(skip_serializing_if = "Option::is_none")]
     port_late: Option<Moment>,
+    /// The addresses that did not answer where another one did, and when (`Place::sign`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    silent: BTreeMap<String, Moment>,
     /// Where UDP last got through.
     #[serde(skip_serializing_if = "Option::is_none")]
     udp_route: Option<UdpRoute>,
@@ -441,6 +450,35 @@ impl Memory {
             facts.port_silent = Some(Moment::now());
             facts.port_answered = None;
         });
+    }
+
+    /// Whether this address did not answer within the last day where another one did.
+    pub(super) fn is_silent(&self, address: IpAddr) -> bool {
+        let place = self.place.as_ref();
+        let at = place.and_then(|place| self.facts.silent.get(&place.sign(address)));
+        at.is_some_and(|at| at.is_within(DAY))
+    }
+
+    /// Which of the server's addresses answered, and which did not in the usual time although
+    /// another one did.
+    pub(super) fn note_answers(&self, answered: &[IpAddr], silent: &[IpAddr]) {
+        let Some(place) = &self.place else {
+            return;
+        };
+        // Not with every copy.
+        if answered.iter().any(|it| self.is_silent(*it))
+            || silent.iter().any(|it| !self.is_silent(*it))
+        {
+            self.note(|facts| {
+                facts.silent.retain(|_, at| at.is_within(DAY));
+                for address in answered {
+                    facts.silent.remove(&place.sign(*address));
+                }
+                for address in silent {
+                    facts.silent.insert(place.sign(*address), Moment::now());
+                }
+            });
+        }
     }
 
     /// What it tells of data that goes this `way`.
@@ -753,7 +791,9 @@ mod tests {
         let speeds = [&mut to.udp_speed, &mut from.udp_speed];
         let speeds = speeds.into_iter().flatten().map(|speed| &mut speed.at);
         let route = facts.udp_route.iter_mut().map(|route| &mut route.at);
-        for moment in moments.into_iter().flatten().chain(speeds).chain(route) {
+        let silent = facts.silent.values_mut();
+        let moments = moments.into_iter().flatten().chain(silent);
+        for moment in moments.chain(speeds).chain(route) {
             moment.0 = moment.0.checked_add_signed(seconds).unwrap();
         }
         place.write(&facts).unwrap();
@@ -761,6 +801,25 @@ mod tests {
 
     const fn seconds(time: Duration) -> i64 {
         time.as_secs() as i64
+    }
+
+    #[test]
+    fn a_silent_address_is_remembered_for_a_day_or_until_it_answers() {
+        let cache = crate::test_support::tempdir().unwrap();
+        let look_up = || Memory::for_test(cache.path(), "box");
+        let [private, public] = ["10.0.0.5", "203.0.113.5"].map(|it| it.parse().unwrap());
+        look_up().note_answers(&[public], &[]);
+        assert!(look_up().place.unwrap().read().is_none());
+        look_up().note_answers(&[public], &[private]);
+        assert!(look_up().is_silent(private) && !look_up().is_silent(public));
+        let text = std::fs::read_to_string(look_up().place.unwrap().path()).unwrap();
+        assert!(!text.contains("10.0.0.5"), "{text}");
+        shift(&look_up(), -seconds(DAY));
+        assert!(!look_up().is_silent(private));
+        look_up().note_answers(&[public], &[private]);
+        assert!(look_up().is_silent(private));
+        look_up().note_answers(&[private], &[public]);
+        assert!(!look_up().is_silent(private) && look_up().is_silent(public));
     }
 
     #[test]

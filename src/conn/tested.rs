@@ -189,7 +189,8 @@ pub(super) mod tests {
     /// The data route to a server on this machine, as probes find it.
     pub(in super::super) fn found(port: u16) -> TcpInfo {
         let candidates = vec![candidate("127.0.0.1")];
-        let probed = probe_candidates(candidates, port, WAIT, true, None).unwrap();
+        let probed =
+            probe_candidates(candidates, port, WAIT, true, None, &Memory::default()).unwrap();
         TcpInfo {
             pacing: None,
             reverse: None,
@@ -258,7 +259,14 @@ pub(super) mod tests {
     fn none_is_kept_if_the_copy_chooses_the_congestion_control() {
         for congestion_control in [None, Some("reno".to_owned())] {
             let (_listener, port) = listener();
-            let probed = probe_candidates(vec![candidate("127.0.0.1")], port, WAIT, true, None);
+            let probed = probe_candidates(
+                vec![candidate("127.0.0.1")],
+                port,
+                WAIT,
+                true,
+                None,
+                &Memory::default(),
+            );
             let spec = RemoteSpec::local_receiver(false);
             let kept = congestion_control.is_none();
             spec.finish_tcp_setup(PendingTcpSetup {

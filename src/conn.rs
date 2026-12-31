@@ -5237,7 +5237,7 @@ impl RemoteSpec {
         let wait = memory.wait_for_port(Some(round_trip), usual_wait);
         // A shorter wait has no time for that.
         let again = wait == usual_wait;
-        let spec = self.clone();
+        let (spec, remembered) = (self.clone(), memory.clone());
         // Nobody listens at port 9.
         let probed = if udp::tcp_blocked() && !self.local_process {
             9
@@ -5278,8 +5278,9 @@ impl RemoteSpec {
                     "SYQ_TEST_ROUTE_PROBE_CONTINUE_FILE",
                     "route probe",
                 )?;
-                let result =
-                    candidates.and_then(|found| probe_candidates(found, probed, wait, again, udp));
+                let result = candidates.and_then(|found| {
+                    probe_candidates(found, probed, wait, again, udp, &remembered)
+                });
                 diagnostics.lock().unwrap().tcp_probe_time =
                     Some((start, std::time::Instant::now()));
                 found.store(is_over_udp(&result), Ordering::Relaxed);
@@ -5320,7 +5321,7 @@ impl RemoteSpec {
         udp: Option<udp::UdpListener>,
     ) -> Result<ProbedRoutes> {
         let (candidates, _) = self.route_candidates(advertised)?;
-        probe_candidates(candidates, port, wait, true, udp)
+        probe_candidates(candidates, port, wait, true, udp, &Memory::default())
     }
 
     /// The addresses to probe, best first, and where SSH connects, which is one
@@ -6053,13 +6054,14 @@ pub(crate) fn path_candidates(
 
 /// Whether each of these addresses answers on `port` within `wait`, if it is
 /// asked `again` when no answer comes (`probe_address`), and which ones answer
-/// over UDP as well if there is a listener.
+/// over UDP as well if there is a listener. The `memory` tells which ones to wait for.
 fn probe_candidates(
     mut candidates: Vec<TcpCandidate>,
     port: u16,
     wait: std::time::Duration,
     again: bool,
     udp: Option<udp::UdpListener>,
+    memory: &Memory,
 ) -> Result<ProbedRoutes> {
     let resolved = resolve_candidates(&mut candidates, port, wait, look_up)?;
     let ssh = |listener: &udp::UdpListener| {
@@ -6109,7 +6111,8 @@ fn probe_candidates(
             listener.grace(),
         );
     };
-    let (unanswered, accepted) = probe_resolved(&mut candidates, &resolved, wait, again, over_udp)?;
+    let (unanswered, accepted) =
+        probe_resolved(&mut candidates, &resolved, wait, again, over_udp, memory)?;
     let chosen = select_tcp_candidates(candidates.clone());
     let selected = || {
         let chosen = chosen.iter().zip(&resolved);
@@ -6166,7 +6169,8 @@ fn find_tcp(
     resolved: &[Vec<SocketAddr>],
     wait: std::time::Duration,
 ) -> Result<udp::OverTcp> {
-    let (_, accepted) = probe_resolved(&mut candidates, resolved, wait, true, |_| ())?;
+    let nothing = Memory::default();
+    let (_, accepted) = probe_resolved(&mut candidates, resolved, wait, true, |_| (), &nothing)?;
     let chosen = select_tcp_candidates(candidates);
     let selected = || chosen.iter().zip(resolved).filter(|(it, _)| it.selected);
     Ok(udp::OverTcp {
@@ -6209,9 +6213,9 @@ fn signal_udp(
     let (probes, asked) = (probes.clone(), asked.to_vec());
     let _ = std::thread::Builder::new().spawn(move || {
         let route = probes.first(&asked, std::time::Instant::now() + wait);
-        if route.is_some_and(|route| route.round_trip >= shortest) {
+        if let Some(route) = route.filter(|route| route.round_trip >= shortest) {
             std::thread::sleep(grace);
-            let _ = tx.send(Found::Udp);
+            let _ = tx.send(Found::Udp(route.address.ip()));
         }
     });
 }
@@ -6244,7 +6248,8 @@ fn await_late_answer(
         let _ = std::thread::Builder::new()
             .name("syq-late-answer".into())
             .spawn(move || {
-                let answers = probe_candidates(vec![candidate], port, usual, true, None);
+                let answers =
+                    probe_candidates(vec![candidate], port, usual, true, None, &Memory::default());
                 if answers.is_ok_and(|found| found.candidates[0].reachable == Some(true)) {
                     memory.port_answered();
                 }
@@ -6344,9 +6349,12 @@ fn probe_address(
     wait: std::time::Duration,
     again: bool,
 ) -> (ProbeAnswer, Option<socket2::Socket>) {
-    // Simulate a silent firewall without sending packets to an example address.
+    // Simulate a silent firewall without sending packets to an example address. It is this one,
+    // or any of this machine.
     #[cfg(debug_assertions)]
-    if address.ip().is_loopback() && std::env::var_os("SYQ_TEST_TCP_UNANSWERED").is_some() {
+    if std::env::var_os("SYQ_TEST_TCP_UNANSWERED").is_some_and(|which| {
+        which == address.ip().to_string().as_str() || which == "1" && address.ip().is_loopback()
+    }) {
         std::thread::sleep(wait);
         return (ProbeAnswer::NoAnswer, None);
     }
@@ -6451,7 +6459,15 @@ fn probe_reachable_with(
     resolve: fn(&str, u16) -> Vec<SocketAddr>,
 ) -> Result<bool> {
     let resolved = resolve_candidates(candidates, port, wait, resolve)?;
-    Ok(probe_resolved(candidates, &resolved, wait, true, |_| ())?.0)
+    Ok(probe_resolved(
+        candidates,
+        &resolved,
+        wait,
+        true,
+        |_| (),
+        &Memory::default(),
+    )?
+    .0)
 }
 
 /// The socket addresses of each candidate, looking names up with `resolve`.
@@ -6510,13 +6526,15 @@ fn resolve_candidates(
 /// their `resolved` addresses within `wait`, preserving the server's priority
 /// order. Used once per endpoint. Returns whether some address gave no answer
 /// at all, and the connections that were accepted by the time that settled it.
-/// `over_udp` is to have it told if UDP gets through.
+/// `over_udp` is to have it told if UDP gets through. Once an address has accepted one, those
+/// that are silent as far as the `memory` tells are not waited for.
 fn probe_resolved(
     candidates: &mut [TcpCandidate],
     resolved: &[Vec<SocketAddr>],
     wait: std::time::Duration,
     again: bool,
     over_udp: impl FnOnce(std::sync::mpsc::Sender<Found>),
+    memory: &Memory,
 ) -> Result<(bool, Vec<tested::Accepted>)> {
     // Probe each distinct socket address once. An advertised literal and the
     // ssh target name commonly resolve to the same address; one probe answers
@@ -6539,17 +6557,23 @@ fn probe_resolved(
         }
     }
 
-    let accepted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    // None once the copy goes on without the others.
+    let accepted = std::sync::Arc::new(std::sync::Mutex::new(Some(Vec::new())));
     let (tx, rx) = std::sync::mpsc::channel();
     for (t, (addr, _)) in targets.iter().enumerate() {
         let tx = tx.clone();
         let addr = *addr;
-        let accepted = accepted.clone();
+        let (accepted, memory) = (accepted.clone(), memory.clone());
         std::thread::Builder::new()
             .spawn(move || {
                 let (answer, socket) = probe_address(addr, wait, again);
                 if let Some(socket) = socket {
-                    accepted.lock().unwrap().push(tested::Accepted {
+                    let mut accepted = accepted.lock().unwrap();
+                    let Some(accepted) = accepted.as_mut() else {
+                        // It is for the next copy.
+                        return memory.note_answers(&[addr.ip()], &[]);
+                    };
+                    accepted.push(tested::Accepted {
                         address: addr,
                         socket,
                         opened: std::time::Instant::now(),
@@ -6562,15 +6586,32 @@ fn probe_resolved(
     }
     over_udp(tx);
 
-    let unanswered = collect_probe_results(
+    let is_silent = |addresses: &Vec<SocketAddr>| {
+        let mut addresses = addresses.iter();
+        addresses.all(|address| memory.is_silent(address.ip()))
+    };
+    let silent: Vec<_> = resolved.iter().map(is_silent).collect();
+    let answers = collect_probe_results(
         candidates,
         &targets,
         remaining,
+        &silent,
         rx,
         std::time::Instant::now() + wait + TCP_PROBE_COLLECTION,
     );
-    let accepted = std::mem::take(&mut *accepted.lock().unwrap());
-    Ok((unanswered, accepted))
+    let accepted = accepted.lock().unwrap().take().unwrap_or_default();
+    let that = |answer| {
+        let targets = targets.iter().zip(&answers);
+        let that = targets.filter(move |(_, it)| **it == Some(answer));
+        that.map(|((address, _), _)| address.ip())
+    };
+    let silent: Vec<_> = that(ProbeAnswer::NoAnswer).collect();
+    if again && !accepted.is_empty() {
+        let answered = accepted.iter().map(|it| it.address.ip());
+        let answered: Vec<_> = answered.chain(that(ProbeAnswer::Failed)).collect();
+        memory.note_answers(&answered, &silent);
+    }
+    Ok((!silent.is_empty(), accepted))
 }
 
 /// Note which advertised addresses the SSH target name resolved to, and
@@ -6604,21 +6645,24 @@ fn mark_ssh_target_addresses(candidates: &mut [TcpCandidate], resolved: &[Vec<So
 enum Found {
     /// How the attempt to connect to one of the targets ended.
     Tcp(usize, ProbeAnswer),
-    /// UDP gets through.
-    Udp,
+    /// UDP gets through to this address.
+    Udp(std::net::IpAddr),
 }
 
 /// Record the probes' answers until route selection is settled or the
-/// deadline passes. Returns whether some address gave no answer. If UDP gets
-/// through before any TCP connection does, there is no need to wait for one.
+/// deadline passes, and return them. If UDP gets through before any TCP connection does, or
+/// where the first one does, there is no need to wait for more, unless a link of known speed
+/// may be faster. Once an address accepts a connection, those that are `silent` are not
+/// waited for.
 fn collect_probe_results(
     candidates: &mut [TcpCandidate],
     targets: &[(SocketAddr, Vec<usize>)],
     mut remaining: Vec<usize>,
+    silent: &[bool],
     rx: std::sync::mpsc::Receiver<Found>,
     deadline: std::time::Instant,
-) -> bool {
-    let mut unanswered = false;
+) -> Vec<Option<ProbeAnswer>> {
+    let mut answers = vec![None; targets.len()];
     let accepts = |candidate: &TcpCandidate| candidate.reachable == Some(true);
     let unknown_speeds = candidates.iter().all(|candidate| candidate.speed_mbps == 0);
     let mut undetermined = remaining.iter().filter(|&&count| count > 0).count();
@@ -6627,14 +6671,19 @@ fn collect_probe_results(
         candidate.reachable = (*count == 0).then_some(false);
     }
     while undetermined > 0 {
+        let accepted = candidates.iter().any(accepts);
+        let is_awaited = |(candidate, silent): &(&TcpCandidate, &bool)| {
+            candidate.reachable.is_none() && !(accepted && **silent)
+        };
         // With unknown speeds, selection uses the first reachable candidate.
         // Once all earlier candidates are resolved, later probes cannot change
         // that choice.
         if unknown_speeds
             && candidates
                 .iter()
-                .find(|candidate| candidate.reachable != Some(false))
-                .is_some_and(|candidate| candidate.reachable == Some(true))
+                .zip(silent)
+                .find(|it| accepts(it.0) || is_awaited(it))
+                .is_some_and(|it| accepts(it.0))
         {
             break;
         }
@@ -6650,26 +6699,32 @@ fn collect_probe_results(
         if fastest > 0
             && candidates
                 .iter()
-                .filter(|candidate| candidate.reachable.is_none())
-                .all(|candidate| candidate.speed_mbps.saturating_mul(2) < fastest)
+                .zip(silent)
+                .filter(is_awaited)
+                .all(|(candidate, _)| candidate.speed_mbps.saturating_mul(2) < fastest)
         {
             break;
         }
-        let Some(wait) = deadline.checked_duration_since(std::time::Instant::now()) else {
-            unanswered = true;
-            break;
-        };
-        let (t, answer) = match rx.recv_timeout(wait) {
+        let left = deadline.checked_duration_since(std::time::Instant::now());
+        let (t, answer) = match rx.recv_timeout(left.unwrap_or_default()) {
             Ok(Found::Tcp(t, answer)) => (t, answer),
-            Ok(Found::Udp) if fastest == 0 && !candidates.iter().any(accepts) => break,
-            Ok(Found::Udp) => continue,
+            Ok(Found::Udp(to)) => {
+                let mut targets = targets.iter().zip(&answers);
+                let accepts = |answer: &_| *answer == Some(ProbeAnswer::Accepted);
+                let is_there = targets.any(|((it, _), answer)| it.ip() == to && accepts(answer));
+                if fastest == 0 && (is_there || !accepted) {
+                    break;
+                }
+                continue;
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                unanswered = true;
+                let missing = answers.iter_mut().filter(|answer| answer.is_none());
+                missing.for_each(|answer| *answer = Some(ProbeAnswer::NoAnswer));
                 break;
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
-        unanswered |= answer == ProbeAnswer::NoAnswer;
+        answers[t] = Some(answer);
         let reachable = answer == ProbeAnswer::Accepted;
         for &i in &targets[t].1 {
             if candidates[i].reachable.is_some() {
@@ -6682,7 +6737,7 @@ fn collect_probe_results(
             }
         }
     }
-    unanswered
+    answers
 }
 
 /// Whether a listener that may use the `requested` ports can have this one.

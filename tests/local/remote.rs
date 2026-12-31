@@ -3868,6 +3868,54 @@ fn a_larger_copy_reports_a_data_route_that_does_not_answer() {
     }
 }
 
+/// A server behind a router knows only its address in the private network there. Packets to
+/// that get lost, but it answers where SSH finds it. The first copy waits to be sure.
+#[cfg(debug_assertions)]
+#[test]
+fn a_copy_does_not_wait_again_for_an_address_that_leads_nowhere() {
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    write(&t.path("src/file"), &prng(17 << 20, 5));
+    // Returns whether it went on before the private address had its time to answer.
+    let copy = |name: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        let out = command
+            .args(["cp", &t.s("src/file"), "--to", "127.0.0.1", "--no-udp"])
+            .args(["-vv", "--no-progress", "--as", &t.s(name), "--rsh"])
+            .arg(&rsh)
+            .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+            .args(["--tcp-ports", EPHEMERAL_TCP_PORTS])
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("XDG_CACHE_HOME", t.path("cache"))
+            .env("SYQ_TEST_NO_INTERFACE_ADDRESSES", "1")
+            .env("FAKE_SSH_CONNECTION", "127.0.0.1 40000 10.99.0.5 22")
+            .env("SYQ_TEST_TCP_UNANSWERED", "10.99.0.5")
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert!(read(&t.path(name)) == read(&t.path("src/file")));
+        let log = stderr_of(&out);
+        let status = |address: &str| {
+            let line = log.lines().find(|line| line.contains(address));
+            line.unwrap_or_else(|| panic!("{log}")).to_owned()
+        };
+        assert!(status("TCP 127.0.0.1").contains("selected"), "{log}");
+        status("TCP 10.99.0.5").contains("probe unfinished")
+    };
+    copy("first");
+    let (_, remembered) = connection_memories(&t).pop().unwrap();
+    assert_eq!(remembered["silent"].as_object().unwrap().len(), 1);
+    // A busy machine can take that long to connect to itself.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !copy("next") {
+        assert!(std::time::Instant::now() < deadline);
+        fs::remove_file(t.path("next")).unwrap();
+    }
+}
+
 /// A firewall that drops packets makes the first copy wait to be sure.
 #[cfg(debug_assertions)]
 #[test]

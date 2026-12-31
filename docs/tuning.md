@@ -311,6 +311,9 @@ a server, so that the next ones needn't find it out again:
 - that its [data port](server-tuning.md#make-tcp-reachable) didn't answer, for a
   day. Copies then wait less for it
 - that the port did answer, for 30 days
+- which of the server's addresses didn't answer although another one did, for a day.
+  A server behind a router often has one that only its private network knows. Copies
+  then don't wait for it once another address answers
 - which of the server's addresses UDP got through to, for a day. The next copy
   sends its data there at once, and doesn't wait a round trip to hear whether UDP
   still gets through. If it doesn't, that copy takes TCP or SSH instead, which
