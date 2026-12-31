@@ -43,7 +43,7 @@ pub(super) async fn connect(
         Ok(stream) => return Ok(stream),
         Err(more) => errors.extend(more),
     }
-    // It is worth it to wait for a port even if there is no other hope.
+    // If there was no port for one of them, it can still answer once there is.
     let told = errors.into_iter().min_by_key(|error| match () {
         () if ports::is_shortage(&**error) => 0,
         () if !ports::lacks_route(&**error) => 1,
@@ -109,32 +109,35 @@ mod tests {
         }
     }
 
-    /// The addresses of the other family get their turn if those of the first fail or do not
-    /// answer for a while.
+    /// The addresses of the other family get their turn if those of the first fail.
     #[tokio::test]
     async fn a_service_is_reached_over_either_family() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let there = listener.local_addr().unwrap();
         let nowhere: SocketAddr = "[ff02::1]:443".parse().unwrap();
-        let mut orders = vec![vec![there], vec![nowhere, there], vec![there, nowhere]];
-        // Linux does not answer for a service that has not accepted earlier connections.
-        #[cfg(target_os = "linux")]
-        let _held = {
-            let socket = TcpSocket::new_v6().unwrap();
-            socket.bind("[::1]:0".parse().unwrap()).unwrap();
-            let silent = socket.listen(0).unwrap();
-            let address = silent.local_addr().unwrap();
-            orders.push(vec![address, there]);
-            let mut held = Vec::new();
-            while let Ok(stream) = tokio::time::timeout(HEAD_START, open(address, None)).await {
-                held.push(stream.unwrap());
-            }
-            (silent, held)
-        };
-        for addresses in orders {
+        for addresses in [vec![there], vec![nowhere, there], vec![there, nowhere]] {
             let stream = connect(addresses, None).await.unwrap();
             assert_eq!(stream.peer_addr().unwrap(), there);
         }
+    }
+
+    /// They also get it if the first family does not answer for a while. Linux does not
+    /// answer for a service that has not accepted earlier connections.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_family_that_does_not_answer_holds_up_the_other_only_for_a_while() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let there = listener.local_addr().unwrap();
+        let socket = TcpSocket::new_v6().unwrap();
+        socket.bind("[::1]:0".parse().unwrap()).unwrap();
+        let silent = socket.listen(0).unwrap();
+        let address = silent.local_addr().unwrap();
+        let mut held = Vec::new();
+        while let Ok(stream) = tokio::time::timeout(HEAD_START, open(address, None)).await {
+            held.push(stream.unwrap());
+        }
+        let stream = connect(vec![address, there], None).await.unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), there);
     }
 
     /// Once syq has no more ports of its own, a connection fails for that reason. Other
