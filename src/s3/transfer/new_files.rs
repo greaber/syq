@@ -179,8 +179,10 @@ impl Queue {
             let files = self.places.get_mut(&place).expect("it has files");
             files.alone = None;
             // Where files can go together, more by themselves would only wait
-            // for each other. This place is back once one of them is done.
-            if most > 0 && !files.never_together && files.inside >= ENOUGH {
+            // for each other. This place is back once one of them is done. But
+            // one that a run left goes before others can take the room again.
+            let is_full = files.inside >= ENOUGH && files.left.is_empty();
+            if most > 0 && !files.never_together && is_full {
                 continue;
             }
             let next = files.next();

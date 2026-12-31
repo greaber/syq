@@ -96,13 +96,6 @@ impl Copy {
         queue.places.values().map(waits).sum()
     }
 
-    fn published_count(&self) -> usize {
-        let names = fs::read_dir(self.tree.path().join("many")).unwrap();
-        let hidden = |name: &std::ffi::OsString| name.as_encoded_bytes().starts_with(b".");
-        let names = names.map(|entry| entry.unwrap().file_name());
-        names.filter(|name| !hidden(name)).count()
-    }
-
     /// Whether nothing is left of the copy's files.
     fn is_done(&self) -> bool {
         let queue = self.engine.gathering.queue.lock().unwrap();
@@ -156,19 +149,11 @@ async fn files_wait_until_there_are_many_or_one_leaves_the_directory() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_file_whose_name_is_taken_goes_on_by_itself() {
     let copy = Copy::new(&[]);
-    let mut crowd = copy.crowd().await;
+    let crowd = copy.crowd().await;
     let names = names(MANY);
     fs::write(copy.tree.path().join("many/102"), "taken").unwrap();
     let joined = names.iter().map(|name| copy.join(name));
-    let joined = futures_util::future::join_all(joined);
-    // It waits until there is room in the directory, like any other.
-    let leaves = async {
-        while (copy.waiting(), copy.published_count()) != (1, MANY) {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        crowd.pop();
-    };
-    let (joined, ()) = tokio::join!(joined, leaves);
+    let joined = futures_util::future::join_all(joined).await;
     for (name, alone) in names.iter().zip(&joined) {
         assert_eq!(alone.is_some(), name == "102", "{name}");
     }
@@ -457,6 +442,27 @@ async fn there_are_never_more_files_than_there_is_room_for() {
     simulated.queue.leave(&place(0), true);
     let (alone, together) = simulated.next();
     assert_eq!((alone[&place(0)], together.len()), (AT_ONCE - ENOUGH, 0));
+    simulated.check();
+}
+
+#[tokio::test]
+async fn a_file_that_a_run_left_goes_before_a_new_run() {
+    let copy = Copy::new(&[]);
+    let mut simulated = Simulated::new(&copy);
+    simulated.join(&place(0), 200);
+    simulated.join(&place(1), 10);
+    simulated.next();
+    assert_eq!(simulated.queue.busy, AT_ONCE);
+    let (told, _receiver) = oneshot::channel();
+    let file = copy.file("left");
+    let left = vec![Waits { file, told }];
+    simulated.queue.give_back(&place(0), left);
+    assert!(simulated.queue.next().is_none());
+    // Another run could begin now, and there always is one that can.
+    simulated.queue.leave(&place(0), true);
+    let (at, is_run, files) = simulated.queue.next().unwrap();
+    assert_eq!((at, is_run), (place(0), false));
+    assert_eq!(files[0].file.path.as_bytes(), b"many/left");
     simulated.check();
 }
 

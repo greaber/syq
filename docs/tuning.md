@@ -63,8 +63,9 @@ for example because the server has too much to do, syq does it less, or not
 at all for a while. Thousands of files in a single directory still take much
 longer than the same files in several, and more workers help little.
 
-Unless you use `--copy-if`, a download puts at most 64 small files at a time
-on a network mount. A higher `s3-objects` does not raise that.
+Unless you use `--copy-if`, a download writes at most 64 of the small files
+that it has fetched to a network mount at a time. A higher `s3-objects` does
+not raise that.
 
 To limit workers while keeping automatic adjustments for
 [low memory](resource-limits.md#when-resources-are-scarce) and slow

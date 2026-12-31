@@ -5,7 +5,6 @@
 //! progress follows it. An object takes a permit for each request it sends,
 //! whether the request checks the object or transfers it, so objects that
 //! turn out to need nothing hold no permit and finish at once.
-use crate::sched::Spreading;
 use anyhow::Result;
 use futures_util::{
     future::{self, Either},
@@ -19,6 +18,9 @@ use std::{
     task::{ready, Context, Poll},
 };
 use tokio::sync::{mpsc, watch};
+
+mod spreading;
+use spreading::Spreading;
 
 /// Objects in progress for each request the limit allows. The objects
 /// beyond the limit get ready meanwhile (read, hash or check local files)
@@ -95,7 +97,7 @@ impl<T> Waiting<T> {
     /// `jobs`, spread over the directories of a destination where every change
     /// of a directory waits a round trip for the one before.
     pub(super) fn spread(jobs: Vec<T>, how: Spread<T>) -> Self {
-        let jobs = Spreading::new(jobs, |job| (how.path)(job).map(str::as_bytes));
+        let jobs = Spreading::new(jobs, how.path);
         Self::Spread(Box::new(jobs), how)
     }
     /// How many jobs may be in progress now. A count the user fixed holds.
@@ -111,19 +113,19 @@ impl<T> Waiting<T> {
     fn push(&mut self, job: T) {
         match self {
             Self::InOrder(jobs) => jobs.push_back(job),
-            Self::Spread(jobs, how) => jobs.push(job, |job| (how.path)(job).map(str::as_bytes)),
+            Self::Spread(jobs, how) => jobs.push(job, how.path),
         }
     }
-    /// The next job, with its number if it is to be told when that is `done`.
-    fn next(&mut self) -> Option<(Option<usize>, T)> {
+    /// The next job, with a directory if this is to be told when it is `done`.
+    fn next(&mut self) -> Option<(Option<spreading::Path>, T)> {
         match self {
             Self::InOrder(jobs) => jobs.pop_front().map(|job| (None, job)),
-            Self::Spread(jobs, _) => jobs.next().map(|(number, job)| (Some(number), job)),
+            Self::Spread(jobs, _) => jobs.next(),
         }
     }
-    fn done(&mut self, number: Option<usize>) {
-        if let (Self::Spread(jobs, _), Some(number)) = (self, number) {
-            jobs.done(number);
+    fn done(&mut self, directory: Option<spreading::Path>) {
+        if let (Self::Spread(jobs, _), Some(directory)) = (self, directory) {
+            jobs.done(&directory);
         }
     }
     fn is_empty(&self) -> bool {
@@ -205,13 +207,13 @@ where
         // lets the objects in progress finish; it only delays the next ones.
         while error.is_none() && tasks.len() < first.limit(&concurrency) {
             open = open && first.take(&mut jobs);
-            let Some((number, job)) = first.next() else {
+            let Some((directory, job)) = first.next() else {
                 break;
             };
             // A job's future can be tens of kilobytes. Box it once here
             // rather than move it into the task and again into its allocation.
             let work = Box::pin(work(job));
-            tasks.spawn(async move { (number, work.await) });
+            tasks.spawn(async move { (directory, work.await) });
         }
         // With room left, the next job is awaited along with those running.
         let waiting =
@@ -222,8 +224,8 @@ where
         tokio::select! {
             result = tasks.join_next(), if !tasks.is_empty() => {
                 let result = match result.unwrap() {
-                    Ok((number, result)) => {
-                        first.done(number);
+                    Ok((directory, result)) => {
+                        first.done(directory);
                         result
                     }
                     Err(e) => Err(e.into()),

@@ -53,16 +53,62 @@ def markers(remote, root):
         (source / 'judged' / name).write_bytes(b'newer')
     c.run(['--srcs-in', source, '--to', remote, '--into', prefix])
     in_order = ['judged', 'judged/one', 'judged/sub', 'judged/sub/file', 'judged/two']
-    for options, expected in [(['--copy-if', 'true'], in_order),
-                              ([], [*in_order[:3], 'judged/two', 'judged/sub/file'])]:
-        results = root / f'order{len(options)}.ndjson'
-        c.run(['--from', remote, '--srcs-in', prefix, '--into', root / f'order{len(options)}',
-               '--resource-limits=s3-objects=1', '--results', results, *options])
-        records = map(json.loads, results.read_text().splitlines())
+    for number, options in enumerate(([], ['--copy-if', 'true'])):
+        target = root / f'order{number}'
+        order, _ = one_by_one(['--from', remote, '--srcs-in', prefix, '--into', target, *options])
         # Without the name of the destination, which is new.
-        order = [record['dst']['value'].partition('/')[2]
-                 for record in records if record.get('action')]
-        assert order == expected, (options, order)
+        assert [path.partition('/')[2] for path in order] == in_order, (options, order)
+    linked(remote, prefix, root)
+    mapped(remote, prefix, root)
+
+
+def one_by_one(args):
+    """Copy one object after another. Return in which order, and the totals."""
+    results = Path(args[args.index('--into') + 1]).with_suffix('.ndjson')
+    c.run([*args, '--resource-limits=s3-objects=1', '--results', results])
+    records = [json.loads(line) for line in results.read_text().splitlines()]
+    order = [record['dst']['value'] for record in records if record.get('action')]
+    totals = [{key: value for key, value in record.items() if isinstance(value, int)}
+              for record in records if record.get('type') == 'result']
+    assert len(totals) == 1, records
+    return order, totals[0]
+
+
+def linked(remote, prefix, root):
+    """Two of the files are one at the destination. The last in the plan stays."""
+    target = root / 'linked'
+    (target / 'judged/sub').mkdir(parents=True)
+    (target / 'judged/two').write_bytes(b'old')
+    os.link(target / 'judged/two', target / 'judged/sub/file')
+    before = (target / 'judged/two').stat().st_ino
+    one_by_one(['--from', remote, '--srcs-in', prefix, '--into', target, '--prune'])
+    for name in ('one', 'two', 'sub/file'):
+        copied = target / 'judged' / name
+        assert copied.read_bytes() == b'newer', name
+        assert (copied.stat().st_nlink, copied.stat().st_ino != before) == (1, True), name
+
+
+def mapped(remote, prefix, root):
+    """The entry of a directory comes after what is in it, as the plan has it."""
+    mapping = root / 'order.jsonl'
+    entries = [('judged/one', 'a/1', 'file'), ('judged/two', 'b/1', 'file'),
+               ('judged/sub', 'b', 'dir'), ('judged/one', 'a/2', 'file')]
+    mapping.write_text(''.join(json.dumps({
+        'src': {'encoding': 'utf-8', 'value': source}, 'dst': {'encoding': 'utf-8', 'value': to},
+        'kind': kind}) + '\n' for source, to, kind in entries))
+    found = []
+    for name in ('network', 'local'):
+        target = root / f'mapped-{name}'
+        target.mkdir()
+        if name == 'local':
+            del os.environ['SYQ_TEST_NETWORK_FILESYSTEM']
+        order, totals = one_by_one(['--from', remote, '-C', prefix, '--mapping', mapping,
+                                    '--into', target])
+        found.append((order, {key: value for key, value in totals.items()
+                              if key.startswith(('directories', 'files', 'objects'))}))
+    os.environ['SYQ_TEST_NETWORK_FILESYSTEM'] = '1'
+    assert found[0] == found[1], found
+    assert found[0][0] == [to for _, to, _ in entries], found
 
 
 def check():

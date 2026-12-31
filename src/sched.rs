@@ -13,9 +13,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 mod paths;
-mod spreading;
 pub use paths::{JobPathSpellings, JobPaths, JobRoots};
-pub(crate) use spreading::Spreading;
 
 pub(crate) use syq_tune::TuningWork;
 
@@ -1058,13 +1056,6 @@ impl Place {
         let fewest = (1 << 31) - workers as u64;
         fewest << 32 | (left as u64).min(u64::from(u32::MAX))
     }
-
-    /// The first directories go before all others, if they are not full:
-    /// those that are begun already, and then the next one.
-    fn in_order(directory: usize, is_begun: bool) -> u64 {
-        let class = if is_begun { 3 } else { 2 };
-        class << 62 | u64::from(u32::MAX - directory as u32)
-    }
 }
 
 /// How workers share the directories of a destination where every change
@@ -1091,8 +1082,6 @@ struct Spread {
     /// The files that a worker takes at a time, where it can by itself keep
     /// a directory busy for most of the time.
     batch: Option<usize>,
-    /// Fill one directory after another (`Spread::in_order`).
-    in_order: bool,
 }
 
 /// A worker that copies a batch of files of a directory.
@@ -1112,29 +1101,9 @@ impl Spread {
     /// The workers for one directory while nothing is known but that the
     /// source is read in no time.
     const AT_FIRST: usize = 8;
-    /// So many files are under way for a directory while there are others to
-    /// begin with. With more, too few are filled at a time.
-    const BUSY: usize = 2;
     /// With so many workers for a directory, the receiver can stage the files
     /// of new requests apart (`fsops::small_batch`).
     const APART: usize = 4;
-
-    /// For files of any size, to begin with directories in the order in which
-    /// they came. Any number of workers may enter one if there is no other.
-    fn in_order() -> Self {
-        Self {
-            batched: u64::MAX,
-            inside: HashMap::new(),
-            entries: 0,
-            busy: Duration::ZERO,
-            held: Duration::ZERO,
-            files: 0.0,
-            planning: false,
-            most: usize::MAX,
-            batch: None,
-            in_order: true,
-        }
-    }
 
     fn workers_in(&self, directory: usize) -> usize {
         let inside = self.inside.values();
@@ -1244,14 +1213,10 @@ impl FileQueue {
         };
         // Without a `Spread` all are equal.
         let rank = self.spread.as_ref().map_or(0, |spread| {
-            let workers = spread.workers_in(group);
             if head.0 > spread.batched {
                 Place::LARGE
-            } else if spread.in_order && workers < Spread::BUSY {
-                let is_begun = files.len() < self.registered[group] as usize;
-                Place::in_order(group, is_begun)
             } else {
-                Place::small(workers, files.len())
+                Place::small(spread.workers_in(group), files.len())
             }
         });
         Some(Place { rank, head })
@@ -1756,7 +1721,6 @@ impl Sched {
             planning: true,
             most: 0,
             batch: None,
-            in_order: false,
         };
         spread.count();
         let mut inner = self.inner.lock().unwrap();
