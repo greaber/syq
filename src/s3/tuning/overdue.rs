@@ -24,7 +24,7 @@
 //! second try if the service has everything and does not answer. Some services
 //! take ten seconds for one part in a thousand, and a tenth of a second for the
 //! others.
-use super::{Budget, ControlSamples, InLine, Permit, Status};
+use super::{super::stall, Budget, ControlSamples, InLine, Permit, Status};
 use aws_sdk_s3::{error::SdkError, primitives::ByteStream};
 use aws_smithy_runtime_api::box_error::BoxError;
 use aws_smithy_types::body::SdkBody;
@@ -187,6 +187,8 @@ struct Moving {
     /// The seconds that earlier attempts took, and when this one was sent.
     spent: f64,
     sent: Instant,
+    /// Whether the request failed before. What it sends may be in vain again.
+    failed: bool,
     progress: Mutex<Moved>,
     /// Wakes the request when it is to go again, or to have a second try.
     overdue: Notify,
@@ -200,6 +202,13 @@ struct Moved {
     /// When its first bytes moved, for how long it then waited for the file, and
     /// since when it has been.
     began: Option<Instant>,
+    /// When a connection last took any, whichever try it is for.
+    last: Option<Instant>,
+    /// Whether the first and the second try have begun, and wait neither for the file nor
+    /// have an answer: then the service is to go on.
+    with_service: [bool; 2],
+    /// While the service leaves it waiting for so long that it is worth telling.
+    long_wait: Option<stall::Unanswered>,
     away: Duration,
     since: Option<Instant>,
     trail: Trail,
@@ -243,6 +252,14 @@ impl Moved {
 impl Moving {
     fn progress(&self) -> std::sync::MutexGuard<'_, Moved> {
         self.progress.lock().unwrap()
+    }
+    /// Note whether the service leaves it waiting.
+    fn note_wait(&self, now: Instant) {
+        let moved = &mut *self.progress();
+        let quiet = |last| now - last >= stall::UNANSWERED;
+        let waits = moved.with_service.contains(&true) && moved.last.is_some_and(quiet);
+        let before = moved.long_wait.take().filter(|_| waits);
+        moved.long_wait = before.or_else(|| waits.then(stall::unanswered));
     }
     /// How long this attempt will still take, if that is so long that the
     /// request had better go again.
@@ -605,12 +622,14 @@ impl Budget {
             state.overdue.watched = false;
             return None;
         }
+        let now = Instant::now();
+        state.overdue.moving.iter().for_each(|m| m.note_wait(now));
         let round = job.round();
         // While the service refuses requests, how many it takes sets the pace.
         if state.pressure.is_none() {
             let (left, slots) = ((job.left)().0, (state.active, state.limit));
             let round = round.as_secs_f64();
-            state.overdue.look(Instant::now(), round, left, slots);
+            state.overdue.look(now, round, left, slots);
         }
         Some(round.clamp(OFTEN, SELDOM))
     }
@@ -631,15 +650,16 @@ impl Permit {
         if !follow || budget.job.get().is_none() || state.control.is_none() {
             return Attempt(None);
         }
-        let (spent, sent) = {
+        let (spent, sent, failed) = {
             let place = self.turn.place.lock().unwrap();
-            (place.spent.as_secs_f64(), place.since)
+            (place.spent.as_secs_f64(), place.since, place.failed)
         };
         let moving = Arc::new(Moving {
             size,
             part,
             spent,
             sent,
+            failed,
             progress: Default::default(),
             overdue: Notify::new(),
             late: Notify::new(),
@@ -711,6 +731,7 @@ impl Permit {
         let sent = budget.sends(false);
         let first = async {
             let result = send(attempt.report()).await;
+            attempt.over(0);
             budget.answers(sent, matches!(result, Ok(Ok(_))));
             result
         };
@@ -730,7 +751,9 @@ impl Permit {
             // The first one counts as the request.
             slot.unused = true;
             let sending = SECOND_TRY.scope((), send(attempt.report_second()));
-            slot.run(sending).await
+            let result = slot.run(sending).await;
+            attempt.over(1);
+            result
         });
         Some(tokio::select! {
             biased;
@@ -817,6 +840,8 @@ struct Followed {
 }
 impl Drop for Followed {
     fn drop(&mut self) {
+        // A connection may still hold a body.
+        self.moving.progress().long_wait = None;
         let mut state = self.budget.state.lock().unwrap();
         state.overdue.ended(&self.moving, self.speed);
     }
@@ -832,6 +857,12 @@ impl Attempt {
         Report {
             sent,
             ..self.report()
+        }
+    }
+    /// This one of its tries has an answer, or has failed.
+    fn over(&self, which: usize) {
+        if let Some(followed) = &self.0 {
+            followed.moving.progress().with_service[which] = false;
         }
     }
     fn is_part(&self) -> bool {
@@ -896,7 +927,12 @@ impl Report {
         };
         ByteStream::new(body.into_inner().map_preserve_contents(move |body| {
             let moving = moving.clone();
-            SdkBody::from_body_1_x(Reporting { body, moving, sent })
+            SdkBody::from_body_1_x(Reporting {
+                body,
+                moving,
+                sent,
+                begun: false,
+            })
         }))
     }
 }
@@ -906,6 +942,18 @@ struct Reporting {
     /// The first try, if this is the second one, which has `sent` so much.
     moving: Arc<Moving>,
     sent: Option<u64>,
+    /// The SDK keeps other copies of a body, which it does not send.
+    begun: bool,
+}
+impl Drop for Reporting {
+    fn drop(&mut self) {
+        let mut progress = self.moving.progress();
+        // A try that has sent all still waits for its answer.
+        let all = self.sent.unwrap_or(progress.bytes) >= self.moving.size;
+        if self.begun && !all {
+            progress.with_service[usize::from(self.sent.is_some())] = false;
+        }
+    }
 }
 impl http_body::Body for Reporting {
     type Data = bytes::Bytes;
@@ -914,9 +962,12 @@ impl http_body::Body for Reporting {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        let Self { body, moving, sent } = &mut *self;
+        self.begun = true;
+        let Self {
+            body, moving, sent, ..
+        } = &mut *self;
         let mut progress = moving.progress();
-        let ends = |why: &str| Poll::Ready(Some(Err(why.into())));
+        let ends = |why| Poll::Ready(Some(Err(stall::GivenUp(why).into())));
         // The service must not get two whole files, nor one that will be sent again.
         if sent.is_some() && (progress.alone || !moving.part && progress.bytes >= moving.size) {
             return ends("the first try counts");
@@ -930,6 +981,13 @@ impl http_body::Body for Reporting {
             Poll::Ready(Some(Ok(piece))) => piece.data_ref().map_or(0, bytes::Bytes::len),
             _ => 0,
         };
+        progress.with_service[usize::from(sent.is_some())] = !frame.is_pending();
+        if taken > 0 {
+            progress.last = Some(Instant::now());
+            if !moving.failed {
+                stall::progress();
+            }
+        }
         match (sent, &frame) {
             (Some(sent), _) => {
                 *sent += taken as u64;

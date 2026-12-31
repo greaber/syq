@@ -972,3 +972,32 @@ async fn a_reader_that_stalls_stops_a_stream_from_asking_for_more() {
     assert!(got == *service.object);
     assert!((10..=16).contains(&asked), "{asked} asked for");
 }
+
+/// Not once for the answer that has broken off and again for the wait after it.
+#[tokio::test(start_paused = true)]
+async fn a_failed_download_counts_once() {
+    use crate::s3::stall::tests::{most_again, Copy, Reply};
+    // No data comes. Syq waits a minute for some each time.
+    let broken = Copy::new(|_, _| Reply::Silent);
+    let (_, mut session) = service(1, 4096, Duration::ZERO, false);
+    session.client = broken.client.clone();
+    let output = tempfile::tempfile().unwrap();
+    let copied = copy(&session, "object", output, false, None);
+    assert_eq!(most_again(200, copied).await, 1);
+
+    let args = arguments(true);
+    let controls = Controls::new(&args, Report::start(&args).unwrap());
+    let plan = Plan {
+        session: &session,
+        controls: &controls,
+        options: session.options.clone(),
+        placement: Default::default(),
+        key: "object".into(),
+        target: "object".into(),
+        source_meta: None,
+    };
+    let parts = [(Some(String::new()), 4)];
+    let mut update = None;
+    let compared = accept_existing(&session.client, &plan, &parts, None, &mut update);
+    assert_eq!(most_again(200, compared).await, 1);
+}

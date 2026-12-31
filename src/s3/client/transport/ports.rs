@@ -45,6 +45,11 @@ const FORGOTTEN: Duration = Duration::from_secs(30);
 #[derive(Clone, Copy, Debug)]
 pub(in crate::s3) struct Held;
 
+/// With a request, if somebody wants to know: whether it had to wait for a port. Unlike
+/// [`Held`], this also tells if it gets no response.
+#[derive(Clone, Debug, Default)]
+pub(in crate::s3) struct Waited(pub Arc<AtomicBool>);
+
 /// How the connection for a request waits for a port: until the request has taken one from
 /// the pool, which leaves this one in the background.
 #[derive(Clone, Debug)]
@@ -136,7 +141,7 @@ fn none_free() -> BoxError {
     std::io::Error::from(std::io::ErrorKind::AddrNotAvailable).into()
 }
 /// Whether a TCP connection failed as if there were no port for it.
-pub(super) fn is_shortage(error: &(dyn Error + 'static)) -> bool {
+pub(in crate::s3) fn is_shortage(error: &(dyn Error + 'static)) -> bool {
     super::source::<std::io::Error>(error).is_some_and(|error| {
         // macOS has another error for IPv6.
         let ipv6 = cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EAGAIN);
@@ -319,6 +324,7 @@ impl Towards {
     /// error if the request got something else.
     async fn wait(&self, patience: &Patience) -> Result<bool, BoxError> {
         patience.held.store(true, Relaxed);
+        let _waits = crate::s3::stall::waits_for_port();
         patience.waited.lock().unwrap().1 = Some(Instant::now());
         let turn = async {
             let _first = self.line.lock().await;
