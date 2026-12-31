@@ -383,14 +383,15 @@ with one HEAD request for the bucket itself.
   The first repeat of a download on another machine can send up to 30 more, and
   so can the first copies between two directories of one service.
 
-  An upload to AWS, Cloudflare R2 or Tigris doesn't wait to learn what is there
-  before it sends the first files, up to 64 that need no parts. It tells the
-  service to refuse them if something has their names. Then it compares them as
-  usual, so what is there is never replaced unseen. Each name goes ahead like
-  this only once from a machine, so that repeated copies don't send files in
-  vain. `~/.cache/syq/s3-sent/` holds 8 bytes for each. Copies with `--prune`,
-  `--auth-from`, `--copy-if` or `--if-exists=keep`, `update-if-older` or
-  `error-if-different` ask first.
+  A small upload to AWS, Cloudflare R2 or Tigris, of up to 64 files with up to
+  2 MiB in all, doesn't ask first what is there. It tells the service to refuse
+  the files if something has their names, and only then looks at that and compares
+  them as usual. So nothing is replaced unseen, but if the files are there
+  already, syq has sent them in vain. To avoid that, it does so only for names
+  that this machine hasn't sent before, and not in the first upload to a bucket.
+  `~/.cache/syq/s3-sent/` holds 8 bytes for each name. Copies with `--prune`,
+  `--auth-from`, `--copy-if`, `--only-existing`, a bandwidth limit, or any
+  `--if-exists` other than `update` always ask first, and so does `syq mv`.
 
   Since it goes by the listing, a repeated copy doesn't notice an object that
   someone else replaces after syq has listed it, or that the listing doesn't

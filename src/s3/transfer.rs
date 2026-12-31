@@ -2734,7 +2734,7 @@ impl Engine {
         let _interval = self.progress.copying_interval();
         // The service's time just before the request that stores the object.
         let sending;
-        let started = Instant::now();
+        let started = std::time::Instant::now();
         let etag = if size <= part_size || source.kind() != ObjectKind::File {
             let checksum = checksums.first().map(String::as_str);
             let mut slot = self.tuning.requests.acquire().await;
