@@ -20,6 +20,7 @@ on:
       - "tests/real-ssh/**"
       - "tests/object-storage/**"
       - "scripts/benchmark-s3.py"
+      - "scripts/local_storage.py"
       - "scripts/setup.lock"
       - "scripts/setup.sh"
       - "scripts/test-real-ssh.py"

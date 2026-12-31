@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from support import SCRIPTS
+import local_storage
 from test_network import container, isolated
 from tooling import ToolError
 
@@ -57,6 +59,7 @@ rules = json.loads(subprocess.check_output(["tc", "-j", "qdisc", "show", "dev", 
 assert rules[0]["kind"] == "netem", rules
 # Half the round trip each way, in seconds.
 assert abs(rules[0]["options"]["delay"]["delay"] - 0.0125) < 1e-6, rules
+assert rules[0]["options"]["limit"] == 1_000_000, rules
 assert Path("/proc/sys/net/ipv4/tcp_tw_reuse").read_text().strip() == "0"
 ports = Path("/proc/sys/net/ipv4/ip_local_port_range")
 try:
@@ -74,13 +77,21 @@ assert changed == (os.environ["ADMIN"] == "yes")
                 subprocess.run(isolated([sys.executable, "-c", probe], rtt=25, net_admin=admin),
                                env=dict(os.environ, ADMIN="yes" if admin else "no"), check=True, timeout=15)
 
-    def test_storage_server_lives_as_long_as_the_command(self):
-        # Stands in for the pinned server, which needs Docker to fetch.
-        server = """#!{python}
+    def storage(self, *command, server=None, **kwargs):
+        """Start test_network.py --s3 with a stand-in for the server that Docker provides."""
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        env = dict(os.environ, SYQ_TOOLS_DIR=work.name, AWS_PROFILE="mine", SYQ_S3_DIAGNOSTICS="1",
+                   SYQ_S3_ENDPOINT="http://mine.invalid", http_proxy="http://mine.invalid")
+        with patch.dict(os.environ, env):
+            program = local_storage.cached_server()
+        program.write_text(server or f"""#!{sys.executable}
 import http.server, os, sys
 assert sys.argv[1] == "server" and os.path.ismount(sys.argv[-1])
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/crash":
+            os._exit(3)
         self.send_response(200)
         self.send_header("Content-Length", "0")
         self.end_headers()
@@ -88,30 +99,56 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         print(self.command, self.path, file=sys.stderr, flush=True)
 http.server.HTTPServer(("127.0.0.1", 9000), Handler).serve_forever()
-"""
-        command = """
+""")
+        program.chmod(0o755)
+        return subprocess.Popen([sys.executable, str(SCRIPTS / "test_network.py"), "--s3", *command],
+                                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def test_storage_server_beside_a_command(self):
+        process = self.storage(sys.executable, "-c", """
 import os, sys, urllib.request
 urllib.request.urlopen(os.environ["AWS_ENDPOINT_URL_S3"] + "/" + os.environ["SYQ_TEST_BUCKET"]).close()
-assert "AWS_PROFILE" not in os.environ
+assert not {"AWS_PROFILE", "SYQ_S3_ENDPOINT", "http_proxy"} & set(os.environ)
+assert os.environ["SYQ_S3_DIAGNOSTICS"] == "1"
 print("copied")
 sys.exit(7)
-"""
-        with tempfile.TemporaryDirectory() as work:
-            program = Path(work, "server")
-            program.write_text(server.format(python=sys.executable))
-            program.chmod(0o755)
-            inside = [sys.executable, str(SCRIPTS / "test_network.py"), "--beside", str(program)]
-            env = dict(os.environ, AWS_PROFILE="mine")
-            # The server holds stderr open, so this also waits for it to end.
-            result = subprocess.run(isolated([*inside, sys.executable, "-c", command], storage=True),
-                                    env=env, capture_output=True, text=True, timeout=30)
-            self.assertEqual((result.returncode, result.stdout), (7, "copied\n"), result.stderr)
-            self.assertIn("PUT /syq-test", result.stderr)
-            program.write_text("#!/bin/sh\nexit 3\n")
-            result = subprocess.run(isolated([*inside, "true"], storage=True),
-                                    env=env, capture_output=True, text=True, timeout=30)
-            self.assertEqual(result.returncode, 1)
-            self.assertIn("storage server ended with status 3", result.stderr)
+""")
+        # The server holds stderr open, so this also waits for it to end.
+        out, err = process.communicate(timeout=30)
+        self.assertEqual((process.returncode, out), (7, "copied\n"), err)
+        self.assertIn("PUT /syq-test", err)
+
+    def test_storage_server_that_fails(self):
+        process = self.storage("true", server="#!/bin/sh\nexit 3\n")
+        _, err = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 1)
+        self.assertIn("storage server ended with status 3", err)
+        # The command's own success does not hide that the server crashed.
+        process = self.storage(sys.executable, "-c", """
+import os, urllib.request
+try:
+    urllib.request.urlopen(os.environ["AWS_ENDPOINT_URL_S3"] + "/crash")
+except OSError:
+    pass
+""")
+        _, err = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 1, err)
+        self.assertIn("storage server ended with status 3", err)
+
+    def test_interruption_also_ends_workers_in_their_own_session(self):
+        process = self.storage(sys.executable, "-c", """
+import subprocess, time
+worker = subprocess.Popen(["sleep", "300"], start_new_session=True)
+print(worker.pid, flush=True)
+time.sleep(300)
+""")
+        worker = int(process.stdout.readline())
+        os.kill(worker, 0)
+        process.terminate()
+        _, err = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 128 + signal.SIGTERM, err)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(worker, 0)
 
     def test_container_has_no_host_network_or_control_socket(self):
         with tempfile.TemporaryDirectory() as work:

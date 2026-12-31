@@ -7,7 +7,6 @@ SYQ_TEST_S3_TREAT_HTTP_AS_HTTPS. SYQ_S3_TEST_TIMEOUT raises the 1800-second
 overall check deadline for slow hosts.
 """
 import argparse
-import importlib.util
 import os
 from pathlib import Path
 import re
@@ -17,14 +16,11 @@ import sys
 import tempfile
 import time
 
+from local_storage import IMAGE, create_bucket
 from test_network import container
 from tooling import ForwardSignals
 
 ROOT = Path(os.path.abspath(__file__)).parent.parent
-# PGSTY Silo, a maintained community fork of the MinIO server, release
-# RELEASE.2026-09-03T13-18-01Z (multi-architecture index digest).
-IMAGE = ("docker.io/pgsty/silo@sha256:"
-         "b616a0cf8cb281e7e6bb3c9b1fb53875b4016a2878223925541c18f82d6c5ca3")
 
 
 def pid_scope():
@@ -58,15 +54,6 @@ def cleanup_stale(labels):
             subprocess.run(["docker", "rm", "-f", container], check=True)
         except (PermissionError, OverflowError):
             pass
-
-
-def create_bucket(binary, check):
-    # The shared checks read the syq binary from their command line.
-    sys.argv[1:] = [binary]
-    spec = importlib.util.spec_from_file_location("checks", ROOT / "tests/object-storage/check.py")
-    checks = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(checks)
-    checks.create_fixture_bucket(60, check)
 
 
 def linux_checks(binary, server, children, label_args):
