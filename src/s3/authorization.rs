@@ -415,6 +415,7 @@ fn sent_by_syq(name: &str) -> bool {
                 | "x-amz-acl"
                 | "x-amz-copy-source"
                 | "x-amz-copy-source-if-match"
+                | "x-amz-copy-source-if-unmodified-since"
                 | "x-amz-copy-source-range"
                 | "x-amz-metadata-directive"
                 | "x-amz-tagging-directive"
@@ -1013,7 +1014,7 @@ impl Authorization {
     /// Adds the HEAD that the client sends right before each of `requests` that must
     /// create its object, where it does so.
     pub(super) fn add_looks(&self, requests: &mut Vec<Unsigned>) {
-        if !super::client::replaces_regardless(Some(&self.configuration.endpoint)) {
+        if !super::client::is_google(Some(&self.configuration.endpoint)) {
             return;
         }
         let creates = |r: &&Unsigned| r.headers.get("if-none-match").is_some_and(|v| v == "*");

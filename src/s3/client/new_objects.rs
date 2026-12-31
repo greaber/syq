@@ -17,20 +17,6 @@ use aws_smithy_runtime_api::client::{
 use aws_smithy_types::body::SdkBody;
 use tokio::task::JoinSet;
 
-/// Whether the service at `endpoint` replaces an object despite the condition.
-pub(in crate::s3) fn replaces_regardless(endpoint: Option<&str>) -> bool {
-    #[cfg(debug_assertions)]
-    if endpoint.is_some_and(|endpoint| {
-        std::env::var_os("SYQ_TEST_S3_REPLACES_REGARDLESS").is_some_and(|v| v == endpoint)
-    }) {
-        return true;
-    }
-    endpoint
-        .and_then(|endpoint| url::Url::parse(endpoint).ok())
-        .and_then(|url| url.host_str().map(str::to_owned))
-        .is_some_and(|host| host.trim_end_matches('.').ends_with(".googleapis.com"))
-}
-
 /// Has the client of `builder` look for the object first.
 pub(super) fn look_first(builder: Builder) -> Builder {
     // Both clients load the credentials once.

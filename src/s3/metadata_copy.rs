@@ -8,6 +8,7 @@ use super::{authorization::Unsigned, client, tuning::Slot};
 use anyhow::{Context, Result};
 use aws_sdk_s3::{
     operation::head_object::HeadObjectOutput,
+    primitives::{DateTime, DateTimeFormat as Format},
     types::{CompletedMultipartUpload, CompletedPart, Tag},
     Client,
 };
@@ -18,16 +19,30 @@ use std::{
     sync::atomic::{AtomicBool, Ordering::Relaxed},
 };
 
-pub(super) const SINGLE_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
+const SINGLE_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
 
 /// The headers of a copy request that only a single CopyObject or
 /// UploadPartCopy takes, not CreateMultipartUpload.
-const COPY_HEADERS: [&str; 4] = [
+const COPY_HEADERS: [&str; 5] = [
     "x-amz-copy-source",
     "x-amz-copy-source-if-match",
+    "x-amz-copy-source-if-unmodified-since",
     "x-amz-metadata-directive",
     "x-amz-tagging-directive",
 ];
+
+/// The largest object that `options` have copied in one request, where parts would
+/// be of `part_size`. Google Cloud Storage takes one of any size, and cannot copy
+/// parts.
+pub(super) fn single_limit(options: &super::Options, part_size: u64) -> u64 {
+    if client::is_google(options.endpoint.as_deref()) {
+        u64::MAX
+    } else if options.automatic_part_size {
+        SINGLE_LIMIT
+    } else {
+        part_size.min(SINGLE_LIMIT)
+    }
+}
 
 pub(super) struct Desired {
     pub head: HeadObjectOutput,
@@ -50,6 +65,33 @@ pub(super) fn copy_source(bucket: &str, key: &str, version: Option<&str>) -> Str
         source.push_str(&format!("?versionId={}", encode(version)));
     }
     source
+}
+
+/// The condition that the source of a copy is still the object with `etag`, which
+/// was last written at `modified`. Google Cloud Storage refuses the ETags of
+/// objects that were uploaded in parts, or put together from others, so there such
+/// an object must not have been written since.
+pub(super) fn unchanged_source(
+    endpoint: Option<&str>,
+    etag: &str,
+    modified: Option<&DateTime>,
+) -> Result<(&'static str, String)> {
+    if client::is_google(endpoint) && etag.contains('-') {
+        let modified = modified.context("S3 omitted Last-Modified")?;
+        let modified = modified.fmt(Format::HttpDate)?;
+        return Ok(("x-amz-copy-source-if-unmodified-since", modified));
+    }
+    Ok(("x-amz-copy-source-if-match", etag.to_owned()))
+}
+
+/// The headers with which a CopyObject must create its object. Cloudflare R2 takes
+/// the usual one only on other writes.
+pub(super) fn must_create(endpoint: Option<&str>) -> &'static [&'static str] {
+    if client::is_cloudflare(endpoint) {
+        &["if-none-match", "cf-copy-destination-if-none-match"]
+    } else {
+        &["if-none-match"]
+    }
 }
 
 /// Tags as the `x-amz-tagging` header value.
@@ -119,6 +161,8 @@ pub(crate) struct Prepared {
     /// The single CopyObject request. A multipart copy takes its copy source
     /// and source condition for every part.
     request: Unsigned,
+    /// The ETag of the source.
+    etag: String,
     pub(super) size: u64,
     /// The condition CompleteMultipartUpload carries in place of the single
     /// request's own destination condition.
@@ -166,18 +210,26 @@ impl Prepared {
     ) -> Result<Self> {
         let size = u64::try_from(head.content_length().context("S3 omitted object size")?)?;
         let bucket = &options.bucket;
+        let endpoint = options.endpoint.as_deref();
         // A metadata update is a self-copy, so it takes the object-writing headers.
         let overrides = options.headers_for("PUT", []).cloned().collect::<Vec<_>>();
-        let mut request =
-            client::metadata_update_request(bucket, key, head, &desired.head, &overrides)?;
+        let mut request = client::metadata_update_request(
+            bucket,
+            key,
+            head,
+            &desired.head,
+            &overrides,
+            endpoint,
+        )?;
         if let Some(tags) = &desired.tags {
             request = request
                 .header("x-amz-tagging-directive", "REPLACE")
                 .header("x-amz-tagging", &encode_tags(tags));
         }
-        let etag = request.headers["x-amz-copy-source-if-match"].clone();
-        let mut prepared = Self::new(request, size, Some(Condition::Unchanged(etag)));
-        if size <= single_limit.min(SINGLE_LIMIT) {
+        let etag = head.e_tag().unwrap_or_default().to_owned();
+        let unchanged = Condition::Unchanged(etag.clone());
+        let mut prepared = Self::new(request, etag, size, Some(unchanged));
+        if size <= single_limit {
             return Ok(prepared);
         }
         // Enlarge parts for large objects without depending on upload tuning.
@@ -209,9 +261,15 @@ impl Prepared {
 
     /// A copy whose single form is `request`. `complete` is the condition a
     /// multipart form completes under.
-    pub(super) fn new(request: Unsigned, size: u64, complete: Option<Condition>) -> Self {
+    pub(super) fn new(
+        request: Unsigned,
+        etag: String,
+        size: u64,
+        complete: Option<Condition>,
+    ) -> Self {
         Self {
             request,
+            etag,
             size,
             complete,
             multipart: None,
@@ -266,7 +324,7 @@ impl Prepared {
     }
 
     pub(super) fn matches(&self, etag: &str) -> bool {
-        self.request.headers["x-amz-copy-source-if-match"] == etag
+        self.etag == etag
     }
 
     fn header(&self, name: &str) -> &str {
@@ -512,8 +570,45 @@ mod tests {
             .e_tag("\"tag\"")
             .build();
         let update =
-            super::client::metadata_update_request("my-bucket", "a/b", &head, &head, &[]).unwrap();
+            super::client::metadata_update_request("my-bucket", "a/b", &head, &head, &[], None)
+                .unwrap();
         assert_eq!(update.headers["x-amz-copy-source"], "my-bucket/a%2Fb");
+    }
+
+    #[test]
+    fn a_copy_names_the_conditions_that_the_service_takes() {
+        use super::{must_create, unchanged_source, DateTime};
+        const GOOGLE: Option<&str> = Some("https://storage.googleapis.com");
+        const CLOUDFLARE: Option<&str> = Some("https://account.r2.cloudflarestorage.com");
+        let modified = DateTime::from_secs(1_600_000_000);
+        for (endpoint, etag, condition) in [
+            (GOOGLE, "\"398533d48111e9f664b1f64cb10c4b63\"", None),
+            (
+                GOOGLE,
+                "\"5534f1b09fbb75c5390fdccfe0391d5e-2\"",
+                Some("Sun, 13 Sep 2020 12:26:40 GMT"),
+            ),
+            (
+                GOOGLE,
+                "\"-CPKMieGe/pgDEAE=\"",
+                Some("Sun, 13 Sep 2020 12:26:40 GMT"),
+            ),
+            (CLOUDFLARE, "\"cc4d01afd970dd5d91b0bb124ef9e336-2\"", None),
+            (None, "\"cc4d01afd970dd5d91b0bb124ef9e336-2\"", None),
+        ] {
+            let expected = match condition {
+                Some(date) => ("x-amz-copy-source-if-unmodified-since", date),
+                None => ("x-amz-copy-source-if-match", etag),
+            };
+            let (name, value) = unchanged_source(endpoint, etag, Some(&modified)).unwrap();
+            assert_eq!((name, value.as_str()), expected, "{endpoint:?} {etag}");
+        }
+        assert_eq!(must_create(None), ["if-none-match"]);
+        assert_eq!(must_create(GOOGLE), ["if-none-match"]);
+        assert_eq!(
+            must_create(CLOUDFLARE),
+            ["if-none-match", "cf-copy-destination-if-none-match"]
+        );
     }
 
     #[test]

@@ -168,7 +168,7 @@ async fn copies_and_uploads_in_parts_look_as_well_and_other_writes_do_not() {
 }
 
 #[test]
-fn only_google_replaces_objects_regardless() {
+fn only_google_is_google() {
     for (endpoint, expected) in [
         (Some(GOOGLE), true),
         (Some("https://Storage.GoogleAPIs.com."), true),
@@ -181,6 +181,6 @@ fn only_google_replaces_objects_regardless() {
         (Some("not a URL"), false),
         (None, false),
     ] {
-        assert_eq!(replaces_regardless(endpoint), expected, "{endpoint:?}");
+        assert_eq!(is_google(endpoint), expected, "{endpoint:?}");
     }
 }

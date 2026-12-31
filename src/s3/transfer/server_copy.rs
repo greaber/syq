@@ -1,7 +1,9 @@
 //! Same-service copies never read object bodies through the invoking machine.
 use super::super::{
     authorization::Unsigned,
-    metadata_copy::{encode_tags, Condition, Desired, Prepared},
+    metadata_copy::{
+        encode_tags, must_create, single_limit, unchanged_source, Condition, Desired, Prepared,
+    },
 };
 use super::*;
 use crate::cli::CopyCompare;
@@ -216,12 +218,7 @@ impl Engine {
     }
 
     pub(super) fn copy_request_limit(&self, size: u64) -> u64 {
-        const MAX_SINGLE_COPY: u64 = 5 * 1024 * 1024 * 1024;
-        if self.options.automatic_part_size {
-            MAX_SINGLE_COPY
-        } else {
-            self.part_size(size).min(MAX_SINGLE_COPY)
-        }
+        single_limit(&self.options, self.part_size(size))
     }
 
     /// With `checksums`, also ask for the provider's checksums, unless the
@@ -908,14 +905,22 @@ impl Engine {
                 expected_hash: job.expected_hash().cloned(),
             })));
         }
+        let endpoint = self.options.endpoint.as_deref();
+        let unchanged = unchanged_source(endpoint, &source.etag, source_head.last_modified())?;
         let (request, headers) = self.copy_request(
             &key,
             &source,
+            unchanged,
             &desired_head,
             explicit.flags() != 0 || matching_contents,
             must_be_new,
         );
-        let mut copy = Prepared::new(request, source.size, must_be_new.then_some(Condition::New));
+        let mut copy = Prepared::new(
+            request,
+            source.etag.clone(),
+            source.size,
+            must_be_new.then_some(Condition::New),
+        );
         if source.size > self.copy_request_limit(source.size) {
             let selected_tags = if self.args.storage.metadata.tags {
                 Some(
@@ -952,6 +957,7 @@ impl Engine {
         &self,
         key: &str,
         source: &Object,
+        unchanged: (&str, String),
         desired: &HeadObjectOutput,
         replace: bool,
         must_be_new: bool,
@@ -972,7 +978,7 @@ impl Engine {
                     source.version.as_deref(),
                 ),
             )
-            .header("x-amz-copy-source-if-match", &source.etag)
+            .header(unchanged.0, &unchanged.1)
             .header(
                 "x-amz-metadata-directive",
                 if replace { "REPLACE" } else { "COPY" },
@@ -989,7 +995,9 @@ impl Engine {
             }
         }
         if must_be_new {
-            request = request.header("if-none-match", "*");
+            for name in must_create(self.options.endpoint.as_deref()) {
+                request = request.header(name, "*");
+            }
         }
         // Headers the command adds replace the copy's own, as the client adds
         // them to the request, so the description is what is sent.

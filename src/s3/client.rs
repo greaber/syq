@@ -38,7 +38,6 @@ use aws_smithy_runtime_api::{
 };
 use aws_smithy_types::config_bag::ConfigBag;
 pub(super) use continuations::previewing;
-pub(super) use new_objects::replaces_regardless;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::atomic::AtomicBool, time::Duration};
 #[cfg(test)]
@@ -278,6 +277,30 @@ impl Intercept for ObserveOutage {
         }
         Ok(())
     }
+}
+
+/// Whether `endpoint` is that of Google Cloud Storage, whose S3-compatible API
+/// ignores or lacks some of what syq relies on elsewhere.
+pub(super) fn is_google(endpoint: Option<&str>) -> bool {
+    #[cfg(debug_assertions)]
+    if endpoint.is_some_and(|endpoint| {
+        std::env::var_os("SYQ_TEST_S3_GOOGLE").is_some_and(|google| google == endpoint)
+    }) {
+        return true;
+    }
+    is_host_of(endpoint, ".googleapis.com")
+}
+
+/// Whether `endpoint` is that of Cloudflare R2.
+pub(super) fn is_cloudflare(endpoint: Option<&str>) -> bool {
+    is_host_of(endpoint, ".r2.cloudflarestorage.com")
+}
+
+fn is_host_of(endpoint: Option<&str>, domain: &str) -> bool {
+    endpoint
+        .and_then(|endpoint| url::Url::parse(endpoint).ok())
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .is_some_and(|host| host.trim_end_matches('.').ends_with(domain))
 }
 
 /// Google Cloud Storage sends the checksum of the whole object with each range
@@ -916,7 +939,7 @@ async fn connect_with(
         .interceptor(ChecksumsOfRanges)
         .interceptor(ControlLatency::new(control));
     if let Some(endpoint) = endpoint {
-        let look = replaces_regardless(Some(&endpoint));
+        let look = is_google(Some(&endpoint));
         config = config.endpoint_url(endpoint).force_path_style(true);
         if look {
             config = new_objects::look_first(config);
@@ -2264,20 +2287,20 @@ pub(super) fn metadata_update_request(
     head: &aws_sdk_s3::operation::head_object::HeadObjectOutput,
     desired: &aws_sdk_s3::operation::head_object::HeadObjectOutput,
     overrides: &[Header],
+    endpoint: Option<&str>,
 ) -> Result<super::authorization::Unsigned> {
     anyhow::ensure!(
         head.missing_meta().unwrap_or(0) == 0,
         "cannot update S3 metadata: the service omitted existing metadata (x-amz-missing-meta); replacing it would lose those entries"
     );
+    let etag = head.e_tag().context("S3 omitted destination ETag")?;
+    let unchanged = super::metadata_copy::unchanged_source(endpoint, etag, head.last_modified())?;
     let mut request = super::authorization::Unsigned::new("PUT", key)
         .header(
             "x-amz-copy-source",
             &super::metadata_copy::copy_source(bucket, key, None),
         )
-        .header(
-            "x-amz-copy-source-if-match",
-            head.e_tag().context("S3 omitted destination ETag")?,
-        )
+        .header(unchanged.0, &unchanged.1)
         .header("x-amz-metadata-directive", "REPLACE")
         .header("x-amz-tagging-directive", "COPY");
     request
@@ -2466,7 +2489,7 @@ mod tests {
                 .set_bucket_key_enabled(bucket_key)
                 .build();
             let request =
-                super::metadata_update_request("bucket", "key", &head, &head, &[]).unwrap();
+                super::metadata_update_request("bucket", "key", &head, &head, &[], None).unwrap();
             assert_eq!(
                 request.headers["x-amz-storage-class"],
                 "INTELLIGENT_TIERING"
@@ -2543,7 +2566,8 @@ mod tests {
         ] {
             let overrides: Vec<super::Header> = values.iter().map(|v| v.parse().unwrap()).collect();
             let request =
-                super::metadata_update_request("bucket", "key", &head, &head, &overrides).unwrap();
+                super::metadata_update_request("bucket", "key", &head, &head, &overrides, None)
+                    .unwrap();
             for (name, expected) in [
                 ("x-amz-server-side-encryption", mode),
                 ("x-amz-server-side-encryption-aws-kms-key-id", key),
@@ -2598,9 +2622,10 @@ mod tests {
             ],
         ] {
             let overrides: Vec<super::Header> = values.iter().map(|v| v.parse().unwrap()).collect();
-            let error = super::metadata_update_request("bucket", "key", &head, &head, &overrides)
-                .unwrap_err()
-                .to_string();
+            let error =
+                super::metadata_update_request("bucket", "key", &head, &head, &overrides, None)
+                    .unwrap_err()
+                    .to_string();
             assert!(
                 error.contains("conflicting S3 header encryption settings"),
                 "{error}"

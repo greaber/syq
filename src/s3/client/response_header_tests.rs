@@ -89,7 +89,8 @@ async fn readable_headers_survive_metadata_replacement() {
                 .send()
                 .await
                 .unwrap();
-            let request = metadata_update_request("bucket", "object", &head, &head, &[]).unwrap();
+            let request =
+                metadata_update_request("bucket", "object", &head, &head, &[], None).unwrap();
             assert_eq!(request.headers[name], value);
             assert_eq!(request.headers["x-amz-meta-keep"], "existing");
             assert_eq!(request.headers["x-amz-metadata-directive"], "REPLACE");

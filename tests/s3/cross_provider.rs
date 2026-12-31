@@ -132,6 +132,9 @@ struct Faults {
     after_listing: Option<(&'static [&'static str], Change)>,
     /// `If-None-Match` is ignored.
     ignore_conditions: bool,
+    /// Copies are those of Google Cloud Storage: not of parts, and the condition of
+    /// an ETag that isn't an MD5 digest is refused.
+    google_copies: bool,
     /// Listings of the bucket `backup` that ask for objects name the directories
     /// instead that these are in.
     name_directories: bool,
@@ -1012,6 +1015,10 @@ fn serve_store(
             }
             reply(&mut socket, status, &fields, &bytes, false);
         }
+        "PUT" if query.contains_key("partNumber") && headers.contains_key("x-amz-copy-source") => {
+            let error = b"<Error><Code>NotImplemented</Code></Error>";
+            reply(&mut socket, 400, &[], error, false);
+        }
         "PUT" if query.contains_key("partNumber") => {
             let number: u32 = query["partNumber"].parse().unwrap();
             if faults.lock().unwrap().fail_part == Some(number) {
@@ -1082,6 +1089,11 @@ fn serve_store(
             .unwrap()
             .into_owned();
             let (source_bucket, source_key) = source.split_once('/').unwrap();
+            let condition = headers.get("x-amz-copy-source-if-match");
+            if faults.lock().unwrap().google_copies && condition.is_some_and(|v| v.contains('-')) {
+                let error = b"<Error><Code>InvalidArgument</Code></Error>";
+                return reply(&mut socket, 400, &[], error, false);
+            }
             let mut state = state.lock().unwrap();
             let Some(mut copy) = state
                 .objects
@@ -1091,6 +1103,13 @@ fn serve_store(
                 drop(state);
                 return not_found(&mut socket);
             };
+            // Nothing here is ever written later than a client can have seen.
+            let since = headers.get("x-amz-copy-source-if-unmodified-since");
+            if since.is_some_and(|since| since != copy.last_modified) {
+                drop(state);
+                let error = b"<Error><Code>PreconditionFailed</Code></Error>";
+                return reply(&mut socket, 412, &[], error, false);
+            }
             if headers
                 .get("x-amz-metadata-directive")
                 .is_some_and(|value| value == "REPLACE")
@@ -2982,6 +3001,11 @@ mod streaming;
 #[cfg(debug_assertions)]
 #[path = "cross_provider/existence.rs"]
 mod existence;
+
+// A debug build can take this store for Google's.
+#[cfg(debug_assertions)]
+#[path = "cross_provider/google.rs"]
+mod google;
 
 // And these tell from a debug build's report that a copy planned as it read
 // its mapping.

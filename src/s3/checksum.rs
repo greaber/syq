@@ -156,11 +156,7 @@ impl Algorithm {
     pub fn cryptographic(endpoint: Option<&str>) -> Self {
         // R2 accepts Content-MD5 on UploadPart but rejects the additional
         // SHA-256 checksum header. Keep other providers' recovery protocol.
-        if endpoint
-            .and_then(|s| url::Url::parse(s).ok())
-            .and_then(|url| url.host_str().map(str::to_owned))
-            .is_some_and(|host| host.ends_with(".r2.cloudflarestorage.com"))
-        {
+        if super::client::is_cloudflare(endpoint) {
             Self::Md5
         } else {
             Self::Sha256

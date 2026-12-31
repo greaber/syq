@@ -1026,7 +1026,7 @@ fn a_service_that_would_replace_objects_is_asked_before_each_write() {
         let mut command = syq(temp.path());
         configure(&mut command, &source, &destination);
         let output = command
-            .env("SYQ_TEST_S3_REPLACES_REGARDLESS", &destination.address)
+            .env("SYQ_TEST_S3_GOOGLE", &destination.address)
             .args(["cp", "--no-progress", "--srcs-in", "tree"])
             .args(["--to", "dst://backup", "--into", "tree", policy])
             .capture_output()
@@ -1062,7 +1062,7 @@ fn a_stream_leaves_an_object_that_differs_to_a_service_that_would_replace_it() {
             let mut command = syq(temp.path());
             configure(&mut command, &source, &destination);
             let output = command
-                .env("SYQ_TEST_S3_REPLACES_REGARDLESS", &destination.address)
+                .env("SYQ_TEST_S3_GOOGLE", &destination.address)
                 .stdin(std::fs::File::open(temp.path().join("input")).unwrap())
                 .args([
                     "cp",
