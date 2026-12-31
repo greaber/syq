@@ -3069,9 +3069,7 @@ impl Worker {
         if let Some(ComparedSourceChanged(now)) = error.downcast_ref() {
             let job = self.job(idx);
             if job.attempt + 1 < MAX_ATTEMPTS {
-                if job.attempt == 0 {
-                    self.sched.jobs.lock().unwrap().only_compared(idx);
-                }
+                self.sched.jobs.lock().unwrap().only_compared(idx);
                 self.refresh_unpublished(idx, &job, now.clone());
                 self.sched.requeue_probed(idx);
                 return true;
@@ -3749,10 +3747,12 @@ impl Worker {
                 attempt: job.attempt,
             })?;
             let source = self.src.recv();
+            let destination = self.dst.recv();
+            let source = source?;
             // What failed there matters more than a source that has changed.
-            let destination = ok(self.dst.recv()?, "hash and retain destination basis")?;
-            let (destination, held_len, refused) = Self::destination_hashes(destination)?;
-            let source = self.source_hashes(job, len, source?, "hash source")?;
+            let (destination, held_len, refused) =
+                Self::destination_hashes(ok(destination?, "hash and retain destination basis")?)?;
+            let source = self.source_hashes(job, len, source, "hash source")?;
             if off == 0 {
                 diff.refused = refused;
             }
@@ -3795,8 +3795,10 @@ impl Worker {
             Some(reply) => self.src.take_reply(reply),
             None => self.src.recv(),
         };
+        let destination_response = self.dst.recv();
+        let source_response = source_response?;
         // What failed there matters more than a source that has changed.
-        let destination_response = self.dst.recv()?;
+        let destination_response = destination_response?;
         // Seeding a basis prepares the file; the other requests only read.
         let destination_response = if seeds {
             change_ok(destination_response, destination_label)
@@ -3804,7 +3806,7 @@ impl Worker {
             ok(destination_response, destination_label)
         };
         let (destination, held_len, refused) = Self::destination_hashes(destination_response?)?;
-        let source = self.source_hashes(job, size, source_response?, "hash source")?;
+        let source = self.source_hashes(job, size, source_response, "hash source")?;
         Ok(BlockDiff {
             ranges: Self::different_ranges(&source, &destination, block, size),
             source_hashes: source,

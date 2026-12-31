@@ -391,6 +391,8 @@ fn a_copy_tries_ssh_when_udp_seems_held_back() {
             "cannot try",
             // The one that finds out would go back to UDP with that.
             "logging in on its own",
+            // No answer over UDP at all.
+            "over SSH instead",
         ] {
             assert!(!log.contains(trouble), "{log}");
         }

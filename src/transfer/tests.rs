@@ -7660,17 +7660,18 @@ fn equality_windows_do_not_discard_a_tail_error_on_an_unchanged_source() {
 }
 
 /// A source that has changed since the scan is looked at again, however it is compared,
-/// unless the destination has failed.
+/// unless the destination has failed. A connection that is lost matters most.
 #[test]
 fn a_comparison_notices_a_source_that_has_changed() {
     let size = (8 << 20) + 5;
     for windows in [false, true] {
-        for (now, later, fails, expected) in [
-            (size, 0, false, "no hash at the end"),
-            (size, 1, false, "source changed during transfer"),
-            (size - 3, 0, false, "source changed during transfer"),
-            (size + 4, 0, false, "source changed during transfer"),
-            (size + 4, 0, true, "destination failed"),
+        for (now, later, lost, fails, expected) in [
+            (size, 0, false, false, "no hash at the end"),
+            (size, 1, false, false, "source changed during transfer"),
+            (size - 3, 0, false, false, "source changed during transfer"),
+            (size + 4, 0, false, false, "source changed during transfer"),
+            (size + 4, 0, false, true, "destination failed"),
+            (size + 4, 0, true, true, "injected connection loss"),
         ] {
             let (sched, _, job) = pipeline_ranges(&[(0, size)]);
             let mut found = job.entry.to_entry();
@@ -7678,6 +7679,7 @@ fn a_comparison_notices_a_source_that_has_changed() {
             found.mtime += later;
             let src = Arc::new(Mutex::new(PipelineState {
                 defers: true,
+                fail_receive: lost.then_some(1),
                 replies: [
                     Response::Err("no hash at the end".into()),
                     Response::Stats(vec![Some(found)]),
