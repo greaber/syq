@@ -138,11 +138,12 @@ These connections can open before syq knows whether the service offers HTTP/2.
 For a batch of small uploads, syq can use some of them for HTTP/2.
 
 So uploading thousands of small files to a distant service can open thousands
-of connections at once. How many of them help depends on how far away the
-service is, how long it takes to store a file, and how many the machine can
-keep busy. Syq opens fewer where more would only wait, such as from a machine
-with a few processors to a service 20 ms away. To one that is 120 ms away, it
-can still take about 4,000.
+of connections at once. If the files have up to 64 KiB, syq starts with fewer
+where the machine can't send more at a time anyway, and opens more while its
+processors have time to spare. On a slow line, with a slow service, or from
+about 100 ms away, that can still be about 4,000. For files of up to about
+14 KB on average, syq goes by how fast connections open instead if the service
+uses HTTPS.
 
 Connections take CPU time and memory, and if the server can't accept them that
 fast, some of them wait for a second. Each one also needs a local port, and a

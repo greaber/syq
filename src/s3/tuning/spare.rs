@@ -1,0 +1,155 @@
+//! How many requests for small files are in flight at a distant service if nothing tells what
+//! one of them costs.
+//!
+//! More of them only help as long as the processors of this machine have time to spare. While
+//! they are busy with those that there are, others would wait in line, and each opens a
+//! connection. How long the service takes does not matter for that, and it may change at any
+//! time.
+//!
+//! - Twice as many start as the machine can send at best until the first ones are answered. That
+//!   takes a few round trips, as new connections send little at first.
+//! - From then on, if as many are in flight as may be, and the processors have not been busy
+//!   since the last look, some more may go. If the service is slow, there soon are as many as
+//!   memory allows.
+//! - The number never goes down, as that would close no connection. How many the service takes
+//!   sets the limit if it refuses one.
+//!
+//! So however the service behaves, and however fast the machine is, no request is sent much later
+//! than if as many as memory allows had started at once. A path that is full holds the answers up
+//! as well, so there are as many then, too.
+use super::{Budget, FAR_SMALL_REQUESTS, FIRST_TRIP, STRAGGLERS};
+use std::{
+    sync::{Arc, Weak},
+    time::Duration,
+};
+use tokio::time::Instant;
+
+/// The time from one look to the next.
+const STEP: Duration = Duration::from_millis(10);
+/// The least that a request and each byte of it take, in seconds: as if 50,000 requests or 20
+/// Gbit could be sent per second. A machine with 48 cores was seen to send up to 40,000 files of
+/// 1 KiB, or 23,000 of 32 KiB.
+const REQUEST: f64 = 0.00002;
+const BYTE: f64 = 0.4e-9;
+/// The least processor time for a request. With four of those cores, it was 0.31 ms.
+const PROCESSOR: f64 = 0.00025;
+/// How many times as many may go, for machines that are faster than that.
+const MARGIN: f64 = 2.0;
+/// The bytes that a request sends besides the file.
+const HEADERS: f64 = 1500.0;
+/// The processors are busy if they work for this part of the time.
+const BUSY: f64 = 0.8;
+
+/// The processors that there are, and how long they have worked for this process.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Processors {
+    pub number: usize,
+    pub worked: fn() -> Option<Duration>,
+}
+impl Processors {
+    pub fn here() -> Option<Self> {
+        let worked = || {
+            let mut time = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: `time` is a valid timespec to write to.
+            let result = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) };
+            (result == 0).then(|| Duration::new(time.tv_sec as u64, time.tv_nsec as u32))
+        };
+        let number = std::thread::available_parallelism().ok()?.get();
+        Some(Self { number, worked })
+    }
+}
+
+/// A batch of small files.
+#[derive(Debug)]
+pub(super) struct Spare {
+    began: Instant,
+    processors: Processors,
+    /// How many requests start, when the first ones may be answered, and how many more may go
+    /// after a look.
+    start: usize,
+    due: Instant,
+    step: usize,
+    /// The last look, and how long the processors had worked by then.
+    at: Instant,
+    worked: Option<Duration>,
+}
+impl Spare {
+    /// Upload files of `size` bytes on average to a service a `round` trip away.
+    pub fn new(size: u64, round: Duration, processors: Processors) -> Self {
+        let now = Instant::now();
+        let request = REQUEST.max(PROCESSOR / processors.number as f64) + BYTE * size as f64;
+        let sends = |time: Duration| (MARGIN * time.as_secs_f64() / request) as usize;
+        // A new connection sends twice as much with each round trip.
+        let trips = (size as f64 + HEADERS) / FIRST_TRIP as f64 + 1.0;
+        let due = round * trips.log2().ceil() as u32;
+        Self {
+            began: now,
+            processors,
+            // As many as were opened ahead have a connection already.
+            start: sends(due).max(FAR_SMALL_REQUESTS),
+            due: now + due,
+            // The processors should not run out of work before the look after the next one.
+            step: sends(2 * STEP).max(1),
+            at: now,
+            worked: (processors.worked)(),
+        }
+    }
+    /// How many more may go after a look at `now`. `all` tells whether as many are in flight as
+    /// may be.
+    fn more(&mut self, now: Instant, all: bool) -> usize {
+        let time = self.processors.number as f64 * (now - self.at).as_secs_f64();
+        let before = std::mem::replace(&mut self.worked, (self.processors.worked)());
+        self.at = now;
+        let worked = self.worked.zip(before).map(|(now, before)| now - before);
+        let busy = worked.is_some_and(|worked| worked.as_secs_f64() >= BUSY * time);
+        if now < self.due || busy || !all {
+            return 0;
+        }
+        self.step
+    }
+}
+
+impl Budget {
+    /// Start a batch of small files with `ceiling` as the most requests in flight.
+    pub(super) fn fill(self: &Arc<Self>, spare: Spare, ceiling: usize) {
+        let began = spare.began;
+        self.start(spare.start, ceiling, |control| control.spare = Some(spare));
+        let budget = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(STEP).await;
+                let budget = Weak::upgrade(&budget);
+                if !budget.is_some_and(|budget| budget.refill(began)) {
+                    return;
+                }
+            }
+        });
+    }
+    /// The next look at the batch that `began` then. Returns whether another one follows.
+    fn refill(&self, began: Instant) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let (now, before) = (Instant::now(), state.limit);
+        // Some always are between two requests.
+        let all = state.active + before / STRAGGLERS >= before;
+        let Some(control) = &mut state.control else {
+            return false;
+        };
+        let Some(spare) = control.spare.as_mut().filter(|spare| spare.began == began) else {
+            return false;
+        };
+        let after = control.max.min(before + spare.more(now, all));
+        if after > before {
+            crate::s3::diagnostics::request_spare(before, after);
+            state.limit = after;
+            self.publish(&mut state, before, now);
+        }
+        // There is nothing more to do once as many may be in flight as memory allows.
+        after < state.most()
+    }
+}
+
+#[cfg(test)]
+mod tests;

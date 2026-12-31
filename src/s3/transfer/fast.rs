@@ -5,7 +5,7 @@ use super::{
 };
 use crate::s3::{
     admission::Concurrency,
-    tuning::{self, Started},
+    tuning::{self, FIRST_TRIP},
     writer,
 };
 
@@ -628,20 +628,23 @@ impl Engine {
         } else {
             initial
         };
-        // Small files mostly wait for the service, and their connections cost about as
+        // Tiny files mostly wait for the service, and their connections cost about as
         // much as they do themselves.
         let average = bytes / count;
-        // Beside larger neighbors, a batch starts with fewer requests anyway, unless
-        // the connections tell how many tiny files pay. At the small-upload boundary,
-        // keep a slower start without lowering the ceiling for the whole batch.
-        let opens = small_upload
-            && tiny
+        let tiny_uploads = small_upload && average <= FIRST_TRIP;
+        // At the small-upload boundary, keep a slower start without
+        // lowering the ceiling for the whole batch.
+        let opens = tiny_uploads
             && fixed_workers.is_none()
             && self.tuning.far()
             && (neighbors.is_none()
-                || self.tuning.tells(average)
-                    && (largest < SMALL_UPLOAD
-                        || self.tuning.opens_fewer(count as usize, average)));
+                || largest < SMALL_UPLOAD
+                || self.tuning.opens_fewer(count as usize, average));
+        // Of larger files, memory does not allow many more than pay anyway.
+        let fills = small_upload
+            && largest <= SMALL_PAYLOAD
+            && fixed_workers.is_none()
+            && self.tuning.far();
         let mut wait_for_pool = neighbors.is_some();
         if self.args.storage.source_authorization.is_some()
             && single_request
@@ -649,22 +652,16 @@ impl Engine {
         {
             self.tuning.requests.configure_signed_relay(capacity);
             self.source_requests().configure_signed_relay(capacity);
+        } else if opens && self.tuning.open(count as usize, average, capacity) {
+            // Opening already accounts for the cost of new connections.
+            wait_for_pool = false;
+        } else if fills && self.tuning.fill(average, capacity) {
+            // Requests that end while others wait for new connections hand theirs over.
+            // The next ones would open many more than there are requests otherwise.
+            wait_for_pool = true;
         } else {
-            let started = match opens {
-                true => self.tuning.open(count as usize, average, capacity),
-                false => Started::Not,
-            };
-            match started {
-                Started::Not => {
-                    self.tuning.configure(initial, capacity, gradual);
-                    self.configure_source(initial, capacity, gradual);
-                }
-                // This already accounts for the cost of new connections.
-                Started::Told => wait_for_pool = false,
-                // Requests that end while others wait for new connections hand theirs
-                // over. The next ones would open far more than the limit otherwise.
-                Started::Untold => wait_for_pool = true,
-            }
+            self.tuning.configure(initial, capacity, gradual);
+            self.configure_source(initial, capacity, gradual);
         }
         self.tuning.ahead().wait_for_pool(wait_for_pool);
         self.divide(&mix, objects);

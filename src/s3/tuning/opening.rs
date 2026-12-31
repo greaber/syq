@@ -1,4 +1,4 @@
-//! How many requests for small files are in flight at a distant service.
+//! How many requests for tiny files are in flight at a distant service.
 //!
 //! Such a request uploads a file, or checks one that may be there already. It spends nearly
 //! all its time waiting for the service. So the more of them are in flight, the sooner all
@@ -7,7 +7,7 @@
 //! would only wait in line, and each needs a connection, which costs about as much again. A
 //! path drops what its queue has no room for, and that takes long to make up for.
 //!
-//! What a request for a tiny file costs shows before the first one is sent, from the connections
+//! What a request costs shows before the first one is sent, from the connections
 //! that were opened together while the copy listed what is there ([`Ahead`]):
 //! whatever holds them up delays each a little more than the one before. A check costs
 //! about as much as a connection. An upload does too, unless it surely is the path that
@@ -38,15 +38,8 @@
 //!   back further if they still do. If fewer are answered, there was room for as many. This
 //!   is how long a usual request takes now then, unless it takes less than before the step.
 //!
-//! The usual measurements go on from there if the connections do not tell in time what one
-//! costs, or if the service refuses a request. How many it takes sets the limit then.
-//!
-//! Without TLS, connections do not tell, and with larger files, they tell too little. Then a
-//! request is taken to cost no more than it surely does ([`Machine::least`]), which only rules
-//! out those that would wait in line anyway. As many as fit into a round trip start at once.
-//! More follow for as long as the first ones are not answered, but not while this machine is
-//! busy with those that it has. They would not be sent any sooner if all were allowed from the
-//! start.
+//! The usual measurements go on from there if the connections do not tell what one costs, or
+//! if the service refuses a request. How many it takes sets the limit then.
 //!
 //! [`Ahead`]: crate::s3::client::Ahead
 use super::{Budget, Permit, FAR_SMALL_REQUESTS};
@@ -92,59 +85,19 @@ const FEW: f64 = 0.2;
 /// least. As much fewer answers per second show that there was room for more.
 const ENOUGH: usize = 128;
 const VARIES: f64 = 0.1;
-/// The least that a request and each byte of it cost if the connections do not tell, in
-/// seconds: as if 50,000 or 20 Gbit could be sent per second. A machine with 48 cores was seen
-/// to send up to 40,000 files of 1 KiB, or 23,000 of 32 KiB.
-const QUICKEST: f64 = 0.00002;
-const BYTE: f64 = 0.4e-9;
-/// The least processor time that a request takes. With four of those cores, it was 0.31 ms.
-const WORK: f64 = 0.00025;
-/// The machine is busy if its threads use this part of the time.
-const BUSY: f64 = 0.8;
 /// The next step if there is room, or the one back for a look.
 const MORE: f64 = 1.25;
 /// How many times in a row answers take longer before the first look, or before the next one if
 /// the path was full, where a look costs nothing.
 const PATIENT: usize = 2;
 
-/// What this process can do at once, and the processor time that it has used.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Machine {
-    pub threads: usize,
-    pub used: fn() -> Duration,
-}
-impl Machine {
-    pub fn this() -> Self {
-        let used = || {
-            let mut time = libc::timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            };
-            // SAFETY: `time` is a valid timespec to write to. It stays zero if this fails.
-            unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) };
-            Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
-        };
-        let threads = crate::s3::threads();
-        Self { threads, used }
-    }
-    /// What a check and an upload of `size` bytes cost at least.
-    fn least(&self, size: u64) -> (f64, f64) {
-        let check = QUICKEST.max(WORK / self.threads as f64);
-        (check, check + BYTE * size as f64)
-    }
-}
-
-/// A batch of small files. Times are in seconds.
+/// A batch of tiny files. Times are in seconds.
 #[derive(Debug)]
 pub(super) struct Opening {
     began: Instant,
     files: usize,
     /// A round trip, without the time that the service takes for an answer.
     round: f64,
-    /// This machine, if the connections do not tell what a request costs, with the time and what
-    /// it had used at the last look. And whether it has been busy since the one before.
-    machine: Option<(Machine, Instant, Duration)>,
-    busy: bool,
     /// What an upload takes of the path compared to certificates.
     share: f64,
     /// What a check and an upload cost at least, once that is known.
@@ -280,8 +233,6 @@ impl Opening {
             began: now,
             files,
             round: round.as_secs_f64(),
-            machine: None,
-            busy: false,
             share: (size as f64 + HEADERS) / CERTIFICATES,
             costs: None,
             checks: Kind::default(),
@@ -293,30 +244,6 @@ impl Opening {
             patience: PATIENT,
             back: None,
         }
-    }
-    /// The same if the connections do not tell what a request costs.
-    pub fn untold(files: usize, size: u64, round: Duration, machine: Machine) -> Self {
-        let opening = Self::new(files, size, round);
-        Self {
-            costs: Some(machine.least(size)),
-            machine: Some((machine, opening.began, (machine.used)())),
-            ..opening
-        }
-    }
-    /// See whether this machine has been busy since the last time.
-    fn look(&mut self, now: Instant) {
-        if let Some((machine, at, used)) = &mut self.machine {
-            let (since, before) = (now - *at, *used);
-            (*at, *used) = (now, (machine.used)());
-            let work = used.saturating_sub(before).as_secs_f64();
-            self.busy = work >= BUSY * machine.threads as f64 * since.as_secs_f64();
-        }
-    }
-    /// How many start at once. As many as were opened ahead have a connection already.
-    fn start(&self) -> usize {
-        self.costs.map_or(LEAST, |(_, upload)| {
-            FAR_SMALL_REQUESTS.max((self.round / upload) as usize)
-        })
     }
     /// Whether a batch that might grow past the usual start should instead
     /// keep the smaller opening, including while its cost is still unknown.
@@ -421,21 +348,14 @@ impl Opening {
             self.look_anew();
             return before;
         }
-        let step = STEP.as_secs_f64();
-        let (opens, at_first, step) = match self.machine {
-            // A new connection takes two round trips to open. One more request needs one,
-            // which costs about as much as a check.
-            None => (2.0, MOST, (step / (costs.0 + request)).max(1.0)),
-            Some(_) if self.busy => return before,
-            // Without TLS, it takes one round trip. This machine should have enough to do
-            // until the next step, also if that comes late.
-            Some(_) => (1.0, f64::INFINITY, 2.0 * step / request),
-        };
-        if left * wait <= opens * self.round * limit {
+        // A new connection takes two round trips to open.
+        if left * wait <= 2.0 * self.round * limit {
             return before;
         }
-        let goal = fit.min(at_first).max(self.shown);
-        let after = most.min(goal.min(limit + step) as usize);
+        // One more request needs another connection, which costs about as much as a check.
+        let step = STEP.as_secs_f64() / (costs.0 + request);
+        let goal = fit.min(MOST).max(self.shown);
+        let after = most.min(goal.min(limit + step.max(1.0)) as usize);
         if after > before {
             self.longer = 0;
             self.look_anew();
@@ -499,7 +419,7 @@ impl Opening {
 }
 
 impl Budget {
-    /// Start a batch of small files with `ceiling` as the most requests in flight. `cost`
+    /// Start a batch of tiny files with `ceiling` as the most requests in flight. `cost`
     /// is that of the connections that were opened [ahead].
     ///
     /// [ahead]: crate::s3::client::Ahead::cost
@@ -510,9 +430,7 @@ impl Budget {
         cost: impl Fn() -> Option<Cost> + Send + 'static,
     ) {
         let began = opening.began;
-        self.start(opening.start(), ceiling, |control| {
-            control.opening = Some(opening)
-        });
+        self.start(LEAST, ceiling, |control| control.opening = Some(opening));
         let (budget, mut next) = (Arc::downgrade(self), self.open_more(began, cost()));
         tokio::spawn(async move {
             while let Some(wait) = next {
@@ -529,7 +447,6 @@ impl Budget {
         let used = 2 * state.active >= before;
         let control = state.control.as_mut()?;
         let opening = control.opening.as_mut().filter(|o| o.began == began)?;
-        opening.look(now);
         let unknown = opening.costs.is_none();
         if unknown && now >= began + PATIENCE {
             control.opening = None;

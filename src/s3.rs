@@ -760,13 +760,11 @@ pub(crate) fn validate_endpoint(endpoint: &str) -> Result<()> {
 /// The threads on which a command makes its requests and hashes what they
 /// return.
 fn runtime() -> Result<tokio::runtime::Runtime> {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     Ok(tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .worker_threads(threads())
+        .worker_threads(threads.min(32))
         .build()?)
-}
-fn threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get().min(32))
 }
 
 pub(crate) fn run(mut args: Args) -> Result<i32> {

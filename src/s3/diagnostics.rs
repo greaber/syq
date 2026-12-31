@@ -472,6 +472,18 @@ pub(super) fn request_opening(
     }
 }
 
+/// The S3 request limit for an upload of small files after the processors had time to spare.
+pub(super) fn request_spare(before: usize, after: usize) {
+    if let Some(trace) = trace() {
+        record(json!({
+            "phase": "request_spare",
+            "at_s": trace.start.elapsed().as_secs_f64(),
+            "before": before,
+            "after": after,
+        }));
+    }
+}
+
 /// The S3 request limit for the next round of requests, while the service
 /// refuses some.
 pub(super) fn request_pressure(limit: usize, pressure: &impl std::fmt::Debug) {
