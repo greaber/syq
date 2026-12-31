@@ -1,5 +1,6 @@
 use super::*;
 use crate::s3::tuning::Budget;
+use futures_util::FutureExt;
 use std::{
     sync::atomic::{AtomicUsize, Ordering::SeqCst},
     time::Duration,
@@ -357,15 +358,45 @@ async fn begun(first: Waiting<&'static str>, later: &[&'static str]) -> Vec<&'st
     order
 }
 
+/// The first `count` jobs that begin if none ends.
+async fn under_way(
+    first: Waiting<&'static str>,
+    later: &[&'static str],
+    count: usize,
+) -> Vec<&'static str> {
+    let (sender, receiver) = tokio::sync::mpsc::channel(8);
+    for job in later {
+        sender.try_send(*job).unwrap();
+    }
+    let room = Concurrency {
+        objects: count,
+        ready: usize::MAX,
+        requests: None,
+    };
+    let mut order = Vec::new();
+    let begun = parallel_stream(receiver, first, room, |job| {
+        order.push(job);
+        std::future::pending()
+    });
+    assert!(begun.now_or_never().is_none());
+    order
+}
+
 #[tokio::test]
 async fn jobs_can_be_spread_over_directories() {
     let first = vec!["a/1", "a/2", "b/1"];
     let later = ["b/2", "b/3", "c/1"];
     let in_order = begun(first.clone().into(), &later).await;
     assert_eq!(in_order, ["a/1", "a/2", "b/1", "b/2", "b/3", "c/1"]);
-    // The one with the most left is next. All that have arrived count.
-    let spread = begun(Waiting::spread(first, |job| job), &later).await;
-    assert_eq!(spread, ["b/1", "a/1", "b/2", "c/1", "a/2", "b/3"]);
+    // One after another they go to the first directories, as none is full.
+    let spread = begun(Waiting::spread(first, |job| Some(job)), &later).await;
+    assert_eq!(spread, in_order);
+    // Those that wait for others are passed. All that have arrived count.
+    let many: Vec<_> = std::iter::repeat_n("a/", 1).chain(["a/1"; 5]).collect();
+    let file = |job: &&'static str| job.strip_suffix('/').is_none().then_some(*job);
+    let spread = Waiting::spread(many, file);
+    let order = under_way(spread, &["b/", "b/1"], 7).await;
+    assert_eq!(order, [&["a/"][..], &["a/1"; 4], &["b/", "b/1"]].concat());
 }
 
 fn asked<T, F>(lookups: impl Iterator<Item = F>) -> impl Stream<Item = Either<Result<T>, F>> {

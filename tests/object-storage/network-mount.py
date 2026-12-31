@@ -7,6 +7,7 @@ go through hidden directories of the copy's, if they arrive faster than they
 get their names.
 """
 import datetime
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -20,8 +21,8 @@ def contents(tree):
 
 
 def markers(remote, root):
-    """A directory is judged as it was before its files came, which can be
-    written before its marker is read."""
+    """With --copy-if a download keeps the order of its plan, in which a
+    directory is judged before its files are written."""
     source, prefix = root / 'marked', c.PREFIX + '/marked'
     (source / 'judged').mkdir(parents=True)
     for name in ('one', 'two'):
@@ -47,6 +48,21 @@ def markers(remote, root):
         assert (target / 'judged/two').read_bytes() == b'new'
         mode = (target / 'judged').stat().st_mode & 0o777
         assert mode == (0o755 if copied else 0o700), (condition, oct(mode))
+    (source / 'judged/sub').mkdir()
+    for name in ('one', 'sub/file', 'two'):
+        (source / 'judged' / name).write_bytes(b'newer')
+    c.run(['--srcs-in', source, '--to', remote, '--into', prefix])
+    in_order = ['judged', 'judged/one', 'judged/sub', 'judged/sub/file', 'judged/two']
+    for options, expected in [(['--copy-if', 'true'], in_order),
+                              ([], [*in_order[:3], 'judged/two', 'judged/sub/file'])]:
+        results = root / f'order{len(options)}.ndjson'
+        c.run(['--from', remote, '--srcs-in', prefix, '--into', root / f'order{len(options)}',
+               '--resource-limits=s3-objects=1', '--results', results, *options])
+        records = map(json.loads, results.read_text().splitlines())
+        # Without the name of the destination, which is new.
+        order = [record['dst']['value'].partition('/')[2]
+                 for record in records if record.get('action')]
+        assert order == expected, (options, order)
 
 
 def check():

@@ -114,8 +114,8 @@ enum Told {
     /// It is to go on by itself.
     Alone(NewFile, Inside),
     /// It is to see to it that these are put, of which it is one. Then it is
-    /// told again.
-    Together(Group, oneshot::Receiver<Told>),
+    /// told again. If it is gone, the others learn that before they go on.
+    Together(oneshot::Receiver<Told>, Group),
 }
 
 impl Files {
@@ -269,7 +269,7 @@ impl Gathering {
             match told {
                 Told::Placed => return Ok(None),
                 Told::Alone(file, inside) => return Ok(Some((file, inside))),
-                Told::Together(group, next) => {
+                Told::Together(next, group) => {
                     tokio::task::spawn_blocking(move || group.put()).await?;
                     receiver = next;
                 }
@@ -296,7 +296,7 @@ impl Gathering {
             let _ = if is_run {
                 let (told, receiver) = oneshot::channel();
                 let first = std::mem::replace(&mut files[0].told, told);
-                first.send(Told::Together(Group { files, inside }, receiver))
+                first.send(Told::Together(receiver, Group { files, inside }))
             } else {
                 let Waits { file, told } = files.remove(0);
                 told.send(Told::Alone(file, inside))
@@ -324,7 +324,7 @@ pub(super) struct NewFile {
 impl NewFile {
     /// Put it, by way of `partial` beside its name if no others go with it.
     pub async fn place(self, partial: RelativePath, replaces: Option<MatchedFile>) -> Result<()> {
-        let (file, inside) = if self.root.on_network_file_system() {
+        let (file, inside) = if self.engine.suits_directories(&self.root) {
             let gathering = self.engine.gathering.clone();
             let Some((file, inside)) = gathering.join(self).await? else {
                 return Ok(());
@@ -369,20 +369,19 @@ impl NewFile {
     fn put_beside(&self, partial: &RelativePath, replaces: Option<MatchedFile>) -> Result<()> {
         let Self { engine, root, .. } = self;
         engine.check_cancelled()?;
-        // On a network filesystem, others count this one, and it pauses while
-        // one of them measures.
-        let run = Run::begin(&engine.gathering.runs, root, &self.path);
-        let turn = || {
-            let network = root.on_network_file_system();
-            network.then(|| root.mutation_turn(&self.path).ok())
-        };
+        // Where files can go together, others count this one, and it pauses
+        // while one of them measures.
+        let shares = engine.suits_directories(root);
+        let run = shares.then(|| Run::begin(&engine.gathering.runs, root, &self.path));
+        let turn = || shares.then(|| root.mutation_turn(&self.path).ok());
+        let step = || run.as_ref().map(Run::step);
         let file = {
             let _turn = turn();
-            let _step = run.step();
+            let _step = step();
             root.create_file(partial, 0o600)?
         };
         let (identity, cleanup) = {
-            let _step = run.step();
+            let _step = step();
             let m = file.metadata()?;
             let identity = (m.dev(), m.ino());
             let cleanup = PartialCleanup::new(root, partial.clone(), identity);
@@ -390,11 +389,13 @@ impl NewFile {
             (identity, cleanup)
         };
         let _turn = turn();
-        let _step = run.step();
+        let _step = step();
         engine.check_cancelled()?;
         engine.publish_download(root, partial, &self.path, identity, replaces)?;
         cleanup.disarm();
-        run.note(1);
+        if let Some(run) = &run {
+            run.note(1);
+        }
         Ok(())
     }
 }

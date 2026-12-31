@@ -80,29 +80,6 @@ struct MarkerMetadata {
     update_source: Option<String>,
 }
 
-/// A directory as it was before this download wrote anything in it. That
-/// changes its times, and new subdirectories its links.
-#[derive(Clone, Copy)]
-struct Original(crate::rooted::RootMetadata);
-
-impl Original {
-    /// `current`, with what has changed since as it was, if it is this one.
-    fn restore(&self, current: crate::rooted::RootMetadata) -> crate::rooted::RootMetadata {
-        let Self(was) = self;
-        if (was.dev, was.ino) != (current.dev, current.ino) {
-            return current;
-        }
-        crate::rooted::RootMetadata {
-            mtime: was.mtime,
-            mtime_nsec: was.mtime_nsec,
-            ctime: was.ctime,
-            ctime_nsec: was.ctime_nsec,
-            nlink: was.nlink,
-            ..current
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 struct DirectoryTime {
     identity: (u64, u64),
@@ -128,9 +105,9 @@ type Unmarked = std::sync::Mutex<HashSet<Vec<u8>>>;
 
 /// The directories of one download.
 struct Directories {
-    /// Only for reporting a requested marker time and for --copy-if. A child
-    /// write can populate this even when no pruning took place.
-    originals: RwLock<HashMap<Vec<u8>, OnceLock<Option<Original>>>>,
+    /// Only for reporting a requested marker time. A child write can
+    /// populate this even when no pruning took place.
+    original_times: RwLock<HashMap<Vec<u8>, OnceLock<Option<DirectoryTime>>>>,
     reports_times: bool,
     /// For --copy-if, only the parents of successful early deletions.
     pruned_times: OnceLock<HashMap<Vec<u8>, DirectoryTime>>,
@@ -156,7 +133,7 @@ impl Directories {
     /// before everything is (`all_known`).
     fn new(args: &Args, report: bool, early: bool) -> Self {
         Self {
-            originals: Default::default(),
+            original_times: Default::default(),
             reports_times: report && !args.dry_run,
             pruned_times: OnceLock::new(),
             metadata: Mutex::new(Vec::new()),
@@ -176,14 +153,12 @@ impl Directories {
         if job.kind != ObjectKind::Dir {
             return Ok(());
         }
-        let reports = self.reports_times
+        if self.reports_times
             && (args.copy_policy.copy_mtime_metadata
-                || job.metadata().is_some_and(|m| m.mtime.is_some()));
-        // What is in it can be written before its marker is judged.
-        let judges = !args.dry_run && args.selection.expressions.update.is_some();
-        if reports || judges {
-            let mut originals = self.originals.write().unwrap();
-            originals.entry(job.path.as_bytes().to_vec()).or_default();
+                || job.metadata().is_some_and(|m| m.mtime.is_some()))
+        {
+            let mut times = self.original_times.write().unwrap();
+            times.entry(job.path.as_bytes().to_vec()).or_default();
         }
         if job.path.is_empty() {
             return Ok(());
@@ -221,19 +196,15 @@ impl Directories {
         self.markers.read().unwrap().contains(path)
     }
 
-    /// The directory at `path`, which is `current` now, as it was at first.
-    /// Reuse the lookup from the prune walk or the marker itself. Early
-    /// pruning may be the first operation to change a directory.
-    fn observe(
-        &self,
-        path: &[u8],
-        current: crate::rooted::RootMetadata,
-    ) -> crate::rooted::RootMetadata {
-        let originals = self.originals.read().unwrap();
-        originals
+    /// Reuse the directory lookup from the prune walk or the marker itself.
+    /// Early pruning may be the first operation to change a directory.
+    fn observe_time(&self, path: &[u8], current: crate::rooted::RootMetadata) -> (i64, u32) {
+        let times = self.original_times.read().unwrap();
+        times
             .get(path)
-            .and_then(|first| first.get_or_init(|| Some(Original(current))).as_ref())
-            .map_or(current, |original| original.restore(current))
+            .and_then(|first| first.get_or_init(|| Some(current.into())).as_ref())
+            .and_then(|saved| saved.for_directory(current))
+            .unwrap_or((current.mtime, current.mtime_nsec))
     }
 
     fn time_before_pruning(
@@ -248,8 +219,8 @@ impl Directories {
     /// runs. Only then take one local observation per unobserved ancestor.
     /// A display lookup cannot fail the copy.
     fn before_write(&self, root: &Root, path: &RelativePath) {
-        let originals = self.originals.read().unwrap();
-        if originals.is_empty() || path.is_empty() {
+        let times = self.original_times.read().unwrap();
+        if times.is_empty() || path.is_empty() {
             return;
         }
         let bytes = path.as_bytes();
@@ -260,13 +231,13 @@ impl Directories {
                 .filter_map(|(i, &b)| (b == b'/').then_some(i)),
         ) {
             let parent = &bytes[..end];
-            if let Some(first) = originals.get(parent) {
+            if let Some(first) = times.get(parent) {
                 first.get_or_init(|| {
                     let relative = RelativePath::new(parent).ok()?;
                     root.metadata(&relative)
                         .ok()
                         .filter(|m| m.is_dir())
-                        .map(Original)
+                        .map(Into::into)
                 });
             }
         }
@@ -407,6 +378,13 @@ struct DownloadMapping {
     declared_size: bool,
 }
 impl Download {
+    /// The path of the file it puts in a directory, or none if it is for a
+    /// directory's marker. These keep their place in the plan, before what is
+    /// in the directory: how it is then decides whether it is new, and what is
+    /// reported of it.
+    fn fills(&self) -> Option<&str> {
+        (self.kind != ObjectKind::Dir).then_some(&self.path)
+    }
     /// Whether the size is a mapping's word for it. An object found with
     /// another size is looked up and copied as it is now.
     fn declares_size(&self) -> bool {
@@ -881,6 +859,14 @@ impl Engine {
             None => bail!("{}", super::outage::Outage::message()),
         }
     }
+    /// Whether files go to the directories beneath `root` in the order and in
+    /// the way that suits those best, as on a network filesystem files for one
+    /// directory wait for each other. With --copy-if everything stays as it is
+    /// elsewhere. It can compare the times of a directory, which writing in it
+    /// changes, and sees what the plan's order leads to.
+    fn suits_directories(&self, root: &Root) -> bool {
+        self.args.selection.expressions.update.is_none() && root.on_network_file_system()
+    }
     /// Stop the requests under way, and begin no others.
     fn cancel(&self) {
         self.cancelled.store(true, Relaxed);
@@ -1308,11 +1294,9 @@ impl Engine {
                 let alike = lookalikes::among(paths);
                 let has_times = service_times.len() != 0;
                 let mut timed = |job| (job, service_times.next().flatten());
-                // Files for one directory of a network filesystem wait for each
-                // other, so go on with others meanwhile.
-                let spreads = !self.args.dry_run && destination.root.on_network_file_system();
+                let spreads = !self.args.dry_run && self.suits_directories(&destination.root);
                 let queue = |jobs: Vec<Planned>| match spreads {
-                    true => Waiting::spread(jobs, |(job, _)| &job.path),
+                    true => Waiting::spread(jobs, |(job, _)| job.fills()),
                     false => jobs.into(),
                 };
                 let mut end_if_failed = |result: Result<()>| {
@@ -1330,7 +1314,7 @@ impl Engine {
                         async { end_if_failed(self.authorize_downloads(plan, ready).await) };
                     let copy = |job| copy((job, None));
                     let none = match spreads {
-                        true => Waiting::spread(Vec::new(), |job: &Download| &job.path),
+                        true => Waiting::spread(Vec::new(), Download::fills),
                         false => Vec::new().into(),
                     };
                     let copying = super::admission::parallel_stream(signed, none, workers, copy);
@@ -1348,7 +1332,7 @@ impl Engine {
                     parallel_waiting(plan, workers, copy).await?;
                 } else if spreads {
                     // The plan is large. Pairs would take the same room again.
-                    let plan = Waiting::spread(plan, |job| &job.path);
+                    let plan = Waiting::spread(plan, Download::fills);
                     parallel_waiting(plan, workers, |job| copy((job, None))).await?;
                 } else {
                     parallel(plan, workers, |job| copy(timed(job))).await?;
@@ -4199,18 +4183,12 @@ impl Engine {
         } else {
             existing
         };
-        // Whatever is decided about a directory goes by how it was before
-        // others wrote in it.
-        let existing = existing.map(|m| match m.is_dir() {
-            true => directories.observe(path.as_bytes(), m),
-            false => m,
-        });
         let original_directory =
             existing
                 .filter(|m| m.is_dir())
                 .map(|m| local::OriginalDirectory {
                     mode: m.mode & 0o7777,
-                    mtime: (m.mtime, m.mtime_nsec),
+                    mtime: directories.observe_time(path.as_bytes(), m),
                 });
         if (self.args.ignore_existing && existing.is_some())
             || (self.args.existing && existing.is_none())
@@ -6512,61 +6490,6 @@ mod tests {
         orchestrator::{HttpRequest, HttpResponse},
     };
     use futures_util::FutureExt;
-
-    #[test]
-    fn a_directory_is_judged_as_it_was_before_anything_was_written_in_it() {
-        let tree = crate::test_support::tempdir().unwrap();
-        let root = Root::open(tree.path()).unwrap();
-        let relative = |path: &str| RelativePath::new(path.as_bytes()).unwrap();
-        let now = |path: &str| root.metadata(&relative(path)).unwrap();
-        let marker = |path: &str| Download {
-            expression_path: path.into(),
-            expression_destination_path: path.into(),
-            kind: ObjectKind::Dir,
-            key: format!("{path}/"),
-            path: path.into(),
-            size: 0,
-            mapping: None,
-            copy_source: None,
-            source_object: None,
-        };
-        let command = [
-            "cp",
-            "--from",
-            "s3://bucket",
-            "--srcs-in",
-            "prefix",
-            "--into",
-        ];
-        let judged = ["target", "--copy-if", "not dst.exists"];
-        for (more, original) in [(&judged[..], true), (&judged[..1], false)] {
-            let engine = engine(&[&command[..], more].concat());
-            let directories = Directories::new(&engine.args, false, false);
-            let path = if original { "judged" } else { "other" };
-            std::fs::create_dir(tree.path().join(path)).unwrap();
-            let long_ago = std::time::UNIX_EPOCH + Duration::from_secs(5);
-            let directory = File::open(tree.path().join(path)).unwrap();
-            directory.set_modified(long_ago).unwrap();
-            directories
-                .expect(&root, &marker(path), &engine.args)
-                .unwrap();
-            let before = now(path);
-            let child = relative(&format!("{path}/new/child"));
-            directories.create_missing_parents(&root, &child).unwrap();
-            let after = now(path);
-            assert_ne!((after.mtime, after.nlink), (5, before.nlink));
-            let seen = directories.observe(path.as_bytes(), after);
-            let times = |m: crate::rooted::RootMetadata| (m.mtime, m.ctime, m.ctime_nsec, m.nlink);
-            let expected = if original { before } else { after };
-            assert_eq!(times(seen), times(expected));
-            // Another one in its place is not what was there.
-            let replaced = crate::rooted::RootMetadata {
-                ino: after.ino + 1,
-                ..after
-            };
-            assert_eq!(directories.observe(path.as_bytes(), replaced), replaced);
-        }
-    }
 
     // A listing can start a request on its very first poll. Keep it
     // pending here without ever resolving a provider's hostname.

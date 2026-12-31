@@ -364,7 +364,7 @@ impl Engine {
                         continue;
                     }
                     if directory {
-                        directories.observe(&path, meta);
+                        directories.observe_time(&path, meta);
                         if save_times && (path.is_empty() || directories.has_marker(&path)) {
                             before.insert(path.clone(), meta.into());
                         }

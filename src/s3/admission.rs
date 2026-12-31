@@ -62,8 +62,9 @@ impl Concurrency {
 /// The jobs of a batch that have yet to begin.
 pub(super) enum Waiting<T> {
     InOrder(VecDeque<T>),
-    /// Each has the path of the file it is for in the destination.
-    Spread(Box<Spreading<T>>, fn(&T) -> &str),
+    /// Each has the path of the file it is for in the destination, or none if
+    /// it goes before all that have one.
+    Spread(Box<Spreading<T>>, fn(&T) -> Option<&str>),
 }
 
 impl<T> From<Vec<T>> for Waiting<T> {
@@ -75,14 +76,14 @@ impl<T> From<Vec<T>> for Waiting<T> {
 impl<T> Waiting<T> {
     /// `jobs`, spread over the directories of a destination where every change
     /// of a directory waits a round trip for the one before.
-    pub(super) fn spread(jobs: Vec<T>, path: fn(&T) -> &str) -> Self {
-        let jobs = Spreading::new(jobs, |job| path(job).as_bytes());
+    pub(super) fn spread(jobs: Vec<T>, path: fn(&T) -> Option<&str>) -> Self {
+        let jobs = Spreading::new(jobs, |job| path(job).map(str::as_bytes));
         Self::Spread(Box::new(jobs), path)
     }
     fn push(&mut self, job: T) {
         match self {
             Self::InOrder(jobs) => jobs.push_back(job),
-            Self::Spread(jobs, path) => jobs.push(job, |job| path(job).as_bytes()),
+            Self::Spread(jobs, path) => jobs.push(job, |job| path(job).map(str::as_bytes)),
         }
     }
     /// The next job, with its number if it is to be told when that is `done`.
