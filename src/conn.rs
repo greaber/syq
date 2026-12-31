@@ -2936,6 +2936,12 @@ impl WorkerSetups {
         let _ = self.round_trip.set(time);
     }
 
+    /// Whether an answer takes `LONG_ROUND_TRIP` or more.
+    pub(crate) fn is_far(&self) -> bool {
+        let time = self.round_trip.get();
+        time.is_some_and(|time| *time >= LONG_ROUND_TRIP)
+    }
+
     #[cfg(test)]
     fn set_patience(&self, patience: std::time::Duration) {
         let _ = self.patience.set(patience);
@@ -3576,6 +3582,19 @@ impl RemoteSpec {
 
     pub fn diagnostics(&self) -> RemoteDiagnostics {
         self.diagnostics.lock().unwrap().clone()
+    }
+
+    /// The copy has moved all its data there or from there.
+    pub(crate) fn remember_speed(&self) {
+        let udp = self
+            .tcp
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|tcp| tcp.udp.clone());
+        if let Some(udp) = udp {
+            udp.remember_speed();
+        }
     }
 
     /// What became of trying UDP, if it was.

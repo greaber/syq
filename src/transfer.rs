@@ -5155,6 +5155,9 @@ fn run_transfer(
                         answered: std::time::Instant::now(),
                         batch_budget: match control {
                             Some(lent) if lent.is_far => WorkBudget::small_copy(),
+                            None if !is_paced && sched.worker_setups().is_far() => {
+                                WorkBudget::for_plan(sched.planned_bytes(), gate.active())
+                            }
                             _ => WorkBudget::default(),
                         },
                         sharing: None,
@@ -8583,6 +8586,14 @@ fn run_transfer(
     drop(st);
     for (_, pending) in pending_tcp_setups.take() {
         pending.remember();
+    }
+    for endpoint in [&src_ep, &dst_ep] {
+        if let Some(spec) = real_remote_spec(endpoint) {
+            // A limit says nothing about the way.
+            if !is_paced {
+                spec.remember_speed();
+            }
+        }
     }
     args.transfer.connections = connections.get();
     if let Some(dst_ctl) = &mut dst_ctl {

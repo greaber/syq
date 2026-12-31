@@ -8,14 +8,15 @@
 use super::buffer::{ReceiveBuffer, Segment, SendBuffer};
 use super::packet::{self, Ack, AckRanges, After, Keys, Packet, Side, DATA_OVERHEAD, UDP_OVERHEAD};
 use super::ranges::RangeSet;
-use super::rate::{Controller, Stamp, MOST_IN_FLIGHT};
+use super::rate::{Controller, Speed, Stamp, MOST_AT_FIRST, MOST_IN_FLIGHT};
 use super::{Time, MILLISECOND, SECOND};
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Mutex;
 
-/// Data the sender may send before the receiver has said how much it accepts.
-pub(super) const INITIAL_WINDOW: u64 = 1 << 20;
+/// Data the sender may send before the receiver has said how much it accepts. It takes
+/// `MOST_AT_FIRST` if the sender knows that the path carries that.
+const INITIAL_WINDOW: u64 = 1 << 20;
 /// The least room a receiver offers, whatever else it holds.
 const MINIMUM_WINDOW: u64 = 256 << 10;
 /// Data that is ready for its readers, over all connections, at which a
@@ -209,6 +210,8 @@ pub(super) struct Connection {
     wanted_window: u64,
     wanted_by: Option<u64>,
     told_segment: Option<usize>,
+    /// How fast the path is, as it says.
+    told_speed: Option<Speed>,
     heard_at: Time,
     refused_at: Option<Time>,
     /// When data last got through, or began to be on its way.
@@ -268,15 +271,24 @@ impl Connection {
             read: 0,
             window: INITIAL_WINDOW,
             offered: INITIAL_WINDOW,
-            limit: INITIAL_WINDOW,
+            limit: MOST_AT_FIRST,
             wanted_window: INITIAL_WINDOW,
             wanted_by: None,
             told_segment: None,
+            told_speed: None,
             heard_at: now,
             refused_at: None,
             progress_at: now,
             size_doubted: false,
             peer_held: false,
+        }
+    }
+
+    /// The path carries so much `at_first`, before the receiver can say how much it
+    /// accepts.
+    pub(super) fn may_send(&mut self, at_first: u64) {
+        if self.window_by.is_none() {
+            self.peer_window = self.peer_window.max(at_first.min(MOST_AT_FIRST));
         }
     }
 
@@ -375,6 +387,10 @@ impl Connection {
     /// The largest datagram the peer says the path takes, once.
     pub(super) fn told_segment(&mut self) -> Option<usize> {
         self.told_segment.take()
+    }
+
+    pub(super) fn told_speed(&mut self) -> Option<Speed> {
+        self.told_speed.take()
     }
 
     /// The network says nobody listens at the peer's address any more.
@@ -498,13 +514,18 @@ impl Connection {
                 }
                 self.arrived_asking(now, arrival, number);
             }
-            Packet::Ping { demand, segment } => {
+            Packet::Ping {
+                demand,
+                segment,
+                speed,
+            } => {
                 // Later requests replace earlier ones, in whatever order
                 // they arrive.
                 if self.wanted_by.is_none_or(|by| by < number) {
                     self.wanted_by = Some(number);
                     self.wanted_window = demand.clamp(MINIMUM_WINDOW, 2 * MOST_IN_FLIGHT);
                     self.told_segment = Some(segment.into());
+                    self.told_speed = speed.or(self.told_speed);
                 }
                 self.arrived_asking(now, arrival, number);
                 self.ack_due = Some(now);
@@ -698,6 +719,7 @@ impl Connection {
             if packet.ping {
                 self.asked_window = INITIAL_WINDOW;
                 self.introduce = self.side == Side::Client;
+                path.tell_again();
             }
             let resend = &mut self.resend;
             self.acked.gaps(packet.start, packet.end, |start, end| {
@@ -991,7 +1013,7 @@ impl Connection {
         self.introduce = false;
         self.begin_burst();
         let start = self.begin_packet(out);
-        packet::push_ping(out, self.asked_window, segment as u16);
+        packet::push_ping(out, self.asked_window, segment as u16, path.to_tell());
         keys.seal(out, start);
         self.asking(now, out.len() - start, (0, 0), true, Copy::NONE, path);
     }

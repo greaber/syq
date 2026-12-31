@@ -676,6 +676,44 @@ fn changed_to_tcp(log: &str) -> bool {
     said.contains("sending file data over TCP now")
 }
 
+/// For an hour, copies that go the same way begin as fast.
+#[test]
+fn a_copy_begins_as_fast_as_an_earlier_one_went() {
+    let t = Tmp::new();
+    write(&t.path("src/file"), &prng(20 << 20, 16));
+    let begins_fast = |to: &str, pull: bool, from: &str| {
+        let mut args = paths(&t, pull);
+        *args.last_mut().unwrap() = t.s(to);
+        if to == "limited" {
+            args.extend(["--resource-limits", "bandwidth=100M"].map(String::from));
+        }
+        let mut command = command(&t, pull);
+        let out = command.args(&args).env("FAKE_SSH_CONNECTION", from).run();
+        let out = out.unwrap();
+        assert_output_ok(&out);
+        assert_same_tree(&t.path("src"), &t.path(to));
+        let log = stderr_of(&out);
+        assert!(log.contains("transport: encrypted UDP"), "{log}");
+        log.contains("/s, as an earlier copy found out")
+    };
+    let home = "127.0.0.1 50000 127.0.0.1 22";
+    let known = |way: &str| {
+        let known = connection_memories(&t).pop().unwrap().1;
+        known[way]["udp_speed"]["bytes_per_second"].as_u64()
+    };
+    // A limit says nothing about the way.
+    assert!(!begins_fast("limited", false, home));
+    assert!(!begins_fast("first", false, home));
+    assert!(known("to_server") > Some(1 << 20) && known("from_server").is_none());
+    assert!(begins_fast("second", false, home));
+    // The other way, and from another network.
+    assert!(!begins_fast("down", true, home));
+    assert!(known("from_server") > Some(1 << 20));
+    assert!(begins_fast("down again", true, home));
+    let elsewhere = "127.0.0.2 50000 127.0.0.1 22";
+    assert!(!begins_fast("elsewhere", false, elsewhere));
+}
+
 /// For a day, copies that go the same way then use TCP from the start.
 #[test]
 fn a_copy_remembers_that_tcp_was_faster() {
