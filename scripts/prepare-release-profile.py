@@ -7,8 +7,8 @@ or build flag change. All three can change the names LLVM looks up.
 The current input covers HTTPS uploads and downloads of 1,024 and 2,048
 4 KiB objects, local single files and trees (1,024 and 4,096 files, new
 and unchanged), and both directions over TCP and pipes (2,048 small files
-and 24 files of 2 MiB). The refresh script uses the project's local HTTP
-server for storage. Compare on HTTPS too before adopting a new profile.
+and 24 files of 2 MiB). The refresh script puts the local storage fixture
+behind an HTTPS proxy and checks for HTTP/2 activity in the profile.
 
 With llvm-profdata from the pinned Rust llvm-tools-preview component, run
     llvm-profdata merge --num-threads=1 -o copies.profdata *.profraw
