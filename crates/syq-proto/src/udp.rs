@@ -1136,11 +1136,7 @@ mod tests {
             // little that stays with the writer.
             let deadline = Instant::now() + Duration::from_millis(500);
             while Instant::now() < deadline {
-                let state = writer.shared_state_for_test();
-                if state.0 < state.1 {
-                    writer.write_all(&[1; 64 << 10]).unwrap();
-                    writer.flush().unwrap();
-                }
+                writer.pass_on_if_there_is_room(vec![1; 64 << 10]);
             }
             writer.write_all(b"a little").unwrap();
             drop(writer);
