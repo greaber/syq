@@ -3063,8 +3063,7 @@ impl Engine {
             if once {
                 (request.retries, request.outage) = (0, None);
             }
-            // The first attempt takes it along. Another one reads the file again.
-            let payload = FirstPayload(std::sync::Mutex::new(payload));
+            let payload = Attempts::new(payload);
             let sent = request
                 .send(
                     async {
@@ -3078,8 +3077,7 @@ impl Engine {
                             async move {
                                 self.check_cancelled()?;
                                 // A streamed PUT must still name the selected file on every attempt.
-                                let payload =
-                                    request_payload(payload.take().as_ref(), source).await?;
+                                let payload = payload.next(source, metadata).await?;
                                 let in_memory = matches!(payload, Payload::Held(_));
                                 let body = report.on(match payload {
                                     Payload::Held(held) if size >= RELEASED => {
@@ -6582,25 +6580,58 @@ async fn open_source(
     })
     .await?
 }
-/// An unretained file is open only while its request holds a slot, or one of
-/// `PART_CHECKS` reads it.
 /// From this size on, a file does not stay in memory until the service has answered, but only
 /// until it is sent. Others can use the room, and it is rarely sent again.
 const RELEASED: u64 = 1 << 20;
-/// What the first attempt at an upload sends, if that is in memory.
-struct FirstPayload(std::sync::Mutex<Option<Payload>>);
-impl FirstPayload {
-    fn look(&self) -> Option<Payload> {
-        self.0.lock().unwrap().clone()
-    }
-    fn take(&self) -> Option<Payload> {
-        let payload = &mut *self.0.lock().unwrap();
-        match payload {
-            Some(Payload::Held(held)) if held.size() < RELEASED => payload.clone(),
-            _ => payload.take(),
+/// What the attempts at an upload send.
+struct Attempts {
+    payload: std::sync::Mutex<Option<Payload>>,
+    /// The file was in memory, and the first attempt took it along.
+    released: AtomicBool,
+}
+impl Attempts {
+    fn new(payload: Option<Payload>) -> Self {
+        Self {
+            payload: std::sync::Mutex::new(payload),
+            released: AtomicBool::new(false),
         }
     }
+    fn look(&self) -> Option<Payload> {
+        self.payload.lock().unwrap().clone()
+    }
+    /// For the next attempt. One after the first reads a file that has left memory again, and
+    /// makes sure that it still has the contents whose hash is stored with it.
+    async fn next(&self, source: &Source, metadata: &Metadata) -> Result<Payload> {
+        let payload = {
+            let payload = &mut *self.payload.lock().unwrap();
+            match payload {
+                Some(Payload::Held(held)) if held.size() >= RELEASED => {
+                    self.released.store(true, Relaxed);
+                    payload.take()
+                }
+                _ => payload.clone(),
+            }
+        };
+        if payload.is_some() || !self.released.load(Relaxed) {
+            return request_payload(payload.as_ref(), source).await;
+        }
+        let (source, stored) = (source.clone(), metadata.clone());
+        tokio::task::spawn_blocking(move || {
+            let file = source.open()?;
+            let held = super::file_body::Held::read(&file, source.meta.len, ())?;
+            source.check(&file)?;
+            let whole = stored.hash_algorithm;
+            let hashes = upload_hashes::bytes(held.chunks(), Algorithm::None, whole, None);
+            match stored.hash {
+                Some(stored) if stored != hashes.whole => Err(source.changed()),
+                _ => Ok(Payload::Held(held)),
+            }
+        })
+        .await?
+    }
 }
+/// An unretained file is open only while its request holds a slot, or one of
+/// `PART_CHECKS` reads it.
 async fn request_payload(payload: Option<&Payload>, source: &Source) -> Result<Payload> {
     match payload {
         Some(payload) => Ok(payload.clone()),

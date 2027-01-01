@@ -75,7 +75,6 @@ fn attempt(permit: &Permit) -> (UploadInFlight, InFlight) {
 
 /// Uploads that wait make room for as many others, up to the limit again and to what the files
 /// that can be open allow.
-#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn uploads_that_wait_make_room() {
     for (waiting, most, more) in [(20, 99, 20), (20, 9, 9), (15, 99, 0)] {
@@ -107,7 +106,6 @@ async fn uploads_that_wait_make_room() {
 }
 
 /// The room for another is gone at once when an upload has its answer, as that frees its slot.
-#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn an_answer_does_not_make_room_twice() {
     let service = Service::new(99);
@@ -126,7 +124,6 @@ async fn an_answer_does_not_make_room_twice() {
 
 /// Many uploads can be there at the same time. The others start no faster than the path can take
 /// them.
-#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn room_grows_as_fast_as_the_path_is() {
     let mut service = Service::new(99);
@@ -144,7 +141,6 @@ async fn room_grows_as_fast_as_the_path_is() {
 }
 
 /// Only what most uploads have to wait for makes room. Otherwise, those are stragglers.
-#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn stragglers_make_no_room() {
     let service = Service::new(99);
@@ -196,7 +192,6 @@ fn earlier_answers_count_for_less() {
 }
 
 /// An upload that is sent again has to get there again.
-#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn another_attempt_does_not_wait_yet() {
     let service = Service::new(99);
@@ -213,9 +208,34 @@ async fn another_attempt_does_not_wait_yet() {
     assert_eq!(service.budget.waiting(), LIMIT);
 }
 
+/// One that failed has not waited for its answer, and is not in flight until it goes again.
+#[tokio::test(start_paused = true)]
+async fn a_failed_attempt_makes_no_room() {
+    for (status, waits) in [(Some(200), LIMIT), (Some(500), LIMIT - 1), (None, LIMIT - 1)] {
+        let service = Service::new(99);
+        let sent = service.fill();
+        service.gets(&sent);
+        tokio::time::sleep(90 * MS).await;
+        let ends = async { attempted(status, Duration::ZERO) };
+        sent[0].permit.run(ends).await;
+        tokio::time::sleep(8 * MS).await;
+        assert_eq!(service.budget.waiting(), waits, "{status:?}");
+    }
+    // Nor does that say anything of how long others wait.
+    let service = Service::new(99);
+    let sent = service.fill();
+    service.gets(&sent);
+    tokio::time::sleep(10 * MS).await;
+    for sent in &sent {
+        let fails = async { attempted(Some(500), Duration::ZERO) };
+        sent.permit.run(fails).await;
+    }
+    tokio::time::sleep(90 * MS).await;
+    assert_eq!(service.budget.waiting(), 0);
+}
+
 /// A batch that was not told to leaves none out, whatever the one before it did. Nor does any
 /// once the service has refused a request.
-#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn all_count_in_other_batches_and_after_a_refusal() {
     let service = Service::new(99);

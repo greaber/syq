@@ -1093,7 +1093,8 @@ impl State {
     /// Account for the slot of a request at `place`, which `permit`
     /// releases, and decide once the window allows.
     fn finished(&mut self, now: Instant, place: &Place, permit: &Permit) {
-        let started = place.since;
+        // While it made room for another, only that one counted.
+        let started = place.since + place.made_room;
         if self.pressure.is_some() {
             return;
         }
@@ -1438,8 +1439,9 @@ struct Place {
     spent: Duration,
     /// Its place within a ceiling shared with another budget, while in flight.
     shared: Option<OwnedSemaphorePermit>,
-    /// How far an upload has got, if that can make room for another.
+    /// How far an upload has got, if that can make room for another, and for how long it did.
     upload: waiting::Upload,
+    made_room: Duration,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Status {
@@ -1495,6 +1497,9 @@ pub(super) fn attempted(status: Option<u16>, wait: Duration) {
             place.retries = place.retries.saturating_sub(failed.into());
             let early = place.early;
             drop(place);
+            if failed {
+                waiting::upload_failed(turn);
+            }
             if early {
                 turn.budget.tried(turn);
             }
@@ -2024,6 +2029,7 @@ impl Budget {
             spent: Duration::ZERO,
             shared: None,
             upload: waiting::Upload::default(),
+            made_room: Duration::ZERO,
         };
         state.send(&mut place, now);
         Permit {

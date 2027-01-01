@@ -77,6 +77,16 @@ pub(super) fn serve(
             reply(socket, 503, &[], error, false);
             return;
         }
+        "file-body-mapped-once" if !gate.0.swap(true, Ordering::AcqRel) => {
+            let until = std::time::Instant::now() + Duration::from_secs(20);
+            while std::fs::read(&source).unwrap() == body {
+                assert!(std::time::Instant::now() < until, "nobody changed it");
+                thread::sleep(Duration::from_millis(1));
+            }
+            let error = b"<Error><Code>SlowDown</Code></Error>";
+            reply(socket, 503, &[], error, false);
+            return;
+        }
         "file-body-checksum" => {
             if let Some(md5) = headers.get("content-md5") {
                 assert_eq!(*md5, content_md5(&body));
@@ -180,6 +190,51 @@ fn another_attempt_reads_a_file_that_has_left_memory() {
         assert!(server.gate.1.load(Ordering::Acquire), "{case}");
         assert_eq!(server.requests.load(Ordering::Relaxed), 3, "{case}");
     }
+}
+
+/// A program can change a file that it has mapped, and its times don't tell. Another attempt
+/// would store that with the hash of what was there before.
+#[cfg(target_os = "linux")]
+#[test]
+fn another_attempt_sends_only_what_was_hashed() {
+    use std::os::fd::AsRawFd as _;
+    let temp = crate::test_support::tempdir().unwrap();
+    let server = start("mapped-once", temp.path());
+    let path = temp.path().join("source/object");
+    let length = 1 << 20;
+    std::fs::write(&path, patterned(length)).unwrap();
+    let file = std::fs::File::options().read(true).write(true).open(&path);
+    let file = file.unwrap();
+    let access = libc::PROT_READ | libc::PROT_WRITE;
+    // SAFETY: the file keeps its length while it is mapped.
+    let mapped = unsafe {
+        let start = libc::mmap(
+            std::ptr::null_mut(),
+            length,
+            access,
+            libc::MAP_SHARED,
+            file.as_raw_fd(),
+            0,
+        );
+        assert_ne!(start, libc::MAP_FAILED);
+        std::slice::from_raw_parts_mut(start.cast::<u8>(), length)
+    };
+    // From here on, this page can be written without a word to the filesystem.
+    mapped[0] = 0;
+    let output = thread::scope(|scope| {
+        let upload = scope.spawn(|| upload(&server, temp.path(), 3));
+        while !server.gate.0.load(Ordering::Acquire) && !upload.is_finished() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        mapped[1] = CHANGED;
+        upload.join().unwrap()
+    });
+    // SAFETY: nothing uses the mapping any more.
+    unsafe { libc::munmap(mapped.as_mut_ptr().cast(), length) };
+    let text = output_text(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("source changed during S3 copy"), "{text}");
+    assert!(!server.gate.1.load(Ordering::Acquire), "sent it again");
 }
 
 /// The diagnostics also have the attempts that get no answer.

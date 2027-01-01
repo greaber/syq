@@ -135,6 +135,15 @@ pub(in crate::s3) fn sends_upload(upload: &UploadInFlight) {
     });
 }
 
+/// An attempt at the request of `turn` failed. It is not in flight until it is sent again, and
+/// has not waited for an answer.
+pub(super) fn upload_failed(turn: &Turn) {
+    let mut state = turn.budget.state.lock().unwrap();
+    let mut place = turn.place.lock().unwrap();
+    state.advance(Instant::now());
+    state.forget_upload(&mut place);
+}
+
 impl State {
     fn waits_of(&mut self, batch: u64) -> Option<&mut Waits> {
         self.waits.as_mut().filter(|waits| waits.batch == batch)
@@ -152,7 +161,12 @@ impl State {
     }
     /// The request at `place` is no longer in flight, and nor is its upload.
     pub(super) fn upload_leaves(&mut self, place: &mut Place, now: Instant) {
+        let makes_room = self.waiting() > 0;
         let was = self.forget_upload(place);
+        place.made_room = match was {
+            Upload::There(since) if makes_room => now - since,
+            _ => Duration::ZERO,
+        };
         if let Some(waits) = &mut self.waits {
             match was {
                 Upload::Unknown => {}
@@ -244,5 +258,6 @@ impl Budget {
     }
 }
 
-#[cfg(test)]
+// Only Linux tells what the service has.
+#[cfg(all(test, target_os = "linux"))]
 mod tests;
