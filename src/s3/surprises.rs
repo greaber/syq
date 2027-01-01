@@ -113,6 +113,7 @@ pub(super) fn names_what_is_stored(has_etag: bool, content_type: Option<&[u8]>) 
 
 /// A service reported success for an upload of which some was still to be sent. The
 /// upload fails. It is only a surprise if the answer names what is `stored`.
+/// Later checks only fail the upload, since they no longer see the whole answer.
 #[track_caller]
 pub(super) fn accepted_early(stored: bool) {
     // A helper that uploads has not connected to a service by itself, and leaves this
