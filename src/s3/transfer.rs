@@ -904,12 +904,10 @@ impl Engine {
     }
 
     /// Whether most files of a `plan` are to be fetched, going by a few of them. Those that
-    /// are there with the same size may only be looked up.
+    /// are there with the same size may only be looked up. With `--only-existing`, this does
+    /// not tell.
     fn fetches_most(&self, destination: &Destination, plan: &[Download]) -> bool {
         const FEW: usize = 8;
-        if self.args.existing {
-            return false;
-        }
         let there = |job: &&Download| {
             let path = RelativePath::new(job.path.as_bytes());
             path.is_ok_and(|path| {
@@ -1218,7 +1216,7 @@ impl Engine {
                 ..
             } = plan;
             // A copy that has begun already did so because nothing was there.
-            let new = || !whole || self.fetches_most(&destination, &plan);
+            let new = || !self.args.existing && (!whole || self.fetches_most(&destination, &plan));
             let workers = self.download_workers(plan.iter().map(|s| s.size), new)?;
             self.prepare_downloads(whole, &plan, workers.limit());
             self.progress.files_total.store(plan.len() as u64, Relaxed);

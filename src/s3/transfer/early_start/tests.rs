@@ -347,7 +347,4 @@ fn a_few_files_tell_whether_a_download_fetches_most() {
     write(300..600, "two");
     assert_eq!(fetches(&plan), [false, false]);
     assert_eq!(fetches(&plan[..1]), [false, false]);
-    // Those that are not there are not fetched either.
-    let update = download(&["--only-existing"]);
-    assert!(!update.fetches_most(&destination, &plan[600..]));
 }

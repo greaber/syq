@@ -676,8 +676,10 @@ impl Engine {
             Route::Upload if single_request && are_new => self.first_uploads(average),
             // Look for files only if that can change anything.
             Route::Download => self.first_downloads(&mix).filter(|&suits| {
-                let fewer = suits < initial && (suits as u64) < count;
-                fewer && self.request_limits().0.is_none() && new()
+                let (fixed, ceiling) = self.request_limits();
+                let most = ceiling.unwrap_or(usize::MAX).min(capacity).min(objects);
+                let fewer = suits < initial.min(most) && (suits as u64) < count;
+                fewer && fixed.is_none() && new()
             }),
             _ => None,
         };

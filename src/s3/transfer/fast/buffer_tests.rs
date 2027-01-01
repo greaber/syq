@@ -920,7 +920,9 @@ async fn small_downloads_start_by_how_long_each_takes() {
         let looked = std::sync::atomic::AtomicBool::new(false);
         let new = || !looked.swap(true, Relaxed);
         engine.download_workers(sizes(), new).unwrap();
-        let expected = expected.filter(|expected| *expected < usual.0);
+        // Few open files may leave no room for more.
+        let most = usual.0.min(engine.tuning.request_capacity());
+        let expected = expected.filter(|expected| *expected < most);
         let case = format!("{count} × {size} and {other}, {ms} and {round} ms");
         // Nothing is looked for in vain.
         assert_eq!(looked.load(Relaxed), expected.is_some(), "{case}");
@@ -947,6 +949,9 @@ async fn small_downloads_start_by_how_long_each_takes() {
     for flags in [
         ["--dry-run", "--quiet"],
         ["--performance-tuning", "s3-requests=200"],
+        ["--performance-tuning", "s3-objects=60"],
+        ["--resource-limits", "s3-requests=60"],
+        ["--resource-limits", "s3-objects=60"],
     ] {
         let engine = planning_engine(&flags);
         answers(&engine, 70, 5);
