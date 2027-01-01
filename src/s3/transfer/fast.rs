@@ -350,7 +350,8 @@ impl Engine {
             Route::ServerCopy { .. } if self.small_server_copies(mix.largest, mix.excess) => {
                 (3, PARTS_IN_PROGRESS)
             }
-            // Charge the extra bytes once, not once per simultaneous transfer.
+            // Even a directory's local length can approach a MiB. Charge
+            // the extra bytes once, not once per simultaneous transfer.
             Route::Upload | Route::Download if mix.largest > SMALL_PAYLOAD => (
                 6,
                 tuning::small_object_room(mix.largest).max(PARTS_IN_PROGRESS),
@@ -399,14 +400,20 @@ impl Engine {
         sizes: impl Iterator<Item = u64>,
         new: impl Fn() -> bool,
     ) -> Result<Concurrency> {
-        self.plan_batch(sizes, |_| Some(Listed::Unknown), 0, (true, &new))
+        self.plan_batch(sizes, |_| Some(Listed::Unknown), 0, (true, &new), None)
     }
 
     pub(super) fn comparison_workers(
         &self,
         sizes: impl Iterator<Item = u64>,
     ) -> Result<Concurrency> {
-        self.plan_batch(sizes, |_| Some(Listed::Unknown), 0, (false, &|| false))
+        self.plan_batch(
+            sizes,
+            |_| Some(Listed::Unknown),
+            0,
+            (false, &|| false),
+            None,
+        )
     }
 
     pub(super) fn batch_workers(
@@ -414,7 +421,21 @@ impl Engine {
         sizes: impl Iterator<Item = u64>,
         listed: impl Fn(usize) -> Option<Listed>,
     ) -> Result<Concurrency> {
-        self.plan_batch(sizes, listed, 0, (true, &|| false))
+        self.plan_batch(sizes, listed, 0, (true, &|| false), None)
+    }
+
+    pub(super) fn upload_workers(
+        &self,
+        sources: &[local::Source],
+        listed: impl Fn(usize) -> Option<Listed>,
+    ) -> Result<Concurrency> {
+        self.plan_batch(
+            sources.iter().map(|s| s.meta.len),
+            listed,
+            0,
+            (true, &|| false),
+            Some(sources),
+        )
     }
 
     /// Plan the workers of a small batch with a fixed count before deleting. A
@@ -468,6 +489,7 @@ impl Engine {
             |_| Some(Listed::Unknown),
             reserve,
             (true, &|| false),
+            None,
         )
         .map(Some)
     }
@@ -478,6 +500,7 @@ impl Engine {
         listed: impl Fn(usize) -> Option<Listed>,
         reserve: usize,
         (copying, new): (bool, &dyn Fn() -> bool),
+        sources: Option<&[local::Source]>,
     ) -> Result<Concurrency> {
         let mut mix = Mix::default();
         let mut empty = 0u64;
@@ -610,15 +633,31 @@ impl Engine {
             room().streamed(&self.args)
         };
         if let Some(requested) = fixed_workers.filter(|&n| small_upload && n > capacity) {
-            // If the whole batch fits (one byte for an empty file), only
-            // descriptors and the task ceiling can limit the fixed count.
-            let fits = bytes.saturating_add(empty) <= budget;
-            let capacity = if fits { small_capacity(0)? } else { capacity };
+            // Before refusing a fixed count, check what the objects really
+            // need. A directory's length on disk can set both the largest
+            // size and the total over budget, but its marker is empty.
+            let (payload, total) = if let Some(sources) = sources {
+                sources
+                    .iter()
+                    .map(local::Source::object_size)
+                    .fold((0, 0u64), |(largest, total), size| {
+                        (largest.max(size), total.saturating_add(size.max(1)))
+                    })
+            } else {
+                (largest, bytes.saturating_add(empty))
+            };
+            // If the whole batch fits, only descriptors and the task
+            // ceiling can limit the fixed count.
+            let needed = if total <= budget { 0 } else { payload };
+            let capacity = if needed < largest {
+                small_capacity(needed)?
+            } else {
+                capacity
+            };
             if requested > capacity {
                 let when = if reserve > 0 { " before pruning" } else { "" };
                 // The buffers may have no room for that many either.
-                let limited =
-                    requested <= tuning::small_object_room(if fits { 0 } else { largest });
+                let limited = requested <= tuning::small_object_room(needed);
                 let or = if limited {
                     format!(", or {}", crate::open_files::raise_it())
                 } else {
