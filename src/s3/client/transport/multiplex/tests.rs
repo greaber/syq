@@ -1268,6 +1268,38 @@ async fn source_heads_can_negotiate_a_connection_for_the_files_to_follow() {
 }
 
 #[tokio::test]
+async fn a_full_lookup_connection_leaves_checks_and_a_short_read_plan_to_the_usual_pool() {
+    let peer = Peer::start(1).await;
+    peer.bodies.add_permits(1);
+    let response = negotiate_on_source_check(&peer.connector(), &peer.url).await;
+    ByteStream::new(response.into_body())
+        .collect()
+        .await
+        .unwrap();
+
+    // Hold the only stream. A new handshake for the next check or one
+    // of the few remaining reads would leave lookup connections idle.
+    let check = Request::head(&peer.url).body(SdkBody::empty()).unwrap();
+    let busy = source_metadata(8192, async { peer.pools.choose(&check) })
+        .await
+        .unwrap();
+    assert!(busy.socket.is_some());
+    let next = source_metadata(8192, async { peer.pools.choose(&check) }).await;
+    peer.ahead.named_downloads(640);
+    let get = Request::get(&peer.url).body(SdkBody::empty()).unwrap();
+    let read = whole_object(4096, async { peer.pools.choose(&get) }).await;
+    for turn in [next.unwrap(), read.unwrap()] {
+        assert!(turn.socket.is_none());
+        assert!(turn.opening.is_none());
+        assert!(turn.wait.is_none());
+    }
+
+    drop(busy);
+    let read = whole_object(4096, async { peer.pools.choose(&get) }).await;
+    assert!(read.unwrap().socket.is_some());
+}
+
+#[tokio::test]
 async fn a_source_check_can_use_an_open_stream_if_another_connection_fails() {
     let mut peer = Peer::start(8).await;
     peer.bodies.add_permits(2);

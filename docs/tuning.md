@@ -114,8 +114,11 @@ and names in mappings don't count. When syq adds a named object larger
 than 14,600 bytes to the download plan, it starts new checks over
 HTTP/1.1 so connections are ready for larger reads. Checks already
 scheduled and dry runs can keep sharing.
-Small reads can reuse the shared connections even if a filter leaves
-only a few files to download.
+
+Small reads can reuse those connections even if a filter leaves only
+a few files to download. When all the shared connections are busy,
+checks and short lists of small reads can use the HTTP/1.1 connections
+from earlier checks.
 
 On a distant service, if the checks didn't establish a shared connection,
 syq can also try HTTP/2 when it starts reading more than 2,560 small

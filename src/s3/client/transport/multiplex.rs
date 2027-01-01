@@ -438,9 +438,9 @@ impl Pools {
         // A filter can leave just a few reads after many source checks.
         // Like comparison HEADs and replacements, these can use an existing
         // pool but do not probe for HTTP/2 themselves.
-        let needs_pool = replacement
-            || extra_reads == Some(0)
-            || request.method() == Method::HEAD && !named_lookup();
+        let lookup = request.method() == Method::HEAD && named_lookup();
+        let short_plan = extra_reads == Some(0);
+        let needs_pool = replacement || short_plan || request.method() == Method::HEAD && !lookup;
         if needs_pool && state.ready.is_empty() {
             return None;
         }
@@ -457,13 +457,12 @@ impl Pools {
             replacement,
             pending: false,
         };
-        // Don't open a connection or queue a replacement for a stream.
-        // Do the same for checks after an optional handshake failed.
-        // Try the usual pool now. If no port is free, first_free can
-        // still give it a stream as soon as one is available.
-        let reuse_only = replacement
-            || state.check_open_failed && request.method() == Method::HEAD && named_lookup();
-        if reuse_only && !matches!(best, Choice::Ready(_)) {
+        // After the first lookup connection, don't wait for busy
+        // streams or open a new connection just because they are full.
+        // The usual pool can reuse connections from earlier checks.
+        // With no free port, first_free can still take a spare stream.
+        let reuse_only = replacement || short_plan || lookup && state.check_open_failed;
+        if (reuse_only || lookup && !state.ready.is_empty()) && !matches!(best, Choice::Ready(_)) {
             return Some(turn);
         }
         // A square pool gives 16 paths for 256 requests and 64 for 4096.
@@ -505,9 +504,7 @@ impl Pools {
             } else {
                 (list || state.active > INDEPENDENT) && state.opening == 0
             }
-        } else if spread && !reuse_only && extra_reads != Some(0) {
-            // On a short filtered plan an available stream can finish
-            // the copy before another connection would be ready.
+        } else if spread && !reuse_only {
             true
         } else if let Some(limit) = limit {
             limit > 0 && (!opening || paths.saturating_mul(limit) < state.active)
