@@ -475,6 +475,44 @@ fn a_find_starts_over_after_a_first_page_in_another_order() {
     assert_eq!(found, ["d/a", "d/b", "d/p", "d/z"]);
 }
 
+/// Once the order has turned out wrong, the marker of another directory can come before
+/// that of the one around it. That is then not made before its marker is known.
+#[test]
+fn a_directory_is_never_more_open_than_a_marker_that_comes_after_one_in_it() {
+    let order = ["d/a", "d/z", "d/p/q/", "d/b", "d/p/"];
+    let store = listed(&order, 2);
+    store.put("d/p/q/", b"", &PRIVATE);
+    store.put("d/p/", b"", &PRIVATE);
+    *store.state.order.lock().unwrap() = order.to_vec();
+    let (waits, out) = (std::sync::OnceLock::new(), store.path("out"));
+    store.hold_all(move |state, _, from| {
+        // What begins then has the time to.
+        let again = state.starts.load(Ordering::Relaxed) > 1;
+        let waited = || waits.get_or_init(std::time::Instant::now).elapsed();
+        (from.is_none() || out.join("z").exists())
+            && (!again || waited() > Duration::from_millis(200))
+    });
+    let args = ["--from", "s3://bucket", "d", "--as", "out"];
+    let (output, seen) = modes(&store, "out/p", &args);
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert_eq!(seen, [0o700]);
+    store.holds("out", &["d/a", "d/b", "d/z"]);
+}
+
+/// If only one page is out of order, it does not matter how much of it came first.
+#[test]
+fn a_find_takes_an_only_page_in_any_order() {
+    let mut keys: Vec<_> = (0..1000).map(|i| format!("d/{i:03}")).collect();
+    keys.swap(700, 701);
+    let keys: &[&'static str] = &keys.into_iter().map(|key| &*key.leak()).collect::<Vec<_>>();
+    let store = listed(keys, 0);
+    *store.state.order.lock().unwrap() = keys.to_vec();
+    let mut find = store.command_of("find", &["--on", "s3://bucket", "d/"]);
+    let output = find.capture_output().unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert_eq!(output.stdout.split(|byte| *byte == b'\n').count(), 1001);
+}
+
 /// Also if nothing can be listed any more once the order has turned out wrong.
 #[test]
 fn a_marker_that_comes_late_counts_even_if_the_listing_cannot_start_over() {

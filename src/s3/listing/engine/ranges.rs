@@ -1244,24 +1244,18 @@ macro_rules! issues {
 pub(in crate::s3) struct Misfit {
     /// Whether the page itself is out of order. Otherwise it does not fit another range.
     pub disorder: bool,
-    /// The markers on it. Copies can have begun, and need them whatever comes of the
-    /// listing.
+    /// The markers among what has come of it. Copies can have begun, and need them
+    /// whatever comes of the listing.
     pub markers: Vec<Entry>,
 }
 impl Misfit {
     fn of(objects: &Piece, disorder: bool) -> anyhow::Error {
-        let mut misfit = Self {
-            disorder,
-            markers: Vec::new(),
-        };
-        misfit.add(objects);
-        anyhow::Error::new(misfit)
-    }
-    /// Note the markers among these, too.
-    fn add(&mut self, objects: &Piece) {
         let objects = objects.iter();
         let markers = objects.filter(|object| object.size == 0 && object.key.ends_with('/'));
-        self.markers.extend(markers.map(|object| object.entry()));
+        anyhow::Error::new(Self {
+            disorder,
+            markers: markers.map(|object| object.entry()).collect(),
+        })
     }
 }
 impl std::fmt::Display for Misfit {
@@ -1314,25 +1308,6 @@ impl<F: Future<Output = Result<Keys>>> Arriving<F> {
             (_, None) => unreachable!("the page is done"),
         }
     }
-    /// Wait for the rest of a page that does not fit, for its markers.
-    async fn misfit(mut self: Box<Self>, mut error: anyhow::Error) -> anyhow::Error {
-        while let Some(misfit) = error.downcast_mut::<Misfit>() {
-            self = match self.next().await {
-                Answer::Begun(begun, arriving) => {
-                    misfit.add(&begun.objects);
-                    arriving
-                }
-                Answer::Page(_, page) => {
-                    if let Ok(page) = page {
-                        misfit.add(&page.objects);
-                    }
-                    break;
-                }
-                Answer::Directories(..) => break,
-            };
-        }
-        error
-    }
 }
 
 /// List everything under `prefix` with up to `most` requests at a time.
@@ -1383,15 +1358,8 @@ pub(super) async fn enumerate(
             match answer {
                 Answer::Begun(begun, arriving) => {
                     let turn = (arriving.request.id, arriving.request.turn);
-                    match ranges.begun(turn, begun, &mut found) {
-                        Err(error) if error.is::<Misfit>() => {
-                            return Err(arriving.misfit(error).await)
-                        }
-                        taken => {
-                            active.push(Either::Right(arriving.next()));
-                            taken?;
-                        }
-                    }
+                    active.push(Either::Right(arriving.next()));
+                    ranges.begun(turn, begun, &mut found)?;
                 }
                 // A policy can refuse these, and nothing depends on them.
                 Answer::Directories(request, page) => ranges.named(request.id, page.ok()),

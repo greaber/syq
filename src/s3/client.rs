@@ -1925,7 +1925,9 @@ struct Given<'a, 'b> {
 impl Given<'_, '_> {
     /// Give `entry` to `each` if the listing `offers` it, or return it. What was
     /// returned can include the marker of a directory. So from then on this only
-    /// gives other markers, which the copies that have begun need at once.
+    /// gives the markers of directories that copies have begun in, which need them
+    /// at once. Another one would first make the directories around it, without
+    /// knowing theirs.
     fn offer(
         &mut self,
         entry: super::listing::engine::Entry,
@@ -1939,7 +1941,7 @@ impl Given<'_, '_> {
         if marker && self.markers.contains(&entry.key) {
             return Ok(None);
         }
-        let offers = (offers && !self.kept) || (self.any && marker);
+        let offers = (offers && !self.kept) || (self.any && marker && self.is_in(&entry.key));
         let Some(each) = self.each.as_mut().filter(|_| offers) else {
             self.kept = true;
             return Ok(Some(entry));
@@ -1960,6 +1962,17 @@ impl Given<'_, '_> {
             self.keys.push(entry.key);
         }
         Ok(None)
+    }
+    /// Whether it has given anything in this directory.
+    fn is_in(&mut self, directory: &str) -> bool {
+        // There can be many of both. This is only asked once most are given.
+        if self.keys.len() > super::listing::engine::split::PAGE {
+            self.before.append(&mut self.keys);
+            self.before.sort_unstable();
+        }
+        let at = self.before.partition_point(|key| &**key < directory);
+        let mut keys = self.keys.iter().chain(self.before.get(at));
+        self.forgotten || keys.any(|key| key.starts_with(directory))
     }
     fn start_over(&mut self) {
         self.kept = false;
@@ -3023,8 +3036,8 @@ mod tests {
     }
 
     /// Whoever gets a file early has got every marker that was listed by then. So
-    /// nothing overtakes what a listing has kept back, unless it is a marker that
-    /// can be of use.
+    /// nothing overtakes what a listing has kept back, unless it is the marker of a
+    /// directory that has files by then.
     #[test]
     fn a_listing_gives_no_object_before_a_marker_that_it_has_shown() {
         use super::{super::listing::engine::Entry, Given};
@@ -3067,22 +3080,25 @@ mod tests {
         for (key, offers, taken) in [
             ("p/", true, true),
             ("p/a", true, true),
+            ("r/s/a", true, true),
             ("p/b", false, false),
             ("p/c", true, false),
-            ("q/", false, true),
+            ("q/", false, false),
             ("q/a", true, false),
+            ("r/", true, true),
+            ("r/t/", true, false),
         ] {
             assert_eq!(offer(&mut given, key, offers).unwrap(), taken, "{key}");
         }
         // It shows the same again, and the rest.
         given.start_over();
-        for (key, taken) in [("p/", true), ("p/a", true), ("p/b", true), ("q/", true)] {
-            assert_eq!(offer(&mut given, key, true).unwrap(), taken, "{key}");
+        for key in ["p/", "p/a", "p/b", "q/", "r/"] {
+            assert!(offer(&mut given, key, true).unwrap(), "{key}");
         }
         assert!(!given.failed);
         assert!(offer(&mut given, "bad", true).is_err());
         assert!(given.failed);
-        assert_eq!(got, ["p/", "p/a", "q/", "p/b", "bad"]);
+        assert_eq!(got, ["p/", "p/a", "r/s/a", "r/", "p/b", "q/", "bad"]);
     }
 
     #[test]
