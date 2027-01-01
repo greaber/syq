@@ -31,8 +31,8 @@ use aws_sdk_s3::operation::{get_object::GetObjectOutput, head_object::HeadObject
 
 /// A service cannot have stored what it accepts before all of it was sent.
 #[track_caller]
-fn accepted_early() -> anyhow::Error {
-    crate::s3::surprises::accepted_early();
+fn accepted_early(etag: Option<&str>) -> anyhow::Error {
+    crate::s3::surprises::accepted_early(etag.is_some());
     anyhow::anyhow!("S3 accepted an object or a part before all of it was sent")
 }
 
@@ -77,6 +77,7 @@ impl Source {
             Some(outage.clone()),
         )
         .await?;
+        crate::s3::surprises::reads_from(&options);
         if let Some(note) = note.filter(|_| args.verbose > 0) {
             progress.println(&format!("source: {note}"));
         }
@@ -604,6 +605,14 @@ impl Engine {
                         || output.content_range() != expected_range.as_deref()
                     {
                         source.outage.responded();
+                        if etag.is_some() && range.is_some() {
+                            let asked = (offset, offset + length);
+                            crate::s3::surprises::check_bytes(
+                                output.content_range(),
+                                asked.0,
+                                asked.1,
+                            );
+                        }
                         return Err(anyhow::Error::new(Resized(format!(
                             "S3 source object {:?} changed during the copy: expected {length} bytes at offset {offset} of {}; rerun the command",
                             relay.source_key,
@@ -765,7 +774,8 @@ impl Engine {
                 .await?
                 .unwrap())
         };
-        self.upload_request(&relay.key, None, algorithm, checksum.as_deref(), &slot)
+        let output = self
+            .upload_request(&relay.key, None, algorithm, checksum.as_deref(), &slot)
             .send(md5, |content_md5| {
                 let body;
                 (body, sent) = held.contents.body();
@@ -799,7 +809,7 @@ impl Engine {
             .await?
             .map_err(client::put_error)?;
         if !sent.all() {
-            return Err(accepted_early());
+            return Err(accepted_early(output.e_tag()));
         }
         slot.completed(size);
         self.progress.add_bytes(size);
@@ -1605,7 +1615,7 @@ impl Engine {
                     .context(format!("upload part {number}")),
             })?;
         if !sent.all() {
-            return Err(accepted_early().into());
+            return Err(accepted_early(output.e_tag()).into());
         }
         slot.completed(part.length);
         self.progress.add_bytes(part.length);

@@ -3207,7 +3207,7 @@ impl Engine {
                         let etag = output.e_tag().context("S3 part omitted ETag")?;
                         let identity = match sent {
                             Some(sent) => Some(sent.get().with_context(|| {
-                                super::surprises::accepted_early();
+                                super::surprises::accepted_early(true);
                                 "S3 accepted a part before all of it was sent"
                             })?),
                             None => (!algorithm.is_sha256()).then(|| recorded.to_owned()),

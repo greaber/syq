@@ -76,17 +76,16 @@ pub(super) fn serve_upload(
         gate.0.store(true, Ordering::SeqCst);
         return reply(socket, 403, &[], b"", false);
     }
-    if fault == "recovery-upload-early" && method == "PUT" {
+    if fault.starts_with("recovery-upload-early") && method == "PUT" {
         // Accept a part that has hardly begun to arrive. Closing the socket
         // would reset the connection, maybe before the answer is read, so its
         // test says when the copy has ended.
-        reply(
-            socket,
-            200,
-            &[("ETag".into(), "\"early\"".into())],
-            b"",
-            false,
-        );
+        // A gateway's page that asks who you are names nothing that was stored.
+        let fields = match fault == "recovery-upload-early-page" {
+            true => vec![],
+            false => vec![("ETag".into(), "\"early\"".into())],
+        };
+        reply(socket, 200, &fields, b"", false);
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while !gate.1.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
@@ -686,29 +685,34 @@ fn multipart_download_without_cache_publishes_or_cleans_up() {
 #[cfg(debug_assertions)]
 #[test]
 fn a_part_accepted_before_it_was_sent_fails_the_upload() {
-    let temp = crate::test_support::tempdir().unwrap();
-    let server = Server::start("recovery-upload-early");
-    // Far more than the sockets between them can hold.
-    let source = std::fs::File::create(temp.path().join("source")).unwrap();
-    source.set_len(128 << 20).unwrap();
-    let output = server
-        .command_with_part_size(temp.path(), 0, false)
-        .args(["--performance-tuning", "s3-part-size=64M"])
-        .args(["--resource-limits", "s3-requests=1"])
-        .args(["--s3-endpoint", &server.address])
-        .args(["source", "--to", "s3://bucket", "--as", "object"])
-        .capture_output()
-        .unwrap();
-    server.gate.1.store(true, Ordering::SeqCst);
-    let text = output_text(&output);
-    assert_eq!(output.status.code(), Some(23), "{text}");
-    assert!(text.contains("before all of it was sent"), "{text}");
-    let link = "https://report.syq.christmas/#event=s3-accepted-early&at=src/s3/";
-    assert_eq!(text.matches(link).count(), 1, "{text}");
-    assert!(
-        !server.gate.0.load(Ordering::SeqCst),
-        "the upload was completed"
-    );
+    for (fault, told) in [
+        ("recovery-upload-early", 1),
+        ("recovery-upload-early-page", 0),
+    ] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let server = Server::start(fault);
+        // Far more than the sockets between them can hold.
+        let source = std::fs::File::create(temp.path().join("source")).unwrap();
+        source.set_len(128 << 20).unwrap();
+        let output = server
+            .command_with_part_size(temp.path(), 0, false)
+            .args(["--performance-tuning", "s3-part-size=64M"])
+            .args(["--resource-limits", "s3-requests=1"])
+            .args(["--s3-endpoint", &server.address])
+            .args(["source", "--to", "s3://bucket", "--as", "object"])
+            .capture_output()
+            .unwrap();
+        server.gate.1.store(true, Ordering::SeqCst);
+        let text = output_text(&output);
+        assert_eq!(output.status.code(), Some(23), "{text}");
+        assert!(text.contains("before all of it was sent"), "{text}");
+        let link = "https://report.syq.christmas/#event=s3-accepted-early&at=src/s3/";
+        assert_eq!(text.matches(link).count(), told, "{text}");
+        assert!(
+            !server.gate.0.load(Ordering::SeqCst),
+            "the upload was completed"
+        );
+    }
 }
 
 /// A file in several parts is sent while it is read: this one could not be

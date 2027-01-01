@@ -965,7 +965,7 @@ async fn put(
     // when it has read the entire request from the body. The driver
     // counts only bytes that made it past flow control.
     if response.status().is_success() && sent.bytes.load(Relaxed) < size {
-        return Err(super::AcceptedEarly::error());
+        return Err(super::AcceptedEarly::error(response.headers()));
     }
     Ok(response)
 }

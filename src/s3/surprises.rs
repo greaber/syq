@@ -1,6 +1,7 @@
 //! What a service should never do. syq goes on without it or fails safely, and
 //! asks the user to tell us, since only reports show which services do it.
 
+use super::listing::engine::{self, Misfit};
 use super::Options;
 use crate::unexpected::{surprise, Detail};
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
@@ -16,51 +17,83 @@ const KINDS: [&str; 6] = [
 
 /// The kinds of the services that this process has connected to, as bits.
 static USED: AtomicU8 = AtomicU8::new(0);
+/// The kind that a copy between two services reads from, as such a bit.
+static SOURCE: AtomicU8 = AtomicU8::new(0);
 
-/// Note the service of `options`, whose endpoint is settled.
-pub(super) fn uses(options: &Options) {
-    let endpoint = options.endpoint.as_deref();
+fn kind(options: &Options) -> u8 {
+    let host = options.endpoint_host();
+    let amazon = |host: String| {
+        [".amazonaws.com", ".amazonaws.com.cn"]
+            .iter()
+            .any(|end| host.ends_with(end))
+    };
     let is = [
-        endpoint.is_none_or(super::listing::aws_endpoint),
+        options.endpoint.is_none() || host.is_some_and(amazon),
         options.is_backblaze(),
         options.is_cloudflare(),
         options.is_google(),
         options.is_tigris(),
     ];
-    let kind = is.iter().position(|is| *is).unwrap_or(is.len());
-    USED.fetch_or(1 << kind, Relaxed);
+    1 << is.iter().position(|is| *is).unwrap_or(is.len())
 }
 
-fn services() -> impl Iterator<Item = (&'static str, Detail)> {
-    let used = USED.load(Relaxed);
-    let used = KINDS
-        .iter()
-        .enumerate()
-        .filter(move |(at, _)| used >> at & 1 == 1);
-    used.map(|(_, kind)| ("service", Detail::Word(kind)))
+/// Note the service of `options`, whose endpoint is settled.
+pub(super) fn uses(options: &Options) {
+    USED.fetch_or(kind(options), Relaxed);
+}
+
+/// Note that a copy to another service reads from this one.
+pub(super) fn reads_from(options: &Options) {
+    SOURCE.store(kind(options), Relaxed);
+}
+
+/// The service, or the two of a copy between services.
+fn services() -> Vec<(&'static str, Detail)> {
+    told(USED.load(Relaxed), SOURCE.load(Relaxed))
+}
+
+fn told(used: u8, source: u8) -> Vec<(&'static str, Detail)> {
+    let named = |name: &'static str, bits: u8| {
+        let kinds = KINDS.iter().enumerate();
+        let kinds = kinds.filter(move |(at, _)| bits >> at & 1 == 1);
+        kinds.map(move |(_, kind)| (name, Detail::Word(kind)))
+    };
+    if source == 0 {
+        return named("service", used).collect();
+    }
+    // Both can be of one kind.
+    let to = if used == source { used } else { used & !source };
+    named("from", source).chain(named("to", to)).collect()
 }
 
 /// What the user may have done to cause it, if nothing else can.
 const CHANGING: &str = "If nobody was changing the bucket at the time";
 
-/// A listing in ranges did not fit together, in one of two ways.
+/// A listing failed because the keys did not come as it relies on. syq lists `again`
+/// unless it has printed some.
 #[track_caller]
-pub(super) fn listed_out_of_order(misfit: &super::listing::engine::Misfit) {
-    let details: Vec<_> = services().collect();
-    if misfit.disorder {
-        surprise(
-            "s3-listing-order",
-            &details,
-            format_args!("{misfit}. Listing again in a slower way. Other runs could miss some."),
-            None,
-        );
+pub(super) fn listed_out_of_order(error: &anyhow::Error, again: bool) {
+    if !engine::is_out_of_order(error) {
+        return;
+    }
+    let again = if again {
+        " Listing again in a slower way."
     } else {
-        surprise(
+        ""
+    };
+    match error.downcast_ref::<Misfit>() {
+        Some(misfit) if !misfit.disorder => surprise(
             "s3-listing-fit",
-            &details,
-            format_args!("{misfit}. Listing again in a slower way."),
+            &services(),
+            format_args!("{misfit}. That can happen while objects are being added or deleted.{again}"),
             Some(CHANGING),
-        );
+        ),
+        _ => surprise(
+            "s3-listing-order",
+            &services(),
+            format_args!("this S3 service lists names in another order than syq relies on.{again} Other runs could miss some."),
+            None,
+        ),
     }
 }
 
@@ -69,22 +102,24 @@ pub(super) fn listed_out_of_order(misfit: &super::listing::engine::Misfit) {
 pub(super) fn left_out() {
     surprise(
         "s3-listing-missed",
-        &services().collect::<Vec<_>>(),
+        &services(),
         format_args!("an S3 listing left out an object that is there."),
         Some(CHANGING),
     );
 }
 
 /// A service reported success for an upload of which some was still to be sent. The
-/// upload fails. A helper that uploads has not connected to a service by itself, and
-/// leaves this to the side that knows which it is.
+/// upload fails. That is only a surprise if the service names what it has `stored`, by
+/// an ETag: a gateway can answer for it, with a page that asks who you are.
 #[track_caller]
-pub(super) fn accepted_early() {
-    let details: Vec<_> = services().collect();
-    if !details.is_empty() {
+pub(super) fn accepted_early(stored: bool) {
+    // A helper that uploads has not connected to a service by itself, and leaves this
+    // to the side that knows which it is.
+    let services = services();
+    if stored && !services.is_empty() {
         surprise(
             "s3-accepted-early",
-            &details,
+            &services,
             format_args!(
                 "an S3 service said that it had stored an upload before syq had sent all of it."
             ),
@@ -93,17 +128,18 @@ pub(super) fn accepted_early() {
     }
 }
 
-/// Look whether an answer about the same object as before brings other bytes than those
-/// from `start` to `end`. One without a range is not meant: some services ignore them.
+/// Look whether an answer about the same object as before brings bytes outside of those
+/// from `start` to `end`, which syq asked for. A part of them is allowed, and so is an
+/// answer without a range: some services ignore them.
 #[track_caller]
 pub(super) fn check_bytes(content_range: Option<&str>, start: u64, end: u64) {
     let Some((first, last)) = content_range.and_then(bytes) else {
         return;
     };
-    if (first, last + 1) == (start, end) {
+    if start >= end || (start <= first && last < end) {
         return;
     }
-    let mut details: Vec<_> = services().collect();
+    let mut details = services();
     details.extend([
         ("asked-from", Detail::Number(start)),
         ("asked-to", Detail::Number(end - 1)),
@@ -133,27 +169,46 @@ mod tests {
     #[test]
     fn a_service_is_told_by_its_kind_alone() {
         let used = |endpoint: Option<&str>| {
-            USED.store(0, Relaxed);
             let service = crate::s3::prefix::Service {
                 endpoint: endpoint.map(str::to_owned),
                 ..Default::default()
             };
-            uses(&Options::for_bucket("bucket".into(), service));
-            services()
-                .map(|(_, kind)| kind.to_string())
-                .collect::<Vec<_>>()
+            kind(&Options::for_bucket("bucket".into(), service))
         };
         for (endpoint, kind) in [
             (None, "aws"),
             (Some("https://s3.eu-west-1.amazonaws.com"), "aws"),
+            (Some("https://s3-accelerate.amazonaws.com"), "aws"),
             (Some("https://storage.googleapis.com"), "google"),
             (Some("https://fly.storage.tigris.dev"), "tigris"),
             (Some("https://s3.us-west-004.backblazeb2.com"), "backblaze"),
             (Some("https://0123.r2.cloudflarestorage.com"), "cloudflare"),
             (Some("https://storage.secret.example:9000"), "other"),
         ] {
-            assert_eq!(used(endpoint), [kind], "{endpoint:?}");
+            assert_eq!(
+                words(told(used(endpoint), 0)),
+                ["service", kind],
+                "{endpoint:?}"
+            );
         }
+    }
+
+    fn words(told: Vec<(&str, Detail)>) -> Vec<String> {
+        let words = told.into_iter();
+        words
+            .flat_map(|(name, kind)| [name.to_owned(), kind.to_string()])
+            .collect()
+    }
+
+    #[test]
+    fn a_copy_between_services_says_which_is_which() {
+        let (aws, google) = (1, 1 << 3);
+        assert_eq!(
+            words(told(aws | google, google)),
+            ["from", "google", "to", "aws"]
+        );
+        assert_eq!(words(told(aws, aws)), ["from", "aws", "to", "aws"]);
+        assert_eq!(words(told(0, 0)), [""; 0]);
     }
 
     #[test]

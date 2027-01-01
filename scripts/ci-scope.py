@@ -434,7 +434,7 @@ def classify(paths, preparation_only):
         # Workflows, the release skill, and release docs name scripts by path;
         # check those references whenever a script is added, renamed, or removed.
         # The report form's own test is among them. It reads the links of syq's test.
-        if (matches(path, "scripts/*", "tests/tooling/*", "infra/syq-report/*", "src/unexpected/*")
+        if (matches(path, "scripts/*", "tests/tooling/*", "infra/syq-report/*", "src/unexpected/*.txt")
                 and "workflows" not in path_tooling_checks):
             path_tooling_checks.append("workflows")
         # Apply fallback to this path before combining it with other selections.

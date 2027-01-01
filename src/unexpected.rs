@@ -84,16 +84,25 @@ const VARIABLES: [&str; 33] = [
     "SYQ_TUNING_HISTORY_SIZE",
 ];
 
-/// How syq starts itself for a part of its work. These take no command line of the
-/// user's, so they stand for it.
-const HELPERS: [&str; 7] = [
-    "--server",
-    "--restricted-receiver",
+/// How syq starts itself for a part of its work. What follows these is its own
+/// business, so they stand for the command line.
+const HELPERS: [&str; 16] = [
+    "--destination-register",
+    "--internal-data-hop",
+    "--job",
+    "--job-guarded",
+    "--receive-provider-service",
+    "--receive-service",
+    "--receive-successor",
     "--restricted-install",
+    "--restricted-receiver",
     "--restricted-revoke",
+    "--return-prepare",
+    "--return-send-probe",
+    "--return-source-probe",
+    "--server",
     "--session-pool",
     "--ssh-connect",
-    "--job",
 ];
 
 /// Options whose values are settings of syq's own, and name nothing.
@@ -150,14 +159,15 @@ struct Facts {
 }
 impl Facts {
     fn gather() -> Self {
-        let command = match crate::destination::handoff::command_line() {
-            Ok(argv) => outline(argv),
-            Err(_) => helper(std::env::args_os().nth(1)),
+        // Helpers start before syq notes its command line.
+        let argv = match crate::destination::handoff::command_line() {
+            Ok(argv) => argv.to_vec(),
+            Err(_) => std::env::args_os().collect(),
         };
         Self {
             version: crate::identity::version().into(),
             system: crate::identity::platform(),
-            command,
+            command: helper(&argv).map_or_else(|| outline(&argv), str::to_owned),
             variables: variables(),
         }
     }
@@ -228,11 +238,11 @@ pub(crate) fn surprise(
     let location = Location::caller();
     let at = format!("{}:{}", place(location.file()), location.line());
     let link = link(event, &at, details, &Facts::gather(), "", "");
-    let why = match unless {
-        Some(unless) => format!("{unless}, please"),
-        None => ALWAYS.into(),
+    let (kind, why) = match unless {
+        Some(unless) => ("warning", format!("{unless}, please")),
+        None => ("unexpected", ALWAYS.into()),
     };
-    crate::output::diagnostic!("syq: unexpected: {what}\n{}", asking(&why, &link));
+    crate::output::diagnostic!("syq: {kind}: {what}\n{}", asking(&why, &link));
 }
 
 /// Tell people about a crash, which is any panic: a failed assertion, an
@@ -259,17 +269,16 @@ fn tell(crash: &PanicHookInfo<'_>) {
     let first = !TOLD.swap(true, Relaxed);
     if out_of_threads(text) {
         let line = format!("syq: the system refused to start a thread ({at}): {text}");
-        return crate::output::emit_from_panic(&line, "");
+        return crate::output::emit_from_panic(&line, false);
     }
+    // Before anything else here can fail.
     let line = format!("syq: unexpected: syq crashed. It panicked at {at}: {text}");
-    let asking = match first {
-        true => {
-            let (facts, stack) = (Facts::gather(), syq_crash_stack());
-            asking(ALWAYS, &link("crash", &at, &[], &facts, text, &stack))
-        }
-        false => String::new(),
-    };
-    crate::output::emit_from_panic(&line, &asking);
+    crate::output::emit_from_panic(&line, false);
+    if first {
+        let (facts, stack) = (Facts::gather(), syq_crash_stack());
+        let link = link("crash", &at, &[], &facts, text, &stack);
+        crate::output::emit_from_panic(&asking(ALWAYS, &link), true);
+    }
 }
 
 /// Whether the system refused a thread, which it does at the limit of processes of
@@ -301,19 +310,27 @@ fn variables() -> String {
     let set = VARIABLES.into_iter();
     // An empty one can matter too: it turns off the tuning history.
     let set = set.filter(|name| std::env::var_os(name).is_some());
-    set.fold(String::new(), |told, name| match told.len() {
-        0 => name.into(),
-        used if used + 1 + name.len() <= NAMES => told + "," + name,
-        _ => told,
-    })
+    let mut told = String::new();
+    for name in set {
+        if told.len() + name.len() + ",,...".len() > NAMES {
+            return told + ",...";
+        }
+        if !told.is_empty() {
+            told.push(',');
+        }
+        told += name;
+    }
+    told
 }
 
-/// What a process that syq started for itself does.
-fn helper(first: Option<OsString>) -> String {
-    let helper = HELPERS
-        .iter()
-        .find(|name| first.as_deref() == Some(OsStr::new(name)));
-    helper.copied().unwrap_or_default().into()
+/// The role of a process that syq started for itself.
+fn helper(argv: &[OsString]) -> Option<&'static str> {
+    let first = match argv {
+        [_, name, server, ..] if name == "rsync" && server == "--server" => server,
+        [_, first, ..] => first,
+        _ => return None,
+    };
+    HELPERS.into_iter().find(|name| first == name)
 }
 
 /// The command line with its options, and without anything that names a file, a
@@ -399,16 +416,15 @@ fn setting(option: &Arg, value: &OsStr) -> String {
         TypeId::of::<usize>(),
     ];
     let word = |ch: char| ch.is_ascii_alphanumeric() || ".,:=-".contains(ch);
-    let one_of = option.get_possible_values();
-    if numbers.iter().any(|number| parsed == *number)
-        && !text.is_empty()
-        && text.bytes().all(|b| b.is_ascii_digit())
-        || one_of.iter().any(|known| known.get_name() == text)
-        || option
-            .get_long()
-            .is_some_and(|name| SETTINGS.contains(&name))
-            && text.chars().all(word)
-    {
+    let is_number = numbers.iter().any(|number| parsed == *number);
+    let is_setting = option
+        .get_long()
+        .is_some_and(|name| SETTINGS.contains(&name));
+    let mut one_of = option.get_possible_values().into_iter();
+    let known = one_of.any(|known| known.get_name() == text)
+        || is_number && text.bytes().all(|b| b.is_ascii_digit())
+        || is_setting && text.chars().all(word);
+    if known && !text.is_empty() {
         return text.into();
     }
     kind(value).into()
@@ -435,7 +451,7 @@ fn shorten(words: &[String]) -> String {
         if same.len() > 1 {
             let _ = write!(next, " x{}", same.len());
         }
-        if text.len() + next.len() > COMMAND {
+        if text.len() + next.len() + "  ...".len() > COMMAND {
             return text + " ...";
         }
         if !text.is_empty() {

@@ -2663,8 +2663,12 @@ fn serve(
         reply(&mut socket, 200, &fields, &data, false);
         return;
     }
-    // Another part of the same object than was asked for.
+    // Another part of the same object than was asked for, or only some of it, as a cache may.
     let off = usize::from(fault == "other-range" && start > 0);
+    let end = match fault == "part-of-range" && start > 0 {
+        true => (start + end) / 2,
+        false => end,
+    };
     fields.push((
         "Content-Range".into(),
         format!("bytes {}-{}/{size}", start - off, end - off),
@@ -5622,37 +5626,42 @@ fn interrupted_and_changed_s3_downloads_allow_a_fresh_attempt() {
 }
 
 /// Nothing but a fault of the service can bring other bytes of the same object. The user
-/// is asked to tell of it, once, with the numbers and without a name.
+/// is asked to tell of it, once, with the numbers and without a name. It may bring fewer.
 #[test]
 fn a_service_that_sends_other_bytes_is_told_of() {
-    let server = Server::start("other-range");
-    let temp = crate::test_support::tempdir().unwrap();
-    let output = server
-        .command_with_retries(temp.path(), 0)
-        .args(["--s3-endpoint", &server.address, "--from", "s3://bucket"])
-        .args(["data", "--as", "download"])
-        .capture_output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
-    assert!(!temp.path().join("download").exists());
-    let said = String::from_utf8_lossy(&output.stderr);
-    let links: Vec<_> = said
-        .split_whitespace()
-        .filter(|word| {
-            word.starts_with("https://report.syq.christmas/#event=s3-wrong-range&at=src/s3/")
-        })
-        .collect();
-    let [link] = links[..] else {
-        panic!("{said}");
-    };
-    let number = |name: &str| -> u64 {
-        let (_, value) = link.split_once(&format!("&{name}=")).expect(link);
-        value.split('&').next().unwrap().parse().expect(link)
-    };
-    assert_eq!(number("got-from") + 1, number("asked-from"), "{link}");
-    assert_eq!(number("got-to") + 1, number("asked-to"), "{link}");
-    assert!(link.contains("&service=other&"), "{link}");
-    assert!(!link.contains("bucket") && !link.contains("data"), "{link}");
+    for fault in ["other-range", "part-of-range"] {
+        let server = Server::start(fault);
+        let temp = crate::test_support::tempdir().unwrap();
+        let output = server
+            .command_with_retries(temp.path(), 0)
+            .args(["--s3-endpoint", &server.address, "--from", "s3://bucket"])
+            .args(["data", "--as", "download"])
+            .capture_output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+        assert!(!temp.path().join("download").exists());
+        let said = String::from_utf8_lossy(&output.stderr);
+        let links: Vec<_> = said
+            .split_whitespace()
+            .filter(|word| word.starts_with("https://report.syq.christmas/"))
+            .collect();
+        if fault == "part-of-range" {
+            assert!(links.is_empty(), "{said}");
+            continue;
+        }
+        let [link] = links[..] else {
+            panic!("{said}");
+        };
+        assert!(link.contains("#event=s3-wrong-range&at=src/s3/"), "{link}");
+        let number = |name: &str| -> u64 {
+            let (_, value) = link.split_once(&format!("&{name}=")).expect(link);
+            value.split('&').next().unwrap().parse().expect(link)
+        };
+        assert_eq!(number("got-from") + 1, number("asked-from"), "{link}");
+        assert_eq!(number("got-to") + 1, number("asked-to"), "{link}");
+        assert!(link.contains("&service=other&"), "{link}");
+        assert!(!link.contains("bucket") && !link.contains("data"), "{link}");
+    }
 }
 
 #[test]

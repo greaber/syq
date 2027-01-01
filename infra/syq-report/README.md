@@ -63,10 +63,14 @@ told of have `mailed = 0`.
 The `stack` of a crash holds positions in the executable. It leads to our own line
 also where `place` is in Rust's library. Released executables have no symbols, so
 build that release again with them, on the system of the report (`linux-x86_64`,
-say), which takes some minutes:
+say), which takes some minutes. Lines are only there on Linux. macOS gets the
+names of the functions.
 
     tag=v0.13.0
     nix --extra-experimental-features 'nix-command flakes' build --impure \
       -f nix/symbols.nix -o target/symbols \
       --argstr flake "git+file://$PWD?rev=$(git rev-parse "$tag^{commit}")"
     scripts/crash-stack.py target/symbols/bin/syq -- STACK
+
+To be sure that it is the same build, compare the address and the size of `.text`
+with those of the published executable, in `readelf -SW`.

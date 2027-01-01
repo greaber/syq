@@ -2411,8 +2411,8 @@ pub(super) async fn list_limited(
                             given.offer(marker.clone(), prefix, false)?;
                         }
                     }
-                    super::surprises::listed_out_of_order(misfit);
                 }
+                super::surprises::listed_out_of_order(&error, true);
                 fallback = matcher.is_some() || !store.ordered.swap(false, Relaxed);
                 forget();
             }

@@ -71,29 +71,33 @@ pub(in crate::s3) use tcp::Socket;
 /// code crosses the data path. Repeating the PUT can turn a premature
 /// success into a misleading conflict.
 #[derive(Debug)]
-pub(super) struct AcceptedEarly(crate::s3::retry::Permanent);
+pub(super) struct AcceptedEarly {
+    error: crate::s3::retry::Permanent,
+    /// Whether the service named what it had stored.
+    pub stored: bool,
+}
 
 impl AcceptedEarly {
+    /// The answer had these `headers`.
     #[track_caller]
-    pub(super) fn error() -> ConnectorError {
-        crate::s3::surprises::accepted_early();
-        ConnectorError::other(
-            Box::new(Self(crate::s3::retry::Permanent::new(
-                "storage accepted an upload before all of it was sent",
-            ))),
-            None,
-        )
+    pub(super) fn error(headers: &http::HeaderMap) -> ConnectorError {
+        let stored = headers.contains_key(http::header::ETAG);
+        crate::s3::surprises::accepted_early(stored);
+        let error = crate::s3::retry::Permanent::new(
+            "storage accepted an upload before all of it was sent",
+        );
+        ConnectorError::other(Box::new(Self { error, stored }), None)
     }
 }
 
 impl std::fmt::Display for AcceptedEarly {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.0, out)
+        std::fmt::Display::fmt(&self.error, out)
     }
 }
 impl std::error::Error for AcceptedEarly {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0)
+        Some(&self.error)
     }
 }
 
@@ -386,7 +390,7 @@ fn ask(
         if let Some(Upload(left, refused)) = upload.as_deref().filter(|_| is_long) {
             if response.status().is_success() && left.load(Relaxed) > 0 {
                 refused.store(true, Relaxed);
-                return Err(AcceptedEarly::error());
+                return Err(AcceptedEarly::error(response.headers()));
             }
         }
         if held.load(Relaxed) {

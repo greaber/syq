@@ -102,7 +102,8 @@ When syq crashes, or an S3 service does something that it never should, syq says
 so and prints a link to a form at `report.syq.christmas`, which the maintainer
 runs. Please use it: you need no account, and reports aren't public. syq sends
 nothing by itself, and the form sends nothing until you press **Send report**.
-There is no link for a crash because the system had no more threads to give.
+There is no link when the system ends syq, for example for lack of memory, or has
+no more threads to give.
 
 The link holds syq's version, your platform, the place in syq's code, the command
 with its options, and what syq noticed, such as the kind of the service. After a

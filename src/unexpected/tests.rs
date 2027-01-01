@@ -45,7 +45,10 @@ fn a_command_is_told_with_its_options_and_without_its_names() {
             "rsync r2://bucket/a https://b/c d/e:f g:h",
             "rsync s3 url _ ssh",
         ),
-        ("cp a --max-delete=", "cp _ --max-delete _"),
+        (
+            "cp a --max-delete= --performance-tuning=",
+            "cp _ --max-delete _ --performance-tuning _",
+        ),
     ] {
         assert_eq!(outlined(line), told, "{line}");
     }
@@ -69,9 +72,12 @@ fn a_name_of_any_bytes_keeps_its_option() {
 
 #[test]
 fn a_helper_is_told_by_its_role_alone() {
-    assert_eq!(helper(Some("--server".into())), "--server");
-    assert_eq!(helper(Some("--secret".into())), "");
-    assert_eq!(helper(None), "");
+    let role = |line: &[&str]| helper(&args(line));
+    assert_eq!(role(&["--server", "--hello", "secret"]), Some("--server"));
+    assert_eq!(role(&["rsync", "--server", "secret"]), Some("--server"));
+    assert_eq!(role(&["rsync", "-a", "--server"]), None);
+    assert_eq!(role(&["--secret"]), None);
+    assert_eq!(role(&[]), None);
 }
 
 /// Every option of every command, so that a new one cannot tell what it is given.
@@ -202,6 +208,7 @@ fn the_longest_link_is_not_longer() {
     }
     let names = variables();
     assert!(names.len() > NAMES - 30 && names.len() <= NAMES, "{names}");
+    assert!(names.ends_with(",..."), "{names}");
     let many: Vec<_> = (0..200).map(|i| ["a", "--src"][i % 2]).collect();
     let command = outline(&args(&[&["cp"][..], &many].concat()));
     let at = format!(
@@ -215,8 +222,19 @@ fn the_longest_link_is_not_longer() {
         command,
         variables: names,
     };
+    let most = [
+        ("from", Detail::Word("cloudflare")),
+        ("to", Detail::Word("backblaze")),
+        ("asked-from", Detail::Number(u64::MAX)),
+        ("asked-to", Detail::Number(u64::MAX)),
+        ("got-from", Detail::Number(u64::MAX)),
+        ("got-to", Detail::Number(u64::MAX)),
+    ];
+    let place = "src/s3/transfer/shared_range.rs:4294967295";
+    let surprise = link("s3-wrong-range", place, &most, &facts, "", "");
+    assert!(surprise.len() <= MOST, "{}", surprise.len());
     // Frames in a large executable lie this far apart.
-    let stack = "-----".repeat(FRAMES);
+    let stack = "------".repeat(FRAMES);
     for text in ["x", "é", "\""] {
         let link = link("crash", &at, &[], &facts, &text.repeat(1000), &stack);
         assert!((MOST - 12..=MOST).contains(&link.len()), "{}", link.len());

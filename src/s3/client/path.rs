@@ -221,11 +221,18 @@ const PROVIDER_TLS: u32 = 0x53590003;
 const PROVIDER_DNS: u32 = 0x53590004;
 const PROVIDER_REJECTED: u32 = 0x53590005;
 const ACCEPTED_EARLY: u32 = 0x53590006;
+/// The same, and the service named what it had stored.
+const STORED_EARLY: u32 = 0x53590007;
 
 fn provider_error(error: &ConnectorError) -> h2::Reason {
     for cause in retry::causes(error) {
-        if cause.is::<super::transport::AcceptedEarly>() {
-            return ACCEPTED_EARLY.into();
+        if let Some(early) = cause.downcast_ref::<super::transport::AcceptedEarly>() {
+            let code = if early.stored {
+                STORED_EARLY
+            } else {
+                ACCEPTED_EARLY
+            };
+            return code.into();
         }
         if cause.is::<rustls::Error>()
             || cause
@@ -258,8 +265,8 @@ fn link_error(error: h2::Error) -> ConnectorError {
 
 fn reset_error(reason: h2::Reason) -> ConnectorError {
     match u32::from(reason) {
-        ACCEPTED_EARLY => {
-            crate::s3::surprises::accepted_early();
+        code @ (ACCEPTED_EARLY | STORED_EARLY) => {
+            crate::s3::surprises::accepted_early(code == STORED_EARLY);
             Permanent::connector(
                 "storage accepted an upload before all of it was sent by the helper",
             )
@@ -497,7 +504,10 @@ impl HttpConnector for Limited {
             if response.status().is_success()
                 && delivered.is_some_and(|sent| !sent.load(Ordering::Acquire))
             {
-                return Err(transport::AcceptedEarly::error());
+                crate::s3::surprises::accepted_early(response.headers().contains_key("etag"));
+                return Err(Permanent::connector(
+                    "storage accepted an upload before all of it was sent",
+                ));
             }
             let body = std::mem::replace(response.body_mut(), SdkBody::empty());
             *response.body_mut() = paced(body, Some(&budget));
@@ -673,7 +683,7 @@ impl Provider {
             });
         let success = parts.status.is_success();
         if success && delivered.is_some_and(|sent| !sent.load(Ordering::Acquire)) {
-            return Err(transport::AcceptedEarly::error().into());
+            return Err(transport::AcceptedEarly::error(&parts.headers).into());
         }
         // Large responses have their own range slots. A slow WAN must not
         // leave subsequent requests waiting here past their header deadline.
@@ -853,8 +863,12 @@ mod tests {
 
     #[test]
     fn a_premature_success_has_a_specific_reset_without_provider_details() {
-        let error = transport::AcceptedEarly::error();
+        let mut headers = http::HeaderMap::new();
+        let error = transport::AcceptedEarly::error(&headers);
         assert_eq!(u32::from(provider_error(&error)), ACCEPTED_EARLY);
+        headers.insert("etag", "\"private\"".parse().unwrap());
+        let error = transport::AcceptedEarly::error(&headers);
+        assert_eq!(u32::from(provider_error(&error)), STORED_EARLY);
         let unrelated = Permanent::connector("request contains private details");
         assert_eq!(u32::from(provider_error(&unrelated)), PROVIDER_REJECTED);
     }
