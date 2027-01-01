@@ -96,18 +96,22 @@ impl Plan {
         directory: bool,
         matcher: Option<&ignore::gitignore::Gitignore>,
     ) -> bool {
-        // Each destination scope corresponds to a selected source root. Nested
-        // roots restart anchoring, just as they do during source selection.
-        let Some(root) = self
-            .scopes
-            .iter()
-            .filter(|root| beneath(path, root).is_some())
-            .max_by_key(|root| root.len())
-        else {
+        let Some(matcher) = matcher else {
             return false;
         };
-        let relative = beneath(path, root).unwrap();
-        matcher.is_some_and(|m| crate::scan::path_is_ignored(m, relative, directory))
+        let ignored = |spelling: Spelling| {
+            let path = spelling.of_path(path);
+            // Each destination scope corresponds to a selected source root. Nested
+            // roots restart anchoring, just as they do during source selection.
+            let scopes = self.scopes.iter().map(|root| spelling.of_path(root));
+            let within = scopes.filter_map(|root| Some((root.len(), beneath(&path, &root)?)));
+            let innermost = within.max_by_key(|(len, _)| *len);
+            innermost.is_some_and(|(_, relative)| {
+                crate::scan::path_is_ignored(matcher, relative, directory)
+            })
+        };
+        // The source, or the rule, can have another name for it.
+        ignored(Spelling::Exact) || self.spelling != Spelling::Exact && ignored(self.spelling)
     }
 }
 
@@ -190,6 +194,37 @@ mod tests {
         assert!(recovery(b"old/.syq-swap-123-4/data"));
         assert!(recovery(b"old/.syq-s3-123.partial"));
         assert!(!recovery(b"old/normal.partial"));
+    }
+
+    /// Names of Cloudflare can be in the bucket as an accent on its own encodes them.
+    #[test]
+    fn other_spellings_are_kept_and_ignored_as_well() {
+        let listed = |name: &str| format!("tree/{}/{name}", "cafe\u{301}").into_bytes();
+        let matcher = crate::scan::build_ignore(&["/ignored".into(), "/caf\u{e9}/old".into()]);
+        let matcher = matcher.unwrap();
+        for spelling in [Spelling::Exact, Spelling::Composed] {
+            let one = spelling == Spelling::Composed;
+            let mut plan = Plan::default();
+            plan.scope(b"tree");
+            plan.claim_file("tree/caf\u{e9}/claimed".as_bytes());
+            plan.spell(spelling);
+            plan.protect("tree/caf\u{e9}/protected".as_bytes());
+            assert_eq!(plan.keeps_object(&listed("claimed"), false), one);
+            assert_eq!(plan.keeps_object(&listed("protected"), false), one);
+            assert_eq!(plan.shields(&listed("protected/x")), one);
+            assert!(!plan.keeps_object(&listed("other"), false));
+            assert_eq!(plan.ignores(&listed("old"), false, matcher.as_ref()), one);
+            // Beneath a root of its own.
+            assert!(!plan.ignores(&listed("ignored"), false, matcher.as_ref()));
+            plan.scope("tree/caf\u{e9}".as_bytes());
+            assert_eq!(
+                plan.ignores(&listed("ignored"), false, matcher.as_ref()),
+                one
+            );
+            // As it was before.
+            plan.scope(&listed("x")[..listed("x").len() - 2]);
+            assert!(plan.ignores(&listed("ignored"), false, matcher.as_ref()));
+        }
     }
 
     #[test]

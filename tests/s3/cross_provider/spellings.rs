@@ -301,7 +301,7 @@ fn a_policy_finds_an_object_under_its_other_name() {
             ("backup", &there, b"newer", &[]),
             ("backup", "tree/z", b"z", &[]),
         ];
-        for from in ["", "dst://data"] {
+        for (from, as_it_lists) in [("", false), ("dst://data", false), ("dst://data", true)] {
             for (policy, keeps) in [
                 ("--if-exists=update-if-older", true),
                 ("--if-exists=keep", true),
@@ -324,12 +324,24 @@ fn a_policy_finds_an_object_under_its_other_name() {
                         "--into",
                         "tree",
                     ]);
-                    let output = cloudflare.run(&args, &[]);
+                    let address = cloudflare.other.address.as_str();
+                    let environment = [
+                        ("SYQ_TEST_S3_DIVIDE_LISTINGS", address),
+                        ("SYQ_TEST_S3_REPORT_PLAN", "1"),
+                    ];
+                    let environment = if as_it_lists { &environment[..] } else { &[] };
+                    let output = cloudflare.run(&args, environment);
                     let case = format!(
                         "{ours:?} {theirs:?} {from} {policy} {prune:?}\n{}",
                         output_text(&output)
                     );
                     assert!(output.status.success(), "{case}");
+                    let as_it_lists = as_it_lists && prune.is_empty();
+                    assert_eq!(
+                        case.contains("copy plans as it lists"),
+                        as_it_lists,
+                        "{case}"
+                    );
                     let object = if keeps { &there } else { &source };
                     let object = cloudflare.store.object("backup", object);
                     let body = object.unwrap_or_else(|| panic!("{case}")).body;
