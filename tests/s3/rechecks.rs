@@ -614,6 +614,7 @@ impl Store {
             .env("XDG_CACHE_HOME", self.path("cache"))
             .env(TREAT_HTTP_AS_HTTPS, "1")
             .env("SYQ_TEST_S3_DIVIDE_LISTINGS", self.divides)
+            .env("SYQ_TEST_S3_ORDERED_LISTINGS", "1")
             .env("SYQ_TEST_S3_FILES_IN_MEMORY", self.in_memory)
             .envs(
                 self.changes_show

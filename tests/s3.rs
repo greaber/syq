@@ -9291,6 +9291,7 @@ fn find_lists_a_prefix_only_its_own_listing_may_list() {
             };
         }
         command.current_dir(temp.path());
+        command.env("SYQ_TEST_S3_ORDERED_LISTINGS", "1");
         if divide {
             command.env("SYQ_TEST_S3_DIVIDE_LISTINGS", "1");
         } else {
@@ -9321,8 +9322,9 @@ fn find_lists_a_prefix_only_its_own_listing_may_list() {
         let output = find(divide, &[]);
         assert!(output.status.success(), "{}", output_text(&output));
         let found = String::from_utf8_lossy(&output.stdout);
-        let found: std::collections::BTreeSet<_> = found.lines().collect();
-        assert_eq!(found.len(), complete);
+        let names: std::collections::BTreeSet<_> = found.lines().collect();
+        let counts = (found.lines().count(), names.len());
+        assert_eq!(counts, (complete, complete));
         let output = find(divide, &["--ignore", "none/"]);
         if output.status.success() {
             assert_eq!(

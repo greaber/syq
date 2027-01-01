@@ -624,7 +624,7 @@ impl Ranges {
                 break;
             };
             // Its first key can be gone by now, but hardly all that were noted.
-            let sure = self.order == Order::Bytes || first.contains(&beyond.key);
+            let sure = self.order == Order::Documented || first.contains(&beyond.key);
             ensure!(sure, Unordered);
             return Ok((own, true));
         }
@@ -683,7 +683,13 @@ impl Ranges {
             }
         }
         let range = &mut self.ranges[at];
-        ensure!(self.order.sorted(&range.passed, &entries), Unordered);
+        if !self.order.sorted(&range.passed, &entries) {
+            // Copies can have begun. They need the markers that come late, whatever comes
+            // of the listing.
+            entries.retain(|entry| entry.size == 0 && entry.key.ends_with('/'));
+            found.append(&mut entries);
+            return Err(Unordered.into());
+        }
         if let Some(last) = entries.last() {
             range.passed.clone_from(&last.key);
         }
@@ -711,7 +717,7 @@ impl Ranges {
             // The listing ends here. If a later range has keys, they are new.
             self.nothing_after(at + 1);
             let more = self.ranges.len() > at + 1;
-            ensure!(!more || self.order == Order::Bytes, Unordered);
+            ensure!(!more || self.order == Order::Documented, Unordered);
         }
         self.expect_around(at);
         Ok(())
@@ -1102,7 +1108,8 @@ impl Ranges {
             .filter(|(_, range)| open(range))
             .map(|(at, range)| (at, range.left))
             .collect();
-        if room == 0 || open.is_empty() || self.refused {
+        let wasted = self.wrong >= 2 * GUESSES + self.pages;
+        if room == 0 || open.is_empty() || self.refused || wasted {
             return guesses;
         }
         open.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -1221,26 +1228,24 @@ pub(super) async fn enumerate(
         let Some(answer) = active.next().await else {
             break;
         };
-        match answer {
-            Answer::Begun(turn, begun) => {
-                if let Some(begun) = begun {
-                    ranges.begun(turn, begun, &mut found)?;
-                }
-            }
+        let taken = match answer {
+            Answer::Begun(turn, Some(begun)) => ranges.begun(turn, begun, &mut found),
+            Answer::Begun(_, None) => Ok(()),
             // A policy can refuse these, and nothing depends on them.
             Answer::Page(request, page) if request.directory.is_some() => {
                 ranges.named(request.id, page.ok());
+                Ok(())
             }
-            Answer::Page(request, page) => match page {
-                Ok(page) => ranges.page(request.id, page, &mut found)?,
-                Err(error) => ranges.failed(request.id, error)?,
-            },
-        }
+            Answer::Page(request, Ok(page)) => ranges.page(request.id, page, &mut found),
+            Answer::Page(request, Err(error)) => ranges.failed(request.id, error),
+        };
         for entry in found.drain(..) {
             emit(entry)?;
         }
+        taken?;
     }
     ensure!(ranges.done(), "S3 listing ended early");
+    while store.waits() && active.next().await.is_some() {}
     Ok(())
 }
 

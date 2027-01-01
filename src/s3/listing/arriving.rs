@@ -111,9 +111,9 @@ impl<'a> Rest<'a> {
         let mut attributes = tag.strip_prefix('<')?.strip_prefix(name)?;
         while !attributes.is_empty() {
             let (name, value) = attributes.strip_prefix(' ')?.split_once("=\"")?;
-            let plain = |byte: u8| byte.is_ascii_alphanumeric() || byte == b':';
+            let plain = |byte: u8| byte.is_ascii_alphabetic() || byte == b':';
             let (value, more) = value.split_once('"')?;
-            let known = !name.is_empty() && name.bytes().all(plain) && !value.contains('&');
+            let known = !name.is_empty() && name.bytes().all(plain) && !value.contains(['&', '<']);
             known.then_some(())?;
             attributes = more;
         }
@@ -327,6 +327,11 @@ impl Parser {
             Tag::Start(name @ "EncodingType") => {
                 listed.encoded = rest.text(name)?.eq("url").then_some(true)?;
             }
+            Tag::Start(
+                name @ ("Name" | "Prefix" | "Delimiter" | "StartAfter" | "ContinuationToken"),
+            ) => {
+                rest.text(name)?;
+            }
             // The SDK refuses what is not a number there.
             Tag::Start(name @ ("MaxKeys" | "KeyCount")) => {
                 rest.text(name)?.parse::<i32>().ok()?;
@@ -415,6 +420,7 @@ impl Arriving {
     fn tell(&self) {
         let listed = &self.parser.listed;
         let enough = listed.entries.len() >= ENOUGH && listed.truncated == Some(true);
+        let enough = enough && listed.prefixes.is_empty();
         if !enough || self.parser.ended || !listed.certain() {
             return;
         }

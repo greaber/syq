@@ -456,6 +456,28 @@ fn a_marker_that_comes_late_counts_even_if_the_listing_fails_then() {
     }
 }
 
+/// Also if nothing can be listed any more once the order has turned out wrong.
+#[test]
+fn a_marker_that_comes_late_counts_even_if_the_listing_cannot_start_over() {
+    let store = late(&["d/a", "d/p/f", "d/p/", "d/z"], 2);
+    let first = store.state.held.lock().unwrap().clone().unwrap();
+    store.hold_all(move |state, request, from| {
+        if request == "LIST d/*" && from.is_none() {
+            let again = state.starts.load(Ordering::Relaxed) > 0;
+            state.unlisted.store(again, Ordering::Relaxed);
+        }
+        first(state, request, from)
+    });
+    let output = store.run(&["--from", "s3://bucket", "d", "--as", "out"]);
+    let text = output_text(&output);
+    assert!(
+        !output.status.success() && text.contains("AccessDenied"),
+        "{text}"
+    );
+    let found = std::fs::metadata(store.path("out/p")).unwrap();
+    assert_eq!(found.mode() & 0o777, 0o700, "{text}");
+}
+
 /// Where a store lists in another order than bytes, a marker could come after
 /// what is in its directory. Then the copy waits for the whole listing.
 #[test]
@@ -554,21 +576,10 @@ fn a_request_limit_holds_for_a_listing_in_ranges_beside_copies() {
     let store = listed(&keys, 0);
     store.state.slow.store(10, Ordering::Relaxed);
     // All pages but the first take long, until some of that one is copied.
-    // The listing ends without the answers that it no longer needs. The server can still
-    // count those, so this looks at the most while no later page is answered.
-    let most = Arc::new(AtomicUsize::new(0));
-    let until_then = most.clone();
-    store.hold_all(move |state, request, from| {
-        if request != "LIST d/*" || from.is_none() {
-            return true;
-        }
-        let now = state.most.load(Ordering::Relaxed);
+    store.hold_all(|state, request, from| {
         let log = state.log.lock().unwrap();
         let reads = log.iter().filter(|entry| entry.starts_with("GET")).count();
-        if reads < 8 {
-            until_then.fetch_max(now, Ordering::Relaxed);
-        }
-        reads >= 8
+        request != "LIST d/*" || from.is_none() || reads >= 8
     });
     // The first few of each directory.
     let some = "--where=src.path glob '**/0[0-7]'";
@@ -578,8 +589,7 @@ fn a_request_limit_holds_for_a_listing_in_ranges_beside_copies() {
     let log = store.log();
     let lists = log.iter().filter(|entry| *entry == "LIST d/*").count();
     assert!(lists > 4, "not in ranges: {lists}");
-    assert!(most.load(Ordering::Relaxed) <= 4);
-    assert!(store.state.most.load(Ordering::Relaxed) >= 4);
+    assert_eq!(store.state.most.load(Ordering::Relaxed), 4);
 }
 
 /// A copy that knows its directories from an earlier one begins before it has

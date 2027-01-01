@@ -163,7 +163,10 @@ async fn leaves_to_the_sdk_what_it_does_not_know() {
         page("", &OBJECT.replace("2018-07-09", "2018-02-29"), LAST),
         page("", OBJECT, LAST).replace("<ListBucketResult ", "<ListBucketResult broken "),
         page("", OBJECT, LAST).replace("<ListBucketResult ", "<ListBucketResult a=\"&b;\" "),
+        page("", OBJECT, LAST).replace("<ListBucketResult ", "<ListBucketResult 1=\"b\" "),
+        page("", OBJECT, LAST).replace("<ListBucketResult ", "<ListBucketResult a=\"<\" "),
         page("<MaxKeys>many</MaxKeys>", OBJECT, LAST),
+        page(&format!("<Prefix>{OBJECT}</Prefix>"), "", LAST),
         page("", &OBJECT.replace("<Size>", "<RestoreStatus><IsRestoreInProgress>so</IsRestoreInProgress></RestoreStatus><Size>"), LAST),
         String::new(),
     ];

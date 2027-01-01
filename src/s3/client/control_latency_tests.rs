@@ -15,15 +15,10 @@ impl HttpConnector for Responses {
         let head = request.method() == "HEAD";
         HttpConnectorFuture::new(async move {
             let (status, delay, body) = if uri.contains("list-type=") {
-                let value = |name| uri.split(['?', '&']).find_map(|s| s.strip_prefix(name));
-                let page = match (value("continuation-token=page"), value("start-after=")) {
-                    (Some(page), _) => page.parse().unwrap(),
-                    (_, Some(after)) => {
-                        let after = after.replace("%2F", "/");
-                        (0..8).filter(|key| format!("data/{key}") <= after).count()
-                    }
-                    _ => 0,
-                };
+                let page = uri
+                    .split(['?', '&'])
+                    .find_map(|s| s.strip_prefix("continuation-token=page"))
+                    .map_or(0, |s| s.parse::<usize>().unwrap());
                 let next = if page < 7 {
                     format!("<IsTruncated>true</IsTruncated><NextContinuationToken>page{}</NextContinuationToken>", page+1)
                 } else {
@@ -115,6 +110,7 @@ async fn latency_uses_individual_control_responses_and_ignores_errors_and_data()
             .len(),
         8
     );
+    // Pages that follow each other.
     assert_eq!(start.elapsed(), Duration::from_millis(120));
     assert_eq!(control.fastest(), 15_000_000);
     for status in [301, 429, 503] {

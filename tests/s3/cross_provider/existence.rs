@@ -198,12 +198,6 @@ fn run(
     prepare(&mut holder.faults.lock().unwrap());
     let mut command = syq(temp.path());
     configure(&mut command, &source, &destination);
-    // What happens after the last page would come too early for a listing in ranges. An
-    // unknown service is not listed like that.
-    if holder.faults.lock().unwrap().after_listing.is_some() {
-        let unknown = format!("{}=s3.example.com", holder.address);
-        command.env("SYQ_TEST_S3_KNOWN_AS", unknown);
-    }
     let documented = match plan {
         Plan::Undocumented => "0",
         Plan::StreamedToUndocumented => &*source.address,

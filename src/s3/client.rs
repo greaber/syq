@@ -2082,6 +2082,10 @@ pub(super) async fn list_limited(
         fn divides(&self) -> bool {
             self.inner.divides()
         }
+        fn waits(&self) -> bool {
+            // The user limits the requests.
+            self.beside_copies.is_some()
+        }
         fn order(&self) -> Option<engine::Order> {
             self.order.filter(|_| self.ordered.load(Relaxed))
         }
@@ -2103,7 +2107,7 @@ pub(super) async fn list_limited(
             begun: oneshot::Sender<Vec<engine::Entry>>,
         ) -> Result<Page> {
             // Copies can begin with these, so the markers have to come first.
-            let begun = Some(begun).filter(|_| self.order == Some(engine::Order::Bytes));
+            let begun = Some(begun).filter(|_| self.order.is_some_and(engine::Order::is_settled));
             self.ask(prefix, false, token, start_after, begun).await
         }
     }
@@ -2145,14 +2149,15 @@ pub(super) async fn list_limited(
                 };
                 // Only a page that others follow tells this.
                 self.goes_on.store(true, Relaxed);
-                // Copies can begin now, so the rest of this page counts with them.
-                let _slot = match self.beside_copies.filter(|_| alone) {
-                    Some(requests) => Some(requests.acquire().await),
-                    None => None,
+                // Copies can begin now, so the rest of this page counts with them. The
+                // listing may have ended.
+                let Some(requests) = self.beside_copies.filter(|_| alone) else {
+                    let _ = begun.send(entries);
+                    return page.await;
                 };
-                // The listing may have ended.
+                let slot = requests.acquire().await;
                 let _ = begun.send(entries);
-                page.await
+                slot.run(page).await
             };
             let page = async {
                 match began {

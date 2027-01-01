@@ -123,7 +123,7 @@ impl Service {
             rank,
             order: match rank("é") == rank("e\u{301}") {
                 true => Order::Composed,
-                false => Order::Bytes,
+                false => Order::Documented,
             },
             keys: RefCell::new(keys),
             mistake: None,
@@ -431,8 +431,8 @@ async fn lists_every_key_once_or_fails_in_any_order() {
         for kind in KINDS {
             for seed in 0..10 {
                 let mut service = Service::new(names(kind, 12_000), rank);
-                // R2 has had another order, so it is not to be relied on.
-                service.order = Order::Composed;
+                // What is not documented is not to be relied on.
+                service.order = [Order::Composed, Order::Bytes][seed as usize % 2];
                 service.uneven = true;
                 service.random = RefCell::new(Random(seed));
                 match list(&service, "p/", 8).await {
@@ -612,6 +612,9 @@ async fn keys_that_stay_are_listed_once_whatever_comes_together() {
         let order: Rank = [bytes, composed][random.below(2)];
         let mut service = Service::new(stay.iter().chain(&go).cloned(), order);
         service.many = many;
+        if service.order == Order::Documented && random.below(3) == 0 {
+            service.order = Order::Bytes;
+        }
         service.changes = RefCell::new((go, come));
         service.uneven = random.below(4) > 0;
         service.begins = random.below(3) > 0;
@@ -623,11 +626,11 @@ async fn keys_that_stay_are_listed_once_whatever_comes_together() {
         let listed = list(&service, prefix, 2 + random.below(31)).await;
         let mut listed = match listed {
             Ok(listed) => listed,
-            // Where a range begins, all keys by which to know it can go at once. In byte
-            // order, they are not needed.
+            // Where a range begins, all keys by which to know it can go at once. Where the
+            // order is documented, they are not needed.
             Err(error) => {
                 assert!(changing > 0 && error.is::<Unordered>(), "{seed}: {error:#}");
-                assert_eq!(service.order, Order::Composed, "{seed}");
+                assert_ne!(service.order, Order::Documented, "{seed}");
                 continue;
             }
         };

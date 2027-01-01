@@ -60,26 +60,24 @@ pub(super) fn lists_in_byte_order(endpoint: Option<&str>, bucket: &str) -> bool 
 /// in ranges ([`engine::Store::order`]). AWS documents it. I have seen the others
 /// keep to it, and start after any string, with thousands of names of all kinds.
 pub(super) fn order(endpoint: Option<&str>, bucket: &str) -> Option<Order> {
-    if aws_bucket(endpoint, bucket) {
-        return Some(Order::Bytes);
+    if lists_in_byte_order(endpoint, bucket) {
+        return Some(Order::Documented);
     }
-    let host = super::endpoint_host(endpoint?)?;
+    let host = super::endpoint_host(endpoint?).filter(|_| general_purpose_bucket(bucket))?;
     let of = |name: &str| {
         let sub = host.strip_suffix(name);
         sub.is_some_and(|sub| sub.is_empty() || sub.ends_with('.'))
     };
+    if of("r2.cloudflarestorage.com") {
+        return Some(Order::Composed);
+    }
     let bytes = [
         "googleapis.com",
         "tigris.dev",
         "t3.storage.dev",
         "backblazeb2.com",
     ];
-    // Unless a test says what service it stands for.
-    let test = cfg!(debug_assertions) && ["127.0.0.1", "localhost", "[::1]"].contains(&&*host);
-    if bytes.into_iter().any(of) || (test && general_purpose_bucket(bucket)) {
-        return Some(Order::Bytes);
-    }
-    of("r2.cloudflarestorage.com").then_some(Order::Composed)
+    (bytes.into_iter().any(of) || test_is_ordered(endpoint?)).then_some(Order::Bytes)
 }
 
 /// Whether `bucket` is a general purpose bucket of AWS. `None` is the AWS endpoint
@@ -98,6 +96,17 @@ fn test_divides_at(endpoint: &str) -> bool {
         return loopback(endpoint);
     }
     test_divides() && loopback(endpoint)
+}
+
+/// Whether a debug build takes the test server at `endpoint` to be a service whose
+/// order of keys is known.
+fn test_is_ordered(endpoint: &str) -> bool {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("SYQ_TEST_S3_ORDERED_LISTINGS").is_some_and(|v| v == "1") {
+        return loopback(endpoint) && std::env::var_os("SYQ_TEST_S3_KNOWN_AS").is_none();
+    }
+    let _ = endpoint;
+    false
 }
 
 /// The test servers are not AWS. Debug builds let them divide listings: they

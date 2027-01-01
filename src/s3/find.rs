@@ -115,9 +115,10 @@ pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Resul
             }
             let finder = Finder {
                 store: &store,
-                // What is printed cannot be taken back, so the order has to be certain.
+                // What is printed cannot be taken back, so the order has to be certain. And
+                // a limit asks for the first that are listed.
                 order: listing::order(storage.endpoint.as_deref(), &storage.bucket)
-                    .filter(|order| *order == engine::Order::Bytes),
+                    .filter(|order| order.is_settled() && options.limit.is_none()),
                 matches: RefCell::new(Matches::new(options, true)),
                 found: Cell::new(false),
                 policy,

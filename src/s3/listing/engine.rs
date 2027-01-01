@@ -108,10 +108,13 @@ impl Page {
 /// An order in which a service lists keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::s3) enum Order {
-    /// That of their bytes.
+    /// That of their bytes, as the service documents.
+    Documented,
+    /// The same, as far as tests have shown. So a listing has to show that it keeps to
+    /// it, as far as it can.
     Bytes,
-    /// That of their bytes once accents are composed. Cloudflare R2 lists like this, but
-    /// has had another order, so a listing has to show that it keeps to this.
+    /// Also as tests have shown, that of their bytes once accents are composed.
+    /// Cloudflare R2 lists like this, but has had another order.
     Composed,
 }
 
@@ -119,7 +122,7 @@ impl Order {
     /// Whether `key` comes after `other`.
     fn follows(self, key: &str, other: &str) -> bool {
         match self {
-            Self::Bytes => key > other,
+            Self::Documented | Self::Bytes => key > other,
             Self::Composed => composed(key) > composed(other),
         }
     }
@@ -128,6 +131,11 @@ impl Order {
         let mut keys = entries.iter().map(|entry| entry.key.as_str());
         keys.try_fold(start, |last, key| self.follows(key, last).then_some(key))
             .is_some()
+    }
+    /// Whether what has been listed can be used before a page is whole, or where it
+    /// cannot be taken back.
+    pub fn is_settled(self) -> bool {
+        self != Self::Composed
     }
 }
 
@@ -152,6 +160,12 @@ pub(in crate::s3) trait Store {
     /// slot, other stores list each directory by itself (`split`), which does
     /// not depend on the order; with one, they list one page after another.
     fn divides(&self) -> bool {
+        false
+    }
+
+    /// Whether requests whose answers are not needed any more have to end, as others
+    /// count with them.
+    fn waits(&self) -> bool {
         false
     }
 
