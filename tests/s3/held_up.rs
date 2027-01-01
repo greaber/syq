@@ -592,6 +592,17 @@ fn a_slow_line_is_no_stall() {
     assert_eq!((said, stalled_ms), (vec![], 0));
 }
 
+/// Syq itself sends it slowly.
+#[test]
+fn a_limited_rate_is_no_stall() {
+    let (said, stalled_ms) = stalls("held-up-slow-line", |temp, command| {
+        std::fs::write(temp.join("file"), vec![0; 400 << 10]).unwrap();
+        command.args(["--resource-limits", "bandwidth=32K"]);
+        command.args(["file", "--to", "s3://bucket", "--as", "file"]);
+    });
+    assert_eq!((said, stalled_ms), (vec![], 0));
+}
+
 /// The others go on meanwhile.
 #[test]
 fn one_slow_answer_among_many_is_no_stall() {

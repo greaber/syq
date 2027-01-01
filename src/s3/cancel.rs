@@ -163,7 +163,7 @@ impl Cancellation {
         let again = super::stall::any_failed()
             && (super::tuning::is_sent_again() || sdk_sends_again(&request));
         let again = again.then(super::stall::again);
-        let in_flight = super::stall::in_flight(&mut request, super::tuning::this_try());
+        let in_flight = super::stall::in_flight(&mut request, super::tuning::tries());
         let request = send(request);
         let under_way = self.state.lock().unwrap().cancelled.is_none();
         let mut stop: Stop = Box::pin(self.clone().stopped(grace(under_way)));
@@ -326,6 +326,7 @@ impl http_body::Body for ResponseBody {
         {
             self.stop = None;
             self.armed = false;
+            self._in_flight = None;
             return Poll::Ready(Some(Err(interrupted().into())));
         }
         match Pin::new(&mut self.body).poll_frame(cx) {
@@ -345,7 +346,7 @@ impl http_body::Body for ResponseBody {
             Poll::Ready(Some(Err(error))) => {
                 self.armed = false;
                 let failure = super::stall::Failure::new(None, error.as_ref());
-                self._again = None;
+                (self._again, self._in_flight) = (None, None);
                 super::stall::failed(failure);
                 super::diagnostics::no_data(failure);
                 Poll::Ready(Some(Err(error)))
@@ -368,6 +369,7 @@ impl http_body::Body for ResponseBody {
                     };
                     if deadline.as_mut().poll(cx).is_ready() {
                         this.armed = false;
+                        this._in_flight = None;
                         super::client::body_stalled();
                         return Poll::Ready(Some(Err(stalled(limit).into())));
                     }

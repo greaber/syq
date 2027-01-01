@@ -613,23 +613,26 @@ fn only_contents_of_objects_and_parts_are_uploads() {
         assert!(!is_upload(&request("PUT", query, &[])), "{query}");
     }
     assert!(!is_upload(&request("POST", "?uploadId=a", &[])));
+    // What the user stores with an object can have any name.
+    let named = [("x-amz-meta-copy-source", "other")];
+    assert!(is_upload(&request("PUT", "", &named)));
 }
 
 /// Uploads on connections of their own. The service confirms everything at once.
 #[cfg(target_os = "linux")]
 mod uploads {
     use super::*;
-    use crate::s3::{client::Socket, tuning::two_tries};
+    use crate::s3::{cancel::Cancellation, client::Socket};
     use std::{io::Write, net::TcpStream};
 
     struct Sent {
         in_flight: InFlight,
         ends: [TcpStream; 2],
     }
-    fn send(which: Option<Try>) -> Sent {
+    fn send(tries: Option<&Tries>) -> Sent {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let one = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let in_flight = in_flight(&mut request("PUT", "", &[]), which).unwrap();
+        let in_flight = in_flight(&mut request("PUT", "", &[]), tries.cloned()).unwrap();
         let sent = Sent {
             in_flight,
             ends: [one, listener.accept().unwrap().0],
@@ -638,8 +641,8 @@ mod uploads {
         sent.upload().goes_by(Line::Known(socket), false);
         sent
     }
-    fn whole(which: Option<Try>) -> Sent {
-        let sent = send(which);
+    fn whole(tries: Option<&Tries>) -> Sent {
+        let sent = send(tries);
         sent.upload().is_whole();
         sent
     }
@@ -660,11 +663,11 @@ mod uploads {
     #[tokio::test(start_paused = true)]
     async fn that_only_wait_for_their_answers_are_a_stall() {
         let said = Said::listen();
-        let [first, second] = two_tries();
-        let (one, other) = (whole(Some(first)), whole(None));
+        let tries = Tries::default();
+        let (one, other) = (whole(Some(&tries)), whole(None));
         said.until(5).await;
         // What a second try sends changes nothing for the first one.
-        let second = send(Some(second));
+        let second = send(Some(&tries));
         said.until(8).await;
         second.upload().is_whole();
         said.until(24).await;
@@ -737,21 +740,63 @@ mod uploads {
         drop(waiting);
     }
 
-    /// A connection that syq has given up can keep what it still has to send.
+    /// The first try got stuck, and its connection keeps what it still has to send.
     #[tokio::test(start_paused = true)]
-    async fn wait_whatever_became_of_others() {
+    async fn wait_once_one_of_their_tries_does() {
         let said = Said::listen();
-        let [first, second] = two_tries();
-        let takes_over = first.clone();
-        let (mut first, second) = (whole(Some(first)), whole(Some(second)));
+        let tries = Tries::default();
+        let mut first = send(Some(&tries));
         first.is_stuck();
+        said.until(5).await;
+        let second = whole(Some(&tries));
+        said.until(10).await;
+        // That the connection has taken the rest as well changes nothing.
+        first.upload().is_whole();
         said.until(20).await;
-        assert_eq!(said.all(), []);
-        // The second one stands for the upload now.
-        takes_over.is_over();
-        said.until(40).await;
-        assert!(said.once().1.contains(" all data of 1 upload was "));
+        let (at, message) = said.once();
+        assert!((15..=17).contains(&at), "{at}");
+        assert!(message.contains(" all data of 1 upload was "), "{message}");
+        assert!((13..=15).contains(&stalled().as_secs()), "{:?}", stalled());
         drop((first, second));
+    }
+
+    /// The second one goes on waiting for the same.
+    #[tokio::test(start_paused = true)]
+    async fn wait_since_the_first_try_did() {
+        let said = Said::listen();
+        let tries = Tries::default();
+        let first = whole(Some(&tries));
+        said.until(6).await;
+        let second = whole(Some(&tries));
+        said.until(8).await;
+        drop(first);
+        said.until(15).await;
+        let (at, _) = said.once();
+        assert!((10..=12).contains(&at), "{at}");
+        assert!((13..=15).contains(&stalled().as_secs()), "{:?}", stalled());
+        drop(second);
+    }
+
+    /// Whatever keeps the rest of it.
+    #[tokio::test(start_paused = true)]
+    async fn are_not_hidden_by_an_answer_that_has_ended() {
+        for reply in [Reply::Breaks, Reply::Silent, Reply::Works(100)] {
+            let cancellation = Arc::<Cancellation>::default();
+            let service = Service {
+                start: Instant::now(),
+                script: Arc::new(move |_, _| reply),
+            };
+            let client = throttling_tests::cancellable(service, cancellation.clone());
+            let get = client.get_object().bucket("bucket").key("key");
+            let mut answer = get.send().await.unwrap();
+            assert_eq!(OTHERS.load(Relaxed), 1);
+            if let Reply::Works(_) = reply {
+                cancellation.cancel();
+            }
+            while let Some(Ok(_)) = answer.body.next().await {}
+            assert_eq!(OTHERS.load(Relaxed), 0, "{reply:?}");
+            drop(answer);
+        }
     }
 }
 

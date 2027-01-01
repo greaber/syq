@@ -332,9 +332,11 @@ impl Body for Uploading {
             let left = self.upload.0.load(Relaxed);
             let left = left.saturating_sub(data.len() as u64);
             self.upload.0.store(left, Relaxed);
-            if let Some(upload) = self.in_flight.as_ref().filter(|_| left == 0) {
-                upload.is_whole();
-            }
+        }
+        // The last piece can say so itself if nobody knows the length.
+        let all = self.upload.0.load(Relaxed) == 0 || frame.is_none() || self.body.is_end_stream();
+        if let Some(upload) = self.in_flight.as_ref().filter(|_| all) {
+            upload.is_whole();
         }
         Poll::Ready(frame)
     }
@@ -373,14 +375,18 @@ fn ask(
     let Waited(held) = request.extensions().get().cloned().unwrap_or_default();
     let listing = continuations::interested() && on_spare(&request);
     let (parts, body) = request.into_parts();
-    // A body whose rate is limited does not know its length. The connection takes a small
-    // one at once, before there can be an answer.
-    let length = super::path::content_length(&parts.headers).filter(|length| *length > CHUNK);
+    // A body whose rate is limited does not know its length.
+    let length = super::path::content_length(&parts.headers);
+    // The answer to a small one cannot come much too early.
+    let is_long = length.is_some_and(|length| length > CHUNK);
     let in_flight = parts.extensions.get::<UploadInFlight>().cloned();
+    // The connection takes a small one that is in memory at once. Others can come in pieces.
+    let at_once = !is_long && (body.bytes().is_some() || body.is_end_stream());
     if let Some(upload) = &in_flight {
-        upload.goes_by(Line::Captured(connection.clone()), length.is_none());
+        upload.goes_by(Line::Captured(connection.clone()), at_once);
     }
-    let upload = length.map(|length| Arc::new(Upload(length.into(), false.into())));
+    let upload = (is_long || in_flight.is_some() && !at_once)
+        .then(|| Arc::new(Upload(length.unwrap_or(u64::MAX).into(), false.into())));
     let body = match upload.clone() {
         Some(upload) => SdkBody::from_body_1_x(Uploading {
             body,
@@ -419,7 +425,7 @@ fn ask(
             })
             .await
             .map_err(classify)?;
-        if let Some(Upload(left, refused)) = upload.as_deref() {
+        if let Some(Upload(left, refused)) = upload.as_deref().filter(|_| is_long) {
             if response.status().is_success() && left.load(Relaxed) > 0 {
                 refused.store(true, Relaxed);
                 return Err(AcceptedEarly::error());

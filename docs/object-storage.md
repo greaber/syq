@@ -140,8 +140,8 @@ syq: no S3 request has succeeded for 10 s: 32 failed and are being tried again. 
 ```
 
 It also says so if the other end of the connection has confirmed all data of the
-uploads, and only the answers are missing. Then the service is slow, or a proxy
-on the way to it:
+uploads, and only the answers are missing. Then the service may be slow, or a
+proxy on the way to it, or the answers are late on their way back:
 
 ```text
 syq: no S3 request has succeeded for 10 s: all data of 1 upload was sent and confirmed, but there is no answer yet
