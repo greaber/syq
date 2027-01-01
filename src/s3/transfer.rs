@@ -3907,9 +3907,21 @@ impl Engine {
         let mut early = start;
         let mut start = None;
         let target: Arc<str> = destination_prefix.into();
+        // Keep the first measurements on ordinary connections. On a
+        // distant service an early switch to shared connections can
+        // make the next round much slower and end growth too soon.
+        let requests = self.source_requests();
+        let full = most.min(requests.capacity());
+        let mut warming = true;
         let lookups = selectors.map(|selector| {
             let (engine, base, matcher) = (self.clone(), base.clone(), matcher.clone());
-            let direct_names = checks.sharing();
+            let mut direct_names = checks.sharing();
+            if direct_names != 0 && warming {
+                warming = requests.room() < full;
+                if warming {
+                    direct_names = 0;
+                }
+            }
             let (destination, target) = (destination.cloned(), target.clone());
             let start = early.take();
             async move {
