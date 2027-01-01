@@ -22,13 +22,13 @@ pub(super) fn length(offset: u64, end: u64) -> u64 {
 pub(super) fn merge(subtrees: &[Subtree], size: u64) -> [u8; 32] {
     fn parent(subtrees: &[Subtree], end: u64, root: bool) -> [u8; 32] {
         if subtrees.len() == 1 {
-            debug_assert!(!root);
+            assert!(!root);
             return subtrees[0].hash;
         }
         // Split by bytes because a range can produce subtrees of several sizes.
         let boundary = subtrees[0].offset + left_subtree_len(end - subtrees[0].offset);
         let split = subtrees.partition_point(|subtree| subtree.offset < boundary);
-        debug_assert_eq!(subtrees[split].offset, boundary);
+        assert_eq!(subtrees[split].offset, boundary);
         let left = parent(&subtrees[..split], boundary, false);
         let right = parent(&subtrees[split..], end, false);
         if root {
@@ -81,7 +81,7 @@ impl Part {
                     self.hash = blake3::Hasher::new();
                     self.hash.set_input_offset(self.offset);
                 } else {
-                    debug_assert!(bytes.is_empty());
+                    assert!(bytes.is_empty());
                     break;
                 }
             }
@@ -89,7 +89,7 @@ impl Part {
     }
 
     pub(super) fn finish(self) -> Vec<Subtree> {
-        debug_assert_eq!(self.offset, self.end);
+        assert_eq!(self.offset, self.end);
         self.subtrees
     }
 }

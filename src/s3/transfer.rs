@@ -6482,7 +6482,7 @@ async fn request_payload(payload: Option<&Payload>, source: &Source) -> Result<P
 fn upload_body(payload: &Payload, offset: u64, length: u64, hash: Option<SentSum>) -> ByteStream {
     ByteStream::new(match payload {
         Payload::Held(held) => {
-            debug_assert_eq!((offset, length), (0, held.size()));
+            assert_eq!((offset, length), (0, held.size()));
             held.body()
         }
         Payload::File(opened) => super::file_body::body(opened, offset, length, hash),
@@ -6541,7 +6541,7 @@ async fn content_md5(
 ) -> Result<String> {
     let opened = match payload {
         Payload::Held(held) => {
-            debug_assert_eq!((offset, length), (0, held.size()));
+            assert_eq!((offset, length), (0, held.size()));
             let mut hash = Algorithm::Md5.hasher().unwrap();
             held.chunks().for_each(|chunk| hash.update(chunk));
             return Ok(hash.finish());

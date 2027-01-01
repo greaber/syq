@@ -1129,7 +1129,8 @@ impl Mapped {
     }
 
     fn join(&mut self, next: Mapped) {
-        debug_assert_eq!(self.dst_root, next.dst_root);
+        // Without the paths, since a report would hold them.
+        assert!(self.dst_root == next.dst_root, "one destination");
         self.directory_expression_sources
             .extend(next.directory_expression_sources);
         self.dirs.extend(next.dirs);

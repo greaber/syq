@@ -498,7 +498,7 @@ impl Walk {
     /// Request the next page and record what it decides. Returns whether
     /// another page is worth requesting.
     async fn page(&mut self, store: &impl Store) -> Result<bool> {
-        debug_assert!(store.divides(), "absence from a page needs byte order");
+        assert!(store.divides(), "absence from a page needs byte order");
         if self.decisions.withdrawn.load(Relaxed) {
             return Ok(false);
         }

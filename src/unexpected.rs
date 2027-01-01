@@ -245,6 +245,22 @@ pub(crate) fn surprise(
     crate::output::diagnostic!("syq: {kind}: {what}\n{}", asking(&why, &link));
 }
 
+/// Check what has to hold, where syq can go on without it: a released syq asks for a
+/// report once, and a development build fails. Where syq would copy the wrong thing,
+/// leave something out or delete too much, use `assert!`. That costs the copy, and
+/// asks for a report too.
+#[track_caller]
+pub(crate) fn check(holds: bool) {
+    if holds {
+        return;
+    }
+    if cfg!(debug_assertions) {
+        panic!("this has to hold");
+    }
+    let what = format_args!("syq found a mistake of its own, and went on.");
+    surprise("check-failed", &[], what, None);
+}
+
 /// Tell people about a crash, which is any panic: a failed assertion, an
 /// `unwrap` of nothing, an index out of bounds.
 pub(crate) fn report_crashes() {
