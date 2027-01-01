@@ -471,19 +471,21 @@ impl Patience {
             };
             // If this process was paused, that is one look, and the answer may be there.
             looks += 1;
+            let waited = LOOKS * looks;
             let there = part.whole.get().is_some() && confirmed == written;
-            let error = if there {
-                NoAnswer::After(self.answers.limit(self.length, self.doubled))
+            let (limit, error) = if there {
+                let limit = self.answers.limit(self.length, self.doubled);
+                (limit, NoAnswer::After(waited))
             } else {
-                NoAnswer::Stuck
+                (STUCK_TIMEOUT, NoAnswer::Stuck)
             };
             let gives_up = || socket.is_none_or(|socket| socket.give_up(received));
-            if LOOKS * looks >= error.limit() && gives_up() {
+            if waited >= limit && gives_up() {
                 break error;
             }
         };
-        if let NoAnswer::After(limit) = error {
-            self.answers.add(self.length, limit);
+        if let NoAnswer::After(waited) = error {
+            self.answers.add(self.length, waited);
         }
         // The pool must not give it to another request, whatever comes now.
         if let Some(connection) = connection.connection_metadata().as_ref() {
@@ -661,23 +663,18 @@ pub(in crate::s3) enum NoAnswer {
     /// Nothing of it moved for [`STUCK_TIMEOUT`].
     Stuck,
 }
-impl NoAnswer {
-    fn limit(self) -> Duration {
-        match self {
-            Self::After(limit) => limit,
-            Self::Stuck => STUCK_TIMEOUT,
-        }
-    }
-}
 impl std::fmt::Display for NoAnswer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let seconds = self.limit().as_secs();
         match self {
-            Self::After(_) => write!(
+            Self::After(waited) => write!(
                 f,
-                "all data was sent and confirmed, but there was no answer for {seconds} s"
+                "all data was sent and confirmed, but there was no answer for {} s",
+                waited.as_secs()
             ),
-            Self::Stuck => write!(f, "no data of the upload moved for {seconds} s"),
+            Self::Stuck => {
+                let seconds = STUCK_TIMEOUT.as_secs();
+                write!(f, "no data of the upload moved for {seconds} s")
+            }
         }
     }
 }

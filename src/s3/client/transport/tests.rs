@@ -345,6 +345,8 @@ async fn a_part_ends_once_nothing_moves_for_it() {
             (1000, silent, Some(1), 0, 30),
             (1000, silent, Some(1), 2, 120),
             (1000, silent, Some(20), 0, 80),
+            // It looks every 5 seconds.
+            (1000, silent, Some(299), 0, 1200),
             (1000, silent, None, 0, 1200),
             (4 << 20, Serves::Stuck, Some(1), 0, 300),
         ] {
