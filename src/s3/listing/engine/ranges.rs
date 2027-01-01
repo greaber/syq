@@ -27,7 +27,7 @@
 //! directory before the listing has passed its marker: a guess only goes on
 //! from directories around a key that is reported, and one from the name of a
 //! directory starts before that name, so that its range has the marker.
-use super::{check_keys, read, Begun, Entry, Keys, Order, Page, Piece, Store};
+use super::{check_keys, check_size, read, Begun, Entry, Keys, Order, Page, Piece, Store};
 use anyhow::{ensure, Result};
 use futures_util::{future::Either, stream::FuturesUnordered, StreamExt};
 use std::{
@@ -595,6 +595,7 @@ impl Ranges {
         );
         let first = self.ranges[at].brought.is_empty();
         self.ranges[at].told += objects.len();
+        check_size(self.ranges[at].told)?;
         if self.ranges[at].first.is_none() && !self.starts_with(at, &objects) {
             self.drop_guess(at);
             return Ok(());
@@ -1249,12 +1250,18 @@ pub(in crate::s3) struct Misfit {
 }
 impl Misfit {
     fn of(objects: &Piece, disorder: bool) -> anyhow::Error {
+        let mut misfit = Self {
+            disorder,
+            markers: Vec::new(),
+        };
+        misfit.add(objects);
+        anyhow::Error::new(misfit)
+    }
+    /// Note the markers among these, too.
+    fn add(&mut self, objects: &Piece) {
         let objects = objects.iter();
         let markers = objects.filter(|object| object.size == 0 && object.key.ends_with('/'));
-        anyhow::Error::new(Self {
-            disorder,
-            markers: markers.map(|object| object.entry()).collect(),
-        })
+        self.markers.extend(markers.map(|object| object.entry()));
     }
 }
 impl std::fmt::Display for Misfit {
@@ -1307,6 +1314,25 @@ impl<F: Future<Output = Result<Keys>>> Arriving<F> {
             (_, None) => unreachable!("the page is done"),
         }
     }
+    /// Wait for the rest of a page that does not fit, for its markers.
+    async fn misfit(mut self: Box<Self>, mut error: anyhow::Error) -> anyhow::Error {
+        while let Some(misfit) = error.downcast_mut::<Misfit>() {
+            self = match self.next().await {
+                Answer::Begun(begun, arriving) => {
+                    misfit.add(&begun.objects);
+                    arriving
+                }
+                Answer::Page(_, page) => {
+                    if let Ok(page) = page {
+                        misfit.add(&page.objects);
+                    }
+                    break;
+                }
+                Answer::Directories(..) => break,
+            };
+        }
+        error
+    }
 }
 
 /// List everything under `prefix` with up to `most` requests at a time.
@@ -1357,8 +1383,15 @@ pub(super) async fn enumerate(
             match answer {
                 Answer::Begun(begun, arriving) => {
                     let turn = (arriving.request.id, arriving.request.turn);
-                    active.push(Either::Right(arriving.next()));
-                    ranges.begun(turn, begun, &mut found)?;
+                    match ranges.begun(turn, begun, &mut found) {
+                        Err(error) if error.is::<Misfit>() => {
+                            return Err(arriving.misfit(error).await)
+                        }
+                        taken => {
+                            active.push(Either::Right(arriving.next()));
+                            taken?;
+                        }
+                    }
                 }
                 // A policy can refuse these, and nothing depends on them.
                 Answer::Directories(request, page) => ranges.named(request.id, page.ok()),

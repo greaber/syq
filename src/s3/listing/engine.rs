@@ -546,6 +546,12 @@ pub(in crate::s3) async fn read_after(
     check_page(page, prefix, delimiter, token)
 }
 
+/// Whether a page can have so many names.
+fn check_size(names: usize) -> Result<()> {
+    ensure!(names <= 1000, "S3 listing exceeded the requested page size");
+    Ok(())
+}
+
 /// The same for what is left of a page without a delimiter.
 fn check_keys(keys: Keys, prefix: &str, token: Option<&str>) -> Result<Keys> {
     let none = Page {
@@ -553,10 +559,7 @@ fn check_keys(keys: Keys, prefix: &str, token: Option<&str>) -> Result<Keys> {
         ..Page::default()
     };
     let next = check_page(none, prefix, false, token)?.next;
-    ensure!(
-        keys.objects.len() <= 1000,
-        "S3 listing exceeded the requested page size"
-    );
+    check_size(keys.told + keys.objects.len())?;
     ensure!(
         keys.objects.keys().all(|key| key.starts_with(prefix)),
         "S3 listing returned a key outside the requested prefix"
@@ -566,10 +569,7 @@ fn check_keys(keys: Keys, prefix: &str, token: Option<&str>) -> Result<Keys> {
 
 /// A page, if it can be the answer to such a request.
 fn check_page(page: Page, prefix: &str, delimiter: bool, token: Option<&str>) -> Result<Page> {
-    ensure!(
-        page.entries.len() + page.prefixes.len() <= 1000,
-        "S3 listing exceeded the requested page size"
-    );
+    check_size(page.entries.len() + page.prefixes.len())?;
     ensure!(
         page.next
             .as_deref()

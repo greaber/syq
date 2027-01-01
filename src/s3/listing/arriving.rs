@@ -8,7 +8,10 @@
 //!
 //! It gets the original body when that holds anything unexpected. Then the SDK
 //! decides what to make of it, or reports what is wrong with it.
-use super::{block::Block, engine::Begun};
+use super::{
+    block::{Block, Object},
+    engine::Begun,
+};
 use anyhow::{Context as _, Result};
 use aws_smithy_runtime_api::{
     box_error::BoxError,
@@ -283,15 +286,17 @@ fn time(text: &str) -> Option<(i64, u32)> {
 /// Add an object, whose element has begun, to `objects`.
 fn object(rest: &mut Rest, objects: &mut Block) -> Option<()> {
     let (mut key, mut size) = (None, None);
-    let (mut last_modified, mut etag, mut storage_class) = (None, "", "");
+    let (mut last_modified, mut etag, mut storage_class) = (None, None, None);
+    // Nothing is there twice.
+    let once = |text: &mut Option<_>, new| text.replace(new).is_none().then_some(());
     loop {
         match rest.next()?.1 {
             Tag::End("Contents") => break,
-            Tag::Start("Key") => key = Some(rest.text("Key")?),
+            Tag::Start("Key") => once(&mut key, rest.text("Key")?)?,
             Tag::Start("Size") => size = Some(rest.text("Size")?.parse().ok()?),
             Tag::Start("LastModified") => last_modified = Some(time(rest.text("LastModified")?)?),
-            Tag::Start("ETag") => etag = rest.text("ETag")?,
-            Tag::Start("StorageClass") => storage_class = rest.text("StorageClass")?,
+            Tag::Start("ETag") => once(&mut etag, rest.text("ETag")?)?,
+            Tag::Start("StorageClass") => once(&mut storage_class, rest.text("StorageClass")?)?,
             // This is only there if asked for.
             Tag::Start("RestoreStatus") => return None,
             Tag::Start(other) => rest.skip(other)?,
@@ -299,8 +304,14 @@ fn object(rest: &mut Rest, objects: &mut Block) -> Option<()> {
             Tag::Empty(_) | Tag::End(_) => return None,
         }
     }
-    let texts = [key?, etag, storage_class].map(|text| |to: &mut String| unescape(text, to));
-    objects.push(texts, size?, last_modified)
+    let object = Object {
+        key: key?,
+        size: size?,
+        last_modified,
+        etag,
+        storage_class,
+    };
+    objects.push(object, unescape)
 }
 
 /// A directory, whose element has begun.
@@ -402,6 +413,8 @@ struct Shared {
     listed: Option<Listed>,
     /// Told of the objects of the first response as they come.
     begun: Option<UnboundedSender<Begun>>,
+    /// Only if other pages follow.
+    only_more: bool,
 }
 
 /// Takes the place of the SDK in reading the response to ListObjectsV2.
@@ -409,9 +422,12 @@ struct Shared {
 pub(super) struct Reader(Arc<Mutex<Shared>>);
 
 impl Reader {
-    pub fn new(begun: Option<UnboundedSender<Begun>>) -> Self {
-        let listed = None;
-        Self(Arc::new(Mutex::new(Shared { listed, begun })))
+    pub fn new(begun: Option<UnboundedSender<Begun>>, only_more: bool) -> Self {
+        Self(Arc::new(Mutex::new(Shared {
+            listed: None,
+            begun,
+            only_more,
+        })))
     }
     /// What the response held, unless it was left to the SDK.
     pub fn listed(&self) -> Option<Listed> {
@@ -430,11 +446,8 @@ impl Intercept for Reader {
         _: &mut ConfigBag,
     ) -> Result<(), BoxError> {
         // The one before may have ended halfway. Then this one has all of the page.
-        let begun = {
-            let mut shared = self.0.lock().unwrap();
-            shared.listed = None;
-            shared.begun.take()
-        };
+        let mut shared = self.0.lock().unwrap();
+        shared.listed = None;
         let response = context.response_mut();
         if response.status().as_u16() == 200 && !response.headers().contains_key("content-encoding")
         {
@@ -446,7 +459,8 @@ impl Intercept for Reader {
                 document: Vec::with_capacity(length.min(LARGE)),
                 parser: Parser::default(),
                 shared: self.0.clone(),
-                begun,
+                begun: shared.begun.take(),
+                only_more: shared.only_more,
                 told: 0,
                 left: None,
             });
@@ -467,6 +481,7 @@ struct Arriving {
     parser: Parser,
     shared: Arc<Mutex<Shared>>,
     begun: Option<UnboundedSender<Begun>>,
+    only_more: bool,
     told: usize,
     /// What the SDK gets, once the body has ended.
     left: Option<Option<Bytes>>,
@@ -486,7 +501,8 @@ impl Arriving {
             return;
         };
         let enough = listed.objects.len() >= ENOUGH && listed.prefixes.is_empty();
-        if !enough || self.parser.ended || !listed.certain() {
+        let done = self.parser.ended || self.parser.unknown;
+        if !enough || done || !listed.certain() || (self.only_more && !more) {
             return;
         }
         let mut some = Listed {
@@ -502,7 +518,10 @@ impl Arriving {
                 // Nobody may be waiting any more.
                 let _ = begun.send(Begun { objects, more });
             }
-            Err(_) => listed.objects = some.objects,
+            Err(_) => {
+                listed.objects = some.objects;
+                self.begun = None;
+            }
         }
     }
     fn end(&mut self) -> Bytes {

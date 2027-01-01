@@ -1052,7 +1052,8 @@ impl<W: Write> Store for Paced<'_, '_, '_, W> {
         begun: UnboundedSender<engine::Begun>,
     ) -> Result<engine::Keys> {
         let store = self.state.finder.store;
-        let keys = store.keys(prefix, token, start_after, begun);
+        // What is printed cannot be taken back. So a listing of one page is checked whole.
+        let keys = store.pieces(prefix, token, start_after, (begun, true));
         self.pace(prefix, false, keys).await
     }
 }

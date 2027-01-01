@@ -14,12 +14,16 @@ struct Row {
     key: u32,
     etag: u32,
     class: u32,
-    /// [`NO_TIME`] if the service gave no time.
+    /// The nanoseconds of the time, or [`NO_TIME`], and what the service did not give:
+    /// [`NO_ETAG`] and [`NO_CLASS`].
     nanos: u32,
     seconds: i64,
     size: u64,
 }
-const NO_TIME: u32 = u32::MAX;
+const NO_CLASS: u32 = 1 << 31;
+const NO_ETAG: u32 = 1 << 30;
+/// Above every number of nanoseconds.
+const NO_TIME: u32 = NO_ETAG - 1;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(in crate::s3) struct Block {
@@ -66,42 +70,56 @@ impl Block {
     }
     pub fn get(&self, at: usize) -> Object<'_> {
         let row = &self.rows[at];
-        let some = |range: Range<u32>| {
+        let some = |range: Range<u32>, none| {
             let text = &self.text[range.start as usize..range.end as usize];
-            (!text.is_empty()).then_some(text)
+            (row.nanos & none == 0).then_some(text)
         };
+        let nanos = row.nanos & NO_TIME;
         Object {
             key: self.key(at),
             size: row.size,
-            last_modified: (row.nanos != NO_TIME).then_some((row.seconds, row.nanos)),
-            etag: some(row.key..row.etag),
-            storage_class: some(row.etag..row.class),
+            last_modified: (nanos != NO_TIME).then_some((row.seconds, nanos)),
+            etag: some(row.key..row.etag, NO_ETAG),
+            storage_class: some(row.etag..row.class, NO_CLASS),
         }
     }
     pub fn iter(&self) -> impl ExactSizeIterator<Item = Object<'_>> {
         (0..self.len()).map(|at| self.get(at))
     }
-    /// Add an object. Each of `texts` appends its key, ETag or storage class, or
-    /// fails. Then the block is of no use any more.
+    /// Add `object`, of whose texts `append` appends what they stand for, or fails. Then
+    /// nothing is added.
     pub fn push(
         &mut self,
-        texts: [impl FnOnce(&mut String) -> Option<()>; 3],
-        size: u64,
-        last_modified: Option<(i64, u32)>,
+        object: Object<'_>,
+        append: impl Fn(&str, &mut String) -> Option<()>,
     ) -> Option<()> {
-        let mut ends = [0; 3];
-        for (text, end) in texts.into_iter().zip(&mut ends) {
-            text(&mut self.text)?;
-            *end = u32::try_from(self.text.len()).ok()?;
-        }
-        let (seconds, nanos) = last_modified.unwrap_or((0, NO_TIME));
+        let start = self.text.len();
+        let mut end = |text: Option<&str>| {
+            append(text.unwrap_or_default(), &mut self.text)?;
+            u32::try_from(self.text.len()).ok()
+        };
+        let mut ends = || {
+            Some((
+                end(Some(object.key))?,
+                end(object.etag)?,
+                end(object.storage_class)?,
+            ))
+        };
+        let Some((key, etag, class)) = ends() else {
+            self.text.truncate(start);
+            return None;
+        };
+        let (seconds, nanos) = object.last_modified.unwrap_or((0, NO_TIME));
+        let without = |none: bool, flag| if none { flag } else { 0 };
         self.rows.push(Row {
-            key: ends[0],
-            etag: ends[1],
-            class: ends[2],
-            nanos,
+            key,
+            etag,
+            class,
+            nanos: nanos
+                | without(object.etag.is_none(), NO_ETAG)
+                | without(object.storage_class.is_none(), NO_CLASS),
             seconds,
-            size,
+            size: object.size,
         });
         Some(())
     }
@@ -138,17 +156,18 @@ impl FromIterator<Entry> for Block {
     fn from_iter<T: IntoIterator<Item = Entry>>(entries: T) -> Self {
         let mut block = Self::default();
         for entry in entries {
-            let append = |text: Option<&str>| {
-                let text = text.unwrap_or_default().to_owned();
-                move |to: &mut String| {
-                    to.push_str(&text);
-                    Some(())
-                }
+            let object = Object {
+                key: &entry.key,
+                size: entry.size,
+                last_modified: entry.last_modified,
+                etag: entry.etag.as_deref(),
+                storage_class: entry.storage_class.as_ref().map(|class| class.as_str()),
             };
-            let class = entry.storage_class.as_ref().map(|class| class.as_str());
-            let texts = [Some(&*entry.key), entry.etag.as_deref(), class].map(append);
-            // A page has far less than 4 GB of text.
-            let _ = block.push(texts, entry.size, entry.last_modified);
+            let added = block.push(object, |text, to| {
+                to.push_str(text);
+                Some(())
+            });
+            added.expect("a page has less than 4 GB of text");
         }
         block
     }
@@ -240,7 +259,9 @@ mod tests {
             entry("a/b%20c", Some("\"x\""), Some("STANDARD"), Some((-1, 5))),
             entry("", None, None, None),
             entry("é", None, Some("GLACIER"), Some((0, 0))),
-            entry("z", Some("\"y-2\""), None, None),
+            entry("z", Some("\"y-2\""), None, Some((1, 999_999_999))),
+            // Empty is not the same as none.
+            entry("zz", Some(""), Some(""), None),
         ];
         let block: Block = entries.iter().cloned().collect();
         let all: Vec<_> = block.iter().map(|object| object.entry()).collect();
@@ -256,6 +277,27 @@ mod tests {
             .collect();
         assert_eq!(all[0].key, "a/b c");
         assert_eq!((&all[0].etag, &all[1..]), (&entries[0].etag, &entries[1..]));
+    }
+
+    #[test]
+    fn an_object_is_added_whole_or_not_at_all() {
+        let mut block: Block = [entry("a", Some("1"), None, None)].into_iter().collect();
+        let before = block.clone();
+        let object = Object {
+            key: "b",
+            size: 1,
+            last_modified: None,
+            etag: Some("bad"),
+            storage_class: None,
+        };
+        let append = |text: &str, to: &mut String| {
+            to.push_str(text);
+            (text != "bad").then_some(())
+        };
+        assert_eq!((block.push(object, append), &block), (None, &before));
+        let etag = Some("2");
+        block.push(Object { etag, ..object }, append).unwrap();
+        assert_eq!((block.key(1), block.get(1).etag), ("b", etag));
     }
 
     #[test]

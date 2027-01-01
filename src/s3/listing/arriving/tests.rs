@@ -1,7 +1,7 @@
 //! The reader against the SDK's own, on responses in pieces of any size.
 use super::*;
 use crate::s3::listing::{
-    engine::{Keys, Page, Store},
+    engine::{self, Entry, Keys, Page, Store},
     read_by_sdk, S3,
 };
 use aws_smithy_runtime_api::{
@@ -45,14 +45,16 @@ impl Body for Pieces {
 }
 
 /// Answers every request with the next of these documents, in pieces of so many
-/// bytes. One that is not whole breaks off.
+/// bytes. One that is not whole breaks off, and [`REFUSED`] is refused for now.
 #[derive(Debug, Clone)]
 struct Answers(Arc<Mutex<VecDeque<(String, bool)>>>, usize);
+const REFUSED: &str = "<Error><Code>SlowDown</Code></Error>";
 impl HttpConnector for Answers {
     fn call(&self, _: HttpRequest) -> HttpConnectorFuture {
         let Some((document, whole)) = self.0.lock().unwrap().pop_front() else {
             return HttpConnectorFuture::ready(Err(ConnectorError::user("no more".into())));
         };
+        let status = if document == REFUSED { 503 } else { 200 };
         let pieces = document.as_bytes().chunks(self.1);
         let body = Pieces {
             pieces: pieces.map(Bytes::copy_from_slice).collect(),
@@ -62,7 +64,7 @@ impl HttpConnector for Answers {
         };
         let body = SdkBody::from_body_1_x(body);
         HttpConnectorFuture::ready(Ok(HttpResponse::new(
-            StatusCode::try_from(200).unwrap(),
+            StatusCode::try_from(status).unwrap(),
             body,
         )))
     }
@@ -78,11 +80,24 @@ fn store(documents: impl IntoIterator<Item = (String, bool)>, piece: usize) -> S
     }
 }
 
-/// What the SDK makes of a document.
+/// What the SDK makes of a document. Its fields of each object have to be in the block.
 async fn by_sdk(document: &str) -> Option<Listed> {
     let store = store([(document.to_owned(), true)], 1 << 20);
     let response = store.client.list_objects_v2().bucket("bucket");
-    let mut listed = read_by_sdk(&response.send().await.ok()?).ok()?;
+    let response = response.send().await.ok()?;
+    let mut listed = read_by_sdk(&response).ok()?;
+    for (object, sdk) in listed.objects.iter().zip(response.contents()) {
+        let time = sdk.last_modified().map(|t| (t.secs(), t.subsec_nanos()));
+        let class = sdk.storage_class().map(|class| class.as_str());
+        assert_eq!(
+            (Some(object.key), object.etag, object.storage_class),
+            (sdk.key(), sdk.e_tag(), class)
+        );
+        assert_eq!(
+            (Some(object.size as i64), object.last_modified),
+            (sdk.size(), time)
+        );
+    }
     listed.decode().ok()?;
     Some(listed)
 }
@@ -130,6 +145,7 @@ async fn reads_what_the_sdk_reads() {
         page("", "<Contents><Key>k</Key><Size>1</Size><LastModified>1999-12-31T23:59:59Z</LastModified></Contents><Contents><Key>l</Key><Size>1</Size><LastModified>2024-02-29T00:00:00.123456789Z</LastModified></Contents>", LAST),
         page("<IsTruncated>true</IsTruncated><NextContinuationToken></NextContinuationToken>", OBJECT, ""),
         page("", &OBJECT.replace("STANDARD", "A&amp;B"), LAST),
+        page("", "<Contents><Key>k</Key><Size>1</Size><ETag></ETag><StorageClass></StorageClass></Contents>", LAST),
         page("", OBJECT, LAST).replace("<ListBucketResult ", "<ListBucketResult xmlns:x=\"b\" "),
         page("", OBJECT, LAST) + "\n",
         page("", OBJECT, LAST).replace("\"?>", "\" standalone=\"yes\"?>"),
@@ -154,6 +170,9 @@ async fn leaves_to_the_sdk_what_it_does_not_know() {
         page("", "<Contents><Key>k</Key></Contents>", LAST),
         page("", "<Contents><Size>1</Size></Contents>", LAST),
         page("", "<Contents><Key/><Size>1</Size></Contents>", LAST),
+        page("", "<Contents><Key>k&nbsp;</Key><Key>k</Key><Size>1</Size></Contents>", LAST),
+        page("", &OBJECT.replace("<Size>", "<ETag>1</ETag><Size>"), LAST),
+        page("", &OBJECT.replace("<Size>", "<StorageClass>1</StorageClass><Size>"), LAST),
         page("", "<Contents><Key>k</Key><Size>1</Size><LastModified>2018-07-09T20:39:21+02:00</LastModified></Contents>", LAST),
         page("", "<Contents><Key>k</Key><Size>1</Size><LastModified>yesterday</LastModified></Contents>", LAST),
         page("<IsTruncated>maybe</IsTruncated>", OBJECT, ""),
@@ -217,6 +236,14 @@ fn many(count: usize) -> String {
     page(MORE, &(0..count).map(object).collect::<String>(), "")
 }
 
+/// The same page, if no other follows.
+fn last(document: &str) -> String {
+    let token = "<NextContinuationToken>1ueGcxLPRx1Tr/XYExHnhbYLgveDs2J/wm36Hy4vbOwM=</NextContinuationToken>";
+    assert!(document.contains(token));
+    let document = document.replace(token, "");
+    document.replace("<IsTruncated>true", "<IsTruncated>false")
+}
+
 /// What is told of a page before the rest of it, the time of the first of that, and the
 /// rest.
 async fn arriving(store: &S3) -> (Vec<Begun>, Duration, Result<Keys>) {
@@ -239,6 +266,12 @@ fn names<'a>(told: &'a [Begun], rest: &'a Keys) -> Vec<&'a str> {
     let told = told.iter().flat_map(|some| some.objects.keys());
     told.chain(rest.objects.keys()).collect()
 }
+fn entries(told: &[Begun], rest: &Keys) -> Vec<Entry> {
+    let told = told.iter().flat_map(|some| some.objects.iter());
+    told.chain(rest.objects.iter())
+        .map(|object| object.entry())
+        .collect()
+}
 
 /// From far away, the rest of a page takes much longer than its start.
 #[tokio::test(start_paused = true)]
@@ -246,11 +279,9 @@ async fn tells_what_a_page_has_as_it_comes() {
     for more in [true, false] {
         let mut document = many(1000);
         if !more {
-            let token = "<NextContinuationToken>1ueGcxLPRx1Tr/XYExHnhbYLgveDs2J/wm36Hy4vbOwM=</NextContinuationToken>";
-            document = document
-                .replace(token, "")
-                .replace("<IsTruncated>true", "<IsTruncated>false");
+            document = last(&document);
         }
+        let expected = by_sdk(&document).await.unwrap().objects;
         let started = tokio::time::Instant::now();
         let (told, first, rest) = arriving(&store([(document, true)], 8192)).await;
         let (rest, whole) = (rest.unwrap(), started.elapsed());
@@ -259,8 +290,26 @@ async fn tells_what_a_page_has_as_it_comes() {
             .iter()
             .all(|some| some.more == more && some.objects.len() >= ENOUGH));
         assert!(rest.told > 900 && rest.next.is_some() == more);
-        let all: Vec<_> = (0..1000).map(|i| format!("p/{i:04}")).collect();
-        assert_eq!(names(&told, &rest), all);
+        let expected: Vec<_> = expected.iter().map(|object| object.entry()).collect();
+        assert!(expected.len() == 1000 && entries(&told, &rest) == expected);
+    }
+}
+
+/// `syq find` cannot take back what it has printed of a page that turns out wrong.
+#[tokio::test]
+async fn an_only_page_can_come_whole() {
+    for more in [true, false] {
+        let document = many(1000);
+        let document = match more {
+            true => document,
+            false => last(&document),
+        };
+        let store = store([(document, true)], 8192);
+        let (begun, mut told) = unbounded_channel();
+        let page = store.pieces("p/", None, None, (begun, true)).await;
+        let page = page.unwrap();
+        assert_eq!((told.try_recv().is_ok(), page.told > 0), (more, more));
+        assert_eq!(page.told + page.objects.len(), 1000);
     }
 }
 
@@ -304,6 +353,15 @@ async fn a_page_that_breaks_off_is_read_anew() {
     assert!(told.iter().map(|some| some.objects.len()).sum::<usize>() > 300);
 }
 
+/// One that was refused at first is as good as any.
+#[tokio::test]
+async fn a_page_that_was_refused_at_first_is_told_as_it_comes() {
+    let store = store([(REFUSED.to_owned(), true), (many(1000), true)], 8192);
+    let (told, _, rest) = arriving(&store).await;
+    let rest = rest.unwrap();
+    assert!(told.len() > 20 && rest.told > 900 && rest.told + rest.objects.len() == 1000);
+}
+
 /// What the reader cannot read is left to the SDK with all that was told.
 #[tokio::test]
 async fn a_page_that_turns_out_unusual_is_whole() {
@@ -313,6 +371,44 @@ async fn a_page_that_turns_out_unusual_is_whole() {
     let (told, _, rest) = arriving(&store([(document, true)], 5000)).await;
     let rest = rest.unwrap();
     assert!(!told.is_empty() && rest.told == 0 && rest.objects.len() == 1000);
+}
+
+/// A page with more objects than were asked for is refused, in however many pieces it comes.
+#[tokio::test]
+async fn a_page_with_too_many_objects_is_refused() {
+    struct Ranged(S3);
+    impl Store for Ranged {
+        fn order(&self) -> Option<engine::Order> {
+            Some(engine::Order::Bytes)
+        }
+        async fn page(
+            &self,
+            prefix: &str,
+            delimiter: bool,
+            token: Option<&str>,
+            after: Option<&str>,
+        ) -> Result<Page> {
+            self.0.page(prefix, delimiter, token, after).await
+        }
+        async fn keys(
+            &self,
+            prefix: &str,
+            token: Option<&str>,
+            after: Option<&str>,
+            begun: UnboundedSender<Begun>,
+        ) -> Result<Keys> {
+            self.0.keys(prefix, token, after, begun).await
+        }
+    }
+    for (count, piece) in [(1000, 8192), (1001, 8192), (1001, 1 << 20), (5000, 8192)] {
+        let last = last(&many(count));
+        let store = Ranged(store([(last, true)], piece));
+        let listed = engine::enumerate_prefix(&store, "p/", 8, None, |_| Ok(())).await;
+        match listed {
+            Ok(_) => assert_eq!(count, 1000),
+            Err(error) => assert!(count > 1000 && error.to_string().contains("page size")),
+        }
+    }
 }
 
 /// As long as the rest arrives, the copy does not only wait for answers to its uploads. Nobody may

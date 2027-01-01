@@ -515,7 +515,8 @@ fn a_download_waits_for_a_listing_in_another_order() {
 }
 
 /// A service lists in another order what comes after a key, or refuses that. Then the
-/// listing starts over, or goes on without. Nothing is copied or counted twice.
+/// listing starts over, or goes on without. Nothing is copied or counted twice. Once the
+/// order has turned out wrong, what the copy did not have yet waits for all markers.
 #[test]
 fn a_listing_that_starts_over_copies_nothing_twice() {
     for backwards in [true, false] {
@@ -533,7 +534,19 @@ fn starts_over(backwards: bool) {
     let state = &store.state;
     state.backwards.store(backwards, Ordering::Relaxed);
     state.from_start_only.store(!backwards, Ordering::Relaxed);
-    let some = "--where=src.name = 'a' or src.path glob '**/e0?/79'";
+    // Some of it takes longer. What is listed meanwhile could be copied.
+    let (waits, early) = (std::sync::OnceLock::new(), Arc::new(AtomicBool::new(false)));
+    let copies = early.clone();
+    store.hold_all(move |state, request, _| {
+        if request != "LIST d/e2*" {
+            return true;
+        }
+        let log = state.log.lock().unwrap();
+        let copied = log.iter().any(|entry| entry.starts_with("GET d/e3"));
+        copies.fetch_or(copied, Ordering::Relaxed);
+        waits.get_or_init(std::time::Instant::now).elapsed() > Duration::from_millis(200)
+    });
+    let some = "--where=src.name = 'a' or src.path glob '**/e0?/79' or src.path glob '**/e3?/79'";
     let counts = store.cp(&["--from", "s3://bucket", "d", some, "--as", "out"]);
     // The user hears of it, once.
     let said = store.said.lock().unwrap().clone();
@@ -544,12 +557,15 @@ fn starts_over(backwards: bool) {
     let starts = store.state.starts.load(Ordering::Relaxed);
     assert!(whole > 1, "{log:?}");
     assert_eq!(starts > 1, backwards, "{starts} listings");
-    let copied: Vec<_> = (0..10).map(|d| format!("d/e{d:02}/79")).collect();
+    assert!(!early.load(Ordering::Relaxed), "{log:?}");
+    assert_eq!(log.iter().any(|entry| entry == "LIST d/e2*"), backwards);
+    let copied = (0..10).chain(30..40).map(|d| format!("d/e{d:02}/79"));
+    let copied: Vec<_> = copied.collect();
     let copied: Vec<_> = copied.iter().map(String::as_str).chain(["d/a"]).collect();
     assert_eq!(asked(&counts, "GET"), copied.len());
     store.holds("out", &copied);
     let said = store.said.lock().unwrap().clone();
-    assert!(said.contains("3,191"), "{said}");
+    assert!(said.contains("3,181"), "{said}");
 }
 
 /// Ranges rely on the order of the keys, so they are for services that are known to

@@ -338,7 +338,22 @@ impl Store for S3 {
         start_after: Option<&str>,
         begun: UnboundedSender<Begun>,
     ) -> Result<Keys> {
-        let shown = self.ask(prefix, false, token, start_after, 1000, Some(begun));
+        self.pieces(prefix, token, start_after, (begun, false))
+            .await
+    }
+}
+
+impl S3 {
+    /// [`Store::keys`], which can tell `begun` of objects only if other pages follow.
+    pub(super) async fn pieces(
+        &self,
+        prefix: &str,
+        token: Option<&str>,
+        start_after: Option<&str>,
+        (begun, only_more): (UnboundedSender<Begun>, bool),
+    ) -> Result<Keys> {
+        let reader = Reader::new(Some(begun), only_more);
+        let shown = self.ask(prefix, false, token, start_after, 1000, reader);
         let shown = shown.await?;
         Ok(Keys {
             objects: shown.objects.into(),
@@ -347,9 +362,7 @@ impl Store for S3 {
             complete: shown.complete,
         })
     }
-}
 
-impl S3 {
     /// The first [`FIRST_KEYS`] keys under `prefix`, if any, and whether more
     /// follow: the request [`first_keys_request`] names.
     pub(super) async fn first_keys(&self, prefix: &str) -> Result<Page> {
@@ -366,11 +379,12 @@ impl S3 {
         start_after: Option<&str>,
         max_keys: i32,
     ) -> Result<Page> {
-        let shown = self.ask(prefix, delimiter, token, start_after, max_keys, None);
+        let reader = Reader::new(None, false);
+        let shown = self.ask(prefix, delimiter, token, start_after, max_keys, reader);
         Ok(shown.await?.into())
     }
 
-    /// Ask for a page, and tell `begun` of its objects as they come.
+    /// Ask for a page with `reader`.
     async fn ask(
         &self,
         prefix: &str,
@@ -378,12 +392,11 @@ impl S3 {
         token: Option<&str>,
         start_after: Option<&str>,
         max_keys: i32,
-        begun: Option<UnboundedSender<Begun>>,
+        reader: Reader,
     ) -> Result<Shown> {
         // Tigris returns nothing for a delimiter listing that starts after a
         // key ending in '/'; syq never sends StartAfter with a delimiter.
         debug_assert!(!(delimiter && start_after.is_some()));
-        let reader = Reader::new(begun);
         let response = self
             .client
             .list_objects_v2()

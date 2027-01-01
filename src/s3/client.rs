@@ -1888,8 +1888,8 @@ pub(super) struct ListOptions<'a> {
     pub decided: bool,
     /// Whether not to list in ranges.
     pub without_ranges: bool,
-    /// Given each object as its page arrives, if more pages follow the first.
-    /// The listing then returns only the others.
+    /// Given objects as they arrive, if the first page does not come all at once or
+    /// others follow it. The listing then returns only the others.
     ///
     /// A directory's marker comes before anything in the directory. So this gets
     /// nothing from a directory bucket, which lists in any order. Once a page is out
@@ -2038,9 +2038,9 @@ pub(super) async fn list_limited(
         requests: Option<&'a std::sync::Arc<super::tuning::Budget>>,
         beside_copies: Option<&'a std::sync::Arc<super::tuning::Budget>>,
         decided: bool,
-        /// Whether a page has shown that more follow, and whether one was out of
-        /// order. For that, the last key before each token, if anything takes the
-        /// objects as they arrive.
+        /// Whether a page has shown that more follow, or has come in pieces, and whether
+        /// one was out of order. For that, the last key before each token, if anything
+        /// takes the objects as they arrive.
         goes_on: AtomicBool,
         disordered: AtomicBool,
         last: Option<std::sync::Mutex<std::collections::HashMap<String, String>>>,
@@ -2455,7 +2455,8 @@ pub(super) async fn list_limited(
             // List by directory instead. That relies on key order only when it lists
             // a prefix in parts. Then list it whole.
             Err(error) if !fallback && engine::is_out_of_order(&error) => {
-                // Copies that have begun need the markers now.
+                // Copies that have begun need the markers now. No others begin early.
+                store.disordered.store(true, Relaxed);
                 if let Some(misfit) = error.downcast_ref::<engine::Misfit>() {
                     for marker in &misfit.markers {
                         if given.any {
