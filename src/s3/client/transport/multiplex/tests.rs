@@ -17,6 +17,10 @@ use std::time::Duration;
 use tokio::{net::TcpListener, sync::Semaphore};
 use tokio_rustls::TlsAcceptor;
 
+fn eligible(request: &Request<SdkBody>) -> bool {
+    can_share(request, false)
+}
+
 fn for_copy(trust: rustls::ClientConfig) -> SharedHttpClient {
     let ahead = Arc::<Ahead>::default();
     ahead.copying();
@@ -28,6 +32,7 @@ fn for_copy(trust: rustls::ClientConfig) -> SharedHttpClient {
 struct Peer {
     client: SharedHttpClient,
     ahead: Arc<Ahead>,
+    pools: Arc<Pools>,
     url: String,
     bodies: Arc<Semaphore>,
     listener: tokio::task::JoinHandle<()>,
@@ -123,8 +128,10 @@ impl Peer {
         ahead.copying();
         let mut connect = Connect::new(ahead.clone(), Some(trust), false);
         connect.tcp.ports = Arc::new(ports);
+        let transport = super::super::over(connect);
         Self {
-            client: SharedHttpClient::new(super::super::over(connect)),
+            pools: transport.small.clone(),
+            client: SharedHttpClient::new(transport),
             ahead,
             url,
             bodies,
@@ -664,6 +671,209 @@ async fn callbacks_use_existing_connections_before_making_offers() {
         })
         .await;
     }
+}
+
+#[tokio::test]
+async fn short_named_downloads_can_keep_the_lookup_connections() {
+    let ahead = Arc::new(Ahead::default());
+    let pools = Arc::new(Pools::new(Connect::new(ahead.clone(), None, false)));
+    let get = Request::get("https://example.test/a")
+        .body(SdkBody::empty())
+        .unwrap();
+    // Allow two trips for TCP and TLS, then eight rounds to make
+    // sharing worthwhile. Until then use the lookup connections.
+    ahead.named_downloads(2560);
+    whole_object(4096, async {
+        let turns = (0..256).map(|_| pools.choose(&get)).collect::<Vec<_>>();
+        assert!(turns.iter().flatten().all(|turn| turn.opening.is_none()));
+    })
+    .await;
+}
+
+async fn two_stream_socket() -> (Arc<Socket>, impl std::future::Future<Output = ()>) {
+    let (wire, peer) = tokio::io::duplex(8192);
+    let (sender, driver) = h2::client::Builder::new()
+        .initial_max_send_streams(2)
+        .handshake(wire)
+        .await
+        .unwrap();
+    let socket = Arc::new(Socket {
+        available: OnceLock::new(),
+        sender,
+        responded: AtomicBool::new(true),
+        busy: AtomicUsize::new(0),
+        retired: AtomicBool::new(false),
+        idle: AtomicBool::new(false),
+    });
+    let close = async move {
+        drop(peer);
+        let _ = driver.await;
+    };
+    (socket, close)
+}
+
+#[tokio::test]
+async fn named_replacements_do_not_open_connections_or_queue_for_a_stream() {
+    let ahead = Arc::new(Ahead::default());
+    let pools = Arc::new(Pools::new(Connect::new(ahead.clone(), None, false)));
+    let url = "https://example.test/a";
+    let get = Request::get(url).body(SdkBody::empty()).unwrap();
+    let range = |value: &str| {
+        Request::get(url)
+            .header("range", value)
+            .body(SdkBody::empty())
+            .unwrap()
+    };
+    let replace = range("bytes=0-4095");
+    let origin = OBJECT_SIZE.sync_scope(4096, || pools.choose(&get).unwrap().origin.clone());
+    let (socket, _close) = two_stream_socket().await;
+    origin.lock().unwrap().ready.push(socket.clone());
+    // An ordinary range cannot join, even with a stream available.
+    assert!(pools.choose(&replace).is_none());
+    ahead.named_downloads(8192);
+    assert!(pools.choose(&range("bytes=4096-8191")).is_none());
+    assert!(pools.choose(&range("bytes=0-999999")).is_none());
+    let mut signed = range("bytes=0-4095");
+    signed
+        .headers_mut()
+        .insert("connection", "close".parse().unwrap());
+    assert!(pools.choose(&signed).is_none());
+    // With one connection a second regular read could open another.
+    // Replacements may only take streams that are already available.
+    let first = pools.choose(&replace).unwrap();
+    let second = pools.choose(&replace).unwrap();
+    for turn in [&first, &second] {
+        assert!(Arc::ptr_eq(turn.socket.as_ref().unwrap(), &socket));
+        assert!(turn.opening.is_none());
+    }
+    let overflow = pools.choose(&replace).unwrap();
+    assert!(overflow.socket.is_none());
+    assert!(overflow.opening.is_none());
+    assert!(overflow.wait.is_none());
+    drop(overflow);
+    drop(second);
+    assert!(pools.choose(&replace).unwrap().socket.is_some());
+    drop(first);
+    origin.lock().unwrap().ready.clear();
+    assert!(pools.choose(&replace).is_none());
+}
+
+#[tokio::test]
+async fn a_replacement_keeps_its_port_wait_if_the_chosen_stream_closes() {
+    replacement_without_a_port(true).await;
+}
+
+#[tokio::test]
+async fn a_replacement_can_use_a_freed_stream_when_there_are_no_ports() {
+    replacement_without_a_port(false).await;
+}
+
+async fn replacement_without_a_port(close_chosen: bool) {
+    let peer = Peer::serve(1, Duration::ZERO, ports::Ports::with_room(1)).await;
+    let first = peer.start_sharing().await;
+    peer.ahead.named_downloads(8192);
+    let origin = peer
+        .pools
+        .origins
+        .lock()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    let (socket, close) = two_stream_socket().await;
+    if close_chosen {
+        origin.lock().unwrap().ready.push(socket.clone());
+    }
+    let get = Request::get(&peer.url)
+        .header("range", "bytes=0-16383")
+        .body(SdkBody::empty())
+        .unwrap();
+    let mut request = HttpRequest::try_from(get).unwrap();
+    let waited = ports::Waited::default();
+    request.add_extension(waited.clone());
+    let mut answer = peer.connector().call(request);
+    if close_chosen {
+        assert_eq!(socket.busy.load(Relaxed), 1);
+        close.await;
+    }
+    tokio::time::pause();
+    let waiting = tokio::time::timeout(Duration::from_secs(1), &mut answer).await;
+    tokio::time::resume();
+    assert!(waiting.is_err());
+    assert_eq!(socket.retired.load(Relaxed), close_chosen);
+    assert!(waited.0.load(Relaxed));
+
+    peer.bodies.add_permits(2);
+    ByteStream::new(first.into_body()).collect().await.unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(3), answer)
+        .await
+        .expect("the free stream should suffice")
+        .unwrap();
+    assert!(response.extension::<ports::Held>().is_some());
+    assert_eq!(response.status().as_u16(), 206);
+    let body = ByteStream::new(response.into_body())
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(body.to_vec(), b"read");
+    assert_eq!(socket.busy.load(Relaxed), 0);
+    assert_eq!(origin.lock().unwrap().active, 0);
+}
+
+#[tokio::test]
+async fn the_first_offers_allow_for_the_work_left_after_connecting() {
+    // With only one read beyond the threshold, spread by active
+    // requests as for an established pool. With 513 left, try up to
+    // 23 connections even before the first reply.
+    for (files, offers) in [(2561, 16), (3073, 23)] {
+        let ahead = Arc::new(Ahead::default());
+        let pools = Arc::new(Pools::new(Connect::new(ahead.clone(), None, false)));
+        let get = Request::get("https://example.test/a")
+            .body(SdkBody::empty())
+            .unwrap();
+        ahead.named_downloads(files);
+        whole_object(4096, async {
+            let turns = (0..256)
+                .map(|_| pools.choose(&get).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(turns.iter().filter(|t| t.opening.is_some()).count(), offers);
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn named_gets_reuse_connections_then_offer_a_bounded_pool() {
+    let ahead = Arc::new(Ahead::default());
+    let pools = Arc::new(Pools::new(Connect::new(ahead.clone(), None, false)));
+    let get = Request::get("https://example.test/a")
+        .body(SdkBody::empty())
+        .unwrap();
+    let head = Request::head(get.uri()).body(SdkBody::empty()).unwrap();
+    for _ in 0..256 {
+        ahead.connected(get.uri(), Duration::from_millis(150));
+    }
+    let count = || {
+        let choose = || pools.choose(&get).unwrap();
+        let turns = (0..256).map(|_| choose()).collect::<Vec<_>>();
+        let probes = turns
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| t.opening.is_some().then_some(i))
+            .collect::<Vec<_>>();
+        assert!(pools.choose(&head).is_none());
+        assert!(turns.iter().all(|t| t.wait.is_none()));
+        probes
+    };
+    whole_object(4096, async {
+        assert_eq!(count(), [INDEPENDENT]);
+        ahead.named_downloads(8192);
+        assert_eq!(count(), (64..128).collect::<Vec<_>>());
+        // Dropping the turns, including cancelled probes, released the slots.
+        assert_eq!(count(), (64..128).collect::<Vec<_>>());
+    })
+    .await;
 }
 
 #[tokio::test]

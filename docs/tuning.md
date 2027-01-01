@@ -115,12 +115,29 @@ the connection to a storage helper even when the service uses HTTP/1.1,
 unless a link on either side has a bandwidth limit. If the listing stops,
 one request may go unused. Syq waits until it needs the page before retrying.
 
+When you name each source, syq checks the objects individually. On a
+direct download from a distant service, it can reuse the connections
+from those checks for the reads. With up to 2,560 small objects, syq
+keeps using HTTP/1.1. With more, it can try HTTP/2 after reusing up
+to 64 connections for the first reads. The number of simultaneous
+attempts grows with the work left, up to 64. When replacing an existing
+file, a range request starting at the first byte can use a free stream
+on one of those connections. If syq runs out of local ports, it can also
+use a stream that becomes free while the request waits for a port.
+
+This choice requires a complete plan with no object over 14,600 bytes,
+room for at least 512 objects and requests at once, automatic request
+tuning, retries enabled and no bandwidth limit. An HTTP/1.1 service
+may still see extra connections. More reads in flight can increase
+peak memory.
+
 In a batch of [stream callbacks](stream-mappings.md), syq can also share
 connections for small buffered uploads and the first read of each object
 (up to 16 KiB), even if the object is larger. This works both directly and
 through a storage helper. Syq can reuse connections opened for metadata
-checks before opening more. Other ranged reads, retries of these callback
-requests, large or empty uploads and uploads streamed from disk use HTTP/1.1.
+checks before opening more. Other callback ranges, retries of these
+callback requests, large or empty uploads and uploads streamed from disk
+use HTTP/1.1.
 
 If syq finishes listing before it starts a download and all objects
 are small, it can double the number of requests in flight to a distant
