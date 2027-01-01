@@ -673,21 +673,61 @@ fn a_server_updates_only_the_metadata_of_what_is_there() {
     }
 }
 
-/// Google refuses headers of its own that a signature does not cover.
+/// Google takes headers of its own only in requests of its own form, and refuses those
+/// that a signature does not cover.
 #[test]
-fn a_header_of_google_goes_with_a_protected_copy() {
-    for from in [From::File, From::Server] {
-        let google = Google::holding(b"ours");
-        let header = [
-            "--s3-write-header",
-            "src=x-goog-custom-time: 2027-01-01T00:00:00Z",
-        ];
-        let output = google.copy(from, &[&header, POLICIES[3]].concat());
-        let case = format!("{from:?}\n{}", output_text(&output));
-        assert!(output.status.success(), "{case}");
-        let log = google.store.log();
-        let sent = log.iter().find(|request| request.writes()).unwrap();
-        let time = &sent.headers["x-goog-custom-time"];
-        assert_eq!(time, "2027-01-01T00:00:00Z", "{case}");
+fn headers_of_google_go_with_every_copy() {
+    const PROJECT: (&str, &str) = ("x-goog-user-project", "mine");
+    const TIME: (&str, &str) = ("x-goog-custom-time", "2027-01-01T00:00:00Z");
+    for size in [10, BIG] {
+        let ours = contents(size);
+        for (from, policy) in ALL.into_iter().zip(POLICIES.into_iter().cycle()) {
+            for policy in [policy, &["--as"]] {
+                let google = Google::holding(&ours);
+                let [every, write] = [PROJECT, TIME].map(|(n, v)| format!("src={n}: {v}"));
+                let given = ["--s3-header", &every, "--s3-write-header", &write];
+                let output = google.copy(from, &[&given, policy].concat());
+                let case = format!("{size} {from:?} {policy:?}\n{}", output_text(&output));
+                assert!(output.status.success(), "{case}");
+                assert!(google.target().body == ours, "{case}");
+                google.assert_only_target(&case);
+                let log = google.store.log();
+                let mut wrote = 0;
+                for request in &log {
+                    let has = |(name, value)| {
+                        request.headers.get(name).map(String::as_str) == Some(value)
+                    };
+                    assert!(has(PROJECT), "{case}{request:?}");
+                    let creates = request.method == "PUT" && request.query.len() <= 1
+                        || request.query.contains_key("uploads");
+                    assert!(!creates || has(TIME), "{case}{request:?}");
+                    wrote += usize::from(creates);
+                }
+                assert!(wrote > 0, "{case}{log:?}");
+
+                // Back again, with its time, and then away.
+                google.store.clear_log();
+                let run = |args: &[&str]| {
+                    let mut command = syq(google.temp.path());
+                    configure(&mut command, &google.store, &google.other);
+                    let command = command.env("SYQ_TEST_S3_KNOWN_AS", &google.known_as);
+                    let output = command.args(args).args(&given[..2]).capture_output();
+                    let output = output.unwrap();
+                    assert!(output.status.success(), "{case}{}", output_text(&output));
+                };
+                run(&["cp", "--from", "src://backup", TARGET, "--as", "back"]);
+                let path = |name: &str| google.temp.path().join(name);
+                assert!(std::fs::read(path("back")).unwrap() == ours, "{case}");
+                if from == From::File {
+                    let time = |name: &str| std::fs::metadata(path(name)).unwrap().modified();
+                    assert_eq!(time("back").unwrap(), time("file").unwrap(), "{case}");
+                }
+                run(&["rm", "--on", "src://backup", "--src-dir", "to"]);
+                assert!(google.store.keys("backup").is_empty(), "{case}");
+                let log = google.store.log();
+                let all = log.iter().all(|r| r.headers.contains_key(PROJECT.0));
+                assert!(all, "{case}{log:?}");
+            }
+        }
     }
 }

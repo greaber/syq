@@ -655,6 +655,8 @@ fn serve_store(
     state.lock().unwrap().log.push(request.clone());
     let service = faults.lock().unwrap().copies_of.unwrap_or_default();
     let google = service.ends_with(".googleapis.com");
+    // Google answers a request of its own form with its own names for metadata.
+    let own_form = google && headers.keys().any(|name| name.starts_with("x-goog-"));
     let headers = match google {
         true => from_google(headers, &body),
         false => headers,
@@ -735,6 +737,8 @@ fn serve_store(
             if name == "x-amz-tagging" {
                 let count = url::form_urlencoded::parse(value.as_bytes()).count();
                 fields.push(("x-amz-tagging-count".into(), count.to_string()));
+            } else if let Some(name) = name.strip_prefix("x-amz-meta-").filter(|_| own_form) {
+                fields.push((format!("x-goog-meta-{name}"), value.clone()));
             } else {
                 fields.push((name.clone(), value.clone()));
             }
@@ -1476,6 +1480,11 @@ fn serve_store(
                 return reply(&mut socket, 500, &[], error, false);
             }
             reply(&mut socket, 200, &fields, xml.as_bytes(), false);
+        }
+        "POST"
+            if query.contains_key("delete") && own_form && !headers.contains_key("content-md5") =>
+        {
+            reply_checksum_required(&mut socket)
         }
         "POST" if query.contains_key("delete") => {
             let xml = String::from_utf8(body).unwrap();

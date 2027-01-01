@@ -27,7 +27,7 @@ fn a_signature_is_what_google_expects() {
     let time = headers["x-goog-date"];
     let path = "/bucket/a%20b/c%2Bd";
     assert_eq!(
-        sign(path, &headers, time, "auto", &credentials()).unwrap(),
+        sign(("PUT", path, ""), &headers, time, "auto", &credentials()).unwrap(),
         "GOOG4-HMAC-SHA256 Credential=fixture-key/20261231/auto/storage/goog4_request, \
          SignedHeaders=content-type;host;x-goog-content-sha256;x-goog-date;\
          x-goog-if-generation-match;x-goog-meta-note, \
@@ -47,7 +47,7 @@ fn a_link_is_what_google_expects() {
         .header("content-md5", "abc==");
     let lasts = (1_798_761_599, 604_800);
     let link = |request: &Unsigned| link(address, request, lasts, "auto", &credentials());
-    assert!(has_condition(&request));
+    assert!(needs_own_form(&request));
     assert_eq!(
         link(&request).unwrap(),
         "https://storage.googleapis.com:443/bucket/a%20b/../c%2Bd\
@@ -68,6 +68,60 @@ fn a_link_is_what_google_expects() {
             link(&request.clone().header(name, value)).is_err(),
             "{name}"
         );
+    }
+}
+
+/// The same for a request with a query, which has to be signed in order, and for one that
+/// tells a version.
+#[test]
+fn a_query_is_signed_as_google_expects() {
+    let asked = "x=&prefix=a%20b/(%C3%BC)%2B&list-type=2&delimiter=%2F";
+    assert_eq!(
+        canonical(asked).unwrap(),
+        "delimiter=%2F&list-type=2&prefix=a%20b%2F%28%C3%BC%29%2B&x="
+    );
+    assert_eq!(canonical("uploads").unwrap(), "uploads=");
+    let headers = BTreeMap::from([
+        ("host", "storage.googleapis.com"),
+        ("x-goog-content-sha256", "UNSIGNED-PAYLOAD"),
+        ("x-goog-date", "20261231T235959Z"),
+        ("x-goog-user-project", "mine"),
+    ]);
+    let query = canonical(&asked[3..]).unwrap();
+    let target = ("GET", "/bucket/", query.as_str());
+    let signed = sign(
+        target,
+        &headers,
+        headers["x-goog-date"],
+        "auto",
+        &credentials(),
+    );
+    let signature = "c9f2479b4982cdc1f3028750a47192976283559a1c8b386fef8a0f057153c8ce";
+    let signed = signed.unwrap();
+    assert!(signed.ends_with(signature), "{signed}");
+
+    let request = Unsigned::new("GET", "a b/../c")
+        .query("versionId", "7")
+        .query("prefix", "a b/+")
+        .header("x-goog-user-project", "mine");
+    assert!(needs_own_form(&request));
+    // It may be encoded in another way here.
+    let address = "https://storage.googleapis.com/bucket/a%20b/../c?prefix=a+b%2F%2B&versionId=7";
+    let lasts = (1_798_761_599, 60);
+    assert_eq!(
+        link(address, &request, lasts, "auto", &credentials()).unwrap(),
+        "https://storage.googleapis.com/bucket/a%20b/../c\
+         ?X-Goog-Algorithm=GOOG4-HMAC-SHA256\
+         &X-Goog-Credential=fixture-key%2F20261231%2Fauto%2Fstorage%2Fgoog4_request\
+         &X-Goog-Date=20261231T235959Z&X-Goog-Expires=60\
+         &X-Goog-SignedHeaders=host%3Bx-goog-user-project&prefix=a%20b%2F%2B&versionId=7\
+         &X-Goog-Signature=ff5b7e0576e89a5020c400222f73502aed763cf8600d067ac1281ae670f185a6"
+    );
+    // Google would complete an upload whatever is there.
+    let complete = Unsigned::new("POST", "key").query("uploadId", "id");
+    for condition in [("if-none-match", "*"), (IF_GENERATION, "0")] {
+        let complete = complete.clone().header(condition.0, condition.1);
+        assert!(link(address, &complete, lasts, "auto", &credentials()).is_err());
     }
 }
 
@@ -158,7 +212,13 @@ async fn an_upload_that_must_be_new_is_one_of_google() {
         signed.insert(name, request.headers()[name].to_str().unwrap());
     }
     let path = request.uri().path();
-    let expected = sign(path, &signed, time, "europe-west3", &credentials());
+    let expected = sign(
+        ("PUT", path, ""),
+        &signed,
+        time,
+        "europe-west3",
+        &credentials(),
+    );
     assert_eq!(signature, expected.unwrap());
 }
 

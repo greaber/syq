@@ -49,8 +49,9 @@ variable; see [Other storage services](#other-storage-services).
 
 Pass customer-provided encryption key headers
 (`x-amz-server-side-encryption-customer-*`) with `--s3-header`, since reads
-need them too. See [S3 copies](tuning.md#s3-copies) for concurrency and part
-sizes.
+need them too. Google Cloud Storage also takes its own headers, such as
+`--s3-header 'x-goog-user-project: PROJECT'` for a bucket whose readers pay. See
+[S3 copies](tuning.md#s3-copies) for concurrency and part sizes.
 
 Syq needs a service that accepts HTTP/1.1. Over HTTPS it can also
 [share HTTP/2 connections](tuning.md#s3-copies) for small objects.

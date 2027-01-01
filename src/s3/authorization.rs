@@ -743,7 +743,7 @@ impl Signer {
             .filter(|s| *s > 0)
             .context("storage authorization expired; rerun the copy for fresh approval")?;
         let url = request_url(&self.configuration.endpoint, &self.request.bucket, request)?;
-        if self.request.is_google() && super::google::has_condition(request) {
+        if self.request.is_google() && super::google::needs_own_form(request) {
             let region = &self.configuration.region;
             let lasts = (now, remaining);
             return super::google::link(&url, request, lasts, region, &self.credentials);
