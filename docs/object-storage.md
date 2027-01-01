@@ -440,8 +440,10 @@ with one HEAD request for the bucket itself.
 - **Updates:** `--if-exists=keep`, `error` and `error-if-different`, `--as-new`,
   and `--into-new` also keep an object that another program creates during the
   copy, but don't protect a whole prefix. Syq asks your storage service to write
-  each object only if nothing is there. Some services ignore that for copies
-  between their own buckets, which can then replace the object. See
+  each object only if nothing is there. Whether and how reliably it checks that
+  is up to the service, and can differ between uploads and copies inside the
+  service, within or between buckets. Without the check, syq's object replaces
+  the other one. See
   [New objects on Google Cloud Storage](#new-objects-on-google-cloud-storage)
   for what is different there. Backblaze B2 has no way to create a file only if
   nothing is there yet, so syq refuses these options there.
