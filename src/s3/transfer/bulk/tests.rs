@@ -37,7 +37,7 @@ fn each_job_is_handed_out_once_and_in_order() {
     // The last ones came with the news that there are no others.
     assert_eq!(taken.len(), 992);
     assert_eq!(
-        (jobs.count.load(Relaxed), jobs.under_way.load(Relaxed)),
+        (jobs.count.load(Relaxed), jobs.unfinished.load(Relaxed)),
         (0, 1_000)
     );
     let taken: Vec<_> = taken.iter().map(|job| job.what().clone()).collect();
@@ -57,6 +57,7 @@ fn one_that_has_to_go_again_waits_for_its_time() {
     let (second, first) = (both.pop().unwrap(), both.pop().unwrap());
     // One that nobody has looked at goes at once.
     jobs.put_back(second, None);
+    assert!(!jobs.is_over());
     let (again, _) = jobs.take(2);
     assert_eq!(again[0].what(), "00001");
     jobs.done(1);
@@ -116,7 +117,7 @@ fn everything_goes_the_usual_way_after_a_few_that_must() {
     // All but the 19 that somebody still has.
     assert_eq!(jobs.left.lock().unwrap().len(), 481);
     assert_eq!(
-        (jobs.count.load(Relaxed), jobs.under_way.load(Relaxed)),
+        (jobs.count.load(Relaxed), jobs.unfinished.load(Relaxed)),
         (0, 19)
     );
 }

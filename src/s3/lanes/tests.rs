@@ -24,6 +24,8 @@ struct Numbers {
     answers: Mutex<Vec<(u32, u16, String)>>,
     lost: Mutex<Vec<(u32, String)>>,
     unreachable: AtomicBool,
+    /// What a mistake in syq itself would do.
+    panics: bool,
 }
 
 fn numbers(count: u32) -> Arc<Numbers> {
@@ -36,6 +38,10 @@ fn numbers(count: u32) -> Arc<Numbers> {
 
 impl Work for Numbers {
     type Job = u32;
+    const READS: bool = true;
+    fn expects(&self, _: &u32) -> usize {
+        0
+    }
     fn prepare(&self, most: usize, requests: &mut Requests<u32>) -> Prepared {
         let mut waiting = self.waiting.lock().unwrap();
         if self.unreachable.load(Relaxed) {
@@ -59,6 +65,7 @@ impl Work for Numbers {
         }
     }
     fn finish(&self, answers: &mut Answers<u32>) {
+        assert!(!self.panics, "as it should");
         let Answers { bytes, each } = answers;
         let text = |range: std::ops::Range<usize>| String::from_utf8_lossy(&bytes[range]);
         for Answer { job, result } in each.drain(..) {
@@ -71,6 +78,7 @@ impl Work for Numbers {
                 }
                 Err(Lost::Unread) => "unread".into(),
                 Err(Lost::Unknown(_)) => "unknown".into(),
+                Err(Lost::Behind(_)) => "behind".into(),
                 Err(Lost::Cut(reply)) => format!("cut after {:?}", text(reply.body)),
             };
             self.lost.lock().unwrap().push((job, lost));
@@ -109,7 +117,23 @@ struct Visitor {
     read: Vec<u8>,
 }
 impl Visitor {
+    /// Read the next request.
     async fn asks(&mut self) -> Option<Asked> {
+        let (number, length) = self.begins().await?;
+        while self.read.len() < length {
+            if self.stream.read_buf(&mut self.read).await.ok()? == 0 {
+                return None;
+            }
+        }
+        self.read.drain(..length);
+        Some(Asked {
+            number,
+            others: self.read.windows(4).filter(|it| *it == b"\r\n\r\n").count(),
+        })
+    }
+
+    /// The same without its contents. Returns how long they are.
+    async fn begins(&mut self) -> Option<(u32, usize)> {
         self.read.reserve(1 << 16);
         let end = loop {
             let end = self.read.windows(4).position(|bytes| bytes == b"\r\n\r\n");
@@ -123,18 +147,8 @@ impl Visitor {
         let request = String::from_utf8(self.read.drain(..end).collect()).unwrap();
         let number = request.split(['/', ' ']).nth(2).unwrap().parse().unwrap();
         let length = request.split([':', '\r']).nth(2).unwrap().trim();
-        let length: usize = length.parse().unwrap();
-        while self.read.len() < length {
-            if self.stream.read_buf(&mut self.read).await.ok()? == 0 {
-                return None;
-            }
-        }
-        self.read.drain(..length);
         self.served += 1;
-        Some(Asked {
-            number,
-            others: self.read.windows(4).filter(|it| *it == b"\r\n\r\n").count(),
-        })
+        Some((number, length.parse().unwrap()))
     }
     async fn says(&mut self, text: &str) {
         let _ = self.stream.write_all(text.as_bytes()).await;
@@ -173,6 +187,14 @@ async fn service<F: Future<Output = ()> + Send + 'static>(
 
 /// Have lanes do this `work` over at most so many connections to `port`.
 async fn run(work: &Arc<Numbers>, port: u16, most: usize) {
+    run_within(work, port, most, |_| ()).await.unwrap();
+}
+async fn run_within(
+    work: &Arc<Numbers>,
+    port: u16,
+    most: usize,
+    limit: impl FnOnce(&mut Setup),
+) -> anyhow::Result<()> {
     let credentials = Credentials::new("id", "secret", None, None, "test");
     let config = aws_sdk_s3::config::Builder::new()
         .behavior_version(BehaviorVersion::latest())
@@ -183,18 +205,22 @@ async fn run(work: &Arc<Numbers>, port: u16, most: usize) {
     let client = aws_sdk_s3::Client::from_conf(config.build());
     let learned = Template::learn(&client, "bucket", Kind::Get, || Some(credentials.clone()));
     let template = learned.await.unwrap();
-    let setup = Setup {
+    let mut setup = Setup {
         jobs: work.waiting(),
         first: most,
         guess: false,
         most,
         largest: 1 << 20,
+        deepest: usize::MAX,
+        memory: 1 << 30,
         retries: 2,
     };
+    limit(&mut setup);
     let mut lanes = Lanes::start(work.clone(), &template, setup).unwrap();
     let finished = tokio::time::timeout(Duration::from_secs(60), lanes.finished());
-    finished.await.expect("everything is done by then");
+    let finished = finished.await.expect("everything is done by then");
     lanes.end().await;
+    finished
 }
 
 /// Each number, in order, with the answer to it.
@@ -262,10 +288,10 @@ async fn every_request_gets_its_own_answer() {
     assert!(most.load(Relaxed) > 1, "requests went one by one");
 }
 
-/// Services answer in order. So when a connection ends, they can have begun with no other request
-/// than the first of those that lack an answer.
+/// Which requests a service has dealt with when a connection ends, nobody knows. But it was the
+/// turn of the first one without an answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_lost_connection_speaks_against_one_request_at_most() {
+async fn a_lost_connection_is_held_against_the_first_request_without_an_answer() {
     const COUNT: u32 = 200;
     let ends = Arc::new(Mutex::new(Vec::new()));
     let ended = ends.clone();
@@ -295,8 +321,8 @@ async fn a_lost_connection_speaks_against_one_request_at_most() {
     assert_eq!(answered(&work), expected(COUNT));
     let mut ends = std::mem::take(&mut *ends.lock().unwrap());
     let lost = std::mem::take(&mut *work.lost.lock().unwrap());
-    let (unread, mut others): (Vec<_>, Vec<_>) =
-        lost.into_iter().partition(|(_, how)| how == "unread");
+    let (behind, mut others): (Vec<_>, Vec<_>) =
+        lost.into_iter().partition(|(_, how)| how == "behind");
     ends.sort_unstable();
     others.sort_unstable();
     let how = |partial| match partial {
@@ -308,7 +334,7 @@ async fn a_lost_connection_speaks_against_one_request_at_most() {
         .map(|(n, partial)| (*n, how(*partial)))
         .collect();
     assert_eq!(others, blamed);
-    assert!(!unread.is_empty(), "nothing else was on its way");
+    assert!(!behind.is_empty(), "nothing else was on its way");
 }
 
 /// What the service has answered is done, even if it ends the connection while more is being
@@ -335,9 +361,91 @@ async fn answers_count_though_the_rest_of_what_was_sent_has_not_left() {
     assert_eq!(answered(&work), expected(COUNT));
     let mut lost = std::mem::take(&mut *work.lost.lock().unwrap());
     lost.sort_unstable();
-    let blamed = lost.iter().filter(|(_, how)| how != "unread").count();
-    assert!(blamed <= 1, "{lost:?}");
+    let first = lost.iter().filter(|(_, how)| how == "unknown").count();
+    assert!(first <= 1, "{lost:?}");
     assert!(lost.iter().all(|(number, _)| *number >= 3), "{lost:?}");
+    // The last ones were still here.
+    assert!(lost.iter().any(|(_, how)| how == "unread"), "{lost:?}");
+}
+
+/// Nobody can have stored what is still here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_that_comes_too_early_does_not_count() {
+    const COUNT: u32 = 6;
+    let port = service(move |mut visitor| async move {
+        if visitor.place == 0 {
+            visitor.begins().await;
+            let early = "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nearly";
+            visitor.says(early).await;
+            // It goes on to read, as if nothing were wrong.
+            let mut rest = Vec::new();
+            let _ = visitor.stream.read_to_end(&mut rest).await;
+            return;
+        }
+        while let Some(asked) = visitor.asks().await {
+            visitor.answers(&asked, "").await;
+        }
+    })
+    .await;
+    // More than the system takes at once.
+    let work = Arc::new(Numbers {
+        contents: 32 << 20,
+        ..Arc::into_inner(numbers(COUNT)).unwrap()
+    });
+    run(&work, port, 1).await;
+    assert_eq!(answered(&work), expected(COUNT));
+}
+
+/// Files that may not be sent twice go one by one. And what is on its way has to fit into memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_has_no_more_on_its_way_than_it_may() {
+    for by_memory in [false, true] {
+        let most = Arc::new(AtomicUsize::new(0));
+        let deepest = most.clone();
+        let port = service(move |mut visitor| {
+            let deepest = deepest.clone();
+            async move {
+                while let Some(asked) = visitor.asks().await {
+                    // Another one would arrive meanwhile.
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    let mut more = [0];
+                    let peeked = visitor.stream.peek(&mut more);
+                    let peeked = tokio::time::timeout(Duration::from_millis(1), peeked).await;
+                    let waits = asked.others + usize::from(peeked.is_ok());
+                    deepest.fetch_max(waits, Relaxed);
+                    visitor.answers(&asked, "").await;
+                }
+            }
+        })
+        .await;
+        let work = numbers(100);
+        let limited = run_within(&work, port, 2, |setup| match by_memory {
+            true => setup.memory = 0,
+            false => setup.deepest = 1,
+        });
+        limited.await.unwrap();
+        assert_eq!(answered(&work), expected(100));
+        if !by_memory {
+            assert_eq!(most.load(Relaxed), 0, "several were on their way");
+        }
+    }
+}
+
+/// Somebody has to say that files are missing if syq itself has lost them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn says_so_if_a_thread_panics() {
+    let port = service(|mut visitor| async move {
+        while let Some(asked) = visitor.asks().await {
+            visitor.answers(&asked, "").await;
+        }
+    })
+    .await;
+    let work = Arc::new(Numbers {
+        panics: true,
+        ..Arc::into_inner(numbers(100)).unwrap()
+    });
+    let error = run_within(&work, port, 2, |_| ()).await.unwrap_err();
+    assert!(error.to_string().contains("panicked"), "{error:#}");
 }
 
 /// An answer that nobody has asked for would be taken for that of the next request.

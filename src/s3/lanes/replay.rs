@@ -4,7 +4,7 @@
 //! that should not depend on who has sent it. So the SDK makes the request once more, and is
 //! given what came of it before. Nothing is sent.
 use super::exchange::{Answer, Lost};
-use crate::s3::retry;
+use crate::s3::{retry, stall};
 use aws_smithy_runtime_api::client::{
     http::{
         http_client_fn, HttpConnector, HttpConnectorFuture, SharedHttpClient, SharedHttpConnector,
@@ -60,11 +60,22 @@ impl Ending {
                 head: bytes[reply.head.clone()].to_vec(),
                 body: bytes[reply.body.clone()].to_vec(),
             },
-            Err(Lost::Unknown(error)) => Self::Lost(error.clone()),
+            Err(Lost::Unknown(error) | Lost::Behind(error)) => Self::Lost(error.clone()),
             Err(Lost::Unread) => Self::Lost(Arc::new(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
                 "the service closed the connection before it took the request",
             ))),
+        }
+    }
+
+    /// The same for whoever watches if the copy stands still.
+    pub fn failure(&self) -> stall::Failure {
+        match self {
+            Self::Reply { status, .. } => {
+                let error = io::Error::other("the service answered with an error");
+                stall::Failure::new(Some(*status), &error)
+            }
+            Self::Lost(error) => stall::Failure::new(None, &**error),
         }
     }
 

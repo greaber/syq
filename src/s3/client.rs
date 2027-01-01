@@ -1837,12 +1837,16 @@ type DetailedObject = (String, u64, Option<(i64, u32)>, Option<String>);
 // compact pair representation and pay no per-object cost for what is not used.
 enum ListingObjects {
     Plain(Vec<(String, u64)>),
-    Detailed(Vec<DetailedObject>),
+    Detailed {
+        objects: Vec<DetailedObject>,
+        etags: bool,
+    },
 }
 impl ListingObjects {
-    fn new(retain_details: bool) -> Self {
-        if retain_details {
-            Self::Detailed(Vec::new())
+    fn new(times: bool, etags: bool) -> Self {
+        if times || etags {
+            let objects = Vec::new();
+            Self::Detailed { objects, etags }
         } else {
             Self::Plain(Vec::new())
         }
@@ -1850,32 +1854,33 @@ impl ListingObjects {
     fn push(&mut self, entry: super::listing::engine::Entry) {
         match self {
             Self::Plain(objects) => objects.push((entry.key, entry.size)),
-            Self::Detailed(objects) => {
-                objects.push((entry.key, entry.size, entry.last_modified, entry.etag));
+            Self::Detailed { objects, etags } => {
+                let etag = entry.etag.filter(|_| *etags);
+                objects.push((entry.key, entry.size, entry.last_modified, etag));
             }
         }
     }
     fn is_empty(&self) -> bool {
         match self {
             Self::Plain(objects) => objects.is_empty(),
-            Self::Detailed(objects) => objects.is_empty(),
+            Self::Detailed { objects, .. } => objects.is_empty(),
         }
     }
     fn sort(&mut self) {
         match self {
             Self::Plain(objects) => objects.sort_unstable_by(|a, b| a.0.cmp(&b.0)),
-            Self::Detailed(objects) => objects.sort_unstable_by(|a, b| a.0.cmp(&b.0)),
+            Self::Detailed { objects, .. } => objects.sort_unstable_by(|a, b| a.0.cmp(&b.0)),
         }
     }
     /// Where these objects are, once sorted, and those with the keys `taken`.
     fn places(&self, taken: &[String], store: &impl Store, prefix: &str) -> Option<Expected> {
         let count = match self {
             Self::Plain(objects) => objects.len(),
-            Self::Detailed(objects) => objects.len(),
+            Self::Detailed { objects, .. } => objects.len(),
         };
         let key = |at: usize| match self {
             Self::Plain(objects) => objects[at].0.as_str(),
-            Self::Detailed(objects) => objects[at].0.as_str(),
+            Self::Detailed { objects, .. } => objects[at].0.as_str(),
         };
         if taken.is_empty() {
             return Expected::new(store, prefix, count, key);
@@ -1890,7 +1895,7 @@ impl Listing {
     pub fn into_objects(self) -> Vec<(String, u64)> {
         match self.objects {
             ListingObjects::Plain(objects) => objects,
-            ListingObjects::Detailed(objects) => objects
+            ListingObjects::Detailed { objects, .. } => objects
                 .into_iter()
                 .map(|(key, size, ..)| (key, size))
                 .collect(),
@@ -1899,7 +1904,7 @@ impl Listing {
     pub fn into_entries(self) -> impl Iterator<Item = DetailedObject> {
         let (plain, detailed) = match self.objects {
             ListingObjects::Plain(objects) => (objects, Vec::new()),
-            ListingObjects::Detailed(objects) => (Vec::new(), objects),
+            ListingObjects::Detailed { objects, .. } => (Vec::new(), objects),
         };
         plain
             .into_iter()
@@ -1962,8 +1967,9 @@ pub(super) async fn list_sharing(
 #[derive(Default)]
 pub(super) struct ListOptions<'a> {
     pub matcher: Option<&'a ignore::gitignore::Gitignore>,
-    /// Keep the times and ETags of objects.
-    pub retain_details: bool,
+    /// Keep the times of objects, or their ETags.
+    pub retain_times: bool,
+    pub retain_etags: bool,
     pub slots: Option<&'a tokio::sync::Semaphore>,
     /// The request limit its pages count against, if any.
     pub requests: Option<&'a std::sync::Arc<super::tuning::Budget>>,
@@ -2088,7 +2094,8 @@ pub(super) async fn list_limited(
 ) -> Result<Listing> {
     let ListOptions {
         matcher,
-        retain_details,
+        retain_times,
+        retain_etags,
         slots,
         requests,
         first,
@@ -2363,7 +2370,7 @@ pub(super) async fn list_limited(
             subtree: &subtree,
             probes: AtomicUsize::new(if fallback { 0 } else { LOOKAHEAD_PROBES }),
         });
-        let mut objects = ListingObjects::new(retain_details);
+        let mut objects = ListingObjects::new(retain_times, retain_etags);
         if plan.is_some() || ahead {
             let mut emit = |entry: engine::Entry| {
                 // This takes several pages.
@@ -2422,7 +2429,7 @@ pub(super) async fn list_limited(
                     }
                 }
             }
-            objects = ListingObjects::new(retain_details);
+            objects = ListingObjects::new(retain_times, retain_etags);
         }
         let mut excluded = 0;
         let mut subtrees = HashSet::new();
@@ -2545,13 +2552,20 @@ pub(super) fn from_get(
     Ok(object)
 }
 
-/// As [`from_get`], from the headers of a whole object that syq asked for without the SDK.
+/// As [`from_get`], from the headers of a whole object that syq asked for without the SDK. Google
+/// may have names of its own for metadata ([`super::google::Answers`]).
 pub(super) fn from_headers<'a>(
     key: &str,
     size: u64,
     headers: impl Iterator<Item = (&'a [u8], &'a [u8])>,
 ) -> Result<Object> {
-    const META: &[u8] = b"x-amz-meta-";
+    const META: [&[u8]; 2] = [b"x-amz-meta-", b"x-goog-meta-"];
+    let in_metadata = |name: &[u8]| {
+        let starts = |start: &&&[u8]| {
+            name.len() > start.len() && name[..start.len()].eq_ignore_ascii_case(start)
+        };
+        META.iter().find(starts).map(|start| start.len())
+    };
     let (mut etag, mut version, mut modified, mut length) = (None, None, None, None);
     let mut metadata = Vec::with_capacity(10);
     for (name, value) in headers {
@@ -2566,10 +2580,11 @@ pub(super) fn from_headers<'a>(
             }
             14 if is("content-length") => length = text()?.parse().ok(),
             16 if is("x-amz-version-id") => version = Some(text()?),
-            long if long > META.len() && name[..META.len()].eq_ignore_ascii_case(META) => {
-                metadata.push((&name[META.len()..], text()?));
+            _ => {
+                if let Some(start) = in_metadata(name) {
+                    metadata.push((&name[start..], text()?));
+                }
             }
-            _ => {}
         }
     }
     anyhow::ensure!(length == Some(size), OTHER_SIZE);

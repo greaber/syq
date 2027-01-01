@@ -50,11 +50,14 @@ pub(in crate::s3) struct Reply {
 /// Why there is no answer.
 #[derive(Debug)]
 pub(in crate::s3) enum Lost {
-    /// The connection ended before it was the turn of this request. Nobody should have looked
-    /// at it, and nothing speaks against sending it again.
+    /// It had not left in full when the connection ended, or the service said that it takes no
+    /// more. So nobody has done what it asks for.
     Unread,
     /// The connection ended for this reason. The service may have done what it was asked.
     Unknown(Arc<io::Error>),
+    /// The same for one that was behind another. Most services do not get to these before they have
+    /// answered the others, but the answers can have been lost on their way.
+    Behind(Arc<io::Error>),
     /// The connection ended before all of this had arrived.
     Cut(Reply),
 }
@@ -89,6 +92,11 @@ pub(in crate::s3) enum Prepared {
 /// What is to be done with files.
 pub(in crate::s3) trait Work: Send + Sync + 'static {
     type Job: Send + 'static;
+    /// Requests only read something. The service has to begin with its answer in time, while it can
+    /// take as long as it wants to store something.
+    const READS: bool;
+    /// How many bytes the contents of the answer to a request will have, if it is known.
+    fn expects(&self, job: &Self::Job) -> usize;
     /// Make requests for the next jobs, about `most` of them.
     fn prepare(&self, most: usize, requests: &mut Requests<Self::Job>) -> Prepared;
     /// Do what is left to do for jobs once their answers are there.
@@ -105,6 +113,10 @@ pub(in crate::s3) trait Work: Send + Sync + 'static {
 
 impl<W: Work> Work for Arc<W> {
     type Job = W::Job;
+    const READS: bool = W::READS;
+    fn expects(&self, job: &Self::Job) -> usize {
+        (**self).expects(job)
+    }
     fn prepare(&self, most: usize, requests: &mut Requests<Self::Job>) -> Prepared {
         (**self).prepare(most, requests)
     }

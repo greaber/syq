@@ -95,6 +95,11 @@ impl Uploads {
 
 impl Work for Uploads {
     type Job = Job<Source, Sent>;
+    const READS: bool = false;
+
+    fn expects(&self, _: &Self::Job) -> usize {
+        0
+    }
 
     fn prepare(&self, most: usize, requests: &mut Requests<Self::Job>) -> Prepared {
         let (jobs, prepared) = self.jobs.take(most);
@@ -109,6 +114,11 @@ impl Work for Uploads {
         for mut job in jobs {
             if self.engine.cancelled.load(Relaxed) {
                 self.jobs.done(1);
+                continue;
+            }
+            if job.what().kind() == ObjectKind::Dir && !template.suits_markers() {
+                // That was possible when it was found, with other credentials.
+                self.jobs.leave(&job);
                 continue;
             }
             job.template = template.number;
@@ -214,6 +224,16 @@ impl Bulk for Uploads {
     fn failed(&self, source: &Source, error: anyhow::Error) {
         self.settle(source, &Err(error));
     }
+}
+
+/// Where files had been in the plan before others were taken out of it, if any were.
+pub(in crate::s3::transfer) struct Places(Option<Vec<usize>>);
+impl Places {
+    pub fn of(&self, index: usize) -> usize {
+        self.0.as_ref().map_or(index, |places| places[index])
+    }
+    #[cfg(test)]
+    pub const AS_THEY_ARE: Self = Self(None);
 }
 
 /// Uploads in bulk that have begun to open connections.
@@ -377,6 +397,8 @@ impl Engine {
     async fn open_for_uploads(self: &Arc<Self>, files: usize, all: usize) -> Option<Uploading> {
         let suits = self.suits_lanes()
             && self.options.route == Route::Upload
+            // Whoever sets a condition wants it to be looked at, also if nothing is there.
+            && self.args.selection.expressions.update.is_none()
             && !self.args.existing
             && !self.args.checksum
             && !self.args.hashing.transfer_integrity
@@ -398,6 +420,13 @@ impl Engine {
             guess: false,
             most: self.room_for_lanes(),
             largest: SMALL as usize,
+            // If a connection ends, nobody knows which of its requests the service has dealt with.
+            // Files that may not be sent twice are on their way one by one, as with the SDK.
+            deepest: match must_be_new || self.options.retries == 0 {
+                true => 1,
+                false => usize::MAX,
+            },
+            memory: memory_for_lanes(),
             retries: self.options.retries,
         };
         let work = Arc::new(Uploads {
@@ -438,14 +467,13 @@ impl Engine {
         }
     }
 
-    /// Divide `plan` into what can be uploaded in bulk and everything else, with the places
-    /// that the latter had in it. Files in bulk are those that the destination lacks.
+    /// Divide `plan` into what can be uploaded in bulk and everything else. Files in bulk are those
+    /// that the destination lacks.
     pub(in crate::s3::transfer) fn divide_uploads(
         &self,
         plan: Vec<Source>,
         uploading: &mut Option<Uploading>,
-    ) -> (Vec<Source>, Vec<Source>, Vec<usize>) {
-        let all = 0..plan.len();
+    ) -> (Vec<Source>, Vec<Source>, Places) {
         let work = uploading.as_ref().map(|Uploading(begun)| &begun.work);
         let markers = work.is_some_and(|it| it.template.read().unwrap().suits_markers());
         let has_begun = work.is_some_and(|work| work.jobs.has_begun());
@@ -459,7 +487,7 @@ impl Engine {
         if !has_begun && (uploading.is_none() || too_few()) {
             *uploading = None;
             self.in_bulk.store(false, Relaxed);
-            return (Vec::new(), plan, all.collect());
+            return (Vec::new(), plan, Places(None));
         }
         let (mut bulk, mut others, mut places) = (Vec::new(), Vec::new(), Vec::new());
         for (index, source) in plan.into_iter().enumerate() {
@@ -470,7 +498,7 @@ impl Engine {
                 places.push(index);
             }
         }
-        (bulk, others, places)
+        (bulk, others, Places(Some(places)))
     }
 
     /// Upload `files` in bulk, and the rest of those that have gone ahead. Returns what has to

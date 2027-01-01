@@ -14,10 +14,16 @@ const CHECKSUMS: [(&str, ChecksumAlgorithm); 5] = [
 
 /// Whether `contents` have the checksum that the service sent in `head`, if it sent one of
 /// them. As with the SDK, only the first one that it knows counts, and one of an object's
-/// parts tells nothing.
+/// parts tells nothing. Google sends its own in another header.
 pub(in crate::s3) fn are_intact(head: &[u8], contents: &[u8]) -> bool {
     const START: &[u8] = b"x-amz-checksum-";
+    const GOOGLE: &[u8] = b"x-goog-hash";
     let checksums = headers(head).filter_map(|(name, value)| {
+        if name.eq_ignore_ascii_case(GOOGLE) {
+            let mut sums = value.split(|byte| *byte == b',').map(<[u8]>::trim_ascii);
+            let sum = sums.find_map(|sum| sum.strip_prefix(b"crc32c="))?;
+            return Some((1, sum));
+        }
         let may_be = name.len() > START.len() && name[..START.len()].eq_ignore_ascii_case(START);
         let is = |(known, _): &(&str, _)| name.eq_ignore_ascii_case(known.as_bytes());
         let rank = may_be.then(|| CHECKSUMS.iter().position(is))??;

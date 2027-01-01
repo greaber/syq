@@ -15,6 +15,7 @@ use super::{
 use crate::s3::{
     client::{connect_directly, is_shortage, CONNECT_TIMEOUT, HEADER_TIMEOUT},
     dns::CoalescingDns,
+    stall::{unanswered, Unanswered},
 };
 use rustls::{pki_types::ServerName, ClientConfig};
 use std::{
@@ -120,6 +121,10 @@ fn worked(
 pub(super) struct Bounds {
     /// The largest contents that an answer may have.
     pub largest: usize,
+    /// The most requests on their way on a connection, and about how many bytes of requests and
+    /// answers on all of them.
+    pub deepest: usize,
+    pub on_the_way: usize,
     /// The service closes connections after so many requests, if that is known.
     pub most_requests: Option<usize>,
     /// How often in a row opening a connection may fail while there is no other.
@@ -168,6 +173,8 @@ pub(super) struct Shared<W: Work> {
     /// Those of them that could carry more if there were any.
     idle: AtomicUsize,
     sent: AtomicUsize,
+    /// About how many bytes those are, with what is expected in return.
+    bytes: AtomicUsize,
     /// Those that have carried requests for some round trips.
     warm: AtomicUsize,
     answered: AtomicU64,
@@ -183,10 +190,23 @@ pub(super) struct Shared<W: Work> {
     shortest: AtomicU64,
     /// Connections that could not be opened since one could.
     failed: AtomicU32,
+    /// A thread has, so that its jobs are lost.
+    pub panicked: AtomicBool,
     /// For the log.
     opened: AtomicU64,
     lost: AtomicU64,
     most_open: AtomicUsize,
+}
+
+/// Ends everything if the thread that has it panics. Nobody else would say that its jobs are lost.
+pub(super) struct Alarm<W: Work>(pub Arc<Shared<W>>);
+impl<W: Work> Drop for Alarm<W> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.panicked.store(true, Relaxed);
+            self.0.exchange.give_up();
+        }
+    }
 }
 
 /// How many connections are opened at a time, and how fast they follow each other.
@@ -309,6 +329,8 @@ impl<W: Work> Shared<W> {
             busy: AtomicUsize::new(0),
             idle: AtomicUsize::new(0),
             sent: AtomicUsize::new(0),
+            bytes: AtomicUsize::new(0),
+            panicked: AtomicBool::new(false),
             warm: AtomicUsize::new(0),
             answered: AtomicU64::new(0),
             warm_answered: AtomicU64::new(0),
@@ -491,7 +513,10 @@ impl<W: Work> Shared<W> {
     pub fn add_file_thread(self: &Arc<Self>) -> io::Result<()> {
         let shared = self.clone();
         let thread = std::thread::Builder::new().name("syq-s3-files".into());
-        let thread = thread.spawn(move || shared.exchange.deal_with_files())?;
+        let thread = thread.spawn(move || {
+            let _alarm = Alarm(shared.clone());
+            shared.exchange.deal_with_files();
+        })?;
         self.file_threads.lock().unwrap().push(thread);
         Ok(())
     }
@@ -592,7 +617,9 @@ struct Watch {
     /// What the other end had confirmed when somebody looked last, and when that had changed.
     /// This is for the silence that began at the time before it.
     confirmed: Cell<Option<(Instant, u64, Instant)>>,
+    /// That was for too long. If the service may take its time, whoever watches the copy knows.
     expired: Cell<bool>,
+    unanswered: RefCell<Option<Unanswered>>,
     waker: RefCell<Option<Waker>>,
     /// It is in a list of those that wait for requests, and it has ended.
     listed: Cell<bool>,
@@ -604,6 +631,8 @@ struct Sent<J> {
     at: Instant,
     /// Where it ends in what the connection sends ([`Connection::has_left`]).
     place: u64,
+    /// As in [`Shared::bytes`].
+    bytes: usize,
 }
 
 /// A connection and what is on its way there.
@@ -672,6 +701,7 @@ impl<W: Work> Link<W> {
             };
             if filled {
                 self.watch.since.set(None);
+                self.watch.unanswered.take();
             }
             self.take_answers()?;
             if self.connection.has_ended() {
@@ -818,6 +848,7 @@ impl<W: Work> Link<W> {
             let end = answers.bytes.len();
             let sent = self.sent.pop_front().expect("it is there");
             shared.sent.fetch_sub(1, Relaxed);
+            shared.bytes.fetch_sub(sent.bytes, Relaxed);
             answers.each.push(Answer {
                 job: sent.job,
                 result: Ok(Reply {
@@ -920,9 +951,15 @@ impl<W: Work> Link<W> {
         };
         let room = depth
             .min(fair)
+            .min(shared.bounds.deepest)
             .saturating_sub(self.sent.len())
             .min(most - self.total);
         let mut wanted = room;
+        if !self.sent.is_empty() && shared.bytes.load(Relaxed) > shared.bounds.on_the_way {
+            // All of that can be in the memory of this machine, if the line is slow.
+            self.waits = true;
+            return Ok(());
+        }
         while wanted > 0 {
             let mut requests = self.lane.requests.borrow_mut();
             if requests.each.is_empty() && !self.lane.takes_more(&mut requests) {
@@ -935,8 +972,11 @@ impl<W: Work> Link<W> {
             let all = each.iter().take(count).map(length).sum();
             self.connection.expect(all);
             let at = Instant::now();
-            let mut result = Ok(0);
+            let (mut result, mut total) = (Ok(0), 0);
             for request in each.drain(..count) {
+                let work = &shared.exchange.work;
+                let on_its_way = length(&request) + work.expects(&request.job);
+                total += on_its_way;
                 let parts = [request.head, request.body];
                 let parts = parts.map(|range| IoSlice::new(&bytes[range]));
                 if result.is_ok() {
@@ -947,8 +987,10 @@ impl<W: Work> Link<W> {
                     job: request.job,
                     at,
                     place: *result.as_ref().unwrap_or(&u64::MAX),
+                    bytes: on_its_way,
                 });
             }
+            shared.bytes.fetch_add(total, Relaxed);
             self.began.get_or_insert(at);
             self.total += count;
             shared.sent.fetch_add(count, Relaxed);
@@ -967,6 +1009,8 @@ impl<W: Work> Link<W> {
         let error = Arc::new(error.unwrap_or_else(|| io::ErrorKind::ConnectionAborted.into()));
         let shared = &self.lane.shared;
         shared.sent.fetch_sub(self.sent.len(), Relaxed);
+        let bytes = self.sent.iter().map(|sent| sent.bytes).sum();
+        shared.bytes.fetch_sub(bytes, Relaxed);
         if !self.refuses {
             shared.lost.fetch_add(1, Relaxed);
         }
@@ -985,15 +1029,13 @@ impl<W: Work> Link<W> {
                     body: start + head.length..answers.bytes.len(),
                 })
             });
-        // The service answers one after the other. So it was the turn of the first one, and the
-        // others have lost nothing but their place.
         for (place, sent) in self.sent.drain(..).enumerate() {
-            let lost = cut
-                .take()
-                .unwrap_or_else(|| match self.refuses || place > 0 {
-                    true => Lost::Unread,
-                    false => Lost::Unknown(error.clone()),
-                });
+            let unread = self.refuses || !self.connection.has_left(sent.place);
+            let lost = cut.take().unwrap_or_else(|| match place {
+                _ if unread => Lost::Unread,
+                0 => Lost::Unknown(error.clone()),
+                _ => Lost::Behind(error.clone()),
+            });
             answers.each.push(Answer {
                 job: sent.job,
                 result: Err(lost),
@@ -1133,6 +1175,7 @@ impl<W: Work> Lane<W> {
             since: Cell::new(None),
             confirmed: Cell::new(None),
             expired: Cell::new(false),
+            unanswered: RefCell::default(),
             waker: RefCell::new(None),
             listed: Cell::new(false),
             ended: Cell::new(false),
@@ -1197,11 +1240,14 @@ impl<W: Work> Lane<W> {
     fn failed(&self, error: io::Error) {
         let shared = &self.shared;
         shared.has_opened(None);
-        shared.open.fetch_sub(1, Relaxed);
+        let others = shared.open.fetch_sub(1, Relaxed) - 1;
         if is_shortage(&error) || matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
         {
-            // Those that are there go on.
-            return shared.no_more();
+            shared.no_more();
+            if others > 0 {
+                // Those go on.
+                return;
+            }
         }
         let failed = shared.failed.fetch_add(1, Relaxed) + 1;
         if failed > shared.bounds.patience && shared.ready.load(Relaxed) == 0 {
@@ -1232,6 +1278,10 @@ impl<W: Work> Lane<W> {
             };
             watch.confirmed.set(Some((since, confirmed, last)));
             if last.elapsed() >= HEADER_TIMEOUT {
+                if !W::READS {
+                    watch.unanswered.borrow_mut().get_or_insert_with(unanswered);
+                    return true;
+                }
                 watch.expired.set(true);
                 if let Some(waker) = watch.waker.borrow_mut().take() {
                     waker.wake();
@@ -1313,7 +1363,11 @@ pub(super) async fn run<W: Work>(shared: Arc<Shared<W>>, number: usize, stop: &A
             looked = now;
             lane.look_after();
         }
-        while tasks.try_join_next().is_some() {}
+        while let Some(ended) = tasks.try_join_next() {
+            if let Err(Ok(panic)) = ended.map_err(|error| error.try_into_panic()) {
+                std::panic::resume_unwind(panic);
+            }
+        }
         tokio::select! {
             _ = ticks.tick() => {}
             () = exchange.told(number) => {}

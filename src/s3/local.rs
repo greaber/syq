@@ -80,12 +80,15 @@ impl Source {
         }
     }
     pub fn open(&self) -> Result<File> {
-        self.open_held(&mut None)
+        let path = RelativePath::new(&self.path)?;
+        self.prepare(self.root.open_regular_read_known(&path)?)
     }
-    /// [`Self::open`], with `held` keeping its directory open for the next one there.
+    /// The same, with `held` keeping its directory open for the next one there.
     fn open_held(&self, held: &mut Option<HeldParent>) -> Result<File> {
         let path = RelativePath::new(&self.path)?;
-        let (file, metadata) = self.root.open_regular_read_held(&path, held)?;
+        self.prepare(self.root.open_regular_read_held(&path, held)?)
+    }
+    fn prepare(&self, (file, metadata): (File, std::fs::Metadata)) -> Result<File> {
         self.check_metadata(&metadata, &file)?;
         crate::inode_metadata::prepare_read(&file, self.open_noatime);
         if self.meta.len == 0 && self.root.may_understate_sizes_on(self.meta.dev) {

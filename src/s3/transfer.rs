@@ -1202,9 +1202,9 @@ impl Engine {
                 if self.args.copy_policy.prune_before {
                     self.prune(std::mem::take(&mut prune), None).await?;
                 }
-                let mut places = places.into_iter();
+                let mut position = 0..;
                 let copied = parallel(plan, workers, |source| {
-                    let index = places.next().expect("each has its place");
+                    let index = places.of(position.next().unwrap());
                     let listed = self.listed(index, &source.key);
                     self.clone()
                         .upload_one(source, listed, multipart_files, index)
@@ -2245,13 +2245,13 @@ impl Engine {
     fn probably<'a>(
         &'a self,
         plan: &'a [Source],
-        places: &'a [usize],
+        places: &'a bulk::Places,
     ) -> impl Fn(usize) -> Option<Listed> + 'a {
         let others = self.discovery.get().is_some_and(Discovery::shows_others);
         let guesses = !self.short_of_memory();
         move |i| {
             let source = &plan[i];
-            match self.known(places[i], &source.key) {
+            match self.known(places.of(i), &source.key) {
                 known if !guesses => known,
                 None if others => Some(Listed::Absent),
                 // What is remembered of the object shows whether to replace it, without asking.
@@ -3722,8 +3722,8 @@ impl Engine {
                 .max(1),
             client::ListOptions {
                 matcher,
-                retain_details: self.args.selection.expressions.uses_source_s3_time()
-                    || self.in_bulk.load(Relaxed),
+                retain_times: self.args.selection.expressions.uses_source_s3_time(),
+                retain_etags: self.in_bulk.load(Relaxed),
                 slots: None,
                 requests,
                 first,
@@ -7364,8 +7364,14 @@ mod tests {
             }));
         }
         assert!(engine.seen.set(seen.into()).is_ok());
-        assert_eq!(engine.probably(&plan, &[0, 1])(0), Some(Listed::Unknown));
-        assert_eq!(engine.probably(&plan, &[0, 1])(1), Some(Listed::Absent));
+        assert_eq!(
+            engine.probably(&plan, &bulk::Places::AS_THEY_ARE)(0),
+            Some(Listed::Unknown)
+        );
+        assert_eq!(
+            engine.probably(&plan, &bulk::Places::AS_THEY_ARE)(1),
+            Some(Listed::Absent)
+        );
         // That must not take buffers from files that turn out to need none.
         let tight = || (512 << 20) - 1;
         engine.tuning = super::super::tuning::Tuning::with_memory(
@@ -7374,7 +7380,10 @@ mod tests {
             Arc::default(),
             tight,
         );
-        assert_eq!(engine.probably(&plan, &[0, 1])(1), Some(Listed::Unknown));
+        assert_eq!(
+            engine.probably(&plan, &bulk::Places::AS_THEY_ARE)(1),
+            Some(Listed::Unknown)
+        );
     }
 
     /// There is one for each file that is sent at once, as far as the copy can tell

@@ -53,6 +53,10 @@ pub(super) struct Setup {
     pub most: usize,
     /// The largest contents of an object.
     pub largest: usize,
+    /// The most requests on their way on a connection, if it is less than usual.
+    pub deepest: usize,
+    /// Memory for what is on its way.
+    pub memory: u64,
     /// How often requests are sent again.
     pub retries: u32,
 }
@@ -136,6 +140,8 @@ impl<W: Work> Lanes<W> {
             Pace::new(setup.first, setup.most),
             Bounds {
                 largest: setup.largest,
+                deepest: setup.deepest.min(lane::DEEPEST),
+                on_the_way: setup.memory as usize,
                 most_requests,
                 patience: setup.retries,
                 processors: cores,
@@ -155,6 +161,7 @@ impl<W: Work> Lanes<W> {
             let runtime = Runtime(Some({ runtime }.enable_all().build()?));
             let thread = std::thread::Builder::new().name("syq-s3-lane".into());
             lanes.threads.push(thread.spawn(move || {
+                let _alarm = lane::Alarm(shared.clone());
                 let tasks = tokio::task::LocalSet::new();
                 let run = lane::run(shared, number, &stop);
                 tasks.block_on(runtime.0.as_ref().expect("it is there"), run);
@@ -172,13 +179,16 @@ impl<W: Work> Lanes<W> {
         Caller(self.shared.clone())
     }
 
-    /// Waits until all jobs are finished.
-    pub async fn finished(&mut self) {
+    /// Waits until all jobs are finished. It fails if something has gone wrong in syq itself.
+    pub async fn finished(&mut self) -> anyhow::Result<()> {
         let exchange = &self.shared.clone().exchange;
         while !exchange.is_over() {
             exchange.ended().await;
         }
         super::diagnostics::lanes_ended(self.shared.totals());
+        let panicked = self.shared.panicked.load(Relaxed);
+        anyhow::ensure!(!panicked, "a thread that copies small files has panicked");
+        Ok(())
     }
 
     /// End everything, whether or not it is finished, and wait for what deals with files.

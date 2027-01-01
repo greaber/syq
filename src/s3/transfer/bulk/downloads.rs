@@ -220,6 +220,11 @@ impl Downloads {
 
 impl Work for Downloads {
     type Job = Job<Fetch, Asked>;
+    const READS: bool = true;
+
+    fn expects(&self, job: &Self::Job) -> usize {
+        job.what().job.size as usize
+    }
 
     fn prepare(&self, most: usize, requests: &mut Requests<Self::Job>) -> Prepared {
         let (jobs, prepared) = self.jobs.take(most);
@@ -383,6 +388,8 @@ impl Engine {
             && !self.args.copy_policy.moving
             && !expressions.active()
             && expressions.update.is_none()
+            // Each directory would have to be made writable first.
+            && self.args.widen_dirs == WidenDirs::None
             && !self.suits_directories(&destination.root);
         if !suits {
             return None;
@@ -395,6 +402,8 @@ impl Engine {
             guess: true,
             most: self.room_for_lanes(),
             largest: SMALL as usize,
+            deepest: usize::MAX,
+            memory: memory_for_lanes(),
             retries: self.options.retries,
         };
         let work = Arc::new(Downloads {

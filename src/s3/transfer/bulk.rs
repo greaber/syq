@@ -27,7 +27,7 @@ use std::{
 
 mod downloads;
 mod uploads;
-pub(super) use uploads::Finding;
+pub(super) use uploads::{Finding, Places};
 
 /// The largest file that goes this way.
 const SMALL: u64 = 128 << 10;
@@ -41,6 +41,12 @@ fn few() -> usize {
 /// The most connections to begin with, and that there ever are.
 const FIRST: usize = 4 << 10;
 const MOST: usize = 16 << 10;
+
+/// Memory for requests and answers on their way: an eighth of what there is, within bounds. The
+/// most is enough for 25 Gbit/s over a quarter of a second.
+fn memory_for_lanes() -> u64 {
+    (crate::s3::tuning::initial_memory() / 8).clamp(64 << 20, 1 << 30)
+}
 
 /// When to ask the SDK for other credentials, if these still work for the time that is `left`.
 fn until_others_are_due(left: Duration) -> Duration {
@@ -58,9 +64,9 @@ fn until_others_are_due(left: Duration) -> Duration {
     }
 }
 
-/// While this way is new, it is only taken if `SYQ_S3_LANES` says so: `1` for as many files as
-/// it is good for. Tests have any number go this way with `all`, and with `all:3` over at most
-/// so many connections, which then have several requests on their way.
+/// While this way is new, it is only taken if `SYQ_S3_LANES` is `1`, for as many files as it is
+/// good for. In debug builds, tests have any number go this way with `all`, and with `all:3` over
+/// at most so many connections, which then have several requests on their way.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Asked {
     Many,
@@ -72,6 +78,7 @@ fn lanes_asked_for() -> Option<Asked> {
         let asked = std::env::var("SYQ_S3_LANES").ok()?;
         match asked.strip_prefix("all") {
             None => (asked == "1").then_some(Asked::Many),
+            _ if !cfg!(debug_assertions) => None,
             Some("") => Some(Asked::All(MOST)),
             Some(most) => most.strip_prefix(':')?.parse().ok().map(Asked::All),
         }
@@ -87,6 +94,8 @@ struct Job<T, S> {
     group: Arc<[T]>,
     index: u32,
     tries: u32,
+    /// As long as it is tried again, a copy that gets nothing else done stands still.
+    again: Option<stall::Again>,
     /// How often nobody has even looked at its request.
     unread: u32,
     /// The template of its last request, and what else is to know of that.
@@ -118,17 +127,26 @@ trait Bulk: Work<Job = Job<Self::What, Self::Sent>> {
         const UNREAD: u32 = 100;
         let (jobs, ending) = (self.jobs(), Ending::of(&answer, bytes));
         let mut job = answer.job;
-        match answer.result {
-            Err(Lost::Unread) if job.unread < UNREAD => {
-                job.unread += 1;
-                jobs.put_back(job, None);
-                return false;
-            }
-            Err(Lost::Cut(_)) => {
-                jobs.try_again(job, ending, false, None);
-                return true;
-            }
-            _ => {}
+        // Nothing is lost if something is read twice. But a service can have stored a file before
+        // the connection ended, and then sending it again is another attempt.
+        let free = match &answer.result {
+            Err(Lost::Unread) => true,
+            Err(Lost::Behind(_)) => Self::READS,
+            _ => false,
+        };
+        if free && job.unread < UNREAD {
+            job.unread += 1;
+            jobs.put_back(job, None);
+            return false;
+        }
+        if let Err(Lost::Cut(_)) = answer.result {
+            jobs.try_again(job, ending, false, None);
+            return true;
+        }
+        if let Err(Lost::Behind(_)) = answer.result {
+            // That one connection has ended counts once.
+            jobs.try_again_among_others(job, ending);
+            return false;
         }
         match ending.verdict() {
             Verdict::Again { throttled, wait } => {
@@ -154,10 +172,12 @@ trait Bulk: Work<Job = Job<Self::What, Self::Sent>> {
 /// thread or a lane, which then have to say what has come of them.
 struct Jobs<T, S> {
     waiting: Mutex<Waiting<T, S>>,
-    /// How many wait, how many somebody has, and how many others may come.
+    /// How many wait, and how many others may come.
     count: AtomicUsize,
-    under_way: AtomicUsize,
     expected: AtomicUsize,
+    /// Of how many nothing has come yet, wherever they are. Nobody has to look in two places for
+    /// those that go back and forth.
+    unfinished: AtomicUsize,
     /// Some have come, and no others do.
     begun: AtomicBool,
     complete: AtomicBool,
@@ -231,8 +251,8 @@ impl<T: Clone, S: Default> Jobs<T, S> {
                 later: Vec::new(),
             }),
             count: AtomicUsize::new(0),
-            under_way: AtomicUsize::new(0),
             expected: AtomicUsize::new(expected),
+            unfinished: AtomicUsize::new(0),
             begun: AtomicBool::new(false),
             complete: AtomicBool::new(false),
             retries,
@@ -253,6 +273,7 @@ impl<T: Clone, S: Default> Jobs<T, S> {
         let mut jobs = jobs.into_iter();
         let groups = (0..count.div_ceil(GROUP)).map(|_| jobs.by_ref().take(GROUP).collect());
         let groups: Vec<Arc<[T]>> = groups.collect();
+        self.unfinished.fetch_add(count, Relaxed);
         let mut waiting = self.waiting.lock().unwrap();
         self.count.fetch_add(count, Relaxed);
         waiting.groups.extend(groups);
@@ -279,12 +300,7 @@ impl<T: Clone, S: Default> Jobs<T, S> {
 
     /// Whether everything has come of all jobs, and no others come.
     fn is_over(&self) -> bool {
-        // A job that is put back counts as waiting before it stops being under way, and the
-        // other way round. So whoever looks for both has to look twice for one of them.
-        self.complete.load(Acquire)
-            && self.under_way.load(Acquire) == 0
-            && self.count.load(Acquire) == 0
-            && self.under_way.load(Acquire) == 0
+        self.complete.load(Acquire) && self.unfinished.load(Acquire) == 0
     }
 
     /// Take the next jobs, `most` of them, and tell whether there are others.
@@ -309,6 +325,7 @@ impl<T: Clone, S: Default> Jobs<T, S> {
                 group: group.clone(),
                 index: index as u32,
                 tries: 0,
+                again: None,
                 unread: 0,
                 template: 0,
                 sent: S::default(),
@@ -323,14 +340,13 @@ impl<T: Clone, S: Default> Jobs<T, S> {
             true => Prepared::None(waiting.later.iter().map(|(at, _)| *at).min()),
             false => Prepared::Some,
         };
-        self.under_way.fetch_add(jobs.len(), Relaxed);
-        self.count.fetch_sub(jobs.len(), Release);
+        self.count.fetch_sub(jobs.len(), Relaxed);
         (jobs, prepared)
     }
 
     /// Something has come of so many jobs that were taken.
     fn done(&self, jobs: usize) {
-        self.under_way.fetch_sub(jobs, Release);
+        self.unfinished.fetch_sub(jobs, Release);
     }
 
     fn put_back(&self, job: Job<T, S>, after: Option<Duration>) {
@@ -340,8 +356,6 @@ impl<T: Clone, S: Default> Jobs<T, S> {
             None => waiting.again.push(job),
         }
         self.count.fetch_add(1, Relaxed);
-        drop(waiting);
-        self.done(1);
     }
 
     fn leave(&self, job: &Job<T, S>) {
@@ -360,8 +374,7 @@ impl<T: Clone, S: Default> Jobs<T, S> {
             jobs.iter().for_each(|job| self.leave(job));
         }
         let later = std::mem::take(&mut self.waiting.lock().unwrap().later);
-        self.under_way.fetch_add(later.len(), Relaxed);
-        self.count.fetch_sub(later.len(), Release);
+        self.count.fetch_sub(later.len(), Relaxed);
         later.iter().for_each(|(_, job)| self.leave(job));
     }
 
@@ -377,6 +390,7 @@ impl<T: Clone, S: Default> Jobs<T, S> {
         if throttled {
             self.outage.refused();
         }
+        stall::failed(ending.failure());
         if job.tries >= self.retries {
             self.outage.exhausted();
             return self.fail(job, ending);
@@ -385,7 +399,19 @@ impl<T: Clone, S: Default> Jobs<T, S> {
         // that was refused can soon go again. The others may be done by then.
         let usual = retry::delay(job.tries, throttled && job.tries > 0);
         job.tries += 1;
+        job.again.get_or_insert_with(stall::again);
         self.put_back(job, Some(wait.unwrap_or_default().max(usual)));
+    }
+
+    /// The same for one that was lost with others, which says no more about the service than that
+    /// the first of them was.
+    fn try_again_among_others(&self, mut job: Job<T, S>, ending: Ending) {
+        if job.tries >= self.retries {
+            return self.fail(job, ending);
+        }
+        let usual = retry::delay(job.tries, false);
+        job.tries += 1;
+        self.put_back(job, Some(usual));
     }
 
     /// The usual way has to find out what is the matter with this one.
@@ -433,13 +459,14 @@ impl Engine {
     /// Whether copies of many small files can go by way of the lanes. What a user has fixed
     /// or what someone else signs for goes the usual way.
     fn suits_lanes(&self) -> bool {
-        let fixed = self.request_limits() != (None, None) || self.object_limit().is_some();
+        let fixed = self.request_limits() != (None, None);
         let asked = match lanes_asked_for() {
             Some(Asked::All(_)) => true,
             Some(Asked::Many) => !fixed && self.options.automatic_concurrency,
             None => false,
         };
         asked
+            && self.object_limit().is_none()
             && matches!(self.options.route, Route::Upload | Route::Download)
             && self.authorization.is_none()
             && self.source.is_none()
@@ -563,13 +590,16 @@ impl Engine {
             tokio::time::sleep(until_others_are_due(left.unwrap_or_default())).await;
         };
         let event = async {
-            tokio::select! {
-                () = lanes.finished() => Event::Finished,
+            Ok(tokio::select! {
+                finished = lanes.finished() => {
+                    finished?;
+                    Event::Finished
+                }
                 () = jobs.failures.notified() => Event::Failed,
                 () = expiring => Event::Expires,
-            }
+            })
         };
-        self.unless_cancelled(event).await
+        self.unless_cancelled(event).await?
     }
 
     /// The most connections that there is room for.
