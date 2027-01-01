@@ -1554,3 +1554,63 @@ async fn directory_buckets_and_their_access_points_list_only_prefixes_that_end_i
         }
     }
 }
+
+/// Ceph shows by its answers. What is known of it then goes for that endpoint alone, whether
+/// the bucket was named in the path or in the host.
+#[test]
+fn ceph_shows_by_its_answers() {
+    for (id, ceph) in [
+        (
+            "tx00000c10b4c2d9542a427-006b37d306-9b2a60e3-nbg1-prod1-ceph3",
+            true,
+        ),
+        (
+            "tx00000d32327488546dd84-006b37fff4-1260762415-default",
+            true,
+        ),
+        ("tx00000d32327488546dd84-006b37fff4-1260762415-", false),
+        ("tx00000d32327488546dd84-006b37fff4", false),
+        (
+            "tx00000d32327488546dd8g-006b37fff4-1260762415-default",
+            false,
+        ),
+        ("04efb855-5551-4212-bf93-e41a059072a1", false),
+        ("18F6B1BFF21D336E", false),
+        ("", false),
+    ] {
+        assert_eq!(is_ceph_request(id), ceph, "{id}");
+    }
+    let note = |uri: &str, name: &'static str, value: &'static str| {
+        let mut headers = aws_smithy_runtime_api::http::Headers::new();
+        headers.insert(name, value);
+        note_service(uri, &headers);
+    };
+    let ceph = "Ceph Object Gateway (squid)";
+    note(
+        "https://path.ceph-test.example/b?list-type=2",
+        "server",
+        ceph,
+    );
+    note(
+        "https://b.host.ceph-test.example:8443/?prefix=a",
+        "server",
+        ceph,
+    );
+    note("https://minio.ceph-test.example/b", "server", "MinIO");
+    for (endpoint, bucket, known) in [
+        ("https://path.ceph-test.example", "b", true),
+        ("https://path.ceph-test.example/", "other", true),
+        ("https://path.ceph-test.example:443", "b", true),
+        ("https://path.ceph-test.example:8443", "b", false),
+        ("https://path.ceph-test.example", "b--x-s3", false),
+        ("https://host.ceph-test.example:8443", "b", true),
+        ("https://host.ceph-test.example:8443", "other", false),
+        ("https://host.ceph-test.example", "b", false),
+        ("https://minio.ceph-test.example", "b", false),
+        ("https://ceph-test.example", "b", false),
+    ] {
+        let order = order(Some(endpoint), bucket);
+        assert_eq!(order.is_some(), known, "{endpoint} {bucket}");
+        assert!(order.is_none_or(|order| order == Order::Bytes));
+    }
+}

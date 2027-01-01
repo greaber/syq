@@ -2050,7 +2050,9 @@ pub(super) async fn list_limited(
         inner: listing::S3,
         root: &'a str,
         discovery_denied: AtomicBool,
+        /// The order of its keys, or else where it is, as the first page can still tell.
         order: Option<engine::Order>,
+        told_at: Option<&'a str>,
         starts: engine::Starts,
         /// Whether its listings have kept to that, and whether there are ranges.
         ordered: AtomicBool,
@@ -2118,7 +2120,12 @@ pub(super) async fn list_limited(
             self.beside_copies.is_some()
         }
         fn order(&self) -> Option<engine::Order> {
-            self.order.filter(|_| self.ordered.load(Relaxed))
+            let told = || listing::order(Some(self.told_at?), &self.inner.bucket);
+            let order = self.order.or_else(told);
+            order.filter(|_| self.ordered.load(Relaxed))
+        }
+        fn may_tell_order(&self) -> bool {
+            self.told_at.is_some()
         }
         fn starts(&self) -> engine::Starts {
             self.starts.clone()
@@ -2143,7 +2150,7 @@ pub(super) async fn list_limited(
             begun: UnboundedSender<engine::Begun>,
         ) -> Result<engine::Keys> {
             // Copies can begin with these, so the markers have to come first.
-            if !self.order.is_some_and(engine::Order::is_settled) {
+            if !self.order().is_some_and(engine::Order::is_settled) {
                 let inner = &self.inner;
                 let page = inner.request(prefix, false, token, start_after, most as i32);
                 let page = self.ask(prefix, false, token, start_after, page).await?;
@@ -2294,6 +2301,7 @@ pub(super) async fn list_limited(
         root: prefix,
         discovery_denied: AtomicBool::new(false),
         order: listing::order(endpoint, bucket).filter(|_| !without_ranges),
+        told_at: endpoint.filter(|_| !without_ranges && listing::may_tell_order(endpoint, bucket)),
         starts: engine::Starts::default(),
         ordered: AtomicBool::new(true),
         ranges: AtomicBool::new(false),
@@ -2339,6 +2347,9 @@ pub(super) async fn list_limited(
     let expected = places.and_then(|seen| seen.expected(prefix));
     let plan = expected.clone();
     let mut plan = plan.and_then(|expected| expected.plan(&store, width));
+    // An earlier copy can have noted the order.
+    let noted = expected.as_ref().and_then(|expected| expected.order);
+    store.order = store.order.or(noted.filter(|_| store.told_at.is_some()));
     // If objects are given to somebody early, a file could be copied before the marker of
     // its directory is known.
     let in_ranges = store.order.is_some() && concurrency > 1 && given.each.is_none();
@@ -2436,6 +2447,10 @@ pub(super) async fn list_limited(
             if fallback { 1 } else { concurrency },
             prune.as_ref(),
             |entry| {
+                if !given.any && given.each.is_some() {
+                    given.starts_over |=
+                        matcher.is_none() && concurrency > 1 && store.order().is_some();
+                }
                 let directory = is_directory_marker(&entry.key, entry.size);
                 match exclusion(matcher, prefix, &entry.key, directory, &subtrees) {
                     Some(exclusion) => {

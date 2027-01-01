@@ -51,6 +51,8 @@ struct State {
     pauses: AtomicUsize,
     /// Refuse a listing that starts after a key.
     from_start_only: AtomicBool,
+    /// What answers to listings name as the server.
+    server: Mutex<&'static str>,
     /// Refuse a listing that asks for fewer keys than usual, and how many have been.
     whole_pages: AtomicBool,
     too_small: AtomicUsize,
@@ -400,6 +402,10 @@ fn respond(
             if state.google.load(Ordering::Relaxed) {
                 fields.push(("x-goog-metageneration".into(), "1".into()));
             }
+            match *state.server.lock().unwrap() {
+                id if id.starts_with("tx") => fields.push(("x-amz-request-id".into(), id.into())),
+                name => fields.push(("Server".into(), name.into())),
+            }
             let reads = state.halves.load(Ordering::Relaxed);
             if reads > 0 && delimiter.is_empty() {
                 drop(objects);
@@ -532,6 +538,7 @@ impl Store {
             halves: AtomicUsize::new(0),
             pauses: AtomicUsize::new(0),
             from_start_only: AtomicBool::new(false),
+            server: Mutex::new("stand-in"),
             whole_pages: AtomicBool::new(false),
             too_small: AtomicUsize::new(0),
             backwards: AtomicBool::new(false),
@@ -2194,8 +2201,11 @@ fn a_rerun_of_a_download_asks_for_all_of_a_large_directory_at_once() {
             store.state.whole_pages.store(refuses, Ordering::Relaxed);
             let mut command = store.command_of("cp", &DOWNLOAD);
             command.env("SYQ_TEST_S3_KNOWN_AS", &known);
+            store.state.log.lock().unwrap().clear();
             let output = command.capture_output().unwrap();
             assert!(output.status.success(), "{}", output_text(&output));
+            let log = store.state.log.lock().unwrap().join("\n");
+            assert!(!log.contains("GET "), "{log}");
             let refused = store.state.too_small.swap(0, Ordering::Relaxed);
             assert_eq!(refused > 0, refuses, "{service}");
         }

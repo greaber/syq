@@ -874,6 +874,50 @@ fn a_download_begins_within_the_first_page_and_keeps_to_a_request_limit() {
     }
 }
 
+/// Ceph, which many storage providers run, shows with the first page that it is that. Then
+/// the rest is listed in ranges. An earlier copy has noted it.
+#[test]
+fn a_service_that_turns_out_to_be_ceph_is_listed_in_ranges() {
+    let keys: Vec<_> = (0..6000).map(|f| format!("d/{f:04}")).collect();
+    let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+    for (server, ceph) in [
+        ("Ceph Object Gateway (squid)", true),
+        ("tx00000c10b4c2d9542a427-006b37d306-9b2a60e3-zone-1", true),
+        ("tx00000c10b4c2d9542a427-006b37d306", false),
+        ("MinIO", false),
+    ] {
+        let mut store = listed(&keys, 0);
+        store.ordered = "0";
+        *store.state.server.lock().unwrap() = server;
+        let after = || store.state.after_key.swap(0, Ordering::Relaxed);
+        let mut find = store.command_of("find", &["--on", "s3://bucket", "d/"]);
+        let output = find.capture_output().unwrap();
+        assert!(output.status.success(), "{}", output_text(&output));
+        let mut found: Vec<_> = std::str::from_utf8(&output.stdout)
+            .unwrap()
+            .lines()
+            .collect();
+        found.sort_unstable();
+        assert_eq!((found, after() > 0), (keys.clone(), ceph), "{server}");
+
+        let some = "--where=src.path glob '**/??00'";
+        let args = ["--from", "s3://bucket", "d", some, "--as", "out"];
+        store.cp(&args);
+        assert_eq!(after() > 0, ceph, "{server}");
+        // All parts at once, without a look at the first page.
+        store.cp(&args);
+        let after = after();
+        assert_eq!(after > 20, ceph, "{server}: {after}");
+        // Before something is deleted, all is listed again, as the order is not documented.
+        std::fs::write(store.path("out/extra"), "x").unwrap();
+        store.state.starts.store(0, Ordering::Relaxed);
+        store.cp(&[&args[..], &["--prune"]].concat());
+        assert!(!store.path("out/extra").exists());
+        let listings = store.state.starts.load(Ordering::Relaxed);
+        assert_eq!(listings, 1 + usize::from(ceph), "{server}");
+    }
+}
+
 /// How a move runs its copy.
 const MOVES: &str = "--compare-contents";
 
