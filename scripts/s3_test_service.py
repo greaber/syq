@@ -3,7 +3,8 @@ r"""Replay measured S3 behavior with the private Linux storage fixture.
 
 After setup.sh env, put the tools from the pinned nixpkgs on PATH and run
 
-    nix shell --inputs-from . nixpkgs#caddy nixpkgs#openssl.bin --command \
+    nix --extra-experimental-features 'nix-command flakes' shell --inputs-from . \
+      nixpkgs#caddy nixpkgs#openssl.bin nixpkgs#ethtool --command \
       python3 scripts/test_network.py --s3 --net-admin \
       python3 scripts/s3_test_service.py PROFILE.json COMMAND [ARG ...]
 
@@ -14,43 +15,53 @@ another 24 ms to return a GET, try this synthetic profile. All times are in ms.
      "queue_packets": 1000, "get_ms": 24, "put_ms": 40, "head_ms": 10,
      "list_ms": 35, "page_ms": 4, "token": "last"}
 
-Use the endpoint, test bucket, credentials and CA from the environment, as in
-test_network.py --s3. Only HTTPS to the fixture sees the link delays. The two
-directions have separate queues. Give each room for the delayed packets plus
-space for a burst. Without a rate the only limit is what the host can move.
+Run as a non-root user. Use the endpoint, test bucket, credentials and CA
+from the environment, as in test_network.py --s3. Use a fresh private network
+without --rtt, one profile per network. Run several copies within COMMAND
+to share an in-memory bucket. The host needs Linux ifb support. Only HTTPS to the fixture
+sees the link delays. Each direction has its own queue after the sender.
+Give each room for the delayed packets plus space for a burst. Without a
+rate the only limit is what the host can move.
 Packets have a 1,500 byte MTU. Offloads are off unless "offloads" is true.
 
 Use "h2" to offer HTTP/2 as well. A list can put the next token "first" or
 "last", use "chunked" framing and add "padding" spaces to each object entry.
 "list_ms" includes the time to fetch the page locally. "names_ms" adds a
 wait before the first byte per thousand entries. "page_ms" paces the body
-in 16 KiB blocks per thousand entries. "first_list_ms" and "first_page_ms"
-add time on the first listing per client port. "ordered" uses a private alias
-that makes release builds divide listings as on an ordered service.
+in blocks of at most 16 KiB per thousand entries. "first_list_ms" and
+"first_page_ms" add time on the first listing per client port. "ordered"
+uses a private alias that makes release builds divide listings as on an
+ordered service.
 
 Calibrate these separately against cold and reused connections. A replay
 doesn't measure how many connections a provider takes, or reproduce its
 congestion control. Check a whole copy against independent observations.
 A slow proxy or a full queue can limit the copy. Look at delays, drops and
-resends before drawing conclusions about the client. The method delays use
-separate queues for the store's return traffic, including acknowledgments.
-They can slow large transfers too. Use these profiles for small objects.
+resends before drawing conclusions about the client. The summary counts
+listings that took longer to prepare than their configured wait and shows
+the largest overrun. TCP retransmissions include local store traffic.
+Drops on loopback invalidate a run. Method waits hold the store's response
+in memory before sending it. Use these profiles for small objects.
 """
 import argparse
 import asyncio
 import collections
+import concurrent.futures
 import contextlib
 import dataclasses
+import gzip
 import http.client
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from tooling import ForwardSignals, ToolError, report_errors
@@ -101,10 +112,8 @@ class Profile:
         if any(0 < rate < 0.000001 for rate in (self.up_mbit, self.down_mbit)):
             raise ValueError("a nonzero rate must be at least one bit per second")
 
-    def upstreams(self):
-        for i, method in enumerate(DATA, 2):
-            if wait := getattr(self, f"{method.lower()}_ms"):
-                yield method, f"127.0.0.{i}", wait
+    def waits(self):
+        return {name: ms for name in DATA if (ms := getattr(self, name.lower() + "_ms"))}
 
 
 def net_admin():
@@ -115,7 +124,10 @@ def net_admin():
 
 
 def check_network():
+    # Clearing inheritable and ambient capabilities on exec is sufficient
+    # for an ordinary user. UID 0 could retain CAP_NET_ADMIN in the workload.
     if not (sys.platform == "linux"
+            and os.geteuid() != 0
             and os.environ.get("AWS_ENDPOINT_URL_S3") == "http://127.0.0.1:9000"
             and os.environ.get("SYQ_TEST_BUCKET") == "syq-test"
             and socket.if_nameindex() == [(1, "lo")]
@@ -123,7 +135,14 @@ def check_network():
             and Path("/run/nsswitch").is_file() and Path("/run/nsswitch").samefile("/etc/nsswitch.conf")
             and Path("/proc/self/uid_map").read_text().split()[2:] == ["1"]
             and net_admin()):
-        raise ToolError("run inside scripts/test_network.py --s3 --net-admin")
+        raise ToolError("run inside scripts/test_network.py --s3 --net-admin as a non-root user, "
+                        "one profile per fresh network")
+    for tool in ("ip", "tc", "ethtool", "caddy", "openssl", "setpriv"):
+        if not shutil.which(tool):
+            raise ToolError(f"S3 test service needs {tool} on PATH")
+    existing = json.loads(subprocess.check_output(["tc", "-j", "qdisc", "show", "dev", "lo"]))
+    if any(q["kind"] != "noqueue" for q in existing):
+        raise ToolError("use a fresh test network without --rtt")
 
 
 def configure_link(p):
@@ -135,51 +154,61 @@ def configure_link(p):
         run("ethtool", "-K", "lo", "tso", "off", "gso", "off", "gro", "off")
     # Keep a closed connection's local port occupied as it would be off loopback.
     Path("/proc/sys/net/ipv4/tcp_tw_reuse").write_text("0\n")
-    # Each method gets its own upstream source address. Delay the store's
-    # responses, skipping the initial handshake. Only listings go through Python.
-    waits = list(p.upstreams())
-    bypass = 3 + len(waits)
-    run("tc", "qdisc", "add", "dev", "lo", "root", "handle", "1:",
-        "prio", "bands", str(bypass), "priomap", *([str(bypass - 1)] * 16))
+    # An outgoing queue can tell TCP that it is full before the packet
+    # leaves. Put the queues on ingress so a dropped packet really is lost.
+    run("tc", "qdisc", "add", "dev", "lo", "clsact")
 
-    def classify(band, *match):
-        run("tc", "filter", "add", "dev", "lo", "parent", "1:", "protocol", "ip", "prio", str(band),
-            "u32", "match", "ip", "protocol", "6", "0xff", *match, "flowid", f"1:{band}")
-
-    def delay(band, ms, packets, rate=0):
+    def delay(name, band, port, rate):
+        device = "syq-" + name
+        run("ip", "link", "add", device, "type", "ifb")
+        run("ip", "link", "set", "dev", device, "up", "mtu", "1500")
         extra = ["rate", f"{round(rate * 1_000_000)}bit"] if rate else []
-        run("tc", "qdisc", "add", "dev", "lo", "parent", f"1:{band}", "handle", f"{band}0:",
-            "netem", "limit", str(packets), "delay", f"{ms:.6f}ms", *extra)
+        run("tc", "qdisc", "add", "dev", device, "root", "handle", f"{band}0:",
+            "netem", "limit", str(p.queue_packets), "delay", f"{p.rtt_ms / 2:.6f}ms", *extra)
+        run("tc", "filter", "add", "dev", "lo", "ingress", "protocol", "ip", "prio", str(band * 10),
+            "u32", "match", "ip", "protocol", "6", "0xff", "match", "ip", port, str(HTTPS), "0xffff",
+            "action", "mirred", "egress", "redirect", "dev", device)
 
-    for band, (port, rate) in enumerate((("dport", p.up_mbit), ("sport", p.down_mbit)), 1):
-        delay(band, p.rtt_ms / 2, p.queue_packets, rate)
-        classify(band, "match", "ip", port, str(HTTPS), "0xffff")
-    for band, (_, address, wait) in enumerate(waits, 3):
-        # A long service delay may hold many more packets than the path.
-        # Byte 33 holds the TCP flags on this IPv4 loopback, without IP options.
-        delay(band, wait, 1_000_000)
-        classify(band, "match", "ip", "sport", "9000", "0xffff", "match", "ip", "dst", address + "/32",
-                 "match", "u8", "0", "0x02", "at", "33")
+    delay("up", 1, "dport", p.up_mbit)
+    delay("down", 2, "sport", p.down_mbit)
+
+
+def network_counts():
+    link, = json.loads(subprocess.check_output(["ip", "-s", "-j", "link", "show", "dev", "lo"]))
+    fields, values = (line.split() for line in Path("/proc/net/snmp").read_text().splitlines()
+                      if line.startswith("Tcp:"))
+    return {"loopback_drops": link["stats64"]["rx"]["dropped"],
+            "retransmits": int(values[fields.index("RetransSegs")])}
 
 
 def caddyfile(p):
-    # Proxy to Silo directly unless a response needs delaying. Keep the
-    # original request method, path, host and signed headers for every route.
-    def upstream(source=""):
-        return f"""reverse_proxy {LOOPBACK}:9000 {{
+    # A successful forward_auth in an intercept route leaves the original
+    # status, headers and body in place. Wait once after Silo has responded,
+    # without adding a delay to every TCP acknowledgment on the local leg.
+    upstream = f"""reverse_proxy {LOOPBACK}:9000 {{
             transport http {{
                 compression off
-                {source}
                 keepalive_idle_conns_per_host 4096
             }}
         }}"""
 
     routes = ""
-    for method, address, _ in p.upstreams():
+    for method in p.waits():
         routes += f"""
     @{method} method {method}
     handle @{method} {{
-        {upstream(f"local_address {address}")}
+        intercept {{
+            handle_response {{
+                forward_auth unix/./delay.sock {{
+                    uri /{method}
+                    header_up -Authorization
+                    transport http {{
+                        keepalive_idle_conns_per_host 4096
+                    }}
+                }}
+            }}
+        }}
+        {upstream}
     }}"""
     return f"""{{
     admin off
@@ -205,7 +234,7 @@ https://:{HTTPS} {{
         }}
     }}{routes}
     handle {{
-        {upstream()}
+        {upstream}
     }}
 }}
 """
@@ -227,11 +256,47 @@ def page_body(body, profile):
     return body, count + body.count(b"<CommonPrefixes>")
 
 
+connections = threading.local()
+
+
 def fetch(uri, headers):
-    with contextlib.closing(http.client.HTTPConnection(LOOPBACK, 9000, timeout=30)) as conn:
-        conn.request("GET", uri, headers=headers)
-        reply = conn.getresponse()
-        return reply.status, reply.read()
+    # One upstream connection per worker. Opening a fresh connection per
+    # page could exhaust the fixture's port range during a long scan.
+    if not hasattr(connections, "store"):
+        connections.store = http.client.HTTPConnection(LOOPBACK, 9000, timeout=30)
+    store = connections.store
+    try:
+        store.request("GET", uri, headers=headers)
+        reply = store.getresponse()
+        body = reply.read()
+        if reply.getheader("Content-Encoding") == "gzip":
+            body = gzip.decompress(body)
+        return reply.status, body
+    except Exception:
+        store.close()
+        raise
+
+
+async def pause(reader, writer, waits, stats):
+    # Caddy sends a bodyless request to this private Unix socket for each
+    # intercepted reply. The query string may still include the S3 operation.
+    while True:
+        try:
+            request = await reader.readuntil(b"\r\n\r\n")
+        except asyncio.IncompleteReadError:
+            return
+        method, target, _ = request.split(b" ", 2)
+        key = target.partition(b"?")[0].removeprefix(b"/").decode("ascii")
+        if method != b"GET" or key not in waits:
+            raise ValueError("unexpected delay request")
+        seconds = waits[key] / 1000
+        start = time.monotonic()
+        await asyncio.sleep(seconds)
+        late = round((time.monotonic() - start - seconds) * 1000, 3)
+        stats[key] += 1
+        stats["max_delay_overrun_ms"] = max(stats["max_delay_overrun_ms"], late)
+        writer.write(b"HTTP/1.1 204 No Content\r\n\r\n")
+        await writer.drain()
 
 
 async def pages(reader, writer, p, seen, stats):
@@ -255,16 +320,22 @@ async def pages(reader, writer, p, seen, stats):
         if status == 200:
             body, count = page_body(body, p)
         wait = (p.list_ms + p.names_ms * count / 1000 + cold * p.first_list_ms) / 1000
-        await asyncio.sleep(max(0, started + wait - time.monotonic()))
+        left = started + wait - time.monotonic()
+        if left < 0 and wait:
+            stats["late_pages"] += 1
+            stats["max_list_overrun_ms"] = max(stats["max_list_overrun_ms"], round(-left * 1000, 3))
+        await asyncio.sleep(max(0, left))
         now = time.monotonic()
         headers = "Transfer-Encoding: chunked" if p.chunked else f"Content-Length: {len(body)}"
         writer.write(f"HTTP/1.1 {status} Response\r\nContent-Type: application/xml\r\n{headers}\r\n\r\n".encode())
         gap = (p.page_ms + cold * p.first_page_ms) / 1000 * count / 1000
-        last = (len(body) - 1) // 16384
-        for i, offset in enumerate(range(0, len(body), 16384)):
+        # A short nonempty page also needs a first and a last block.
+        size = min(16384, (len(body) + 1) // 2) if gap else 16384
+        last = (len(body) - 1) // size
+        for i, offset in enumerate(range(0, len(body), size)):
             if i and gap:
                 await asyncio.sleep(max(0, now + gap * i / last - time.monotonic()))
-            block = body[offset:offset + 16384]
+            block = body[offset:offset + size]
             writer.write(f"{len(block):x}\r\n".encode() + block + b"\r\n" if p.chunked else block)
             await writer.drain()
         if p.chunked:
@@ -296,7 +367,21 @@ def handshake(host, cert, p, proxy, children):
         return
 
 
+@contextlib.asynccontextmanager
+async def listener(server):
+    async with server:
+        try:
+            yield
+        finally:
+            # A disconnected client may have left a page waiting for its
+            # simulated delay. Don't make shutdown wait for active clients.
+            server.close()
+            server.abort_clients()
+
+
 async def serve(p, command, root, host, children):
+    # Leave room for all 32 simultaneous LISTs and the child process wait.
+    asyncio.get_running_loop().set_default_executor(concurrent.futures.ThreadPoolExecutor(max_workers=33))
     stats = collections.Counter()
     seen = set()
 
@@ -313,8 +398,11 @@ async def serve(p, command, root, host, children):
             writer.close()
 
     async with contextlib.AsyncExitStack() as stack:
-        await stack.enter_async_context(await asyncio.start_server(
-            lambda r, w: handle(pages, r, w, p, seen), LOOPBACK, LIST, backlog=256))
+        await stack.enter_async_context(listener(await asyncio.start_server(
+            lambda r, w: handle(pages, r, w, p, seen), LOOPBACK, LIST, backlog=256)))
+        if waits := p.waits():
+            await stack.enter_async_context(listener(await asyncio.start_unix_server(
+                lambda r, w: handle(pause, r, w, waits), root / "delay.sock", backlog=4096)))
         with subprocess.Popen([*CHILD, "caddy", "run", "--config", "Caddyfile"], cwd=root,
                               env={"HOME": str(root), "PATH": os.environ["PATH"]},
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -325,7 +413,9 @@ async def serve(p, command, root, host, children):
             try:
                 handshake(host, cert, p, proxy, children)
                 configure_link(p)
+                before = network_counts()
                 status, _ = await asyncio.to_thread(children.run, *CHILD, *command, env=env)
+                stats.update({name: end - before[name] for name, end in network_counts().items()})
                 if proxy.poll() is not None:
                     raise ToolError("test TLS proxy stopped during the copy")
             finally:
@@ -334,18 +424,15 @@ async def serve(p, command, root, host, children):
                     proxy.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     proxy.kill()
-        queues = json.loads(subprocess.check_output(["tc", "-s", "-j", "qdisc", "show", "dev", "lo"]))
-        names = ["up", "down", *(method for method, _, _ in p.upstreams())]
-        labels = {f"{i}0:": name for i, name in enumerate(names, 1)}
-        for q in queues:
-            if q["kind"] == "netem":
-                label = labels[q["handle"]]
-                stats[label + "_drops"] = q["drops"]
-                stats[label + "_bytes"] = q["bytes"]
+        queues = json.loads(subprocess.check_output(["tc", "-s", "-j", "qdisc", "show"]))
+        for label in ["up", "down"]:
+            q, = [q for q in queues if q["kind"] == "netem" and q["dev"] == "syq-" + label]
+            stats[label + "_drops"] = q["drops"]
+            stats[label + "_bytes"] = q["bytes"]
         print("S3 test service", json.dumps(stats), file=sys.stderr)
         if status:
             return 128 - status if status < 0 else status
-        return int(bool(stats["errors"] or any(stats[m + "_drops"] for m in DATA)))
+        return int(bool(stats["errors"] or stats["loopback_drops"]))
 
 
 def main():
