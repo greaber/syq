@@ -12,7 +12,7 @@ use crate::s3::{
 /// Maximum file size for the small-upload worker calculation.
 const SMALL_UPLOAD: u64 = 1 << 20;
 /// From this average size on, sending an upload takes long enough to count
-/// ([`in_flight`]).
+/// ([`in_flight`]) also where a round trip takes longer than [`SHORT_ROUND`].
 const LARGER_UPLOAD: u64 = 256 << 10;
 /// The objects in progress when each of them has many parts, which already
 /// keep the request limit busy.
@@ -32,8 +32,8 @@ pub(super) const SMALL_PAYLOAD: u64 = 64 << 10;
 /// client memory per added request. This is an estimate, not a bound.
 const REQUEST_MEMORY: u64 = 256 << 10;
 
-/// The longest round trip over which too many small downloads at once were slower, and the
-/// average size from which on they were.
+/// The longest round trip over which too many small files at once were slower, and the
+/// average size of downloads from which on they were.
 const SHORT_ROUND: Duration = Duration::from_millis(8);
 /// The longest first answer for that. A service can accept connections nearby for a bucket
 /// that is far away, and each request then takes longer than the rule expects.
@@ -54,8 +54,8 @@ fn in_flight(size: u64, answers: f64, answer: Duration) -> usize {
     let takes = answers * answer.as_secs_f64() + size / CONNECTION;
     (PATH * takes / size) as usize
 }
-/// That share of the first answer for an upload to a service nearby. Small files cost their
-/// connections much more than they cost the path, so they pay for fewer at once.
+/// How often that is for an upload to a service nearby. Small files cost their connections
+/// much more than they cost the path, so fewer pay at once.
 fn upload_waits(size: u64) -> f64 {
     (0.25 + 1.5 * size as f64 / (1 << 20) as f64).min(2.0)
 }
@@ -485,16 +485,19 @@ impl Engine {
         let mut kept = 0u64;
         let mut multipart = BTreeMap::<usize, usize>::new();
         self.tuning.usual_parts();
-        // How many of the first files seem to be there already.
+        // How many of the first files seem to be there already. Small ones that need a question
+        // each, whatever a listing says, count as well: it may be all that they need.
         let mut there = 0u64;
+        let trusts = super::discovery::trusts_absence(&self.args);
         for (i, size) in sizes.enumerate() {
             self.count(&mut mix, size);
             if mix.count <= FIRST_FILES {
                 let same = |n| n == size || self.args.ignore_existing;
-                let listed = listed(i);
-                there += u64::from(
-                    matches!(listed, Some(Listed::Present(n) | Listed::Copied(n)) if same(n)),
-                );
+                there += u64::from(match listed(i) {
+                    Some(Listed::Present(n) | Listed::Copied(n)) => same(n),
+                    Some(Listed::Unknown) => size < SMALL_UPLOAD && !trusts,
+                    _ => false,
+                });
             }
             if size <= kept_limit {
                 kept = kept.saturating_add(u64::from(crate::s3::file_body::held_size(size)));

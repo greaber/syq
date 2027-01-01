@@ -170,11 +170,12 @@ once. That takes CPU time and memory, and if the server can't accept them that
 fast, some of them wait for a second. Files of up to about 14 KB on average
 start with fewer connections where that is enough, such as over a slow link.
 With larger files, up to 24 MiB each, syq goes by how many uploads keep a path of
-10 Gbit/s busy, given their size and how soon the service answers. If a round trip
-takes more than 8 ms, it only does so for 256 KiB or more on average. Files under
-1 MiB start with no more than that. Larger ones start with 32 uploads, and go on
-with that many as soon as the first ones show that the path is fast, which takes
-more than 1 Gbit/s. This needs Linux.
+10 Gbit/s busy, given their size and how soon the service answers. It does so if
+most files seem to be new and the service takes about 20 ms or more to answer. If a
+round trip takes more than 8 ms, the files have to be 256 KiB or more on average.
+Files under 1 MiB start with no more than that. Larger ones start with 32 uploads,
+and go on with that many as soon as the first ones show that the path is fast,
+which takes more than 1 Gbit/s. This needs Linux.
 
 Downloads of files under 1 MiB on average start with at most 256 requests. With new
 files of 200 KiB or more on average, and a round trip of 8 ms or less, they start

@@ -1071,6 +1071,16 @@ async fn small_uploads_nearby_start_with_fewer() {
         let found = (requests.limit(), requests.gradual());
         assert_eq!(found, start, "{ms} and {round:?}, {kib} KiB");
     }
+    // If each file needs a question, that may be all it needs.
+    for (policy, fewer) in [("update", true), ("update-if-older", false)] {
+        let (engine, _temp) = route_engine("upload", &["--if-exists", policy]);
+        engine.tuning.observe_control(Duration::from_millis(36));
+        engine.tuning.ahead().set_round(Duration::from_millis(6));
+        let files = std::iter::repeat_n(100 << 10, 4000);
+        let unknown = |_| Some(Listed::Unknown);
+        engine.batch_workers(files, unknown).unwrap();
+        assert_eq!(engine.tuning.request_limit() == 224, fewer, "{policy}");
+    }
 }
 
 #[test]
