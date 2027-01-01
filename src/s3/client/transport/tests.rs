@@ -79,6 +79,12 @@ async fn an_upload_succeeds_only_once_all_of_it_was_sent() {
             // Closing it now could overtake the answer.
             let (done, changed) = &*done;
             drop(changed.wait_while(done.lock().unwrap(), |done| !*done));
+            if whole {
+                return;
+            }
+            // The client closes the connection instead of sending the rest.
+            let rest = std::io::copy(&mut connection, &mut std::io::sink());
+            assert!(rest.unwrap_or(0) < (size - reads) as u64);
         });
         // It does not know how long it is, as one whose rate is limited.
         let piece = bytes::Bytes::from(vec![0; 1 << 20]);

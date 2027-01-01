@@ -41,7 +41,7 @@ use std::{
     net::SocketAddr,
     pin::Pin,
     sync::{
-        atomic::Ordering::{Acquire, Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
         Arc, OnceLock, Weak,
     },
     task::{Context, Poll},
@@ -307,6 +307,43 @@ fn say_empty(request: &mut http::Request<SdkBody>) {
 
 const CHUNK: u64 = crate::s3::file_body::CHUNK as u64;
 
+/// What a connection still has to take of an upload, and whether the answer came too early.
+struct Upload(AtomicU64, AtomicBool);
+struct Uploading {
+    body: SdkBody,
+    upload: Arc<Upload>,
+    flight: Option<Flight>,
+}
+impl Body for Uploading {
+    type Data = bytes::Bytes;
+    type Error = BoxError;
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, BoxError>>> {
+        if self.upload.1.load(Relaxed) {
+            // The connection would go on with the rest otherwise.
+            return Poll::Ready(Some(Err("the upload has failed".into())));
+        }
+        let frame = std::task::ready!(Pin::new(&mut self.body).poll_frame(cx));
+        if let Some(data) = frame.iter().flatten().find_map(http_body::Frame::data_ref) {
+            let left = self.upload.0.load(Relaxed);
+            let left = left.saturating_sub(data.len() as u64);
+            self.upload.0.store(left, Relaxed);
+            if let Some(flight) = &self.flight {
+                flight.taken(left == 0);
+            }
+        }
+        Poll::Ready(frame)
+    }
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
 /// Without `patience`, the request fails if there is no port for a connection of its own.
 fn http1(
     pool: &legacy::Client<Connect, SdkBody>,
@@ -338,11 +375,15 @@ fn ask(
     // one at once, before there can be an answer.
     let length = super::path::content_length(&parts.headers);
     let flight = parts.extensions.get::<Flight>().cloned();
-    let (body, sent) = match length {
-        Some(length) if length > CHUNK || flight.is_some() => {
-            super::path::outgoing(body, Some(length), flight)
-        }
-        _ => (body, None),
+    let length = length.filter(|length| *length > CHUNK || *length > 0 && flight.is_some());
+    let upload = length.map(|length| Arc::new(Upload(length.into(), false.into())));
+    let body = match upload.clone() {
+        Some(upload) => SdkBody::from_body_1_x(Uploading {
+            body,
+            upload,
+            flight,
+        }),
+        None => body,
     };
     let mut response = pool.request(http::Request::from_parts(parts, body));
     HttpConnectorFuture::new(async move {
@@ -374,8 +415,11 @@ fn ask(
             })
             .await
             .map_err(classify)?;
-        if response.status().is_success() && sent.is_some_and(|sent| !sent.load(Acquire)) {
-            return Err(AcceptedEarly::error());
+        if let Some(Upload(left, refused)) = upload.as_deref() {
+            if response.status().is_success() && left.load(Relaxed) > 0 {
+                refused.store(true, Relaxed);
+                return Err(AcceptedEarly::error());
+            }
         }
         if held.load(Relaxed) {
             response.extensions_mut().insert(Held);

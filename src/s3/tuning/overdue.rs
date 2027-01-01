@@ -720,8 +720,7 @@ impl Permit {
     {
         loop {
             let attempt = match part {
-                Some(Part { again: true, .. }) => Attempt::default(),
-                Some(Part { helper, .. }) => self.attempt(length, true).through(helper),
+                Some(Part { again, helper, .. }) => self.attempt(length, !again).through(helper),
                 None => self.attempt(length, false),
             };
             let sent = self.send_once(&attempt, &send).await;
@@ -852,7 +851,7 @@ pub(in crate::s3) struct Part<'a> {
     pub failed: &'a watch::Sender<bool>,
     /// This one had a second try, so the service may get it twice.
     pub second_try: &'a AtomicBool,
-    /// It came twice before, and must not do so again.
+    /// It came twice before, and the service must not get it whole twice again.
     pub again: bool,
     /// Uploads share these connections of a helper, and this one has one of them.
     pub helper: Option<&'a Arc<Semaphore>>,
@@ -910,7 +909,11 @@ impl Attempt {
     /// This one of its tries has an answer, or has failed.
     fn over(&self, which: usize) {
         if let Some(followed) = &self.0 {
-            followed.moving.progress().with_service[which] = false;
+            let mut progress = followed.moving.progress();
+            progress.with_service[which] = false;
+            if which == 1 {
+                progress.connection = None;
+            }
         }
     }
     fn is_part(&self) -> bool {
