@@ -218,10 +218,10 @@ all the larger files' extra bytes, even if they come together. If just
 one file needs a multipart upload, syq can count its full size against
 available memory separately, leaving that budget for the other files.
 
-When copying within one service, syq can also try more than 256 requests
-for small objects. Objects over 64 KiB can total up to 16 MiB if each
-takes a single copy request. If a later page exceeds either limit, syq
-goes back to 256. Copies from a mapping keep their usual limits.
+When copying within one service, syq by itself can also try more than 256
+requests for small objects. Objects over 64 KiB can total up to 16 MiB if each
+takes a single copy request. If a later page exceeds either limit, syq goes back
+to 256. Copies from a mapping keep their usual limits.
 
 In both cases, syq adds requests gradually and cuts back if they do
 little. For small uploads it can also use the time it took to open

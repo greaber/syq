@@ -831,22 +831,28 @@ impl Engine {
         // Return to the usual ceiling before the first multipart copy or
         // when there is too much work to treat these as small copies.
         let mut larger_bytes = 0u64;
-        let mut small = self.options.route.is_server_copy()
+        // The user may want as many requests, whatever the objects hold.
+        let (inside, fixed) = (self.options.route.is_server_copy(), self.request_limits().0);
+        let mut small = (inside || fixed.is_some())
             && workers.requests.is_some()
             && workers.objects > fast::PARTS_IN_PROGRESS;
         super::super::admission::parallel_stream(receiver, first, workers, |work: Work| {
             if small && work.job.size > fast::SMALL_PAYLOAD {
                 larger_bytes = larger_bytes.saturating_add(work.job.size);
-                // The user may want as many requests, whatever their size.
-                let goes_on = match self.request_limits().0 {
+                let goes_on = match fixed {
                     Some(_) => self.single_requests(work.job.size),
                     None => self.small_server_copies(work.job.size, larger_bytes),
                 };
                 if !goes_on {
                     small = false;
                     let usual = fast::PARTS_IN_PROGRESS;
+                    // Between services, each object holds parts in memory.
+                    let objects = match inside {
+                        true => usual,
+                        false => fast::MULTIPART_OBJECTS,
+                    };
                     self.tuning.ahead().wait_for_pool(false);
-                    self.tuning.requests.fit(usual, usual);
+                    self.tuning.requests.fit(usual, objects);
                 }
             }
             let engine = self.clone();

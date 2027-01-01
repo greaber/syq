@@ -1,15 +1,26 @@
 use super::*;
 use crate::s3::tuning;
 
-/// Admit copies of objects of these `sizes`, without actually sending any requests.
-async fn admit(sizes: impl Iterator<Item = u64>, tuning: Option<&str>) -> Arc<Engine> {
+/// Admit copies of objects of these `sizes`, without actually sending any requests. They go to
+/// the same service, or `between` two.
+async fn admit(
+    between: bool,
+    sizes: impl Iterator<Item = u64>,
+    tuning: Option<&str>,
+) -> Arc<Engine> {
     let mut args = vec![
         "cp", "--from", "s3://src", "tree", "--to", "s3://dst", "--as", "tree",
     ];
     if let Some(tuning) = tuning {
         args.extend(["--performance-tuning", tuning]);
     }
-    let engine = Arc::new(super::super::tests::engine(&args));
+    let mut engine = super::super::tests::engine(&args);
+    if between {
+        engine.options.route = Route::Relay {
+            source_bucket: "src".into(),
+        };
+    }
+    let engine = Arc::new(engine);
     engine.tuning.observe_control(Duration::from_millis(150));
     let sizes: Vec<_> = sizes.collect();
     let (sender, receiver) = mpsc::channel(sizes.len());
@@ -46,15 +57,22 @@ async fn admit(sizes: impl Iterator<Item = u64>, tuning: Option<&str>) -> Arc<En
 /// As many copies stay in progress as a fixed number of requests needs, however much they
 /// hold, until one takes several requests.
 #[tokio::test]
-async fn server_copies_keep_to_a_fixed_number_of_requests() {
+async fn copies_keep_to_a_fixed_number_of_requests() {
     crate::raise_nofile();
     const MIB: u64 = 1 << 20;
-    for (later, drops) in [(vec![MIB; 100], false), (vec![MIB, 8 << 30], true)] {
-        let sizes = std::iter::repeat_n(MIB, SAMPLE).chain(later);
-        let engine = admit(sizes, Some("s3-requests=900")).await;
-        let objects = engine.tuning.requests.objects();
-        assert_eq!(objects, drops.then_some(fast::PARTS_IN_PROGRESS));
-        assert_eq!(engine.tuning.request_limit(), 900);
+    // Few open files may not leave room for more in the first place.
+    let roomy = tuning::small_object_capacity(0).unwrap() > fast::PARTS_IN_PROGRESS;
+    for (between, in_parts) in [
+        (false, fast::PARTS_IN_PROGRESS),
+        (true, fast::MULTIPART_OBJECTS),
+    ] {
+        for (later, drops) in [(vec![MIB; 100], false), (vec![MIB, 8 << 30], true)] {
+            let sizes = std::iter::repeat_n(MIB, SAMPLE).chain(later);
+            let engine = admit(between, sizes, Some("s3-requests=900")).await;
+            let objects = engine.tuning.requests.objects();
+            assert_eq!(objects, (drops && roomy).then_some(in_parts), "{between}");
+            assert_eq!(engine.tuning.request_limit(), 900, "{between}");
+        }
     }
 }
 
@@ -75,7 +93,7 @@ async fn server_copies_fit_a_larger_object_after_the_sample() {
             .chain([sample])
             .chain(later.iter().copied());
         let fixed_to = fixed.then_some("s3-requests=512,s3-objects=512");
-        let engine = admit(sizes, fixed_to).await;
+        let engine = admit(false, sizes, fixed_to).await;
         let capacity = engine.tuning.request_capacity();
         if fixed {
             assert_eq!(capacity, 512);

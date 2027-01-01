@@ -639,7 +639,7 @@ impl Engine {
             room().streamed(&self.args)
         };
         if copying && single_request {
-            let files = tuning::small_object_capacity_reserving(0, reserve).ok();
+            let files = || tuning::small_object_capacity_reserving(0, reserve).ok();
             capacity = self.as_many_as_asked(capacity, files);
         }
         if let Some(requested) = fixed_workers.filter(|&n| small_upload && n > capacity) {
@@ -948,11 +948,13 @@ impl Engine {
     /// Where each object takes one request, a fixed number of these needs as many objects, if
     /// there can be as many `files` open. Files to upload that find no room in memory are read
     /// as they are sent.
-    fn as_many_as_asked(&self, capacity: usize, files: Option<usize>) -> usize {
+    fn as_many_as_asked(&self, capacity: usize, files: impl Fn() -> Option<usize>) -> usize {
         let options = self.args.transfer.tuning_options;
         let fixed = options.and_then(|options| options.s3_object_workers);
         match (self.request_limits().0, fixed) {
-            (Some(asked), None) => capacity.max(asked.min(files.unwrap_or(0))),
+            (Some(asked), None) if asked > capacity => {
+                capacity.max(asked.min(files().unwrap_or(0)))
+            }
             _ => capacity,
         }
     }
@@ -968,7 +970,7 @@ impl Engine {
         self.tuning.ahead().wait_for_pool(neighbors.is_some());
         let mut capacity = neighbors.unwrap_or_else(|| room.capacity(mix.largest, &self.args));
         if single {
-            capacity = self.as_many_as_asked(capacity, room.small);
+            capacity = self.as_many_as_asked(capacity, || room.small);
         }
         let objects = if single || neighbors.is_some() {
             capacity
