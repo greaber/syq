@@ -565,7 +565,7 @@ impl<'a, 'f, W: Write> State<'a, 'f, W> {
     }
 
     fn path(&self, relative: &str) -> Vec<u8> {
-        crate::native_find::join(&self.display, relative.as_bytes())
+        crate::fsops::join(&self.display, relative.as_bytes())
     }
 
     /// Report a listed key. With `parents`, also report the directories
