@@ -43,7 +43,7 @@ impl Takes {
             Always(takes) => takes,
             Changes(_, from, then, to) if (from..to).contains(&file) => then,
             ChangesAt(_, from, then, to) if (from..to).contains(&time) => then,
-            Few(_, of, then) if file % of == 0 => then,
+            Few(_, of, then) if file.is_multiple_of(of) => then,
             Changes(first, ..) | ChangesAt(first, ..) | Few(first, ..) => first,
         }
     }
