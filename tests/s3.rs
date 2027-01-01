@@ -6325,11 +6325,19 @@ fn s3_upload_destination_discovery_is_bounded() {
             "{fault}: {}",
             output_text(&output)
         );
-        assert_eq!(
-            server.requests.load(Ordering::Relaxed),
-            expected_requests,
-            "{fault}"
-        );
+        let requests = server.requests.load(Ordering::Relaxed);
+        if fault == "listing-exists" {
+            // The listing proves the directory exists. Its answer can cancel
+            // the concurrent HEAD before the server sees that request.
+            let text = output_text(&output);
+            assert!(text.contains("existence condition failed"), "{text}");
+            assert!(
+                (1..=expected_requests).contains(&requests),
+                "{fault}: {requests}"
+            );
+        } else {
+            assert_eq!(requests, expected_requests, "{fault}");
+        }
     }
 }
 
