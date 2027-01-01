@@ -3289,6 +3289,11 @@ mod new_directory;
 #[path = "cross_provider/open_files.rs"]
 mod open_files;
 
+// Only a debug build takes any filesystem for one on the network.
+#[cfg(debug_assertions)]
+#[path = "cross_provider/network_downloads.rs"]
+mod network_downloads;
+
 #[path = "cross_provider/google.rs"]
 mod google;
 
