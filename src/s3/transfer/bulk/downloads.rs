@@ -331,8 +331,7 @@ impl Work for Downloads {
         }
         self.jobs.done(done);
         if responded {
-            self.engine.outage.responded();
-            stall::progress();
+            self.jobs.responded();
         }
     }
 

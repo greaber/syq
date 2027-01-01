@@ -180,8 +180,7 @@ impl Work for Uploads {
         drop(learning);
         self.jobs.done(done);
         if responded {
-            self.engine.outage.responded();
-            stall::progress();
+            self.jobs.responded();
         }
     }
 

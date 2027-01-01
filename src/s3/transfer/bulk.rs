@@ -254,7 +254,13 @@ struct Waiting<T, S> {
     next: usize,
     /// Those that were taken before: to go at once, or after a time.
     again: Vec<Job<T, S>>,
-    later: Vec<(Instant, Job<T, S>)>,
+    later: Vec<Later<T, S>>,
+}
+struct Later<T, S> {
+    at: Instant,
+    /// The service has asked for that time.
+    told: bool,
+    job: Job<T, S>,
 }
 
 impl<T: Clone, S: Default> Jobs<T, S> {
@@ -334,9 +340,9 @@ impl<T: Clone, S: Default> Jobs<T, S> {
         let waiting = &mut *waiting;
         if !waiting.later.is_empty() {
             let now = Instant::now();
-            let due = |(at, _): &mut (Instant, _)| *at <= now;
+            let due = |later: &mut Later<_, _>| later.at <= now;
             let due = waiting.later.extract_if(.., due).take(most);
-            jobs.extend(due.map(|(_, job)| job));
+            jobs.extend(due.map(|later| later.job));
         }
         let again = waiting.again.len().min(most - jobs.len());
         jobs.extend(waiting.again.drain(waiting.again.len() - again..));
@@ -362,7 +368,7 @@ impl<T: Clone, S: Default> Jobs<T, S> {
             }
         }
         let prepared = match waiting.groups.is_empty() && waiting.again.is_empty() {
-            true => Prepared::None(waiting.later.iter().map(|(at, _)| *at).min()),
+            true => Prepared::None(waiting.later.iter().map(|later| later.at).min()),
             false => Prepared::Some,
         };
         self.count.fetch_sub(jobs.len(), Relaxed);
@@ -375,16 +381,48 @@ impl<T: Clone, S: Default> Jobs<T, S> {
     }
 
     fn put_back(&self, job: Job<T, S>, after: Option<Duration>) {
+        self.put_back_until(job, after, false);
+    }
+
+    /// As [`Self::put_back`]. If the service has `told` the time, nothing makes that shorter.
+    fn put_back_until(&self, job: Job<T, S>, after: Option<Duration>, told: bool) {
         let mut waiting = self.waiting.lock().unwrap();
         if self.gave_up.load(Relaxed) {
             drop(waiting);
             return self.leave(&job);
         }
         match after {
-            Some(after) => waiting.later.push((Instant::now() + after, job)),
+            Some(after) => {
+                let at = Instant::now() + after;
+                waiting.later.push(Later { at, told, job });
+            }
             None => waiting.again.push(job),
         }
         self.count.fetch_add(1, Relaxed);
+    }
+
+    /// The service has answered, and not only to refuse something.
+    fn responded(&self) {
+        /// If it has only refused requests for so long, each of them waits for about as long again.
+        /// That is no use once others are accepted. They still have as many tries as before, and
+        /// this does not come so often that these would soon be used up.
+        const LONG: Duration = Duration::from_secs(5);
+        let refused_for = self.outage.refused_for();
+        self.outage.responded();
+        stall::progress();
+        if refused_for.is_some_and(|time| time >= LONG) {
+            self.go_on();
+        }
+    }
+
+    /// Have those go on that wait, unless the service has asked for a time. The lanes see to it that
+    /// not too many are on their way at once.
+    fn go_on(&self) {
+        let now = Instant::now();
+        let mut waiting = self.waiting.lock().unwrap();
+        for later in waiting.later.iter_mut().filter(|later| !later.told) {
+            later.at = later.at.min(now);
+        }
     }
 
     fn leave(&self, job: &Job<T, S>) {
@@ -404,7 +442,7 @@ impl<T: Clone, S: Default> Jobs<T, S> {
         }
         let later = std::mem::take(&mut self.waiting.lock().unwrap().later);
         self.count.fetch_sub(later.len(), Relaxed);
-        later.iter().for_each(|(_, job)| self.leave(job));
+        later.iter().for_each(|later| self.leave(&later.job));
     }
 
     /// Send the request for `job` again, unless that was done often enough. Then it failed for
@@ -429,7 +467,8 @@ impl<T: Clone, S: Default> Jobs<T, S> {
         let usual = retry::delay(job.tries, false);
         job.tries += 1;
         job.again.get_or_insert_with(stall::again);
-        self.put_back(job, Some(wait.unwrap_or_default().max(usual)));
+        let after = wait.unwrap_or_default().max(usual);
+        self.put_back_until(job, Some(after), wait.is_some());
     }
 
     /// The same for one that was lost with others, which says no more about the service than that

@@ -205,8 +205,11 @@ pub(super) struct Pace {
     in_vain: u32,
     /// The share of requests that are refused for another reason than their number.
     others: f64,
-    /// So many on their way went well, or half as many after each time that they did not.
+    /// So many on their way went well, or half as many after each time that they did not. That is
+    /// what the service took of them until then, too, whether or not it refused others.
     good: f64,
+    /// Nothing has gone well since the limit was lowered.
+    suffers: bool,
 }
 
 /// How many more connections are tried at a time. That doubles each time it goes well.
@@ -231,10 +234,12 @@ const LESS: f64 = 0.05;
 /// few to see how many it takes.
 const LOWEST: f64 = 4.0;
 const HARMLESS: f64 = 16.0;
-/// The patience of a [`Limit`] at first, in seconds and in round trips, whichever is longer. And how
-/// it grows, up to this.
-const FIRST: f64 = 1.0;
+/// The patience of a [`Limit`] at first: so many times as long as an answer takes, within these
+/// bounds in seconds. Some services take long for everything while they refuse a lot. And how it
+/// grows, up to this.
 const ROUND_TRIPS: f64 = 5.0;
+const FIRST: f64 = 1.0;
+const LONG: f64 = 5.0;
 const GROWS: f64 = 1.5;
 const MOST: f64 = 30.0;
 /// Fewer refusals than this share cost less than staying further below the limit. If some are refused
@@ -295,6 +300,7 @@ impl Pace {
             in_vain: 0,
             others: 0.0,
             good: 0.0,
+            suffers: false,
         }
     }
 
@@ -519,8 +525,13 @@ impl Pace {
 
     /// The service takes so many requests at a time by now.
     fn limit_to(&mut self, takes: f64, patience: f64, waits: bool) {
-        self.good /= 2.0;
-        let right = self.good.max(takes).max(LOWEST);
+        // While everything is refused, that says no more each time about how many would go well
+        // once this is over.
+        if !(waits && self.suffers) {
+            self.good = (self.good / 2.0).max(takes);
+        }
+        self.suffers = true;
+        let right = self.good.max(LOWEST);
         self.limit = Some(Limit {
             right,
             lacked: 1.0 - takes * (1.0 - LESS) / right,
@@ -531,7 +542,7 @@ impl Pace {
     }
 
     fn first_patience(&self, answer: Duration) -> f64 {
-        (ROUND_TRIPS * answer.as_secs_f64()).max(FIRST)
+        (ROUND_TRIPS * answer.as_secs_f64()).clamp(FIRST, LONG)
     }
 
     /// This `round` is over.
@@ -563,6 +574,7 @@ impl Pace {
         let (all, refused) = self.lately;
         if refused < SOME || refused <= (FEW + MORE * self.others) * all {
             self.good = self.good.max(sent);
+            self.suffers = false;
             return;
         }
         let share = 1.0 - refused / all;

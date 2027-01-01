@@ -82,7 +82,7 @@ fn a_job_fails_after_as_many_tries_as_the_user_allows() {
         for tries in 0..=retries {
             assert!(jobs.failed.lock().unwrap().is_empty());
             // Whatever its time is.
-            for (at, _) in &mut jobs.waiting.lock().unwrap().later {
+            for Later { at, .. } in &mut jobs.waiting.lock().unwrap().later {
                 *at = Instant::now();
             }
             let job = jobs.take(1).0.pop().unwrap();
@@ -96,6 +96,39 @@ fn a_job_fails_after_as_many_tries_as_the_user_allows() {
         jobs.done(1);
         assert!(jobs.is_over());
     }
+}
+
+/// By the time that a service takes requests again, each of the last ones may wait for as long as it
+/// had refused them before.
+#[tokio::test(start_paused = true)]
+async fn what_was_refused_goes_on_once_the_service_accepts_others() {
+    let jobs = jobs(10, 0);
+    jobs.add(names(0..3));
+    let (mut all, _) = jobs.take(3);
+    let told = Some(Duration::from_secs(5));
+    for (mut job, wait) in all.drain(..).zip([None, told, None]) {
+        // It will take ten seconds at least.
+        job.tries = 7;
+        jobs.try_again(job, refused(), true, wait);
+    }
+    let goes_on = || -> Vec<String> {
+        let (jobs, _) = jobs.take(3);
+        jobs.iter().map(|job| job.what().clone()).collect()
+    };
+    tokio::time::advance(Duration::from_secs(4)).await;
+    jobs.responded();
+    assert!(
+        goes_on().is_empty(),
+        "the service accepts some all the time"
+    );
+    tokio::time::advance(Duration::from_secs(6)).await;
+    jobs.responded();
+    assert!(goes_on().is_empty(), "nothing was refused since");
+    jobs.outage.refused();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    jobs.responded();
+    // The service has said how long the other one should wait.
+    assert_eq!(goes_on(), ["00000", "00002"]);
 }
 
 /// Where none of them suits this way, the others do not have to find out one by one.
@@ -214,7 +247,7 @@ fn ends<const READS: bool>(result: Result<Reply, Lost>, bytes: &[u8], age: u64) 
     };
     let found = [
         ("at once", waiting.again.first().map(|job| job.tries)),
-        ("later", waiting.later.first().map(|(_, job)| job.tries)),
+        ("later", waiting.later.first().map(|later| later.job.tries)),
         ("failed", first(&work.0.failed)),
         ("disputed", first(&work.0.disputed)),
         (

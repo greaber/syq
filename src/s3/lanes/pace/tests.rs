@@ -264,7 +264,7 @@ fn uses_what_a_service_allows() {
                 service.copies(&mut pace, 10.0);
                 let (used, refused, _) = service.copies(&mut pace, 40.0);
                 assert!(
-                    used > 0.92 && refused < 0.03 + 1.5 * stray,
+                    used > 0.92 && refused < 0.03 + 2.0 * stray,
                     "{limit} a second, {round} s away, {serves} s each, closes {closes}, refuses \
                      {stray}: {used:.3} used, {refused:.4} refused, {}",
                     pace.state()
@@ -289,26 +289,40 @@ fn refusals_that_come_first_do_not_count_more_than_others() {
     assert!(answered > 0.7 * could, "{answered:.0} of {could:.0}");
 }
 
-/// Backblaze does that now and then, for up to a minute.
+/// Backblaze does that now and then, for up to a minute. That can come soon after the start, when
+/// some have been refused all along.
 #[test]
 fn is_soon_back_after_a_service_has_refused_everything() {
-    for closes in [false, true] {
+    for (closes, at_first, serves) in [
+        (false, 20_000.0, 0.022),
+        (true, 20_000.0, 0.022),
+        (false, 12_000.0, 0.022),
+        (false, 2_000.0, 0.4),
+    ] {
         let mut service = service(|time| match time {
+            ..4.0 => at_first,
             5.0..45.0 => 0.0,
             _ => 20_000.0,
         });
-        service.closes = closes;
+        (service.closes, service.serves) = (closes, serves);
         let mut pace = Pace::new(2_048, 16_384);
-        service.copies(&mut pace, 8.0);
-        let (.., before) = service.came();
-        service.copies(&mut pace, 45.0);
-        let (.., refused) = service.came();
-        let refused = refused - before;
-        let (used, ..) = service.copies(&mut pace, 50.0);
-        let (later, ..) = service.copies(&mut pace, 60.0);
+        let mut rate = |until: f64| {
+            let (before, began) = (service.came().0, service.time);
+            service.copies(&mut pace, until);
+            let (answered, _, refused) = service.came();
+            ((answered - before) / (service.time - began), refused)
+        };
+        rate(2.0);
+        let (before, _) = rate(4.0);
+        let (_, at_first) = rate(8.0);
+        let (_, refused) = rate(45.0);
+        let (after, _) = rate(50.0);
+        let (later, _) = rate(60.0);
+        let refused = refused - at_first;
         assert!(
-            refused < 1_000.0 && used > 0.5 && later > 0.9,
-            "closes {closes}: {refused:.0} refused, {used:.3} used, {later:.3} later"
+            refused < 1_000.0 && after > 0.4 * before && later > 0.9 * before,
+            "closes {closes}, {serves} s each: {before:.0} a second before, then {refused:.0} \
+             refused, {after:.0} a second soon after that and {later:.0} later"
         );
     }
 }

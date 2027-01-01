@@ -115,6 +115,12 @@ impl Outage {
         self.streak().refused = true;
     }
 
+    /// How long the service has answered nothing, if it refused requests in that time.
+    pub(crate) fn refused_for(&self) -> Option<Duration> {
+        let streak = self.streak();
+        streak.refused.then(|| streak.since.elapsed())
+    }
+
     fn streak(&self) -> std::sync::MutexGuard<'_, Streak> {
         // A streak holds no invariant a panic could break.
         self.streak.lock().unwrap_or_else(|e| e.into_inner())
