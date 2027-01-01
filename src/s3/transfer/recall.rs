@@ -34,7 +34,6 @@ use anyhow::{ensure, Context, Result};
 use futures_util::{stream, StreamExt, TryStreamExt};
 use std::{
     borrow::Cow,
-    cell::LazyCell,
     collections::HashMap,
     fs::File,
     future::Future,
@@ -454,13 +453,7 @@ impl Engine {
             Some((same, remember))
         };
         let compared = self.look(turn, root, path, move |root, path| {
-            let file = root.open_regular_read(path).ok();
-            let compared = LazyCell::new(move || file.and_then(compare));
-            // Reading and closing the file can take as long as opening it.
-            if crate::s3::threads() < super::FEW_THREADS {
-                LazyCell::force(&compared);
-            }
-            compared
+            compare(root.open_regular_read(path).ok()?)
         });
         // The next one sees what this one shows.
         let (compared, _turn) = compared.await?;
@@ -1055,7 +1048,7 @@ fn in_memory(file: &File, size: usize) -> bool {
         return true;
     }
     // ZFS, where the tests may run, does not say.
-    #[cfg(debug_assertions)]
+    #[cfg(any(test, debug_assertions))]
     if let Some(set) = std::env::var_os("SYQ_TEST_S3_FILES_IN_MEMORY") {
         return set == "1";
     }

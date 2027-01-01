@@ -832,7 +832,7 @@ pub(crate) fn validate_endpoint(endpoint: &str) -> Result<()> {
 /// system takes long, as it reads the limits of a container.
 fn threads() -> usize {
     static THREADS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        #[cfg(debug_assertions)]
+        #[cfg(any(test, debug_assertions))]
         if let Ok(threads) = std::env::var("SYQ_TEST_S3_THREADS") {
             return threads.parse().expect("SYQ_TEST_S3_THREADS");
         }

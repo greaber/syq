@@ -647,8 +647,8 @@ fn lookups() -> usize {
 }
 
 /// With fewer threads for requests than this, they do not wait for a network
-/// filesystem while a file is created or compared either. With as many or more, that
-/// makes no copy faster, and some slower.
+/// filesystem while a file is created either. With as many or more, that makes no copy
+/// faster, and some slower.
 const FEW_THREADS: usize = LOOKUPS / 2;
 
 /// A turn to look at a network filesystem. None elsewhere, where nobody waits.
@@ -1805,11 +1805,12 @@ impl Engine {
         }
         self.turn_to_look(root).await
     }
-    /// Look at a destination with `call`, or create a file there, and return the
-    /// `turn` as well. On a network filesystem that waits for a round trip or more,
-    /// and must not keep the threads that read the answers of S3 waiting too.
-    /// Elsewhere, changing threads would take longer than the call. An error says
-    /// that the copy is cancelled, and nothing of what was found.
+    /// Look at a destination with `call`, and return the `turn` as well. On a
+    /// network filesystem that waits for a round trip or more, and must not keep
+    /// the threads that read the answers of S3 waiting too. Elsewhere, changing
+    /// threads would take longer than the call. An error says that the copy is
+    /// cancelled, and nothing of what was found. The call can go on by then, so it
+    /// must not change anything.
     async fn look<T: Send + 'static>(
         &self,
         turn: Turn,
@@ -5385,9 +5386,6 @@ impl Engine {
         readback: bool,
     ) -> Result<super::writer::Writer> {
         let writer = if self.args.sparse {
-            if part_size.is_none() {
-                file.set_len(size)?;
-            }
             super::writer::Writer::sparse(file, size)?
         } else {
             super::writer::Writer::with_readback(file, size, readback)?
@@ -5591,17 +5589,35 @@ impl Engine {
             unreachable!("only inline downloads retain a comparison body");
         };
         let turn = self.turn_with_fewer(FEW_THREADS, root).await?;
-        let beneath = root.clone();
-        let created = self.look(turn, root, &partial, move |root, partial| -> Result<_> {
-            let file = Arc::new(root.create_file(partial, 0o600)?);
+        let apart = turn.is_some();
+        let (engine, beneath, size) = (self.clone(), root.clone(), object.size);
+        let create = move || -> Result<_> {
+            let _turn = turn;
+            engine.check_cancelled()?;
+            let file = Arc::new(beneath.create_file(&partial, 0o600)?);
             let m = file.metadata()?;
-            let identity = (m.dev(), m.ino());
-            // Also removes the file if nobody waits for it any more.
-            let cleanup = PartialCleanup::new(&beneath, partial.clone(), identity);
-            Ok((file, identity, cleanup))
-        });
-        let (file, identity, cleanup) = created.await?.0?;
-        let output = self.download_writer(file.clone(), object.size, None, digests.len() > 1)?;
+            let cleanup = PartialCleanup::new(&beneath, partial, (m.dev(), m.ino()));
+            let staged = Staged { file, cleanup };
+            if engine.args.sparse {
+                staged.file.set_len(size)?;
+            }
+            #[cfg(debug_assertions)]
+            crate::fsops::test_race_barrier(
+                "SYQ_TEST_S3_CREATED_READY_FILE",
+                "SYQ_TEST_S3_CREATED_CONTINUE_FILE",
+                "creation of a temporary file",
+            )?;
+            Ok(staged)
+        };
+        // A copy that is cancelled waits for this as well once it has begun. When the
+        // copy ends, directories get their permissions back, and then the file could
+        // not be removed any more.
+        let staged = match apart {
+            true => tokio::task::spawn_blocking(create).await??,
+            false => create()?,
+        };
+        let output =
+            self.download_writer(staged.file.clone(), object.size, None, digests.len() > 1)?;
         let copied = self
             .download_fast_range(
                 object,
@@ -5626,7 +5642,7 @@ impl Engine {
         // If the caller requires a second algorithm, reread only for that
         // distinct requirement, never rehash the same digest twice.
         for expected in digests.into_iter().skip(1) {
-            let f = file.clone();
+            let f = staged.file.clone();
             let size = object.size;
             tokio::task::spawn_blocking(move || {
                 expected.verify_reader(&mut &*f, &mut crate::hashing::verification_buffer(size))
@@ -5642,25 +5658,33 @@ impl Engine {
         let turn = self.turn_with_fewer(LOOKUPS, &root).await?;
         let apart = turn.is_some();
         let check = move || -> Result<_> {
+            // Whatever happens, the file is closed first, then removed if it did not get
+            // its name, and then the turn ends. NFS only renames a file that is open.
             let _turn = turn;
+            let (staged, output) = (staged, output);
             engine.check_cancelled()?;
-            crate::fsops::check_destination_writes(&file, &path_buf)?;
+            crate::fsops::check_destination_writes(&staged.file, &path_buf)?;
             let publish = move || -> Result<()> {
+                let (staged, _output) = (staged, output);
                 let shared = || {
                     let cache = &engine.file_permissions;
                     local::CreationPermissions::shared_for_file(cache, &root, &path)
                 };
                 local::apply_file_metadata(
-                    &file,
+                    &staged.file,
                     &metadata,
                     &engine.args,
                     replaced,
                     explicit,
                     shared,
                 )?;
-                engine.publish_download(&root, &partial, &path, identity, replaces)?;
-                cleanup.disarm();
-                drop((output, file));
+                let PartialCleanup {
+                    path: partial,
+                    identity,
+                    ..
+                } = &staged.cleanup;
+                engine.publish_download(&root, partial, &path, *identity, replaces)?;
+                staged.cleanup.disarm();
                 Ok(())
             };
             if apart {
@@ -6809,6 +6833,12 @@ impl Drop for PartialCleanup {
     }
 }
 
+/// A new file under a temporary name. It is closed before it is removed.
+struct Staged {
+    file: Arc<File>,
+    cleanup: PartialCleanup,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7197,6 +7227,14 @@ mod tests {
         (names, file.len())
     }
 
+    /// Whether this process has any of them open.
+    #[cfg(target_os = "linux")]
+    fn holds_temporary_files() -> bool {
+        let open = std::fs::read_dir("/proc/self/fd").unwrap();
+        let names = open.filter_map(|open| std::fs::read_link(open.unwrap().path()).ok());
+        names.into_iter().any(|name| name.to_string_lossy().ends_with(".partial"))
+    }
+
     /// Wait for the next turn of `download`, and take all others from then on.
     #[cfg(target_os = "linux")]
     async fn one_turn(
@@ -7376,30 +7414,62 @@ mod tests {
         let busy = Busy::hold(&destination.root);
         assert!(futures_util::poll!(&mut download).is_pending());
         assert_eq!(LOOKING.available_permits(), lookups() - 1);
+        // It has begun.
+        tokio::time::sleep(Duration::from_millis(50)).await;
         engine.cancel();
-        cancelled(download.await);
+        // The copy must not end before the file is removed.
+        for _ in 0..20 {
+            assert!(futures_util::poll!(&mut download).is_pending());
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         busy.release();
-        // Once this has its turn, the file was created and removed.
-        drop(all_turns().await);
-        assert_eq!(inside(&directory), (1, 4));
-        // It has its turn to be finished, and waits for a thread.
-        let (destination, directory) = network_destination();
-        let engine = Arc::new(download_engine());
-        let others = all_turns().await;
-        let download = download_arrived(&engine, &destination.root, "file", LARGE);
-        tokio::pin!(download);
-        let turns = one_turn(download.as_mut(), others).await;
-        all_written(download.as_mut(), &directory).await;
-        let (release, released) = std::sync::mpsc::channel::<()>();
-        let thread = tokio::task::spawn_blocking(move || released.recv());
-        drop(turns);
-        assert!(futures_util::poll!(&mut download).is_pending());
-        assert_eq!(LOOKING.available_permits(), lookups() - 1);
-        engine.cancel();
-        drop(release);
         cancelled(download.await);
-        assert!(thread.await.unwrap().is_err());
         assert_eq!(inside(&directory), (1, 4));
+        // It has its turn to be created or to be finished, and waits for a thread.
+        for created in [false, true] {
+            let (destination, directory) = network_destination();
+            let engine = Arc::new(download_engine());
+            let mut others = all_turns().await;
+            let download = download_arrived(&engine, &destination.root, "file", LARGE);
+            tokio::pin!(download);
+            if created {
+                others = one_turn(download.as_mut(), others).await;
+                all_written(download.as_mut(), &directory).await;
+            } else {
+                assert!(futures_util::poll!(&mut download).is_pending());
+            }
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let thread = tokio::task::spawn_blocking(move || released.recv());
+            drop(others);
+            assert!(futures_util::poll!(&mut download).is_pending());
+            assert_eq!(LOOKING.available_permits(), lookups() - 1);
+            engine.cancel();
+            let changed = || {
+                let about = std::fs::metadata(directory.path()).unwrap();
+                (about.mtime(), about.mtime_nsec())
+            };
+            let before = changed();
+            // What was written is closed, then it is removed, and then the turn ends.
+            let busy = created.then(|| Busy::hold(&destination.root));
+            drop(release);
+            assert!(thread.await.unwrap().is_err());
+            if let Some(busy) = busy {
+                let deadline = std::time::Instant::now() + Duration::from_secs(20);
+                while holds_temporary_files() {
+                    assert!(std::time::Instant::now() < deadline, "it is still open");
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                assert_eq!(inside(&directory), (2, 4));
+                assert_eq!(LOOKING.available_permits(), lookups() - 1);
+                busy.release();
+                cancelled(download.await);
+            } else {
+                cancelled(download.await);
+                assert_eq!(changed(), before, "it was created after all");
+            }
+            assert_eq!(LOOKING.available_permits(), lookups());
+            assert_eq!(inside(&directory), (1, 4));
+        }
         // It is being finished.
         let (destination, directory) = network_destination();
         let engine = Arc::new(download_engine());
