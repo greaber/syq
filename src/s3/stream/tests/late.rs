@@ -23,8 +23,6 @@ enum Try {
     Silent,
     /// The connection takes no more than its first megabytes.
     Stuck,
-    /// The connection takes nothing for so many seconds once it has half of it.
-    Pauses(u64),
     /// The service refuses it so many seconds after all of it, for good or with a 500.
     Refused(u64),
     Fails(u64),
@@ -90,12 +88,8 @@ impl Store {
             data.extend_from_slice(&piece.unwrap().into_data().unwrap());
             // Each connection is as fast as the others.
             tokio::time::sleep(Duration::from_millis(100)).await;
-            match script {
-                Try::Stuck if data.len() > PART / 2 => pending().await,
-                Try::Pauses(seconds) if data.len() == PART / 2 => {
-                    tokio::time::sleep(Duration::from_secs(seconds)).await;
-                }
-                _ => {}
+            if matches!(script, Try::Stuck) && data.len() > PART / 2 {
+                pending::<()>().await;
             }
         }
         let refusal = match script {
@@ -121,7 +115,6 @@ impl Store {
         }
         match script {
             Try::Answer(seconds) => tokio::time::sleep(Duration::from_secs(seconds)).await,
-            Try::Pauses(_) => {}
             _ => pending().await,
         }
         let mut reply = reply(200, "");
@@ -226,7 +219,7 @@ fn silent(part: usize, attempt: usize) -> Try {
         _ => Try::Answer(0),
     }
 }
-async fn finishes(upload: impl Future<Output = Result<()>>) -> Result<()> {
+async fn finishes<T>(upload: impl Future<Output = Result<T>>) -> Result<T> {
     let upload = tokio::time::timeout(Duration::from_secs(30), upload);
     upload.await.expect("it waits for the late part")
 }
@@ -418,17 +411,15 @@ async fn streams_have_second_tries_only_where_files_do() {
     }
 }
 
-/// However slow it is then.
+/// It has a second try like a whole file, so the service does not get it whole twice again.
 #[tokio::test(start_paused = true)]
-async fn a_part_that_goes_once_more_does_not_come_twice_again() {
-    let slow = |part, attempt| match (part, attempt) {
+async fn a_part_that_goes_once_more_and_gets_stuck_has_a_second_try() {
+    let stuck = |part, attempt| match (part, attempt) {
         (LATE, 1) => Try::Silent,
-        (LATE, 3) => Try::Pauses(10),
-        // It would end the upload.
-        (LATE, 4) => Try::Refused(0),
+        (LATE, 3) => Try::Stuck,
         _ => Try::Answer(0),
     };
-    let (store, _) = upload(slow, 1);
+    let (store, _) = upload(stuck, 1);
     let store = Store {
         encrypts: true,
         ..store
@@ -440,7 +431,7 @@ async fn a_part_that_goes_once_more_does_not_come_twice_again() {
     let copied = copy_with(&controls, &session, "object", input(&data), true, None);
     finishes(copied).await.unwrap();
     assert!(store.seen.object.lock().unwrap().as_ref() == Some(&data));
-    assert_eq!(store.seen.tries(LATE), 3);
+    assert_eq!((store.seen.tries(LATE), store.seen.ends()), (4, (2, 0)));
     // It counts once.
     let done = controls.progress.bytes_done.load(Relaxed);
     assert_eq!(done, data.len() as u64);
@@ -514,6 +505,28 @@ async fn second_tries_leave_the_connections_of_a_helper_to_the_others() {
         let helper = session.window.helper.as_ref().unwrap();
         assert_eq!(helper.available_permits(), connections);
     }
+
+    // One that has failed leaves its connection while the first one goes on.
+    let fails = |part, attempt| match (part, attempt) {
+        (LATE, 1) => Try::Answer(20),
+        (LATE, _) => Try::Fails(0),
+        _ => Try::Answer(0),
+    };
+    let (store, session) = through_helper(fails, 2);
+    let copied = copy(&session, "object", input(&data), true, None);
+    let looks = async {
+        while store.seen.tries.lock().unwrap().get(&LATE) != Some(&2) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(store.seen.sending.load(Relaxed), 1);
+        let helper = session.window.helper.as_ref().unwrap();
+        assert_eq!(helper.available_permits(), 1);
+    };
+    let (copied, ()) = finishes(async { Ok(tokio::join!(copied, looks)) })
+        .await
+        .unwrap();
+    copied.unwrap();
 }
 
 /// An object that takes a single request was read as well.

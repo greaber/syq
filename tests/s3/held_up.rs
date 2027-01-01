@@ -11,10 +11,6 @@ const MORE: usize = 18;
 const STUCK: usize = 5;
 /// For how long, unless it comes again.
 const HELD: Duration = Duration::from_secs(20);
-/// How often the part that gets stuck came where that matters, and how often an upload was
-/// aborted.
-static CAME: AtomicUsize = AtomicUsize::new(0);
-static ABORTED: AtomicUsize = AtomicUsize::new(0);
 /// The size of a file that is read slowly. Buffers may take a few megabytes at once.
 const SLOW: u64 = 12 << 20;
 
@@ -55,7 +51,8 @@ pub(super) fn serve(
     method: &str,
     target: &str,
     headers: &std::collections::HashMap<String, String>,
-    gate: &(AtomicBool, AtomicBool),
+    // Of some, how often the part that gets stuck `came`.
+    (gate, came): (&(AtomicBool, AtomicBool), &AtomicUsize),
     source: Option<&Path>,
 ) {
     let xml = |socket: &mut TcpStream, body: &str| reply(socket, 200, &[], body.as_bytes(), false);
@@ -162,7 +159,7 @@ pub(super) fn serve(
             let part = part.map(|part| part.split('&').next().unwrap().parse().unwrap());
             let (start, part) = (part.unwrap_or(1) - 1, part.unwrap_or(STUCK));
             let length: usize = headers["content-length"].parse().unwrap();
-            let first = CAME.fetch_add(usize::from(part == STUCK), Ordering::SeqCst) == 0;
+            let first = came.fetch_add(usize::from(part == STUCK), Ordering::SeqCst) == 0;
             let early = part == STUCK && first == (fault == "held-up-early");
             let mut body = vec![0; if early { 64 << 10 } else { length }];
             if socket.read_exact(&mut body).is_err() {
@@ -187,33 +184,41 @@ pub(super) fn serve(
             reply(socket, 200, &[("ETag".into(), etag)], b"", false);
         }
         // The service has the first of two requests for a part, and says that it lacks the second
-        // one. The third one takes longer than a fourth would, which ends the upload.
+        // one. The third one gets stuck.
         "PUT" if fault == "held-up-repair" => {
             let part = target.split("partNumber=").nth(1).unwrap();
             let part: usize = part.split('&').next().unwrap().parse().unwrap();
-            let came = CAME.fetch_add(usize::from(part == STUCK), Ordering::SeqCst) + 1;
-            let came = if part == STUCK { came } else { 0 };
-            if came == 3 {
+            let nth = match part {
+                STUCK => came.fetch_add(1, Ordering::SeqCst) + 1,
+                _ => 0,
+            };
+            if nth == 3 {
                 // The connection takes what fits in its buffers.
-                thread::sleep(Duration::from_secs(5));
+                let started = std::time::Instant::now();
+                while came.load(Ordering::SeqCst) < 4 && started.elapsed() < HELD {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                thread::sleep(Duration::from_secs(1));
             }
             let mut body = vec![0; headers["content-length"].parse().unwrap()];
             if socket.read_exact(&mut body).is_err() {
                 return;
             }
             assert!(body == data((part - 1) * PART, PART), "{target}");
-            match came {
+            match nth {
                 1 => return hold(gate),
                 2 => gate.1.store(true, Ordering::SeqCst),
-                4 => return reply(socket, 403, &[], b"", false),
                 _ => {}
             }
-            let third = if came == 3 { "-third" } else { "" };
-            let etag = vec![("ETag".into(), format!("\"part-{part}{third}\""))];
+            let repair = if nth > 2 { "-third" } else { "" };
+            let etag = vec![("ETag".into(), format!("\"part-{part}{repair}\""))];
             reply(socket, 200, &etag, b"", false);
         }
-        "DELETE" => {
-            ABORTED.fetch_add(1, Ordering::SeqCst);
+        "DELETE" if fault == "held-up-early" => {
+            let (object, query) = target.split_once('?').unwrap();
+            assert_eq!(object, "/bucket/object");
+            assert!(query.split('&').any(|part| part == "uploadId=id"), "{target}");
+            assert!(!gate.0.swap(true, Ordering::SeqCst), "it was aborted twice");
             reply(socket, 204, &[], b"", false);
         }
         "PUT" => {
@@ -403,7 +408,6 @@ fn arrives_whole(fault: &'static str, parts: usize, came: usize) {
     for streams in [false, true] {
         let temp = crate::test_support::tempdir().unwrap();
         let server = Server::start(fault);
-        CAME.store(0, Ordering::SeqCst);
         let contents = data(0, parts * PART);
         let output = if streams {
             stream(&server, temp.path(), &contents)
@@ -419,7 +423,11 @@ fn arrives_whole(fault: &'static str, parts: usize, came: usize) {
         };
         let text = output_text(&output);
         assert!(output.status.success(), "{streams} {text}");
-        assert_eq!(CAME.load(Ordering::SeqCst), came, "{streams} {text}");
+        assert_eq!(
+            server.probes.load(Ordering::SeqCst),
+            came,
+            "{streams} {text}"
+        );
     }
 }
 
@@ -430,10 +438,10 @@ fn a_try_accepted_before_it_was_sent_leaves_the_other_one() {
     arrives_whole("held-up-cut", PARTS, 2);
 }
 
-/// However long it takes.
+/// The part that goes once more can get stuck as well.
 #[test]
-fn a_part_that_goes_once_more_has_no_second_try() {
-    arrives_whole("held-up-repair", MORE, 3);
+fn a_part_that_goes_once_more_has_a_second_try() {
+    arrives_whole("held-up-repair", MORE, 4);
 }
 
 /// A service cannot have stored what it accepts before all of it was sent, in parts or in a
@@ -443,15 +451,13 @@ fn a_stream_accepted_before_it_was_sent_fails() {
     for length in [PARTS * PART, PART - 1] {
         let temp = crate::test_support::tempdir().unwrap();
         let server = Server::start("held-up-early");
-        CAME.store(0, Ordering::SeqCst);
-        ABORTED.store(0, Ordering::SeqCst);
         let output = stream(&server, temp.path(), &data(0, length));
         let text = output_text(&output);
         assert!(!output.status.success(), "{length} {text}");
         assert!(text.contains("before all of it was sent"), "{text}");
-        let aborted = ABORTED.load(Ordering::SeqCst);
-        assert_eq!(aborted, usize::from(length > PART), "{text}");
-        assert_eq!(CAME.load(Ordering::SeqCst), 1, "{length}");
+        let aborted = server.gate.0.load(Ordering::SeqCst);
+        assert_eq!(aborted, length > PART, "{text}");
+        assert_eq!(server.probes.load(Ordering::SeqCst), 1, "{length}");
     }
 }
 
