@@ -178,7 +178,7 @@ async fn errors_are_told_apart() {
     let text = format!("{:?}", anyhow::Error::from(error));
     assert!(text.contains("no connection within"), "{text}");
 
-    let (_held, address) = super::tcp::closed_port();
+    let (_held, address) = super::tcp::closed_port().await;
     let error = get(&client, &format!("http://{address}/")).await;
     let error = error.unwrap_err();
     assert!(error.is_io(), "{error:?}");
