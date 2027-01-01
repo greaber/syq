@@ -73,7 +73,7 @@ impl Engine {
     /// stored, for whatever reason. Each has just one attempt, or none after another has
     /// failed. That says nothing about the service, since the usual ones follow.
     pub(super) async fn send_new(self: &Arc<Self>, plan: Vec<Source>) -> Result<Vec<Source>> {
-        let sizes = plan.iter().map(|source| source.meta.len);
+        let sizes = plan.iter().map(Source::object_size);
         let workers = self.batch_workers(sizes, |_| Some(Listed::Unknown))?;
         let left = Arc::new(Mutex::new(Vec::new()));
         parallel(plan, workers, |source| {

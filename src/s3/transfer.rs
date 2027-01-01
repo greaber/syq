@@ -1030,12 +1030,14 @@ impl Engine {
             if self.args.delete {
                 unchanged = self.take_unchanged(&mut plan);
             }
-            // With nothing left to copy, a worker count that the files would
-            // not allow is still refused, before anything is pruned.
+            // Budget the objects on the service. A directory can be the
+            // largest entry on disk even though its marker is empty.
+            // Refuse an impossible count before pruning even when all
+            // files are unchanged.
             let workers = if plan.is_empty() {
-                self.batch_workers(unchanged.iter().map(|s| s.meta.len), |_| None)?
+                self.batch_workers(unchanged.iter().map(Source::object_size), |_| None)?
             } else {
-                self.batch_workers(plan.iter().map(|s| s.meta.len), self.probably(&plan))?
+                self.batch_workers(plan.iter().map(Source::object_size), self.probably(&plan))?
             };
             self.progress
                 .files_total
@@ -1046,7 +1048,7 @@ impl Engine {
             let mut multipart_files = 0;
             bytes += regular(&unchanged);
             for source in &plan {
-                largest = largest.max(source.meta.len);
+                largest = largest.max(source.object_size());
                 if source.kind() == ObjectKind::File {
                     let size = source.meta.len;
                     bytes += size;

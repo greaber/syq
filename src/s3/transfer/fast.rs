@@ -350,8 +350,7 @@ impl Engine {
             Route::ServerCopy { .. } if self.small_server_copies(mix.largest, mix.excess) => {
                 (3, PARTS_IN_PROGRESS)
             }
-            // Even a directory's local length can approach a MiB. Charge
-            // the extra bytes once, not once per simultaneous transfer.
+            // Charge the extra bytes once, not once per simultaneous transfer.
             Route::Upload | Route::Download if mix.largest > SMALL_PAYLOAD => (
                 6,
                 tuning::small_object_room(mix.largest).max(PARTS_IN_PROGRESS),
