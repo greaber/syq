@@ -633,6 +633,7 @@ impl Engine {
         if let Err(error) = self.check_cancelled() {
             return Some(Err(error));
         }
+        let _waits = crate::s3::stall::waits_on_purpose();
         tokio::select! {
             read = entries.recv() => read,
             () = &mut cancelled => Some(Err(anyhow::anyhow!("S3 copy cancelled"))),

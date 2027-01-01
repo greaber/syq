@@ -864,6 +864,7 @@ impl Engine {
         let (sigint, terminate) = &mut *signals;
         let mut hang_up = crate::process::signals::hang_up()?;
         tokio::pin!(work);
+        let stuck = super::stuck::nothing_can_happen();
         let outage = self.outage.clone();
         let source_outage = self.source.as_ref().map(|source| source.outage.clone());
         let source_stopped = async {
@@ -883,6 +884,17 @@ impl Engine {
             _ = hang_up.recv() => Some("terminated by a hang-up"),
             _ = outage.stopped() => None,
             _ = source_stopped => None,
+            () = stuck => {
+                self.report_stuck();
+                self.cancel();
+                // That ends most waits, and aborts uploads.
+                let enough = super::cancel::ABORT_GRACE + std::time::Duration::from_secs(1);
+                let _ = tokio::time::timeout(enough, work).await;
+                bail!(
+                    "the copy is incomplete, since some files were never finished. {}",
+                    crate::transfer::rerun_advice(&self.args)
+                );
+            }
         };
         // Its requests fail together where the copy has ended by itself.
         let ended = self.cancelled.load(Relaxed);
@@ -894,6 +906,30 @@ impl Engine {
             Some(interrupted) => bail!("S3 copy {interrupted}; rerun the command to continue"),
             None => bail!("{}", super::outage::Outage::message()),
         }
+    }
+    /// Ask for a report of a copy that waits for nothing.
+    fn report_stuck(&self) {
+        use crate::unexpected::Detail::{Number, Word};
+        let route = match self.options.route {
+            Route::Upload => "upload",
+            Route::Download => "download",
+            _ => "between_buckets",
+        };
+        let planned = self.progress.scan_done.load(Relaxed);
+        let tasks = tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks();
+        crate::unexpected::surprise(
+            "copy-stuck",
+            &[
+                ("s3", Word(route)),
+                ("planned", Word(if planned { "yes" } else { "no" })),
+                ("files", Number(self.progress.files_left())),
+                ("tasks", Number(tasks as u64)),
+            ],
+            format_args!("syq lost track of some files, and nothing works on them any more."),
+            None,
+        );
     }
     /// Whether files go to the directories beneath `root` in the order and in
     /// the way that suits those best, as on a network filesystem files for one
@@ -1783,6 +1819,7 @@ impl Engine {
             return Ok(());
         };
         let start = limit.reserve(std::time::Instant::now(), n);
+        let _waits = super::stall::waits_on_purpose();
         self.unless_cancelled(tokio::time::sleep_until(start.into()))
             .await
     }
@@ -2941,6 +2978,8 @@ impl Engine {
         multipart_files: usize,
         index: usize,
     ) -> Result<Outcome> {
+        #[cfg(debug_assertions)]
+        super::stuck::forgets(&source.key).await;
         let prepared = self
             .prepare_upload(source, listed, multipart_files, Some(index))
             .await?;
@@ -4422,6 +4461,8 @@ impl Engine {
         service_time: Option<(i64, u32)>,
         local_limit: Option<usize>,
     ) -> Result<Outcome> {
+        #[cfg(debug_assertions)]
+        super::stuck::forgets(&job.key).await;
         let known_source = job.source_object.as_deref().map(Object::expression_file);
         let source_facts = known_source.as_ref().map_or(
             crate::expression::Facts::S3Listing {

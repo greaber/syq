@@ -177,7 +177,7 @@ async fn an_upload_is_there_once_its_last_piece_is() {
             upload = upload.header("content-length", 1000 * pieces);
         }
         let mut upload = HttpRequest::try_from(upload.body(body).unwrap()).unwrap();
-        let counted = in_flight(&mut upload, None).unwrap();
+        let counted = in_flight(&mut upload, None);
         let InFlight::Upload(state) = &counted else {
             panic!("it is no upload");
         };

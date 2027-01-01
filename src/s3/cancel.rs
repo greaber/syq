@@ -196,7 +196,7 @@ impl Cancellation {
                         armed: false,
                         brings_data,
                         _again: again.filter(|_| brings_data),
-                        _in_flight: in_flight.and_then(|request| request.answered(goes_on)),
+                        _in_flight: in_flight.answered(goes_on),
                     });
                     Ok(response)
                 },
@@ -272,7 +272,9 @@ impl aws_sdk_s3::config::AsyncSleep for Sleep {
             .or_else(|| grace(false));
         let stopped = self.0.clone().stopped(grace);
         let sleep = super::tuning::back_off(duration);
+        let waits = loads_credentials.then(super::stall::waits_on_purpose);
         aws_sdk_s3::config::Sleep::new(async move {
+            let _waits = waits;
             tokio::select! {
                 biased;
                 () = stopped => {}
