@@ -790,10 +790,11 @@ fn initial_ranges_preserve_coverage_alignment_and_split_floor() {
         32 << 20,
         63 << 20,
         64 << 20,
+        224 << 20,
         256 << 20,
         (257 << 20) + 7,
     ] {
-        for workers in [0, 1, 2, 8, 16] {
+        for workers in [0, 1, 2, 4, 8, 16] {
             let sched = Sched::new(4 << 20, 32 << 20);
             sched.inner.lock().unwrap().probing = 1;
             sched.reserve_initial_ranges(workers);
@@ -812,6 +813,9 @@ fn initial_ranges_preserve_coverage_alignment_and_split_floor() {
             for (off, limit) in spans {
                 assert_eq!(off, end);
                 assert_eq!(off % sched.block, 0);
+                if size == 224 << 20 && workers == 4 {
+                    assert_eq!(limit - off, 56 << 20);
+                }
                 assert!(count == 1 || limit - off >= sched.min_split);
                 end = limit;
             }
