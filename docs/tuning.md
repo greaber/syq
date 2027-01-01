@@ -190,6 +190,12 @@ up to 2 MiB on average go on with at least 256 at once as soon as the path
 proves much faster than 10 Gbit/s, from about 20 Gbit/s on. This needs Linux,
 too. Otherwise, the number grows step by step from there.
 
+An upload that has waited for its answer for a while makes room for another one,
+until twice as many are in progress. So the line stays busy if the service takes
+long to answer once it has the whole file. That's so on Linux, with files of 1
+MiB to 24 MiB on average, and unless you set a number or a limit for requests or
+objects. "A while" is 60 ms, or eight round trips if that is longer.
+
 Downloads of files under 1 MiB on average start with at most 256 requests. With
 new files of 200 KiB or more on average, and a round trip of 8 ms or less, they
 start with as many as keep a path of 10 Gbit/s busy if that is fewer. On Linux

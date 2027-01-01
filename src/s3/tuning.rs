@@ -454,10 +454,14 @@ impl Tuning {
         let most = widening::Most { fast, faster };
         self.requests.widen_if(widening::speed(plenty, moved), most);
     }
-    /// Uploads that only wait for their answers make room for others, up to `most` of them.
+    /// Uploads that have waited for their answers for a while make room for others, up to
+    /// `most` of them.
     pub fn leave_out_waiting(&self, most: usize) {
-        if most > 0 && self.upload && cfg!(target_os = "linux") {
-            self.requests.leave_out(super::stall::uploads_there, most);
+        let round = self.control.ahead.round();
+        if let (Some(round), true) = (round, self.upload && most > 0) {
+            let long = waiting::LEAST.max(waiting::OPENS * round);
+            let waiting = move || super::stall::uploads_waiting(long);
+            self.requests.leave_out(waiting, most);
         }
     }
     /// Do that now, as later files are others than the start was for.

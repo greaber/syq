@@ -6,13 +6,20 @@
 //! limit is for those that send. An upload that the service has confirmed all of does not
 //! count, for up to as many as the limit.
 //!
-//! Where sending takes longest, as over a slow path, hardly any of them wait, and nothing
-//! changes. Nor does it while the service refuses requests, as then it is the service that
-//! takes no more.
+//! Another upload needs another connection then. So this only pays if the answer takes longer
+//! than that does to come up to speed ([`OPENS`], [`LEAST`]). Where the service answers sooner, or is far
+//! away, nothing changes. Over a slow path, hardly any of the uploads wait, as sending takes
+//! longest. While the service refuses requests, all of them count, as then it is the service
+//! that takes no more.
 use super::{Budget, State};
 use std::{sync::Arc, time::Duration};
 use tokio::{task::AbortHandle, time::Instant};
 
+/// The round trips until a new connection has come up to speed, and the least time that it has
+/// to save. An upload that gets its answer sooner leaves one that is up to speed already to the
+/// next. Right beside AWS, which takes 30 ms to answer, more connections only lost packets.
+pub(super) const OPENS: u32 = 8;
+pub(super) const LEAST: Duration = Duration::from_millis(60);
 /// A file of a megabyte takes a few times as long to send over a fast path.
 const LOOK: Duration = Duration::from_millis(3);
 
@@ -66,6 +73,10 @@ impl Budget {
             uploads: 0,
             watch: watch.abort_handle(),
         });
+    }
+    #[cfg(test)]
+    pub fn leaves_out(&self) -> bool {
+        self.state.lock().unwrap().waits.is_some()
     }
     /// How many more objects may be in progress than otherwise, as so many wait.
     pub fn waiting(&self) -> usize {

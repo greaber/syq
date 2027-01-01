@@ -165,6 +165,8 @@ struct Sending {
     line: Option<Line>,
     /// Since when a connection has had all of it.
     whole: Option<Instant>,
+    /// When the service was first seen to have confirmed all of it.
+    there: Option<Instant>,
 }
 /// How to find the connection of a request.
 #[derive(Debug)]
@@ -181,6 +183,7 @@ impl UploadInFlight {
         *self.0.state.lock().unwrap() = Sending {
             line: Some(line),
             whole,
+            there: None,
         };
     }
     /// The connection has taken all of it.
@@ -201,15 +204,27 @@ impl UploadInFlight {
         };
         socket.is_confirmed().then_some(whole)
     }
+    /// How long ago that was first seen.
+    fn waits(&self) -> Option<Duration> {
+        let there = self.0.state.lock().unwrap().there;
+        let there = there.or_else(|| {
+            self.is_there()?;
+            let there = Instant::now();
+            self.0.state.lock().unwrap().there = Some(there);
+            Some(there)
+        });
+        there.map(|there| there.elapsed())
+    }
 }
 static UPLOADS_IN_FLIGHT: Mutex<BTreeMap<usize, UploadInFlight>> = Mutex::new(BTreeMap::new());
-/// How many uploads only wait for the service, which has confirmed all of them.
-pub(super) fn uploads_there() -> usize {
+/// How many uploads have waited for their answers for `long` since the service was seen to
+/// have all of them. It goes by when this was called before.
+pub(super) fn uploads_waiting(long: Duration) -> usize {
     let uploads = UPLOADS_IN_FLIGHT.lock().unwrap();
-    let there = uploads
+    let waits = uploads
         .values()
-        .filter(|upload| upload.is_there().is_some());
-    there.count()
+        .filter(|upload| upload.waits() >= Some(long));
+    waits.count()
 }
 
 /// Counts a request as in flight until its answer begins.

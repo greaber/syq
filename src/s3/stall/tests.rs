@@ -694,6 +694,24 @@ mod uploads {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn that_wait_are_counted_once_they_have_for_long() {
+        const LONG: Duration = Duration::from_millis(60);
+        let (_waiting, sending, mut stuck) = (whole(None), send(None), whole(None));
+        stuck.is_stuck();
+        assert_eq!(uploads_waiting(LONG), 0);
+        tokio::time::advance(LONG).await;
+        assert_eq!(uploads_waiting(LONG), 1);
+        // The next one only waits since it was first seen to be there.
+        sending.upload().is_whole();
+        assert_eq!(uploads_waiting(LONG), 1);
+        tokio::time::advance(LONG / 2).await;
+        assert_eq!(uploads_waiting(LONG), 1);
+        assert_eq!(uploads_waiting(LONG / 2), 2);
+        drop(sending);
+        assert_eq!(uploads_waiting(LONG / 2), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn beside_something_else_are_no_stall() {
         let said = Said::listen();
         let waiting = whole(None);
