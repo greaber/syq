@@ -559,6 +559,56 @@ impl Memory {
         });
     }
 
+    /// For `-vv`: what still counts for data that goes this `way`, and the file that says so.
+    pub(super) fn describe(&self, way: Way) -> Option<String> {
+        let path = self.place.as_ref()?.path();
+        let mut found = Vec::new();
+        let mut add = |at: Option<Moment>, counts_for, what: &str| {
+            if let Some(at) = at.filter(|at| at.is_within(counts_for)) {
+                let ago = Moment::now().0.saturating_sub(at.0);
+                found.push(format!("{what} {} ago", crate::progress::ago(ago)));
+            }
+        };
+        let facts = &self.facts;
+        add(facts.port_answered, ANSWERED, "its data port answered");
+        add(
+            facts.port_silent,
+            DAY,
+            "its data port did not answer at all",
+        );
+        add(facts.port_late, DAY, "its data port did not answer in time");
+        let silent = facts.silent.values().filter(|at| at.is_within(SILENT));
+        let what = format!("{} of its addresses did not answer", silent.clone().count());
+        add(silent.max_by_key(|at| at.0).copied(), SILENT, &what);
+        add(facts.near, DAY, "a round trip took less than 4 ms");
+        let is_thin = facts.afar.is_some_and(|it| it.thin);
+        let line = if is_thin { " over a slow line" } else { "" };
+        let what = format!("a round trip took 8 ms or more, and UDP got through{line},");
+        add(facts.afar.map(|it| it.at), DAY, &what);
+
+        let udp = self.going(way);
+        let (facts, one_way) = (&udp.memory.facts, udp.facts());
+        let route = facts.udp_route.as_ref();
+        add(route.map(|it| it.at), GETS_THROUGH_FOR, "UDP got through");
+        add(facts.udp_silent, DAY, "UDP did not get through");
+        add(
+            one_way.udp_was_slower,
+            DAY,
+            "UDP was slower than another way",
+        );
+        add(
+            one_way.udp_was_faster,
+            DAY,
+            "UDP was faster than another way",
+        );
+        if let Some(speed) = one_way.udp_speed {
+            let speed_then = crate::progress::human(speed.bytes_per_second);
+            let what = format!("data went at {speed_then}/s over UDP");
+            add(Some(speed.at), FAST_FOR, &what);
+        }
+        (!found.is_empty()).then(|| format!("{} ({path:?})", found.join("; ")))
+    }
+
     /// What it tells of data that goes this `way`.
     pub(super) fn going(&self, way: Way) -> UdpMemory {
         let memory = self.tells_networks.then(|| self.clone());
@@ -890,6 +940,45 @@ mod tests {
 
     const fn seconds(time: Duration) -> i64 {
         time.as_secs() as i64
+    }
+
+    #[test]
+    fn what_still_counts_is_told_with_its_age_and_file() {
+        let cache = crate::test_support::tempdir().unwrap();
+        let look_up = |of| Memory::for_test(cache.path(), of);
+        assert_eq!(look_up("box").describe(Way::ToServer), None);
+        look_up("box").port_answered();
+        look_up("box").going(Way::ToServer).note_slower();
+        shift(&look_up("box"), -3 * 60 * 60);
+        look_up("box").going(Way::FromServer).note_faster();
+        let path = look_up("box").place.unwrap().path();
+        let to = look_up("box").describe(Way::ToServer).unwrap();
+        let both = "its data port answered 3 h ago; UDP was slower than another way 3 h ago";
+        assert_eq!(to, format!("{both} ({path:?})"));
+        let from = look_up("box").describe(Way::FromServer).unwrap();
+        assert!(!from.contains("slower"), "{from}");
+        assert!(from.contains("UDP was faster than another way"), "{from}");
+        shift(&look_up("box"), -seconds(DAY));
+        let to = look_up("box").describe(Way::ToServer).unwrap();
+        assert!(
+            to.starts_with("its data port answered 27 h ago (\""),
+            "{to}"
+        );
+        // Each of these is for the server's name.
+        look_up("near").note_near(true);
+        let near = look_up("near").describe(Way::ToServer).unwrap();
+        assert!(
+            near.starts_with("a round trip took less than 4 ms 0 s ago"),
+            "{near}"
+        );
+        look_up("far").note_udp_from_afar(true, Some(true));
+        let far = look_up("far").describe(Way::FromServer).unwrap();
+        assert!(
+            far.contains("UDP got through over a slow line, 0 s ago"),
+            "{far}"
+        );
+        shift(&look_up("far"), -seconds(DAY));
+        assert_eq!(look_up("far").describe(Way::FromServer), None);
     }
 
     #[test]

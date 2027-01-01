@@ -3547,6 +3547,8 @@ pub struct RemoteDiagnostics {
     pub peer: Option<PeerInfo>,
     pub tcp_probe: Option<TcpProbe>,
     pub tcp_setup_error: Option<String>,
+    /// What the copy knew of the way for its data before it looked for one.
+    memory: Memory,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3748,6 +3750,18 @@ impl RemoteSpec {
             Some(udp) if !tcp.failed => udp.got_through(),
             _ => Some(false),
         }
+    }
+
+    /// What earlier copies found out about the server and the way of data to it, or from it.
+    /// A copy notes what it finds out itself only later.
+    pub(crate) fn descriptions_of_memory(&self, from_server: bool) -> [Option<String>; 2] {
+        let way = if from_server {
+            memory::Way::FromServer
+        } else {
+            memory::Way::ToServer
+        };
+        let memory = self.diagnostics().memory;
+        [memory, self.distance().0].map(|memory| memory.describe(way))
     }
 
     /// What became of trying UDP, if it was.
@@ -5292,6 +5306,7 @@ impl RemoteSpec {
             let addresses = advertised.iter().map(|(address, _)| address.as_str());
             Memory::of_server(&self.host, self.port, ports, addresses, client)
         };
+        self.diagnostics.lock().unwrap().memory = memory.clone();
         let udp = udp.map(|udp| udp.remembering(&memory));
         let may_get_through = udp.as_ref().is_some_and(|udp| udp.may_get_through());
         let over_udp = std::sync::Arc::new(AtomicBool::new(may_get_through));
