@@ -384,7 +384,7 @@ impl Events {
         mut below: impl FnMut(Arc<Directory>),
     ) -> Result<(), Gone> {
         let mut left_out = left_out.into_iter().peekable();
-        for found in entries.into_iter().flatten() {
+        entries.into_iter().flatten().try_for_each(|found| {
             let path = match &found {
                 Ok((entry, ..)) => &entry.path,
                 Err((path, _)) => path,
@@ -405,8 +405,8 @@ impl Events {
                     path: Some(path),
                     error: crate::fsops::wire_error(&error.context("cannot stat")),
                 }),
-            })?;
-        }
+            })
+        })?;
         left_out.try_for_each(|ignored| self.push(ScanEvent::Ignored(ignored)))
     }
 }
