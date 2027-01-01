@@ -450,10 +450,10 @@ fn whole_file_hash_sees_a_resize_under_its_reader_thread() {
         };
         if comparison {
             let (worker, selections, _control) = registered_source_worker(&[directory.path()]);
-            let source = selections[0].join(b"source").unwrap();
             let error = worker
                 .scanned_file_hash(
-                    &source,
+                    &selections[0],
+                    b"source",
                     10 << 20,
                     HashAlgorithm::Sha256,
                     &mut None,
@@ -485,8 +485,14 @@ fn a_scanned_file_is_hashed_whole_or_refused() {
     let directory = crate::test_support::tempdir().unwrap();
     let (worker, selections, _control) = registered_source_worker(&[directory.path()]);
     let hash = |name: &str, size, algorithm| {
-        let source = selections[0].join(name.as_bytes()).unwrap();
-        worker.scanned_file_hash(&source, size, algorithm, &mut None, &mut |_, _| Ok(()))
+        worker.scanned_file_hash(
+            &selections[0],
+            name.as_bytes(),
+            size,
+            algorithm,
+            &mut None,
+            &mut |_, _| Ok(()),
+        )
     };
     for size in [0, 1, 4095, 4096, (1 << 20) - 1, 1 << 20, (8 << 20) + 1] {
         let contents: Vec<u8> = (0..size).map(|index| (index % 251) as u8).collect();
@@ -503,6 +509,38 @@ fn a_scanned_file_is_hashed_whole_or_refused() {
 }
 
 #[test]
+fn scanned_file_hash_stays_within_the_registered_selection() {
+    use crate::hashing::HashAlgorithm;
+    let directory = crate::test_support::tempdir().unwrap();
+    let chosen = directory.path().join("chosen");
+    fs::write(&chosen, b"here").unwrap();
+    fs::write(directory.path().join("other"), b"also").unwrap();
+    let (worker, selections, _control) = registered_source_worker(&[directory.path(), &chosen]);
+    let algorithm = HashAlgorithm::Blake3;
+    let hash = |source: &RegisteredPath, name: &[u8]| {
+        worker.scanned_file_hash(source, name, 4, algorithm, &mut None, &mut |_, _| Ok(()))
+    };
+    let (tree, leaf) = (&selections[0], &selections[1]);
+    assert_eq!(hash(tree, b"other").unwrap(), algorithm.hash(b"also"));
+    assert_eq!(hash(leaf, b"").unwrap(), algorithm.hash(b"here"));
+    for path in [
+        b"../other".as_slice(),
+        b"/other",
+        b"dir//other",
+        b"./other",
+        b"other\0",
+    ] {
+        assert!(hash(tree, path).is_err());
+    }
+    // An empty base cannot turn a leaf registration into a directory.
+    let base = RegisteredPath::new(leaf.root(), Vec::new()).unwrap();
+    assert!(hash(&base, b"other").is_err());
+    assert!(hash(leaf, b"other").is_err());
+    fs::rename(directory.path().join("other"), &chosen).unwrap();
+    assert!(hash(leaf, b"").is_err());
+}
+
+#[test]
 fn a_comparison_rechecks_size_after_the_last_read() {
     let directory = crate::test_support::tempdir().unwrap();
     let file = directory.path().join("selected");
@@ -511,6 +549,7 @@ fn a_comparison_rechecks_size_after_the_last_read() {
     let error = worker
         .scanned_file_hash(
             &selections[0],
+            b"",
             4,
             crate::hashing::HashAlgorithm::Blake3,
             &mut None,
@@ -530,7 +569,6 @@ fn scanned_file_hash_reuses_storage_but_never_the_previous_contents() {
     use crate::hashing::HashAlgorithm;
     let directory = crate::test_support::tempdir().unwrap();
     let (worker, selections, _control) = registered_source_worker(&[directory.path()]);
-    let source = selections[0].join(b"file").unwrap();
     let mut scratch = None;
     let algorithm = HashAlgorithm::Blake3;
     let mut address = None;
@@ -545,9 +583,14 @@ fn scanned_file_hash_reuses_storage_but_never_the_previous_contents() {
         let contents = vec![byte; len];
         fs::write(directory.path().join("file"), &contents).unwrap();
         let actual = worker
-            .scanned_file_hash(&source, len as u64, algorithm, &mut scratch, &mut |_, _| {
-                Ok(())
-            })
+            .scanned_file_hash(
+                &selections[0],
+                b"file",
+                len as u64,
+                algorithm,
+                &mut scratch,
+                &mut |_, _| Ok(()),
+            )
             .unwrap();
         assert_eq!(actual, algorithm.hash(&contents));
         let buffer = scratch.as_ref().unwrap();
@@ -570,11 +613,15 @@ fn a_file_with_more_than_its_size_says_is_refused() {
     assert_eq!(fs::metadata(proc.join("status")).unwrap().len(), 0);
     let base = fs::canonicalize(proc).unwrap();
     let (worker, selections, _control) = registered_source_worker(&[&base]);
-    let source = selections[0].join(b"status").unwrap();
     let error = worker
-        .scanned_file_hash(&source, 0, HashAlgorithm::Blake3, &mut None, &mut |_, _| {
-            Ok(())
-        })
+        .scanned_file_hash(
+            &selections[0],
+            b"status",
+            0,
+            HashAlgorithm::Blake3,
+            &mut None,
+            &mut |_, _| Ok(()),
+        )
         .unwrap_err();
     assert_eq!(error.to_string(), "file changed while hashing");
 }
