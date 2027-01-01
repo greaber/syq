@@ -211,9 +211,10 @@ everything before they copy anything, as do those from directory buckets of AWS
 or with `--prune` or `--auth-from`, and `syq mv`.
 
 Ranges rely on the order in which a service lists keys. So syq uses them only
-for AWS, Backblaze B2, Cloudflare R2, Google Cloud Storage and Tigris, and
-checks the order as it goes. If something does not fit, it warns you and lists
-the prefix again by directory. Only AWS documents the order. For the others,
+for AWS, Backblaze B2, Cloudflare R2, Google Cloud Storage, Tigris and services
+that run Ceph, which it recognizes from their first answer. It checks the order
+as it goes. If something does not fit, it warns you and lists the prefix again
+by directory. Only AWS documents the order. For the others,
 `--prune` lists the source once more by directory before it deletes anything,
 which takes longer for a directory with many objects. If that shows one of them,
 syq deletes nothing and the copy fails.
@@ -414,12 +415,12 @@ with one HEAD request for the bucket itself.
 
   To save time over long distances, a repeated copy of a directory with 500
   objects or more asks for its directories' listings at the same time. On AWS,
-  Backblaze B2, Cloudflare R2, Google Cloud Storage and Tigris, it also asks for
-  several parts of a large directory at the same time. It sends up to one LIST
-  request for each 250 objects, or two where the directories' names have little
-  in common, instead of one for each 1,000. The first repeat of a download on
-  another machine can send up to 30 more, and so can the first copies between
-  two directories of one service.
+  Backblaze B2, Cloudflare R2, Google Cloud Storage, Tigris and services that run
+  Ceph, it also asks for several parts of a large directory at the same time. It
+  sends up to one LIST request for each 250 objects, or two where the
+  directories' names have little in common, instead of one for each 1,000. The
+  first repeat of a download on another machine can send up to 30 more, and so
+  can the first copies between two directories of one service.
 
   A small upload to AWS, Cloudflare R2, Google Cloud Storage or Tigris, of up to
   64 files with up to 2 MiB in all, doesn't ask first what is there. It tells the
