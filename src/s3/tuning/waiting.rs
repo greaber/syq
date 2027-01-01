@@ -161,6 +161,13 @@ impl State {
             _ => 0,
         }
     }
+    /// Whether there are as many others as it takes for [`SENDING`] to send. With a higher limit,
+    /// there would be fewer of them, and as many in all. So nothing would tell whether it pays.
+    pub(super) fn enough_send(&self) -> bool {
+        let most = |waits: &Waits| self.limit.min(waits.most);
+        let room = self.waiting();
+        room > 0 && self.limit > SENDING && self.waits.as_ref().is_some_and(|w| room < most(w))
+    }
     /// The request at `place` is no longer in flight, and nor is its upload.
     pub(super) fn upload_leaves(&mut self, place: &mut Place, now: Instant) {
         let waits = self.waits.as_ref().map_or(0, |waits| waits.there.len());

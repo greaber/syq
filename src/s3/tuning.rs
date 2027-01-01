@@ -1101,7 +1101,7 @@ impl State {
         if self.pressure.is_some() {
             return;
         }
-        let (limit, room) = (self.limit, self.waiting());
+        let (limit, room, enough) = (self.limit, self.waiting(), self.enough_send());
         let Some(control) = &mut self.control else {
             return;
         };
@@ -1163,7 +1163,10 @@ impl State {
                     && files != u64::MAX
                     && files >= SHARED_ROUNDS as u64 * limit as u64
             });
-        let after = control.policy.decide(limit, max, sample, sharing);
+        let after = match enough {
+            true => limit,
+            false => control.policy.decide(limit, max, sample, sharing),
+        };
         super::diagnostics::request_window(
             limit,
             after,
@@ -1602,6 +1605,7 @@ impl Permit {
             let answered = std::mem::take(&mut place.accepted);
             place.retries = place.retries.saturating_sub(answered.into());
         }
+        waiting::upload_failed(&self.turn);
         tokio::time::sleep(delay + self.turn.owed()).await;
     }
 }

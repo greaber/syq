@@ -263,3 +263,41 @@ async fn all_count_in_other_batches_and_after_a_refusal() {
     assert_eq!(service.budget.waiting(), 0);
     assert_eq!(waits().await.0, LIMIT);
 }
+
+/// Where 96 can send anyway, a lower limit only seems to do as well, and a higher one not to pay.
+#[tokio::test(start_paused = true)]
+async fn the_limit_does_not_go_down_while_enough_send() {
+    const START: usize = 160;
+    let service = Arc::new(Service::new(999));
+    service.budget.configure(START, 256, true);
+    service.leave_out(999);
+    // More than that take longer.
+    let path = Arc::new(tokio::sync::Semaphore::new(SENDING));
+    let uploads = (0..600).map(|_| {
+        let (service, path) = (service.clone(), path.clone());
+        tokio::spawn(async move {
+            loop {
+                let mut permit = service.budget.acquire().await;
+                let (upload, in_flight) = attempt(&permit);
+                let sends = path.acquire().await;
+                tokio::time::sleep(50 * MS).await;
+                drop(sends);
+                service.has.lock().unwrap().push(upload);
+                tokio::time::sleep(170 * MS).await;
+                permit.completed(1 << 20);
+                drop((permit, in_flight));
+            }
+        })
+    });
+    let uploads: Vec<_> = uploads.collect();
+    tokio::time::sleep(1000 * MS).await;
+    let mut limit = START;
+    for _ in 0..40 {
+        tokio::time::sleep(200 * MS).await;
+        let waiting = service.budget.waiting();
+        assert!(waiting > 0);
+        let before = std::mem::replace(&mut limit, service.budget.limit());
+        assert!(limit >= before, "{before} {limit}, {waiting} wait");
+    }
+    uploads.iter().for_each(|upload| upload.abort());
+}
