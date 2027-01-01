@@ -181,6 +181,17 @@ async fn copy(
     argv: &[&str],
     signs: Signer,
 ) -> (Arc<Engine>, Arc<Authorization>, Result<()>) {
+    let (engine, authorization) = prepare(bucket, argv, signs);
+    let copied = tokio::time::timeout(Duration::from_secs(60), engine.clone().copy());
+    let copied = copied.await.expect("the copy ends");
+    (engine, authorization, copied)
+}
+
+fn prepare(
+    bucket: &Arc<Bucket>,
+    argv: &[&str],
+    signs: Signer,
+) -> (Arc<Engine>, Arc<Authorization>) {
     use aws_sdk_s3::config::{Builder, Credentials, Region};
     // Copies overlap with lookups only where enough files can be open.
     crate::raise_nofile();
@@ -238,10 +249,7 @@ async fn copy(
     engine.client = aws_sdk_s3::Client::from_conf(config.build());
     engine.tuning.observe_control(ANSWER);
     bucket.interrupted.set(engine.cancelled.clone()).unwrap();
-    let engine = Arc::new(engine);
-    let copied = tokio::time::timeout(Duration::from_secs(60), engine.clone().copy());
-    let copied = copied.await.expect("the copy ends");
-    (engine, authorization, copied)
+    (Arc::new(engine), authorization)
 }
 
 fn copied(into: &std::path::Path) -> usize {
@@ -318,6 +326,107 @@ async fn a_limit_of_the_user_covers_lookups_which_come_first() {
             assert!(bucket.looks_up_first(), "{limit:?}");
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn signed_lookups_share_the_limit_with_an_outstanding_listing() {
+    for limit in [
+        "--performance-tuning=s3-requests=3",
+        "--resource-limits=s3-requests=3",
+    ] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let into = temp.path().join("into");
+        let argv = [
+            "cp",
+            "--from",
+            "s3://fixture",
+            "--srcs-in",
+            "tree",
+            limit,
+            "--into",
+            into.to_str().unwrap(),
+        ];
+        let bucket = Arc::new(Bucket::holding(24));
+        let (engine, _authorization) = prepare(&bucket, &argv, Signs);
+        // One slot is still held by a page of a previous listing. The
+        // lookups and downloads can use the other two without waiting.
+        let _listing = engine.source_requests().acquire().await;
+        tokio::time::timeout(60 * SECOND, engine.clone().copy())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(copied(&into), 24);
+        assert_eq!(bucket.most.load(Relaxed), 2, "{limit}");
+        assert!(bucket.looks_up_first());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_discarded_signed_listing_keeps_its_slot_until_the_answer() {
+    use crate::s3::listing::{engine::Store as _, S3};
+    use std::{future::Future as _, task::Poll};
+
+    let bucket = Arc::new(Bucket::holding(1));
+    let argv = [
+        "cp",
+        "--from",
+        "s3://fixture",
+        "--srcs-in",
+        "tree",
+        "--performance-tuning=s3-requests=1",
+        "--into",
+        "d",
+    ];
+    let (engine, _authorization) = prepare(&bucket, &argv, Signs);
+    let store = S3 {
+        client: engine.client.clone(),
+        bucket: "fixture".into(),
+        divides: false,
+    };
+    let slot = engine.source_requests().acquire().await;
+    let page = store.page("tree/", false, None, None);
+    let mut listing = Box::pin(engine.pending_listings.run(slot, page));
+    std::future::poll_fn(|cx| {
+        assert!(listing.as_mut().poll(cx).is_pending());
+        if bucket.in_flight.load(Relaxed) == 1 {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    drop(listing);
+    assert_eq!(engine.source_requests().in_flight(), 1);
+    let _next = tokio::time::timeout(SECOND, engine.source_requests().acquire())
+        .await
+        .unwrap();
+    assert_eq!(bucket.in_flight.load(Relaxed), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn signed_lookups_start_with_their_own_request_count() {
+    // A previous batch may have needed only one slot. Lookups start
+    // with room for their own batch, within the user's ceiling.
+    let temp = crate::test_support::tempdir().unwrap();
+    let into = temp.path().join("into");
+    let argv = [
+        "cp",
+        "--from",
+        "s3://fixture",
+        "--srcs-in",
+        "tree",
+        "--resource-limits=s3-requests=12",
+        "--into",
+        into.to_str().unwrap(),
+    ];
+    let bucket = Arc::new(Bucket::holding(24));
+    let (engine, _authorization) = prepare(&bucket, &argv, Signs);
+    let plan = engine.download_plan("", None, None).await.unwrap();
+    let (ready, signed) = mpsc::channel(plan.jobs.len());
+    engine.tuning.configure(1, 1, false);
+    engine.authorize_downloads(plan.jobs, ready).await.unwrap();
+    assert_eq!(signed.len(), 24);
+    assert_eq!(bucket.most.load(Relaxed), 12);
 }
 
 /// The user can fix more requests than files can be open.

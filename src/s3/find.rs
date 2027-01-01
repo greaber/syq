@@ -118,8 +118,8 @@ pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Resul
                 store: &store,
                 // What is printed cannot be taken back, so the order has to be certain. And
                 // a limit asks for the first that are listed.
-                order: listing::order(storage.endpoint.as_deref(), &storage.bucket)
-                    .filter(|order| order.is_settled() && options.limit.is_none()),
+                endpoint: storage.endpoint.clone(),
+                unlimited: options.limit.is_none(),
                 matches: RefCell::new(Matches::new(options, true)),
                 found: Cell::new(false),
                 policy,
@@ -246,7 +246,8 @@ pub(super) fn denied(error: &anyhow::Error) -> bool {
 
 struct Finder<'a, W> {
     store: &'a listing::S3,
-    order: Option<engine::Order>,
+    endpoint: Option<String>,
+    unlimited: bool,
     matches: RefCell<Matches>,
     found: Cell<bool>,
     policy: Policy,
@@ -1016,7 +1017,16 @@ impl<W: Write> Store for Paced<'_, '_, '_, W> {
     }
 
     fn order(&self) -> Option<engine::Order> {
-        self.state.finder.order.filter(|_| self.ordered)
+        let (finder, settled) = (self.state.finder, engine::Order::is_settled);
+        let order = listing::order(finder.endpoint.as_deref(), &finder.store.bucket);
+        order.filter(|order| finder.unlimited && settled(*order) && self.ordered)
+    }
+
+    fn may_tell_order(&self) -> bool {
+        let finder = self.state.finder;
+        finder.unlimited
+            && self.ordered
+            && listing::may_tell_order(finder.endpoint.as_deref(), &finder.store.bucket)
     }
 
     async fn page(
@@ -1039,11 +1049,12 @@ impl<W: Write> Store for Paced<'_, '_, '_, W> {
         prefix: &str,
         token: Option<&str>,
         start_after: Option<&str>,
+        most: usize,
         begun: UnboundedSender<engine::Begun>,
     ) -> Result<engine::Keys> {
         let store = self.state.finder.store;
         // What is printed cannot be taken back. So a listing of one page is checked whole.
-        let keys = store.pieces(prefix, token, start_after, (begun, true));
+        let keys = store.pieces(prefix, token, start_after, most, (begun, true));
         self.pace(prefix, false, keys).await
     }
 }

@@ -1328,7 +1328,7 @@ impl Worker {
         };
         let Some(file) = batch.iter().position(|&i| i == shared.idx) else {
             // Not this batch's file: it stays for any worker to take.
-            debug_assert!(false, "a comparison batch shared a file it did not compare");
+            crate::unexpected::check(false);
             self.sched.share_patches(vec![*shared]);
             return false;
         };
@@ -1789,7 +1789,7 @@ impl Worker {
                 if let Compared::Published { .. } = outcome {
                     // Every piece was acknowledged, and its bytes counted.
                     let counted = std::mem::take(&mut states[index].counted);
-                    debug_assert_eq!(counted, sent);
+                    crate::unexpected::check(counted == sent);
                 } else {
                     self.uncount_pieces(&mut states[index]);
                 }

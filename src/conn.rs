@@ -4518,8 +4518,12 @@ impl RemoteSpec {
                 setups,
             ) {
                 Ok(c) => return Ok(c),
-                // Ending the copy's setups may itself have caused the failure.
-                Err(_) if setups.is_some_and(|setups| setups.cancelled()) => {
+                // Ending the copy's setups may itself have caused the failure, even
+                // if the copy goes on by now.
+                Err(error)
+                    if error.is::<SetupCancelled>()
+                        || setups.is_some_and(|setups| setups.cancelled()) =>
+                {
                     return Err(SetupCancelled.into());
                 }
                 Err(e)

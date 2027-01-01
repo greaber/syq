@@ -948,6 +948,116 @@ async fn connections_that_fail_do_not_count() {
     }
 }
 
+/// The network can send connections to one address to places at different distances. Those that go
+/// a longer way come later, but that is not what they cost.
+#[test]
+fn a_longer_way_is_not_a_cost() {
+    // When 32 connections to one service were there, in milliseconds, and how long each took from
+    // then on for TLS. It is as far as 4, 20 or 28 ms away.
+    const NEAR: [(u32, u32); 18] = [
+        (4, 12),
+        (4, 9),
+        (5, 15),
+        (5, 12),
+        (5, 16),
+        (5, 14),
+        (5, 12),
+        (5, 11),
+        (5, 15),
+        (5, 14),
+        (5, 12),
+        (5, 14),
+        (5, 13),
+        (5, 12),
+        (6, 14),
+        (6, 12),
+        (6, 15),
+        (6, 11),
+    ];
+    const FAR: [(u32, u32); 14] = [
+        (19, 23),
+        (20, 27),
+        (20, 26),
+        (20, 26),
+        (20, 27),
+        (20, 26),
+        (20, 24),
+        (20, 28),
+        (20, 26),
+        (20, 28),
+        (21, 25),
+        (28, 31),
+        (28, 35),
+        (28, 33),
+    ];
+    let millis = |time: u32| Duration::from_millis(time.into());
+    // What each seems to cost, in microseconds, if they were there and ready at these times.
+    let cost_without = |replaced: &[usize], times: &[(Duration, Duration)]| {
+        let start = Instant::now();
+        let ahead = Ahead::default();
+        let ready = times
+            .iter()
+            .map(|(_, ready)| Some(start + *ready))
+            .collect();
+        ahead.ready(ready, millis(4), Duration::ZERO, true);
+        let together = ahead.state.lock().unwrap().together.clone().unwrap();
+        {
+            let seen = &mut *together.seen.lock().unwrap();
+            seen.there = times
+                .iter()
+                .map(|(there, _)| Some(start + *there))
+                .collect();
+            seen.started = (0..times.len()).map(|place| (place, start)).collect();
+            seen.replaced = replaced.to_vec();
+        }
+        ahead.cost().unwrap().all.unwrap() * 1e6
+    };
+    let cost = |times: &[(Duration, Duration)]| cost_without(&[], times);
+    let times = NEAR.into_iter().chain(FAR);
+    let times: Vec<_> = times
+        .map(|(there, tls)| (millis(there), millis(there + tls)))
+        .collect();
+    assert!(cost(&times) < 300.0, "{}", cost(&times));
+    // One that took the place of another is left out, whenever it was there and ready.
+    let (at, replaced) = ([5, 20, 21, 22], |odd: u32| {
+        let mut times = times.clone();
+        for (place, time) in [(5, 9), (20, 1), (21, 30), (22, 700)] {
+            times.insert(place, (millis(time * odd), millis(time * odd + 3)));
+        }
+        times
+    });
+    for odd in [1, 7] {
+        assert_eq!(cost_without(&at, &replaced(odd)), cost(&times), "{odd}");
+    }
+    // If it is not known how far away they are, they seem to cost what the later half took longer.
+    let (ahead, start) = (Ahead::default(), Instant::now());
+    let ready = times.iter().map(|(_, ready)| Some(start + *ready));
+    ahead.ready(ready.collect(), millis(4), Duration::ZERO, true);
+    let unknown = ahead.cost().unwrap().all.unwrap() * 1e6;
+    assert!((1500.0..2000.0).contains(&unknown), "{unknown}");
+    // A slow path or service lets one through after another.
+    for each in [500, 1000, 3000, 7000, 20_000] {
+        let mut times = times.clone();
+        times.sort_by_key(|(_, ready)| *ready);
+        let mut free = Duration::ZERO;
+        for (_, ready) in &mut times {
+            free = free.max(*ready) + Duration::from_micros(each);
+            *ready = free;
+        }
+        times.sort_by_key(|(there, _)| *there);
+        let times = cost(&times) / each as f64;
+        assert!((0.9..1.5).contains(&times), "{each} {times}");
+    }
+    // If such a path loses the ends of some handshakes, they come again at the same time. That does
+    // not mean that it is fast.
+    let times = (0..32).map(|i| match i % 3 {
+        2 => (millis(28), millis(300)),
+        _ => (millis(28), millis(64 + 2 * i)),
+    });
+    let cost = cost(&times.collect::<Vec<_>>());
+    assert!((1500.0..3000.0).contains(&cost), "{cost}");
+}
+
 /// On a slow path, only the first few go on to TLS by themselves. So those of them that fail
 /// do not keep the others from telling what one costs, unless too few are left for that.
 #[tokio::test(start_paused = true)]

@@ -1124,7 +1124,7 @@ async fn uploads_start_by_how_long_each_takes() {
         // Files that are mostly sent in the first round trips.
         (example, 25, 255, "", (1028, false, None)),
         (example, 25, 256, "", (288, true, None)),
-        (example, 25, 512, "", (169, true, Some(256))),
+        (example, 25, 512, "", (169, true, None)),
         (example, 100, 512, "", (512, true, None)),
         // As many would be too much for some paths.
         (example, 100, 2 << 10, "", (usual, false, Some(169))),
@@ -1202,23 +1202,27 @@ async fn uploads_start_by_how_long_each_takes() {
     }
 }
 
-/// Small files to a service nearby start with no more than they pay for.
+/// Small files to a service nearby start with no more than they pay for. They may go on with
+/// more only right beside it.
 #[tokio::test]
 async fn small_uploads_nearby_start_with_fewer() {
     crate::raise_nofile();
     let usual = tuning::INITIAL_REQUESTS;
     for (ms, round, kib, start) in [
-        (36, 6, 32, (468, true)),
-        (36, 6, 100, (234, true)),
-        (36, 6, 200, (180, true)),
-        (36, 6, 512, (146, true)),
-        (36, 6, 1023, (135, true)),
-        (90, 6, 32, (1096, true)),
-        (90, 8, 100, (512, true)),
+        (36, 6, 16, (516, true, None)),
+        (36, 6, 32, (395, true, None)),
+        (36, 6, 100, (241, true, None)),
+        (36, 6, 200, (188, true, None)),
+        (36, 6, 512, (151, true, None)),
+        (36, 3, 512, (151, true, None)),
+        (36, 2, 512, (151, true, Some(256))),
+        (36, 6, 1023, (134, true, None)),
+        (90, 6, 32, (912, true, None)),
+        (90, 8, 100, (528, true, None)),
         // Over a longer round trip, and for larger files, as before.
-        (36, 9, 512, (221, true)),
-        (36, 9, 255, (1028, false)),
-        (36, 6, 2 << 10, (usual, false)),
+        (36, 9, 512, (221, true, None)),
+        (36, 9, 255, (1028, false, None)),
+        (36, 6, 2 << 10, (usual, false, Some(92))),
     ] {
         let (engine, _temp) = route_engine("upload", &[]);
         engine.tuning.observe_control(Duration::from_millis(ms));
@@ -1227,7 +1231,7 @@ async fn small_uploads_nearby_start_with_fewer() {
         let files = std::iter::repeat_n(kib << 10, 4000);
         engine.batch_workers(files, new).unwrap();
         let requests = &engine.tuning.requests;
-        let found = (requests.limit(), requests.gradual());
+        let found = (requests.limit(), requests.gradual(), requests.widens_to());
         assert_eq!(found, start, "{ms} and {round:?}, {kib} KiB");
     }
     // A file that may be there gets a question first, which may be all it needs.
@@ -1245,7 +1249,7 @@ async fn small_uploads_nearby_start_with_fewer() {
             };
             engine.batch_workers(files, listed).unwrap();
             let limit = engine.tuning.request_limit();
-            assert_eq!(limit == 234, fewer, "{others} {other:?}");
+            assert_eq!(limit == 241, fewer, "{others} {other:?}");
         }
     }
 }

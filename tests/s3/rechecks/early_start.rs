@@ -590,17 +590,24 @@ fn a_download_waits_for_a_listing_in_another_order() {
 #[test]
 fn a_listing_that_starts_over_copies_nothing_twice() {
     for backwards in [true, false] {
-        starts_over(backwards);
+        for ceph in [false, true] {
+            starts_over(backwards, ceph);
+        }
     }
 }
-fn starts_over(backwards: bool) {
+fn starts_over(backwards: bool, ceph: bool) {
     let directories = (0..40).flat_map(|d| (0..80).map(move |f| format!("d/e{d:02}/{f:02}")));
     let keys: Vec<_> = ["d/a".into(), "d/b".into()]
         .into_iter()
         .chain(directories)
         .collect();
     let keys: Vec<_> = keys.iter().map(String::as_str).collect();
-    let store = listed(&keys, 0);
+    let mut store = listed(&keys, 0);
+    if ceph {
+        // Its order only shows with the first page.
+        store.ordered = "0";
+        *store.state.server.lock().unwrap() = "Ceph Object Gateway (squid)";
+    }
     let state = &store.state;
     state.backwards.store(backwards, Ordering::Relaxed);
     state.from_start_only.store(!backwards, Ordering::Relaxed);
@@ -795,6 +802,101 @@ fn a_request_limit_holds_for_a_listing_in_ranges_beside_copies() {
     assert_eq!(store.state.most.load(Ordering::Relaxed), 4);
 }
 
+/// Checking the name and requesting the first page take a slot each.
+#[test]
+fn a_request_limit_of_one_includes_the_check_of_a_directory_name() {
+    let store = Store::new();
+    store.put("one/file", b"x", &[]);
+    let args = ["--from", "s3://bucket", "--src-dir=one", "--as", "copies"];
+    store.setup_copy(&args);
+    store.state.slow.store(25, Ordering::Relaxed);
+    for limit in [
+        "--resource-limits=s3-requests=1",
+        "--performance-tuning=s3-requests=1",
+    ] {
+        store.state.most.store(0, Ordering::Relaxed);
+        store.cp(&[&args[..], &[limit]].concat());
+        let log = store.log();
+        assert!(log.iter().any(|name| name == "HEAD one"), "{log:?}");
+        assert!(log.iter().any(|name| name == "LIST one/*"), "{log:?}");
+        assert_eq!(
+            store.state.most.load(Ordering::Relaxed),
+            1,
+            "{limit}: {log:?}"
+        );
+    }
+}
+
+/// The service can still be working on a request to learn the directory
+/// names when the last page has shown all the objects under the first name.
+#[test]
+fn a_late_directory_answer_still_counts_against_the_request_limit() {
+    for limit in [
+        "--performance-tuning=s3-requests=3",
+        "--resource-limits=s3-requests=3",
+    ] {
+        let store = Store::new();
+        // Two short pages, too few keys to note where to divide them.
+        store.state.page.store(120, Ordering::Relaxed);
+        for root in ["one", "two"] {
+            for dir in ["a", "b"] {
+                for i in 0..100 {
+                    store.put(&format!("{root}/{dir}/{i:05}"), b"x", &[]);
+                }
+            }
+        }
+        store.put("small/file", b"x", &[]);
+        store.wait(10);
+        let args = [
+            "--from",
+            "s3://bucket",
+            "--src-dirs",
+            "one",
+            "two",
+            "small",
+            "--into",
+            "copies",
+        ];
+        store.setup_copy(&args);
+        store.state.slow.store(25, Ordering::Relaxed);
+        // Delay the delimiter request, leaving the recursive pages free to
+        // finish. Three more requests can be ready as soon as they do.
+        let started = AtomicBool::new(false);
+        store.hold_all(move |state, request, from| {
+            // Arrange for the last recursive page to arrive first, even
+            // if the mock service accepted the two requests out of order.
+            if request == "LIST one/*" && from.is_some() {
+                return started.load(Ordering::Relaxed);
+            }
+            if request != "LIST one/" {
+                return true;
+            }
+            started.store(true, Ordering::Relaxed);
+            // The first page of two/ can come early. Its continuation
+            // needs a slot after one/ has finished its recursive listing.
+            let log = state.log.lock().unwrap();
+            log.iter().filter(|name| *name == "LIST one/*").count() >= 2
+                && log.iter().filter(|name| *name == "LIST two/*").count() >= 2
+        });
+        store.state.most.store(0, Ordering::Relaxed);
+        let counts = store.cp(&[&args[..], &[limit]].concat());
+        assert_eq!(asked(&counts, "GET"), 0);
+        // The copy can finish before the service writes its last answer.
+        // This service logs a request after releasing the hold.
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        while !store.log().iter().any(|name| name == "LIST one/")
+            && std::time::Instant::now() < until
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let most = store.state.most.load(Ordering::Relaxed);
+        assert!(most <= 3, "{limit}: {most}, {:?}", store.log());
+        let log = store.log();
+        let delayed = log.iter().filter(|name| *name == "LIST one/").count();
+        assert_eq!(delayed, 1, "{limit}: {log:?}");
+    }
+}
+
 /// A copy that knows its directories from an earlier one begins before it has
 /// listed them all, too.
 #[test]
@@ -871,6 +973,65 @@ fn a_download_begins_within_the_first_page_and_keeps_to_a_request_limit() {
         let counts = store.cp(&["--from", "s3://bucket", "d", some, limit, "--as", "out"]);
         assert_eq!(asked(&counts, "GET"), 100);
         assert_eq!(store.state.most.load(Ordering::Relaxed), 4);
+    }
+}
+
+/// Ceph, which many storage providers run, shows with the first page that it is that. Then
+/// the rest is listed in ranges. An earlier copy has noted it.
+#[test]
+fn a_service_that_turns_out_to_be_ceph_is_listed_in_ranges() {
+    let keys: Vec<_> = (0..6000).map(|f| format!("d/{f:04}")).collect();
+    let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+    for (server, ceph) in [
+        ("Ceph Object Gateway (squid)", true),
+        ("tx00000c10b4c2d9542a427-006b37d306-9b2a60e3-zone-1", true),
+        ("tx00000c10b4c2d9542a427-006b37d306", false),
+        ("MinIO", false),
+    ] {
+        let mut store = listed(&keys, 0);
+        store.ordered = "0";
+        *store.state.server.lock().unwrap() = server;
+        let after = || store.state.after_key.swap(0, Ordering::Relaxed);
+        // A look whether the directory is there can tell, too.
+        let whole: Vec<_> = ["d"].into_iter().chain(keys.iter().copied()).collect();
+        for (at, all) in [
+            (&["--on", "s3://bucket", "d/"][..], &keys),
+            (&["--on", "s3://bucket"], &whole),
+        ] {
+            let output = store.command_of("find", at).capture_output().unwrap();
+            assert!(output.status.success(), "{}", output_text(&output));
+            let mut found: Vec<_> = std::str::from_utf8(&output.stdout)
+                .unwrap()
+                .lines()
+                .collect();
+            found.sort_unstable();
+            assert_eq!((&found, after() > 0), (all, ceph), "{server}");
+        }
+
+        let some = "--where=src.path glob '**/??00'";
+        let args = ["--from", "s3://bucket", "d", some, "--as", "out"];
+        store.cp(&args);
+        assert_eq!(after() > 0, ceph, "{server}");
+        // All parts at once, without a look at the first page.
+        store.cp(&args);
+        let after = after();
+        assert_eq!(after > 20, ceph, "{server}: {after}");
+        // Before something is deleted, all is listed again, as the order is not documented.
+        std::fs::write(store.path("out/extra"), "x").unwrap();
+        store.state.starts.store(0, Ordering::Relaxed);
+        store.cp(&[&args[..], &["--prune"]].concat());
+        assert!(!store.path("out/extra").exists());
+        let listings = store.state.starts.load(Ordering::Relaxed);
+        assert_eq!(listings, 1 + usize::from(ceph), "{server}");
+        // Another service can be there later. Its first answers show that.
+        *store.state.server.lock().unwrap() = "MinIO";
+        store.put("d/x000", b"d/x000", &[]);
+        store.state.after_key.store(0, Ordering::Relaxed);
+        store.cp(&args);
+        assert!(store.path("out/x000").exists());
+        store.state.after_key.store(0, Ordering::Relaxed);
+        store.cp(&args);
+        assert_eq!(store.state.after_key.load(Ordering::Relaxed), 0);
     }
 }
 
