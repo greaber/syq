@@ -789,7 +789,10 @@ signs nothing else:
 - **The operations.** A download can only read. An upload can also write. It
   can delete only with `--prune` or `--prune-before`, and then no more objects
   than `--max-delete` allows: the signing machine counts the deletions it
-  signs and refuses the rest. With `--dry-run` it can only read.
+  signs and refuses the rest. With `--dry-run` it can only read. An upload that
+  must not replace anything can also create, read and delete objects with the
+  [temporary names](object-storage.md#new-objects-on-google-cloud-storage) of
+  its own files on Google Cloud Storage. These don't count for `--max-delete`.
 
 Because the signing machine does not see the server's files, `--where`,
 `--ignore`, and `--copy-if` do not narrow what is signed: a compromised server

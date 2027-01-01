@@ -52,6 +52,15 @@ async fn serve(
         let query: BTreeMap<_, _> = uri.query_pairs().collect();
         match method {
             "POST" if query.contains_key("uploads") => (200, b"<InitiateMultipartUploadResult><UploadId>fixture</UploadId></InitiateMultipartUploadResult>".to_vec(), String::new()),
+            // As Google Cloud Storage does.
+            "PUT" if fields.contains_key("x-goog-copy-source") => {
+                assert_eq!(fields["x-goog-copy-source-generation"], "7");
+                let source = percent_encoding::percent_decode_str(&fields["x-goog-copy-source"]);
+                let source = source.decode_utf8().unwrap();
+                let copied = store.objects[&format!("/{source}")].clone();
+                store.objects.insert(key.clone(), copied);
+                (200, b"<CopyObjectResult><ETag>\"fixture\"</ETag></CopyObjectResult>".to_vec(), String::new())
+            }
             "PUT" if key.ends_with("/bad") => (500, b"<Error><Code>InternalError</Code></Error>".to_vec(), String::new()),
             "PUT" => {
                 if let Some(number) = query.get("partNumber") {
@@ -63,13 +72,18 @@ async fn serve(
                 let bytes: Vec<u8> = store.parts.iter().filter(|((k,_),_)| k == &key).flat_map(|(_,v)| v.clone()).collect();
                 store.objects.insert(key.clone(), bytes);
                 store.parts.retain(|(k,_),_| k != &key);
-                (200, b"<CompleteMultipartUploadResult><ETag>\"fixture\"</ETag></CompleteMultipartUploadResult>".to_vec(), String::new())
+                (200, b"<CompleteMultipartUploadResult><ETag>\"fixture\"</ETag></CompleteMultipartUploadResult>".to_vec(), "x-goog-generation: 7\r\n".into())
+            }
+            "DELETE" if query.contains_key("versionId") => {
+                store.objects.remove(&key).unwrap();
+                (204, Vec::new(), String::new())
             }
             "DELETE" => {
                 store.parts.retain(|(k,_),_| k != &key);
                 store.aborted += 1;
                 (204, Vec::new(), String::new())
             }
+            "HEAD" if !store.objects.contains_key(&key) => (404, Vec::new(), String::new()),
             "HEAD" => {
                 let size = store.objects[&key].len();
                 (200, Vec::new(), format!("Content-Length: {size}\r\nETag: \"fixture\"\r\n"))
@@ -270,6 +284,101 @@ async fn refused_multipart_does_not_hold_the_signer_for_a_sibling() {
         store.lock().unwrap().objects["/fixture/object/small"],
         b"ok"
     );
+}
+
+/// On Google Cloud Storage, a large object that must be new needs signatures after it is
+/// complete. The signer stays until then, and no longer.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_object_on_google_keeps_the_signer_until_it_is_complete() {
+    use crate::s3::authorization::{Authorization, Request, Signer, Unsigned};
+    use std::os::unix::net::UnixStream;
+    let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", http.local_addr().unwrap());
+    let known = format!("{endpoint}=storage.googleapis.com");
+    std::env::set_var("SYQ_TEST_S3_KNOWN_AS", known);
+    let store = Arc::new(Mutex::new(Store::default()));
+    let saved = store.clone();
+    tokio::spawn(async move {
+        loop {
+            let socket = http.accept().await.unwrap().0;
+            let serve = serve(socket, saved.clone(), Arc::default(), Arc::default());
+            tokio::spawn(serve);
+        }
+    });
+    let args = arguments(true);
+    let mut options = args.storage.options.clone().unwrap();
+    options.endpoint = Some(endpoint.clone());
+    options.part_size = 4096;
+    options.automatic_part_size = false;
+    options.retries = 0;
+    for size in [2, 10_000] {
+        // A stream of a mapping tells its size only when it runs.
+        for (known, pipeline) in [(true, false), (false, false), (false, true)] {
+            let case = format!("{size} {known} {pipeline}");
+            let controls = Controls::new(&args, Report::start(&args).unwrap());
+            let request = Request {
+                endpoint: Some(endpoint.clone()),
+                conditional: true,
+                ..authorization_request(&args, &options, "object", crate::cli::Existence::Any)
+            };
+            let mut signer = Signer::fixture(request);
+            signer.configuration.endpoint = endpoint.clone();
+            let (client, mut server) = UnixStream::pair().unwrap();
+            server
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let authorization = Arc::new(Authorization::new(
+                options.bucket.clone(),
+                signer.configuration.clone(),
+                client,
+            ));
+            let signed = std::thread::spawn(move || {
+                crate::destination::storage::serve_signing(&mut server, &signer, || false)
+            });
+            let session = Session::connect(
+                options.clone(),
+                &controls,
+                1,
+                1,
+                usize::MAX,
+                Some(authorization.clone()),
+            )
+            .await
+            .unwrap();
+            // As --into-new has found that nothing is there.
+            session.container_is_new.store(true, Relaxed);
+            let plan = Plan {
+                session: &session,
+                options: session.options.clone(),
+                controls: &controls,
+                key: "object/new".into(),
+                target: "object/new".into(),
+                placement: Default::default(),
+                source_meta: None,
+            };
+            let length = known.then_some(size as u64);
+            let prepared = session.prepare(&plan, length, pipeline).await.unwrap();
+            authorization.finish().await.unwrap();
+            let more = Unsigned::new("HEAD", "object/more");
+            // Only what is sent at once has all its signatures now.
+            let waits = !known || size > 4096;
+            assert_eq!(authorization.authorize(vec![more]).is_ok(), waits, "{case}");
+            let data: Vec<u8> = (0..size).map(|i| i as u8).collect();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let source = Descriptor::owned(input(&data), true, cancelled.clone()).unwrap();
+            let result = execute(&plan, None, Some(source), None, cancelled, None, prepared);
+            result.await.unwrap();
+            let last = Unsigned::new("HEAD", "object/last");
+            assert!(authorization.authorize(vec![last]).is_err(), "{case}");
+            assert_eq!(signed.join().unwrap().unwrap(), None, "{case}");
+            let mut store = store.lock().unwrap();
+            let objects = std::mem::take(&mut store.objects);
+            let expected = BTreeMap::from([("/fixture/object/new".to_owned(), data)]);
+            assert!(objects == expected, "{case} {:?}", objects.keys());
+            assert!(store.parts.is_empty(), "{case}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

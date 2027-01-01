@@ -8,7 +8,12 @@
 //!
 //! All requests about an upload need its temporary name. What syq calls the ID of the
 //! upload has the end of that name before the one that the service gave.
-use super::{cancel, client, google, metadata_copy::copy_source, Options};
+use super::{
+    authorization::{Authorization, Unsigned},
+    cancel, client, google,
+    metadata_copy::copy_source,
+    Options,
+};
 use crate::fsops::{base32, PARTIAL_MARKER};
 use anyhow::{Context, Result};
 use aws_sdk_s3::{
@@ -23,7 +28,7 @@ use aws_sdk_s3::{
     Client,
 };
 use aws_smithy_runtime_api::client::result::CreateUnhandledError;
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 /// The most that the key of an object can have, and what comes after its last slash.
 /// The latter is for buckets with real directories.
@@ -86,6 +91,21 @@ pub(super) fn fits(options: &Options, upload: &str, must_be_new: bool) -> bool {
     needs_other_name(options, must_be_new) == Place::of("", upload).is_temporary()
 }
 
+/// Whether a key looks like the temporary name of an upload.
+pub(super) fn is_temporary(key: &str) -> bool {
+    suffix(key).is_some() && key[parent(key).len()..].starts_with('.')
+}
+
+/// Whether `temporary` is the name that an upload for `key` can have meanwhile.
+pub(super) fn is_temporary_of(temporary: &str, key: &str) -> bool {
+    suffix(temporary).is_some_and(|suffix| temporary_key(key, suffix) == temporary)
+}
+
+fn suffix(temporary: &str) -> Option<&str> {
+    let (_, suffix) = temporary.rsplit_once(PARTIAL_MARKER)?;
+    (suffix.len() == SUFFIX && !suffix.contains('/')).then_some(suffix)
+}
+
 fn parent(key: &str) -> &str {
     &key[..key.rfind('/').map_or(0, |slash| slash + 1)]
 }
@@ -126,15 +146,18 @@ impl<'a> Place<'a> {
     }
 }
 
-/// Make the object `key` of the `parts` of an `upload`.
+/// Make the object `key` of the `parts` of an `upload`. If another machine signs the
+/// requests of the copy, `signer` is where.
 pub(super) async fn complete(
     client: &Client,
-    bucket: &str,
+    options: &Options,
+    signer: Option<&Arc<Authorization>>,
     key: &str,
     upload: &str,
     parts: Vec<CompletedPart>,
     must_be_new: bool,
 ) -> Result<Completed, SdkError<CompleteMultipartUploadError>> {
+    let bucket = options.bucket.as_str();
     let place = Place::of(key, upload);
     let parts = CompletedMultipartUpload::builder().set_parts(Some(parts));
     let complete = client
@@ -158,6 +181,13 @@ pub(super) async fn complete(
         let error = "Google Cloud Storage omitted the object's generation";
         return Err(SdkError::construction_failure(error));
     };
+    if let Some(signer) = signer {
+        // The copy can also fail because that machine is gone.
+        let named = |method| Unsigned::new(method, &place.key).query("versionId", &version);
+        let requests = vec![named("HEAD"), named("DELETE")];
+        let signed = signer.prepare(options, requests).await;
+        signed.map_err(|error| SdkError::construction_failure(format!("{error:#}")))?;
+    }
     let made = (&*place.key, version);
     let copied = rename(client, bucket, made, key, must_be_new).await?;
     let etag = copied.copy_object_result.and_then(|result| result.e_tag);

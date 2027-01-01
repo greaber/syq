@@ -447,9 +447,9 @@ deletes the temporary one.
 - If syq is stopped right before the end, the temporary object can stay. Delete it
   yourself if a repeat of the upload doesn't.
 
-Another machine can't sign for such copies, large or small. So syq refuses these
-options there with `--auth-from`, and for a copy that runs on a server but uses
-the storage keys of your machine, such as one from an SSH server.
+With `--auth-from`, the last steps of such a large file need signatures after the
+upload. So syq asks you to keep the machine that signs connected, and reports
+**storage authorization ready** only when the last of these files is complete.
 
 <a id="copy-between-buckets-or-prefixes"></a>
 
@@ -478,13 +478,10 @@ selecting `user-metadata` or `tags` also removes destination-only keys.
 Updating anything but tags rewrites the object within S3: it gets a new
 Last-Modified time, and a new version in a versioned bucket. On Google Cloud
 Storage, only an object that was uploaded in parts or composed of others gets
-them. For the rest, the old metadata is gone. If another machine signs for the
-copy, as with `--auth-from`, such an update in a versioned bucket there can also
-bring back the contents of an object that someone else replaces at that moment.
-Theirs stay as an older version. The object keeps its
-storage class and encryption settings unless `--s3-header` or
-`--s3-write-header` overrides them, but loses its ACLs, Object Lock settings,
-and custom KMS encryption contexts.
+them. For the rest, the old metadata is gone. The object keeps its storage class
+and encryption settings unless `--s3-header` or `--s3-write-header` overrides
+them, but loses its ACLs, Object Lock settings, and custom KMS encryption
+contexts.
 
 New uploads and bucket copies use the provider's storage and encryption
 defaults unless overridden with `--s3-write-header` or, for bucket copies,

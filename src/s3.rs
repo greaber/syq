@@ -119,6 +119,11 @@ fn endpoint_host(endpoint: &str) -> Option<String> {
     Some(host.strip_suffix('.').unwrap_or(host).to_owned())
 }
 
+/// Whether `endpoint` is that of Google Cloud Storage.
+fn is_google(endpoint: &str) -> bool {
+    endpoint_host(endpoint).is_some_and(|host| host.ends_with(".googleapis.com"))
+}
+
 /// Whether `endpoint` is that of Cloudflare R2.
 fn is_cloudflare(endpoint: &str) -> bool {
     endpoint_host(endpoint).is_some_and(|host| host.ends_with(".r2.cloudflarestorage.com"))
@@ -336,8 +341,6 @@ pub(crate) struct Options {
     pub credentials: Option<prefix::Credentials>,
     /// For a copy between two prefixes, the source's settings.
     pub source_service: Option<Box<prefix::Service>>,
-    /// Another machine signs the requests of this copy.
-    pub signed_elsewhere: bool,
     pub gateway: Option<Arc<Gateway>>,
     pub source_gateway: Option<Arc<Gateway>>,
     // Independent rates on the HTTP edges, whether a helper or this
@@ -367,7 +370,6 @@ impl Options {
             prefix: service.prefix,
             credentials: service.credentials,
             source_service: None,
-            signed_elsewhere: false,
             gateway: None,
             source_gateway: None,
             provider_rate: 0,
@@ -391,7 +393,6 @@ impl Options {
             prefix: service.prefix.clone(),
             credentials: service.credentials.clone(),
             source_service: None,
-            signed_elsewhere: false,
             gateway: self.source_gateway.clone(),
             source_gateway: None,
             provider_rate: self.source_rate,
@@ -509,8 +510,7 @@ impl Options {
     }
 
     pub fn is_google(&self) -> bool {
-        self.endpoint_host()
-            .is_some_and(|host| host.ends_with(".googleapis.com"))
+        self.endpoint.as_deref().is_some_and(is_google)
     }
 
     pub fn is_cloudflare(&self) -> bool {

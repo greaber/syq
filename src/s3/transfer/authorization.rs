@@ -1,6 +1,7 @@
 use super::*;
 use crate::s3::{
     authorization::{Unsigned, EXCHANGE_REQUESTS},
+    multipart::Place,
     tuning::{small_object_capacity, Budget},
 };
 use futures_util::future::Either;
@@ -81,6 +82,26 @@ impl Engine {
         self.authorize_all(ready.flat_map(Self::upload_requests))
             .await
     }
+    /// Keep the authorizing machine until an upload with a temporary name is complete.
+    /// Then that has to [let go](crate::s3::authorization::Authorization::let_go).
+    pub(super) fn stay_open_for(&self, work: &UploadPreparation) {
+        if let Some(authorization) = self.signs_until_complete(work) {
+            authorization.ask_to_stay();
+            authorization.stay_open();
+        }
+    }
+    /// What signs the last requests of an upload, if they cannot be signed before.
+    pub(super) fn signs_until_complete(
+        &self,
+        work: &UploadPreparation,
+    ) -> Option<Arc<crate::s3::authorization::Authorization>> {
+        let UploadPreparation::Ready(upload) = work else {
+            return None;
+        };
+        let id = &upload.multipart.as_ref()?.upload.upload_id;
+        let temporary = Place::of("", id).is_temporary();
+        self.authorization.clone().filter(|_| temporary)
+    }
     /// The requests that abort a prepared upload which nothing would resume.
     fn abandon_requests(prepared: &PreparedUpload) -> Vec<Unsigned> {
         let unrecorded = prepared.metadata_update.is_some()
@@ -112,7 +133,8 @@ impl Engine {
                 )
         };
         if let Some(multipart) = &prepared.multipart {
-            let upload_id = &multipart.upload.upload_id;
+            let place = Place::of(key, &multipart.upload.upload_id);
+            let (key, upload_id) = (&*place.key, place.id);
             for (index, _) in prepared.checksums.iter().enumerate() {
                 let length = prepared
                     .part_size
@@ -126,7 +148,7 @@ impl Engine {
                 ));
             }
             let mut complete = Unsigned::new("POST", key).query("uploadId", upload_id);
-            if prepared.must_be_new {
+            if prepared.must_be_new && !place.is_temporary() {
                 complete = complete.header("if-none-match", "*");
             }
             requests.push(complete);

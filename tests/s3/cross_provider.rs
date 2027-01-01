@@ -90,6 +90,27 @@ fn class<'a>(headers: &'a BTreeMap<String, String>, faults: &Mutex<Faults>) -> &
     class.unwrap_or(default)
 }
 
+/// Turn a request to a signed link into one that has the signature in a header.
+fn from_link(query: &mut BTreeMap<String, String>, headers: &mut BTreeMap<String, String>) {
+    for (prefix, algorithm) in [("X-Amz-", "AWS4"), ("X-Goog-", "GOOG4")] {
+        let signed = query.extract_if(.., |name, _| name.starts_with(prefix));
+        let signed: BTreeMap<_, _> = signed.collect();
+        let Some(signature) = signed.get(&format!("{prefix}Signature")) else {
+            continue;
+        };
+        assert!(!headers.contains_key("authorization"), "{headers:?}");
+        let said = |name: &str| signed[&format!("{prefix}{name}")].as_str();
+        assert_eq!(said("Algorithm"), format!("{algorithm}-HMAC-SHA256"));
+        let text = format!(
+            "{} Credential={}, SignedHeaders={}, Signature={signature}",
+            said("Algorithm"),
+            said("Credential"),
+            said("SignedHeaders")
+        );
+        headers.insert("authorization".into(), text);
+    }
+}
+
 /// The headers of a request in Google's own form as those that the store knows. It
 /// can have none of the others beside them.
 fn from_google(headers: BTreeMap<String, String>, body: &[u8]) -> BTreeMap<String, String> {
@@ -105,12 +126,9 @@ fn from_google(headers: BTreeMap<String, String>, body: &[u8]) -> BTreeMap<Strin
         let own = name == "host" || name.starts_with("x-goog-");
         assert!(!own || signed.contains(&name.as_str()), "{headers:?}");
     }
-    if headers["x-goog-content-sha256"] != "UNSIGNED-PAYLOAD" {
-        assert_eq!(
-            headers["x-goog-content-sha256"],
-            sha256_hex(body),
-            "{headers:?}"
-        );
+    let digest = headers.get("x-goog-content-sha256");
+    if let Some(digest) = digest.filter(|digest| *digest != "UNSIGNED-PAYLOAD") {
+        assert_eq!(*digest, sha256_hex(body), "{headers:?}");
     }
     let generation = headers.get("x-goog-copy-source-generation").cloned();
     let mut headers: BTreeMap<_, _> = headers
@@ -583,9 +601,11 @@ fn serve_store(
         .into_owned();
     let (bucket, key) = path[1..].split_once('/').unwrap_or((&path[1..], ""));
     let (bucket, key) = (bucket.to_owned(), key.to_owned());
-    let query: BTreeMap<String, String> = url::form_urlencoded::parse(query.as_bytes())
+    let mut query: BTreeMap<String, String> = url::form_urlencoded::parse(query.as_bytes())
         .into_owned()
         .collect();
+    let mut headers = headers;
+    from_link(&mut query, &mut headers);
     let request = Request {
         method: method.clone(),
         bucket: bucket.clone(),

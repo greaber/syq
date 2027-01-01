@@ -39,6 +39,9 @@ pub(super) async fn sign(
             return Ok(url);
         }
     }
+    if let Some(url) = authorization.ahead.lock().unwrap().remove(&request) {
+        return Ok(url);
+    }
     let remember = deletion.then(|| request.clone());
     let url = if let Some((relay, source)) = &authorization.pair {
         authorization.check_expiry().map_err(Permanent::connector)?;
@@ -96,6 +99,8 @@ impl HttpConnector for Connector {
             }
             let unsigned = describe(&mut request, &authorization).map_err(Permanent::connector)?;
             let payload = unsigned.payload_sha256().map_err(Permanent::connector)?;
+            let google = crate::s3::is_google(&authorization.configuration.endpoint)
+                && crate::s3::google::has_condition(&unsigned);
             let signing = tokio::time::Instant::now();
             let signed = sign(authorization, unsigned).await?;
             let signing = SigningWait(signing.elapsed());
@@ -111,11 +116,13 @@ impl HttpConnector for Connector {
                 http::HeaderValue::from_str(payload.as_deref().unwrap_or("UNSIGNED-PAYLOAD"))
                     .map_err(|_| failure("invalid storage payload checksum"))?,
             );
+            let mut request = HttpRequest::try_from(request)
+                .map_err(|_| failure("invalid authorized storage request"))?;
+            if google {
+                crate::s3::google::send_to_link(&mut request).map_err(Permanent::connector)?;
+            }
             let mut response = inner
-                .call(
-                    HttpRequest::try_from(request)
-                        .map_err(|_| failure("invalid authorized storage request"))?,
-                )
+                .call(request)
                 .await
                 .inspect(|_| authorization_for_answer.record_answer(true))
                 .inspect_err(|_| authorization_for_answer.record_answer(false))
@@ -214,7 +221,11 @@ pub(in crate::s3) fn signed_header(name: &str, method: &str) -> bool {
         ))
         || matches!(
             name,
-            "content-md5" | "if-match" | "if-none-match" | "cf-copy-destination-if-none-match"
+            "content-md5"
+                | "if-match"
+                | "if-none-match"
+                | "cf-copy-destination-if-none-match"
+                | crate::s3::google::IF_GENERATION
         )
         || (method == "PUT" && name == "content-length")
 }
