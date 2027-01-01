@@ -154,6 +154,16 @@ async fn copy(
 ) -> Result<()> {
     let args = arguments(upload);
     let controls = Controls::new(&args, Report::start(&args)?);
+    copy_with(&controls, session, key, file, upload, commit).await
+}
+async fn copy_with(
+    controls: &Controls,
+    session: &Session,
+    key: &str,
+    file: File,
+    upload: bool,
+    commit: Option<File>,
+) -> Result<()> {
     let cancelled = Arc::new(AtomicBool::new(false));
     let descriptor = Descriptor::owned(file, upload, cancelled.clone())?;
     let commit = commit
@@ -168,7 +178,7 @@ async fn copy(
     let plan = Plan {
         session,
         options,
-        controls: &controls,
+        controls,
         key: key.into(),
         target: key.into(),
         placement: Default::default(),

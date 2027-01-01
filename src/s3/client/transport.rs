@@ -37,7 +37,10 @@ use std::{
     future::Future,
     net::SocketAddr,
     pin::Pin,
-    sync::{atomic::Ordering::Relaxed, Arc, OnceLock, Weak},
+    sync::{
+        atomic::Ordering::{Acquire, Relaxed},
+        Arc, OnceLock, Weak,
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -67,7 +70,7 @@ impl AcceptedEarly {
     pub(super) fn error() -> ConnectorError {
         ConnectorError::other(
             Box::new(Self(crate::s3::retry::Permanent::new(
-                "storage accepted an upload before all of it was sent over HTTP/2",
+                "storage accepted an upload before all of it was sent",
             ))),
             None,
         )
@@ -297,6 +300,8 @@ fn say_empty(request: &mut http::Request<SdkBody>) {
     }
 }
 
+const CHUNK: u64 = crate::s3::file_body::CHUNK as u64;
+
 /// Without `patience`, the request fails if there is no port for a connection of its own.
 fn http1(
     pool: &legacy::Client<Connect, SdkBody>,
@@ -308,7 +313,8 @@ fn http1(
     ask(pool, request, connection, reuse, patience.then_some(None))
 }
 /// `connection` tells which one the request gets. With `patience` it waits for a port, and
-/// that tells while it does if somebody wants to know.
+/// that tells while it does if somebody wants to know. An upload only succeeds once the
+/// connection has taken all of it.
 fn ask(
     pool: &legacy::Client<Connect, SdkBody>,
     request: http::Request<SdkBody>,
@@ -322,7 +328,14 @@ fn ask(
     }
     let Waited(held) = request.extensions().get().cloned().unwrap_or_default();
     let listing = continuations::interested() && on_spare(&request);
-    let mut response = pool.request(request);
+    let (parts, body) = request.into_parts();
+    let length = body.content_length();
+    // The connection takes a smaller one at once, before there can be an answer.
+    let (body, sent) = match length {
+        Some(..=CHUNK) => (body, None),
+        _ => super::path::outgoing(body, length),
+    };
+    let mut response = pool.request(http::Request::from_parts(parts, body));
     HttpConnectorFuture::new(async move {
         let follow = listing.then(Instant::now);
         let preview = (listing && continuations::previewing()).then(|| connection.clone());
@@ -352,6 +365,9 @@ fn ask(
             })
             .await
             .map_err(classify)?;
+        if response.status().is_success() && sent.is_some_and(|sent| !sent.load(Acquire)) {
+            return Err(AcceptedEarly::error());
+        }
         if held.load(Relaxed) {
             response.extensions_mut().insert(Held);
         }

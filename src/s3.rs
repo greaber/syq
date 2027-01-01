@@ -893,7 +893,10 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
             anyhow::Ok(())
         })
     })();
-    diagnostics::finish();
+    // The files of a mapping with streams are in the report of those.
+    if args.output.results_override.is_none() {
+        diagnostics::finish();
+    }
     let unreachable = args
         .storage
         .authorization

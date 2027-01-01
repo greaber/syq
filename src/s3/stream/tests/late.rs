@@ -23,27 +23,33 @@ enum Try {
     Silent,
     /// The connection takes no more than its first megabytes.
     Stuck,
-    /// The service refuses it so many seconds after all of it.
+    /// The connection takes nothing for so many seconds once it has half of it.
+    Pauses(u64),
+    /// The service refuses it so many seconds after all of it, for good or with a 500.
     Refused(u64),
+    Fails(u64),
 }
 
 /// A service with one upload. Each part that comes to it whole replaces the one before,
 /// also if nobody waits for the answer.
 #[derive(Clone, Debug)]
 struct Store {
-    /// For the number of a part and of its try.
+    /// For the number of a part, or 0 for an object in a single request, and of its try.
     script: fn(usize, usize) -> Try,
     /// The ETag of a part is different each time. The first try takes it longer than the
     /// second one, so that it has the first one in the end.
     encrypts: bool,
     /// It always says that it lacks a part.
     forgets: bool,
+    /// What the destination holds already.
+    existing: Option<Arc<Vec<u8>>>,
     seen: Arc<Seen>,
 }
 #[derive(Debug, Default)]
 struct Seen {
-    /// The parts that are being sent.
+    /// The parts that are being sent, and the most at once.
     sending: AtomicUsize,
+    most: AtomicUsize,
     tries: Mutex<BTreeMap<usize, usize>>,
     parts: Mutex<BTreeMap<usize, (String, Vec<u8>)>>,
     completes: AtomicUsize,
@@ -66,8 +72,12 @@ impl Seen {
 }
 impl Store {
     async fn part(self, number: usize, mut body: SdkBody) -> HttpResponse {
-        self.seen.sending.fetch_add(1, Relaxed);
-        let _sending = Sending(self.seen.clone());
+        // An object in a single request is none of its parts.
+        let _sending = (number > 0).then(|| {
+            let sending = self.seen.sending.fetch_add(1, Relaxed) + 1;
+            self.seen.most.fetch_max(sending, Relaxed);
+            Sending(self.seen.clone())
+        });
         let attempt = {
             let mut tries = self.seen.tries.lock().unwrap();
             let tries = tries.entry(number).or_default();
@@ -80,22 +90,38 @@ impl Store {
             data.extend_from_slice(&piece.unwrap().into_data().unwrap());
             // Each connection is as fast as the others.
             tokio::time::sleep(Duration::from_millis(100)).await;
-            if matches!(script, Try::Stuck) && data.len() > PART / 2 {
-                pending::<()>().await;
+            match script {
+                Try::Stuck if data.len() > PART / 2 => pending().await,
+                Try::Pauses(seconds) if data.len() == PART / 2 => {
+                    tokio::time::sleep(Duration::from_secs(seconds)).await;
+                }
+                _ => {}
             }
         }
-        if let Try::Refused(seconds) = script {
+        let refusal = match script {
+            Try::Refused(seconds) => {
+                Some((seconds, 403, "<Error><Code>AccessDenied</Code></Error>"))
+            }
+            Try::Fails(seconds) => {
+                Some((seconds, 500, "<Error><Code>InternalError</Code></Error>"))
+            }
+            _ => None,
+        };
+        if let Some((seconds, status, body)) = refusal {
             tokio::time::sleep(Duration::from_secs(seconds)).await;
-            return reply(403, "<Error><Code>AccessDenied</Code></Error>");
+            return reply(status, body);
         }
         let etag = |attempt| match self.encrypts {
             true => format!("\"{number}-{attempt}\""),
             false => format!("\"{number}\""),
         };
         let stored = (etag(if attempt == 2 { 1 } else { attempt }), data);
-        self.seen.parts.lock().unwrap().insert(number, stored);
+        if number > 0 {
+            self.seen.parts.lock().unwrap().insert(number, stored);
+        }
         match script {
             Try::Answer(seconds) => tokio::time::sleep(Duration::from_secs(seconds)).await,
+            Try::Pauses(_) => {}
             _ => pending().await,
         }
         let mut reply = reply(200, "");
@@ -110,6 +136,9 @@ impl Store {
         let parts = self.seen.parts.lock().unwrap();
         if self.forgets || !named.eq(parts.values().map(|(etag, _)| etag.clone())) {
             return reply(400, "<Error><Code>InvalidPart</Code></Error>");
+        }
+        if self.existing.is_some() {
+            return reply(412, "<Error><Code>PreconditionFailed</Code></Error>");
         }
         let object = parts.values().flat_map(|(_, data)| data).copied();
         *self.seen.object.lock().unwrap() = Some(object.collect());
@@ -143,8 +172,17 @@ impl HttpConnector for Store {
                     store.seen.aborts.fetch_add(1, Relaxed);
                     reply(204, "")
                 }
+                "HEAD" => reply(404, ""),
+                "GET" => {
+                    let object = store.existing.as_deref().unwrap().clone();
+                    let length = object.len().to_string();
+                    let mut reply = HttpResponse::new(200.try_into().unwrap(), object.into());
+                    reply.headers_mut().insert("etag", "\"existing\"");
+                    reply.headers_mut().insert("content-length", length);
+                    reply
+                }
                 "PUT" => {
-                    let number = query["partNumber"].parse().unwrap();
+                    let number = query.get("partNumber").map_or(0, |n| n.parse().unwrap());
                     store.part(number, request.into_body()).await
                 }
                 method => panic!("unexpected {method} {uri}"),
@@ -159,6 +197,7 @@ fn upload(script: fn(usize, usize) -> Try, streams: usize) -> (Store, Session) {
         script,
         encrypts: false,
         forgets: false,
+        existing: None,
         seen: Arc::default(),
     };
     let session = connect(&store, streams);
@@ -173,6 +212,7 @@ fn connect(store: &Store, streams: usize) -> Session {
     let window = Window::new(&session.options, 1, streams, None, None);
     window.follow(Arc::default());
     session.window = Arc::new(window);
+    session.objects = tokio::sync::Semaphore::new(streams).into();
     session
 }
 fn data() -> Vec<u8> {
@@ -355,11 +395,12 @@ async fn a_second_try_waits_until_all_streams_are_read() {
 /// The user may not want a request that is not needed, or has set how many there are.
 #[tokio::test]
 async fn streams_have_second_tries_only_where_files_do() {
-    for (options, second_tries) in [
-        (&["--s3-retries=1"][..], true),
-        (&["--s3-retries=0"], false),
-        (&["--performance-tuning=s3-requests=8"], false),
-        (&["--resource-limits=bandwidth=1M"], false),
+    for (options, rate, second_tries) in [
+        (&["--s3-retries=1"][..], 0, true),
+        (&["--s3-retries=1"], 1 << 20, false),
+        (&["--s3-retries=0"], 0, false),
+        (&["--performance-tuning=s3-requests=8"], 0, false),
+        (&["--resource-limits=bandwidth=1M"], 0, false),
     ] {
         let mut argv = vec!["cp", "--quiet", "--src-fd", "0"];
         argv.extend(["--to", "s3://fixture", "--as", "object"]);
@@ -370,8 +411,163 @@ async fn streams_have_second_tries_only_where_files_do() {
         let mut options = args.storage.options.unwrap();
         options.endpoint = Some("http://127.0.0.1:1".into());
         options.region = Some("fixture".into());
+        options.provider_rate = rate;
         let session = Session::connect(options, &controls, 1, 1, usize::MAX, None);
         let window = session.await.unwrap().window.clone();
         assert_eq!(window.requests.is_followed(), second_tries, "{argv:?}");
     }
+}
+
+/// However slow it is then.
+#[tokio::test(start_paused = true)]
+async fn a_part_that_goes_once_more_does_not_come_twice_again() {
+    let slow = |part, attempt| match (part, attempt) {
+        (LATE, 1) => Try::Silent,
+        (LATE, 3) => Try::Pauses(10),
+        // It would end the upload.
+        (LATE, 4) => Try::Refused(0),
+        _ => Try::Answer(0),
+    };
+    let (store, _) = upload(slow, 1);
+    let store = Store {
+        encrypts: true,
+        ..store
+    };
+    let session = connect(&store, 1);
+    let args = arguments(true);
+    let controls = Controls::new(&args, Report::start(&args).unwrap());
+    let data = data();
+    let copied = copy_with(&controls, &session, "object", input(&data), true, None);
+    finishes(copied).await.unwrap();
+    assert!(store.seen.object.lock().unwrap().as_ref() == Some(&data));
+    assert_eq!(store.seen.tries(LATE), 3);
+    // It counts once.
+    let done = controls.progress.bytes_done.load(Relaxed);
+    assert_eq!(done, data.len() as u64);
+}
+
+/// Its contents still count if the destination has an object that may have to be the same.
+#[tokio::test(start_paused = true)]
+async fn a_part_that_goes_once_more_is_still_compared() {
+    let options = ["--if-exists", "error-if-different"].map(Into::into);
+    let argv = ["cp", "--quiet", "--src-fd", "0"].map(Into::into);
+    let to = ["--to", "s3://fixture", "--as", "object"].map(Into::into);
+    let args = Args::parse_args(&[&argv[..], &to, &options].concat()).unwrap();
+    let data = data();
+    for same in [true, false] {
+        let mut existing = data.clone();
+        existing[(LATE - 1) * PART] ^= u8::from(!same);
+        let (store, _) = upload(silent, 1);
+        let store = Store {
+            encrypts: true,
+            existing: Some(existing.into()),
+            ..store
+        };
+        let session = connect(&store, 1);
+        let controls = Controls::new(&args, Report::start(&args).unwrap());
+        let copied = copy_with(&controls, &session, "object", input(&data), true, None);
+        let copied = finishes(copied).await;
+        assert_eq!(copied.is_ok(), same, "{copied:?}");
+        assert_eq!(store.seen.tries(LATE), 3);
+        assert_eq!(store.seen.ends(), (2, 1));
+        assert!(store.seen.object.lock().unwrap().is_none());
+    }
+}
+
+/// A session of a mapping whose uploads share so many `connections` of a helper.
+fn through_helper(script: fn(usize, usize) -> Try, connections: usize) -> (Store, Session) {
+    let (store, mut session) = upload(script, 1);
+    let mut window = Window::new(&session.options, 1, 1, None, None);
+    window.follow(Arc::default());
+    window.helper = Some(Arc::new(tokio::sync::Semaphore::new(connections)));
+    session.window = Arc::new(window);
+    (store, session)
+}
+
+/// A second try takes a connection of the helper only if one is free.
+#[tokio::test(start_paused = true)]
+async fn second_tries_leave_the_connections_of_a_helper_to_the_others() {
+    // The last two wait at the same time.
+    let silent = |part, attempt| match (part, attempt) {
+        (LATE | PARTS, 1) => Try::Answer(20),
+        _ => Try::Answer(0),
+    };
+    let fails = |part, attempt| match (part, attempt) {
+        (LATE | PARTS, 1) => Try::Fails(5),
+        _ => Try::Answer(0),
+    };
+    let data = data();
+    for (script, connections, tries) in [
+        (silent as fn(usize, usize) -> Try, 2, 1),
+        (silent, 3, 2),
+        (fails, 2, 2),
+        (fails, 1, 2),
+    ] {
+        let (store, session) = through_helper(script, connections);
+        let copied = copy(&session, "object", input(&data), true, None);
+        let copied = tokio::time::timeout(Duration::from_secs(60), copied).await;
+        copied.expect("it waits forever").unwrap();
+        assert!(store.seen.object.lock().unwrap().as_ref() == Some(&data));
+        let most = store.seen.tries(LATE).max(store.seen.tries(PARTS));
+        assert_eq!(most, tries, "{connections}");
+        assert!(store.seen.most.load(Relaxed) <= connections);
+        let helper = session.window.helper.as_ref().unwrap();
+        assert_eq!(helper.available_permits(), connections);
+    }
+}
+
+/// An object that takes a single request was read as well.
+#[tokio::test(start_paused = true)]
+async fn a_short_stream_does_not_hold_up_the_second_tries_of_another() {
+    let (store, session) = upload(
+        |part, attempt| match (part, attempt) {
+            (0, _) => Try::Answer(40),
+            _ => silent(part, attempt),
+        },
+        2,
+    );
+    let (long, short) = (data(), input(b"short"));
+    let long = copy(&session, "object", input(&long), true, None);
+    let short = copy(&session, "short", short, true, None);
+    let (long, short) = tokio::join!(finishes(long), short);
+    long.unwrap();
+    short.unwrap();
+    assert_eq!((store.seen.tries(LATE), store.seen.tries(0)), (2, 1));
+}
+
+/// A stream that is over does not stand for one that is still read.
+#[tokio::test(start_paused = true)]
+async fn streams_that_are_over_count_once() {
+    let late = |part, attempt| match (part, attempt) {
+        (LATE, 1) => Try::Answer(20),
+        _ => Try::Answer(0),
+    };
+    let (store, session) = upload(late, 3);
+    copy(&session, "short", input(b"short"), true, None)
+        .await
+        .unwrap();
+    drop(session.ends());
+    finishes(copy(&session, "object", input(&data()), true, None))
+        .await
+        .unwrap();
+    assert_eq!(store.seen.tries(LATE), 1);
+}
+
+/// It may have completed the upload the first time, and lost the answer to that.
+#[tokio::test(start_paused = true)]
+async fn a_part_that_cannot_go_once_more_may_belong_to_a_complete_object() {
+    let gone = |part, attempt| match (part, attempt) {
+        (LATE, 3) => Try::Refused(0),
+        _ => silent(part, attempt),
+    };
+    let (store, _) = upload(gone, 1);
+    let store = Store {
+        encrypts: true,
+        ..store
+    };
+    let session = connect(&store, 1);
+    let copied = finishes(copy(&session, "object", input(&data()), true, None)).await;
+    let error = format!("{:#}", copied.unwrap_err());
+    assert!(error.contains("destination may have completed"), "{error}");
+    assert!(error.contains("AccessDenied"), "{error}");
 }

@@ -21,7 +21,10 @@ use bytes::Bytes;
 use std::{
     future::Future,
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+        atomic::{
+            AtomicU64, AtomicUsize,
+            Ordering::{Acquire, Relaxed, Release},
+        },
         Arc, Mutex,
     },
 };
@@ -122,7 +125,7 @@ pub(super) struct Window {
     pub requests: Arc<Budget>,
     /// One provider connection per streamed body. Short requests can
     /// queue together at the helper without holding a connection each.
-    helper: Option<Semaphore>,
+    pub helper: Option<Arc<Semaphore>>,
     /// What all streams share, besides the room for one part that each has for
     /// itself where that leaves enough. Streams whose readers have stopped could
     /// otherwise take all of it, while a reader waits for another stream.
@@ -172,8 +175,8 @@ impl Window {
     /// The small-object estimate reserves 64 descriptors. Even at its
     /// lowest, allow a batch the ordinary start of one stream so a slow
     /// upload need not hold up every other object.
-    fn batch_connections(in_all: usize, capacity: usize) -> Option<Semaphore> {
-        (in_all > 1).then(|| Semaphore::new(capacity.max(START)))
+    fn batch_connections(in_all: usize, capacity: usize) -> Option<Arc<Semaphore>> {
+        (in_all > 1).then(|| Arc::new(Semaphore::new(capacity.max(START))))
     }
 
     /// `streams` can run at once, of so many `in_all`. `fixed` is a number of requests the user set,
@@ -246,35 +249,41 @@ impl Window {
     /// Wait before signing, starting any timers or opening a stream.
     /// The caller holds both slots until the body finishes.
     pub(super) async fn data_request(&self, bytes: u64) -> (Permit, Option<SemaphorePermit<'_>>) {
-        let socket = self.socket(bytes).await;
+        let socket = match &self.helper {
+            Some(helper) if bytes > PATH_BUFFER => {
+                Some(helper.acquire().await.expect("helper admission stays open"))
+            }
+            _ => None,
+        };
         (self.requests.acquire().await, socket)
-    }
-    /// A connection for a body of so many `bytes`, if a helper has only so many.
-    pub(super) async fn socket(&self, bytes: u64) -> Option<SemaphorePermit<'_>> {
-        let helper = self.helper.as_ref().filter(|_| bytes > PATH_BUFFER)?;
-        Some(helper.acquire().await.expect("helper admission stays open"))
     }
     /// Do not let uploads wait for a few slow requests once all streams were read. Until
     /// then, the others go on beside those, and their parts need the memory.
     pub(super) fn follow(&self, control: Arc<ControlSamples>) {
         let unsent = self.unsent.clone();
-        self.requests.follow(control, move || {
-            match unsent.streams.load(Relaxed) {
-                0 => (unsent.bytes.load(Relaxed), 0),
+        self.requests.follow(control.clone(), move || {
+            if unsent.streams.load(Acquire) > 0 {
                 // Nobody knows how much is still to come.
-                _ => (u64::MAX, u64::MAX),
+                return (u64::MAX, u64::MAX);
             }
+            // For files, a small request shows about how long a round trip takes. A stream may
+            // have none, but opening its first connection has shown that as well.
+            if let Some(round) = control.ahead.round() {
+                control.observe(round);
+            }
+            (unsent.bytes.load(Relaxed), 0)
         });
     }
     /// One stream was read to its end.
     pub(super) fn all_read(&self) -> AllRead {
-        self.unsent.streams.fetch_sub(1, Relaxed);
+        // Together with the bytes that were read before.
+        self.unsent.streams.fetch_sub(1, Release);
         AllRead(self.unsent.clone())
     }
     /// A stream has ended. When fewer are left than have rooms for themselves, the
     /// others' rooms are for all of them.
     fn ended(&self) {
-        self.unsent.streams.fetch_sub(1, Relaxed);
+        self.unsent.streams.fetch_sub(1, Release);
         let mut now = self.division.lock().unwrap();
         now.left = now.left.saturating_sub(1);
         // Something may still use a room of a stream that has ended. The next one

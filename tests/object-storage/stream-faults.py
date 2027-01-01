@@ -686,6 +686,19 @@ with tempfile.TemporaryDirectory(prefix='syq-stream-') as temp, Server(('127.0.0
             # How long the input took to fill each part.
             read = [event for event in events if event.get('phase') == 'stream_read']
             assert [event['bytes'] for event in read] == [PART, len(DATA) - PART], events
+            # Also that of a short one, from a producer that takes its time.
+            fifo = Path(temp) / 'fifo'
+            os.mkfifo(fifo)
+            child = spawn(base + ['--src', str(fifo), '--to', 's3://bucket', '--as', 'object'],
+                          env={**env, 'SYQ_S3_DIAGNOSTICS': '1'}, stderr=subprocess.PIPE)
+            time.sleep(1)
+            fifo.write_bytes(b'short')
+            _, error = child.communicate(timeout=10)
+            assert child.returncode == 0, error
+            report = next(line for line in error.splitlines() if line.startswith(b'S3_DIAGNOSTICS '))
+            events = json.loads(report.removeprefix(b'S3_DIAGNOSTICS '))['events']
+            [read] = [event for event in events if event.get('phase') == 'stream_read']
+            assert read['bytes'] == 5 and read['elapsed_s'] > .5, events
         elif CASE == 'object-lock':
             for data in (b'binary\x00\xff', DATA):
                 STATE.update(parts={}, completed=False, rejected=0)

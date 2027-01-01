@@ -315,7 +315,7 @@ struct Outgoing {
     sent: Arc<AtomicBool>,
 }
 
-fn outgoing(body: SdkBody, length: Option<u64>) -> (SdkBody, Option<Arc<AtomicBool>>) {
+pub(super) fn outgoing(body: SdkBody, length: Option<u64>) -> (SdkBody, Option<Arc<AtomicBool>>) {
     if body.is_end_stream() && length.unwrap_or_default() == 0 {
         return (body, None);
     }

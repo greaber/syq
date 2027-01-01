@@ -3128,10 +3128,13 @@ impl Engine {
                             .send(
                                 content_md5(payload, offset, length, self.go_on(Some(failed))),
                                 |content_md5: Option<String>| {
-                                    // One that goes once more must not come twice again.
-                                    let part = super::tuning::Part { failed, second_try };
-                                    let part = (!again).then_some(part);
-                                    held.upload(length, part, move |report| {
+                                    let part = super::tuning::Part {
+                                        failed,
+                                        second_try,
+                                        again,
+                                        helper: None,
+                                    };
+                                    held.upload(length, Some(part), move |report| {
                                         let content_md5 = content_md5.clone();
                                         async move {
                                             // Another part may have failed since the last attempt.

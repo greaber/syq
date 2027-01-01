@@ -269,14 +269,20 @@ impl Session {
             }
         }
     }
-    async fn read(input: Descriptor, share: &Share, size: u64) -> Result<(Descriptor, Bytes)> {
+    /// The producer has been waited for `since` then, or else from now on.
+    async fn read(
+        input: Descriptor,
+        share: &Share,
+        size: u64,
+        since: Option<std::time::Instant>,
+    ) -> Result<(Descriptor, Bytes)> {
         // Reserve before reading, so concurrent producers cannot each retain a
         // separate full multipart window. The permit travels with the bytes.
         let room = share.room(size).await?;
         let size = usize::try_from(size)?;
-        let started = super::diagnostics::start();
+        let since = since.or_else(super::diagnostics::start);
         let (input, bytes) = input.read_chunk_reusing(size, room.buffer()?).await?;
-        super::diagnostics::elapsed(started, "stream_read", bytes.len() as u64);
+        super::diagnostics::elapsed(since, "stream_read", bytes.len() as u64);
         Ok((input, room.fill(bytes)))
     }
 }
@@ -506,6 +512,7 @@ async fn execute(
             {
                 share.reserve(first_room).await?;
             }
+            let since = super::diagnostics::start();
             let input = match (descriptor, callback) {
                 (Some(descriptor), _) => Body::Stream(descriptor),
                 (None, Some(callback)) => {
@@ -544,6 +551,7 @@ async fn execute(
                     slot,
                     share,
                     first_room,
+                    since,
                 },
                 &mut upload_id,
                 prepared,
@@ -800,6 +808,8 @@ struct Input {
     slot: Option<crate::stream_mapping::Slot>,
     share: Share,
     first_room: u64,
+    /// For diagnostics: when syq began to wait for the producer.
+    since: Option<std::time::Instant>,
 }
 
 impl Body {
@@ -811,9 +821,16 @@ impl Body {
         batched: bool,
         share: &Share,
         room: u64,
+        since: Option<std::time::Instant>,
     ) -> Result<(Option<Descriptor>, Bytes)> {
+        let read = |data: &Bytes| {
+            super::diagnostics::elapsed(since, "stream_read", data.len() as u64);
+        };
         let mut input = match self {
-            Body::Inline(data) => return Ok((None, data)),
+            Body::Inline(data) => {
+                read(&data);
+                return Ok((None, data));
+            }
             Body::Stream(input) => input,
         };
         if batched && can_probe(plan) {
@@ -821,12 +838,13 @@ impl Body {
             // A declared short input that overflows must fail the size
             // check without waiting for unreserved multipart memory.
             if prefix.len() <= SHORT || plan.controls.expected.size.is_some() {
+                read(&prefix);
                 return Ok((Some(stream), prefix));
             }
             stream.prepend(prefix);
             input = stream;
         }
-        let (input, first) = Session::read(input, share, room).await?;
+        let (input, first) = Session::read(input, share, room, since).await?;
         Ok((Some(input), first))
     }
 }
@@ -862,9 +880,10 @@ async fn upload(
         slot,
         share,
         first_room,
+        since,
     } = input;
     let batched = slot.is_some();
-    let (input, first) = body.first(plan, batched, &share, first_room).await?;
+    let (input, first) = body.first(plan, batched, &share, first_room, since).await?;
     check.add(&first)?;
     if signer.is_some() && upload_id.is_none() && first.len() == size {
         plan.session
@@ -879,6 +898,7 @@ async fn upload(
     if first.len() < size {
         drop(share);
         let length = check.finish()?;
+        let _all_read = plan.session.window.all_read();
         if let Some(id) = upload_id.as_ref() {
             plan.session.abort(&plan.key, id).await?;
             *upload_id = None;
@@ -901,7 +921,7 @@ async fn upload(
                 async { Ok(digest(Algorithm::Md5, &first).await?.unwrap()) },
                 |content_md5| {
                     let (metadata, checksum) = (&metadata, &checksum);
-                    let body = ByteStream::from(first.clone());
+                    let body = ByteStream::new(file_body::part(&first));
                     async move {
                         let put = client
                             .put_object()
@@ -998,7 +1018,7 @@ async fn upload(
             completed.push(pending.try_next().await?.unwrap());
         }
         // Poll network futures while reading a possibly slow producer.
-        let read = Session::read(input, &share, options.part_size);
+        let read = Session::read(input, &share, options.part_size, None);
         tokio::pin!(read);
         let next = loop {
             tokio::select! {
@@ -1052,7 +1072,7 @@ async fn upload(
             break published;
         }
         resends -= 1;
-        again.try_collect::<()>().await?;
+        again.try_collect::<()>().await.context(MAY_BE_COMPLETE)?;
     };
     if let Err(error) = published {
         if protects_existing(plan)
@@ -1075,12 +1095,15 @@ async fn upload(
             .await?;
             plan.session.abort(&plan.key, &id).await?;
         } else {
-            return Err(error.into_service_error()).context("complete multipart upload (destination may have completed if the response was lost)");
+            return Err(error.into_service_error()).context(MAY_BE_COMPLETE);
         }
     }
     *upload_id = None;
     Ok(())
 }
+
+const MAY_BE_COMPLETE: &str =
+    "complete multipart upload (destination may have completed if the response was lost)";
 
 /// Whether nothing was at the target.
 fn is_new(plan: &Plan<'_>) -> bool {
@@ -1370,16 +1393,16 @@ async fn upload_part(
             async { Ok(digest(Algorithm::Md5, &data).await?.unwrap()) },
             |content_md5: Option<String>| {
                 let (checksum, data) = (&checksum, &data);
-                // One that goes once more must not come twice again.
-                let part = (!again).then_some(tuning::Part { failed, second_try });
-                held.upload(length, part, move |report| {
+                let part = tuning::Part {
+                    failed,
+                    second_try,
+                    again,
+                    helper: socket.as_ref().and(window.helper.as_ref()),
+                };
+                held.upload(length, Some(part), move |report| {
                     let content_md5 = content_md5.clone();
                     let body = report.on(ByteStream::new(file_body::part(data)));
                     async move {
-                        let _socket = match tuning::is_second_try() {
-                            true => window.socket(length).await,
-                            false => None,
-                        };
                         let sent = client
                             .upload_part()
                             .bucket(&plan.options.bucket)

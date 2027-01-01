@@ -40,7 +40,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{watch, Notify},
+    sync::{watch, Notify, OwnedSemaphorePermit, Semaphore},
     time::Instant,
 };
 
@@ -221,6 +221,9 @@ struct Moved {
     /// It has a second try, which must not send all any more.
     second_try: bool,
     alone: bool,
+    /// Where it has one of few connections, and the one for its second try.
+    helper: Option<Arc<Semaphore>>,
+    connection: Option<OwnedSemaphorePermit>,
 }
 impl Moved {
     fn add(&mut self, bytes: usize, size: u64) {
@@ -514,8 +517,15 @@ impl Overdue {
         let Some((left, moving)) = late.filter(|_| room) else {
             return;
         };
-        self.vain += moving.size;
         let mut progress = moving.progress();
+        if let Some(helper) = &progress.helper {
+            // The others may need those that they have for as long as this one.
+            let Ok(connection) = helper.clone().try_acquire_owned() else {
+                return;
+            };
+            progress.connection = Some(connection);
+        }
+        self.vain += moving.size;
         progress.second_try = true;
         moving.late.notify_one();
         crate::s3::diagnostics::record(serde_json::json!({
@@ -693,7 +703,11 @@ impl Permit {
         F: Future<Output = anyhow::Result<Result<O, SdkError<E, R>>>>,
     {
         loop {
-            let attempt = self.attempt(length, part.is_some());
+            let attempt = match part {
+                Some(Part { again: true, .. }) => Attempt::default(),
+                Some(Part { helper, .. }) => self.attempt(length, true).through(helper),
+                None => self.attempt(length, false),
+            };
             let sent = self.send_once(&attempt, &send).await;
             if let Some(part) = part.filter(|_| attempt.had_second_try()) {
                 part.second_try.store(true, Relaxed);
@@ -822,6 +836,10 @@ pub(in crate::s3) struct Part<'a> {
     pub failed: &'a watch::Sender<bool>,
     /// This one had a second try, so the service may get it twice.
     pub second_try: &'a AtomicBool,
+    /// It came twice before, and must not do so again.
+    pub again: bool,
+    /// Uploads share these connections of a helper, and this one has one of them.
+    pub helper: Option<&'a Arc<Semaphore>>,
 }
 
 tokio::task_local! {
@@ -846,12 +864,21 @@ struct Followed {
 impl Drop for Followed {
     fn drop(&mut self) {
         // A connection may still hold a body.
-        self.moving.progress().long_wait = None;
+        let mut progress = self.moving.progress();
+        (progress.long_wait, progress.connection) = (None, None);
+        drop(progress);
         let mut state = self.budget.state.lock().unwrap();
         state.overdue.ended(&self.moving, self.speed);
     }
 }
 impl Attempt {
+    /// It has one of the connections of a `helper`.
+    fn through(self, helper: Option<&Arc<Semaphore>>) -> Self {
+        if let Some(followed) = &self.0 {
+            followed.moving.progress().helper = helper.cloned();
+        }
+        self
+    }
     fn report(&self) -> Report {
         let moving = self.0.as_ref().map(|followed| followed.moving.clone());
         Report { moving, sent: None }

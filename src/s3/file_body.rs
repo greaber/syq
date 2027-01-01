@@ -378,9 +378,12 @@ impl http_body::Body for HeldBody {
     }
 }
 
-/// A body that sends the part `data` of a stream. It goes in chunks as well. As a single
-/// piece, it would seem sent as soon as the connection has it.
+/// A body that sends the part `data` of a stream, or all of a short one. It goes in chunks as
+/// well. As a single piece, it would seem sent as soon as the connection has it.
 pub(super) fn part(data: &Bytes) -> SdkBody {
+    if data.len() <= CHUNK {
+        return data.clone().into();
+    }
     let rest = data.clone();
     SdkBody::from(data.clone())
         .map_preserve_contents(move |_| SdkBody::from_body_1_x(PartBody { rest: rest.clone() }))
