@@ -7,6 +7,9 @@ pub(crate) fn copy_hashing_from_args(args: &crate::cli::Args) -> CopyHashing {
     }
 }
 
+/// Maximum number of threads in the shared comparison pool.
+pub(crate) const COMPARISON_THREADS: usize = 8;
+
 /// Bound aggregate hashing parallelism across files and ranges on this host.
 pub(crate) fn comparison_pool() -> anyhow::Result<&'static rayon::ThreadPool> {
     use std::sync::OnceLock;
@@ -16,7 +19,7 @@ pub(crate) fn comparison_pool() -> anyhow::Result<&'static rayon::ThreadPool> {
             .num_threads(
                 std::thread::available_parallelism()
                     .map_or(1, usize::from)
-                    .min(8),
+                    .min(COMPARISON_THREADS),
             )
             .thread_name(|i| format!("syq-hash-{i}"))
             .build()
@@ -29,11 +32,17 @@ pub(crate) fn comparison_pool() -> anyhow::Result<&'static rayon::ThreadPool> {
 #[cfg(target_os = "linux")]
 mod direct;
 
-/// BLAKE3's native tree hash over bounded, concurrently read extents. A
-/// truncation is an I/O error, even if another thread has already read EOF.
-pub(crate) fn parallel_file_hash(
+/// Minimum size of a BLAKE3 comparison that uses the shared pool.
+pub(crate) const LARGE_FILE: u64 = 8 << 20;
+
+/// Hash exactly the scanned size. Use the thread's own buffer when the
+/// comparison is already parallel across files. The direct reader still
+/// needs an aligned buffer and concurrent reads to keep the device busy.
+pub(crate) fn large_file_hash(
     file: &std::fs::File,
     size: u64,
+    split: bool,
+    scratch: &mut Option<Vec<u8>>,
     check: &mut impl FnMut(&std::fs::File, u64) -> anyhow::Result<()>,
 ) -> anyhow::Result<[u8; 32]> {
     use rayon::prelude::*;
@@ -45,9 +54,20 @@ pub(crate) fn parallel_file_hash(
         let mut hash = blake3::Hasher::new();
         let mut offset = 0;
         while offset < size {
-            let n = (size - offset).min(buffer.len() as u64) as usize;
+            let n = (size - offset).min(BUFFER as u64) as usize;
             check(file, offset)?;
             pool.install(|| -> std::io::Result<()> {
+                if buffer.len() == STRIPE {
+                    // Finish the same amount of work per trip through the
+                    // pool, reusing a single stripe while there are enough
+                    // files to occupy the other threads.
+                    for start in (0..n).step_by(STRIPE) {
+                        let stripe = &mut buffer[..STRIPE.min(n - start)];
+                        file.read_exact_at(stripe, offset + start as u64)?;
+                        hash.update(stripe);
+                    }
+                    return Ok(());
+                }
                 buffer[..n]
                     .par_chunks_mut(STRIPE)
                     .enumerate()
@@ -70,9 +90,19 @@ pub(crate) fn parallel_file_hash(
     };
     #[cfg(target_os = "linux")]
     if let Some(input) = direct::cold_input(file, size)? {
+        *scratch = None;
         return read(&input, direct::Buffer::new(BUFFER)?.as_mut());
     }
-    read(file, &mut vec![0; BUFFER])
+    if split {
+        *scratch = None;
+        return read(file, &mut vec![0; BUFFER]);
+    }
+    let buffer = scratch.get_or_insert_with(Vec::new);
+    if buffer.len() < STRIPE {
+        buffer.reserve_exact(STRIPE - buffer.len());
+        buffer.resize(STRIPE, 0);
+    }
+    read(file, &mut buffer[..STRIPE])
 }
 
 #[cfg(all(test, target_os = "linux"))]

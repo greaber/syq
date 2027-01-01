@@ -227,7 +227,8 @@ pub(crate) fn read(
             let unwanted = || queue.closed.load(Relaxed) || abandoned();
             batch.record(files, unwanted, |entry, check| {
                 let path = tree.source.join(&entry.path)?;
-                ops.scanned_file_hash(&path, entry.size, algorithm, &mut scratch, check)
+                let split = batch.split_file(entry.size, threads);
+                ops.scanned_file_hash(&path, entry.size, algorithm, split, &mut scratch, check)
             });
         }
     };
@@ -590,6 +591,8 @@ struct Batch {
     entries: Vec<Entry>,
     /// The entries to hash, by index.
     files: Vec<usize>,
+    /// Bytes in this batch that can use the comparison pool.
+    large_bytes: u64,
     /// Nobody has asked for them, so one that cannot be hashed is no failure. It
     /// has no digest then, and fails if somebody does ask.
     unasked: bool,
@@ -620,7 +623,13 @@ impl Batch {
 
     /// One of which just these `files` are hashed, if they can be.
     fn unasked(entries: Vec<Entry>, files: Vec<usize>) -> Self {
+        let large_bytes = files
+            .iter()
+            .map(|&i| entries[i].size)
+            .filter(|&size| size >= crate::hashing::LARGE_FILE)
+            .fold(0, u64::saturating_add);
         Self {
+            large_bytes,
             digests: Mutex::new(Digests {
                 of: vec![None; entries.len()],
                 missing: files.len(),
@@ -632,6 +641,13 @@ impl Batch {
             recorded: Condvar::new(),
             failed: AtomicUsize::new(usize::MAX),
         }
+    }
+
+    /// Split a large file that would otherwise take more than one thread's
+    /// share of the work. For the rest, parallelize across files.
+    fn split_file(&self, size: u64, threads: usize) -> bool {
+        let readers = threads.min(crate::hashing::COMPARISON_THREADS);
+        size >= crate::hashing::LARGE_FILE && size > self.large_bytes / readers as u64
     }
 
     /// The batch's files, by index, in the groups that share a job. Large
@@ -1044,6 +1060,27 @@ mod tests {
         let batch = batch(root.path());
         assert_eq!(batch.jobs(2), [vec![4], vec![2], vec![1, 3]]);
         assert_eq!(batch.jobs(16), [vec![4], vec![2], vec![3], vec![1]]);
+    }
+
+    #[test]
+    fn a_large_file_splits_only_when_it_exceeds_a_share_of_the_requested_work() {
+        let root = crate::test_support::tempdir().unwrap();
+        for (name, mib) in [("a", 16), ("b", 8), ("c", 8), ("d", 7), ("e", 7)] {
+            fs::File::create(root.path().join(name))
+                .unwrap()
+                .set_len(mib << 20)
+                .unwrap();
+        }
+        let all = batch(root.path());
+        // The two 7 MiB files do not use the comparison pool.
+        assert!(all.split_file(16 << 20, 4));
+        assert!(!all.split_file(8 << 20, 4));
+        assert!(all.split_file(8 << 20, 5));
+        assert!(!all.split_file(7 << 20, 8));
+        // The other files do not count when only one can be read ahead.
+        let one = Batch::unasked(all.entries.clone(), vec![2]);
+        assert!(one.split_file(8 << 20, 2));
+        assert!(!one.split_file(8 << 20, 1));
     }
 
     /// The operand is checked before anything the selection could leave out.

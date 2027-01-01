@@ -4440,6 +4440,7 @@ impl FsOps {
         source: &RegisteredPath,
         size: u64,
         algorithm: crate::hashing::HashAlgorithm,
+        split: bool,
         scratch: &mut Option<Vec<u8>>,
         mut check: &mut dyn FnMut(&File, u64) -> Result<()>,
     ) -> Result<ContentDigest> {
@@ -4477,10 +4478,8 @@ impl FsOps {
             }
             check(&file, read as u64)?;
             (read as u64, algorithm.hash(&contents[..read]))
-        } else if size >= 8 << 20 && blake3 {
-            // The parallel reader has its own larger, possibly aligned buffer.
-            *scratch = None;
-            let hash = crate::hashing::parallel_file_hash(&file, size, &mut check)?;
+        } else if size >= crate::hashing::LARGE_FILE && blake3 {
+            let hash = crate::hashing::large_file_hash(&file, size, split, scratch, &mut check)?;
             (size, hash)
         } else {
             let mut hasher = algorithm.hasher();
