@@ -8,16 +8,18 @@
 //!
 //! - Twice as many start as the machine can send at best until the first ones are answered. That
 //!   takes a few round trips, as new connections send little at first.
-//! - From then on, if as many are in flight as may be, and the processors have not been busy
-//!   since the last look, some more may go. If the service is slow, there soon are as many as
-//!   could have started at once. The usual measurements go on from there.
-//! - Until then, the number never goes down, as that would close no connection. How many the
-//!   service takes sets the limit if it refuses one.
+//! - From then on, if others wait for their turn, and the processors have not been busy since
+//!   the last look, some more may go. If the service is slow, there soon are as many as could
+//!   have started at once. The usual measurements go on from there.
+//! - Until then, the number never goes down, as that would close no connection. Files get ready
+//!   as if all could be sent.
+//! - Once the service refuses a request, the others that could have started go as well, and how
+//!   many it takes sets the limit. Fewer would look as if it took no more.
 //!
 //! So however the service behaves, and however fast the machine is, no request is sent much later
 //! than if all of those had started at once. A path that is full holds the answers up as well, so
 //! there are as many then, too.
-use super::{Budget, FAR_SMALL_REQUESTS, FIRST_TRIP, STRAGGLERS};
+use super::{Budget, FAR_SMALL_REQUESTS, FIRST_TRIP};
 use std::{
     sync::{Arc, Weak},
     time::Duration,
@@ -69,7 +71,7 @@ impl Processors {
 pub(super) struct Spare {
     began: Instant,
     processors: Processors,
-    /// From so many on, the usual measurements set the limit.
+    /// As many would start without this. From then on, the usual measurements set the limit.
     enough: usize,
     /// How many requests start, when the first ones may be answered, and how many more may go
     /// after a look.
@@ -102,15 +104,18 @@ impl Spare {
             worked: (processors.worked)(),
         }
     }
-    /// How many more may go after a look at `now`. `all` tells whether as many are in flight as
-    /// may be.
-    fn more(&mut self, now: Instant, all: bool) -> usize {
-        let time = self.processors.number as f64 * (now - self.at).as_secs_f64();
+    /// The same for a batch that has `most` requests in flight at most.
+    pub(super) fn enough(&self, most: usize) -> usize {
+        self.enough.min(most)
+    }
+    /// How many more may go after a look at `now`, if any `waits` for its turn.
+    fn more(&mut self, now: Instant, waits: bool) -> usize {
+        let past = now.saturating_duration_since(std::mem::replace(&mut self.at, now));
+        let time = self.processors.number as f64 * past.as_secs_f64();
         let before = std::mem::replace(&mut self.worked, (self.processors.worked)());
-        self.at = now;
-        let worked = self.worked.zip(before).map(|(now, before)| now - before);
+        let worked = (self.worked.zip(before)).map(|(now, before)| now.saturating_sub(before));
         let busy = worked.is_some_and(|worked| worked.as_secs_f64() >= BUSY * time);
-        if now < self.due || busy || !all {
+        if now < self.due || busy || !waits {
             return 0;
         }
         self.step
@@ -138,17 +143,15 @@ impl Budget {
     /// The next look at the batch that `began` then. Returns whether another one follows.
     fn refill(&self, began: Instant) -> bool {
         let mut state = self.state.lock().unwrap();
-        let (now, before) = (Instant::now(), state.limit);
-        // Some always are between two requests.
-        let all = state.active + before / STRAGGLERS >= before;
+        let (now, before, waits) = (Instant::now(), state.limit, state.waiting > 0);
         let Some(control) = &mut state.control else {
             return false;
         };
         let Some(spare) = control.spare.as_mut().filter(|spare| spare.began == began) else {
             return false;
         };
-        let enough = spare.enough.min(control.max);
-        let after = enough.min(before + spare.more(now, all)).max(before);
+        let enough = spare.enough(control.max);
+        let after = enough.min(before + spare.more(now, waits)).max(before);
         let goes_on = after < enough;
         if !goes_on {
             control.spare = None;
@@ -156,7 +159,8 @@ impl Budget {
         }
         if after > before {
             crate::s3::diagnostics::request_spare(before, after);
-            state.changed(after, now);
+            // Those in flight count for what follows as if all had started at once.
+            state.limit = after;
             self.publish(&mut state, before, now);
         }
         goes_on

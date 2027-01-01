@@ -644,8 +644,9 @@ impl Engine {
         let fills = small_upload
             && largest <= SMALL_PAYLOAD
             && fixed_workers.is_none()
+            && self.request_limits().0.is_none()
             && self.tuning.far();
-        let (mut wait_for_pool, mut wait_longer) = (neighbors.is_some(), false);
+        let mut wait_for_pool = neighbors.is_some();
         if self.args.storage.source_authorization.is_some()
             && single_request
             && largest <= tuning::PATH_BUFFER
@@ -658,13 +659,12 @@ impl Engine {
         } else if fills && self.tuning.fill(average, initial, capacity) {
             // Requests that end while others wait for new connections hand theirs over.
             // The next ones would open many more than there are requests otherwise.
-            (wait_for_pool, wait_longer) = (true, true);
+            wait_for_pool = true;
         } else {
             self.tuning.configure(initial, capacity, gradual);
             self.configure_source(initial, capacity, gradual);
         }
         self.tuning.ahead().wait_for_pool(wait_for_pool);
-        self.tuning.ahead().wait_longer(wait_longer);
         self.divide(&mix, objects);
         // Bound preparation by the usual pool. The smaller memory budget
         // above limits active objects separately, including preparation.

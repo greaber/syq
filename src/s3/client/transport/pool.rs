@@ -6,7 +6,7 @@ use super::{ports, BoxError, CaptureConnection};
 use std::{
     future::Future,
     sync::{
-        atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed},
         Arc,
     },
     time::Duration,
@@ -18,10 +18,6 @@ use std::{
 pub(super) struct Wait {
     spare: Arc<AtomicIsize>,
     round: Duration,
-    /// How many milliseconds it takes now to open a connection, with TLS. Requests can wait for
-    /// up to twice as long, and not only for a round trip.
-    took: Arc<AtomicU64>,
-    longer: bool,
 }
 
 impl Wait {
@@ -34,27 +30,6 @@ impl Wait {
         Self {
             spare: Arc::default(),
             round: round.min(Duration::from_secs(1)),
-            took: Arc::default(),
-            longer: false,
-        }
-    }
-    pub(super) fn longer(mut self, longer: bool) -> Self {
-        self.longer = longer;
-        self
-    }
-    /// A connection took so long to open. One that is stuck must not hold all others up, so this
-    /// goes up to twice as long as before at most.
-    fn opened(&self, took: Duration) {
-        let (took, before) = (took.as_millis() as u64, self.took.load(Relaxed));
-        let most = if before == 0 { took } else { 2 * before };
-        self.took.store(took.min(most), Relaxed);
-    }
-    /// The longest that a request waits for a connection that is being opened for another one.
-    fn longest(&self) -> Duration {
-        let took = Duration::from_millis(self.took.load(Relaxed));
-        match self.longer {
-            true => (2 * took).clamp(self.round, Duration::from_secs(1)),
-            false => self.round,
         }
     }
 }
@@ -139,17 +114,9 @@ pub(super) async fn open<T>(
             // Only a background opening can see the request take a
             // connection. There is no socket to finish opening yet.
             _ = &mut reused => return Err(took_another()),
-            _ = tokio::time::sleep(wait.longest()) => {}
+            _ = tokio::time::sleep(wait.round) => {}
         }
     }
-    let connect = async {
-        let began = tokio::time::Instant::now();
-        let opened = connect.await?;
-        if !started {
-            wait.opened(began.elapsed());
-        }
-        Ok(opened)
-    };
     tokio::pin!(connect);
     tokio::select! {
         biased;
@@ -196,46 +163,6 @@ mod tests {
         assert!(ahead
             .asked(&"http://dst.example/key".parse().unwrap())
             .is_none());
-    }
-
-    /// Opening takes longer with TLS, or if the machine is busy. Then a request that waits for
-    /// another connection no longer than a round trip would only add one.
-    #[tokio::test(start_paused = true)]
-    async fn a_request_may_wait_as_long_as_opening_takes() {
-        let round = Duration::from_millis(20);
-        for (longer, took, waits) in [
-            (false, 90, round),
-            (true, 0, round),
-            (true, 90, Duration::from_millis(180)),
-            (true, 5000, Duration::from_secs(1)),
-        ] {
-            let openings = Wait::new(round).longer(longer);
-            let next = || {
-                let opens = async {
-                    tokio::time::sleep(Duration::from_millis(took)).await;
-                    Ok(())
-                };
-                let asks = Asks {
-                    wait: Some(openings.clone()),
-                    capture: capture_connection(&mut http::Request::new(())),
-                    patience: None,
-                };
-                asks.request(open(opens, false))
-            };
-            next().await.unwrap();
-            openings.spare.store(1, Relaxed);
-            let start = Instant::now();
-            next().await.unwrap();
-            let waited = start.elapsed() - Duration::from_millis(took);
-            assert_eq!(waited, waits, "{longer} {took}");
-        }
-        // One may take much longer than the others.
-        let openings = Wait::new(round).longer(true);
-        let longest = [40, 3000, 50, 90, 300, 300].map(|millis| {
-            openings.opened(Duration::from_millis(millis));
-            openings.longest().as_millis()
-        });
-        assert_eq!(longest, [80, 160, 100, 180, 360, 600]);
     }
 
     #[tokio::test(start_paused = true)]

@@ -965,6 +965,8 @@ struct State {
     early: Early<Arc<Turn>>,
     /// What `Budget::room` holds.
     room: usize,
+    /// New requests that wait for a slot.
+    waiting: usize,
     /// The long uploads in flight, and the downloads.
     overdue: Overdue,
     relief: Relief,
@@ -992,6 +994,12 @@ impl State {
             control.window.start = None;
         }
         self.limit = after;
+    }
+    /// How many requests may be in flight, counting those that `spare` holds back for now.
+    fn allowed(&self) -> usize {
+        let control = self.control.as_ref();
+        let held = control.and_then(|control| Some(control.spare.as_ref()?.enough(control.max)));
+        held.unwrap_or(self.limit)
     }
     /// Whether the limit could double even without a complete window.
     fn doubles(&self) -> bool {
@@ -1167,12 +1175,16 @@ impl State {
                 }
                 return;
             }
+            let (limit, mut in_flight) = (self.allowed(), self.active + 1);
             if let Some(control) = &mut self.control {
                 control.policy.refused();
                 control.window.start = None;
-                (control.opening, control.spare) = (None, None);
+                control.opening = None;
+                // Those that it has held back would be in flight, too. They go now.
+                if control.spare.take().is_some() {
+                    in_flight += self.waiting;
+                }
             }
-            let (limit, in_flight) = (self.limit, self.active + 1);
             let soon = self.persistent;
             self.pressure
                 .get_or_insert_with(|| Pressure::new(limit, in_flight, soon, now));
@@ -1320,6 +1332,14 @@ pub(super) struct Budget {
     shared: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
     /// The copy whose long requests to follow, if they may go again.
     job: std::sync::OnceLock<overdue::Job>,
+}
+
+/// A new request while it waits for a slot.
+struct Waits<'a>(&'a Budget);
+impl Drop for Waits<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap().waiting -= 1;
+    }
 }
 
 /// One request, across its retries.
@@ -1640,6 +1660,7 @@ impl Budget {
                 alarm: None,
                 refused: 0,
                 room: limit,
+                waiting: 0,
                 due: VecDeque::new(),
                 apart: Apart::new(most, now),
                 early: Early::default(),
@@ -1811,7 +1832,8 @@ impl Budget {
         } else {
             self.pass_on(state, now);
         }
-        let room = state.limit + state.refused;
+        // Files get ready as if all could be sent, since reading them may take long.
+        let room = state.allowed() + state.refused;
         if state.room != room {
             state.room = room;
             self.room.send_replace(room);
@@ -1867,6 +1889,7 @@ impl Budget {
         self.room.subscribe()
     }
     pub async fn acquire(self: &Arc<Self>) -> Permit {
+        let mut waits = None;
         let permit = loop {
             let ready = self.changed.notified();
             tokio::pin!(ready);
@@ -1880,9 +1903,14 @@ impl Budget {
                     self.pass_on(&state, now);
                     break permit;
                 }
+                if waits.is_none() {
+                    state.waiting += 1;
+                    waits = Some(Waits(self));
+                }
             }
             ready.await;
         };
+        drop(waits);
         permit.turn.enter_shared().await;
         permit
     }

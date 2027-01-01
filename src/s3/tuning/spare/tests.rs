@@ -1,16 +1,14 @@
-use super::super::tests::{answer, new_budget};
+use super::super::{
+    attempted, back_off,
+    tests::{answer, new_budget},
+    NEAR_FAR_LATENCY,
+};
 use super::*;
+use crate::s3::admission::{parallel, Concurrency};
 use aws_sdk_s3::error::SdkError;
 use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use futures_util::FutureExt;
-use std::{
-    cell::Cell,
-    future::Future,
-    sync::{
-        atomic::{AtomicUsize, Ordering::Relaxed},
-        Mutex,
-    },
-};
+use std::{cell::Cell, future::Future, sync::Mutex};
 use tokio::sync::Semaphore;
 
 thread_local! {
@@ -49,12 +47,65 @@ impl Takes {
     }
 }
 
-/// A copy of `files` with `size` bytes each to a service `round` seconds away. Each takes `work`
-/// seconds of one of the `processors`. A connection takes so many `trips` to open, and a `line`
-/// so many seconds for a byte.
+/// Which requests the service refuses.
+#[derive(Clone, Copy, Debug)]
+enum Refuses {
+    Nothing,
+    /// So many from this one on.
+    Some(usize, usize),
+    /// All from this second to that one.
+    All(f64, f64),
+    /// Those beyond so many at once.
+    Over(usize),
+    /// Those beyond so many each second.
+    Faster(f64),
+}
+#[derive(Debug, Default)]
+struct Service {
+    /// How many requests have arrived, and how many of them it is busy with.
+    arrived: usize,
+    busy: usize,
+    /// How many more it takes, as of then.
+    takes: Option<(f64, f64)>,
+}
+impl Service {
+    fn refuses(&mut self, refuses: Refuses, time: f64) -> bool {
+        self.arrived += 1;
+        let refused = match refuses {
+            Refuses::Nothing => false,
+            Refuses::Some(from, many) => (from..from + many).contains(&self.arrived),
+            Refuses::All(from, to) => (from..to).contains(&time),
+            Refuses::Over(most) => self.busy >= most,
+            Refuses::Faster(rate) => {
+                let (left, then) = self.takes.unwrap_or((rate, time));
+                let left = rate.min(left + (time - then) * rate);
+                let refused = left < 1.0;
+                self.takes = Some((if refused { left } else { left - 1.0 }, time));
+                refused
+            }
+        };
+        self.busy += usize::from(!refused);
+        refused
+    }
+}
+
+/// A number from 0 to 1 that looks random, but is always the same for `number`.
+fn mixed(number: usize) -> f64 {
+    let mixed = (number as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mixed = (mixed ^ (mixed >> 31)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    (mixed ^ (mixed >> 29)) as f64 / u64::MAX as f64
+}
+
+/// A copy of `files` with `size` bytes each to a service `round` seconds away. Each takes up to
+/// `reading` seconds to read, and then `work` seconds of one of the `processors`. A connection
+/// takes so many `trips` to open, and a `line` so many seconds for a byte.
 #[derive(Clone, Copy, Debug)]
 struct Copy {
     files: usize,
+    reading: f64,
+    refuses: Refuses,
+    /// Other copies wait for other times until they send what was refused again.
+    salt: usize,
     size: f64,
     round: f64,
     takes: Takes,
@@ -90,23 +141,28 @@ impl Copy {
     fn most(&self) -> usize {
         super::super::small_object_room(self.size as u64)
     }
+    /// As many as start without this.
+    fn enough(&self) -> usize {
+        let far = self.round >= NEAR_FAR_LATENCY.as_secs_f64();
+        self.most().min(if far { usize::MAX } else { 2048 })
+    }
     /// How long it takes, and how many may be in flight at the end.
-    fn run(self, budget: impl FnOnce() -> Arc<Budget>) -> (f64, usize) {
+    fn run(self, begin: impl FnOnce(&Arc<Budget>)) -> (f64, usize) {
         simulate(async {
-            let budget = budget();
+            let budget = new_budget(None, None);
+            begin(&budget);
             (self.upload(&budget).await, budget.limit())
         })
     }
     fn at_once(self) -> f64 {
-        self.run(|| new_budget(Some(self.most()), None)).0
+        self.run(|budget| budget.configure(self.enough(), self.most(), false))
+            .0
     }
     fn fills(self) -> (f64, usize) {
-        self.run(|| {
-            let budget = new_budget(None, None);
+        self.run(|budget| {
             let round = Duration::from_secs_f64(self.round);
             let spare = Spare::new(self.size as u64, round, processors(self.processors));
-            budget.fill(spare, self.most(), self.most());
-            budget
+            budget.fill(spare, self.enough(), self.most());
         })
     }
     async fn upload(self, budget: &Arc<Budget>) -> f64 {
@@ -114,14 +170,23 @@ impl Copy {
         // How many bytes each connection can send at once that no request has.
         let windows = Arc::new(Mutex::new(vec![FIRST_TRIP as f64; ahead]));
         let free = Arc::new(Semaphore::new(ahead));
-        let (processors, line, sent) = <(Arc<Path>, Arc<Path>, Arc<AtomicUsize>)>::default();
+        // So many files are read at once.
+        let reads = Arc::new(Semaphore::new(512));
+        let (processors, line) = <(Arc<Path>, Arc<Path>)>::default();
+        let service = Arc::new(Mutex::new(Service::default()));
         let began = Instant::now();
-        let upload = || {
+        let time = move || began.elapsed().as_secs_f64();
+        let upload = |file: usize| {
             let (budget, windows, free) = (budget.clone(), windows.clone(), free.clone());
-            let (processors, line, sent) = (processors.clone(), line.clone(), sent.clone());
+            let (processors, line, reads) = (processors.clone(), line.clone(), reads.clone());
+            let service = service.clone();
             async move {
+                if self.reading > 0.0 {
+                    let _one = reads.acquire().await.unwrap();
+                    seconds(self.reading * mixed(file)).await;
+                }
                 let permit = budget.acquire().await;
-                let result = permit.upload(self.size as u64, None, |_| async {
+                let send = async || {
                     if free.available_permits() == 0 {
                         let (windows, free) = (windows.clone(), free.clone());
                         tokio::spawn(async move {
@@ -134,7 +199,6 @@ impl Copy {
                     let mut window = windows.lock().unwrap().pop().unwrap();
                     processors.pass(self.work / self.processors as f64).await;
                     works(Duration::from_secs_f64(self.work));
-                    let file = sent.fetch_add(1, Relaxed);
                     let mut left = self.size + HEADERS;
                     loop {
                         let now = left.min(window);
@@ -146,20 +210,47 @@ impl Copy {
                         }
                         seconds(self.round).await;
                     }
-                    let takes = self.takes.seconds(file, began.elapsed().as_secs_f64());
-                    seconds(self.round + takes).await;
+                    seconds(self.round / 2.0).await;
+                    let (refused, number) = {
+                        let mut service = service.lock().unwrap();
+                        (service.refuses(self.refuses, time()), service.arrived - 1)
+                    };
+                    if !refused {
+                        seconds(self.takes.seconds(number, time())).await;
+                        service.lock().unwrap().busy -= 1;
+                    }
+                    seconds(self.round / 2.0).await;
                     windows.lock().unwrap().push(window);
                     free.add_permits(1);
+                    refused
+                };
+                let result = permit.upload(self.size as u64, None, |_| async {
+                    let mut tries = 0;
+                    while send().await {
+                        attempted(Some(503), Duration::ZERO);
+                        let most = f64::from(1 << tries.min(4));
+                        tries += 1;
+                        back_off(Duration::from_secs_f64(
+                            most * mixed(file + tries + self.salt),
+                        ))
+                        .await;
+                    }
+                    attempted(Some(200), Duration::ZERO);
                     Ok(Ok::<_, SdkError<(), HttpResponse>>(()))
                 });
-                result.await.unwrap().unwrap();
+                permit.run(result).await?.unwrap();
+                Ok(())
             }
         };
-        let uploads = Vec::from_iter((0..self.files).map(|_| tokio::spawn(upload())));
-        for upload in uploads {
-            upload.await.unwrap();
-        }
-        began.elapsed().as_secs_f64()
+        let concurrency = Concurrency {
+            objects: self.most(),
+            ready: usize::MAX,
+            requests: Some(budget.clone()),
+        };
+        parallel(Vec::from_iter(0..self.files), concurrency, upload)
+            .await
+            .unwrap();
+        time()
     }
 }
 
@@ -196,6 +287,9 @@ fn no_upload_is_held_back_whatever_the_service_does() {
                 let of = |list: &[f64], step: usize| list[number / step % list.len()];
                 let copy = Copy {
                     files: [300, 1600, 3600][number % 3],
+                    reading: of(&[0.0, 0.0, 0.1, 0.0, 0.4], 7),
+                    refuses: Refuses::Nothing,
+                    salt: 0,
                     size: of(&[1000.0, 32_768.0, 65_536.0], 2),
                     round: of(&[0.01, 0.02, 0.05, 0.12], 1),
                     takes,
@@ -217,12 +311,50 @@ fn no_upload_is_held_back_whatever_the_service_does() {
     assert!(slow.is_empty(), "{slow:#?}");
 }
 
+/// It takes as long as well if the service refuses requests, whenever and however many. When
+/// each of them goes again is up to chance, so this compares how long several copies take.
+#[test]
+fn no_upload_waits_longer_for_what_the_service_refuses() {
+    let patterns = [
+        [Refuses::Some(450, 1), Refuses::Some(700, 20)],
+        [Refuses::Some(1, 20), Refuses::Some(300, 400)],
+        [Refuses::All(0.0, 0.1), Refuses::All(0.05, 0.3)],
+        [Refuses::Over(100), Refuses::Over(1000)],
+        [Refuses::Faster(500.0), Refuses::Faster(2000.0)],
+    ];
+    for refuses in patterns {
+        let (mut all, mut some) = (0.0, 0.0);
+        for number in 0..16 {
+            let of = |list: &[f64], step: usize| list[number / step % list.len()];
+            let copy = Copy {
+                files: [1600, 3000][number / 2 % 2],
+                reading: 0.0,
+                refuses: refuses[number % 2],
+                salt: number << 20,
+                size: of(&[1000.0, 32_768.0], 4),
+                round: of(&[0.01, 0.02, 0.05], 1),
+                takes: [Always(0.01), Always(0.3), Few(0.01, 20, 0.6)][number / 2 % 3],
+                processors: [2, 4, 8, 32][number / 3 % 4],
+                work: of(&[0.00011, 0.00033], 3),
+                trips: of(&[1.0, 2.0], 5),
+                line: 0.0,
+            };
+            all += copy.at_once();
+            some += copy.fills().0;
+        }
+        assert!(some <= 1.05 * all, "{refuses:?}: {some:.3} s, not {all:.3}");
+    }
+}
+
 /// While the processors are busy, no more are in flight than started, or only a few more.
 #[test]
 fn a_machine_gets_no_more_requests_than_it_can_send() {
     for (processors, round, most) in [(2, 0.02, 700), (4, 0.01, 700), (4, 0.02, 1300)] {
         let copy = Copy {
             files: 8000,
+            reading: 0.0,
+            refuses: Refuses::Nothing,
+            salt: 0,
             size: 1000.0,
             round,
             takes: Always(0.0),
@@ -307,11 +439,13 @@ async fn more_go_while_the_processors_have_time() {
         [1270, 1270, 1270, 1905, 2540]
     );
     assert_eq!(limits(&budget, &[0; 20]).await.last(), Some(&4096));
-    // Nobody needs more if there is room, though a few may be between two requests.
+    // Nobody needs more unless a request waits for its turn.
     let budget = begin();
-    let mut sent = Vec::from_iter((0..595).map(|_| budget.acquire().now_or_never().unwrap()));
+    let _sent = Vec::from_iter((0..635).map(|_| budget.acquire().now_or_never().unwrap()));
+    assert!(budget.acquire().now_or_never().is_none());
     assert_eq!(limits(&budget, &[0; 4]).await, [635; 4]);
-    sent.push(budget.acquire().await);
+    let mut next = std::pin::pin!(budget.acquire());
+    assert!(next.as_mut().now_or_never().is_none());
     assert_eq!(limits(&budget, &[0]).await, [1270]);
     // It is not known whether they are busy.
     let worked = || None;
@@ -366,19 +500,46 @@ async fn the_number_does_not_go_down() {
     futures_util::future::join_all(uploads).await;
 }
 
-/// How many the service takes sets the limit once it refuses some.
+/// Once the service refuses a request, the upload goes on as if all had started at once: as many
+/// are in flight, and each refusal takes a slot of those.
 #[tokio::test(start_paused = true)]
-async fn a_refusal_ends_it() {
-    for status in [429, 503] {
+async fn a_refusal_counts_as_if_all_had_started() {
+    let settle = async || tokio::time::sleep(STEP / 10).await;
+    // How many files there are, when the service refuses requests, how many it refuses, and how
+    // many were in flight before.
+    for (files, steps, refused, started) in [
+        (3000, 0, 1, 635),
+        (3000, 0, 128, 635),
+        (3000, 2, 300, 1270),
+        (700, 0, 20, 635),
+        (400, 2, 1, 400),
+    ] {
+        let after = async |budget: Arc<Budget>| {
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            for _ in 0..files {
+                let (budget, sent) = (budget.clone(), sent.clone());
+                tokio::spawn(async move {
+                    let permit = budget.acquire().await;
+                    sent.lock().unwrap().push(permit);
+                });
+            }
+            settle().await;
+            tokio::time::sleep(steps * STEP).await;
+            let before = sent.lock().unwrap().len();
+            let first = Vec::from_iter(sent.lock().unwrap().drain(..refused));
+            first.iter().for_each(|permit| answer(permit, 503));
+            settle().await;
+            let state = budget.state.lock().unwrap();
+            (before, (state.limit, state.active, state.waiting))
+        };
+        let budget = new_budget(None, None);
+        budget.configure(2048, 4096, false);
+        let all = after(budget).await;
+        let budget = new_budget(None, None);
         let spare = Spare::new(1000, Duration::from_millis(20), processors(4));
-        let budget = start(None, None, spare);
-        let mut sent = Vec::new();
-        while let Some(permit) = budget.acquire().now_or_never() {
-            sent.push(permit);
-        }
-        assert_eq!(sent.len(), 635);
-        sent[..128].iter().for_each(|permit| answer(permit, status));
-        tokio::time::sleep(10 * STEP).await;
-        assert_eq!(budget.limit(), 635 - 128);
+        budget.fill(spare, 2048, 4096);
+        let some = after(budget).await;
+        assert_eq!((all.0, some.0), (files.min(2048), started));
+        assert_eq!(some.1, all.1, "{files} {steps} {refused}");
     }
 }
