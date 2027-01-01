@@ -1604,13 +1604,19 @@ pub(super) async fn target_exists(
     bucket: &str,
     target: &str,
 ) -> Result<bool> {
+    // What is there ends the other question, like an error.
+    let absent = |found: Result<bool>| match found {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(None),
+        Err(error) => Err(Some(error)),
+    };
     let object = async {
         if target.is_empty() {
-            return Ok(false);
+            return Ok(());
         }
         let slot = requests.acquire().await;
-        let head = slot.run(head_output(client, bucket, target, None)).await?;
-        Ok::<_, anyhow::Error>(head.is_some())
+        let head = slot.run(head_output(client, bucket, target, None)).await;
+        absent(head.map(|head| head.is_some()))
     };
     let below = async {
         let prefix = match target {
@@ -1618,10 +1624,13 @@ pub(super) async fn target_exists(
             _ => format!("{target}/"),
         };
         let slot = requests.acquire().await;
-        slot.run(prefix_exists(client, bucket, &prefix)).await
+        absent(slot.run(prefix_exists(client, bucket, &prefix)).await)
     };
-    let (object, below) = tokio::try_join!(object, below)?;
-    Ok(object || below)
+    match tokio::try_join!(object, below) {
+        Ok(_) => Ok(false),
+        Err(None) => Ok(true),
+        Err(Some(error)) => Err(error),
+    }
 }
 
 /// The first excluded ancestor is the boundary a filesystem walk would prune.

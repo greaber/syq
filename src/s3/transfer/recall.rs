@@ -738,7 +738,9 @@ impl Engine {
         copied: bool,
     ) -> Result<Option<Expected>> {
         let new = |found: &super::DestinationListing| found.keys.len() <= discovery::SAMPLE;
-        let new = self.upload_keys.get().is_some_and(new) || self.empty_destination.get().is_some();
+        let new = self.upload_keys.get().is_some_and(new)
+            || self.empty_destination.get().is_some()
+            || self.target_is_new();
         // --only-existing adds nothing to them.
         let new = new && !self.args.existing;
         if self.sources.get().is_none() || !(new || copied) || plan.len() < FEW {

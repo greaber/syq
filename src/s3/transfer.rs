@@ -926,12 +926,16 @@ impl Engine {
             if single_object == Some(false) {
                 self.display().directory.store(true, Relaxed);
             }
-            // Connections for the files open while the service answers whether the
-            // target is there.
-            let ((), listed) = tokio::try_join!(
-                self.check_upload_placement(single_object),
-                self.recall_uploads(&plan)
-            )?;
+            let check = self.check_upload_placement(single_object);
+            let recall = self.recall_uploads(&plan);
+            let listed = if self.target_is_new() {
+                // This lists nothing then, but has connections for the files opened
+                // while the service answers.
+                tokio::try_join!(check, recall)?.1
+            } else {
+                check.await?;
+                recall.await?
+            };
             let mut unchanged = Vec::new();
             if !self.args.delete {
                 unchanged = self.take_unchanged(&mut plan);

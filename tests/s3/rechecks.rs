@@ -854,6 +854,48 @@ fn a_copy_to_a_new_target_asks_two_questions_at_once() {
     }
 }
 
+/// An object of that name is enough to refuse the copy.
+#[test]
+fn a_target_that_is_there_is_refused_without_a_listing() {
+    let store = uploaded(3);
+    let to = ["--to", "s3://bucket", "--as-new", "backup/tree/00001"];
+    for (limit, most) in [("s3-requests=1", 1), ("s3-requests=8", 2)] {
+        store.state.log.lock().unwrap().clear();
+        let output = store.run(&[&["tree/00000"], &to[..], &["--resource-limits", limit]].concat());
+        let log = store.state.log.lock().unwrap().clone();
+        let case = format!("{limit} {log:?}\n{}", output_text(&output));
+        assert!(!output.status.success(), "{case}");
+        assert!(case.contains("existence condition failed"), "{case}");
+        assert!(log.contains(&"HEAD backup/tree/00001".to_owned()), "{case}");
+        assert!(log.len() <= most, "{case}");
+    }
+}
+
+/// The next copy between buckets finds the copies of one into a new directory as soon as
+/// those of any other.
+#[test]
+fn a_copy_to_a_new_directory_notes_where_its_copies_are() {
+    for divides in ["0", "1"] {
+        let mut store = copied(1100, 0..0);
+        store.divides = divides;
+        let counts = ["--into", "--into-new"].map(|placement| {
+            store.forget();
+            let mut objects = store.state.objects.lock().unwrap();
+            objects.retain(|key, _| !key.starts_with("copy/"));
+            drop(objects);
+            let from = ["--from", "s3://bucket", "--srcs-in", "backup/tree"];
+            let to = ["--to", "s3://bucket", placement, "copy"];
+            let first = store.cp(&[from, to].concat());
+            assert_eq!(asked(&first, "COPY"), 1100, "{first:?}");
+            store.wait(10);
+            let again = store.between(&["--srcs-in", "backup/tree"]);
+            assert_eq!(asked(&again, "COPY"), 0, "{again:?}");
+            (asked(&again, "LIST"), asked(&again, "HEAD"))
+        });
+        assert_eq!(counts[0], counts[1], "{divides}");
+    }
+}
+
 /// Directories have marker objects, and a symlink is stored as its target.
 #[test]
 fn a_rerun_of_a_whole_tree_needs_only_the_listing() {
