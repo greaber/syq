@@ -429,18 +429,12 @@ impl Tuning {
     pub fn configure(&self, initial: usize, ceiling: usize, gradual: bool) {
         self.requests.configure(initial, ceiling, gradual);
     }
-    /// Go on with `most` requests as soon as the first ones show that the path is fast.
-    pub fn widen_if_fast(&self, most: usize) {
-        if let Some(round) = self.control.round_trip() {
-            let round = self
-                .control
-                .ahead
-                .round()
-                .map_or(round, |exact| exact.min(round));
-            let sent = self.control.ahead.sent.clone();
-            let sent = move || sent.load(Relaxed);
-            self.requests.widen_if_fast(most, round, sent);
-        }
+    /// Go on with `most` requests as soon as the first ones show that the path is fast, going
+    /// by what arrives of files of this `size`.
+    pub fn widen_if_fast(&self, most: usize, size: u64) {
+        let sockets = self.control.ahead.sockets.clone();
+        let moves_fast = widening::moves_fast(size, move || sockets.moved());
+        self.requests.widen_if(moves_fast, most);
     }
     /// Open connections for so many requests, which will be sent at once when the
     /// first ones are answered.
@@ -701,6 +695,15 @@ impl Policy {
         } else {
             Growth::Double
         };
+    }
+
+    /// Forget what was measured, as with a new batch.
+    fn restart(&mut self, gradual: bool) {
+        *self = Self {
+            double_to: self.double_to,
+            ..Self::default()
+        };
+        self.start(gradual);
     }
 
     pub fn observe(&mut self, limit: usize, max: usize, sample: Sample) -> usize {

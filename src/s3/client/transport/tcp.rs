@@ -8,13 +8,12 @@ use crate::conn::{ASKS, ASKS_EVERY};
 use futures_util::future::{select, Either};
 use hyper_util::client::legacy::connect::{Connected, Connection};
 use std::{
+    collections::HashSet,
     io,
     net::SocketAddr,
+    os::fd::{AsRawFd, RawFd},
     pin::{pin, Pin},
-    sync::{
-        atomic::{AtomicU64, Ordering::Relaxed},
-        Arc,
-    },
+    sync::{Arc, Mutex},
     task::{Context, Poll},
     time::Duration,
 };
@@ -27,22 +26,45 @@ use tokio::{
 /// those of the other are tried as well ("Happy Eyeballs").
 const HEAD_START: Duration = Duration::from_millis(300);
 
-/// A connection that adds what the system takes of it to send to what others have `sent`.
-/// The system takes little more than it can send until there is an answer.
-#[derive(Debug)]
-pub(super) struct Counted {
-    pub stream: TcpStream,
-    pub sent: Arc<AtomicU64>,
-}
-impl Counted {
-    fn count(&self, taken: Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
-        if let Poll::Ready(Ok(bytes)) = &taken {
-            self.sent.fetch_add(*bytes as u64, Relaxed);
-        }
-        taken
+/// The open connections of a client.
+#[derive(Debug, Default)]
+pub(in crate::s3) struct Sockets(Mutex<HashSet<RawFd>>);
+impl Sockets {
+    /// What those have moved that have lost nothing. This shows how fast the path is at a
+    /// time, and not what was copied: connections can end or lose something at any time.
+    pub fn moved(&self) -> u64 {
+        let open = self.0.lock().unwrap();
+        open.iter()
+            .filter_map(crate::conn::moved_without_gaps)
+            .sum()
     }
 }
-impl AsyncRead for Counted {
+
+/// A connection that is among the open ones until it is closed.
+#[derive(Debug)]
+pub(super) struct Listed {
+    stream: TcpStream,
+    sockets: Arc<Sockets>,
+}
+impl Listed {
+    pub fn new(stream: TcpStream, sockets: Arc<Sockets>) -> Self {
+        sockets.0.lock().unwrap().insert(stream.as_raw_fd());
+        Self { stream, sockets }
+    }
+}
+impl AsRawFd for Listed {
+    fn as_raw_fd(&self) -> RawFd {
+        self.stream.as_raw_fd()
+    }
+}
+impl Drop for Listed {
+    fn drop(&mut self) {
+        // The next connection can get this number as soon as the stream is closed.
+        let socket = self.stream.as_raw_fd();
+        self.sockets.0.lock().unwrap().remove(&socket);
+    }
+}
+impl AsyncRead for Listed {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -51,22 +73,20 @@ impl AsyncRead for Counted {
         Pin::new(&mut self.stream).poll_read(cx, buf)
     }
 }
-impl AsyncWrite for Counted {
+impl AsyncWrite for Listed {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let taken = Pin::new(&mut self.stream).poll_write(cx, buf);
-        self.count(taken)
+        Pin::new(&mut self.stream).poll_write(cx, buf)
     }
     fn poll_write_vectored(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        let taken = Pin::new(&mut self.stream).poll_write_vectored(cx, bufs);
-        self.count(taken)
+        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
     }
     fn is_write_vectored(&self) -> bool {
         self.stream.is_write_vectored()
@@ -78,7 +98,7 @@ impl AsyncWrite for Counted {
         Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
-impl Connection for Counted {
+impl Connection for Listed {
     fn connected(&self) -> Connected {
         self.stream.connected()
     }
@@ -159,6 +179,34 @@ async fn open(address: SocketAddr, lowest: Option<u16>) -> io::Result<TcpStream>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the system takes to send only counts once the other end has confirmed it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn what_waits_in_the_system_has_not_moved() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sockets = Arc::new(Sockets::default());
+        let stream = open(listener.local_addr().unwrap(), None).await.unwrap();
+        let mut stream = Listed::new(stream, sockets.clone());
+        let (mut peer, _) = listener.accept().await.unwrap();
+        stream.write_all(&[1; 1000]).await.unwrap();
+        peer.read_exact(&mut [0; 1000]).await.unwrap();
+        peer.write_all(&[1; 500]).await.unwrap();
+        stream.read_exact(&mut [0; 500]).await.unwrap();
+        while sockets.moved() < 1500 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // Nobody reads this, so at some time the system takes no more.
+        let (piece, mut taken) = (vec![2; 1 << 20], 1500);
+        let full = Duration::from_millis(300);
+        while let Ok(more) = tokio::time::timeout(full, stream.write(&piece)).await {
+            taken += more.unwrap() as u64;
+        }
+        assert!(sockets.moved() < taken, "{taken}");
+        drop(stream);
+        assert_eq!(sockets.moved(), 0);
+    }
 
     /// A machine without IPv6 gets to know why it cannot connect over IPv4, in whatever
     /// order the addresses come.

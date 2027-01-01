@@ -257,10 +257,10 @@ async fn connections_that_are_of_no_use_are_not_taken() {
     assert_eq!(unused(&ahead), 0);
 }
 
-async fn connected(to: &http::Uri) -> std::io::Result<hyper_util::rt::TokioIo<tcp::Counted>> {
+async fn connected(to: &http::Uri) -> std::io::Result<hyper_util::rt::TokioIo<tcp::Listed>> {
     let stream = TcpStream::connect(to.authority().unwrap().as_str()).await?;
-    let sent = Arc::default();
-    Ok(hyper_util::rt::TokioIo::new(tcp::Counted { stream, sent }))
+    let stream = tcp::Listed::new(stream, Arc::default());
+    Ok(hyper_util::rt::TokioIo::new(stream))
 }
 
 /// A service may refuse more than so many connections, or leave them waiting. Requests go over

@@ -33,7 +33,7 @@ pub(super) const SMALL_PAYLOAD: u64 = 64 << 10;
 const REQUEST_MEMORY: u64 = 256 << 10;
 
 /// How many files of a plan to look at for whether most are there already.
-const FIRST_FILES: usize = 1000;
+const FIRST_FILES: u64 = 1000;
 
 /// How many uploads of `size` bytes keep a fast path busy, if the service answers the
 /// first request without contents after `answer`. An upload takes about twice that, and
@@ -456,8 +456,17 @@ impl Engine {
         let mut kept = 0u64;
         let mut multipart = BTreeMap::<usize, usize>::new();
         self.tuning.usual_parts();
+        // How many of the first files seem to be there already.
+        let mut there = 0u64;
         for (i, size) in sizes.enumerate() {
             self.count(&mut mix, size);
+            if mix.count <= FIRST_FILES {
+                let same = |n| n == size || self.args.ignore_existing;
+                let listed = listed(i);
+                there += u64::from(
+                    matches!(listed, Some(Listed::Present(n) | Listed::Copied(n)) if same(n)),
+                );
+            }
             if size <= kept_limit {
                 kept = kept.saturating_add(u64::from(crate::s3::file_body::held_size(size)));
             }
@@ -637,15 +646,12 @@ impl Engine {
         } else {
             self.initial_requests(tiny, small_upload, single_request, capacity)
         };
-        // For files that are there already, it mostly takes a question.
-        let are_new = || {
-            let there =
-                |i: &usize| matches!(listed(*i), Some(Listed::Present(_) | Listed::Copied(_)));
-            let first = (count as usize).min(FIRST_FILES);
-            2 * (0..first).filter(there).count() <= first
-        };
-        let suits = self.first_uploads(average).map(|suits| suits.min(capacity));
-        let suits = suits.filter(|_| single_request && copying && are_new());
+        let suits = self.first_uploads(average).filter(|_| {
+            // For files that are there already, it mostly takes a question.
+            let are_new = 2 * there <= count.min(FIRST_FILES);
+            single_request && copying && are_new
+        });
+        let suits = suits.map(|suits| suits.min(capacity));
         let (initial, gradual) = match suits {
             Some(suits) if suits <= initial => (suits, true),
             _ => (initial, gradual),
@@ -687,9 +693,12 @@ impl Engine {
         } else {
             self.tuning.configure(initial, capacity, gradual);
             self.configure_source(initial, capacity, gradual);
+            // If less than another round of files waits, each gets a slot soon anyway.
+            let waits = count >= 2 * initial as u64;
+            let more = suits.filter(|&suits| suits.min(objects) > initial && waits);
             // A storage helper does not tell what its connections send.
-            if let Some(suits) = suits.filter(|_| self.options.gateway.is_none()) {
-                self.tuning.widen_if_fast(suits);
+            if let Some(more) = more.filter(|_| self.options.gateway.is_none()) {
+                self.tuning.widen_if_fast(more, average);
             }
         }
         self.tuning.ahead().wait_for_pool(wait_for_pool);
@@ -853,7 +862,10 @@ impl Engine {
         let applies = self.options.route == Route::Upload
             && (LARGER_UPLOAD..=tuning::WHOLE_UPLOAD).contains(&average)
             && !self.tuning.tigris()
-            && !self.short_of_memory();
+            && !self.short_of_memory()
+            && !self.args.dry_run
+            && self.bandwidth.is_none()
+            && !self.paced_link();
         let answer = self.tuning.first_answer();
         let far = answer.filter(|&answer| applies && answer >= tuning::HIGH_LATENCY);
         far.map(|answer| uploads_in_flight(average, answer))

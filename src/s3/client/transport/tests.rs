@@ -222,7 +222,7 @@ async fn connections_keep_little_unsent_only_where_memory_is_short() {
         let (mut unsent, mut length): (libc::c_int, libc::socklen_t) = (0, 4);
         let status = unsafe {
             libc::getsockopt(
-                stream.inner().stream.as_raw_fd(),
+                stream.inner().as_raw_fd(),
                 libc::IPPROTO_TCP,
                 libc::TCP_NOTSENT_LOWAT,
                 std::ptr::from_mut(&mut unsent).cast(),
@@ -250,7 +250,7 @@ async fn connections_ask_for_signs_of_life() {
         panic!("a plain address got TLS");
     };
     let option = |level, name| {
-        let socket = stream.inner().stream.as_raw_fd();
+        let socket = stream.inner().as_raw_fd();
         let (mut value, mut length): (libc::c_int, libc::socklen_t) = (0, 4);
         let to = std::ptr::from_mut(&mut value).cast();
         let status = unsafe { libc::getsockopt(socket, level, name, to, &mut length) };

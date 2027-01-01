@@ -892,9 +892,14 @@ async fn uploads_start_by_how_long_each_takes() {
         assert_eq!(found, start, "{endpoint} {ms} ms {kib} KiB {extra}");
     }
 
-    // If most of the files are there already, hardly any are sent.
     let (engine, _temp) = route_engine("upload", &[]);
     engine.tuning.observe_control(Duration::from_millis(25));
+    for (count, widens) in [(63, None), (64, Some(64))] {
+        let files = std::iter::repeat_n(4 << 20, count);
+        engine.object_workers(files).unwrap();
+        assert_eq!(engine.tuning.requests.widens_to(), widens, "{count}");
+    }
+    // If most of the files are there already, hardly any are sent.
     for (there, start) in [(500, 169), (501, 512)] {
         let files = std::iter::repeat_n(512 << 10, 1200);
         let listed = |i| match i < there {
