@@ -302,11 +302,16 @@ async fn put(
     let began = Instant::now();
     let sent = connector(&client).call(upload).await;
     let seconds = began.elapsed().as_secs();
-    // The end of the connection takes time in which the clock would jump.
-    tokio::time::resume();
+    if sent.is_err() {
+        // The end of the connection takes time in which the clock would jump.
+        tokio::time::resume();
+    }
     drop(client);
     over.notify_one();
     let (after, reset, port) = server.await.unwrap();
+    if sent.is_ok() {
+        tokio::time::resume();
+    }
     // It lets go of the port right after the reset, which may be seen before that.
     let mut looks = 0;
     while is_held(port, service_address) && looks < 100 {
