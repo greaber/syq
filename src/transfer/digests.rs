@@ -94,20 +94,27 @@ impl Worker {
         }
         let jobs = self.sched.jobs.lock().unwrap();
         let job = &jobs[idx];
-        job.attempt == 0
-            && !job.compare_per_file
-            && !jobs.needs_digest_repair(idx)
-            && !(self.opts.hardlinks && job.entry.nlink > 1)
-            && job.entry.size <= self.digest_file_limit()
-            && jobs.destination(idx).is_some_and(|existing| {
-                // A network mount can be nested below a local directory.
-                // Leave its reads, and those of unknown devices, independent.
-                (!self.opts.same_host
-                    || self.opts.local_devices.get().is_some_and(|devices| {
-                        devices.contains(&job.entry.dev) && devices.contains(&existing.identity().0)
-                    }))
-                    && self.digest_decides(job, existing)
+        if job.attempt != 0
+            || job.compare_per_file
+            || jobs.needs_digest_repair(idx)
+            || (self.opts.hardlinks && job.entry.nlink > 1)
+            || job.entry.size > self.digest_file_limit()
+        {
+            return false;
+        }
+        let Some(existing) = jobs.destination(idx) else {
+            return false;
+        };
+        // A network mount can be nested below a local directory.
+        // Leave its reads, and those of unknown devices, independent.
+        if self.opts.same_host
+            && !self.opts.local_devices.get().is_some_and(|devices| {
+                devices.contains(&job.entry.dev) && devices.contains(&existing.identity().0)
             })
+        {
+            return false;
+        }
+        self.digest_decides(job, existing)
     }
 
     /// Claim files near `idx` whose expected hashes decide too, and keep
