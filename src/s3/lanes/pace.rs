@@ -90,13 +90,12 @@ pub(super) struct Observed {
 enum Phase {
     /// More and more connections, until something speaks against it.
     Rising,
-    /// As many as go well, until it is time to try more by a `step`. That came after `wait`.
-    Holding { until: f64, wait: f64, step: f64 },
+    /// As many as go well, until it is time to try more. That came after `wait`.
+    Holding { until: f64, wait: f64 },
     /// More than the `from` that went well, each at this `speed`, until it is time to compare.
     Trying {
         until: f64,
         wait: f64,
-        step: f64,
         from: f64,
         speed: f64,
     },
@@ -160,6 +159,9 @@ pub(super) struct Pace {
     /// As many connections as help.
     allowed: f64,
     most: f64,
+    /// As many as there may ever be, and until when there is only room for `most` of them.
+    ever: f64,
+    tight: f64,
     phase: Phase,
     /// The time in seconds, and until when what arrives was sent before the last change.
     now: f64,
@@ -212,8 +214,11 @@ pub(super) struct Pace {
     suffers: bool,
 }
 
-/// How many more connections are tried at a time. That doubles each time it goes well.
-const TRY: f64 = 1.125;
+/// Ports of closed connections come back after a minute, and others may close theirs. So many seconds
+/// after there was none for another connection, it is worth a try.
+const TIGHT: f64 = 5.0;
+/// How many more connections are tried at a time.
+const TRY: f64 = 1.25;
 /// How long to wait before that, in seconds: at first, and at most after it failed often.
 const WAIT: f64 = 1.0;
 const LONGEST: f64 = 60.0;
@@ -251,7 +256,7 @@ const MORE: f64 = 1.5;
 /// reason, unless there are more than that.
 const HELPS: f64 = 0.5;
 const VAIN: u32 = 2;
-const OTHERS: f64 = 0.2;
+const OTHERS: f64 = 0.35;
 /// Too few to tell a share from.
 const SOME: f64 = 4.0;
 /// The first time, so many and that share are reason enough to send less at once, by so much.
@@ -275,6 +280,8 @@ impl Pace {
         Self {
             allowed: first.min(most) as f64,
             most: most as f64,
+            ever: most as f64,
+            tight: 0.0,
             phase: Phase::Rising,
             now: 0.0,
             settles: 0.0,
@@ -344,10 +351,10 @@ impl Pace {
         }
     }
 
-    /// There cannot be more connections than that from now on, as when the system has no room for
-    /// others.
+    /// There cannot be more connections than that for now, as the system has no room for others.
     pub fn at_most(&mut self, most: usize) {
         self.most = self.most.min(most.max(1) as f64);
+        self.tight = self.now + TIGHT;
         self.allowed = self.allowed.min(self.most);
     }
 
@@ -362,11 +369,10 @@ impl Pace {
         self.start_over();
     }
 
-    fn hold(&mut self, wait: f64, step: f64) {
+    fn hold(&mut self, wait: f64) {
         self.phase = Phase::Holding {
             until: self.now + wait,
             wait: wait.max(WAIT),
-            step,
         };
     }
 
@@ -374,6 +380,9 @@ impl Pace {
     /// long. Returns how many connections there may be from now on.
     pub fn turn(&mut self, took: Duration, observed: Observed) -> usize {
         self.now += took.as_secs_f64();
+        if self.now >= self.tight {
+            self.most = self.ever;
+        }
         self.computes = observed.computes;
         if let Some(serves) = observed.serves.map(|time| time.as_secs_f64()) {
             self.shortest = self.shortest.min(serves);
@@ -401,16 +410,15 @@ impl Pace {
         let speed = (self.warm_time > 0.0).then(|| self.warm_answered as f64 / self.warm_time);
         match self.phase {
             Phase::Rising => self.rise(speed, &observed),
-            Phase::Holding { until, wait, step } => match speed {
+            Phase::Holding { until, wait } => match speed {
                 Some(speed) if self.now >= until && self.allowed < self.most && !self.is_busy() => {
                     let from = self.allowed;
-                    self.change((from * step).max(from + 1.0), &observed);
+                    self.change((from * TRY).max(from + 1.0), &observed);
                     self.settles += observed.open.as_secs_f64();
                     self.phase = Phase::Trying {
                         // The difference is small, so it takes longer to tell.
                         until: self.settles + observed.answer.as_secs_f64().clamp(0.1, LATEST),
                         wait,
-                        step,
                         from,
                         speed,
                     };
@@ -421,16 +429,15 @@ impl Pace {
             Phase::Trying {
                 until,
                 wait,
-                step,
                 from,
                 speed: was,
             } if self.now >= until => {
                 // More that get nothing done only make each other wait.
                 let now = speed.unwrap_or(was) * self.allowed;
                 if now > from * was * (1.0 + (self.allowed / from - 1.0) * GAIN) {
-                    self.hold(0.0, (2.0 * step - 1.0).min(2.0));
+                    self.hold(0.0);
                 } else {
-                    self.hold((wait * 2.0).min(LONGEST), TRY);
+                    self.hold((wait * 2.0).min(LONGEST));
                     self.change(from, &observed);
                 }
             }
@@ -468,7 +475,7 @@ impl Pace {
             let since = *self.doubts.get_or_insert(self.now);
             let lasts = self.now - since > 2.0 * observed.answer.as_secs_f64() + 0.1;
             if let (Some((had, was)), Some(speed), true) = (self.before, speed, lasts) {
-                self.hold(WAIT, TRY);
+                self.hold(WAIT);
                 self.change(had * (speed * busy / (was * had)).max(1.0) * 1.1, observed);
             } else {
                 self.start_over();
@@ -501,7 +508,13 @@ impl Pace {
         {
             // Others would only be refused, too. How many are right shows when all of these have
             // their answers.
-            self.limit_to(sent * HURRY, self.first_patience(observed.answer), false);
+            self.limit = Some(Limit {
+                right: (sent * HURRY).max(LOWEST),
+                lacked: LESS,
+                since: self.now,
+                patience: self.first_patience(observed.answer),
+                waits: false,
+            });
         }
         let tells = answers.all() as f64 >= ENOUGH_OF_THEM * answers.sent as f64
             || self.now - self.round_began
@@ -557,14 +570,17 @@ impl Pace {
         // Those without an answer by now are none that were refused.
         let all = answers.sent.max(answers.all()).max(1) as f64;
         let refused = answers.refused as f64;
-        if let Some((before, took)) = self.lowered.take() {
+        let took = 1.0 - refused / all;
+        if let Some((before, taken)) = self.lowered.take() {
             // With fewer on their way, more should have been accepted. If that was not so several
             // times in a row, they are refused for another reason.
-            let (takes, could) = (1.0 - refused / all, (took * before / sent).min(1.0));
-            self.in_vain = match takes - took < HELPS * (could - took) {
-                true => self.in_vain + 1,
-                false => 0,
-            };
+            let could = (taken * before / sent).min(1.0);
+            if could > taken {
+                self.in_vain = match took - taken < HELPS * (could - taken) {
+                    true => self.in_vain + 1,
+                    false => 0,
+                };
+            }
             if self.in_vain >= VAIN && refused <= OTHERS * all {
                 self.others = refused / all;
             }
@@ -593,7 +609,7 @@ impl Pace {
         };
         self.limit_to(takes, patience, share < NOTHING);
         self.lately = (0.0, 0.0);
-        self.lowered = Some((sent, share));
+        self.lowered = Some((sent, took));
         self.first = self.round;
     }
 

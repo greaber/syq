@@ -646,16 +646,33 @@ async fn learns_after_how_many_answers_connections_end() {
     }
 }
 
-/// As when a load balancer without TLS has nothing behind it.
+/// As when a load balancer has nothing behind it, and closes what it takes at once or a little later.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn says_so_if_every_connection_is_closed_at_once() {
-    let port = service(|visitor| async move { drop(visitor) }).await;
-    let work = numbers(100);
-    run(&work, port, 8).await;
-    // Some can have been sent before that was seen.
-    let others = work.lost.lock().unwrap().len();
-    assert!(work.unreachable.load(Relaxed), "{others} lost");
-    assert_eq!((answered(&work), work.waiting()), (Vec::new(), 100));
+async fn says_so_if_no_connection_gives_an_answer() {
+    for after in [0, 20] {
+        let opened = Arc::new(AtomicUsize::new(0));
+        let seen = opened.clone();
+        let port = service(move |visitor| {
+            opened.fetch_add(1, Relaxed);
+            async move {
+                tokio::time::sleep(Duration::from_millis(after)).await;
+                drop(visitor);
+            }
+        })
+        .await;
+        let work = numbers(100);
+        run(&work, port, 8).await;
+        // Some can have been sent before that was seen.
+        let others = work.lost.lock().unwrap().len();
+        assert!(work.unreachable.load(Relaxed), "{others} lost");
+        assert_eq!((answered(&work), work.waiting()), (Vec::new(), 100));
+        // They are tried less and less often.
+        let opened = seen.load(Relaxed);
+        assert!(
+            opened < 60,
+            "{opened} connections, each closed after {after} ms"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

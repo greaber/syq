@@ -417,7 +417,11 @@ fn rises_to_the_most_where_nothing_speaks_against_it() {
     }
     assert_eq!((pace.allowed(), pace.open()), (16_384, 16_384));
     assert_eq!(pace.requests(), usize::MAX);
-    // The system may turn out to have no room for that many.
+    // The system may turn out to have no room for that many. That passes.
     pace.at_most(1_000);
     assert_eq!(service.turn(&mut pace, &mut files), 1_000);
+    service.copies(&mut pace, 12.0);
+    assert_eq!(pace.allowed(), 1_000);
+    service.copies(&mut pace, 20.0);
+    assert!(pace.allowed() > 8_000, "{} by now", pace.allowed());
 }

@@ -21,6 +21,20 @@ struct Uploads {
 }
 
 impl Uploads {
+    /// Add what is stored for `source` to `text`.
+    fn read(held: &mut Option<HeldParent>, source: &Source, text: &mut Vec<u8>) -> Result<()> {
+        match source.kind() {
+            ObjectKind::File => source.read_held(held, text)?,
+            _ => text.extend_from_slice(&source.bytes()?),
+        }
+        Ok(())
+    }
+    fn contents(held: &mut Option<HeldParent>, source: &Source) -> Result<Vec<u8>> {
+        let mut contents = Vec::new();
+        Self::read(held, source, &mut contents)?;
+        Ok(contents)
+    }
+
     /// Read the file and add its request to what `writing` has. Returns where its head and
     /// the contents are there.
     fn request(
@@ -35,10 +49,7 @@ impl Uploads {
         sent.sending = self.engine.tuning.service_clock();
         sent.started = Some(Instant::now());
         let start = writing.text.len();
-        match source.kind() {
-            ObjectKind::File => source.read_held(held, &mut writing.text)?,
-            _ => writing.text.extend_from_slice(&source.bytes()?),
-        }
+        Self::read(held, source, &mut writing.text)?;
         let body = start..writing.text.len();
         let contents = &writing.text[body.clone()];
         sent.hash = (source.kind() != ObjectKind::Dir).then(|| blake3::hash(contents));
@@ -163,8 +174,18 @@ impl Work for Uploads {
             match &answer.result {
                 Ok(reply) if (200..300).contains(&reply.status) => {
                     let head = &bytes[reply.head.clone()];
-                    let receipt = self.receipts.look_at(head, &answer.job.sent.sums);
                     let mut job = answer.job;
+                    let mut receipt = self.receipts.look_at(head, &job.sent.sums);
+                    if receipt == Receipt::AnotherSum {
+                        receipt = match Self::contents(&mut held, job.what()) {
+                            Ok(contents) => self.receipts.compare(head, &contents),
+                            Err(error) => {
+                                self.settle(job.what(), &Err(error));
+                                done += 1;
+                                continue;
+                            }
+                        };
+                    }
                     job.damaged |= receipt == Receipt::OtherContents;
                     if job.damaged && receipt != Receipt::Fits {
                         // Where it must be new, a second one would only meet the first.

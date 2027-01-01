@@ -94,7 +94,6 @@ impl Sums {
             CRC64NVME => Some(&self.crc64nvme),
             CRC32C => Some(&self.crc32c),
             CRC32 => Some(&self.crc32),
-            // No service is known to send others without being asked for them.
             _ => None,
         }
     }
@@ -107,6 +106,9 @@ pub(in crate::s3) enum Receipt {
     Fits,
     /// Its checksum is that of something else.
     OtherContents,
+    /// It has a checksum for which one has to look at the contents again ([`Receipts::compare`]). No
+    /// service is known to send one of those without being asked for it.
+    AnotherSum,
     /// It does not show which, and nor do the answers to others.
     Silent,
     /// It does not show which, though the answers to others did, by their checksum or their ETag. So
@@ -171,6 +173,24 @@ impl Receipts {
         sums.collect()
     }
 
+    /// Answers show by their checksums what they are about, so one without does not.
+    fn goes_by_sums(&self) {
+        if self.may_repeat && matches!(self.by.load(Relaxed), 0 | NOTHING) {
+            self.by.store(SUM, Relaxed);
+        }
+    }
+
+    /// Compare an answer that has a checksum with these `contents`.
+    pub fn compare(&self, head: &[u8], contents: &[u8]) -> Receipt {
+        if are_intact(head, contents) {
+            self.goes_by_sums();
+            return Receipt::Fits;
+        }
+        let by = told(head).map_or("", |(rank, _)| CHECKSUMS[rank].0);
+        confirmed_other_contents(by);
+        Receipt::OtherContents
+    }
+
     /// Compare an answer with the upload that it seems to be for.
     pub fn look_at(&self, head: &[u8], sums: &Sums) -> Receipt {
         let (told, by) = (told(head), self.by.load(Relaxed));
@@ -180,10 +200,11 @@ impl Receipts {
                 confirmed_other_contents(CHECKSUMS[*rank].0);
                 return Receipt::OtherContents;
             }
-            if matches!(by, 0 | NOTHING) && self.may_repeat {
-                self.by.store(SUM, Relaxed);
-            }
+            self.goes_by_sums();
             return Receipt::Fits;
+        }
+        if told.is_some() {
+            return Receipt::AnotherSum;
         }
         if by == SUM {
             return Receipt::Unclear;
@@ -317,7 +338,11 @@ mod tests {
             }
             // One that says nothing of it could be about anything, and changes nothing.
             for sums in &sums {
-                for header in ["Server: some", "ETag: \"a-1\"", "x-amz-checksum-sha1: AAAA"] {
+                for header in [
+                    "Server: some",
+                    "ETag: \"a-1\"",
+                    "x-amz-checksum-type: FULL_OBJECT",
+                ] {
                     let found = receipts.look_at(&answer(header), sums);
                     assert_eq!(found, Receipt::Unclear, "{header}");
                 }
@@ -328,6 +353,20 @@ mod tests {
             // A service can have several kinds of machines.
             let wrong = answer(&crc32c(files[1]));
             assert_eq!(receipts.look_at(&wrong, &sums), Receipt::OtherContents);
+            // Others take a look at the contents.
+            for (rank, known) in [(0, true), (1, true), (2, true), (3, false), (4, false)] {
+                let sum = |text| format!("{}: {}", CHECKSUMS[rank].0, base64(rank, text));
+                let sums = receipts.sums(&files[..1])[0];
+                for (of, expected) in [
+                    (files[0], Receipt::Fits),
+                    (files[1], Receipt::OtherContents),
+                ] {
+                    let head = answer(&sum(of));
+                    let found = receipts.look_at(&head, &sums);
+                    assert_eq!(found, if known { expected } else { Receipt::AnotherSum });
+                    assert_eq!(receipts.compare(&head, files[0]), expected);
+                }
+            }
             // If nothing may be sent again, only a checksum is reason enough.
             let receipts = Receipts::new(false);
             let by_etag = other == Receipt::Unclear;
