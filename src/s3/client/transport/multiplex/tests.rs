@@ -687,6 +687,28 @@ async fn short_named_downloads_can_keep_the_lookup_connections() {
     .await;
 }
 
+async fn two_stream_socket() -> (Arc<Socket>, impl std::future::Future<Output = ()>) {
+    let (wire, peer) = tokio::io::duplex(8192);
+    let (sender, driver) = h2::client::Builder::new()
+        .initial_max_send_streams(2)
+        .handshake(wire)
+        .await
+        .unwrap();
+    let socket = Arc::new(Socket {
+        available: OnceLock::new(),
+        sender,
+        responded: AtomicBool::new(true),
+        busy: AtomicUsize::new(0),
+        retired: AtomicBool::new(false),
+        idle: AtomicBool::new(false),
+    });
+    let close = async move {
+        drop(peer);
+        let _ = driver.await;
+    };
+    (socket, close)
+}
+
 #[tokio::test]
 async fn named_replacements_can_only_take_a_ready_stream() {
     let ahead = Arc::new(Ahead::default());
@@ -701,20 +723,7 @@ async fn named_replacements_can_only_take_a_ready_stream() {
     };
     let replace = range("bytes=0-4095");
     let origin = OBJECT_SIZE.sync_scope(4096, || pools.choose(&get).unwrap().origin.clone());
-    let (wire, _peer) = tokio::io::duplex(8192);
-    let (sender, _driver) = h2::client::Builder::new()
-        .initial_max_send_streams(2)
-        .handshake(wire)
-        .await
-        .unwrap();
-    let socket = Arc::new(Socket {
-        available: OnceLock::new(),
-        sender,
-        responded: AtomicBool::new(true),
-        busy: AtomicUsize::new(0),
-        retired: AtomicBool::new(false),
-        idle: AtomicBool::new(false),
-    });
+    let (socket, _close) = two_stream_socket().await;
     origin.lock().unwrap().ready.push(socket.clone());
     // An ordinary range cannot join, even with a stream available.
     assert!(pools.choose(&replace).is_none());
@@ -740,6 +749,41 @@ async fn named_replacements_can_only_take_a_ready_stream() {
     drop(first);
     origin.lock().unwrap().ready.clear();
     assert!(pools.choose(&replace).is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replacement_keeps_its_port_wait_if_the_chosen_stream_closes() {
+    let ahead = Arc::new(Ahead::default());
+    let mut connect = Connect::new(ahead.clone(), None, false);
+    connect.tcp.ports = Arc::new(ports::Ports::with_room(0));
+    let transport = super::super::over(connect);
+    let pools = &transport.small;
+    let url = "https://127.0.0.1:8000/a";
+    let get = Request::get(url).body(SdkBody::empty()).unwrap();
+    let origin = OBJECT_SIZE.sync_scope(4096, || pools.choose(&get).unwrap().origin.clone());
+    let (socket, close) = two_stream_socket().await;
+    origin.lock().unwrap().ready.push(socket.clone());
+    ahead.named_downloads(8192);
+    let waited = ports::Waited::default();
+    let request = Request::get(url)
+        .header("range", "bytes=0-4095")
+        .extension(waited.clone())
+        .body(SdkBody::empty())
+        .unwrap();
+    let turn = pools.choose(&request).unwrap();
+    // The chosen connection goes away before submission. A busy one
+    // remains, so the pool still supports sharing.
+    let (other, _close) = two_stream_socket().await;
+    other.busy.store(2, Relaxed);
+    origin.lock().unwrap().ready.push(other);
+    close.await;
+    let answer = turn.send(request, transport.usual.clone(), None);
+    let ended = tokio::time::timeout(Duration::from_secs(3), answer).await;
+    assert!(socket.retired.load(Relaxed));
+    assert!(ended.is_err(), "{ended:?}");
+    assert!(waited.0.load(Relaxed));
+    assert_eq!(socket.busy.load(Relaxed), 0);
+    assert_eq!(origin.lock().unwrap().active, 0);
 }
 
 #[tokio::test]

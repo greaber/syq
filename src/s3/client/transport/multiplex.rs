@@ -334,6 +334,7 @@ pub(super) struct Turn {
     socket: Option<Arc<Socket>>,
     opening: Option<Arc<Pools>>,
     wait: Option<(Arc<Available>, Duration)>,
+    replacement: bool,
     /// Once the request has been submitted, abandoning it can mean the
     /// connection has stalled. A retry must get a different one.
     pending: bool,
@@ -414,6 +415,7 @@ impl Pools {
             socket: None,
             opening: None,
             wait: None,
+            replacement,
             pending: false,
         };
         // A square pool gives 16 paths for 256 requests and 64 for 4096.
@@ -791,7 +793,10 @@ impl Turn {
             return std::future::pending().await;
         }
         if drained {
-            let response = http1(&usual, request, reuse, self.is_alone()).await?;
+            // A replacement only borrowed a spare stream. If it goes
+            // away, wait for a port as if no stream had been available.
+            let patience = self.replacement || self.is_alone();
+            let response = http1(&usual, request, reuse, patience).await?;
             return Ok(marked(response, held));
         }
         let upload = put_size(&request);
