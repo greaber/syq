@@ -37,9 +37,9 @@ const HEAD_START: Duration = Duration::from_millis(300);
 const SHORTEST: Duration = Duration::from_millis(50);
 const LONGEST: Duration = Duration::from_millis(500);
 /// Nobody waits for the last connections of a copy. Syq has about 21,000 ports on Linux, so
-/// it would take 80 copies in a minute that each leave as many held to use them up. An
-/// upload can open as many before it knows how many it needs.
-const FEW: usize = 256;
+/// it would take 70 copies in a minute that each leave as many held to use them up. An
+/// upload can open 256 and a few more before it knows how many it needs.
+const FEW: usize = 300;
 
 /// How many connections over TLS this process has open.
 static OPEN: LazyLock<watch::Sender<usize>> = LazyLock::new(watch::Sender::default);
