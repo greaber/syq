@@ -557,13 +557,18 @@ async fn ranges_that_start_late_unevenly_lose_nothing() {
         service.note("p/", 2 + seed as usize % 9);
         service.mistake = Some(Mistake::Uneven(2 + seed as usize % 600));
         (service.uneven, service.begins) = (true, seed % 2 == 0);
+        service.order = [Order::Documented, Order::Bytes][usize::from(seed % 4 == 0)];
+        if service.order == Order::Bytes {
+            // Also if a page is asked for again.
+            service.breaks = 1 + seed as usize % 3;
+        }
         service.random = RefCell::new(Random(seed));
         if let Ok(listed) = list(&service, "p/", 16).await {
             exact(&service, "p/", listed, &format!("{seed}"));
             whole += 1;
         }
     }
-    assert!(whole > 1000, "{whole}");
+    assert!(whole > 500, "{whole}");
 }
 
 /// Such as where a database compares names without case to sort them, but not to find

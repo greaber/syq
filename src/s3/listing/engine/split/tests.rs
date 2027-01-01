@@ -1494,7 +1494,8 @@ fn a_listing_shows_where_to_start_ranges_next_time() {
     let all = noted(&mut (0..20_000));
     for (now, same) in [
         (noted(&mut (0..19_000)), true),
-        (noted(&mut (0..20_000).filter(|i| i % 3 > 0)), true),
+        (noted(&mut (0..20_000).filter(|i| i % 20 > 0)), true),
+        (noted(&mut (0..20_000).filter(|i| i % 7 > 0)), false),
         (noted(&mut (0..20_200)), true),
         // Many have gone from one place, are new in one, or have other names.
         (noted(&mut (9500..20_000)), false),

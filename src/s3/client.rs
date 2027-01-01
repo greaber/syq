@@ -2203,9 +2203,7 @@ pub(super) async fn list_limited(
                     None => rest.await,
                 }
             };
-            // A policy could also refuse smaller pages than usual.
-            let helps = prefix != self.root || most < engine::split::PAGE;
-            let keys = self.send(alone, helps, keys).await?;
+            let keys = self.send(alone, prefix != self.root, keys).await?;
             if self.decided {
                 keys.ensure_decided()?;
             }
@@ -2364,6 +2362,7 @@ pub(super) async fn list_limited(
             probes: AtomicUsize::new(if fallback { 0 } else { LOOKAHEAD_PROBES }),
         });
         let mut objects = ListingObjects::new(retain_times);
+        store.ranges.store(false, Relaxed);
         if plan.is_some() || ahead {
             let mut emit = |entry: engine::Entry| {
                 // This takes several pages.
@@ -2483,6 +2482,11 @@ pub(super) async fn list_limited(
                     objects,
                     excluded,
                 });
+            }
+            // A policy could refuse smaller pages than usual.
+            Err(error) if !store.starts.after.is_empty() && denied(&error) => {
+                store.starts = engine::Starts::default();
+                forget();
             }
             // Exact-prefix IAM policies can permit the original LIST while
             // denying discovery or child prefixes. No caller has consumed the

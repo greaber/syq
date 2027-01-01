@@ -52,6 +52,8 @@ const PAGE: usize = 1000;
 /// of them, and a few. A range has to show the first key of the next one, and there can
 /// be new ones.
 const SPARE: usize = 16;
+/// The fewest keys to ask for. A smaller page would not arrive any sooner.
+const LEAST: usize = 250;
 /// Guesses that may be open at the start. Each that proves right allows more.
 const GUESSES: usize = 8;
 const MORE_GUESSES: usize = 4;
@@ -396,7 +398,9 @@ struct Range {
     /// yet, with a few to spare.
     noted: bool,
     missing: usize,
-    /// The most keys on the page that is on its way, or on the next one.
+    /// Whether its first page should have all of it, as it had in that listing.
+    fits: bool,
+    /// The most keys on the page that is on its way.
     most: usize,
     /// Keys that it has found beyond the start of the next range, which has yet to show
     /// anything. If that fails, they are its own.
@@ -461,6 +465,7 @@ impl Range {
             hoped,
             noted: false,
             missing: 0,
+            fits: false,
             most: PAGE,
             held: Vec::new(),
         }
@@ -473,9 +478,9 @@ impl Range {
     fn bare(&self) -> bool {
         self.last == self.after.as_deref().unwrap_or_default()
     }
-    /// Whether the page on its way should have all of it, as it had in an earlier listing.
+    /// Whether the page on its way should have all of it.
     fn fits(&self) -> bool {
-        self.pages == 0 && self.most < PAGE
+        self.pages == 0 && self.fits
     }
     /// Whether another range can start between this one and the next.
     fn divisible(&self) -> bool {
@@ -572,12 +577,16 @@ struct Ranges {
 impl Ranges {
     fn new(prefix: &str, order: Order, most: usize, starts: Starts) -> Self {
         let spare = (starts.each / SPARE + FIRST_KEYS).min(PAGE);
-        let missing = starts.each.saturating_add(spare);
+        let fits = starts.each.saturating_add(FIRST_KEYS) <= PAGE;
+        let missing = match starts.each.saturating_add(spare) {
+            missing if fits => missing.min(PAGE),
+            missing => missing,
+        };
         let range = |id, after| Range {
             state: State::Ready,
             noted: id > 0,
             missing,
-            most: missing.min(PAGE),
+            fits,
             ..Range::new(id, after, 0.0)
         };
         let mut ranges = vec![range(0, None)];
@@ -589,7 +598,7 @@ impl Ranges {
             }
         }
         if let [all] = &mut ranges[..] {
-            (all.missing, all.most) = (0, PAGE);
+            (all.missing, all.fits) = (0, false);
         }
         Self {
             prefix: prefix.to_owned(),
@@ -927,6 +936,16 @@ impl Ranges {
         (range.token, range.coming, range.final_page) = (page.next, 0.0, false);
         // If the page had to be asked for again, it has all, and begins anew.
         if whole && before > 0 {
+            // A service could start later this time. The range before has left to this one
+            // what comes from the first key that it showed on.
+            let shown = range.first.as_ref().and_then(|first| first.first());
+            let later = shown.is_some_and(|shown| match objects.first() {
+                Some(first) => self.order.follows(first, shown),
+                None => range.token.is_none(),
+            });
+            if later && range.pages == 0 && self.order != Order::Documented {
+                return Err(Misfit::of(&objects, false));
+            }
             range.passed.clone_from(&range.before);
             range.held.clear();
         }
@@ -1295,7 +1314,7 @@ impl Ranges {
                 // The last page of a range that is as it was can be a small one.
                 range.most = match range.missing {
                     0 => PAGE,
-                    missing => missing.min(PAGE),
+                    missing => missing.clamp(LEAST, PAGE),
                 };
                 range.missing = range.missing.saturating_sub(range.most);
                 range.coming = range.most as f64;

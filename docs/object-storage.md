@@ -411,13 +411,13 @@ with one HEAD request for the bucket itself.
   if only an object's metadata changes there, listings don't show it.
 
   To save time over long distances, a repeated copy of a directory with 500
-  objects or more asks for its directories' listings at the same time. From AWS,
+  objects or more asks for its directories' listings at the same time. On AWS,
   Backblaze B2, Cloudflare R2, Google Cloud Storage and Tigris, it also asks for
-  several parts of a large directory at the same time. It
-  sends up to one LIST request for each 250 objects, or two where the
-  directories' names have little in common, instead of one for each 1,000.
-  The first repeat of a download on another machine can send up to 30 more, and
-  so can the first copies between two directories of one service.
+  several parts of a large directory at the same time. It sends up to one LIST
+  request for each 250 objects, or two where the directories' names have little
+  in common, instead of one for each 1,000. The first repeat of a download on
+  another machine can send up to 30 more, and so can the first copies between
+  two directories of one service.
 
   A small upload to AWS, Cloudflare R2, Google Cloud Storage or Tigris, of up to
   64 files with up to 2 MiB in all, doesn't ask first what is there. It tells the

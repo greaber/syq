@@ -2146,7 +2146,7 @@ fn a_rerun_that_prunes_lists_known_directories_once() {
 /// large directory in many parts at once. What has changed since is found all the same.
 #[test]
 fn a_rerun_of_a_download_asks_for_all_of_a_large_directory_at_once() {
-    let store = uploaded(3000);
+    let mut store = uploaded(3000);
     store.wait(10);
     store.setup_copy(&DOWNLOAD);
     store.state.slow.store(400, Ordering::Relaxed);
@@ -2184,7 +2184,13 @@ fn a_rerun_of_a_download_asks_for_all_of_a_large_directory_at_once() {
     assert!(there("00999") && !there("01000") && !there("01499") && there("01500"));
     // That was noted, too.
     assert_eq!(asked(&store.download(), "GET"), 0);
-    // A policy can refuse such requests.
+    // A policy can refuse such requests, also where pages are taken whole.
+    store.state.whole_pages.store(true, Ordering::Relaxed);
+    assert_eq!(asked(&store.download(), "GET"), 0);
+    store.state.whole_pages.store(false, Ordering::Relaxed);
+    store.download();
+    let known = format!("{}=a.r2.cloudflarestorage.com", store.address);
+    store.known_as = known.leak();
     store.state.whole_pages.store(true, Ordering::Relaxed);
     assert_eq!(asked(&store.download(), "GET"), 0);
 }

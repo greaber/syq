@@ -590,9 +590,15 @@ impl Expected {
     /// start where one says divide the other about evenly.
     pub fn agrees(&self, other: &Self) -> bool {
         let (few, many) = (self.keys.min(other.keys), self.keys.max(other.keys));
+        // Each range asks for a sixteenth more keys than were noted. With fewer, there would
+        // be more ranges than they are worth.
+        let near = match self.starts.after.is_empty() {
+            true => many <= 2 * few,
+            false => 16 * many <= 17 * few,
+        };
         (&self.levels, &self.children) == (&other.levels, &other.children)
             && self.starts.divide(&other.starts)
-            && many <= 2 * few
+            && near
     }
     /// What to list first with up to `concurrency` requests at once. `None`
     /// when so few, or so many for the keys, are of no use.
