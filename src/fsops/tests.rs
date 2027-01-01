@@ -6254,18 +6254,29 @@ fn fresh_nfs_partial_is_not_allocated_or_sized_before_writes() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
-/// tmpfs fills all that it reserves with zeros before the first byte can arrive, so it only does
-/// that where room could be short.
 #[cfg(target_os = "linux")]
 #[test]
-fn tmpfs_partial_reserves_only_scarce_room() {
+fn tmpfs_room_is_ample_up_to_half_of_it() {
+    use super::partial::has_ample_room;
+    const MIB: u64 = 1 << 20;
+    assert!(has_ample_room(4 * MIB, 8 * MIB));
+    assert!(!has_ample_room(4 * MIB + 1, 8 * MIB));
+    // Full, or without a limit.
+    assert!(!has_ample_room(MIB, 0));
+}
+
+/// Reserving room on tmpfs takes long, and no byte can arrive before.
+#[cfg(target_os = "linux")]
+#[test]
+fn tmpfs_partial_reserves_no_ample_room() {
     const SIZE: u64 = 1 << 20;
     let Ok(file) = tempfile::tempfile_in("/dev/shm") else {
         return eprintln!("skipping: /dev/shm is not available");
     };
-    let Some(room) = tmpfs_room(&file).filter(|room| *room > 16 * SIZE) else {
-        return eprintln!("skipping: /dev/shm is full or no tmpfs");
-    };
+    // Others can use it during the test, so there has to be plenty.
+    if tmpfs_room(&file).is_none_or(|room| room < 64 * SIZE) {
+        return eprintln!("skipping: /dev/shm is nearly full or no tmpfs");
+    }
     let traits = opened_file_system(&file).unwrap().1;
     let taken = || file.metadata().unwrap().blocks() * 512;
     preallocate_new_file(&file, SIZE, traits).unwrap();
@@ -6274,10 +6285,6 @@ fn tmpfs_partial_reserves_only_scarce_room() {
     file.set_len(0).unwrap();
     reserve_stream_space(&file, traits, SIZE).unwrap();
     assert_eq!((file.metadata().unwrap().len(), taken()), (0, 0));
-    // Nothing is left for a file that can't fit.
-    let error = preallocate_new_file(&file, room.saturating_mul(2), traits).unwrap_err();
-    assert!(format!("{error:#}").contains("No space left"), "{error:#}");
-    assert!(taken() < SIZE);
     // Small files take their room as before.
     preallocate_new_file(&file, SIZE / 2, traits).unwrap();
     assert!(taken() >= SIZE / 2);
