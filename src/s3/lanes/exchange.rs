@@ -167,8 +167,10 @@ pub(super) fn processor_time() -> Duration {
     Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
 }
 
-/// Requests and answers go from one side to the other about this many at a time.
+/// Requests and answers go from one side to the other about this many at a time, or this many
+/// bytes.
 pub(super) const BATCH: usize = 32;
+pub(super) const BATCH_BYTES: usize = 1 << 20;
 /// The contents that may wait for the threads that deal with files. While there are more,
 /// nothing else is asked for.
 const ANSWERS: usize = 64 << 20;
@@ -198,8 +200,9 @@ pub(super) struct Exchange<W: Work> {
     batches: AtomicUsize,
     request_bytes: AtomicUsize,
     answer_bytes: AtomicUsize,
-    /// How many requests the lanes can send at a time.
+    /// How many requests the lanes can send at a time, and how large they are on average.
     wanted: AtomicUsize,
+    usual: AtomicUsize,
     /// Memory of batches that are done, for the next ones. To give it back to the system each
     /// time and get it again would take longer than the work on a batch.
     buffers: Mutex<Vec<Vec<u8>>>,
@@ -241,6 +244,7 @@ impl<W: Work> Exchange<W> {
             request_bytes: AtomicUsize::new(0),
             answer_bytes: AtomicUsize::new(0),
             wanted: AtomicUsize::new(BATCH),
+            usual: AtomicUsize::new(0),
             buffers: Mutex::default(),
             most_threads,
             quick: AtomicBool::new(false),
@@ -563,9 +567,14 @@ impl<W: Work> Exchange<W> {
             bytes: self.buffer(),
             each: VecDeque::with_capacity(BATCH),
         };
-        let prepare = || self.work.prepare(fair.clamp(1, BATCH), &mut requests);
-        let prepared = self.work(prepare);
+        let fit = BATCH_BYTES / self.usual.load(Relaxed).max(1);
+        let most = fair.min(fit).clamp(1, BATCH);
+        let prepared = self.work(|| self.work.prepare(most, &mut requests));
         let count = requests.each.len();
+        if count > 0 {
+            let (old, new) = (self.usual.load(Relaxed), requests.bytes.len() / count);
+            self.usual.store((old * 3 + new) / 4, Relaxed);
+        }
         self.ready.fetch_add(count, Relaxed);
         if let Prepared::None(until) = prepared {
             // Jobs can have arrived since. Whoever brought them woke one of these threads,

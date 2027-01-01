@@ -7,6 +7,7 @@ use super::{
     connection::Connection,
     exchange::{
         processor_time, Answer, Answers, Exchange, Lost, Reply, Request, Requests, Work, BATCH,
+        BATCH_BYTES,
     },
     http1::{self, Body},
     pace::{Observed, Pace},
@@ -63,6 +64,8 @@ const SLOWER: Duration = Duration::from_millis(90);
 /// time. Those to a service that is near are soon there, and then others follow.
 const OPENINGS: f64 = 3.0;
 const UNDER_WAY: f64 = 128.0;
+/// A connection takes this much at a time. Small files are less than that altogether.
+const SOME: usize = 256 << 10;
 /// So many answers tell how long a service takes.
 const A_FEW: usize = 16;
 /// The most that an answer to anything but a successful read has to say.
@@ -123,10 +126,12 @@ fn worked(
 pub(super) struct Bounds {
     /// The largest contents that an answer may have.
     pub largest: usize,
-    /// The most requests on their way on a connection, and about how many bytes of requests and
-    /// answers on all of them.
+    /// The most requests on their way on a connection.
     pub deepest: usize,
+    /// About how many bytes of requests and answers can be on their way on all of them, and how
+    /// many of those can wait here until their connection takes them.
     pub on_the_way: usize,
+    pub unsent: usize,
     /// The service closes connections after so many requests, if that is known.
     pub most_requests: Option<usize>,
     /// How often in a row opening a connection may fail while there is no other.
@@ -175,8 +180,9 @@ pub(super) struct Shared<W: Work> {
     /// Those of them that could carry more if there were any.
     idle: AtomicUsize,
     sent: AtomicUsize,
-    /// About how many bytes those are, with what is expected in return.
+    /// About how many bytes those are, with what is expected in return, and how many are still here.
     bytes: AtomicUsize,
+    unsent: AtomicUsize,
     /// Those that have carried requests for some round trips.
     warm: AtomicUsize,
     answered: AtomicU64,
@@ -341,6 +347,7 @@ impl<W: Work> Shared<W> {
             idle: AtomicUsize::new(0),
             sent: AtomicUsize::new(0),
             bytes: AtomicUsize::new(0),
+            unsent: AtomicUsize::new(0),
             panicked: AtomicBool::new(false),
             warm: AtomicUsize::new(0),
             answered: AtomicU64::new(0),
@@ -671,8 +678,9 @@ struct Link<W: Work> {
     connection: Connection,
     watch: Rc<Watch>,
     sent: VecDeque<Sent<W::Job>>,
-    /// Requests that it got in all.
+    /// Requests that it got in all, and the bytes of them that are in [`Shared::unsent`].
     total: usize,
+    unsent: usize,
     /// It gets no more, and the service has said that it takes none.
     closing: bool,
     refuses: bool,
@@ -694,12 +702,26 @@ struct Link<W: Work> {
 
 impl<W: Work> Drop for Link<W> {
     fn drop(&mut self) {
+        self.count_unsent(0);
         self.retire();
         self.watch.ended.set(true);
     }
 }
 
 impl<W: Work> Link<W> {
+    /// So many bytes of requests wait here by now.
+    fn count_unsent(&mut self, now: usize) {
+        let before = std::mem::replace(&mut self.unsent, now);
+        if now == before {
+            return;
+        }
+        let all = &self.lane.shared.unsent;
+        match now >= before {
+            true => all.fetch_add(now - before, Relaxed),
+            false => all.fetch_sub(before - now, Relaxed),
+        };
+    }
+
     fn retire(&mut self) {
         if !std::mem::replace(&mut self.retired, true) {
             self.lane.shared.open.fetch_sub(1, Relaxed);
@@ -745,20 +767,26 @@ impl<W: Work> Link<W> {
                 return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
             }
             self.become_ready();
-            self.send_more()?;
+            let has_more = self.unsent > 0 || self.send_more()?;
+            let mut goes_on = false;
             if self.broken.is_none() && !self.connection.is_sent() {
-                if let Poll::Ready(Err(error)) = self.connection.poll_flush(cx) {
-                    // What the service has said before that is worth hearing first. Then this ends
-                    // for whoever reads, too.
-                    self.broken.get_or_insert(error);
-                    self.closing = true;
-                    self.retire();
+                match self.connection.poll_flush(cx) {
+                    Poll::Ready(Ok(())) => goes_on = has_more,
+                    Poll::Ready(Err(error)) => {
+                        // What the service has said before that is worth hearing first. Then this
+                        // ends for whoever reads, too.
+                        self.broken.get_or_insert(error);
+                        self.closing = true;
+                        self.retire();
+                    }
+                    Poll::Pending => {}
                 }
+                self.count_unsent(self.connection.unsent());
             }
             if self.closing && self.sent.is_empty() {
                 return Poll::Ready(Ok(()));
             }
-            if !filled {
+            if !filled && !goes_on {
                 break;
             }
         }
@@ -886,9 +914,9 @@ impl<W: Work> Link<W> {
                     body: start + head.length..end,
                 }),
             });
-            let many = answers.each.len();
+            let (many, bytes) = (answers.each.len(), answers.bytes.len());
             drop(answers);
-            self.lane.answered(many);
+            self.lane.answered(many, bytes);
             self.connection.uses(used);
             match head.status {
                 429 | 503 => {
@@ -931,11 +959,12 @@ impl<W: Work> Link<W> {
         }
     }
 
-    /// Send as many requests as the connection is worth, if there are any.
-    fn send_more(&mut self) -> io::Result<()> {
+    /// Send as many requests as the connection is worth, if there are any. Returns whether there
+    /// may be others for it once these have left.
+    fn send_more(&mut self) -> io::Result<bool> {
         let shared = self.lane.shared.clone();
         if self.closing || !self.connection.is_ready() || !self.connection.is_sent() {
-            return Ok(());
+            return Ok(false);
         }
         let most = shared.most_requests.load(Relaxed);
         let over = match self.busy {
@@ -945,7 +974,7 @@ impl<W: Work> Link<W> {
         if self.total >= most || shared.exchange.is_over() || over && !self.retired {
             self.closing = true;
             self.retire();
-            return Ok(());
+            return Ok(false);
         }
         // Another connection takes this long to get ready. Meanwhile, this one can carry so many.
         let opening = shared.opening.get().unwrap_or_default().as_secs_f64();
@@ -959,13 +988,13 @@ impl<W: Work> Link<W> {
         }
         if shared.exchange.is_full() {
             self.waits = true;
-            return Ok(());
+            return Ok(false);
         }
         if !self.busy && !self.retired {
             self.busy = shared.exchange.left() > 0 && shared.let_work();
             if !self.busy {
                 self.waits = true;
-                return Ok(());
+                return Ok(false);
             }
         }
         // Few are shared fairly, as all of them take their time on a connection. That goes for
@@ -988,21 +1017,29 @@ impl<W: Work> Link<W> {
             .saturating_sub(self.sent.len())
             .min(most - self.total);
         let mut wanted = room;
-        if !self.sent.is_empty() && shared.bytes.load(Relaxed) > shared.bounds.on_the_way {
+        let bounds = &shared.bounds;
+        if shared.unsent.load(Relaxed) > bounds.unsent
+            || !self.sent.is_empty() && shared.bytes.load(Relaxed) > bounds.on_the_way
+        {
             // All of that can be in the memory of this machine, if the line is slow.
             self.waits = true;
-            return Ok(());
+            return Ok(false);
         }
-        while wanted > 0 {
+        while wanted > 0 && self.connection.unsent() < SOME {
             let mut requests = self.lane.requests.borrow_mut();
             if requests.each.is_empty() && !self.lane.takes_more(&mut requests) {
                 self.waits = true;
                 break;
             }
             let Requests { bytes, each } = &mut *requests;
-            let count = wanted.min(each.len());
             let length = |request: &Request<_>| request.head.len() + request.body.len();
-            let all = each.iter().take(count).map(length).sum();
+            let mut all = 0;
+            let fit = each.iter().take(wanted).take_while(|request| {
+                let fits = all < SOME;
+                all += if fits { length(request) } else { 0 };
+                fits
+            });
+            let count = fit.count();
             self.connection.expect(all);
             let at = Instant::now();
             let (mut result, mut total) = (Ok(0), 0);
@@ -1031,7 +1068,7 @@ impl<W: Work> Link<W> {
             result?;
             wanted -= count;
         }
-        Ok(())
+        Ok(wanted > 0 && !self.waits)
     }
 
     /// Hand back what nobody has answered.
@@ -1074,18 +1111,18 @@ impl<W: Work> Link<W> {
                 result: Err(lost),
             });
         }
-        let many = answers.each.len();
+        let (many, bytes) = (answers.each.len(), answers.bytes.len());
         drop(answers);
-        self.lane.answered(many);
+        self.lane.answered(many, bytes);
     }
 }
 
 impl<W: Work> Lane<W> {
-    /// There are so many answers to hand on now. What a batch takes besides its answers is the
-    /// same for one as for many, so they wait for others, if only until the next tick. When
-    /// there is nothing left to ask for, somebody waits for the last of them.
-    fn answered(&self, many: usize) {
-        if many >= self.shared.exchange.enough() {
+    /// There are so many answers to hand on now, and this many bytes of them. What a batch takes
+    /// besides its answers is the same for one as for many, so they wait for others, if only until
+    /// the next tick. When there is nothing left to ask for, somebody waits for the last of them.
+    fn answered(&self, many: usize, bytes: usize) {
+        if many >= self.shared.exchange.enough() || bytes >= BATCH_BYTES {
             self.hand_on();
         } else if self.shared.exchange.left() == 0 && !self.told.replace(true) {
             // Once the other connections that have something now had their turn.
@@ -1221,6 +1258,7 @@ impl<W: Work> Lane<W> {
             watch,
             sent: VecDeque::new(),
             total: 0,
+            unsent: 0,
             closing: false,
             refuses: false,
             broken: None,

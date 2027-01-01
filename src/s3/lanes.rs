@@ -142,6 +142,7 @@ impl<W: Work> Lanes<W> {
                 largest: setup.largest,
                 deepest: setup.deepest.min(lane::DEEPEST),
                 on_the_way: setup.memory as usize,
+                unsent: (setup.memory / 4) as usize,
                 most_requests,
                 patience: setup.retries,
                 processors: cores,

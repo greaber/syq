@@ -43,9 +43,9 @@ const FIRST: usize = 4 << 10;
 const MOST: usize = 16 << 10;
 
 /// Memory for requests and answers on their way: an eighth of what there is, within bounds. The
-/// most is enough for 25 Gbit/s over a quarter of a second.
+/// most is enough for 25 Gbit/s over a sixth of a second.
 fn memory_for_lanes() -> u64 {
-    (crate::s3::tuning::initial_memory() / 8).clamp(64 << 20, 1 << 30)
+    (crate::s3::tuning::initial_memory() / 8).clamp(64 << 20, 512 << 20)
 }
 
 /// When to ask the SDK for other credentials, if these still work for the time that is `left`.

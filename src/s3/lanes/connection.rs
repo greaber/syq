@@ -178,8 +178,12 @@ impl Connection {
 
     /// Whether everything up to this place has gone to the system.
     pub fn has_left(&self, place: u64) -> bool {
-        let waits = self.output.len() - self.sent;
-        place + waits as u64 <= self.end
+        place + self.unsent() as u64 <= self.end
+    }
+
+    /// How much has yet to go to the system.
+    pub fn unsent(&self) -> usize {
+        self.output.len() - self.sent
     }
 
     /// Whether everything has gone to the system.
