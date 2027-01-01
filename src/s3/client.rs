@@ -1230,14 +1230,18 @@ pub(super) fn check_marker_kind(key: &str, size: u64, metadata: Option<&Metadata
 }
 
 impl Object {
+    pub(super) fn entry_kind(&self) -> crate::proto::Kind {
+        match self.kind() {
+            ObjectKind::File => crate::proto::Kind::File,
+            ObjectKind::Dir => crate::proto::Kind::Dir,
+            ObjectKind::Symlink => crate::proto::Kind::Symlink,
+        }
+    }
+
     pub(super) fn expression_file(&self) -> crate::expression::File<'static> {
         crate::expression::File {
             exists: true,
-            kind: Some(match self.kind() {
-                ObjectKind::File => crate::proto::Kind::File,
-                ObjectKind::Dir => crate::proto::Kind::Dir,
-                ObjectKind::Symlink => crate::proto::Kind::Symlink,
-            }),
+            kind: Some(self.entry_kind()),
             size: (self.kind() != ObjectKind::Dir).then_some(self.size),
             mtime: self.metadata.as_ref().map(|m| (m.mtime, m.nsec)),
             s3_last_modified: Some((self.mtime, 0)),

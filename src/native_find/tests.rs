@@ -140,6 +140,116 @@ fn wide_directories_list_in_walk_order() {
 }
 
 #[test]
+fn sorting_keeps_errors_only_for_rows_that_will_print() {
+    let rows = |paths: &[&[u8]], limit| {
+        let mut opts = options(Path::new("."));
+        opts.format = Format::Json;
+        opts.sort = Some("path".parse().unwrap());
+        opts.limit = limit;
+        let mut matches = Matches::new(&opts, false);
+        let mut output = Vec::new();
+        for path in paths {
+            let record = Record::new(path, Kind::File);
+            matches
+                .push(&mut output, &record, || 1, None, None)
+                .unwrap();
+        }
+        assert!(output.is_empty());
+        let result = matches.finish(&mut output);
+        (output, result)
+    };
+
+    // An unprintable name may lose its place, or never make the cut.
+    for paths in [[b"x\xff".as_slice(), b"ab"], [b"ab".as_slice(), b"x\xff"]] {
+        let (output, result) = rows(&paths, Some(1));
+        result.unwrap();
+        let printed: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(printed["path"], "ab");
+    }
+
+    // A replacement may also bring an error into the selected rows.
+    for limit in [None, Some(2)] {
+        let (output, result) = rows(&[b"zz", b"ab", b"x\xff"], limit);
+        assert!(result.unwrap_err().to_string().contains("--null"));
+        let printed: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(printed["path"], "ab");
+    }
+}
+
+#[test]
+fn sorted_limits_keep_nanoseconds_paths_and_kinds_in_order() {
+    // Put the directory last so it must replace the object at the cutoff.
+    let input = [
+        ("d", Kind::File, None),
+        ("a", Kind::File, Some((-2, 3))),
+        ("c", Kind::File, Some((-1, 0))),
+        ("b", Kind::File, Some((-2, 4))),
+        ("b", Kind::Dir, Some((-2, 4))),
+    ];
+    let expected = [
+        ("c", "file"),
+        ("b", "dir"),
+        ("b", "file"),
+        ("a", "file"),
+        ("d", "file"),
+    ];
+    for limit in std::iter::once(None).chain((0..=input.len() + 1).map(Some)) {
+        let mut opts = options(Path::new("."));
+        opts.sort = Some("mtime:desc".parse().unwrap());
+        opts.limit = limit;
+        opts.format = Format::Json;
+        opts.include = Some(vec![Field::Kind]);
+        let mut matches = Matches::new(&opts, true);
+        let mut output = Vec::new();
+        for (path, kind, time) in input {
+            let record = Record::new(path.as_bytes(), kind);
+            matches
+                .push(&mut output, &record, || 1, None, time)
+                .unwrap();
+        }
+        matches.finish(&mut output).unwrap();
+        let printed: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&output)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let actual: Vec<_> = printed
+            .iter()
+            .map(|r| (r["path"].as_str().unwrap(), r["kind"].as_str().unwrap()))
+            .collect();
+        let n = limit.unwrap_or(input.len()).min(input.len());
+        assert_eq!(actual, &expected[..n]);
+    }
+}
+
+#[test]
+fn sorting_by_basename_breaks_ties_by_the_full_path() {
+    let paths = ["z/end", "a/", "bare", "a/end", "/", "end", "x/y/last"];
+    let expected = ["x/y/last", "a/end", "end", "z/end", "bare", "/", "a/"];
+    for limit in [None, Some(3), Some(paths.len()), Some(usize::MAX)] {
+        let mut opts = options(Path::new("."));
+        opts.sort = Some("name:desc".parse().unwrap());
+        opts.limit = limit;
+        opts.format = Format::Long;
+        let mut matches = Matches::new(&opts, false);
+        let mut output = Vec::new();
+        for path in paths {
+            let record = Record::new(path.as_bytes(), Kind::File);
+            matches
+                .push(&mut output, &record, || 1, None, None)
+                .unwrap();
+        }
+        matches.finish(&mut output).unwrap();
+        let printed = String::from_utf8(output).unwrap();
+        let names: Vec<_> = printed
+            .lines()
+            .map(|line| line.split_whitespace().next_back().unwrap())
+            .collect();
+        let n = limit.unwrap_or(paths.len()).min(paths.len());
+        assert_eq!(names, &expected[..n]);
+    }
+}
+
+#[test]
 fn a_limit_resumes_siblings_across_groups_and_uninspected_names() {
     let temp = crate::test_support::tempdir().unwrap();
     let mut expected = Vec::new();
@@ -400,12 +510,10 @@ fn json_long_and_null_formats() {
 #[test]
 fn long_listings_label_real_timestamps_only_on_terminals() {
     let record = Record {
-        path: b"name",
-        kind: "file",
         size: Some(1),
         mtime: Some(0),
         s3_last_modified: Some(1),
-        ..Record::default()
+        ..Record::new(b"name", Kind::File)
     };
     let line = |format, s3, record: &Record| {
         let printer = Printer {

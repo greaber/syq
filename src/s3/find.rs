@@ -21,6 +21,7 @@ use super::{
 use crate::cli::Args;
 use crate::expression::{Facts, ListingFields, Need, PathToken, Policy};
 use crate::native_find::{Matches, Options, Record};
+use crate::proto::Kind;
 use anyhow::{bail, Context, Result};
 use futures_util::{StreamExt, TryStreamExt};
 use listing::engine::{self, levels, Entry, Page, Store};
@@ -599,9 +600,8 @@ impl<'a, 'f, W: Write> State<'a, 'f, W> {
             // The root's own marker.
             return;
         }
-        let relative = relative.to_owned();
         if parents && self.finder.directories {
-            self.parents(&relative);
+            self.parents(relative);
         }
         if client::is_directory_marker(&entry.key, entry.size) {
             if !parents && self.finder.directories {
@@ -609,10 +609,10 @@ impl<'a, 'f, W: Write> State<'a, 'f, W> {
             }
             return;
         }
-        if self.finder.ignored(&relative, false) {
+        if self.finder.ignored(relative, false) {
             return;
         }
-        let path = self.path(&relative);
+        let path = self.path(relative);
         self.object(entry, path);
     }
 
@@ -654,15 +654,7 @@ impl<'a, 'f, W: Write> State<'a, 'f, W> {
             {
                 return Ok(());
             }
-            self.print(
-                &Record {
-                    path: &path,
-                    kind: "dir",
-                    ..Record::default()
-                },
-                None,
-                None,
-            )
+            self.print(&Record::new(&path, Kind::Dir), None, None)
         })();
         self.keep(result);
     }
@@ -738,12 +730,12 @@ impl<'a, 'f, W: Write> State<'a, 'f, W> {
         object: Option<&client::Object>,
     ) -> Result<()> {
         let metadata = object.and_then(|object| object.metadata.as_ref());
-        let kind = object.map_or("file", |object| object.kind().as_str());
+        let kind = object.map_or(Kind::File, client::Object::entry_kind);
         self.print(
             &Record {
                 path,
                 kind,
-                size: (kind == "file").then_some(entry.size),
+                size: (kind == Kind::File).then_some(entry.size),
                 mtime: metadata.map(|metadata| metadata.mtime),
                 s3_last_modified: entry.last_modified.map(|(seconds, _)| seconds),
                 etag: entry.etag.as_deref(),
