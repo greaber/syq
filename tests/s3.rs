@@ -9371,12 +9371,10 @@ fn a_divided_listing_out_of_order_is_listed_again_whole() {
             "{command}: {}",
             output_text(&output)
         );
-        // In ranges first, then listed again whole.
-        assert_eq!(
-            server.probes.load(Ordering::Relaxed),
-            2,
-            "{command}: listings of tree/"
-        );
+        // In ranges first, then again whole, unless the first range got everything
+        // before the others had answered.
+        let listings = server.probes.load(Ordering::Relaxed);
+        assert!((1..=2).contains(&listings), "{command}: {listings}");
         let (key, kind) = if command == "cp" {
             ("src", "trace")
         } else {
