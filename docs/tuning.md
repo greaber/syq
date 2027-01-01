@@ -169,7 +169,7 @@ So uploading thousands of small files can open thousands of connections at
 once. That takes CPU time and memory, and if the server can't accept them that
 fast, some of them wait for a second. Files of up to about 14 KB on average
 start with fewer connections where that is enough, such as over a slow link.
-With files of 256 KiB or more on average, up to 24 MiB each, syq goes by how many
+With files of 64 KiB or more on average, up to 24 MiB each, syq goes by how many
 uploads keep a path of 10 Gbit/s busy, given their size and how soon the service
 answers. Smaller ones start with no more than that. Files of 1 MiB or more start
 with 32 uploads, and go on with that many as soon as the first ones show that the

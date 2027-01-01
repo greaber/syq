@@ -973,10 +973,11 @@ async fn uploads_start_by_how_long_each_takes() {
     let (example, tigris) = ("https://storage.example", "https://t3.storage.dev");
     for (endpoint, ms, kib, extra, start) in [
         // Files that are mostly sent in the first round trips.
-        (example, 25, 255, "", (1028, false, None)),
-        (example, 25, 256, "", (288, true, None)),
-        (example, 25, 512, "", (169, true, None)),
-        (example, 100, 512, "", (512, true, None)),
+        (example, 25, 63, "", (2048, false, None)),
+        (example, 25, 64, "", (556, true, None)),
+        (example, 25, 256, "", (199, true, None)),
+        (example, 25, 512, "", (139, true, None)),
+        (example, 100, 512, "", (407, true, None)),
         // As many would be too much for some paths.
         (example, 100, 2 << 10, "", (usual, false, Some(169))),
         (example, 100, 24 << 10, "", (usual, false, Some(59))),
@@ -995,7 +996,7 @@ async fn uploads_start_by_how_long_each_takes() {
             (usual, false, None),
         ),
         (example, 100, 5 << 10, "s3-requests=40", (40, false, None)),
-        (tigris, 100, 255, "", (64, false, None)),
+        (tigris, 100, 63, "", (64, false, None)),
         (tigris, 100, 512, "", (64, false, None)),
         (tigris, 100, 4 << 10, "", (usual, false, None)),
     ] {
@@ -1032,7 +1033,7 @@ async fn uploads_start_by_how_long_each_takes() {
         assert_eq!(found, start, "{kib} KiB");
     }
     // If most of the files are there already, hardly any are sent.
-    for (there, start) in [(500, 169), (501, 512)] {
+    for (there, start) in [(500, 139), (501, 512)] {
         let files = std::iter::repeat_n(512 << 10, 1200);
         let listed = |i| match i < there {
             true => Some(Listed::Present(512 << 10)),

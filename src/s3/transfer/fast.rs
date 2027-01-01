@@ -13,7 +13,7 @@ use crate::s3::{
 const SMALL_UPLOAD: u64 = 1 << 20;
 /// From this average size on, sending an upload takes long enough to count
 /// ([`in_flight`]).
-const LARGER_UPLOAD: u64 = 256 << 10;
+const LARGER_UPLOAD: u64 = 64 << 10;
 /// The objects in progress when each of them has many parts, which already
 /// keep the request limit busy.
 pub(super) const MULTIPART_OBJECTS: usize = 32;
@@ -50,9 +50,13 @@ const CONNECTION: f64 = 25e6;
 /// More lose packets, or wait for each other. Different services were fastest with about
 /// this many, though their own numbers were far apart.
 fn in_flight(route: &Route, size: u64, answer: Duration) -> usize {
-    // An upload waits about twice as long, and a download half as long, as its connection
-    // is mostly there already. And both take what that needs to move the file.
-    let answers = if *route == Route::Upload { 2.0 } else { 0.5 };
+    // An upload waits about as long if it is small, and up to twice as long from a megabyte
+    // on. A download waits half as long, as its connection is mostly there already. And both
+    // take what that needs to move the file.
+    let answers = match route {
+        Route::Upload => 1.0 + (size as f64 / (1 << 20) as f64).min(1.0),
+        _ => 0.5,
+    };
     let size = size.max(1) as f64;
     let takes = answers * answer.as_secs_f64() + size / CONNECTION;
     (PATH * takes / size) as usize
