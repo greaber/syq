@@ -2199,18 +2199,29 @@ impl DownloadRoom {
     }
 
     pub fn capacity(self, largest: u64, args: &crate::cli::Args) -> usize {
-        if largest < 1 << 20 {
-            self.small
-                .map_or(DEFAULT_CEILING, |room| room.min(small_object_room(largest)))
-        } else if args.transfer.tuning_options.is_some_and(|options| {
-            options.s3_requests.is_some() || options.s3_object_workers.is_some()
-        }) {
-            // Either fixed count can deliberately make use of descriptors
-            // we would reserve when both counts are automatic.
-            DEFAULT_CEILING
-        } else {
-            self.streamed
+        match self.small {
+            Some(room) if largest < 1 << 20 => room.min(small_object_room(largest)),
+            _ => self.streamed(args),
         }
+    }
+
+    /// The most requests for objects that are larger, or only some of which are
+    /// small.
+    pub fn streamed(self, args: &crate::cli::Args) -> usize {
+        usual_ceiling(self.streamed, args)
+    }
+}
+
+/// The most requests in flight where there is `room` for so many.
+pub(super) fn usual_ceiling(room: usize, args: &crate::cli::Args) -> usize {
+    let fixed = args.transfer.tuning_options.is_some_and(|options| {
+        options.s3_requests.is_some() || options.s3_object_workers.is_some()
+    });
+    // Either fixed count can deliberately make use of descriptors
+    // we would reserve when both counts are automatic.
+    match fixed {
+        true => DEFAULT_CEILING,
+        false => room.min(DEFAULT_CEILING),
     }
 }
 

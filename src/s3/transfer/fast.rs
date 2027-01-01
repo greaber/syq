@@ -555,12 +555,13 @@ impl Engine {
         // For small objects allow payloads within 256 MiB and four
         // descriptors per object. Only small uploads require that much
         // room to proceed at all.
+        let room = tuning::DownloadRoom::current();
         let small_capacity = |largest| {
             let capacity = tuning::small_object_capacity_reserving(largest, reserve);
             if small_upload {
                 capacity
             } else {
-                Ok(capacity.unwrap_or(256))
+                Ok(capacity.unwrap_or_else(|_| room.streamed(&self.args)))
             }
         };
         let neighbors = if copying {
@@ -572,8 +573,11 @@ impl Engine {
         };
         let capacity = if let Some(room) = neighbors {
             room
-        } else if !single_request || route.is_server_copy() {
-            256
+        } else if route.is_server_copy() {
+            // These requests need no files, only a connection.
+            tuning::usual_ceiling(tuning::connection_room(0, 1), &self.args)
+        } else if !single_request {
+            room.streamed(&self.args)
         } else if *route == Route::Upload {
             // Keep the measured Tigris ceiling for files of 1 to 16 MiB. The
             // upload buffer budget bounds memory separately.
@@ -584,11 +588,11 @@ impl Engine {
             };
             small_capacity(largest.min(buffer_size))?
         } else if *route == Route::Download && copying && !self.args.dry_run {
-            tuning::DownloadRoom::current().capacity(largest, &self.args)
+            room.capacity(largest, &self.args)
         } else if largest < 1024 * 1024 {
             small_capacity(largest)?
         } else {
-            256
+            room.streamed(&self.args)
         };
         if let Some(requested) = fixed_workers.filter(|&n| small_upload && n > capacity) {
             // If the whole batch fits (one byte for an empty file), only
@@ -856,11 +860,7 @@ impl Engine {
         let single = self.single_requests(mix.largest);
         let neighbors = self.small_neighbors(mix, || room.small);
         self.tuning.ahead().wait_for_pool(neighbors.is_some());
-        let capacity = match neighbors {
-            Some(room) => room,
-            None if single => room.capacity(mix.largest, &self.args),
-            _ => 256,
-        };
+        let capacity = neighbors.unwrap_or_else(|| room.capacity(mix.largest, &self.args));
         let objects = if single || neighbors.is_some() {
             capacity
         } else {

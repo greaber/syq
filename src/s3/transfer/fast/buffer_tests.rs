@@ -638,12 +638,12 @@ fn streamed_downloads_leave_room_for_files_as_requests_grow() {
         assert_eq!(requests.objects(), Some(limit));
     }
 
-    // Neither a comparison nor a preview opens destination files.
+    // A comparison and a preview can read all the files that are there.
     let sizes = || std::iter::repeat_n(1 << 20, 72);
     let comparison = engine.comparison_workers(sizes()).unwrap();
-    assert_eq!(comparison.objects, 256);
+    assert_eq!(comparison.objects, limit);
     let preview = planning_engine(&["--dry-run"]);
-    assert_eq!(preview.object_workers(sizes()).unwrap().objects, 256);
+    assert_eq!(preview.object_workers(sizes()).unwrap().objects, limit);
 
     for (setting, objects, slots) in [("s3-requests=48", 256, 48), ("s3-objects=48", 48, 256)] {
         let fixed = planning_engine(&["--performance-tuning", setting]);
@@ -658,9 +658,64 @@ fn streamed_downloads_leave_room_for_files_as_requests_grow() {
     }
 }
 
+/// A few objects in parts beside many small ones, and copies inside a service,
+/// keep to the open files as well. Where there are enough, nothing changes.
+#[test]
+fn every_copy_keeps_to_the_open_files() {
+    if !in_own_process("every_copy_keeps_to_the_open_files") {
+        return;
+    }
+    let mut limits = crate::fsops::nofile_limits().unwrap();
+    let ceiling = |route: &Route, extra: &[&str], allowed: u64| {
+        let mut engine = planning_engine(extra);
+        engine.options.route = route.clone();
+        let small = |count| std::iter::repeat_n(1024u64, count);
+        engine.object_workers(small(1000).chain([6 << 30])).unwrap();
+        let requests = &engine.tuning.requests;
+        let planned = requests.capacity();
+        if *route == Route::Download {
+            // The object in parts is discovered later.
+            engine.object_workers(small(1000)).unwrap();
+            let mut mix = Mix::default();
+            small(1000)
+                .chain([6 << 30])
+                .for_each(|size| engine.count(&mut mix, size));
+            engine.go_on_with(&mix, tuning::DownloadRoom::current(), false);
+            assert_eq!(requests.capacity(), planned, "{allowed}");
+        }
+        let open = crate::fsops::current_open_descriptor_count(allowed).unwrap();
+        (planned, allowed as usize - open)
+    };
+    let source_bucket = || "source".into();
+    let inside = Route::ServerCopy {
+        source_bucket: source_bucket(),
+    };
+    let between = Route::Relay {
+        source_bucket: source_bucket(),
+    };
+    for allowed in [64, 112, 208, 512, 1024] {
+        limits.rlim_cur = allowed;
+        crate::fsops::set_nofile_limits(&limits).unwrap();
+        for route in [Route::Upload, Route::Download, between.clone()] {
+            let (requests, free) = ceiling(&route, &[], allowed);
+            assert_eq!(requests, (free / 3).min(256), "{route:?} {allowed}");
+        }
+        // These need no files.
+        let (requests, free) = ceiling(&inside, &[], allowed);
+        assert_eq!(requests, (free / 2).min(256), "{allowed}");
+        // A count that the user chose keeps its meaning.
+        for (fixed, requests) in [("s3-requests=100", 100), ("s3-objects=100", 256)] {
+            let fixed = ["--performance-tuning", fixed];
+            for route in [&Route::Download, &between, &inside] {
+                assert_eq!(ceiling(route, &fixed, allowed).0, requests, "{route:?}");
+            }
+        }
+    }
+}
+
 /// Where the open-file limit leaves no room beyond the descriptors kept for
-/// sockets and opens, only small uploads fail. Small downloads keep the usual
-/// ceiling.
+/// sockets and opens, only small uploads fail. Small downloads get as much as
+/// larger ones.
 #[test]
 fn a_low_open_file_limit_fails_only_small_uploads() {
     if !in_own_process("a_low_open_file_limit_fails_only_small_uploads") {
@@ -676,10 +731,12 @@ fn a_low_open_file_limit_fails_only_small_uploads() {
     let small = || std::iter::repeat_n(1024u64, 100);
     // Downloads of small objects, few or many, a count the user fixed,
     for count in [2, 100] {
-        let workers = planning_engine(&[])
+        let engine = planning_engine(&[]);
+        let open = crate::fsops::current_open_descriptor_count(64).unwrap();
+        let workers = engine
             .object_workers(std::iter::repeat_n(1024u64, count))
             .unwrap();
-        assert_eq!(workers.objects, 256);
+        assert_eq!(workers.objects, (64 - open) / 3);
     }
     let fixed = planning_engine(&["--performance-tuning", "s3-objects=1"]);
     assert_eq!(fixed.object_workers(small()).unwrap().objects, 1);
