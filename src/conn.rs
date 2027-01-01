@@ -3401,7 +3401,7 @@ impl PendingTcpSetup {
             if is_late && !self.memory.may_port_answer() {
                 self.memory.port_was_late();
             }
-            return is_late.then_some(false);
+            return None;
         }
         let Ok(Ok(routes)) = self.probe.join() else {
             return Some(false);
@@ -3738,11 +3738,15 @@ impl RemoteSpec {
         tcp.as_ref()?.udp.as_ref()?.is_line_thin()
     }
 
-    /// Whether data went over UDP to the end, if the copy got as far as to choose a way for it.
-    pub(crate) fn stayed_with_udp(&self) -> Option<bool> {
+    /// Whether UDP got through from far away, if the copy found out while it chose a way for its
+    /// data and sent it.
+    pub(crate) fn got_through_over_udp(&self) -> Option<bool> {
         let tcp = self.tcp.lock().unwrap();
-        tcp.as_ref()
-            .map(|tcp| transport_of(Some(tcp)) == DataTransport::Udp)
+        let tcp = tcp.as_ref()?;
+        match &tcp.udp {
+            Some(udp) if !tcp.failed => udp.got_through(),
+            _ => Some(false),
+        }
     }
 
     /// What became of trying UDP, if it was.

@@ -673,6 +673,15 @@ fn a_far_server_sends_more_over_udp_from_the_second_copy_on() {
         write(&t.path("small/file"), &prng(80_000, 2));
         write(&t.path("text/file"), &b"These are words. ".repeat(9000));
         for (n, (src, options, sent)) in several.iter().enumerate() {
+            // Elsewhere, a firewall lets in only SSH.
+            let here = src.strip_suffix(" elsewhere");
+            let (src, is_here) = (here.unwrap_or(src), here.is_none());
+            let (client, port) = match is_here {
+                true => ("127.0.0.1", "SYQ_TEST_UDP"),
+                false => ("127.0.0.2", "SYQ_TEST_TCP_BLOCKED"),
+            };
+            let udp = if is_here { udp } else { "SYQ_TEST_UDP_BLOCKED" };
+            let client = format!("{client} 50000 127.0.0.1 22");
             let (from, to) = (
                 format!("127.0.0.1:{}/", t.s(src)),
                 format!("{}/", t.s(&n.to_string())),
@@ -688,6 +697,9 @@ fn a_far_server_sends_more_over_udp_from_the_second_copy_on() {
             let env = [
                 ("SYQ_TEST_UDP", "1"),
                 (udp, "1"),
+                // The server is known from one copy to the next.
+                ("FAKE_SSH_CONNECTION", &client),
+                (port, "1"),
                 ("SYQ_TEST_TCP_LOOPBACK_ONLY", "1"),
                 ("SYQ_TEST_NO_INTERFACE_ADDRESSES", "1"),
                 ("SYQ_TEST_SSH_SETUP_MS", round_trip),
@@ -704,11 +716,21 @@ fn a_far_server_sends_more_over_udp_from_the_second_copy_on() {
             // What came needs no worker.
             let alone = "connections: none (small files sent on the control connection)";
             let is_alone = String::from_utf8_lossy(&out.stdout).contains(alone);
-            assert_eq!(is_alone, *sent == 1, "{case}");
+            assert_eq!(is_alone, *sent == 1 || !is_here, "{case}");
         }
     };
     let no_udp = &["--syq-no-udp"][..];
     std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let several = [
+                ("large", &[][..], 1),
+                ("large", &[], 0),
+                // The first one there finds out.
+                ("large elsewhere", &[], 0),
+                ("large elsewhere", &[], 1),
+            ];
+            copies(("90", "0", "SYQ_TEST_UDP"), &several);
+        });
         scope.spawn(|| {
             let several = [
                 ("large", &[][..], 1),
@@ -718,6 +740,8 @@ fn a_far_server_sends_more_over_udp_from_the_second_copy_on() {
                 ("text", &["--no-compress"], 0),
                 // That tells nothing about UDP, and has no use for what is known of it.
                 ("large", no_udp, 1),
+                ("large", &[], 0),
+                ("small", &[], 1),
                 ("large", &[], 0),
             ];
             copies(("90", "0", "SYQ_TEST_UDP"), &several);

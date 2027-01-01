@@ -6122,6 +6122,8 @@ fn run_transfer(
         sched.limit_jobs(estimate.job_limit(false, local_room));
     }
     let connections = std::cell::Cell::new(args.transfer.connections);
+    // No data port of the server could be reached.
+    let has_no_route = std::cell::Cell::new(false);
     let finish_transport_setup = || -> Result<_> {
         let _setup = progress.clock.setup.begin();
         start_history();
@@ -6131,6 +6133,7 @@ fn run_transfer(
                 progress.clock.setup.record(span);
             }
             if let Err(error) = result {
+                has_no_route.set(has_no_route.get() || !spec.local_process);
                 handle_tcp_setup_error(
                     &args,
                     &spec,
@@ -6506,18 +6509,17 @@ fn run_transfer(
         let limits = limits.within(rates.min().unwrap_or(u64::MAX));
         limits.besides(&opts.done_ahead)
     };
-    // More than that can have come with the listing, which then needs no connection.
-    let listed = std::cell::Cell::new(false);
-    let with_listed = |mut limits: ControlLimits, is_listed: bool| {
-        if opts.sooner_over_udp && is_listed {
-            limits.bytes = limits.bytes.max(login_download(&opts, false));
+    // What came with the listing needs no connection. A worker takes it from there.
+    let listed = std::cell::Cell::new(0);
+    let control_limits_on = |route| {
+        let mut limits = control_limits_on(route);
+        if opts.sooner_over_udp {
+            let contents = opts.listed_contents.lock().unwrap();
+            let bytes = contents.values().map(|block| block.data.len() as u64);
+            listed.set(bytes.sum::<u64>().max(listed.get()));
+            limits.bytes += listed.get();
         }
         limits
-    };
-    let control_limits_on = |route| {
-        let is_empty = || opts.listed_contents.lock().unwrap().is_empty();
-        listed.set(listed.get() || opts.sooner_over_udp && !is_empty());
-        with_listed(control_limits_on(route), listed.get())
     };
     let control_limits = || control_limits_on(likely_route());
     let refined_start = || transport_setup.get().and_then(|(_, refine)| refine);
@@ -6527,7 +6529,10 @@ fn run_transfer(
     // little: connecting takes longer than the rest of most small plans.
     let hold_early_connections = || {
         // What comes is known once it is planned.
-        let limits = with_listed(control_limits(), true);
+        let mut limits = control_limits();
+        if opts.sooner_over_udp {
+            limits.bytes = limits.bytes.max(login_download(&opts, false));
+        }
         let (files, bytes) = sched.jobs.lock().unwrap().planned_size();
         if let (true, Some(files), Some(bytes)) = (
             may_copy_on_control,
@@ -7719,9 +7724,12 @@ fn run_transfer(
     let latest_change = st.latest_change.found();
     drop(st);
     // Whether UDP got through, if this copy found out.
-    let mut over_udp = None;
-    for (_, pending) in pending_tcp_setups.take() {
-        over_udp = over_udp.or(pending.remember());
+    let mut over_udp = has_no_route.get().then_some(false);
+    for (spec, pending) in pending_tcp_setups.take() {
+        let gets_through = pending.remember();
+        if !spec.local_process {
+            over_udp = over_udp.or(gets_through);
+        }
     }
     for endpoint in [&src_ep, &dst_ep] {
         if let Some(spec) = real_remote_spec(endpoint) {
@@ -7731,14 +7739,14 @@ fn run_transfer(
     // For the next download from there (`login_download`).
     let specs = [&src_ep, &dst_ep].into_iter().filter_map(real_remote_spec);
     if let (Some(time), [spec]) = (round_trip, &specs.collect::<Vec<_>>()[..]) {
-        let gets_through = spec.stayed_with_udp().or(over_udp);
+        let gets_through = spec.got_through_over_udp().or(over_udp);
         // What the user ruled out tells nothing, nor does a copy that ended early.
-        let tells = asks_for_udp(&args, spec) && !is_paced && !aborted;
+        let tells = use_tcp && asks_for_udp(&args, spec) && !is_paced && !aborted;
         if let Some(gets_through) = gets_through.filter(|_| tells) {
             let thin = spec.is_line_thin();
             spec.distance().note_udp(time, gets_through, thin);
         }
-        if opts.src_remote {
+        if opts.src_remote && !aborted && !opts.dry_run {
             spec.distance().note_download();
         }
     }

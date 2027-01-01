@@ -444,17 +444,29 @@ impl Memory {
     /// then. TCP usually begins anew after a pause, which on Linux has to be longer than a
     /// fifth of a second and a round trip.
     pub(super) fn was_just_used(&self) -> bool {
-        let used = self.place.as_ref().map(|place| place.path().metadata());
+        let used = self.place.as_ref();
+        let used = used.map(|place| place.path().symlink_metadata());
         let used = used.and_then(|file| file.ok()?.modified().ok()?.elapsed().ok());
         used.is_some_and(|ago| ago < Duration::from_millis(200))
     }
 
     /// Remember that, if anything is remembered of this server.
     pub(super) fn note_use(&self) {
-        if let Some(place) = &self.place {
-            // There is nothing to write.
-            let file = File::open(place.path());
-            let _ = file.and_then(|file| file.set_modified(SystemTime::now()));
+        let Some(place) = &self.place else { return };
+        let directory = place.directory.open(false).ok().flatten();
+        let name = std::ffi::CString::new(place.name.as_bytes());
+        if let (Some(directory), Ok(name)) = (directory, name) {
+            use std::os::fd::AsRawFd;
+            let nofollow = libc::AT_SYMLINK_NOFOLLOW;
+            // SAFETY: both outlive the call, and no times mean now. It fails if there is none.
+            unsafe {
+                libc::utimensat(
+                    directory.as_raw_fd(),
+                    name.as_ptr(),
+                    std::ptr::null(),
+                    nofollow,
+                )
+            };
         }
     }
 
@@ -1065,6 +1077,15 @@ mod tests {
         }));
         std::thread::sleep(Duration::from_millis(210));
         assert!(!look_up().was_just_used() && look_up().is_sooner_over_udp());
+        // Something else there is neither waited for nor followed.
+        let path = look_up().place.unwrap().path();
+        std::fs::remove_file(&path).unwrap();
+        let other = cache.path().join("other");
+        std::fs::write(&other, "").unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        let before = other.metadata().unwrap().modified().unwrap();
+        look_up().note_use();
+        assert_eq!(other.metadata().unwrap().modified().unwrap(), before);
     }
 
     #[test]

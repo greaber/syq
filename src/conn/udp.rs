@@ -669,6 +669,26 @@ impl UdpRoute {
         Some(false)
     }
 
+    /// Whether UDP got through from far away, if a copy that got as far as to choose a way
+    /// for its data found out.
+    pub(super) fn got_through(&self) -> Option<bool> {
+        self.choose(Instant::now(), false);
+        if self.comparison.is_udp_ruled_out() {
+            return Some(false);
+        }
+        match &*self.choice.lock().unwrap() {
+            Choice::Udp(_, _, Some(client)) => client.is_answered().then_some(true),
+            // No worker has needed it.
+            Choice::Udp(route, _, None) => match &self.untested {
+                Some(untested) => untested.answer(route).map(|_| true),
+                None => Some(true),
+            },
+            Choice::Reverse(_) => Some(true),
+            Choice::Open(_) => None,
+            Choice::Near(_) | Choice::Slow | Choice::Tcp => Some(false),
+        }
+    }
+
     /// What the probes found so far.
     pub(crate) fn describe(&self) -> String {
         self.choose(Instant::now(), false);
