@@ -311,20 +311,25 @@ fn taken_and_read(t: &Tmp) -> [usize; 2] {
 }
 
 #[cfg(all(debug_assertions, target_os = "linux"))]
-#[test]
-fn the_receiver_checks_its_copies_of_small_mapped_files_before_publication() {
+fn batches_checked_files(t: &Tmp) -> bool {
     use syq_rooted::fs_traits::{file_system_key, file_system_traits};
 
-    let t = Tmp::new();
     let dir = fs::File::open(&t.0).unwrap();
     let mount = syq_rooted::fs_caps::file_system_of(&dir).unwrap();
     let key = file_system_key(&dir, dir.metadata().unwrap().dev());
-    let local = !file_system_traits(&dir, key).synchronous
+    !file_system_traits(&dir, key).synchronous
         && mount.fsid().iter().any(|b| *b != 0)
         && matches!(
             mount.facts().kind,
             "ext" | "xfs" | "btrfs" | "tmpfs" | "zfs"
-        );
+        )
+}
+
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn the_receiver_checks_its_copies_of_small_mapped_files_before_publication() {
+    let t = Tmp::new();
+    let local = batches_checked_files(&t);
     let mut mapping = String::new();
     for (name, data) in [("good", b"abc"), ("bad", b"xyz")] {
         write(&t.path(&format!("src/{name}")), data);
@@ -429,6 +434,11 @@ fn a_checked_small_copy_rechecks_its_source_name_before_publication() {
         (b"xyz", b"abc", 0o600, true),
     ] {
         let t = Tmp::new();
+        if same_time && !batches_checked_files(&t) {
+            // Only a refused checked clone has stronger evidence of a
+            // change than the matching size and time of the replacement.
+            continue;
+        }
         let file = t.path("src/file");
         write(&file, before);
         fs::set_permissions(&file, fs::Permissions::from_mode(0o664)).unwrap();
@@ -472,11 +482,10 @@ fn a_checked_small_copy_rechecks_its_source_name_before_publication() {
         let out = copy.wait_with_output().unwrap();
         assert_eq!(modes, [0]);
         let dst = t.path("out/file");
-        // On filesystems that take the per-file path from the start,
-        // matching size and time leave the original bad bytes to fail
-        // verification. A clone's refusal has stronger identity evidence.
-        let retried = !same_time || taken_and_read(&t)[0] > 0;
-        if after == b"abc" && retried {
+        if same_time {
+            assert!(taken_and_read(&t)[0] > 0);
+        }
+        if after == b"abc" {
             assert!(out.status.success(), "{out:?}");
             assert_eq!(read(&dst), b"abc");
             assert_eq!(fs::metadata(dst).unwrap().mode() & 0o777, replacement_mode);

@@ -822,6 +822,12 @@ fn has_batch_replacement(jobs: &crate::sched::Jobs, from: usize) -> bool {
     })
 }
 
+/// Which small files the receiver can take directly from their source.
+enum SmallFileClones {
+    All,
+    Checked,
+}
+
 pub struct Opts {
     /// Worker paths are relative to the selected source base. Keep that
     /// context for verbose output without changing the registered paths.
@@ -974,7 +980,7 @@ pub struct Opts {
     /// settled, removed once it finishes.
     pub source_removals: Option<source_removal::SourceRemovals>,
     /// Small files are cloned as well (`Worker::clones_small`).
-    pub clones_small_files: AtomicBool,
+    clones_small_files: std::sync::OnceLock<SmallFileClones>,
     /// The devices of sources that cannot be cloned (`NotCloned::ItsDevice`).
     pub unclonable_devices: Mutex<std::collections::HashSet<u64>>,
     /// This copy belongs to a `syq mv`, which then removes what it copied.
@@ -5655,7 +5661,7 @@ fn run_transfer(
         Err(_) => clones_small,
     };
     if clones_small {
-        opts.clones_small_files.store(true, Relaxed);
+        let _ = opts.clones_small_files.set(SmallFileClones::All);
     }
     let local_digests = !opts.mapping_expected_hashes.is_empty()
         && initial_destination_filesystem
@@ -5668,6 +5674,19 @@ fn run_transfer(
         });
     if opts.same_host && (opts.moving || local_digests) {
         let sources = source_roots.get().into_iter().flatten();
+        // A ZFS source can report too few blocks until a transaction
+        // commits. If the kernel cannot copy it we need the individual
+        // path to deal with possible holes. On different filesystems
+        // avoid staging such files twice in the first place.
+        if local_digests
+            && sources.clone().all(|root| {
+                root.filesystem.as_ref().is_some_and(|fs| {
+                    fs.kind != "zfs" || opts.numbered_destination.get() == Some(&fs.device)
+                })
+            })
+        {
+            let _ = opts.clones_small_files.set(SmallFileClones::Checked);
+        }
         let filesystems = sources
             .filter_map(|root| root.filesystem.as_ref())
             .chain(destination_filesystem.as_ref());

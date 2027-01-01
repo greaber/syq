@@ -2528,11 +2528,7 @@ impl FsOps {
             };
             for (index, stage) in stages {
                 let _step = under_way.step();
-                match stage.publish(
-                    puts[index].condition,
-                    self.publication_permissions(),
-                    siblings.as_ref(),
-                ) {
+                match self.publish_rechecked_stage(&puts[index], &stage, siblings.as_ref()) {
                     Ok(staged) => published.push((index, stage, staged)),
                     Err(error) => results[index] = Err(wire_error(&error)),
                 }
@@ -2886,6 +2882,12 @@ impl FsOps {
                     target.whole(&stage.file, size)?;
                 }
                 cloned = Ok(());
+            } else if metadata.blocks().saturating_mul(512) < size
+                && crate::sparse::reliable_extent_map(&source, &metadata)
+            {
+                // When the kernel refuses, the individual transfer can
+                // still find holes on the range path (notably from ZFS).
+                return Err(NotCloned::ThisFile.into());
             }
         }
         let Err(refusal) = cloned else {
@@ -2950,7 +2952,6 @@ impl FsOps {
                 // next name must resolve from the registered root.
                 parent = None;
                 stage.verify(expected, put.size())?;
-                self.prepare_small_stage(put, stage)?;
             }
             Ok(())
         };
@@ -3003,7 +3004,23 @@ impl FsOps {
         for rechecked in self.recheck_clones(std::iter::once((put, stage)))? {
             rechecked.inspect_err(|_| stream::discard_stage(stage))?;
         }
-        stage.publish(put.condition, self.publication_permissions(), None)
+        self.publish_rechecked_stage(put, stage, None)
+    }
+
+    fn publish_rechecked_stage(
+        &self,
+        put: &SmallPut,
+        stage: &SmallStage,
+        siblings: Option<&crate::rooted::SiblingDirectory<'_>>,
+    ) -> Result<PublishedStage> {
+        // Keep the checked clone private through sibling readbacks and
+        // the wait for the directory. Give it its final permissions only
+        // when we are ready to rename it.
+        if put.clone_of.is_some() && put.expected_hash.is_some() {
+            self.prepare_small_stage(put, stage)
+                .inspect_err(|_| stream::discard_stage(stage))?;
+        }
+        stage.publish(put.condition, self.publication_permissions(), siblings)
     }
 
     fn publication_permissions(&self) -> (Option<&owned::OwnedObjects>, bool, bool) {
@@ -3313,6 +3330,8 @@ mod tests {
             fs::write(&path, b"old").unwrap();
             let meta = fs::metadata(path).unwrap();
             let mut item = put(name, b"");
+            item.meta.mode = 0o666;
+            item.flags = flags::MODE;
             let algo = HashAlgorithm::Sha256;
             item.expected_hash = Some(ExpectedHashes::Single(Digest::from_hash(
                 algo,
@@ -3332,6 +3351,9 @@ mod tests {
         // checked. The original directory is still openable under "old".
         let stages = files.iter().enumerate().map(|(i, (item, stage))| {
             if i == 1 {
+                // Verification of one sibling must not give other
+                // writers access while the next file is being checked.
+                assert_eq!(files[0].1.file.metadata().unwrap().mode() & 0o077, 0);
                 fs::rename(&parent, dir.join("old")).unwrap();
                 fs::create_dir(&parent).unwrap();
                 fs::write(parent.join("b"), b"new").unwrap();
@@ -3341,6 +3363,10 @@ mod tests {
         let rechecked = ops.recheck_clones(stages).unwrap();
         assert!(rechecked[0].is_ok());
         assert!(rechecked[1].as_ref().unwrap_err().is::<NotCloned>());
+        let [(first, stage), _] = files;
+        let published = ops.publish_rechecked_stage(&first, &stage, None).unwrap();
+        ops.finish_small_stage(&first, stage, published).unwrap();
+        assert_eq!(fs::metadata(dir.join("a")).unwrap().mode() & 0o777, 0o666);
     }
 
     /// Only files that may not replace anything are remembered. A clone brings no

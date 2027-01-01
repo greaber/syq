@@ -1358,6 +1358,7 @@ impl Worker {
             return existing.is_none()
                 && !self.opts.sparse
                 && !job.not_cloned
+                && self.opts.clones_small_files.get().is_some()
                 && self.opts.local_devices.get().is_some_and(|devices| {
                     devices.contains(&job.entry.dev)
                         && self
@@ -1897,11 +1898,16 @@ impl Worker {
     /// cloned by `CopyLocal`.
     fn clones_small(&self, jobs: &[WorkerJob]) -> Vec<bool> {
         // A clone keeps zeros that are allocated.
-        let all = self.opts.clones_small_files.load(Relaxed);
-        let checked = self.opts.same_host && !self.opts.mapping_expected_hashes.is_empty();
-        if !(all || checked) || self.opts.sparse {
+        let Some(which) = self
+            .opts
+            .clones_small_files
+            .get()
+            .filter(|_| !self.opts.sparse)
+        else {
             return vec![false; jobs.len()];
-        }
+        };
+        let all = matches!(which, SmallFileClones::All);
+        let checked = self.opts.same_host && !self.opts.mapping_expected_hashes.is_empty();
         let policy = self.opts.copy_policy(self.bwlimit.is_some());
         let unclonable = self.opts.unclonable_devices.lock().unwrap();
         let clones = |job: &WorkerJob| {
