@@ -1,10 +1,13 @@
-//! Google Cloud Storage's own form of a request that must create its object, or
-//! replace a certain version of it only.
+//! Google Cloud Storage's own form of a request, for one that must create its object or
+//! replace a certain version of it only, and for one with a header of Google's own.
 //!
 //! It accepts the condition that other services take for a new object (`If-None-Match:
 //! *`), but replaces one that is there all the same. It keeps its own condition,
-//! [`IF_GENERATION`]. A request with that can have no `x-amz-` header, so they are all
-//! translated, and the request is signed the way Google signs, with the same access key.
+//! [`IF_GENERATION`]. A request with that, or with any other `x-goog-` header that the
+//! user gives, can have no `x-amz-` header. So they are all translated, and the request is
+//! signed the way Google signs, with the same access key. Google answers as it does to
+//! requests for S3, but for the names of some more headers ([`Answers`]).
+//!
 //! Another machine that signs for a copy does that in a link, which covers all of these
 //! headers. Google refuses such a request if one is missing, other or not covered.
 //!
@@ -13,7 +16,7 @@
 use super::authorization::Unsigned;
 use super::client;
 use crate::delegation::hex;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use aws_credential_types::Credentials;
 use aws_lc_rs::hmac;
 use aws_runtime::auth::sigv4::SigV4AuthScheme;
@@ -25,13 +28,23 @@ use aws_smithy_runtime_api::{
     client::{
         auth::{AuthScheme, AuthSchemeEndpointConfig, AuthSchemeId, Sign},
         identity::{Identity, SharedIdentityResolver},
-        interceptors::{context::BeforeDeserializationInterceptorContextRef, Intercept},
+        interceptors::{
+            context::{
+                BeforeDeserializationInterceptorContextMut,
+                BeforeDeserializationInterceptorContextRef, BeforeTransmitInterceptorContextRef,
+            },
+            Intercept,
+        },
         orchestrator::HttpRequest,
         runtime_components::{GetIdentityResolver, RuntimeComponents},
     },
-    http::Headers,
+    http::{Headers, NonUtf8HeaderHandling},
 };
-use aws_smithy_types::{date_time::Format, DateTime};
+use aws_smithy_types::{
+    config_bag::{Storable, StoreReplace},
+    date_time::Format,
+    DateTime,
+};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -42,7 +55,12 @@ use std::{
 /// The version that an object must have, or 0 for one that must be new.
 pub(super) const IF_GENERATION: &str = "x-goog-if-generation-match";
 
-/// Signs as other services ask for, except for writes with a condition.
+/// Whether the name of a header is Google's own. It takes none of these beside those of S3.
+pub(super) fn is_own(name: &str) -> bool {
+    name.starts_with("x-goog-")
+}
+
+/// Signs as other services ask for, except for what needs Google's own form.
 #[derive(Debug, Default)]
 pub(super) struct Signing(SigV4AuthScheme);
 impl AuthScheme for Signing {
@@ -70,8 +88,9 @@ impl Sign for Signing {
         let signer = self.0.signer();
         signer.sign_http_request(request, identity, endpoint, components, config)?;
         let writes = matches!(request.method(), "PUT" | "POST");
-        let has = |name: &str| request.headers().contains_key(name);
-        if writes && (has("if-none-match") || has(IF_GENERATION)) {
+        let new = request.headers().contains_key("if-none-match");
+        let own = request.headers().iter().any(|(name, _)| is_own(name));
+        if writes && new || own {
             let credentials = identity.data::<Credentials>().context("no access key")?;
             translate(request, credentials)?;
         }
@@ -94,7 +113,7 @@ fn is_shared(name: &str) -> bool {
         )
 }
 
-/// What a header for S3 is in a request whose condition Google keeps.
+/// What a header for S3 is in Google's own form.
 fn translated(name: &str, value: &str) -> Vec<(String, String)> {
     let own = |name: &str, value: &str| (format!("x-goog-{name}"), value.to_owned());
     if name == "if-none-match" {
@@ -118,36 +137,122 @@ fn is_for_s3(name: &str) -> bool {
     name.starts_with("x-amz-") || name == "if-none-match"
 }
 
-/// Turn the headers of a request for S3 into those of one whose condition Google keeps.
-fn translate_headers(headers: &mut Headers) -> Result<()> {
-    let theirs = headers.iter().filter(|(name, _)| is_for_s3(name));
-    let theirs: Vec<(String, String)> = theirs.map(|(n, v)| (n.into(), v.into())).collect();
-    for (name, _) in &theirs {
-        headers.remove(name.as_str());
+/// The `headers` of a request for S3 in Google's own form. What the user has set with a
+/// header of Google's own goes before the same setting for S3.
+fn own_form<'a>(
+    headers: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Result<BTreeMap<String, String>> {
+    let (own, others): (Vec<_>, Vec<_>) = headers.partition(|(name, _)| is_own(name));
+    let own = own.into_iter().map(|(n, v)| (n.to_owned(), v.to_owned()));
+    let mut form: BTreeMap<String, String> = own.collect();
+    for (name, value) in others.into_iter().flat_map(|(n, v)| translated(n, v)) {
+        // Only one would be signed, perhaps not the one that was checked.
+        let decides = name == IF_GENERATION || name.starts_with("x-goog-copy-source");
+        anyhow::ensure!(
+            !decides || !form.contains_key(&name),
+            "two headers of a request mean {name}"
+        );
+        form.entry(name).or_insert(value);
     }
-    for (name, value) in theirs.iter().flat_map(|(n, v)| translated(n, v)) {
+    Ok(form)
+}
+
+/// Turn the headers of a request for S3 into those of Google's own form.
+fn translate_headers(headers: &mut Headers) -> Result<()> {
+    let form = own_form(headers.iter())?;
+    let theirs = headers.iter().filter(|(name, _)| is_for_s3(name));
+    let theirs: Vec<String> = theirs.map(|(name, _)| name.into()).collect();
+    for name in theirs {
+        headers.remove(name);
+    }
+    for (name, value) in form.into_iter().filter(|(name, _)| is_own(name)) {
         headers.try_insert(name, value)?;
     }
     Ok(())
 }
 
-/// Turn a signed `request` with a condition into one whose condition Google keeps.
+/// Refuse headers for S3 that the user has given and Google would not apply. It ignores
+/// some, and stores an object without the key that was to encrypt it. Beside one of
+/// Google's own, syq would leave out the others that it has no name for. Later `headers`
+/// take the place of earlier ones.
+pub(super) fn check_headers<'a>(headers: impl Iterator<Item = &'a super::Header>) -> Result<()> {
+    let headers = headers.map(|super::Header(name, value)| (name.as_str(), value.as_str()));
+    let headers: BTreeMap<_, _> = headers.collect();
+    let own = headers.keys().any(|name| is_own(name));
+    for (name, value) in headers {
+        let lost = name.strip_prefix("x-amz-").is_some_and(|name| match name {
+            // Google does this to all objects.
+            "server-side-encryption" => value != "AES256",
+            "tagging" | "website-redirect-location" | "object-lock-legal-hold" => true,
+            _ if name.starts_with("grant-") => true,
+            _ if name.starts_with("server-side-encryption-") => true,
+            _ => own && !is_shared(name),
+        });
+        anyhow::ensure!(
+            !lost,
+            "Google Cloud Storage would not apply the header {name}; use its own, which start with x-goog-"
+        );
+    }
+    Ok(())
+}
+
+/// Google would do what has a `query` without regard to the condition.
+fn check_condition(new: Option<&str>, generation: bool, writes_object: bool) -> Result<()> {
+    anyhow::ensure!(
+        writes_object || new.is_none() && !generation,
+        "Google Cloud Storage keeps no condition for this request"
+    );
+    anyhow::ensure!(
+        new.is_none_or(|tag| tag == "*"),
+        "Google Cloud Storage keeps no such condition"
+    );
+    Ok(())
+}
+
+/// The fields of a `query` as they have to be signed.
+fn canonical(query: &str) -> Result<String> {
+    let strict = |text: &str| -> Result<String> {
+        let text = percent_encoding::percent_decode_str(text).decode_utf8()?;
+        Ok(percent_encoding::utf8_percent_encode(&text, QUERY).to_string())
+    };
+    let fields = query.split('&').filter(|field| !field.is_empty());
+    let fields = fields.map(|field| {
+        let (name, value) = field.split_once('=').unwrap_or((field, ""));
+        Ok(format!("{}={}", strict(name)?, strict(value)?))
+    });
+    let mut fields = fields.collect::<Result<Vec<_>>>()?;
+    fields.sort_unstable();
+    Ok(fields.join("&"))
+}
+const QUERY: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
+/// Turn a signed `request` into Google's own form.
 fn translate(request: &mut HttpRequest, credentials: &Credentials) -> Result<()> {
     let (address, query) = request.uri().split_once('?').unwrap_or((request.uri(), ""));
-    // A name that the SDK gives the operation. Any other query is of a request that
-    // Google would do without regard to the condition.
-    let writes_object = query.is_empty() || query.starts_with("x-id=") && !query.contains('&');
-    let condition = request.headers().get("if-none-match");
-    if request.method() != "PUT" || !writes_object || condition.is_some_and(|tag| tag != "*") {
-        bail!("Google Cloud Storage keeps no condition for this request");
-    }
-    let address = address.to_owned();
+    // Without a name that the SDK gives the operation.
+    let fields = query.split('&').filter(|field| !field.starts_with("x-id="));
+    let (address, query) = (address.to_owned(), fields.collect::<Vec<_>>().join("&"));
+    let method = request.method().to_owned();
+    let headers = request.headers();
+    check_condition(
+        headers.get("if-none-match"),
+        headers.contains_key(IF_GENERATION),
+        method == "PUT" && query.is_empty(),
+    )?;
     let (scheme, rest) = address.split_once("://").context("no scheme")?;
     let (host, _) = rest.split_once('/').context("no path")?;
     let path = &rest[host.len()..];
     let default = if scheme == "https" { ":443" } else { ":80" };
     let host = host.strip_suffix(default).unwrap_or(host);
-    request.set_uri(address.as_str())?;
+    request.set_uri(match query.as_str() {
+        "" => address.clone(),
+        query => format!("{address}?{query}"),
+    })?;
+    let query = canonical(&query)?;
 
     let headers = request.headers_mut();
     let signed = headers.remove("authorization").context("not signed")?;
@@ -165,14 +270,15 @@ fn translate(request: &mut HttpRequest, credentials: &Credentials) -> Result<()>
         .filter(|(name, _)| !matches!(*name, "user-agent" | "transfer-encoding"));
     let mut covered: BTreeMap<&str, &str> = covered.collect();
     covered.insert("host", host);
-    let authorization = sign(path, &covered, &time, region, credentials)?;
+    let target = (method.as_str(), path, query.as_str());
+    let authorization = sign(target, &covered, &time, region, credentials)?;
     headers.try_insert("authorization", authorization)?;
     Ok(())
 }
 
-/// The `authorization` of a PUT with these `headers`.
+/// The `authorization` of a request with this method, path and query, and these `headers`.
 fn sign(
-    path: &str,
+    target: (&str, &str, &str),
     headers: &BTreeMap<&str, &str>,
     time: &str,
     region: &str,
@@ -181,30 +287,31 @@ fn sign(
     let contents = headers.get("x-goog-content-sha256");
     let contents = contents.context("no word about the contents")?;
     let scope = scope(time, region)?;
-    let signature = signature((path, ""), headers, contents, time, &scope, credentials)?;
+    let signature = signature(target, headers, contents, time, &scope, credentials)?;
     let (id, names) = (credentials.access_key_id(), names(headers));
     Ok(format!(
         "{ALGORITHM} Credential={id}/{scope}, SignedHeaders={names}, Signature={signature}"
     ))
 }
 
-/// Whether Google keeps the condition of a `request` only in its own form.
-pub(super) fn has_condition(request: &Unsigned) -> bool {
-    let has = |name| request.headers.contains_key(name);
-    request.method == "PUT"
-        && request.query.is_empty()
-        && (has("if-none-match") || has(IF_GENERATION))
+/// Whether a `request` has to have Google's own form.
+pub(super) fn needs_own_form(request: &Unsigned) -> bool {
+    let new = request.headers.contains_key("if-none-match");
+    let creates = request.method == "PUT" && request.query.is_empty();
+    creates && new || request.headers.keys().any(|name| is_own(name))
 }
 
-/// Make a `request` that [has a condition](has_condition) fit the [`link`] to send it to.
+/// Make a `request` that [needs Google's own form](needs_own_form) fit the [`link`] to send
+/// it to.
 pub(super) fn send_to_link(request: &mut HttpRequest) -> Result<()> {
     // The link says that it does not cover the contents.
     request.headers_mut().remove("x-amz-content-sha256");
     translate_headers(request.headers_mut())
 }
 
-/// The `address` of a `request` that [has a condition](has_condition), signed with its
-/// headers. It lasts for a number of seconds from `now`.
+/// The `address` of a `request` that [needs Google's own form](needs_own_form), signed with
+/// its headers and its query, which takes the place of that in `address`. It lasts for a
+/// number of seconds from `now`.
 pub(super) fn link(
     address: &str,
     request: &Unsigned,
@@ -212,25 +319,20 @@ pub(super) fn link(
     region: &str,
     credentials: &Credentials,
 ) -> Result<String> {
-    let new = request.headers.get("if-none-match");
-    anyhow::ensure!(
-        new.is_none_or(|tag| tag == "*"),
-        "Google Cloud Storage keeps no condition for this request"
-    );
+    check_condition(
+        request.headers.get("if-none-match").map(String::as_str),
+        request.headers.contains_key(IF_GENERATION),
+        request.method == "PUT" && request.query.is_empty(),
+    )?;
+    let address = address.split('?').next().unwrap_or_default();
     let url = url::Url::parse(address)?;
     let host = &url[url::Position::BeforeHost..url::Position::AfterPort];
     // Only this is as it will be sent: the parser would resolve dots in a key.
     let after = address.split_once("://").context("no scheme")?.1;
     let path = &after[after.find('/').context("no path")?..];
 
-    let mut headers = BTreeMap::new();
-    for (name, value) in request.headers.iter().flat_map(|(n, v)| translated(n, v)) {
-        // Only one of them would be signed, perhaps not the one that was checked.
-        anyhow::ensure!(
-            headers.insert(name.clone(), value).is_none(),
-            "two headers of a request mean {name}"
-        );
-    }
+    let headers = request.headers.iter();
+    let headers = own_form(headers.map(|(n, v)| (n.as_str(), v.as_str())))?;
     let covered = headers.iter().map(|(n, v)| (n.as_str(), v.as_str()));
     let mut covered: BTreeMap<&str, &str> = covered.collect();
     covered.insert("host", host);
@@ -239,17 +341,25 @@ pub(super) fn link(
     let time = time.fmt(Format::DateTime)?.replace(['-', ':'], "");
     let scope = scope(&time, region)?;
     let id = credentials.access_key_id();
-    // In the order of their names, as they have to be signed.
-    let query = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("X-Goog-Algorithm", ALGORITHM)
-        .append_pair("X-Goog-Credential", &format!("{id}/{scope}"))
-        .append_pair("X-Goog-Date", &time)
-        .append_pair("X-Goog-Expires", &lasts.to_string())
-        .append_pair("X-Goog-SignedHeaders", &names(&covered))
-        .finish();
+    let (credential, lasts, names) = (format!("{id}/{scope}"), lasts.to_string(), names(&covered));
+    let fields = [
+        ("X-Goog-Algorithm", ALGORITHM),
+        ("X-Goog-Credential", &credential),
+        ("X-Goog-Date", &time),
+        ("X-Goog-Expires", &lasts),
+        ("X-Goog-SignedHeaders", &names),
+    ];
+    let asked = request.query.iter().map(|(n, v)| (n.as_str(), v.as_str()));
+    let fields = fields.into_iter().chain(asked).map(|(name, value)| {
+        let strict = |text| percent_encoding::utf8_percent_encode(text, QUERY);
+        format!("{}={}", strict(name), strict(value))
+    });
+    let mut fields: Vec<_> = fields.collect();
+    fields.sort_unstable();
+    let query = fields.join("&");
     let contents = "UNSIGNED-PAYLOAD";
     let signature = signature(
-        (path, &query),
+        (&request.method, path, &query),
         &covered,
         contents,
         &time,
@@ -271,17 +381,17 @@ fn names(headers: &BTreeMap<&str, &str>) -> String {
     names.join(";")
 }
 
-/// The signature of a PUT to `path` with a `query` and these `headers`. See
+/// The signature of a request to `path` with a `query` and these `headers`. See
 /// <https://cloud.google.com/storage/docs/authentication/signatures>.
 fn signature(
-    (path, query): (&str, &str),
+    (method, path, query): (&str, &str, &str),
     headers: &BTreeMap<&str, &str>,
     contents: &str,
     time: &str,
     scope: &str,
     credentials: &Credentials,
 ) -> Result<String> {
-    let mut canonical = format!("PUT\n{path}\n{query}\n");
+    let mut canonical = format!("{method}\n{path}\n{query}\n");
     for (name, value) in headers {
         // Each run of blanks counts as one space.
         let value: Vec<_> = value.split_ascii_whitespace().collect();
@@ -297,6 +407,79 @@ fn signature(
         key = hmac::sign(&with, step.as_bytes()).as_ref().to_vec();
     }
     Ok(hex(&key))
+}
+
+/// Whether a request names the version of its object. Only then does the answer to one for
+/// S3 name it, too.
+#[derive(Debug)]
+struct Versioned(bool);
+impl Storable for Versioned {
+    type Storer = StoreReplace<Self>;
+}
+
+/// Gives headers of Google's answers the names that they have for S3. It calls the class of
+/// an object by its own name in any case, and others in answers to its own form.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Answers;
+impl Intercept for Answers {
+    fn name(&self) -> &'static str {
+        "SyqS3GoogleAnswers"
+    }
+    fn read_before_signing(
+        &self,
+        context: &BeforeTransmitInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        config: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        let query = context.request().uri().split_once('?');
+        let mut fields = query.map_or("", |(_, query)| query).split('&');
+        let versioned = fields.any(|field| field.starts_with("versionId="));
+        config.interceptor_state().store_put(Versioned(versioned));
+        Ok(())
+    }
+    fn modify_before_deserialization(
+        &self,
+        context: &mut BeforeDeserializationInterceptorContextMut<'_>,
+        _: &RuntimeComponents,
+        config: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        let versioned = config
+            .load::<Versioned>()
+            .is_some_and(|versioned| versioned.0);
+        let headers = context.response_mut().headers_mut();
+        let skips = matches!(
+            config.load::<NonUtf8HeaderHandling>(),
+            Some(NonUtf8HeaderHandling::Skip)
+        );
+        let unreadable = headers.iter_bytes().find(|(name, value)| {
+            !skips && name.starts_with("x-goog-meta-") && std::str::from_utf8(value).is_err()
+        });
+        if let Some((name, _)) = unreadable {
+            // Or a copy would lose it without a word.
+            return Err(format!("the Metadata of the object has an unreadable {name}").into());
+        }
+        let mut named = Vec::new();
+        for (name, value) in headers.iter() {
+            if let Some(name) = name.strip_prefix("x-goog-meta-") {
+                named.push((format!("x-amz-meta-{name}"), value.to_owned()));
+            } else if name == "x-goog-storage-class" {
+                named.push(("x-amz-storage-class".into(), value.to_owned()));
+            } else if name == "x-goog-generation" && versioned {
+                named.push(("x-amz-version-id".into(), value.to_owned()));
+            } else if name == "x-goog-hash" {
+                let sums = value
+                    .split(',')
+                    .filter_map(|sum| sum.trim().strip_prefix("crc32c="));
+                named.extend(sums.map(|sum| ("x-amz-checksum-crc32c".into(), sum.to_owned())));
+            }
+        }
+        for (name, value) in named {
+            if !headers.contains_key(name.as_str()) {
+                headers.try_insert(name, value)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// What Google says of an object in headers of its own.
