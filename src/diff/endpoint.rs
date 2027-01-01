@@ -171,16 +171,24 @@ pub(crate) fn read(
         );
         Ok(true)
     };
-    let select = |entries: Vec<Entry>| -> Result<Vec<Entry>> {
+    let select = |mut entries: Vec<Entry>| -> Result<Vec<Entry>> {
         // Nothing else would notice while the selection leaves out all.
         ensure!(!abandoned(), "comparison ended");
-        let mut selected = Vec::with_capacity(entries.len());
-        for entry in entries {
-            if selects(&entry)? {
-                selected.push(entry);
+        // Often every entry passes. Keep them in place then.
+        let mut failure = None;
+        entries.retain(|entry| {
+            if failure.is_some() {
+                return false;
             }
+            selects(entry).unwrap_or_else(|error| {
+                failure = Some(error);
+                false
+            })
+        });
+        if let Some(error) = failure {
+            return Err(error);
         }
-        Ok(selected)
+        Ok(entries)
     };
     let visit = |sink: &mut dyn FnMut(Vec<Entry>) -> Result<()>| {
         if let Some(paths) = &tree.mapped {
@@ -225,9 +233,8 @@ pub(crate) fn read(
         let mut scratch = None;
         while let Some((batch, files)) = queue.next() {
             let unwanted = || queue.closed.load(Relaxed) || abandoned();
-            batch.record(files, unwanted, |entry, check| {
-                let path = tree.source.join(&entry.path)?;
-                ops.scanned_file_hash(&path, entry.size, algorithm, &mut scratch, check)
+            batch.record(files, unwanted, |path, size, check| {
+                ops.scanned_file_hash(&tree.source, path, size, algorithm, &mut scratch, check)
             });
         }
     };
@@ -329,11 +336,19 @@ fn pieces(entries: Vec<Entry>, size: usize) -> Vec<Vec<Entry>> {
     pieces
 }
 
+/// Once a row has been sent, only this much is needed to hash it.
+#[derive(Clone)]
+struct FileToHash {
+    path: Box<[u8]>,
+    size: u64,
+}
+
 /// A row that the reader has yet to decide about.
 enum Sent {
     /// Its digest came along, unasked, for contents of this size.
     Hashed(u64),
-    File(Box<Entry>),
+    // Keep the slots small for files sent with a digest and for non-files.
+    File(Box<FileToHash>),
     Other,
 }
 
@@ -390,32 +405,40 @@ impl Undecided {
     }
     /// The reader is about to have `rows`.
     fn sent(&self, rows: &[Row]) {
+        let mut missing = 0;
         let sent = |(entry, digest): &Row| {
             let sent = match (entry.kind, digest) {
                 (Kind::File, Some(_)) => Sent::Hashed(entry.size),
                 (Kind::File, None) => {
-                    self.missing.fetch_add(1, Relaxed);
-                    Sent::File(Box::new(entry.clone()))
+                    missing += 1;
+                    Sent::File(Box::new(FileToHash {
+                        path: entry.path.as_slice().into(),
+                        size: entry.size,
+                    }))
                 }
                 _ => Sent::Other,
             };
             (room(entry), sent)
         };
-        self.rows.lock().unwrap().extend(rows.iter().map(sent));
+        let mut pending = self.rows.lock().unwrap();
+        pending.extend(rows.iter().map(sent));
+        self.missing.fetch_add(missing, Relaxed);
     }
     /// Take the next rows, and return the files among them that are still to be
     /// hashed. What was hashed already and is `wanted` was not in vain.
-    fn decide(&self, wanted: Vec<bool>) -> Result<Vec<Entry>> {
+    fn decide(&self, wanted: Vec<bool>) -> Result<(Vec<FileToHash>, usize)> {
         let mut rows = self.rows.lock().unwrap();
         ensure!(wanted.len() <= rows.len(), "a row was asked for too early");
-        let (mut files, mut settled, mut used) = (Vec::new(), 0, 0);
+        let (mut files, mut size, mut skipped) = (Vec::new(), 0, 0);
+        let (mut settled, mut used) = (0, 0);
         for ((room, sent), wanted) in rows.drain(..wanted.len()).zip(wanted) {
             match sent {
                 Sent::File(entry) if wanted => {
+                    size += room;
                     files.push(*entry);
                     continue;
                 }
-                Sent::File(_) => _ = self.missing.fetch_sub(1, Relaxed),
+                Sent::File(_) => skipped += 1,
                 Sent::Hashed(size) if wanted => used += size.max(UNASKED_FILE),
                 Sent::Other if wanted => bail!("only files have digests"),
                 _ => {}
@@ -423,9 +446,10 @@ impl Undecided {
             settled += room;
         }
         drop(rows);
+        self.missing.fetch_sub(skipped, Relaxed);
         *self.unasked.lock().unwrap() += used;
         self.settle(settled);
-        Ok(files)
+        Ok((files, size))
     }
 }
 
@@ -509,7 +533,7 @@ fn hash_on_request(
             }
             Ok(())
         })?;
-        let (ask, asked) = channel::<Option<Arc<Batch>>>();
+        let (ask, asked) = channel();
         let decided = events.clone();
         part(scope, "syq-compare-asked", queue, &events, move || loop {
             // A reader that is gone is noticed when its last word is read.
@@ -517,14 +541,14 @@ fn hash_on_request(
             match wants(ATTENTION)? {
                 Wanted::Nothing => {}
                 Wanted::Rows(wanted) => {
-                    let files = undecided.decide(wanted)?;
+                    let (files, size) = undecided.decide(wanted)?;
                     let _ = decided.send(Event::Decided);
                     if files.is_empty() {
                         continue;
                     }
-                    let batch = Arc::new(Batch::new(files));
+                    let batch = Arc::new(Batch::requested(files));
                     submit(scope, queue, &batch, threads, hash)?;
-                    if ask.send(Some(batch)).is_err() {
+                    if ask.send(Some((batch, size))).is_err() {
                         // A file could not be hashed, which has been said.
                         return Ok(());
                     }
@@ -538,13 +562,15 @@ fn hash_on_request(
         let digests = events.clone();
         part(scope, "syq-compare-digest", queue, &events, move || {
             while let Ok(batch) = asked.recv() {
-                let Some(batch) = batch else {
+                let Some((batch, size)) = batch else {
                     let _ = digests.send(Event::End);
                     break;
                 };
-                let size = batch.entries.iter().map(room).sum();
-                let hashed = batch.rows(&ended)?;
-                let hashed = hashed.into_iter().filter_map(|(_, digest)| digest);
+                // Every requested file has a digest unless the batch failed.
+                let hashed = batch
+                    .digests(&ended)?
+                    .into_iter()
+                    .map(|digest| digest.expect("requested file was hashed"));
                 reply(&digests, Reply::Digests(hashed.collect()), size)?;
             }
             Ok(())
@@ -585,9 +611,24 @@ fn hash_on_request(
     })
 }
 
+#[derive(Clone)]
+enum Inputs {
+    Listed(Vec<Entry>),
+    Requested(Vec<FileToHash>),
+}
+
+impl Inputs {
+    fn file(&self, index: usize) -> (&[u8], u64) {
+        match self {
+            Self::Listed(entries) => (&entries[index].path, entries[index].size),
+            Self::Requested(files) => (&files[index].path, files[index].size),
+        }
+    }
+}
+
 /// Entries of the walk, and the digests of their files so far.
 struct Batch {
-    entries: Vec<Entry>,
+    inputs: Inputs,
     /// The entries to hash, by index.
     files: Vec<usize>,
     /// Nobody has asked for them, so one that cannot be hashed is no failure. It
@@ -612,23 +653,33 @@ impl Batch {
         let files = entries.iter().enumerate();
         let files = files.filter(|(_, entry)| entry.kind == Kind::File);
         let files = files.map(|(index, _)| index).collect();
-        Self {
-            unasked: false,
-            ..Self::unasked(entries, files)
-        }
+        Self::with(Inputs::Listed(entries), files, false)
     }
 
     /// One of which just these `files` are hashed, if they can be.
     fn unasked(entries: Vec<Entry>, files: Vec<usize>) -> Self {
+        Self::with(Inputs::Listed(entries), files, true)
+    }
+
+    fn requested(files: Vec<FileToHash>) -> Self {
+        let all = (0..files.len()).collect();
+        Self::with(Inputs::Requested(files), all, false)
+    }
+
+    fn with(inputs: Inputs, files: Vec<usize>, unasked: bool) -> Self {
+        let count = match &inputs {
+            Inputs::Listed(entries) => entries.len(),
+            Inputs::Requested(files) => files.len(),
+        };
         Self {
             digests: Mutex::new(Digests {
-                of: vec![None; entries.len()],
+                of: vec![None; count],
                 missing: files.len(),
                 failed: None,
             }),
-            entries,
+            inputs,
             files,
-            unasked: true,
+            unasked,
             recorded: Condvar::new(),
             failed: AtomicUsize::new(usize::MAX),
         }
@@ -642,7 +693,7 @@ impl Batch {
         let mut jobs = Vec::new();
         let mut small = Vec::new();
         for &index in &self.files {
-            if self.entries[index].size >= SMALL {
+            if self.inputs.file(index).1 >= SMALL {
                 jobs.push(vec![index]);
                 continue;
             }
@@ -654,7 +705,7 @@ impl Batch {
         if !small.is_empty() {
             jobs.push(small);
         }
-        jobs.sort_by_key(|job| std::cmp::Reverse(self.entries[job[0]].size));
+        jobs.sort_by_key(|job| std::cmp::Reverse(self.inputs.file(job[0]).1));
         jobs
     }
 
@@ -666,14 +717,15 @@ impl Batch {
         files: Vec<usize>,
         unwanted: impl Fn() -> bool,
         mut hash: impl FnMut(
-            &Entry,
+            &[u8],
+            u64,
             &mut dyn FnMut(&std::fs::File, u64) -> Result<()>,
         ) -> Result<ContentDigest>,
     ) {
         let digests: Vec<_> = files
             .into_iter()
             .map(|index| {
-                let entry = &self.entries[index];
+                let (path, size) = self.inputs.file(index);
                 let wanted = || {
                     let wanted = index < self.failed.load(Relaxed) && !unwanted();
                     wanted.then_some(()).context("no longer wanted")
@@ -681,15 +733,15 @@ impl Batch {
                 // The reader waits for every digest, so a panic is one too.
                 let digest = catch_unwind(AssertUnwindSafe(|| {
                     wanted()?;
-                    hash(entry, &mut |_, read| {
+                    hash(path, size, &mut |_, read| {
                         // One that grows could go on for ever, and was not to be
                         // read any further than this.
-                        ensure!(read <= entry.size, "file changed while hashing");
+                        ensure!(read <= size, "file changed while hashing");
                         wanted()
                     })
                 }))
                 .unwrap_or_else(|_| Err(anyhow!("hashing thread panicked")))
-                .with_context(|| format!("hash {}", super::display(&entry.path)));
+                .with_context(|| format!("hash {}", super::display(path)));
                 let digest = match digest {
                     Ok(digest) => Ok(Some(digest)),
                     Err(_) if self.unasked => Ok(None),
@@ -719,22 +771,27 @@ impl Batch {
     }
 
     /// Wait for the batch's digests.
-    fn rows(self: Arc<Self>, abandoned: &dyn Fn() -> bool) -> Result<Vec<Row>> {
-        let digests = {
-            let mut held = self.digests.lock().unwrap();
+    fn digests(&self, abandoned: &dyn Fn() -> bool) -> Result<Vec<Option<ContentDigest>>> {
+        let mut held = self.digests.lock().unwrap();
+        ensure!(!abandoned(), "comparison ended");
+        while held.missing > 0 {
             ensure!(!abandoned(), "comparison ended");
-            while held.missing > 0 {
-                ensure!(!abandoned(), "comparison ended");
-                held = self.recorded.wait_timeout(held, ATTENTION).unwrap().0;
-            }
-            if let Some((_, error)) = held.failed.take() {
-                return Err(error);
-            }
-            std::mem::take(&mut held.of)
-        };
+            held = self.recorded.wait_timeout(held, ATTENTION).unwrap().0;
+        }
+        if let Some((_, error)) = held.failed.take() {
+            return Err(error);
+        }
+        Ok(std::mem::take(&mut held.of))
+    }
+
+    fn rows(self: Arc<Self>, abandoned: &dyn Fn() -> bool) -> Result<Vec<Row>> {
+        let digests = self.digests(abandoned)?;
         // A hashing thread can hold the batch for a moment after it records.
-        let entries = Arc::try_unwrap(self)
-            .map_or_else(|shared| shared.entries.clone(), |batch| batch.entries);
+        let inputs =
+            Arc::try_unwrap(self).map_or_else(|shared| shared.inputs.clone(), |batch| batch.inputs);
+        let Inputs::Listed(entries) = inputs else {
+            unreachable!("the reader already has the entries of a requested batch")
+        };
         Ok(entries.into_iter().zip(digests).collect())
     }
 }
@@ -940,7 +997,7 @@ mod tests {
             batch.record(
                 job,
                 || false,
-                |entry, _| match entry.path.as_slice() {
+                |path, _, _| match path {
                     b"a" => Ok([0; 32]),
                     _ => panic!("test panic"),
                 },
@@ -967,9 +1024,9 @@ mod tests {
         let mut jobs = batch.jobs(1);
         assert_eq!(jobs.len(), 200usize.div_ceil(SMALL_FILES));
         let read = std::sync::Mutex::new(Vec::new());
-        let hash = |entry: &Entry| {
-            read.lock().unwrap().push(entry.path.clone());
-            let failing = matches!(entry.path.as_slice(), b"f040" | b"f130");
+        let hash = |path: &[u8]| {
+            read.lock().unwrap().push(path.to_vec());
+            let failing = matches!(path, b"f040" | b"f130");
             if failing {
                 anyhow::bail!("cannot read");
             }
@@ -983,10 +1040,10 @@ mod tests {
         };
         for file in [130, 40] {
             let job = jobs.remove(position(&jobs, file));
-            batch.record(job, || false, |entry, _| hash(entry));
+            batch.record(job, || false, |path, _, _| hash(path));
         }
         for job in jobs {
-            batch.record(job, || false, |entry, _| hash(entry));
+            batch.record(job, || false, |path, _, _| hash(path));
         }
         let error = format!("{:#}", batch.rows(&|| false).unwrap_err());
         assert_eq!(error, "hash f040: cannot read");
@@ -1015,13 +1072,14 @@ mod tests {
             let batch = Arc::new(batch);
             let read = AtomicUsize::new(0);
             for job in batch.jobs(1) {
-                let grows = |_: &Entry, check: &mut dyn FnMut(&fs::File, u64) -> Result<()>| {
-                    for part in 0..100 {
-                        read.store(part, Relaxed);
-                        check(&file, (part as u64) << 20)?;
-                    }
-                    Ok([0; 32])
-                };
+                let grows =
+                    |_: &[u8], _: u64, check: &mut dyn FnMut(&fs::File, u64) -> Result<()>| {
+                        for part in 0..100 {
+                            read.store(part, Relaxed);
+                            check(&file, (part as u64) << 20)?;
+                        }
+                        Ok([0; 32])
+                    };
                 batch.record(job, || false, grows);
             }
             assert_eq!(read.load(Relaxed), 6);
@@ -1256,6 +1314,47 @@ mod tests {
             let expected = HashAlgorithm::Sha256.hash(&contents(index));
             assert_eq!(*digest, expected, "{index}");
         }
+    }
+
+    #[test]
+    fn requested_files_hold_their_room_until_the_digest_reply() {
+        let root = crate::test_support::tempdir().unwrap();
+        for name in ["asked", "already", "skipped"] {
+            fs::write(root.path().join(name), name).unwrap();
+        }
+        fs::create_dir(root.path().join("directory")).unwrap();
+        let mut entries = rows(root.path(), |tree| tree.digest = None).unwrap();
+        let pending = Undecided::new(OnRequest {
+            window: LOCAL_WINDOW,
+            unasked: 0,
+        });
+        let mut wanted = Vec::new();
+        let mut held = 0;
+        for (entry, digest) in &mut entries {
+            pending
+                .reserve(std::slice::from_ref(entry), || false)
+                .unwrap();
+            if entry.path == b"already" {
+                *digest = Some([0; 32]);
+            }
+            if entry.path == b"asked" {
+                held = room(entry);
+            }
+            wanted.push(entry.path == b"asked" || digest.is_some());
+        }
+        pending.sent(&entries);
+        assert_eq!(pending.missing.load(Relaxed), 2);
+        let (files, size) = pending.decide(wanted).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path.as_ref(), b"asked");
+        assert_eq!(files[0].size, 5);
+        assert_eq!(pending.missing.load(Relaxed), 1);
+        assert_eq!(*pending.unasked.lock().unwrap(), UNASKED_FILE);
+        assert_eq!(size, held);
+        assert_eq!(*pending.open.lock().unwrap(), size);
+        pending.settle(size);
+        assert_eq!(*pending.open.lock().unwrap(), 0);
+        assert!(pending.decide(vec![true]).is_err());
     }
 
     /// Only what the reader asks for is read, and the digests come in the order

@@ -2302,21 +2302,37 @@ impl FsOps {
     }
 
     fn registered_source_handle(&self, source: &RegisteredPath) -> Result<&SourceRootHandle> {
+        self.registered_source_handle_at(source.root(), source.relative())
+    }
+
+    fn registered_source_handle_at(
+        &self,
+        root: RegisteredRootId,
+        relative: &[u8],
+    ) -> Result<&SourceRootHandle> {
         let handle = self
             .source_roots
-            .get(&source.root())
-            .with_context(|| format!("unknown registered source root {}", source.root().get()))?;
-        if !handle.selection.is_empty() && source.relative() != handle.selection {
+            .get(&root)
+            .with_context(|| format!("unknown registered source root {}", root.get()))?;
+        if !handle.selection.is_empty() && relative != handle.selection {
             bail!("registered source leaf does not authorize the requested path");
         }
         Ok(handle)
     }
 
     fn registered_source_target(&self, source: &RegisteredPath) -> Result<RegisteredSourceTarget> {
-        let handle = self.registered_source_handle(source)?;
+        self.registered_source_target_at(source.root(), source.relative())
+    }
+
+    fn registered_source_target_at(
+        &self,
+        root: RegisteredRootId,
+        relative: &[u8],
+    ) -> Result<RegisteredSourceTarget> {
+        let handle = self.registered_source_handle_at(root, relative)?;
         Ok(RegisteredSourceTarget {
             root: handle.root.clone(),
-            relative: RelativePath::new(source.relative())?,
+            relative: RelativePath::new(relative)?,
             expected_leaf: handle.expected_leaf.clone(),
             leaf_object: handle._leaf_object.clone(),
         })

@@ -4451,19 +4451,26 @@ impl FsOps {
         Ok((size, h.finalize()))
     }
 
-    /// Hash a registered file a scan found with `size` bytes. It must have
+    /// Hash a file a scan of `source` found with `size` bytes. It must have
     /// that size and stay unchanged while it is read. `check` runs before and
     /// after each read, as in `file_hash_checked`.
     pub(crate) fn scanned_file_hash(
         &self,
         source: &RegisteredPath,
+        path: &[u8],
         size: u64,
         algorithm: crate::hashing::HashAlgorithm,
         scratch: &mut Option<Vec<u8>>,
         mut check: &mut dyn FnMut(&File, u64) -> Result<()>,
     ) -> Result<ContentDigest> {
         use std::os::unix::fs::MetadataExt;
-        let target = self.registered_source_target(source)?;
+        let target = if source.relative().is_empty() {
+            // The scan's path is already relative to the registered root.
+            // Check the selection and validate it directly.
+            self.registered_source_target_at(source.root(), path)?
+        } else {
+            self.registered_source_target(&source.join(path)?)?
+        };
         let (file, before) =
             open_registered_source_known(&target, self.inode_preservation.open_noatime)?;
         anyhow::ensure!(before.len() == size, "size changed since the scan");
