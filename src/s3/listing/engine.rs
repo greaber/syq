@@ -11,6 +11,7 @@ use std::{
     future::Future,
     sync::atomic::{AtomicUsize, Ordering},
 };
+use tokio::sync::oneshot;
 
 pub(in crate::s3) mod levels;
 mod parts;
@@ -20,7 +21,7 @@ pub(in crate::s3) mod split;
 const MAX_CHILDREN: usize = 256;
 const SPLIT_QUEUE_LIMIT: usize = 4096;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub(in crate::s3) struct Entry {
     pub key: String,
     pub size: u64,
@@ -134,6 +135,19 @@ pub(in crate::s3) trait Store {
         token: Option<&str>,
         start_after: Option<&str>,
     ) -> impl Future<Output = Result<Page>>;
+
+    /// [`Self::page`] without a delimiter. If others follow it, this may tell
+    /// `begun` the first objects of the page before the rest has arrived.
+    fn page_begun(
+        &self,
+        prefix: &str,
+        token: Option<&str>,
+        start_after: Option<&str>,
+        begun: oneshot::Sender<Vec<Entry>>,
+    ) -> impl Future<Output = Result<Page>> {
+        drop(begun);
+        self.page(prefix, false, token, start_after)
+    }
 }
 
 // A task can overlap a delimiter probe and a continuation page; bound actual
@@ -427,6 +441,11 @@ pub(in crate::s3) async fn read_after(
     start_after: Option<&str>,
 ) -> Result<Page> {
     let page = store.page(prefix, delimiter, token, start_after).await?;
+    check_page(page, prefix, delimiter, token)
+}
+
+/// A page, if it can be the answer to such a request.
+fn check_page(page: Page, prefix: &str, delimiter: bool, token: Option<&str>) -> Result<Page> {
     ensure!(
         page.entries.len() + page.prefixes.len() <= 1000,
         "S3 listing exceeded the requested page size"

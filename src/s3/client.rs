@@ -2004,6 +2004,7 @@ pub(super) async fn list_limited(
     };
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    use tokio::sync::oneshot;
     /// Whether the service could not answer, however it was asked.
     fn unanswered(error: &anyhow::Error) -> bool {
         error
@@ -2085,6 +2086,29 @@ pub(super) async fn list_limited(
             token: Option<&str>,
             start_after: Option<&str>,
         ) -> Result<Page> {
+            self.ask(prefix, delimiter, token, start_after, None).await
+        }
+
+        async fn page_begun(
+            &self,
+            prefix: &str,
+            token: Option<&str>,
+            start_after: Option<&str>,
+            begun: oneshot::Sender<Vec<engine::Entry>>,
+        ) -> Result<Page> {
+            self.ask(prefix, false, token, start_after, Some(begun))
+                .await
+        }
+    }
+    impl Checked<'_> {
+        async fn ask(
+            &self,
+            prefix: &str,
+            delimiter: bool,
+            token: Option<&str>,
+            start_after: Option<&str>,
+            begun: Option<oneshot::Sender<Vec<engine::Entry>>>,
+        ) -> Result<Page> {
             // The engine still validates, filters and orders the page.
             // A retry or fallback starts a new listing.
             let first = !delimiter && token.is_none();
@@ -2098,7 +2122,25 @@ pub(super) async fn list_limited(
                 Some(slots) => Some(slots.acquire().await?),
                 None => None,
             };
-            let page = self.inner.page(prefix, delimiter, token, start_after);
+            let page = async {
+                let Some(begun) = begun else {
+                    return self.inner.page(prefix, delimiter, token, start_after).await;
+                };
+                let (tell, told) = oneshot::channel();
+                let page = self.inner.page_begun(prefix, token, start_after, tell);
+                tokio::pin!(page);
+                tokio::select! {
+                    biased;
+                    Ok(entries) = told => {
+                        // Only a page that others follow tells this.
+                        self.goes_on.store(true, Relaxed);
+                        // The listing may have ended.
+                        let _ = begun.send(entries);
+                    }
+                    page = &mut page => return page,
+                }
+                page.await
+            };
             let began = self.began.load(Relaxed);
             let page = async {
                 match began {

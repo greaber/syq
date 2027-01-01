@@ -1,5 +1,6 @@
 //! ListObjectsV2 listings: `find` and `ls`, `map`, and copy, download and
 //! removal planning.
+mod arriving;
 pub(super) mod engine;
 pub(super) mod ordered;
 pub(super) mod pattern;
@@ -7,9 +8,11 @@ pub(super) mod pattern;
 mod tests;
 
 use anyhow::{Context, Result};
+use arriving::{Listed, Reader};
 use engine::{Entry, Page, Store};
 #[cfg(test)]
 use pattern::Pattern;
+use tokio::sync::oneshot;
 
 /// ListObjectsV2 pages for every S3 listing: `find` and `ls`, `map`, and
 /// copy, download and removal planning.
@@ -205,6 +208,38 @@ pub(super) fn before_deleting(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
+/// A response that the SDK has read.
+fn read_by_sdk(
+    response: &aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output,
+) -> Result<Listed> {
+    let mut entries = Vec::new();
+    for object in response.contents() {
+        entries.push(Entry {
+            key: object.key().context("S3 listing omitted key")?.to_owned(),
+            size: u64::try_from(object.size().context("S3 listing omitted size")?)
+                .context("S3 listing returned a negative size")?,
+            last_modified: object
+                .last_modified()
+                .map(|time| (time.secs(), time.subsec_nanos())),
+            etag: object.e_tag().map(str::to_owned),
+            storage_class: object.storage_class().cloned(),
+        });
+    }
+    let prefixes = response.common_prefixes().iter().map(|prefix| {
+        let prefix = prefix.prefix();
+        Ok(prefix
+            .context("S3 listing omitted common prefix")?
+            .to_owned())
+    });
+    Ok(Listed {
+        entries,
+        prefixes: prefixes.collect::<Result<_>>()?,
+        truncated: response.is_truncated(),
+        token: response.next_continuation_token().map(str::to_owned),
+        encoded: response.encoding_type() == Some(&aws_sdk_s3::types::EncodingType::Url),
+    })
+}
+
 impl Store for S3 {
     fn ordered(&self) -> bool {
         lists_in_key_order(&self.bucket)
@@ -228,6 +263,17 @@ impl Store for S3 {
         self.request(prefix, delimiter, token, start_after, 1000)
             .await
     }
+
+    async fn page_begun(
+        &self,
+        prefix: &str,
+        token: Option<&str>,
+        start_after: Option<&str>,
+        begun: oneshot::Sender<Vec<Entry>>,
+    ) -> Result<Page> {
+        self.request_begun(prefix, false, token, start_after, 1000, Some(begun))
+            .await
+    }
 }
 
 impl S3 {
@@ -247,9 +293,25 @@ impl S3 {
         start_after: Option<&str>,
         max_keys: i32,
     ) -> Result<Page> {
+        self.request_begun(prefix, delimiter, token, start_after, max_keys, None)
+            .await
+    }
+
+    /// [`Self::request`], telling `begun` what the page begins with if others
+    /// follow it.
+    async fn request_begun(
+        &self,
+        prefix: &str,
+        delimiter: bool,
+        token: Option<&str>,
+        start_after: Option<&str>,
+        max_keys: i32,
+        begun: Option<oneshot::Sender<Vec<Entry>>>,
+    ) -> Result<Page> {
         // Tigris returns nothing for a delimiter listing that starts after a
         // key ending in '/'; syq never sends StartAfter with a delimiter.
         debug_assert!(!(delimiter && start_after.is_some()));
+        let reader = Reader::new(begun);
         let response = self
             .client
             .list_objects_v2()
@@ -260,46 +322,20 @@ impl S3 {
             .set_delimiter(delimiter.then(|| "/".into()))
             .set_continuation_token(token.map(str::to_owned))
             .set_start_after(start_after.map(str::to_owned))
+            .customize()
+            .interceptor(reader.clone())
             .send()
             .await
             .map_err(super::client::listing_failure)?;
-        // URL encoding lets keys hold characters XML cannot carry. Decode only
-        // when the response says it was applied: a provider that ignores the
-        // request returns keys as stored, and those can contain '%' and '+'.
-        let encoded = response.encoding_type() == Some(&aws_sdk_s3::types::EncodingType::Url);
-        let decode = |value: &str| -> Result<String> {
-            if !encoded {
-                return Ok(value.to_owned());
-            }
-            Ok(
-                percent_encoding::percent_decode_str(&value.replace('+', " "))
-                    .decode_utf8()
-                    .context("S3 listing returned a key that is not UTF-8")?
-                    .into_owned(),
-            )
+        let mut listed = match reader.listed() {
+            Some(listed) => listed,
+            None => read_by_sdk(&response)?,
         };
-        let mut entries = Vec::new();
-        for object in response.contents() {
-            entries.push(Entry {
-                key: decode(object.key().context("S3 listing omitted key")?)?,
-                size: u64::try_from(object.size().context("S3 listing omitted size")?)
-                    .context("S3 listing returned a negative size")?,
-                last_modified: object
-                    .last_modified()
-                    .map(|time| (time.secs(), time.subsec_nanos())),
-                etag: object.e_tag().map(str::to_owned),
-                storage_class: object.storage_class().cloned(),
-            });
-        }
-        let prefixes = response
-            .common_prefixes()
-            .iter()
-            .map(|p| decode(p.prefix().context("S3 listing omitted common prefix")?))
-            .collect::<Result<_>>()?;
+        listed.decode()?;
         // Check before returning a page. Destination lookups as well as
         // enumerations rely on a missing next page when deciding absence.
-        let continuation = response.next_continuation_token().filter(|s| !s.is_empty());
-        let next = if response.is_truncated() == Some(true) {
+        let continuation = listed.token.as_deref().filter(|token| !token.is_empty());
+        let next = if listed.truncated == Some(true) {
             Some(
                 continuation
                     .ok_or(InvalidPagination::new(
@@ -318,11 +354,10 @@ impl S3 {
         };
         // Preserve the stricter proof of completion for decisions based
         // on absence. Even an empty token field precludes that proof.
-        let complete =
-            response.is_truncated() == Some(false) && response.next_continuation_token().is_none();
+        let complete = listed.truncated == Some(false) && listed.token.is_none();
         let page = Page {
-            entries,
-            prefixes,
+            entries: listed.entries,
+            prefixes: listed.prefixes,
             next,
             complete,
         };
@@ -338,7 +373,7 @@ impl S3 {
             )
             .into());
         }
-        if page.next.is_none() && response.is_truncated().is_none() {
+        if page.next.is_none() && listed.truncated.is_none() {
             return Err(InvalidPagination(
                 "incomplete S3 listing: the service did not say whether more objects follow. Try again, and tell the storage provider if it keeps happening",
                 Some(page),

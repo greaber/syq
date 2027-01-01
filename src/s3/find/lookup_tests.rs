@@ -75,6 +75,13 @@ impl Service {
         body + "</ListBucketResult>"
     }
 }
+/// A request in flight, until it is answered or given up.
+struct Now(Arc<Mutex<Seen>>);
+impl Drop for Now {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().now -= 1;
+    }
+}
 impl HttpConnector for Service {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
         let service = self.clone();
@@ -96,16 +103,15 @@ impl HttpConnector for Service {
             seen.refused += 1;
         }
         drop(seen);
+        let now = Now(self.seen.clone());
         HttpConnectorFuture::new(async move {
             let key = uri.split('?').next().unwrap().rsplit('/').next().unwrap();
             let first = head && key == "00000";
             tokio::time::sleep(if first { service.first } else { ROUND_TRIP }).await;
-            let mut seen = service.seen.lock().unwrap();
-            seen.now -= 1;
             if accepted && !list {
-                seen.accepted -= 1;
+                service.seen.lock().unwrap().accepted -= 1;
             }
-            drop(seen);
+            drop(now);
             let mine = key.ends_with('0');
             let body = if list {
                 service.page(&uri)
