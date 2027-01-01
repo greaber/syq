@@ -7739,7 +7739,11 @@ fn run_transfer(
     // For the next download from there (`login_download`).
     let specs = [&src_ep, &dst_ep].into_iter().filter_map(real_remote_spec);
     if let (Some(time), [spec]) = (round_trip, &specs.collect::<Vec<_>>()[..]) {
+        // It wanted UDP, but that was not there in time, as where a firewall lets in only SSH.
+        let in_vain = opts.sooner_over_udp
+            && progress.bytes_total.load(Relaxed) > control_limits_on(DataRoute::Udp).bytes;
         let gets_through = spec.got_through_over_udp().or(over_udp);
+        let gets_through = gets_through.or(in_vain.then_some(false));
         // What the user ruled out tells nothing, nor does a copy that ended early.
         let tells = use_tcp && asks_for_udp(&args, spec) && !is_paced && !aborted;
         if let Some(gets_through) = gets_through.filter(|_| tells) {

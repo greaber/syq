@@ -3409,7 +3409,7 @@ impl PendingTcpSetup {
         let mut gets_through = Some(false);
         if let Some(udp) = &routes.udp {
             if udp.is_untested() {
-                return None;
+                return udp.got_through();
             }
             gets_through = udp.remember_answer();
         }
