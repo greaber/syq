@@ -31,8 +31,13 @@ serde.workspace = true
 serde_bytes.workspace = true
 sha2.workspace = true
 socket2.workspace = true
-zenhash.workspace = true
 zstd.workspace = true
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+zenhash.workspace = true
+
+[target.'cfg(not(all(target_os = "linux", target_arch = "x86_64")))'.dependencies]
+xxhash-rust.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
