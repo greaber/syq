@@ -797,13 +797,16 @@ pub(crate) fn validate_endpoint(endpoint: &str) -> Result<()> {
     Ok(())
 }
 
-/// The threads on which a command makes its requests and hashes what they
-/// return.
-fn runtime() -> Result<tokio::runtime::Runtime> {
+/// How many threads make a command's requests and hash what they return.
+fn threads() -> usize {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    threads.min(32)
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .worker_threads(threads.min(32))
+        .worker_threads(threads())
         .build()?)
 }
 
