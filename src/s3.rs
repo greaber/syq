@@ -867,14 +867,13 @@ fn let_close_if(
         if towards.is_empty() {
             return;
         }
-        // Everything is copied, so from here on no signal ends syq without its result.
+        // Everything is copied, so no signal ends syq without its result while it looks or waits.
         let listeners = (signals::interrupt_and_terminate(), signals::hang_up());
         let (Ok(mut signals), Ok(mut hang_up)) = listeners else {
             return;
         };
-        // One may have come just before this, and looking can take a while.
-        let cancelled = signals::operation_is_cancelled;
-        if cancelled() || !pile_up(&towards) || cancelled() {
+        // One may have come just before this. The listeners know of any that comes later.
+        if signals::operation_is_cancelled() || !pile_up(&towards) {
             return;
         }
         let (interrupt, terminate) = &mut *signals;
