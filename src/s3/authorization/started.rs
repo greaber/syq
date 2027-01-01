@@ -41,6 +41,7 @@ fn service_request(args: &crate::cli::Args, mut options: crate::s3::Options) -> 
             .or_else(|| std::env::var("AWS_ENDPOINT_URL_S3").ok())
             .or_else(|| std::env::var("AWS_ENDPOINT_URL").ok());
     }
+    options.ensure_replaces_nothing(args.copy_policy.if_exists, args.native.target_existence)?;
     let mut request = request_for(args, &options)?;
     // The source is on a separate service. Its signer has no write
     // permission. A read scope also admits GET tagging on the same keys

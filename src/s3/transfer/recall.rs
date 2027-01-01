@@ -153,7 +153,7 @@ impl Engine {
         };
         self.compare(seen);
         // Pruning lists the whole destination, which shows them too.
-        if seen.is_empty() || self.args.delete {
+        if seen.is_empty() || self.args.delete || self.target_is_new() {
             return Ok(false);
         }
         // Of a changed file, that its object is still there tells as much.
@@ -305,7 +305,8 @@ impl Engine {
     /// Take the files whose objects a listing has shown to need nothing out
     /// of `plan`, which this puts in key order.
     pub(super) fn take_unchanged(&self, plan: &mut Vec<Source>) -> Vec<Source> {
-        let Some(seen) = self.seen.get().filter(|seen| !seen.is_empty()) else {
+        let seen = self.seen.get().filter(|seen| !seen.is_empty());
+        let Some(seen) = seen.filter(|_| !self.target_is_new()) else {
             return Vec::new();
         };
         let same = |source: &Source| {

@@ -63,10 +63,20 @@ def arguments(argv):
     return build, select, run, expressions, names
 
 
+def private(work):
+    """What syq remembers for the user's own copies is none of the tests' business."""
+    return ["env", "-u", "SYQ_TUNING_CACHE", "-u", "SYQ_TUNING_HISTORY",
+            f"XDG_CACHE_HOME={Path(work) / 'cache'}"]
+
+
 def main():
     os.chdir(ROOT)
     if sys.platform != "linux":
-        os.execvp("cargo", ["cargo", "nextest", "run", "--locked", *sys.argv[1:]])
+        # Nextest takes the place of this process, so that it gets each signal once.
+        # Nobody is left to remove the directory afterwards, so the next run does.
+        work = ROOT / "target" / "test-user"
+        shutil.rmtree(work, ignore_errors=True)
+        os.execvp("env", [*private(work), "cargo", "nextest", "run", "--locked", *sys.argv[1:]])
     build, select, run, expressions, names = arguments(sys.argv[1:])
     nextest = shutil.which("cargo-nextest")
     if not nextest:
@@ -128,10 +138,8 @@ def main():
             expr = f"({selected}) & " + (group if native else f"not {group}")
             base = directory if native else Path("/fixtures")
             args = command("run", base, "--no-tests", "fail", *run, "-E", expr)
-            # What syq remembers for the user's own copies is none of the tests' business.
-            private = ["env", "-u", "SYQ_TUNING_CACHE", "-u", "SYQ_TUNING_HISTORY",
-                       f"XDG_CACHE_HOME={Path(work) / 'cache'}"]
-            cmd = isolated([*private, nextest, *args]) if native else [*docker, "/nextest", *args]
+            cmd = (isolated([*private(work), nextest, *args]) if native
+                   else [*docker, "/nextest", *args])
             status, _ = children.run(*cmd)
             result = result or status
         return result

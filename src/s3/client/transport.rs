@@ -7,7 +7,7 @@
 //! It bounds how long a connection takes, by `CONNECT_TIMEOUT` whatever a
 //! request asks for, since all share one pool. `cancel::client` wraps it, and
 //! bounds how long a response takes, except for that to an upload.
-use super::{super::dns::CoalescingDns, CONNECT_TIMEOUT};
+use super::{super::dns::CoalescingDns, continuations, CONNECT_TIMEOUT};
 use aws_smithy_runtime_api::{
     box_error::BoxError,
     client::{
@@ -250,12 +250,16 @@ impl Transport {
             Pool::Fresh | Pool::Apart => None,
             _ => self.small.choose(&request),
         };
-        // The walk gives a preview one poll and drops it if no stream
-        // was ready. Don't start a handshake or send over HTTP/1.
-        if !turn.as_ref().is_some_and(multiplex::Turn::has_stream)
-            && super::continuations::previewing()
-        {
-            return HttpConnectorFuture::new(std::future::pending());
+        // The walk can share an existing stream or use a spare HTTP/1
+        // connection. Do not start a handshake to get the next page early.
+        if continuations::previewing() {
+            let ready = match &turn {
+                Some(turn) => turn.has_stream(),
+                None => pool == Pool::Usual && on_spare(&request),
+            };
+            if !ready {
+                return HttpConnectorFuture::new(std::future::pending());
+            }
         }
         match turn {
             Some(turn) => HttpConnectorFuture::new(turn.send(request, self.usual.clone(), reuse)),
@@ -265,6 +269,17 @@ impl Transport {
             None => http1(&self.usual, request, reuse, true),
         }
     }
+}
+
+tokio::task_local! {
+    /// This listing is likely to benefit from an idle HTTP/1.1 connection.
+    pub(super) static USE_SPARE: bool;
+}
+
+fn on_spare(request: &http::Request<SdkBody>) -> bool {
+    // Both dispatch and response handling must agree on which requests
+    // can use the idle pool while the earlier page is still in flight.
+    USE_SPARE.try_with(|use_spare| *use_spare).unwrap_or(false) && continuations::listing(request)
 }
 
 /// Give a request that could have a body, but has none, a length of zero, as
@@ -304,14 +319,37 @@ fn ask(
         capture.set_connection_retriever(move || metadata(&connection));
     }
     let Waited(held) = request.extensions().get().cloned().unwrap_or_default();
-    let response = pool.request(request);
+    let listing = continuations::interested() && on_spare(&request);
+    let mut response = pool.request(request);
     HttpConnectorFuture::new(async move {
+        let follow = listing.then(Instant::now);
+        let preview = (listing && continuations::previewing()).then(|| connection.clone());
         let asks = pool::Asks {
             wait: reuse,
             capture: connection,
             patience: patience.map(|waits| (held.clone(), waits)),
         };
-        let mut response = asks.request(response).await.map_err(classify)?;
+        let mut response = asks
+            .request(async {
+                if let Some(connection) = preview {
+                    // Hyper checks the idle pool before asking Connect for a new
+                    // socket. A failed checkout, even a retry on a stale socket,
+                    // leaves this page for the ordinary request.
+                    let first = futures_util::poll!(&mut response);
+                    if connection.connection_metadata().is_none()
+                        || matches!(&first, Poll::Ready(Err(e)) if e.is_connect())
+                    {
+                        return std::future::pending().await;
+                    }
+                    continuations::submitted().await;
+                    if let Poll::Ready(result) = first {
+                        return result;
+                    }
+                }
+                response.await
+            })
+            .await
+            .map_err(classify)?;
         if held.load(Relaxed) {
             response.extensions_mut().insert(Held);
         }
@@ -320,8 +358,15 @@ fn ask(
         if response.body().is_end_stream() {
             tokio::task::yield_now().await;
         }
-        HttpResponse::try_from(response.map(SdkBody::from_body_1_x))
-            .map_err(|error| ConnectorError::other(error.into(), None))
+        let follow = continuations::can_watch(follow, &response);
+        HttpResponse::try_from(response.map(|body| {
+            if follow {
+                SdkBody::from_body_1_x(continuations::watch(body))
+            } else {
+                SdkBody::from_body_1_x(body)
+            }
+        }))
+        .map_err(|error| ConnectorError::other(error.into(), None))
     })
 }
 
@@ -383,7 +428,7 @@ impl std::fmt::Display for ConnectTimedOut {
 }
 impl Error for ConnectTimedOut {}
 
-type Stream = MaybeHttpsStream<TokioIo<TcpStream>>;
+type Stream = MaybeHttpsStream<TokioIo<tcp::Listed>>;
 type Config = Arc<OnceLock<Arc<rustls::ClientConfig>>>;
 type Connecting<T> = Pin<Box<dyn Future<Output = Result<T, BoxError>> + Send>>;
 
@@ -416,9 +461,9 @@ fn with_http1(mut tls: rustls::ClientConfig) -> Arc<rustls::ClientConfig> {
 }
 /// Let the usual HTTPS connector finish a TCP connection after the group
 /// has decided whether to go on to TLS without a waiting request.
-struct Connected(Option<TokioIo<TcpStream>>);
+struct Connected(Option<TokioIo<tcp::Listed>>);
 impl Service<http::Uri> for Connected {
-    type Response = TokioIo<TcpStream>;
+    type Response = TokioIo<tcp::Listed>;
     type Error = BoxError;
     type Future = std::future::Ready<Result<Self::Response, BoxError>>;
 
@@ -503,6 +548,10 @@ impl Service<http::Uri> for Connect {
         self.tcp.poll_ready(cx)
     }
     fn call(&mut self, uri: http::Uri) -> Self::Future {
+        if continuations::previewing() {
+            // The one poll in http1 discards this error before the SDK sees it.
+            return Box::pin(async { Err("no idle listing connection".into()) });
+        }
         if let Some(stream) = multiplex::negotiated(&uri) {
             return Box::pin(async move { Ok(stream) });
         }
@@ -576,9 +625,9 @@ impl Tcp {
     }
 }
 impl Service<http::Uri> for Tcp {
-    type Response = TokioIo<TcpStream>;
+    type Response = TokioIo<tcp::Listed>;
     type Error = BoxError;
-    type Future = Connecting<TokioIo<TcpStream>>;
+    type Future = Connecting<TokioIo<tcp::Listed>>;
     fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
         Poll::Ready(Ok(()))
     }
@@ -603,6 +652,8 @@ impl Service<http::Uri> for Tcp {
             } else if let Some(ahead) = tcp.ahead.upgrade() {
                 ahead.connected(&uri, took);
             }
+            let sockets = tcp.ahead.upgrade().map(|ahead| ahead.sockets.clone());
+            let stream = tcp::Listed::new(stream, sockets.unwrap_or_default());
             Ok(TokioIo::new(stream))
         })
     }

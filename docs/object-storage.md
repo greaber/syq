@@ -416,7 +416,9 @@ with one HEAD request for the bucket itself.
   individual objects against concurrent creation, as far as your storage
   service's consistency allows, but not a whole prefix. See
   [New objects on Google Cloud Storage](#new-objects-on-google-cloud-storage)
-  for what is different there.
+  for what is different there. Backblaze B2 has no way to create a file only if
+  nothing is there yet, so syq refuses these options there, as well as
+  `--if-exists=error` and `error-if-different`.
   `--if-exists=update-if-older` compares stored file times, falling back to S3
   Last-Modified, which is the upload time rather than the file's age.
   `--in-place` is unsupported.

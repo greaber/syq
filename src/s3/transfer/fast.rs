@@ -32,6 +32,9 @@ pub(super) const SMALL_PAYLOAD: u64 = 64 << 10;
 /// client memory per added request. This is an estimate, not a bound.
 const REQUEST_MEMORY: u64 = 256 << 10;
 
+/// How many files of a plan to look at for whether most are there already.
+const FIRST_FILES: u64 = 1000;
+
 /// How many uploads of `size` bytes keep a fast path busy, if the service answers the
 /// first request without contents after `answer`. An upload takes about twice that, and
 /// what its connection needs to send the file. With fewer the path is idle in part. More
@@ -453,8 +456,17 @@ impl Engine {
         let mut kept = 0u64;
         let mut multipart = BTreeMap::<usize, usize>::new();
         self.tuning.usual_parts();
+        // How many of the first files seem to be there already.
+        let mut there = 0u64;
         for (i, size) in sizes.enumerate() {
             self.count(&mut mix, size);
+            if mix.count <= FIRST_FILES {
+                let same = |n| n == size || self.args.ignore_existing;
+                let listed = listed(i);
+                there += u64::from(
+                    matches!(listed, Some(Listed::Present(n) | Listed::Copied(n)) if same(n)),
+                );
+            }
             if size <= kept_limit {
                 kept = kept.saturating_add(u64::from(crate::s3::file_body::held_size(size)));
             }
@@ -632,7 +644,17 @@ impl Engine {
             // Doubling so many would be too much at once for some paths.
             (tuning::FAR_REQUESTS, true)
         } else {
-            self.initial_requests(tiny, small_upload, single_request, average, capacity)
+            self.initial_requests(tiny, small_upload, single_request, capacity)
+        };
+        let suits = self.first_uploads(average).filter(|_| {
+            // For files that are there already, it mostly takes a question.
+            let are_new = 2 * there <= count.min(FIRST_FILES);
+            single_request && copying && are_new
+        });
+        let suits = suits.map(|suits| suits.min(capacity));
+        let (initial, gradual) = match suits {
+            Some(suits) if suits <= initial => (suits, true),
+            _ => (initial, gradual),
         };
         let initial = if more_objects && !medium {
             // Objects of one request fill a path with fewer. There can be one
@@ -671,8 +693,27 @@ impl Engine {
         } else {
             self.tuning.configure(initial, capacity, gradual);
             self.configure_source(initial, capacity, gradual);
+            // If less than another round of files waits, each gets a slot soon anyway. Small
+            // files hardly wait for the path.
+            let waits = count >= 2 * initial as u64 && !tiny;
+            let more = suits.filter(|&suits| suits.min(objects) > initial && waits);
+            // A storage helper does not tell what its connections send.
+            if let Some(more) = more.filter(|_| self.options.gateway.is_none()) {
+                self.tuning.widen_if_fast(more);
+            }
         }
         self.tuning.ahead().wait_for_pool(wait_for_pool);
+        if *route == Route::Download
+            && copying
+            && !self.args.dry_run
+            && self.request_limits() == (None, None)
+            && fixed_workers.is_none()
+        {
+            // Each can need as many open files as any other small object.
+            let room = tuning::small_object_capacity_reserving(1, reserve).unwrap_or(0);
+            let most = room.min(tuning::WITH_ARRIVED);
+            self.tuning.requests.count_arrived(most);
+        }
         self.divide(&mix, objects);
         // Bound preparation by the usual pool. The smaller memory budget
         // above limits active objects separately, including preparation.
@@ -826,14 +867,17 @@ impl Engine {
             && tuning::part_room() >= tuning::FAR_REQUESTS
     }
 
-    /// How many files of this average size to upload at once at first, if that is known
-    /// to suit files of this size, and the service and this machine allow it. Each may
+    /// How many files of this average size to upload at once on a fast path, if that is
+    /// known for files of this size, and the service and this machine allow it. Each may
     /// take memory to hash, beside what is set aside for uploads.
     fn first_uploads(&self, average: u64) -> Option<usize> {
         let applies = self.options.route == Route::Upload
             && (LARGER_UPLOAD..=tuning::WHOLE_UPLOAD).contains(&average)
             && !self.tuning.tigris()
-            && !self.short_of_memory();
+            && !self.short_of_memory()
+            && !self.args.dry_run
+            && self.bandwidth.is_none()
+            && !self.paced_link();
         let answer = self.tuning.first_answer();
         let far = answer.filter(|&answer| applies && answer >= tuning::HIGH_LATENCY);
         far.map(|answer| uploads_in_flight(average, answer))
@@ -852,12 +896,8 @@ impl Engine {
         tiny: bool,
         small_upload: bool,
         single_request: bool,
-        average: u64,
         capacity: usize,
     ) -> (usize, bool) {
-        if let Some(first) = self.first_uploads(average).filter(|_| single_request) {
-            return (first.max(tuning::INITIAL_REQUESTS).min(capacity), true);
-        }
         if tiny && self.tuning.far() {
             // Small objects' requests mostly wait for the round trip. Small
             // files to upload start with all their memory and descriptors
@@ -1226,7 +1266,9 @@ impl Engine {
                             .send()
                     });
                     let held = held.as_ref().expect("the request has a slot");
-                    let send = held.run(send);
+                    // A small download usually has its initial response
+                    // already. Keep this send out of every waiting task.
+                    let send = Box::pin(held.run(send));
                     let response = read_body(send, &mut waited, |elapsed| recover(done, elapsed))
                         .await?
                         .map_err(|e| {

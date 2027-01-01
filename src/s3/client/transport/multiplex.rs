@@ -10,7 +10,10 @@ use super::{
     ask, connect_to, http1, pool, ports, CaptureSmithyConnection, Config, Connect, ConnectTimedOut,
     ConnectionMetadata, ConnectorError, HttpResponse, SdkBody, Stream, TokioIo, CONNECT_TIMEOUT,
 };
-use crate::s3::{client::BODY_IDLE_TIMEOUT, tuning::FIRST_TRIP as SMALL};
+use crate::s3::{
+    client::BODY_IDLE_TIMEOUT,
+    tuning::{FAR_SMALL_REQUESTS, FIRST_TRIP as SMALL, SHARED_ROUNDS},
+};
 use bytes::Bytes;
 use http::{uri::Authority, Method, Request, Uri};
 use http_body::Body;
@@ -31,7 +34,7 @@ use tokio::{sync::Notify, time::Instant};
 // Don't pay for a separate pool when a handful of warm connections suffice.
 const INDEPENDENT: usize = 8;
 // The pool size for 4,096 requests once the protocol is known.
-const MAX_CALLBACK_PROBES: usize = 64;
+const MAX_PROBES: usize = 64;
 // As in the usual pool, free connections that have been idle for 90 s.
 const IDLE: Duration = Duration::from_secs(90);
 /// The longest that a request waits for a stream of an open connection.
@@ -118,9 +121,9 @@ fn put_size<B>(request: &Request<B>) -> Option<usize> {
         .filter(|&size| (1..=SMALL as usize).contains(&size))
 }
 
-fn eligible(request: &Request<SdkBody>) -> bool {
+fn can_share(request: &Request<SdkBody>, replacement: bool) -> bool {
     request.uri().scheme_str() == Some("https")
-        && (short_object(request, small_object(), callback()) || listing(request))
+        && (short_object(request, small_object(), callback() || replacement) || listing(request))
         && shareable(request.headers())
 }
 
@@ -216,6 +219,12 @@ enum Choice {
 }
 
 impl Origin {
+    fn release(&self, socket: &Socket) {
+        socket.busy.fetch_sub(1, Relaxed);
+        socket.idle.store(false, Relaxed);
+        self.available.wake();
+    }
+
     /// Read the live SETTINGS value even on a connection idle since the
     /// previous request. It can fall to zero between two requests.
     fn best(&mut self, upload: bool) -> Choice {
@@ -331,6 +340,7 @@ pub(super) struct Turn {
     socket: Option<Arc<Socket>>,
     opening: Option<Arc<Pools>>,
     wait: Option<(Arc<Available>, Duration)>,
+    replacement: bool,
     /// Once the request has been submitted, abandoning it can mean the
     /// connection has stalled. A retry must get a different one.
     pending: bool,
@@ -346,7 +356,25 @@ impl Pools {
     }
 
     pub(super) fn choose(self: &Arc<Self>, request: &Request<SdkBody>) -> Option<Turn> {
-        if !eligible(request) {
+        let extra_reads = match self.connect.ahead.named_files() {
+            Some(files) if request.method() == Method::GET && !callback() && !listing(request) => {
+                // The lookup connections can carry two rounds of reads
+                // while a new one establishes TCP and TLS. Keep using them
+                // if too little work would remain to grow by sharing.
+                let threshold = (SHARED_ROUNDS + 2) * FAR_SMALL_REQUESTS;
+                if files <= threshold {
+                    return None;
+                }
+                Some(files - threshold)
+            }
+            _ => None,
+        };
+        // A replacement may request even a tiny object by range. Once
+        // small reads have grown the request window, opening a connection
+        // per replacement could cost hundreds of handshakes.
+        let replacement =
+            extra_reads.is_some() && request.headers().contains_key(http::header::RANGE);
+        if !can_share(request, replacement) {
             return None;
         }
         let authority = request.uri().authority()?;
@@ -373,9 +401,9 @@ impl Pools {
         }
         let best = state.best(request.method() == Method::PUT);
         // A copy may switch from fetching missing files to checking many
-        // existing ones. Use the same pool without making a metadata
-        // request probe a new destination for protocol support.
-        if request.method() == Method::HEAD && state.ready.is_empty() {
+        // existing ones. Neither metadata nor replacements should probe
+        // a new destination for protocol support.
+        if (replacement || request.method() == Method::HEAD) && state.ready.is_empty() {
             return None;
         }
         if list && matches!(best, Choice::Full) && !self.connect.ahead.first_of_copy(request.uri())
@@ -388,8 +416,15 @@ impl Pools {
             socket: None,
             opening: None,
             wait: None,
+            replacement,
             pending: false,
         };
+        // Don't open a connection or queue a replacement for a stream.
+        // Try the usual pool now. If no port is free, first_free can
+        // still give it a stream as soon as one is available.
+        if replacement && !matches!(best, Choice::Ready(_)) {
+            return Some(turn);
+        }
         // A square pool gives 16 paths for 256 requests and 64 for 4096.
         // When the peer allows fewer streams, open enough for its limit.
         let paths = state.ready.len() + state.opening;
@@ -413,18 +448,23 @@ impl Pools {
         } else {
             None
         };
-        let spread = paths.saturating_mul(paths) < state.active;
+        let square = paths.saturating_mul(paths);
+        let spread = square < state.active;
         let grow = if state.ready.is_empty() {
-            // A callback batch has no initial listing. Offer HTTP/2 on the
-            // sockets the first requests need, but first reuse connections
-            // from metadata checks. Cap the estimate since some may be gone.
-            if state.active > INDEPENDENT && callback() {
+            // A batch without a listing can offer HTTP/2 on several
+            // connections at once. Try the ordinary pool first but
+            // cap the estimate since some connections may be gone.
+            if state.active > INDEPENDENT && (callback() || extra_reads.is_some()) {
                 let connected = self.connect.ahead.connections(request.uri());
-                paths < MAX_CALLBACK_PROBES && state.active > connected.min(MAX_CALLBACK_PROBES)
+                // For known batches, use the same spread as an established
+                // pool, counting the extra work we expect after setup too.
+                paths < MAX_PROBES
+                    && state.active > connected.min(MAX_PROBES)
+                    && extra_reads.is_none_or(|left| spread || square < left)
             } else {
                 (list || state.active > INDEPENDENT) && state.opening == 0
             }
-        } else if spread && !following {
+        } else if spread && !following && !replacement {
             true
         } else if let Some(limit) = limit {
             limit > 0 && (!opening || paths.saturating_mul(limit) < state.active)
@@ -513,9 +553,7 @@ impl Drop for Turn {
             if self.pending {
                 socket.retired.store(true, Relaxed);
             }
-            socket.busy.fetch_sub(1, Relaxed);
-            socket.idle.store(false, Relaxed);
-            state.available.wake();
+            state.release(socket);
         }
     }
 }
@@ -709,18 +747,49 @@ impl Turn {
         if held {
             note_wait(&request);
         }
-        let socket = match &self.socket {
-            Some(socket) => socket,
-            None => {
-                let first = self.first_free(request, &usual, reuse.clone(), held);
-                match first.await? {
-                    Free::Sent(response) => return Ok(marked(response, held)),
-                    Free::Stream(again, socket) => {
-                        (request, held) = (again, true);
-                        self.socket.insert(socket)
+        let (socket, mut sender, streams) = loop {
+            let socket = match &self.socket {
+                Some(socket) => socket,
+                None => {
+                    let first = self.first_free(request, &usual, reuse.clone(), held);
+                    match first.await? {
+                        Free::Sent(response) => return Ok(marked(response, held)),
+                        Free::Stream(again, socket) => {
+                            (request, held) = (again, true);
+                            self.socket.insert(socket)
+                        }
                     }
                 }
+            };
+            // A closed connection can be replaced only before submission.
+            // Once send_request succeeds the S3 retry policy owns any error.
+            let mut sender = socket.sender.clone();
+            let ready = poll_fn(|cx| sender.poll_ready(cx)).await;
+            let streams = sender.current_max_send_streams();
+            let drained = ready.is_err() || streams == 0;
+            if drained {
+                socket.retired.store(true, Relaxed);
             }
+            // The peer can withdraw the spare stream after selection.
+            // Discard the preview and let the listing ask again on demand.
+            if (drained || streams == 1) && continuations::previewing() {
+                return std::future::pending().await;
+            }
+            if !drained {
+                break (socket, sender, streams);
+            }
+            // If a replacement loses its spare stream before submission,
+            // go through first_free as if all streams had been busy.
+            // A substitute from first_free already waited for a port
+            // (held), so don't restart that wait.
+            if self.replacement && !held {
+                self.origin.lock().unwrap().release(socket);
+                self.socket = None;
+                continue;
+            }
+            let patience = self.replacement || self.is_alone();
+            let response = http1(&usual, request, reuse, patience).await?;
+            return Ok(marked(response, held));
         };
         if let Some(capture) = request.extensions().get::<CaptureSmithyConnection>() {
             let weak = Arc::downgrade(socket);
@@ -744,24 +813,6 @@ impl Turn {
             if let Some(value) = request.headers_mut().get_mut(name) {
                 value.set_sensitive(true);
             }
-        }
-        // A closed connection can be replaced only before submission.
-        // Once send_request succeeds the S3 retry policy owns any error.
-        let mut sender = socket.sender.clone();
-        let ready = poll_fn(|cx| sender.poll_ready(cx)).await;
-        let streams = sender.current_max_send_streams();
-        let drained = ready.is_err() || streams == 0;
-        if drained {
-            socket.retired.store(true, Relaxed);
-        }
-        // The peer can withdraw the spare stream after selection.
-        // Discard the preview and let the listing ask again on demand.
-        if (drained || streams == 1) && continuations::previewing() {
-            return std::future::pending().await;
-        }
-        if drained {
-            let response = http1(&usual, request, reuse, self.is_alone()).await?;
-            return Ok(marked(response, held));
         }
         let upload = put_size(&request);
         let follow =

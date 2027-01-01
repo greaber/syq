@@ -39,6 +39,41 @@ fn resource_ceilings_bound_initial_and_adaptive_s3_concurrency() {
 }
 
 #[test]
+fn arrived_files_make_room_only_in_downloads_and_within_the_open_files() {
+    if !in_own_process("arrived_files_make_room_only_in_downloads_and_within_the_open_files") {
+        return;
+    }
+    const MIB: u64 = 1 << 20;
+    let most = |route, extra: &[&str]| {
+        let mut engine = planning_engine(extra);
+        engine.options.route = route;
+        // Mostly small files, a larger one and one in parts.
+        let sizes = std::iter::repeat_n(1024, 1000).chain([2 * MIB, 64 * MIB]);
+        engine.object_workers(sizes).unwrap();
+        engine.tuning.requests.most_with_arrived()
+    };
+    crate::raise_nofile();
+    assert_eq!(most(Route::Download, &[]), tuning::WITH_ARRIVED);
+    assert_eq!(most(Route::Upload, &[]), 0);
+    assert_eq!(most(Route::Download, &["--dry-run"]), 0);
+    // A count that the user chose keeps its meaning.
+    for option in ["--performance-tuning", "--resource-limits"] {
+        assert_eq!(most(Route::Download, &[option, "s3-requests=64"]), 0);
+    }
+    let fixed = ["--performance-tuning", "s3-objects=64"];
+    assert_eq!(most(Route::Download, &fixed), 0);
+
+    let mut limits = crate::fsops::nofile_limits().unwrap();
+    for allowed in [208, 112, 64] {
+        limits.rlim_cur = allowed;
+        crate::fsops::set_nofile_limits(&limits).unwrap();
+        let open = crate::fsops::current_open_descriptor_count(allowed).unwrap();
+        let room = (allowed as usize).saturating_sub(open + 64) / 4;
+        assert_eq!(most(Route::Download, &[]), room, "{allowed}");
+    }
+}
+
+#[test]
 fn explicit_small_uploads_can_fit_as_a_whole() {
     // At 257 slots, assuming every file is the largest would exceed
     // the 256 MiB budget. The actual batch fits exactly, counting one
@@ -237,8 +272,8 @@ async fn whole_files_are_read_in_turn() {
 
 /// Where memory or open files are scarce, objects of few parts are in progress
 /// in the same number as those of many.
-#[test]
-fn few_objects_in_parts_are_in_progress_where_resources_are_scarce() {
+#[tokio::test]
+async fn few_objects_in_parts_are_in_progress_where_resources_are_scarce() {
     if !in_own_process("few_objects_in_parts_are_in_progress_where_resources_are_scarce") {
         return;
     }
@@ -254,7 +289,7 @@ fn few_objects_in_parts_are_in_progress_where_resources_are_scarce() {
     upload.tuning.observe_control(Duration::from_millis(100));
     assert_eq!(of(&upload, 17), 256);
     of(&upload, 12);
-    assert_eq!(upload.tuning.request_limit(), 69);
+    assert_eq!(upload.tuning.requests.widens_to(), Some(69));
     let tight = || (512 << 20) - 1;
     upload.tuning =
         tuning::Tuning::with_memory(&upload.options, &upload.args, Arc::default(), tight);
@@ -263,7 +298,7 @@ fn few_objects_in_parts_are_in_progress_where_resources_are_scarce() {
         assert_eq!(of(&upload, mib), MULTIPART_OBJECTS, "{mib}");
     }
     of(&upload, 12);
-    assert_eq!(upload.tuning.request_limit(), tuning::INITIAL_REQUESTS);
+    assert_eq!(upload.tuning.requests.widens_to(), None);
 
     for (memory, expected) in [(4 << 30, 85), ((4 << 30) - 1, MULTIPART_OBJECTS)] {
         assert_eq!(objects(&relay_engine(memory, &[])), expected);
@@ -844,25 +879,40 @@ fn transfers_start_by_route_endpoint_and_explicit_limits() {
 }
 
 /// Uploads of files that take a while to send start with fewer requests where the service
-/// answers soon. Tigris keeps the usual start here, too, and so do fixed numbers.
-#[test]
-fn uploads_start_by_how_long_each_takes() {
+/// answers soon, and may go on with more where it does not. Tigris keeps the usual start
+/// here, too, and so do fixed numbers.
+#[tokio::test]
+async fn uploads_start_by_how_long_each_takes() {
     crate::raise_nofile();
     let usual = tuning::INITIAL_REQUESTS;
     let (example, tigris) = ("https://storage.example", "https://t3.storage.dev");
     for (endpoint, ms, kib, extra, start) in [
         // Files that are mostly sent in the first round trips.
-        (example, 25, 255, "", (1028, false)),
-        (example, 25, 256, "", (288, true)),
-        (example, 25, 512, "", (169, true)),
-        (example, 100, 512, "", (512, true)),
-        (example, 100, 24 << 10, "", (59, true)),
-        (example, 100, 24 << 10, "s3-part-size=16M", (64, false)),
-        (example, 100, 100 << 10, "s3-part-size=200M", (usual, false)),
-        (example, 100, 5 << 10, "s3-requests=40", (40, false)),
-        (tigris, 100, 255, "", (64, false)),
-        (tigris, 100, 512, "", (64, false)),
-        (tigris, 100, 4 << 10, "", (usual, false)),
+        (example, 25, 255, "", (1028, false, None)),
+        (example, 25, 256, "", (288, true, None)),
+        (example, 25, 512, "", (169, true, None)),
+        (example, 100, 512, "", (512, true, None)),
+        // As many would be too much for some paths.
+        (example, 100, 2 << 10, "", (usual, false, Some(169))),
+        (example, 100, 24 << 10, "", (usual, false, Some(59))),
+        (
+            example,
+            100,
+            24 << 10,
+            "s3-part-size=16M",
+            (64, false, None),
+        ),
+        (
+            example,
+            100,
+            100 << 10,
+            "s3-part-size=200M",
+            (usual, false, None),
+        ),
+        (example, 100, 5 << 10, "s3-requests=40", (40, false, None)),
+        (tigris, 100, 255, "", (64, false, None)),
+        (tigris, 100, 512, "", (64, false, None)),
+        (tigris, 100, 4 << 10, "", (usual, false, None)),
     ] {
         let mut flags = vec!["--s3-endpoint", endpoint];
         if !extra.is_empty() {
@@ -873,8 +923,38 @@ fn uploads_start_by_how_long_each_takes() {
         let files = std::iter::repeat_n(kib << 10, 1200);
         engine.object_workers(files).unwrap();
         let requests = &engine.tuning.requests;
-        let found = (requests.limit(), requests.gradual());
+        let found = (requests.limit(), requests.gradual(), requests.widens_to());
         assert_eq!(found, start, "{endpoint} {ms} ms {kib} KiB {extra}");
+    }
+
+    let (engine, _temp) = route_engine("upload", &[]);
+    engine.tuning.observe_control(Duration::from_millis(25));
+    for (count, widens) in [(63, None), (64, Some(64))] {
+        let files = std::iter::repeat_n(4 << 20, count);
+        engine.object_workers(files).unwrap();
+        assert_eq!(engine.tuning.requests.widens_to(), widens, "{count}");
+    }
+    // A service that is closer than it seemed at first gets a few small files at once, as
+    // before, and the number only doubles.
+    let (near, _temp) = route_engine("upload", &[]);
+    near.tuning
+        .observe_answers(Duration::from_millis(30), Duration::from_millis(12));
+    for (kib, start) in [(300, (64, false, None)), (2048, (32, false, Some(85)))] {
+        near.object_workers(std::iter::repeat_n(kib << 10, 1000))
+            .unwrap();
+        let requests = &near.tuning.requests;
+        let found = (requests.limit(), requests.gradual(), requests.widens_to());
+        assert_eq!(found, start, "{kib} KiB");
+    }
+    // If most of the files are there already, hardly any are sent.
+    for (there, start) in [(500, 169), (501, 512)] {
+        let files = std::iter::repeat_n(512 << 10, 1200);
+        let listed = |i| match i < there {
+            true => Some(Listed::Present(512 << 10)),
+            false => Some(Listed::Absent),
+        };
+        engine.batch_workers(files, listed).unwrap();
+        assert_eq!(engine.tuning.request_limit(), start, "{there}");
     }
 }
 
@@ -1819,14 +1899,7 @@ async fn whole_object_batches_start_by_distance_and_can_tune_higher() {
         ("download", 100, &[1, 2, 4], more),
         ("download", 100, &[5, 8], initial),
         ("upload", 10, &[1, 2, 4, 8, 17], initial),
-        // The longer an upload takes, the more of them keep the path busy.
-        ("upload", 25, &[1], 109),
-        ("upload", 25, &[4], 64),
-        ("upload", 100, &[1], 256),
-        ("upload", 100, &[2], 169),
-        ("upload", 100, &[4], 109),
-        ("upload", 100, &[8], 79),
-        ("upload", 100, &[24], 59),
+        ("upload", 100, &[1, 2, 4, 8, 17, 24], initial),
         ("copy", 100, &[1, 2, 4, 8], initial),
     ] {
         for &size_mib in sizes {

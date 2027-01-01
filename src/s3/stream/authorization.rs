@@ -81,22 +81,19 @@ impl Session {
             return Ok(Some(Prepared::Preview));
         }
         let metadata = upload_metadata(plan);
-        let new = plan.placement.existence == crate::cli::Existence::New
-            || plan.controls.report.only_new
-            || protects_existing(plan);
         let mut put = Unsigned::new("PUT", &plan.key);
         if let Some(metadata) = &metadata {
             for (name, value) in metadata {
                 put = put.header(&format!("x-amz-meta-{name}"), value);
             }
         }
-        if new {
+        if must_be_new(plan) {
             put = put.header("if-none-match", "*");
         }
         let mut requests = vec![put];
         let mut metadata_update = None;
         if plan.controls.metadata.if_exists == Some(crate::cli::IfExists::ErrorIfDifferent)
-            && plan.placement.existence != crate::cli::Existence::New
+            && !is_new(plan)
         {
             requests.push(Unsigned::new("GET", &plan.key));
             if metadata_update_flags(plan) != 0 {
@@ -174,9 +171,6 @@ impl Session {
         upload_id: &mut Option<String>,
         requests: &mut Vec<Unsigned>,
     ) -> Result<()> {
-        let new = plan.placement.existence == crate::cli::Existence::New
-            || plan.controls.report.only_new
-            || protects_existing(plan);
         let create = self
             .client
             .create_multipart_upload()
@@ -205,7 +199,7 @@ impl Session {
             );
         }
         let mut complete = Unsigned::new("POST", &plan.key).query("uploadId", &id);
-        if new {
+        if must_be_new(plan) {
             complete = complete.header("if-none-match", "*");
         }
         requests.push(complete);

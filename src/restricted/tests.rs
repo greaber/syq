@@ -11934,8 +11934,8 @@ impl ParityReceiver {
         Self { authority, ops }
     }
 
-    fn send(&mut self, mut request: Request) -> proto::Response {
-        let response = match &self.authority {
+    fn reply(&mut self, mut request: Request) -> proto::Response {
+        match &self.authority {
             Some(authority) => {
                 let settlement = authority.authorize(&mut request, false).unwrap();
                 let response = self.ops.handle(&request);
@@ -11943,7 +11943,11 @@ impl ParityReceiver {
                 response
             }
             None => self.ops.handle(&request),
-        };
+        }
+    }
+
+    fn send(&mut self, request: Request) -> proto::Response {
+        let response = self.reply(request);
         assert!(
             match &response {
                 proto::Response::Applied(errors) => errors.iter().all(Result::is_ok),
@@ -13211,6 +13215,115 @@ fn both_receivers_restore_set_id_bits_after_writing_in_place() {
         assert_eq!(fs::read(target.join("program")).unwrap(), data);
         let mode = fs::metadata(target.join("program")).unwrap().mode() & 0o7777;
         assert_eq!(mode, 0o4755, "restricted={restricted}");
+    }
+}
+
+#[test]
+fn both_receivers_start_a_file_over_whose_source_became_more_private() {
+    // Last, whether the file has got another name by then.
+    for (restricted, last, linked) in [
+        (false, 0o600, false),
+        (true, 0o600, false),
+        (true, 0o644, false),
+        (false, 0o600, true),
+        (true, 0o600, true),
+    ] {
+        let case = format!("restricted={restricted} last={last:o} linked={linked}");
+        let temporary = crate::test_support::tempdir().unwrap();
+        let root = temporary.path().join("root");
+        let target = root.join("target");
+        fs::create_dir_all(&target).unwrap();
+        let mut receiver =
+            ParityReceiver::new(&root, restricted, false, PublicationPolicy::InPlaceNew);
+        let mut results = receiver.authority.as_mut().map(|authority| {
+            let (secret, recipient) = results_recipient();
+            authority.rules.results_recipient = recipient;
+            start_results(authority, secret)
+        });
+        let (file, other) = (target.join("file"), target.join("other"));
+        let path = path_bytes(&file);
+        let mode_now = || fs::metadata(&file).unwrap().mode() & 0o7777;
+        let prepare = |attempt, mode| Request::Prepare {
+            path: path.clone(),
+            size: 7,
+            inplace: true,
+            copy_id: [5; 16],
+            mode,
+            flags: proto::flags::RECEIVER_MODE,
+            acl: false,
+            scanned: proto::ScannedDestination::Absent,
+            attempt,
+            create_if_missing: true,
+            group: None,
+            update: None,
+        };
+        let write = |attempt, data: &[u8]| Request::WriteRange {
+            path: path.clone(),
+            inplace: true,
+            copy_id: [5; 16],
+            attempt,
+            off: 0,
+            hash: crate::fsops::content_digest(data),
+            data: data.to_vec().into(),
+        };
+        receiver.send(prepare(0, 0o644));
+        receiver.send(write(0, b"public!"));
+        // Whatever the umask of who runs this.
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        let mut open = fs::File::open(&file).unwrap();
+        if linked {
+            fs::hard_link(&file, &other).unwrap();
+        }
+        // The first answer is that it does not count any more.
+        let proto::Response::EndpointError(error) = receiver.reply(prepare(1, 0o600)) else {
+            panic!("{case}: no error");
+        };
+        assert!(matches!(error.io_kind, Some(proto::WireIoKind::StartOver)));
+        // That is no failure of the file.
+        if let Some(authority) = &receiver.authority {
+            let state = authority.state.lock().unwrap();
+            let errors: Vec<_> = state
+                .file_lifecycles
+                .values()
+                .map(|it| &it.last_error)
+                .collect();
+            assert_eq!(errors, [&None], "{case}");
+        }
+        // Another one has taken its place.
+        assert_eq!(mode_now(), 0o600, "{case}");
+        assert_eq!(fs::read(&file).unwrap(), b"", "{case}");
+        receiver.send(prepare(1, 0o600));
+        receiver.send(write(1, b"private"));
+        assert_eq!(mode_now(), 0o600, "{case}");
+        let mut seen = Vec::new();
+        open.read_to_end(&mut seen).unwrap();
+        let kept: &[u8] = if linked { b"public!" } else { b"" };
+        assert_eq!(seen, kept, "{case}");
+        // It can also get less private again.
+        receiver.send(Request::Finalize {
+            earlier_partials: false,
+            expected_hash: None,
+            path: path.clone(),
+            inplace: true,
+            copy_id: [5; 16],
+            meta: proto::Meta {
+                mode: last,
+                ..plain_meta()
+            },
+            flags: proto::flags::RECEIVER_MODE,
+            scanned: proto::ScannedDestination::Absent,
+            condition: proto::TargetCondition::Any,
+        });
+        let last = last & !crate::fsops::process_umask();
+        assert_eq!(mode_now(), last, "{case}");
+        assert_eq!(fs::read(&file).unwrap(), b"private", "{case}");
+        if linked {
+            assert_eq!(fs::read(&other).unwrap(), b"public!", "{case}");
+        }
+        if let (Some(authority), Some(results)) = (&receiver.authority, &mut results) {
+            let totals = finish_results(authority, results).totals;
+            assert_eq!((totals.files_transferred, totals.failed), (1, 0), "{case}");
+        }
     }
 }
 

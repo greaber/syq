@@ -717,6 +717,11 @@ impl Jobs {
         self.destinations[idx] = Some(Arc::new(entry.into()));
     }
 
+    /// What an earlier attempt at job `idx` had written is gone again.
+    pub fn forget_destination(&mut self, idx: usize) {
+        self.destinations[idx] = None;
+    }
+
     /// How many jobs of this copy were planned to replace the file planned
     /// as `idx`'s destination, `idx` among them.
     pub fn destination_names(&mut self, idx: usize) -> u32 {
