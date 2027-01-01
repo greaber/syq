@@ -103,24 +103,28 @@ impl Plan {
         let Some(matcher) = matcher else {
             return false;
         };
-        let ignored = |form: Option<Form>| {
-            let in_form = |path| match form {
-                Some(form) => path_in(form, path),
-                None => Cow::Borrowed(path),
-            };
-            let path = in_form(path);
-            // Each destination scope corresponds to a selected source root. Nested
-            // roots restart anchoring, just as they do during source selection.
-            let scopes = self.scopes.iter().map(|root| in_form(root));
-            let within = scopes.filter_map(|root| Some((root.len(), beneath(&path, &root)?)));
-            let innermost = within.max_by_key(|(len, _)| *len);
-            innermost.is_some_and(|(_, relative)| {
-                crate::scan::path_is_ignored(matcher, relative, directory)
-            })
+        // Each destination scope corresponds to a selected source root. Nested
+        // roots restart anchoring, just as they do during source selection.
+        let spelled = self.spelling.of_path(path);
+        let scopes = self.scopes.iter().map(|root| self.spelling.of_path(root));
+        let Some(root) = scopes
+            .filter(|root| beneath(&spelled, root).is_some())
+            .max_by_key(|root| root.len())
+        else {
+            return false;
         };
+        // The rest of the path as it is: only the root can have another length.
+        let depth = match root.is_empty() {
+            true => 0,
+            false => 1 + root.iter().filter(|&&c| c == b'/').count(),
+        };
+        let mut parts = path.splitn(depth + 1, |c| *c == b'/');
+        let relative = parts.nth(depth).unwrap_or_default();
+        let ignored = |path: &[u8]| crate::scan::path_is_ignored(matcher, path, directory);
         // A source can be ignored under another name of the same object.
         let mut forms = [composed as Form, decomposed].into_iter();
-        ignored(None) || self.spelling.hides(path) && forms.any(|form| ignored(Some(form)))
+        ignored(relative)
+            || self.spelling.hides(relative) && forms.any(|form| ignored(&path_in(form, relative)))
     }
 }
 
@@ -216,6 +220,8 @@ mod tests {
                 "/ignored".into(),
                 format!("/{}/old", &NAMES[0]),
                 "/cafe*/*.tmp".into(),
+                // With the sign for Kelvin, which Cloudflare makes an ordinary letter.
+                "300\u{212a}".into(),
             ];
             let matcher = crate::scan::build_ignore(&rules).unwrap();
             let matcher = matcher.as_ref();
@@ -241,6 +247,7 @@ mod tests {
                 plan.scope(&ours(""));
                 assert_eq!(plan.ignores(&listed("/ignored"), false, matcher), one);
                 assert!(plan.ignores(&ours("/ignored"), false, matcher));
+                assert!(plan.ignores(&listed("/300\u{212a}"), false, matcher));
             }
         }
     }
