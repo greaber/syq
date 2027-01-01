@@ -6012,6 +6012,7 @@ impl Planner<'_> {
             .others
             .iter()
             .map(|planned| (&planned.dst, &planned.e));
+        self.await_compared(directories.clone().chain(others.clone()))?;
         let mut known_dirs: Vec<_> = directories
             .clone()
             .map(|(path, e)| self.compared_entry(path, e))
@@ -6066,12 +6067,28 @@ impl Planner<'_> {
         Ok(())
     }
 
+    /// Wait until the receiver has compared the directories of these entries, if it is
+    /// about to.
+    pub(super) fn await_compared<'e>(
+        &mut self,
+        entries: impl Iterator<Item = (&'e PathBytes, &'e Entry)>,
+    ) -> Result<()> {
+        if let Some(compared) = &mut self.compared {
+            let devices = compared.wait_for(&mut *self.dst, entries)?;
+            let mut known = self.progress.tuning_destination_devices.lock().unwrap();
+            known.extend(devices);
+        }
+        Ok(())
+    }
+
     /// What the receiver has found at `dst`, where this entry of the only source goes,
     /// when it compared directories.
     pub(super) fn compared_entry(&self, dst: &[u8], source: &Entry) -> Option<Option<Entry>> {
         let takes = || source.kind != Kind::File || self.opts.takes_size(source.size);
         let compared = self.compared.as_ref()?;
-        compared.entry(dst, source, takes, self.other_requests())
+        // No request of a preview changes anything.
+        let sent = (!self.opts.dry_run).then(|| self.other_requests());
+        compared.entry(dst, source, takes, sent)
     }
 
     /// The same for all of these, if it is known of each.

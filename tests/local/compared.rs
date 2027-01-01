@@ -4,7 +4,7 @@
 //! `SYQ_TEST_COMPARE` is `all` to compare all that the scan finds, however near the
 //! server is, or `none`. With `SYQ_TEST_SCAN_BATCH_ENTRIES`, a few files are a large
 //! source. `SYQ_TEST_COMPARED_DIRECTORIES` records how many directories were `told`
-//! in each request, and how many groups of them were the `same`.
+//! in each request, and how many groups of them were the `same` in each answer.
 
 use super::*;
 use std::collections::BTreeMap;
@@ -393,10 +393,36 @@ fn an_unchanged_folder_takes_one_request() {
         assert!(said.iter().any(is_nothing), "{said:?}");
         let (compared, lookups) = (copies.log("compared"), copies.log("lookups"));
         // All eight are in one group.
-        assert_eq!(compared, "told 8\nsame 1 of 1\n", "{command:?}");
+        assert_eq!(compared, "told 8\nsame 1\n", "{command:?}");
         assert_eq!(lookups, "lookup 1\ncompare 1\n", "{command:?}");
         assert_eq!(copies.log("metadata"), "", "{command:?}");
     }
+}
+
+/// Neither is it about one with hard links that the source doesn't have.
+#[test]
+fn an_unchanged_folder_with_hard_links_takes_one_request() {
+    let copies = copied(RSYNC);
+    // The same size, and now the same time.
+    for to in ["dst", "plain"] {
+        for name in ["c/f0", "c/f1"] {
+            fs::remove_file(copies.t.path(&format!("src/{name}"))).unwrap();
+            write(&copies.t.path(&format!("src/{name}")), b"c/");
+            set_time(&copies.t.path(&format!("src/{name}")), 1_650_000_000, 0);
+        }
+        let _ = copies.run("none", RSYNC, to);
+        let at = |name: &str| copies.t.path(&format!("{to}/{name}"));
+        fs::remove_file(at("c/f1")).unwrap();
+        fs::hard_link(at("c/f0"), at("c/f1")).unwrap();
+    }
+    age(&copies.t.path("src"), &mut 1_600_000_000);
+    for name in ["c/f0", "c/f1"] {
+        set_time(&copies.t.path(&format!("src/{name}")), 1_650_000_000, 0);
+    }
+    copies.expect_no_difference(RSYNC, "hard links");
+    copies.expect_no_difference(RSYNC, "hard links again");
+    assert_eq!(copies.log("lookups"), "lookup 1\ncompare 1\n");
+    assert_eq!(copies.log("metadata"), "");
 }
 
 #[test]

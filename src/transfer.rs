@@ -4888,7 +4888,7 @@ fn run_transfer(
             .any(|root| may_be_network(root.filesystem.as_ref()))
     };
     let mut foreseen = None;
-    let mut told_ahead = None;
+    let mut compared = None;
     let mut root_before = None;
     // How much the copy probably sends, if it knows.
     let sizes = std::cell::Cell::new(None);
@@ -5186,9 +5186,9 @@ fn run_transfer(
                         target: &target,
                         takes: &|entry| compared::takes(&opts, &source.path, entry),
                     };
-                    let (reply, told) =
+                    let reply;
+                    (reply, compared) =
                         compared::compare_ahead(&mut *src_ctl, dst_ctl, prepared, &comparing)?;
-                    told_ahead = told;
                     Ok(reply)
                 },
             );
@@ -5505,7 +5505,7 @@ fn run_transfer(
     let prepared_destination = prepared_destination
         .filter(|prepared| prepared.is_root == dst_is_dir && request_prefix == operator_directory);
     // That was about the directory which was selected then.
-    told_ahead = told_ahead.filter(|_| prepared_destination.is_some());
+    compared = compared.filter(|_| prepared_destination.is_some());
     let mut directory_selection = if let Some(prepared) = prepared_destination {
         created_destination = prepared.created;
         prepared_filesystem = prepared.filesystem;
@@ -7045,13 +7045,7 @@ fn run_transfer(
         }
     };
 
-    let told_ahead = told_ahead.filter(|_| !fresh_destination);
-    let compared = told_ahead.map(|told| told.finish(&mut *dst_ctl, opts.dry_run));
-    let compared = compared.transpose()?.flatten();
-    if let Some(compared) = &compared {
-        let mut devices = progress.tuning_destination_devices.lock().unwrap();
-        devices.extend(&compared.devices);
-    }
+    let compared = compared.filter(|_| !fresh_destination);
     let mut src_ctl = PlannerControl(&mut Some(src_ctl));
     let mut dst_ctl = Some(dst_ctl);
     let mut st = Planner {

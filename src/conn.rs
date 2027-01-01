@@ -1283,6 +1283,19 @@ fn reply_queue(read_ahead: usize, role: &ConnectionRole) -> usize {
     }
 }
 
+/// Comparisons of directories that can await their answers on a control connection
+/// (`transfer::compared`), besides as many other requests as `reply_queue` says. So the
+/// planner can wait for each when it needs that, and keep others in flight meanwhile.
+pub(crate) const COMPARISONS: usize = 3;
+
+/// Replies that a connection's reader can queue.
+fn reply_places(replies: usize, role: &ConnectionRole) -> usize {
+    match role {
+        ConnectionRole::Control => replies + COMPARISONS,
+        _ => replies,
+    }
+}
+
 /// File data a source worker's queued replies may carry before its reader
 /// stops reading the connection (`Replies`): about what one patch carries.
 /// A larger queue held more while a pull's destination fell behind, and no
@@ -1499,10 +1512,11 @@ impl RemoteConn {
         let observation =
             std::sync::Arc::new(crate::transfer_observations::RemoteSample::default());
         let replies = reply_queue(read_ahead, &ConnectionRole::Control);
+        let places = reply_places(replies, &ConnectionRole::Control);
         crate::sys::enlarge_ssh_pipe(&session.stdout);
         let output = given_up.control_input(answers(session.stdout));
         let (rx, reader, batch_receipts) =
-            spawn_observed_reader(output, replies, None, observation.clone())?;
+            spawn_observed_reader(output, places, None, observation.clone())?;
         let input: Box<dyn Write + Send> = Box::new(session.stdin);
         let stderr = session.stderr;
         std::thread::Builder::new()
@@ -5978,7 +5992,7 @@ impl RemoteSpec {
             };
             let reader = spawn_opening_reader(
                 input,
-                replies,
+                reply_places(replies, &role),
                 reply_bytes(&role),
                 observation.clone(),
                 transport.opened,
