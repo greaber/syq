@@ -3626,6 +3626,8 @@ impl<W: Write> postcard::ser_flavors::Flavor for MessageOutput<'_, W> {
 
 pub(crate) struct FrameWriter<W: Write> {
     w: BufWriter<W>,
+    /// A raw write failed and the transport may have accepted a frame prefix.
+    incomplete_frame: bool,
     pub compress: bool,
     preamble_written: bool,
     /// Bytes sent once before the preamble: an enrolled receiver's
@@ -3641,7 +3643,18 @@ pub(crate) struct FrameWriter<W: Write> {
 impl<W: Write> FrameWriter<W> {
     /// Flush before wrapping an already-authenticated control transport.
     pub(crate) fn into_inner(self) -> io::Result<W> {
+        self.check_writable()?;
         self.w.into_inner().map_err(|error| error.into_error())
+    }
+
+    fn check_writable(&self) -> io::Result<()> {
+        if self.incomplete_frame {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "previous frame write failed",
+            ));
+        }
+        Ok(())
     }
 
     pub fn new(w: W, compress: bool) -> Self {
@@ -3653,6 +3666,7 @@ impl<W: Write> FrameWriter<W> {
     pub(crate) fn with_admission(w: W, compress: bool, admission: Vec<u8>) -> Self {
         FrameWriter {
             w: BufWriter::with_capacity(1 << 20, w),
+            incomplete_frame: false,
             compress,
             preamble_written: false,
             admission,
@@ -3673,6 +3687,7 @@ impl<W: Write> FrameWriter<W> {
 
     /// Returns whether there may have been any.
     pub(crate) fn release(&mut self) -> io::Result<bool> {
+        self.check_writable()?;
         let held = std::mem::take(&mut self.holds);
         if held {
             self.w.flush()?;
@@ -3709,6 +3724,7 @@ impl<W: Write> FrameWriter<W> {
     pub fn with_preamble_written(w: W, compress: bool) -> Self {
         FrameWriter {
             w: BufWriter::with_capacity(1 << 20, w),
+            incomplete_frame: false,
             compress,
             preamble_written: true,
             admission: Vec::new(),
@@ -3719,6 +3735,7 @@ impl<W: Write> FrameWriter<W> {
     }
 
     pub fn write_preamble(&mut self) -> io::Result<()> {
+        self.check_writable()?;
         if self.preamble_written {
             return Ok(());
         }
@@ -3882,11 +3899,15 @@ impl<W: Write> FrameWriter<W> {
             frame[..FRAME_HEADER_LEN].copy_from_slice(&header);
             // An unheld message is flushed immediately. Skip the copy
             // through BufWriter only when it has no earlier bytes to send.
-            if self.holds || !self.w.buffer().is_empty() {
-                self.w.write_all(&frame)?;
+            let result = if self.holds || !self.w.buffer().is_empty() {
+                self.w.write_all(&frame)
             } else {
-                self.w.get_mut().write_all(&frame)?;
-            }
+                self.w.get_mut().write_all(&frame)
+            };
+            // A handler may try to send an error reply. Without a buffered
+            // suffix the peer could take that reply for the rest of this frame.
+            self.incomplete_frame = result.is_err();
+            result?;
         } else {
             drop(frame);
             self.w.write_all(&header)?;
