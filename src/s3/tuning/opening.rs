@@ -334,7 +334,7 @@ impl Opening {
             let cost = cost.filter(|_| self.shown == 0.0);
             let each = cost.and_then(|cost| cost.all);
             let fit = each.map_or(0.0, |each| wait / each.max(LITTLE));
-            (fit.min(MOST), f64::INFINITY)
+            (fit, f64::INFINITY)
         };
         let left = self.files.saturating_sub(ends.done) as f64;
         let last = ends.last.half(now);
@@ -398,7 +398,9 @@ impl Opening {
         if since <= wait {
             return before;
         }
-        self.shown = self.shown.max(fit);
+        if !self.shares {
+            self.shown = self.shown.max(fit);
+        }
         let ((usual, Some(_)), (took, Some(pace))) = (first, last) else {
             return before;
         };

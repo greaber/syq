@@ -383,6 +383,19 @@ fn what_shared_connections_cost_counts_only_before_the_answers() {
             [1024, 2048, 2560, 3200]
         );
     }
+    // As long as the first ones have no answer, more fit the longer they take. After 110 ms, 550
+    // do.
+    let mut copy = Copy::sharing(SHARING, 0.0, Some(0.0002));
+    copy.opening.uploads.first = Group::new(LEAST, 0);
+    copy.now += Duration::from_millis(1);
+    (0..LEAST).for_each(|_| _ = copy.opening.sent(copy.now, false));
+    assert_eq!(
+        [0.05, 0.05, 0.01].map(|later| copy.goes_on(later)),
+        [512, 512, 550]
+    );
+    // More fit at once if later connections show that they cost less.
+    copy.cost = told(0.0126, 0.0001);
+    assert_eq!(copy.goes_on(0.01), 1200);
     // After a step up or back, it does not matter if connections turn out to cost little.
     for (answers, limit) in [
         (vec![slow], 1024),
