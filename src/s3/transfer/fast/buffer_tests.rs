@@ -899,6 +899,18 @@ async fn uploads_start_by_how_long_each_takes() {
         engine.object_workers(files).unwrap();
         assert_eq!(engine.tuning.requests.widens_to(), widens, "{count}");
     }
+    // A service that is closer than it seemed at first gets a few small files at once, as
+    // before, and the number only doubles.
+    let (near, _temp) = route_engine("upload", &[]);
+    near.tuning
+        .observe_answers(Duration::from_millis(30), Duration::from_millis(12));
+    for (kib, start) in [(300, (64, false, None)), (2048, (32, false, Some(85)))] {
+        near.object_workers(std::iter::repeat_n(kib << 10, 1000))
+            .unwrap();
+        let requests = &near.tuning.requests;
+        let found = (requests.limit(), requests.gradual(), requests.widens_to());
+        assert_eq!(found, start, "{kib} KiB");
+    }
     // If most of the files are there already, hardly any are sent.
     for (there, start) in [(500, 169), (501, 512)] {
         let files = std::iter::repeat_n(512 << 10, 1200);

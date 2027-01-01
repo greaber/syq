@@ -15,7 +15,7 @@ async fn limit(
     budget.configure(INITIAL_REQUESTS, 256, false);
     let moved = Arc::new(AtomicU64::new(7 << 30));
     let counter = moved.clone();
-    budget.widen_if(moves_fast(8 << 20, move || counter.load(Relaxed)), 150);
+    budget.widen_if(moves_fast(move || counter.load(Relaxed)), 150);
     with(&budget);
     for ms in 0..from + 1000 {
         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -32,9 +32,9 @@ async fn only_a_fast_path_gets_more_requests_at_once() {
     // The files may take a while to read before anything is sent.
     for from in [0, 400, 7000] {
         assert_eq!(limit(5000, from, (None, None), as_usual).await, 150);
-        assert_eq!(limit(1200, from, (None, None), as_usual).await, 150);
+        assert_eq!(limit(1400, from, (None, None), as_usual).await, 150);
         assert_eq!(
-            limit(900, from, (None, None), as_usual).await,
+            limit(1000, from, (None, None), as_usual).await,
             INITIAL_REQUESTS
         );
     }

@@ -401,6 +401,11 @@ impl Tuning {
     pub fn observe_control(&self, elapsed: Duration) {
         self.control.observe_first(elapsed);
     }
+    #[cfg(test)]
+    pub fn observe_answers(&self, first: Duration, later: Duration) {
+        self.control.observe_first(first);
+        self.control.observe(later);
+    }
     /// Whether the endpoint is far enough away that small objects' requests
     /// spend nearly all their time waiting for it. Tigris uploads keep the
     /// usual start, which measured faster there.
@@ -429,11 +434,10 @@ impl Tuning {
     pub fn configure(&self, initial: usize, ceiling: usize, gradual: bool) {
         self.requests.configure(initial, ceiling, gradual);
     }
-    /// Go on with `most` requests as soon as the first ones show that the path is fast, going
-    /// by what arrives of files of this `size`.
-    pub fn widen_if_fast(&self, most: usize, size: u64) {
+    /// Go on with `most` requests as soon as the first ones show that the path is fast.
+    pub fn widen_if_fast(&self, most: usize) {
         let sockets = self.control.ahead.sockets.clone();
-        let moves_fast = widening::moves_fast(size, move || sockets.moved());
+        let moves_fast = widening::moves_fast(move || sockets.sent());
         self.requests.widen_if(moves_fast, most);
     }
     /// Open connections for so many requests, which will be sent at once when the

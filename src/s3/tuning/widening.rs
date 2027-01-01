@@ -14,29 +14,27 @@ use std::{
 };
 use tokio::time::Instant;
 
-/// What has to arrive in some moment: as much as one of the files, but no more than this,
-/// which takes a path of a gigabit per second. No path delivers faster than it is, so a
-/// short time tells.
-const ENOUGH: u64 = 640 << 10;
+/// What has to arrive in some moment, which takes somewhat more than a gigabit per second. No
+/// path delivers faster than it is, so a short time tells.
+const ENOUGH: u64 = 800_000;
 const MOMENT: Duration = Duration::from_millis(5);
 const LOOK: Duration = Duration::from_millis(3);
 /// If it takes this long, as when other files are removed first, there is less of a hurry.
 const SOON: Duration = Duration::from_secs(5);
 const LOOK_LATER: Duration = Duration::from_millis(10);
 
-/// Tells whether the path is fast, going by what all connections have `moved` so far, for
-/// files of this `size`.
-pub(super) fn moves_fast(size: u64, moved: impl Fn() -> u64) -> impl FnMut() -> bool {
-    let needs = size.min(ENOUGH) as f64 / MOMENT.as_secs_f64();
-    let mut seen = VecDeque::from([(Instant::now(), moved())]);
+/// Tells whether the path is fast, going by what all connections have `moved` so far.
+pub(super) fn moves_fast(moved: impl Fn() -> u64) -> impl FnMut() -> bool {
+    let needs = ENOUGH as f64 / MOMENT.as_secs_f64();
+    let mut seen = VecDeque::new();
     move || {
         let (now, moved) = (Instant::now(), moved());
+        seen.push_back((now, moved));
         // The last one that is a moment ago.
         while seen.get(1).is_some_and(|(at, _)| now - *at >= MOMENT) {
             seen.pop_front();
         }
         let (at, before) = seen[0];
-        seen.push_back((now, moved));
         let (took, bytes) = (now - at, moved.saturating_sub(before));
         took >= MOMENT && bytes as f64 >= needs * took.as_secs_f64()
     }

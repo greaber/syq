@@ -693,12 +693,13 @@ impl Engine {
         } else {
             self.tuning.configure(initial, capacity, gradual);
             self.configure_source(initial, capacity, gradual);
-            // If less than another round of files waits, each gets a slot soon anyway.
-            let waits = count >= 2 * initial as u64;
+            // If less than another round of files waits, each gets a slot soon anyway. Small
+            // files hardly wait for the path.
+            let waits = count >= 2 * initial as u64 && !tiny;
             let more = suits.filter(|&suits| suits.min(objects) > initial && waits);
             // A storage helper does not tell what its connections send.
             if let Some(more) = more.filter(|_| self.options.gateway.is_none()) {
-                self.tuning.widen_if_fast(more, average);
+                self.tuning.widen_if_fast(more);
             }
         }
         self.tuning.ahead().wait_for_pool(wait_for_pool);

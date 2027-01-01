@@ -332,26 +332,17 @@ pub(crate) fn tcp_socket_info(stream: &TcpStream) -> Option<TcpSocketStats> {
     })
 }
 
-/// What a connection has moved, both ways, as far as its other end has confirmed it. `None`
+/// What the other end of a connection has confirmed to have, if this system tells. `None` also
 /// if packets were lost or overtook others: what follows a gap only counts once that is
 /// closed, and then all at once, which says nothing about the speed.
 #[cfg(target_os = "linux")]
-pub(crate) fn moved_without_gaps(socket: &impl AsRawFd) -> Option<u64> {
+pub(crate) fn sent_without_gaps(socket: &impl AsRawFd) -> Option<u64> {
     let (info, _) = linux_info(socket)?;
-    let gaps = info.tcpi_total_retrans > 0 || info.tcpi_rcv_ooopack > 0;
-    (!gaps).then(|| info.tcpi_bytes_acked + info.tcpi_bytes_received)
+    let gaps = info.tcpi_total_retrans > 0 || info.tcpi_reord_seen > 0;
+    (!gaps).then_some(info.tcpi_bytes_acked)
 }
-/// Darwin does not count what was confirmed, but it tells what is still on its way.
-#[cfg(target_os = "macos")]
-pub(crate) fn moved_without_gaps(socket: &impl AsRawFd) -> Option<u64> {
-    let (info, len) = darwin_info(socket)?;
-    let gaps = info.tcpi_txretransmitbytes > 0 || info.tcpi_rxoutoforderbytes > 0;
-    let moved = info.tcpi_txbytes + info.tcpi_rxbytes;
-    (len == std::mem::size_of_val(&info) && !gaps)
-        .then(|| moved.saturating_sub(info.tcpi_snd_sbbytes.into()))
-}
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(crate) fn moved_without_gaps<S>(_socket: &S) -> Option<u64> {
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn sent_without_gaps<S>(_socket: &S) -> Option<u64> {
     None
 }
 
@@ -402,7 +393,7 @@ pub(super) struct DarwinTcpConnectionInfo {
 }
 
 #[cfg(target_os = "macos")]
-fn darwin_info(stream: &impl AsRawFd) -> Option<(DarwinTcpConnectionInfo, usize)> {
+fn darwin_info(stream: &TcpStream) -> Option<(DarwinTcpConnectionInfo, usize)> {
     let mut info: DarwinTcpConnectionInfo = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<DarwinTcpConnectionInfo>() as libc::socklen_t;
     let result = unsafe {

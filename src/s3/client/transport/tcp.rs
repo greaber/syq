@@ -30,13 +30,12 @@ const HEAD_START: Duration = Duration::from_millis(300);
 #[derive(Debug, Default)]
 pub(in crate::s3) struct Sockets(Mutex<HashSet<RawFd>>);
 impl Sockets {
-    /// What those have moved that have lost nothing. This shows how fast the path is at a
-    /// time, and not what was copied: connections can end or lose something at any time.
-    pub fn moved(&self) -> u64 {
+    /// What has arrived from those that have lost nothing. This shows how fast the path is
+    /// at a time, and not what was copied: connections can end or lose something at any time.
+    pub fn sent(&self) -> u64 {
         let open = self.0.lock().unwrap();
-        open.iter()
-            .filter_map(crate::conn::moved_without_gaps)
-            .sum()
+        let sent = open.iter().map(crate::conn::sent_without_gaps);
+        sent.flatten().sum()
     }
 }
 
@@ -181,9 +180,9 @@ mod tests {
     use super::*;
 
     /// What the system takes to send only counts once the other end has confirmed it.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn what_waits_in_the_system_has_not_moved() {
+    async fn what_waits_in_the_system_has_not_arrived() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let sockets = Arc::new(Sockets::default());
@@ -192,20 +191,22 @@ mod tests {
         let (mut peer, _) = listener.accept().await.unwrap();
         stream.write_all(&[1; 1000]).await.unwrap();
         peer.read_exact(&mut [0; 1000]).await.unwrap();
-        peer.write_all(&[1; 500]).await.unwrap();
-        stream.read_exact(&mut [0; 500]).await.unwrap();
-        while sockets.moved() < 1500 {
+        // What comes from there does not count.
+        peer.write_all(&[1; 5000]).await.unwrap();
+        stream.read_exact(&mut [0; 5000]).await.unwrap();
+        while sockets.sent() < 1000 {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
+        assert!(sockets.sent() < 1500, "{}", sockets.sent());
         // Nobody reads this, so at some time the system takes no more.
-        let (piece, mut taken) = (vec![2; 1 << 20], 1500);
+        let (piece, mut taken) = (vec![2; 1 << 20], 1000);
         let full = Duration::from_millis(300);
         while let Ok(more) = tokio::time::timeout(full, stream.write(&piece)).await {
             taken += more.unwrap() as u64;
         }
-        assert!(sockets.moved() < taken, "{taken}");
+        assert!(sockets.sent() < taken, "{taken}");
         drop(stream);
-        assert_eq!(sockets.moved(), 0);
+        assert_eq!(sockets.sent(), 0);
     }
 
     /// A machine without IPv6 gets to know why it cannot connect over IPv4, in whatever
