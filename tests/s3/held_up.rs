@@ -72,12 +72,15 @@ pub(super) fn serve(
         ]
     };
     match method {
+        "HEAD" if target.contains("/tree/old") => reply(socket, 200, &object(9), b"", true),
         "HEAD" if fault != "held-up-download" => reply(socket, 404, &[], b"", true),
         "HEAD" => reply(socket, 200, &object(PARTS * PART), b"", true),
-        "GET" if target.contains("list-type=") => xml(
-            socket,
-            "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
-        ),
+        "GET" if target.contains("list-type=") => {
+            let old = "<Contents><Key>tree/old</Key><Size>9</Size><ETag>\"old\"</ETag><LastModified>2020-09-13T12:26:40.000Z</LastModified></Contents>";
+            let old = if fault == "held-up-hung" { old } else { "" };
+            let list = format!("<ListBucketResult><IsTruncated>false</IsTruncated>{old}</ListBucketResult>");
+            xml(socket, &list)
+        }
         "GET" => {
             let range = headers["range"].strip_prefix("bytes=").unwrap();
             let (start, end) = range.split_once('-').unwrap();
@@ -123,6 +126,31 @@ pub(super) fn serve(
                 }
             } else if socket.read_exact(&mut body).is_err() {
                 return;
+            }
+            reply(socket, 200, &[("ETag".into(), "\"put\"".into())], b"", false);
+        }
+        // The service has one of several files for 4 seconds before it looks whether something has
+        // that name by now. Another attempt is stored at once. Somebody else has stored another
+        // file since the listing, and one was there before.
+        "PUT" if fault == "held-up-hung" => {
+            let mut body = vec![0; headers["content-length"].parse().unwrap()];
+            socket.read_exact(&mut body).unwrap();
+            let name = target.split('?').next().unwrap().rsplit('/').next().unwrap();
+            let if_new = headers.get("if-none-match").is_some_and(|value| value == "*");
+            if name == "taken" && if_new {
+                let error = b"<Error><Code>PreconditionFailed</Code></Error>";
+                return reply(socket, 412, &[], error, false);
+            }
+            assert_eq!(if_new, !["taken", "old"].contains(&name), "{target}");
+            if name == "hung" {
+                if came.fetch_add(1, Ordering::SeqCst) == 0 {
+                    thread::sleep(Duration::from_secs(4));
+                }
+                if gate.0.swap(true, Ordering::SeqCst) {
+                    gate.1.store(true, Ordering::SeqCst);
+                    let error = b"<Error><Code>PreconditionFailed</Code></Error>";
+                    return reply(socket, 412, &[], error, false);
+                }
             }
             reply(socket, 200, &[("ETag".into(), "\"put\"".into())], b"", false);
         }
@@ -516,6 +544,39 @@ fn a_stream_accepted_before_it_was_sent_fails() {
         let aborted = server.gate.0.load(Ordering::SeqCst);
         assert_eq!(aborted, length > PART, "{text}");
         assert_eq!(server.probes.load(Ordering::SeqCst), 1, "{length}");
+    }
+}
+
+/// A service that refuses a new file once something has its name can get another attempt beside
+/// one that it does not answer. Then the first one does no harm, however late it is.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_new_file_that_is_not_answered_comes_twice_and_is_stored_once() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let server = Server::start("held-up-hung");
+    std::fs::create_dir(temp.path().join("tree")).unwrap();
+    // The others are as large, so they tell how long an answer usually takes.
+    for name in ["a", "b", "c", "d", "e", "f", "old", "taken", "hung"] {
+        std::fs::write(temp.path().join("tree").join(name), [0; 100]).unwrap();
+    }
+    let port = server.address.rsplit_once(':').unwrap().1;
+    let started = std::time::Instant::now();
+    let output = server
+        .command_with_part_size(temp.path(), 1, false)
+        .env("SYQ_TEST_S3_AWS_NAMES_ARE_LOOPBACK", "1")
+        .args(["--s3-endpoint"])
+        .arg(format!("http://s3.us-east-1.amazonaws.com:{port}"))
+        .args(["--srcs-in", "tree", "--to", "s3://bucket", "--into", "tree"])
+        .capture_output()
+        .unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(4), "{took:?}");
+    assert_eq!(server.probes.load(Ordering::SeqCst), 2);
+    // The copy is over by then.
+    while !server.gate.1.load(Ordering::SeqCst) {
+        assert!(started.elapsed() < HELD, "the first one was never refused");
+        thread::sleep(Duration::from_millis(50));
     }
 }
 

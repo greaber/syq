@@ -89,10 +89,8 @@ impl Upload<'_> {
                 .algorithm
                 .header(Algorithm::Md5, self.checksum)
                 .or_else(|| fallback.clone());
-            let part = self
-                .part
-                .map(|_| (attempt, waited || attempt == self.retries));
-            let call = super::client::part_try(part, send(header));
+            let last = waited || attempt == self.retries;
+            let call = super::client::upload_try(attempt, last, send(header));
             let result = match self.slot {
                 Some(slot) => slot.run(call).await?,
                 None => call.await?,
@@ -210,10 +208,10 @@ pub(super) mod tests {
         assert_eq!(result.unwrap_err().code(), Some("BadDigest"));
     }
 
-    /// A part has longer each time, and the last time as long as any.
+    /// An upload has longer each time, and the last time as long as any.
     #[tokio::test(start_paused = true)]
-    async fn each_try_at_a_part_knows_how_many_have_failed() {
-        use crate::s3::client::for_tests::{Doubled, NoAnswer};
+    async fn each_try_knows_how_many_have_failed() {
+        use crate::s3::client::{Doubled, NoAnswer};
         use aws_smithy_runtime_api::client::result::ConnectorError;
         use std::time::Duration;
         /// What the service does with a try.
@@ -225,42 +223,33 @@ pub(super) mod tests {
             Waits(u64),
         }
         use Does::*;
-        let last = Some(u32::MAX);
+        let last = u32::MAX;
         let (flag, outage) = (AtomicBool::new(false), Default::default());
-        for (part, retries, does, known) in [
-            (Some(1), 2, &[Fails; 3][..], &[Some(0), Some(1), last][..]),
-            (Some(1), 2, &[Waits(300); 3], &[Some(0), Some(1), last]),
-            (Some(1), 0, &[Fails], &[last]),
-            (None, 1, &[Fails; 2], &[None; 2]),
+        for (retries, does, known) in [
+            (2, &[Fails; 3][..], &[0, 1, last][..]),
+            (2, &[Waits(300); 3], &[0, 1, last]),
+            (0, &[Fails], &[last]),
             // The longest time is in vain twice at most. Other errors have their usual retries.
-            (Some(1), 10, &[Waits(1200); 2], &[Some(0), last]),
+            (10, &[Waits(1200); 2], &[0, last]),
             (
-                Some(1),
                 4,
                 &[Fails, Waits(1200), Fails, Waits(1200)],
-                &[Some(0), Some(1), last, last],
+                &[0, 1, last, last],
             ),
             (
-                Some(1),
                 4,
                 &[Waits(1200), Fails, Fails, Stores],
-                &[Some(0), last, last, last],
+                &[0, last, last, last],
             ),
-            (
-                Some(1),
-                2,
-                &[Waits(1200), Fails, Fails],
-                &[Some(0), last, last],
-            ),
+            (2, &[Waits(1200), Fails, Fails], &[0, last, last]),
         ] {
             let upload = Upload {
-                part,
                 retries,
                 ..upload(&flag, &outage)
             };
             let tries = std::sync::Mutex::new(Vec::new());
             let send = |_| async {
-                let doubled = Doubled::current().map(|Doubled(doubled)| doubled);
+                let Doubled(doubled) = Doubled::current().unwrap();
                 let mut tries = tries.lock().unwrap();
                 tries.push(doubled);
                 Ok(match does[tries.len() - 1] {

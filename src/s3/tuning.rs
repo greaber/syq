@@ -71,11 +71,13 @@ use apart::Apart;
 use early::Early;
 use opening::Opening;
 use overdue::Overdue;
-pub(super) use overdue::{is_second_try, tries, Part};
+pub(super) use overdue::{is_second_try, tries, Part, Report};
 pub(super) use peers::Peers;
 use pressure::{Change, Next, Pressure};
 use relief::Relief;
 pub(super) use relief::{Flight, Piece, VAIN};
+pub(super) use silent::has_taken_name;
+use silent::Silent;
 use std::{
     collections::VecDeque,
     future::Future,
@@ -97,6 +99,7 @@ mod overdue;
 mod peers;
 mod pressure;
 mod relief;
+mod silent;
 mod widening;
 
 /// The bytes that a new connection usually sends in its first round trip.
@@ -1013,6 +1016,8 @@ struct State {
     /// The long uploads in flight, and the downloads.
     overdue: Overdue,
     relief: Relief,
+    /// The new files in flight.
+    silent: Silent,
 }
 impl State {
     fn advance(&mut self, now: Instant) {
@@ -1702,6 +1707,7 @@ impl Budget {
                 early: Early::default(),
                 overdue: Overdue::default(),
                 relief: Relief::default(),
+                silent: Silent::default(),
             }),
             changed: Notify::new(),
             room: watch::Sender::new(limit),
@@ -1814,6 +1820,7 @@ impl Budget {
         state.early.restart();
         state.overdue.restart();
         state.relief.restart();
+        state.silent.restart();
         state.changed(initial.clamp(1, max), now);
         // Requests may be waiting for a pause to end, whatever the limit was.
         self.publish(&mut state, 0, now);

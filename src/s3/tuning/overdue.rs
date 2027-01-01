@@ -10,7 +10,8 @@
 //!
 //! An upload has to start over, so what uploads send twice is kept to an eighth
 //! of what the copy has sent. One whose body the connection has taken does not
-//! start over, however long the answer takes: the service may have stored it.
+//! start over, however long the answer takes: the service may have stored it. Only
+//! for new files can a service make sure that it stores just one (`silent`).
 //!
 //! At the end of a copy, the path has room again, but a connection takes seconds
 //! to use what the others leave. So a late upload gets a second try there, on a
@@ -505,6 +506,16 @@ impl Overdue {
             }
         }
     }
+    /// An upload of so many `bytes` that it did not follow has succeeded.
+    pub fn sent(&mut self, bytes: u64) {
+        self.done += if bytes < LONG { bytes } else { 0 };
+    }
+    /// Count so many `bytes` that an upload sends again, if it may.
+    pub fn sends_again(&mut self, bytes: u64) -> bool {
+        let affords = self.affords(bytes);
+        self.vain += if affords { bytes } else { 0 };
+        affords
+    }
     /// Whether uploads may send so many more `bytes` in vain.
     fn affords(&self, bytes: u64) -> bool {
         self.vain + bytes <= self.done / TWICE
@@ -724,7 +735,9 @@ impl Permit {
                 Some(Part { again, helper, .. }) => self.attempt(length, !again).through(helper),
                 None => self.attempt(length, false),
             };
-            let sent = TRIES.scope(Default::default(), self.send_once(&attempt, &send));
+            // Whoever gives a whole file another attempt beside this one has said so.
+            let tries = tries().unwrap_or_default();
+            let sent = TRIES.scope(tries, self.send_once(&attempt, &send));
             let sent = sent.await;
             if let Some(part) = part.filter(|_| attempt.had_second_try()) {
                 part.second_try.store(true, Relaxed);
@@ -862,9 +875,9 @@ pub(in crate::s3) struct Part<'a> {
 
 tokio::task_local! {
     /// The current task makes the second try of an upload.
-    static SECOND_TRY: ();
+    pub(super) static SECOND_TRY: ();
     /// What it has in common with the first one.
-    static TRIES: stall::Tries;
+    pub(super) static TRIES: stall::Tries;
 }
 /// If the current task makes one of the tries at an upload, this is the same for the other one.
 pub(in crate::s3) fn tries() -> Option<stall::Tries> {
@@ -974,7 +987,8 @@ impl Attempt {
     }
 }
 
-/// Reports what the connection takes of an upload's body.
+/// Reports what the connection takes of an upload's body, if anybody wants to know.
+#[derive(Default)]
 pub(in crate::s3) struct Report {
     moving: Option<Arc<Moving>>,
     sent: Option<u64>,
