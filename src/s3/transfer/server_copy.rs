@@ -351,7 +351,8 @@ impl Engine {
             // The streaming pass already saw this destination list out of
             // byte order. Probe once for listability and emptiness, then
             // let workers check keys with HEAD instead of walking in order.
-            if plan.len() >= 2 && self.upload_keys.get().is_none() {
+            let known = self.upload_keys.get().is_some() || self.target_is_new();
+            if plan.len() >= 2 && !known {
                 self.probe_destination(&self.destination_prefixes()?[0])
                     .await?;
             }

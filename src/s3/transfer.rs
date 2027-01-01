@@ -926,6 +926,11 @@ impl Engine {
             if single_object == Some(false) {
                 self.display().directory.store(true, Relaxed);
             }
+            if self.target_is_new() {
+                // Connections for the files open while the service answers whether
+                // the target is there.
+                self.expect_uploads(&plan);
+            }
             self.check_upload_placement(single_object).await?;
             let listed = self.recall_uploads(&plan).await?;
             let mut unchanged = Vec::new();
@@ -1763,8 +1768,9 @@ impl Engine {
         pruned: &[Vec<u8>],
         key: impl for<'a> Fn(&'a T) -> std::borrow::Cow<'a, str>,
     ) -> Result<()> {
-        // A copy between buckets may have listed all of it beside the source.
-        if !self.args.delete && self.upload_keys.get().is_some() {
+        // A copy between buckets may have listed all of it beside the source. Nor does a
+        // listing tell anything of a new target.
+        if !self.args.delete && (self.upload_keys.get().is_some() || self.target_is_new()) {
             return Ok(());
         }
         if self.args.existing || self.args.ignore_existing {
@@ -2010,6 +2016,12 @@ impl Engine {
             return Ok(());
         }
         let target = local::key_path(&self.args.native.locations.last().unwrap().path)?;
+        if self.target_is_new() {
+            let (requests, bucket) = (&self.tuning.requests, &self.options.bucket);
+            let exists = client::target_exists(&self.client, requests, bucket, &target).await?;
+            anyhow::ensure!(!exists, "S3 destination existence condition failed");
+            return Ok(());
+        }
         let exact = if target.is_empty() {
             false
         } else {
@@ -2022,15 +2034,11 @@ impl Engine {
         } else {
             format!("{target}/")
         };
-        let needs_prefix = self.args.native.target_existence == Existence::Existing
-            && (self.args.native.placement != Placement::As || single_object == Some(false));
+        let needs_prefix =
+            self.args.native.placement != Placement::As || single_object == Some(false);
         let present = (!needs_prefix && exact)
             || client::prefix_exists(&self.client, &self.options.bucket, &prefix).await?;
-        if (self.args.native.target_existence == Existence::New && present)
-            || (self.args.native.target_existence == Existence::Existing && !present)
-        {
-            bail!("S3 destination existence condition failed");
-        }
+        anyhow::ensure!(present, "S3 destination existence condition failed");
         if self.args.native.placement == Placement::As
             && single_object == Some(true)
             && present
