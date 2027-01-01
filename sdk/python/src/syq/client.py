@@ -15,7 +15,7 @@ import threading
 import time
 import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path
 from typing import BinaryIO, TypeVar
@@ -26,7 +26,7 @@ from ._mapping import (
     _Connection, _connection_options, Mapping as FileMapping, _source_options,
 )
 from ._paths import PathArgument, _map_stream_cwd
-from ._report import StderrTail, find_report_url, with_report_url
+from ._report import StderrTail, find_report_url, tell_of_run, with_report_url
 from .managed import managed_executable
 from .bundled import bundled_executable
 from .errors import (
@@ -85,10 +85,8 @@ class Result:
     stdout: bytes
     stderr: bytes
 
-    @property
-    def report_url(self) -> str | None:
-        """See ``SyqError.report_url``."""
-        return find_report_url(self.stderr)
+    # See ``SyqError.report_url``.
+    report_url: str | None = field(default=None, compare=False)
 
 
 def _text_arg(value: str | os.PathLike[str], *, label: str) -> str:
@@ -162,6 +160,7 @@ def run(
         returncode=process.returncode,
         stdout=stdout,
         stderr=stderr,
+        report_url=find_report_url(stderr),
     )
     if check and result.returncode != 0:
         raise SyqProcessError(result)
@@ -176,12 +175,16 @@ def version(*, executable: str | os.PathLike[str] | None = None) -> str:
 
 def _version_from_result(result: Result) -> str:
     try:
-        output = result.stdout.decode("utf-8").strip()
-    except UnicodeDecodeError as error:
-        raise SyqOutputError("syq --version did not return UTF-8") from error
-    prefix = "syq "
-    if not output.startswith(prefix) or len(output) == len(prefix):
-        raise SyqOutputError(f"unexpected syq --version output: {output!r}")
+        try:
+            output = result.stdout.decode("utf-8").strip()
+        except UnicodeDecodeError as error:
+            raise SyqOutputError("syq --version did not return UTF-8") from error
+        prefix = "syq "
+        if not output.startswith(prefix) or len(output) == len(prefix):
+            raise SyqOutputError(f"unexpected syq --version output: {output!r}")
+    except SyqOutputError as error:
+        tell_of_run(error, result)
+        raise
     return output[len(prefix) :]
 
 
@@ -1313,21 +1316,14 @@ def _next_stream_entry(
         if line is None:
             returncode = process.finish()
             if returncode != 0:
-                raise SyqProtocolError(
-                    f"syq {command} exited with status {returncode}",
-                    returncode=returncode,
-                    stderr=process.stderr,
-                )
+                raise SyqProtocolError(f"syq {command} exited with status {returncode}")
             raise StopIteration
         return parse(line)
     except StopIteration:
         raise
     except BaseException as error:
         process.abort()
-        if isinstance(error, SyqProtocolError):
-            error.returncode = process.returncode
-            error.stderr = process.stderr
-            error.report_url = process.report_url
+        tell_of_run(error, process)
         raise
 
 
@@ -1687,10 +1683,7 @@ class Client:
             process.abort()
             if callbacks is not None and callbacks._error is not None:
                 error = callbacks._error
-            if isinstance(error, SyqProtocolError):
-                error.returncode = process.returncode
-                error.stderr = process.stderr
-                error.report_url = process.report_url
+            tell_of_run(error, process)
             raise error
         if check and result.status is not OperationStatus.SUCCESS:
             raise SyqOperationError(result, stderr=process.stderr)

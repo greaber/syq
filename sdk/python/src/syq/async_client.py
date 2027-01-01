@@ -28,7 +28,7 @@ from ._callback_runtime import Callbacks, _TIMEOUT_ERRORS, _run_callback
 from ._stream_endpoints import StreamSource, StreamDestination
 from ._streams import AsyncStreamReader, AsyncStreamWriter
 from ._defaults import CLIENT_DEFAULT, Timeout, resolve_timeout
-from ._report import StderrTail, with_report_url
+from ._report import StderrTail, find_report_url, tell_of_run, with_report_url
 from ._mapping import (
     _Connection, _connection_options, AsyncMapping, _ContextMapping, _source_options,
 )
@@ -258,6 +258,7 @@ async def _run(
         returncode=process.returncode,
         stdout=stdout,
         stderr=stderr,
+        report_url=find_report_url(stderr),
     )
     if check and result.returncode != 0:
         raise SyqProcessError(result)
@@ -445,21 +446,14 @@ async def _next_async_stream_entry(
         if line is None:
             returncode = await process.finish()
             if returncode != 0:
-                raise SyqProtocolError(
-                    f"syq {command} exited with status {returncode}",
-                    returncode=returncode,
-                    stderr=process.stderr,
-                )
+                raise SyqProtocolError(f"syq {command} exited with status {returncode}")
             raise StopAsyncIteration
         return parse(line)
     except StopAsyncIteration:
         raise
     except BaseException as error:
         await process.abort()
-        if isinstance(error, SyqProtocolError):
-            error.returncode = process.returncode
-            error.stderr = process.stderr
-            error.report_url = process.report_url
+        tell_of_run(error, process)
         raise
 
 
@@ -902,10 +896,7 @@ class AsyncClient:
             )
         except BaseException as error:
             await process.abort()
-            if isinstance(error, SyqProtocolError):
-                error.returncode = process.returncode
-                error.stderr = process.stderr
-                error.report_url = process.report_url
+            tell_of_run(error, process)
             raise
         if check and result.status is not OperationStatus.SUCCESS:
             raise SyqOperationError(result, stderr=process.stderr)

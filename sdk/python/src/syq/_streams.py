@@ -11,7 +11,7 @@ from collections.abc import Awaitable, Callable, Mapping
 
 from ._paths import PathArgument
 from ._payload_io import OwnedPayload
-from ._report import StderrTail, with_report_url
+from ._report import StderrTail, tell_of_run, with_report_url
 from .errors import SyqInvocationError, SyqProcessError, SyqProtocolError
 from .models import CpResult
 from .protocol import AutomationDecoder
@@ -180,13 +180,17 @@ class _Process:
 
     def wait_prepared(self) -> None:
         self.prepared.wait()
-        if self.results_error is not None:
-            self.abort()
-            raise self.results_error
-        if not self.transfer_ready:
-            self.finish()
-            if not self.skipped and not self.dry_run:
-                raise SyqProtocolError("stream ended without becoming ready")
+        try:
+            if self.results_error is not None:
+                self.abort()
+                raise self.results_error
+            if not self.transfer_ready:
+                self.finish()
+                if not self.skipped and not self.dry_run:
+                    raise SyqProtocolError("stream ended without becoming ready")
+        except SyqProtocolError as error:
+            tell_of_run(error, self)
+            raise
 
     def _deadline(self) -> None:
         if not self.done.wait(self.timeout):
@@ -219,6 +223,8 @@ class _Process:
             # Keep the watchdog active until their owners actually close them.
             self.drain.join()
             self.results_drain.join()
+            if self.result is not None:
+                self.result = with_report_url(self.result, self.report_url)
             self.done.set()
             if self.watchdog is not None:
                 self.watchdog.join()
@@ -228,17 +234,21 @@ class _Process:
                 control.close()
             self.payload.close()
 
+    @property
+    def returncode(self) -> int | None:
+        return self.process.returncode
+
+    @property
+    def report_url(self) -> str | None:
+        return self.stderr.report_url
+
     def failure(self) -> SyqProcessError:
         from .client import Result
-        error = SyqProcessError(Result(self.argv, self.process.returncode, b"", bytes(self.stderr)))
-        error.report_url = self.stderr.report_url
-        return error
+        return SyqProcessError(Result(self.argv, self.process.returncode, b"", bytes(self.stderr), self.report_url))
 
     def finish(self) -> None:
         self.process.wait()
         self._release()
-        if self.result is not None:
-            self.result = with_report_url(self.result, self.stderr.report_url)
         if self.cleanup_expired or (self.expired and self.process.returncode != 0):
             raise subprocess.TimeoutExpired(self.argv, self.timeout, stderr=bytes(self.stderr))
         if self.process.returncode == 0:
@@ -247,7 +257,7 @@ class _Process:
                     raise self.results_error
                 self.decoder.finish(0)
             except SyqProtocolError as error:
-                error.report_url = self.stderr.report_url
+                tell_of_run(error, self)
                 raise
             return
         if self.process.returncode:

@@ -19,6 +19,8 @@ class SyqError(Exception):
     """
 
     report_url: str | None = None
+    # Whether it says how the run ended that it is from.
+    _tells_of_run = False
 
     def __str__(self) -> str:
         text = super().__str__()

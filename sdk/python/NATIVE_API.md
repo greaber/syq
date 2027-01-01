@@ -738,7 +738,7 @@ removal visits, so a directory selector can account for many entries.
 | `dry_run` | `bool` | Whether this was a preview |
 | `errors` | `int` | Counted errors |
 | `timings` | `Timings` | Time spent in each phase, in milliseconds |
-| `report_url` | `str` or `None` | Where to [report something unexpected](#reporting-something-unexpected), which can also happen in a successful run. Not set on the event that `on_event` gets |
+| `report_url` | `str \| None` | Where to [report something unexpected](#reporting-something-unexpected), which can also happen in a successful run. Not set on the event that `on_event` gets |
 | `protocol` | `ProtocolMetadata` | Automation envelope; also present on every event |
 
 ### Timings
@@ -1082,7 +1082,7 @@ and presses **Send report**, so show it to someone if your program can:
 
 ```python
 try:
-    syq.cp("data", to="s3://bucket")
+    syq.cp("data", to="s3://bucket", into="backup")
 except syq.SyqError as error:
     if error.report_url:
         show_to_user(error.report_url)
@@ -1090,7 +1090,8 @@ except syq.SyqError as error:
 ```
 
 The text of the error ends with the link as well, so it also shows up in
-tracebacks and logs. See
+tracebacks and logs. Results have a `.report_url` too, since something
+unexpected can also happen in a run that succeeds. See
 [what the link holds](https://greaber.github.io/syq/install.html#if-something-unexpected-happens).
 <!-- ANCHOR_END: results -->
 
@@ -1139,7 +1140,7 @@ Frozen dataclass returned by `run()` and held in `SyqProcessError.result`:
 | `returncode` | `int` | Process exit status |
 | `stdout` | `bytes` | Complete captured standard output |
 | `stderr` | `bytes` | Complete captured standard error |
-| `report_url` | `str` or `None` | The [link for a report](https://greaber.github.io/syq/python-results.html#reporting-something-unexpected) in it, if any |
+| `report_url` | `str \| None` | The [link for a report](https://greaber.github.io/syq/python-results.html#reporting-something-unexpected) in it, if any |
 
 <a id="compatibility-and-versioning"></a>
 <a id="syq-language-sdks"></a>
