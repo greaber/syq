@@ -74,13 +74,15 @@ fn run_beside_tcp(t: &Tmp, pull: bool, dst: &str, add: impl Fn(&mut Command)) ->
 }
 
 /// Repeat a `copy` to `dst` until it finds out whether UDP or another way is faster, which it
-/// says with `SYQ_DEBUG`. On a busy machine, it may have copied everything before.
+/// says with `SYQ_DEBUG`. On a busy machine, it may have copied everything before, or before
+/// anything went the other way.
 fn until_compared(t: &Tmp, dst: &str, copy: impl Fn() -> Output) -> Output {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         let out = copy();
         let log = stderr_of(&out);
-        if log.contains("UDP reached") {
+        let said = log.lines().find(|line| line.contains("UDP reached"));
+        if said.is_some_and(|said| !said.contains(" 0 B/s")) {
             return out;
         }
         // It has to be right all the same.
