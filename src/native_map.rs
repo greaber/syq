@@ -176,9 +176,7 @@ struct MapSelection {
 /// What is left of a walk, the next last.
 enum Work {
     /// An entry, with its directory if it is one.
-    Entry(Row, Option<Arc<Directory>>),
-    /// A filter failure, reported in its place in walk order.
-    Failed(anyhow::Error),
+    Entry(Entry, Option<Arc<Directory>>),
     /// A directory to read.
     Directory(Arc<Directory>),
 }
@@ -352,14 +350,15 @@ fn emit_selection(
 ) -> Result<()> {
     let (metadata, root_entry) = selected_root(&selection)?;
     check_selected_root(location, root_entry.kind)?;
-    let directory = root_entry.kind == Kind::Dir;
     if location.selection != SourceSelection::Contents {
-        let src = &selection.emitted_source;
-        if let Some(row) = Row::selected(&out.policy, src, root_entry)? {
-            row.write(out, src, destination_prefix)?;
-        }
+        emit(
+            out,
+            &selection.emitted_source,
+            destination_prefix,
+            &root_entry,
+        )?;
     }
-    if !directory {
+    if root_entry.kind != Kind::Dir {
         return Ok(());
     }
     walk_directory(
@@ -400,16 +399,15 @@ fn walk_directory(
     let mut pending = vec![Work::Directory(reader.start(b"", metadata))];
     while let Some(work) = pending.pop() {
         match work {
-            Work::Failed(error) => return Err(error),
-            Work::Entry(row, directory) => {
-                let relative = &row.path;
+            Work::Entry(entry, directory) => {
+                let relative = &entry.path;
                 let source = joined(source_prefix, relative, &mut src);
                 let destination = if same {
                     source
                 } else {
                     joined(destination_prefix, relative, &mut dst)
                 };
-                row.write(out, source, destination)?;
+                emit(out, source, destination, &entry)?;
                 pending.extend(directory.map(Work::Directory));
             }
             Work::Directory(directory) => {
@@ -417,22 +415,9 @@ fn walk_directory(
                 // also where that comes in parts, so that an entry that cannot
                 // be read leaves out its siblings too.
                 let start = pending.len();
-                let mut failed = false;
                 reader.take_whole(&directory, |found| {
                     let (entry, directory, ..) = found.map_err(|(_, error)| error)?;
-                    // Finish inspection even after a filter error, but don't
-                    // evaluate more conditions that the walk won't reach.
-                    if failed {
-                        return Ok(());
-                    }
-                    match Row::selected(&out.policy, source_prefix, entry) {
-                        Ok(Some(row)) => pending.push(Work::Entry(row, directory)),
-                        Ok(None) => {}
-                        Err(error) => {
-                            pending.push(Work::Failed(error));
-                            failed = true;
-                        }
-                    }
+                    pending.push(Work::Entry(entry, directory));
                     Ok(())
                 })?;
                 pending[start..].reverse();
@@ -456,53 +441,29 @@ fn hold_map_selection_for_test() -> Result<()> {
     Ok(())
 }
 
-/// After selection the mapping needs neither the rest of the metadata
-/// nor the target of a symlink.
-struct Row {
-    path: Vec<u8>,
-    kind: Kind,
-    size: u64,
-    mtime: i64,
-}
-
-impl Row {
-    fn selected(
-        policy: &crate::expression::Policy,
-        root: &[u8],
-        entry: Entry,
-    ) -> Result<Option<Self>> {
-        if policy.selection.is_some()
-            && !policy.selects(
-                &crate::expression::file_from_entry(&entry),
-                crate::expression::source_path(root, &entry.path),
-            )?
-        {
-            return Ok(None);
-        }
-        Ok(Some(Self {
-            path: entry.path,
-            kind: entry.kind,
-            size: entry.size,
-            mtime: entry.mtime,
-        }))
+fn emit(out: &mut Emitter<'_, impl Write>, src: &[u8], dst: &[u8], entry: &Entry) -> Result<()> {
+    if out.policy.selection.is_some()
+        && !out.policy.selects(
+            &crate::expression::file_from_entry(entry),
+            crate::expression::source_path(src, &entry.path),
+        )?
+    {
+        return Ok(());
     }
-
-    fn write(&self, out: &mut Emitter<'_, impl Write>, src: &[u8], dst: &[u8]) -> Result<()> {
-        let kind = match self.kind {
-            Kind::Dir => "dir",
-            Kind::File => "file",
-            Kind::Symlink => "symlink",
-            _ => "special",
-        };
-        out.entry(
-            src,
-            dst,
-            Some(kind),
-            (self.kind == Kind::File).then_some(self.size),
-            (self.kind == Kind::File).then_some(self.mtime),
-            None,
-        )
-    }
+    let kind = match entry.kind {
+        Kind::Dir => "dir",
+        Kind::File => "file",
+        Kind::Symlink => "symlink",
+        _ => "special",
+    };
+    out.entry(
+        src,
+        dst,
+        Some(kind),
+        (entry.kind == Kind::File).then_some(entry.size),
+        (entry.kind == Kind::File).then_some(entry.mtime),
+        None,
+    )
 }
 
 fn tagged(value: &str) -> TaggedPath<'_> {
@@ -528,6 +489,26 @@ fn display(path: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_both_paths_before_encoding_a_mapping() {
+        let mut bytes = Vec::new();
+        let mut emitter = Emitter {
+            out: &mut bytes,
+            fields: &[],
+            policy: crate::expression::Policy::default(),
+        };
+        for (src, dst, message) in [
+            (b"/bad".as_slice(), b"/bad".as_slice(), "src path"),
+            (b"\xff", b"\xff", "not valid UTF-8"),
+            (b"\xff", b"../bad", "dst path"),
+            (b"good", b"\xfe", "not valid UTF-8"),
+        ] {
+            let error = emitter.entry(src, dst, None, None, None, None).unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+        }
+        assert!(bytes.is_empty());
+    }
 
     /// Everything in a directory has been read before any of it is printed, also
     /// in one that is read in parts, so an entry that goes missing meanwhile
