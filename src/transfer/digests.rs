@@ -85,8 +85,7 @@ impl Worker {
     pub(super) fn digest_candidate(&self, idx: usize) -> bool {
         if self.opts.mapping_expected_hashes.is_empty()
             || self.opts.dry_run
-            || (self.opts.same_host
-                && (self.opts.reuses_blocks() || !self.opts.batch_local_digests.load(Relaxed)))
+            || (self.opts.same_host && self.opts.reuses_blocks())
             || self.opts.restricted_receiver
             || self.opts.snapshots.enabled()
             || self.opts.tuning.force_ranges()
@@ -97,11 +96,18 @@ impl Worker {
         let job = &jobs[idx];
         job.attempt == 0
             && !job.compare_per_file
+            && !jobs.needs_digest_repair(idx)
             && !(self.opts.hardlinks && job.entry.nlink > 1)
             && job.entry.size <= self.digest_file_limit()
-            && jobs
-                .destination(idx)
-                .is_some_and(|existing| self.digest_decides(job, existing))
+            && jobs.destination(idx).is_some_and(|existing| {
+                // A network mount can be nested below a local directory.
+                // Leave its reads, and those of unknown devices, independent.
+                (!self.opts.same_host
+                    || self.opts.local_devices.get().is_some_and(|devices| {
+                        devices.contains(&job.entry.dev) && devices.contains(&existing.identity().0)
+                    }))
+                    && self.digest_decides(job, existing)
+            })
     }
 
     /// Claim files near `idx` whose expected hashes decide too, and keep
@@ -122,6 +128,7 @@ impl Worker {
             // A few large files can hold most of the bytes to hash.
             true,
         );
+        let _checks = self.sched.begin_digest_checks(idx, &peers);
         let (peers, others): (Vec<usize>, Vec<usize>) =
             peers.into_iter().partition(|&i| self.digest_candidate(i));
         self.sched.return_comparison_peers(&others);
@@ -203,17 +210,23 @@ impl Worker {
                             }
                             other => bail!("unexpected response {other:?}"),
                         };
-                        let mut kept = Vec::new();
-                        for (i, check) in group.into_iter().zip(checked) {
-                            if check.is_ok() {
-                                kept.push(i);
-                            } else if self.compares_whole_here() {
-                                // As after ValidateDigest failed for this file, try
-                                // the kernel copy. Publication still checks the hash.
-                                self.sched.jobs.lock().unwrap()[files[i]].compared = true;
-                            } else {
-                                self.sched.jobs.lock().unwrap()[files[i]].compare_per_file = true;
-                            }
+                        let mut kept = group;
+                        if checked.iter().any(|check| check.is_err()) {
+                            let mut all = self.sched.jobs.lock().unwrap();
+                            let mut results = checked.iter();
+                            kept.retain(|&i| {
+                                if results.next().unwrap().is_ok() {
+                                    return true;
+                                }
+                                if self.compares_whole_here() {
+                                    // As after ValidateDigest failed for this file, try
+                                    // the kernel copy. Publication still checks the hash.
+                                    all.failed_digest(files[i]);
+                                } else {
+                                    all[files[i]].compare_per_file = true;
+                                }
+                                false
+                            });
                         }
                         // Nothing more is changed once the copy is aborted.
                         if kept.is_empty() || self.sched.is_aborted() {

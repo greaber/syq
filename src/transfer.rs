@@ -975,9 +975,6 @@ pub struct Opts {
     pub source_removals: Option<source_removal::SourceRemovals>,
     /// Small files are cloned as well (`Worker::clones_small`).
     pub clones_small_files: AtomicBool,
-    /// Both ends of a local mapping with expected hashes are on known
-    /// local filesystems. Otherwise a group can serialize slow reads.
-    pub batch_local_digests: AtomicBool,
     /// The devices of sources that cannot be cloned (`NotCloned::ItsDevice`).
     pub unclonable_devices: Mutex<std::collections::HashSet<u64>>,
     /// This copy belongs to a `syq mv`, which then removes what it copied.
@@ -990,8 +987,9 @@ pub struct Opts {
     /// The device of a move's destination, if that keeps its inode numbers. It
     /// cannot be such a card then, even if a server gives it the same number.
     pub numbered_destination: std::sync::OnceLock<u64>,
-    /// For a move between local paths, the devices of its ends that show what
-    /// they hold with no other device number, wherever they are mounted.
+    /// For a local move or mapping with expected hashes, the devices of
+    /// its ends that show what they hold with no other device number,
+    /// wherever they are mounted.
     pub local_devices: std::sync::OnceLock<std::collections::HashSet<u64>>,
     /// Files of a move that can be their own destinations (`Opts::moved_file`).
     pub doubtful: Mutex<Vec<source_removal::Doubtful>>,
@@ -3477,7 +3475,6 @@ fn run_transfer(
         itemize_root_name: srcs.first().map(Location::basename).unwrap_or_default(),
         source_removals: (args.remove_source_files && !args.dry_run).then(Default::default),
         clones_small_files: Default::default(),
-        batch_local_digests: Default::default(),
         unclonable_devices: Default::default(),
         moving: args.copy_policy.moving,
         numbered_devices: Default::default(),
@@ -5660,18 +5657,16 @@ fn run_transfer(
     if clones_small {
         opts.clones_small_files.store(true, Relaxed);
     }
-    if opts.same_host
-        && !opts.mapping_expected_hashes.is_empty()
-        && !may_be_network(destination_filesystem.as_ref())
+    let local_digests = !opts.mapping_expected_hashes.is_empty()
+        && initial_destination_filesystem
+            .as_ref()
+            .is_none_or(|info| !info.network)
         && source_roots.get().is_some_and(|roots| {
             roots
                 .iter()
                 .all(|root| !may_be_network(root.filesystem.as_ref()))
-        })
-    {
-        opts.batch_local_digests.store(true, Relaxed);
-    }
-    if opts.moving && opts.same_host {
+        });
+    if opts.same_host && (opts.moving || local_digests) {
         let sources = source_roots.get().into_iter().flatten();
         let filesystems = sources
             .filter_map(|root| root.filesystem.as_ref())
