@@ -409,10 +409,10 @@ impl Engine {
         Some(Outcome::Matched(basis))
     }
     /// The same for a download to the file at `path`.
-    pub(super) fn listed_download(
+    pub(super) async fn listed_download(
         &self,
         job: &Download,
-        root: &Root,
+        root: &Arc<Root>,
         path: &RelativePath,
         existing: Option<crate::rooted::RootMetadata>,
     ) -> Option<Outcome> {
@@ -432,7 +432,9 @@ impl Engine {
         if sizes != (listed.size(), listed.size()) || self.matches_metadata(None) {
             return None;
         }
-        let file = root.open_regular_read(path).ok()?;
+        let opened = path.clone();
+        let file = super::look(root, move |root| root.open_regular_read(&opened));
+        let file = file.await.ok()?;
         let remember = self.can_remember()(&file, &existing);
         if !is_copy(seen, &file, &listed)? {
             return None;

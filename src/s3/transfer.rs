@@ -624,6 +624,38 @@ fn lookup_room() -> usize {
     super::tuning::small_object_capacity(1).unwrap_or(super::tuning::INITIAL_REQUESTS)
 }
 
+/// So many lookups are made at a time in a network filesystem, or as many as there
+/// are threads for requests. More of them gain little, and can take far more
+/// processor time. If several ask a FUSE filesystem for the same name and there is
+/// none, as for a directory that is yet to be created, Linux lets one at a time ask
+/// the server, and wakes all others each time.
+const LOOKUPS: usize = 16;
+static LOOKING: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(lookups()));
+fn lookups() -> usize {
+    super::threads().max(LOOKUPS)
+}
+
+/// Look at a destination with `call`. On a network filesystem that waits for a
+/// round trip or more, and must not keep the threads that read the answers of S3
+/// waiting too. Elsewhere, changing threads would take longer than the call.
+async fn look<T: Send + 'static>(
+    root: &Arc<Root>,
+    call: impl FnOnce(&Root) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    if !root.on_network_file_system() {
+        return call(root);
+    }
+    let turn = LOOKING.acquire().await?;
+    let root = root.clone();
+    let looked = tokio::task::spawn_blocking(move || {
+        // Also if nobody waits for it any more.
+        let _turn = turn;
+        call(&root)
+    });
+    looked.await?
+}
+
 impl Engine {
     fn display(&self) -> &super::CopyDisplay {
         self.progress.object_copy.as_deref().unwrap()
@@ -4283,7 +4315,9 @@ impl Engine {
         let expected_hash = expected_hash.filter(|_| !self.args.dry_run);
         let root = &destination.root;
         let path = RelativePath::new(job.path.as_bytes())?;
-        let existing = match root.metadata_optional(&path) {
+        let looked_up = path.clone();
+        let found = look(root, move |root| root.metadata_optional(&looked_up)).await;
+        let existing = match found {
             Ok(m) => m,
             Err(e)
                 if e.chain().any(|c| {
@@ -4404,7 +4438,8 @@ impl Engine {
             }
         }
         if marker.is_none() && wanted {
-            if let Some(outcome) = self.listed_download(job, root, &path, existing) {
+            let listed = self.listed_download(job, root, &path, existing);
+            if let Some(outcome) = listed.await {
                 return Ok(outcome);
             }
         }
@@ -6779,6 +6814,129 @@ mod tests {
         last.size = 4096;
         last.source_object = None;
         assert!(!check(&jobs, true, 150, room, &[]));
+    }
+
+    /// A destination that counts as a network filesystem, with a `file`.
+    fn network_destination() -> (Destination, tempfile::TempDir) {
+        let directory = crate::test_support::tempdir().unwrap();
+        std::fs::write(directory.path().join("file"), b"same").unwrap();
+        let root = Arc::new(Root::open(directory.path()).unwrap());
+        root.assume_network_file_system_for_test();
+        let prefix = String::new();
+        (Destination { root, prefix }, directory)
+    }
+
+    fn file_job() -> Download {
+        Download {
+            expression_path: "file".into(),
+            expression_destination_path: "file".into(),
+            kind: ObjectKind::File,
+            key: "p/file".into(),
+            path: "file".into(),
+            size: 4,
+            mapping: None,
+            copy_source: None,
+            source_object: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn lookups_on_a_network_mount_leave_the_thread_to_others() {
+        let (destination, directory) = network_destination();
+        let (tell, told) = std::sync::mpsc::channel();
+        let wait = move |_: &Root| Ok(told.recv_timeout(Duration::from_secs(20))?);
+        // Only the other one, on the same thread, ends the lookup.
+        let other = async { tell.send(()).unwrap() };
+        let (looked, ()) = tokio::join!(look(&destination.root, wait), other);
+        looked.unwrap();
+        // Nothing has to change threads elsewhere.
+        let here = std::thread::current().id();
+        let local = Arc::new(Root::open(directory.path()).unwrap());
+        let thread = look(&local, |_| Ok(std::thread::current().id()));
+        assert_eq!(thread.await.unwrap(), here);
+    }
+
+    #[tokio::test]
+    async fn lookups_on_a_network_mount_keep_to_their_number_and_their_errors() {
+        let (destination, _directory) = network_destination();
+        let root = &destination.root;
+        let counts = Arc::new(<[std::sync::atomic::AtomicUsize; 2]>::default());
+        let looks = (0..4 * lookups()).map(|_| {
+            let counts = counts.clone();
+            look(root, move |_| {
+                let [now, most] = &*counts;
+                most.fetch_max(now.fetch_add(1, Relaxed) + 1, Relaxed);
+                std::thread::sleep(Duration::from_millis(5));
+                now.fetch_sub(1, Relaxed);
+                Ok(())
+            })
+        });
+        futures_util::future::try_join_all(looks).await.unwrap();
+        let most = counts[1].load(Relaxed);
+        assert!((2..=lookups()).contains(&most), "{most}");
+        let path = RelativePath::new(b"none").unwrap();
+        let error = look(root, move |root| root.metadata(&path)).await;
+        let error = error.unwrap_err();
+        let error = error.downcast_ref::<std::io::Error>();
+        assert_eq!(error.unwrap().kind(), std::io::ErrorKind::NotFound);
+    }
+
+    /// Both wait here while others have every turn. So they do not look on their
+    /// own thread, as they would without turns.
+    #[tokio::test]
+    async fn downloads_take_turns_to_look_at_a_network_mount() {
+        let (destination, directory) = network_destination();
+        let root = &destination.root;
+        let argv = [
+            "cp",
+            "--from",
+            "s3://bucket",
+            "--srcs-in",
+            "p",
+            "--into",
+            "d",
+        ];
+        let mut engine = engine(&argv);
+        let seen = Seen::open_in(directory.path(), "p/");
+        seen.compare_all();
+        seen.listed(&crate::s3::listing::engine::Entry {
+            key: "p/file".into(),
+            size: 4,
+            last_modified: Some((1, 0)),
+            etag: Some("0".repeat(32)),
+            storage_class: None,
+        });
+        assert!(seen.unknown("p/file").is_some());
+        engine.seen = OnceLock::from(Arc::new(seen));
+        let engine = Arc::new(engine);
+        let mut job = file_job();
+
+        // Whether the existing file is what the listing shows.
+        let path = RelativePath::new(b"file").unwrap();
+        let existing = root.metadata_optional(&path).unwrap();
+        let others = LOOKING.acquire_many(lookups() as u32).await.unwrap();
+        {
+            let listed = engine.listed_download(&job, root, &path, existing);
+            tokio::pin!(listed);
+            assert!(futures_util::poll!(&mut listed).is_pending());
+            drop(others);
+            assert!(listed.await.is_none(), "its contents differ");
+        }
+
+        // What is there at all. Without a listing, nothing else can wait.
+        let engine = Arc::new(super::tests::engine(&argv));
+        let others = LOOKING.acquire_many(lookups() as u32).await.unwrap();
+        let directories = Arc::new(Directories::new(&engine.args, false, true));
+        let download = engine.download(&mut job, &destination, directories, None, None);
+        tokio::pin!(download);
+        assert!(futures_util::poll!(&mut download).is_pending());
+        let sent = || engine.tuning.requests.in_flight();
+        assert_eq!(sent(), 0, "it has looked");
+        drop(others);
+        while sent() == 0 {
+            assert!(futures_util::poll!(&mut download).is_pending());
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
 
     #[test]
