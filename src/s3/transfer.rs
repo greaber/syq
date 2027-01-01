@@ -864,7 +864,8 @@ impl Engine {
         let (sigint, terminate) = &mut *signals;
         let mut hang_up = crate::process::signals::hang_up()?;
         tokio::pin!(work);
-        let stuck = super::stuck::nothing_can_happen();
+        let stuck = super::stuck::nothing_can_happen(|| self.progress.kept());
+        tokio::pin!(stuck);
         let outage = self.outage.clone();
         let source_outage = self.source.as_ref().map(|source| source.outage.clone());
         let source_stopped = async {
@@ -884,7 +885,7 @@ impl Engine {
             _ = hang_up.recv() => Some("terminated by a hang-up"),
             _ = outage.stopped() => None,
             _ = source_stopped => None,
-            () = stuck => {
+            () = &mut stuck => {
                 self.report_stuck();
                 self.cancel();
                 // That ends most waits, and aborts uploads.
@@ -900,7 +901,10 @@ impl Engine {
         let ended = self.cancelled.load(Relaxed);
         self.cancel();
         // Drain started requests before exit.
-        let result = work.await;
+        let result = tokio::select! {
+            result = work => result,
+            () = stuck => Err(anyhow::anyhow!("nothing ended the copy")),
+        };
         match interrupted {
             None if ended && result.is_err() => result,
             Some(interrupted) => bail!("S3 copy {interrupted}; rerun the command to continue"),
@@ -1331,6 +1335,7 @@ impl Engine {
                     .iter()
                     .any(Location::copies_contents);
             let mut directory_access = directory_permissions::TemporaryAccess::new(
+                destination.root.clone(),
                 widen,
                 fills_destination,
                 self.args.delete,

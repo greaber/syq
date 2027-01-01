@@ -3111,9 +3111,19 @@ fn copied_symlinks_report_their_kind() {
 #[cfg(debug_assertions)]
 #[test]
 fn a_copy_ends_when_nothing_can_happen_any_more() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt};
+    let set_mode = |path: &Path, mode| {
+        std::fs::set_permissions(path, PermissionsExt::from_mode(mode)).unwrap()
+    };
     let routes = [
         ("upload", ["tree", "dst://backup/tree"], "tree/b"),
         ("download", ["src://data/tree", "copied"], "tree/b"),
+        // It has this answer, but never reads it.
+        (
+            "download",
+            ["src://data/tree", "copied"],
+            "the answer for tree/b",
+        ),
         (
             "between_buckets",
             ["src://data/tree", "dst://backup/tree"],
@@ -3137,7 +3147,12 @@ fn a_copy_ends_when_nothing_can_happen_any_more() {
                 command.args(["cp", "--no-progress", "--results", "results.jsonl"]);
                 match route {
                     "upload" => command.args(["--srcs-in", from, "--to", to]),
-                    "download" => command.args(["--from", from, "--into", to]),
+                    "download" => {
+                        // Where syq may write only for the time of the copy.
+                        std::fs::create_dir(temp.path().join(to)).unwrap();
+                        set_mode(&temp.path().join(to), 0o500);
+                        command.args(["--from", from, "--into", to, "--widen-dirs=all"])
+                    }
                     _ => command.args(["--from", from, "--to", to]),
                 };
                 command.env("SYQ_TEST_S3_FORGETS", forgotten);
@@ -3164,6 +3179,12 @@ fn a_copy_ends_when_nothing_can_happen_any_more() {
                     [true, false, true],
                     "{route}: {text}"
                 );
+                if route == "download" {
+                    let directory = temp.path().join(to);
+                    let mode = directory.metadata().unwrap().mode() & 0o777;
+                    set_mode(&directory, 0o700);
+                    assert_eq!(mode, 0o500, "{text}");
+                }
                 let records = parsed_results(temp.path());
                 let last = records.last().unwrap();
                 assert_eq!(
@@ -3173,6 +3194,49 @@ fn a_copy_ends_when_nothing_can_happen_any_more() {
             });
         }
     });
+}
+
+/// Who reads what syq prints may take long. The copy gets on in the meantime, if slowly and
+/// without any request.
+#[cfg(debug_assertions)]
+#[test]
+fn a_copy_that_prints_slowly_goes_on() {
+    use std::io::Read as _;
+    use std::process::Stdio;
+    let temp = crate::test_support::tempdir().unwrap();
+    let keys: Vec<_> = (0..3000).map(|n| format!("tree/{n:0200}")).collect();
+    let objects: Vec<Seed<'_>> = keys
+        .iter()
+        .map(|key| ("data", &**key, &b"x"[..], &[][..]))
+        .collect();
+    let store = Store::start("source-key", &objects);
+    let into = temp.path().join("copied");
+    std::fs::create_dir(&into).unwrap();
+    for key in &keys {
+        std::fs::write(into.join(&key["tree/".len()..]), b"x").unwrap();
+    }
+    let mut command = syq(temp.path());
+    configure(&mut command, &store, &store);
+    command.args(["cp", "--no-progress", "-v", "--if-exists=keep"]);
+    command.args(["--performance-tuning", "s3-objects=1"]);
+    command.args(["--from", "src://data/tree", "--into", "copied"]);
+    // Each wait is shorter than the time between two looks.
+    command.env("SYQ_TEST_S3_STUCK_EVERY_MS", "30");
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn_guarded().unwrap();
+    let mut printed = child.stdout.take().unwrap();
+    let (mut piece, mut text) = (vec![0; 4 << 10], 0);
+    while let Ok(read @ 1..) = printed.read(&mut piece) {
+        text += read;
+        thread::sleep(Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{text} bytes: {}",
+        output_text(&output)
+    );
+    assert!(text > 600_000, "only {text} bytes");
 }
 
 /// A copy may wait on purpose for any time: for a program that writes a mapping, or for its

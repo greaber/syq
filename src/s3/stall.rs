@@ -60,6 +60,8 @@ static UPLOADS: AtomicUsize = AtomicUsize::new(0);
 static PORTS: AtomicUsize = AtomicUsize::new(0);
 /// The requests in flight that are no uploads, and answers that still arrive.
 static OTHERS: AtomicUsize = AtomicUsize::new(0);
+/// Those of these answers for which nobody waits at the moment.
+static UNREAD: AtomicUsize = AtomicUsize::new(0);
 /// The requests so far.
 static REQUESTS: AtomicUsize = AtomicUsize::new(0);
 /// Waits on purpose for something else than an answer.
@@ -143,9 +145,13 @@ pub(super) fn waits_for_port() -> Counts {
 }
 
 /// While a copy waits on purpose, though not for an answer: for a program that writes a mapping,
-/// for its turn under a bandwidth limit, or until the service may take requests again.
+/// for a machine that signs its requests, or for its turn under a bandwidth limit.
 pub(super) fn waits_on_purpose() -> Counts {
     Counts::on(&ON_PURPOSE)
+}
+/// An answer that still arrives, while nobody waits for more of it. It sets nothing going then.
+pub(super) fn unread() -> Counts {
+    Counts::on(&UNREAD)
 }
 /// How many requests there have been.
 pub(super) fn requests() -> usize {
@@ -153,8 +159,9 @@ pub(super) fn requests() -> usize {
 }
 /// Whether anything is under way that can set the copy going again.
 pub(super) fn waits() -> bool {
-    let counts = [&OTHERS, &AGAIN, &PORTS, &ON_PURPOSE];
+    let counts = [&AGAIN, &PORTS, &ON_PURPOSE];
     counts.iter().any(|count| count.load(Relaxed) > 0)
+        || OTHERS.load(Relaxed) > UNREAD.load(Relaxed)
         || !UPLOADS_IN_FLIGHT.lock().unwrap().is_empty()
 }
 

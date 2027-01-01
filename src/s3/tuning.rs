@@ -2117,7 +2117,6 @@ impl Budget {
     /// End pauses, rests and quiet rounds, which no answer does, for as long as
     /// there are any.
     async fn keep_time(budget: std::sync::Weak<Self>, earlier: Arc<Notify>) {
-        let _waits = super::stall::waits_on_purpose();
         while let Some(at) = budget.upgrade().and_then(|budget| budget.tick()) {
             tokio::select! {
                 () = tokio::time::sleep_until(at) => {}

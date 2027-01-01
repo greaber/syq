@@ -7,10 +7,11 @@
 //! bandwidth limit. While there is none of these, nothing will happen any more, whatever the
 //! copy waits for. That takes a mistake in syq.
 //!
-//! Other timers could still do something, so this looks for a long time. All the longer ones
-//! belong to requests or to waits on purpose.
+//! Shorter timers could still do something, and a thread that was just told to wake up still
+//! looks asleep. So this takes many looks, over a long time.
 use super::stall;
 use std::{
+    future::Future as _,
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
     time::Duration,
 };
@@ -35,28 +36,47 @@ pub(super) fn count_threads(runtime: &mut tokio::runtime::Builder) -> &mut tokio
         .on_thread_stop(|| _ = THREADS.fetch_sub(1, Relaxed))
 }
 
-/// Returns once nothing will happen any more. The task that polls the copy has to poll this
-/// as well, so that it does not look while that task is at work.
-pub(super) async fn nothing_can_happen() {
+/// Returns once nothing will happen any more, and `progress` has stayed the same for as long.
+/// The task that polls the copy has to poll this as well, each time it is woken. So this does
+/// not look while that task is at work, and knows when it was.
+pub(super) async fn nothing_can_happen(progress: impl Fn() -> u64) {
     let runtime = tokio::runtime::Handle::current().metrics();
-    let mut counts = vec![0; runtime.num_workers()];
-    let (mut idle, mut requests) = (0, 0);
+    let so_far = || (stall::requests(), progress());
+    let (mut idle, mut before) = (0, so_far());
     let often = often();
     while idle < LOOKS {
-        tokio::time::sleep(often).await;
-        let before = std::mem::replace(&mut requests, stall::requests());
-        let waits = requests != before || stall::waits();
+        let mut polls = 0;
+        let mut pause = std::pin::pin!(tokio::time::sleep(often));
+        std::future::poll_fn(|context| {
+            polls += 1;
+            pause.as_mut().poll(context)
+        })
+        .await;
+        let now = so_far();
+        // The pause takes two polls: one begins it, and it wakes the task for the other.
+        let woken = polls > 2;
+        let goes_on = woken || std::mem::replace(&mut before, now) != now || stall::waits();
         // One more or less in a runtime that does not count its threads.
-        let works = THREADS.load(Relaxed) != counts.len();
-        // A thread is awake while this is even. If it has not slept since the last look, it
-        // is at work. This timer can have woken another one.
-        let mut awake = false;
-        for (worker, count) in counts.iter_mut().enumerate() {
-            let now = runtime.worker_park_unpark_count(worker);
-            awake |= std::mem::replace(count, now) == now && now.is_multiple_of(2);
-        }
-        idle = if waits || works || awake { 0 } else { idle + 1 };
+        let works = THREADS.load(Relaxed) != runtime.num_workers();
+        idle = if goes_on || works || !all_sleep(&runtime) {
+            0
+        } else {
+            idle + 1
+        };
     }
+}
+
+/// Whether all threads of the runtime sleep at one moment. The timer has just woken one, which
+/// may take a while to go back to sleep where the processors are busy.
+fn all_sleep(runtime: &tokio::runtime::RuntimeMetrics) -> bool {
+    // A thread is awake while this is even.
+    let counts = || (0..runtime.num_workers()).map(|n| runtime.worker_park_unpark_count(n));
+    (0..10).any(|_| {
+        std::thread::sleep(Duration::from_millis(1));
+        let before: Vec<_> = counts().collect();
+        // If one woke another and went to sleep in the meantime, they have changed.
+        before.iter().all(|count| count % 2 == 1) && counts().eq(before)
+    })
 }
 
 /// Tests make a copy forget the object at `key`: what this returns never ends.

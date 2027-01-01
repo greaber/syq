@@ -197,6 +197,7 @@ impl Cancellation {
                         brings_data,
                         _again: again.filter(|_| brings_data),
                         _in_flight: in_flight.answered(goes_on),
+                        unread: goes_on.then(super::stall::unread),
                     });
                     Ok(response)
                 },
@@ -272,9 +273,9 @@ impl aws_sdk_s3::config::AsyncSleep for Sleep {
             .or_else(|| grace(false));
         let stopped = self.0.clone().stopped(grace);
         let sleep = super::tuning::back_off(duration);
-        let waits = loads_credentials.then(super::stall::waits_on_purpose);
         aws_sdk_s3::config::Sleep::new(async move {
-            let _waits = waits;
+            // The SDK asks for this before each request, and polls it only if it has to load them.
+            let _waits = loads_credentials.then(super::stall::waits_on_purpose);
             tokio::select! {
                 biased;
                 () = stopped => {}
@@ -302,6 +303,8 @@ struct ResponseBody {
     _again: Option<super::stall::Again>,
     /// While more of it can come.
     _in_flight: Option<super::stall::Counts>,
+    /// In that time, while nobody waits for more.
+    unread: Option<super::stall::Counts>,
 }
 impl ResponseBody {
     fn progresses(&mut self) {
@@ -326,7 +329,7 @@ impl http_body::Body for ResponseBody {
         {
             self.stop = None;
             self.armed = false;
-            self._in_flight = None;
+            (self._in_flight, self.unread) = (None, None);
             return Poll::Ready(Some(Err(interrupted().into())));
         }
         match Pin::new(&mut self.body).poll_frame(cx) {
@@ -335,23 +338,25 @@ impl http_body::Body for ResponseBody {
                     self.armed = false;
                     self.progresses();
                 }
+                self.unread.get_or_insert_with(super::stall::unread);
                 Poll::Ready(Some(Ok(frame)))
             }
             Poll::Ready(None) => {
                 self.armed = false;
-                self._in_flight = None;
+                (self._in_flight, self.unread) = (None, None);
                 self.progresses();
                 Poll::Ready(None)
             }
             Poll::Ready(Some(Err(error))) => {
                 self.armed = false;
                 let failure = super::stall::Failure::new(None, error.as_ref());
-                (self._again, self._in_flight) = (None, None);
+                (self._again, self._in_flight, self.unread) = (None, None, None);
                 super::stall::failed(failure);
                 super::diagnostics::no_data(failure);
                 Poll::Ready(Some(Err(error)))
             }
             Poll::Pending => {
+                self.unread = None;
                 if let Some(limit) = self.idle_timeout {
                     let this = self.get_mut();
                     let deadline = match &mut this.deadline {

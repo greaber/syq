@@ -585,14 +585,19 @@ impl Engine {
         std::thread::Builder::new()
             .name("syq-mapping".into())
             .spawn(move || {
+                // Whoever writes the mapping may take any time for the next line. But it is
+                // the copy's turn while that has all it takes ahead.
+                let mut waits = Some(crate::s3::stall::waits_on_purpose());
                 let send = |read| {
-                    lines
-                        .blocking_send(Ok(read))
-                        .map_err(|_| anyhow::anyhow!("S3 copy cancelled"))
+                    waits = None;
+                    let sent = lines.blocking_send(Ok(read));
+                    waits = Some(crate::s3::stall::waits_on_purpose());
+                    sent.map_err(|_| anyhow::anyhow!("S3 copy cancelled"))
                 };
                 // The plan takes a mapping that just stops for one that
                 // was cut short, never for one that ended.
                 let ended = read(&args, &cancelled, send).map(|()| Read::End);
+                drop(waits);
                 let _ = lines.blocking_send(ended);
             })
             .context("start the mapping reader")?;
@@ -633,7 +638,6 @@ impl Engine {
         if let Err(error) = self.check_cancelled() {
             return Some(Err(error));
         }
-        let _waits = crate::s3::stall::waits_on_purpose();
         tokio::select! {
             read = entries.recv() => read,
             () = &mut cancelled => Some(Err(anyhow::anyhow!("S3 copy cancelled"))),

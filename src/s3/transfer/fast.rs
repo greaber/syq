@@ -1451,6 +1451,8 @@ impl Engine {
                     Answer::new(response, &self.client)
                 };
                 checked = answer.is_checked();
+                #[cfg(debug_assertions)]
+                super::super::stuck::forgets(&format!("the answer for {}", object.key)).await;
                 let shares = |flight: &&Arc<tuning::Flight>| flight.answered(answer.whole);
                 let body = match flight.as_ref().filter(shares) {
                     Some(flight) => {
