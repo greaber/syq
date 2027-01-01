@@ -775,6 +775,8 @@ async fn the_first_answer_counts_for_a_part() {
         let part = Part {
             failed: &failed,
             second_try: &second_try,
+            again: false,
+            helper: None,
         };
         let result = permit.upload(8 * MIB, Some(part), |report| {
             let (seconds, result) = tries.borrow_mut().pop_front().unwrap();
@@ -808,6 +810,8 @@ async fn the_first_answer_counts_for_a_part() {
     let part = Part {
         failed: &watch::Sender::new(false),
         second_try: &AtomicBool::new(false),
+        again: false,
+        helper: None,
     };
     let sending = permit.upload(8 * MIB, Some(part), |report| async move {
         assert!(!is_second_try());
@@ -1125,6 +1129,8 @@ async fn a_part_does_not_wait_to_go_again_once_another_has_failed() {
     let part = Part {
         failed: &failed,
         second_try: &AtomicBool::new(false),
+        again: false,
+        helper: None,
     };
     let upload = permit.upload(8 * MIB, Some(part), |_report| async {
         calls.set(calls.get() + 1);
@@ -1332,6 +1338,33 @@ async fn the_second_try_of_an_upload_is_told_as_the_first() {
     said.until(185).await;
     let (_, message) = said.once();
     assert!(message.contains("answer 1 upload after 6"), "{message}");
+}
+
+/// What a second try sends does not show that the copy gets further.
+#[tokio::test(start_paused = true)]
+async fn what_a_second_try_sends_is_no_progress() {
+    let said = stall::tests::Said::listen();
+    let copy = Fixture::new(4, 100 * 8 * MIB);
+    let permit = copy.budget.acquire().await;
+    let attempt = permit.attempt(8 * MIB, true);
+    attempt.0.as_ref().unwrap().moving.progress().second_try = true;
+    let mut first = pieces(attempt.report(), true);
+    let mut second = pieces(attempt.report_second(), true);
+    // Another request keeps failing.
+    let _fails = stall::again();
+    for piece in 0..3 {
+        said.until(5 * piece).await;
+        assert!(takes(&mut second));
+    }
+    said.until(13).await;
+    said.once();
+    // What the first one sends does.
+    said.until(20).await;
+    assert!(takes(&mut first));
+    said.until(29).await;
+    said.once();
+    said.until(33).await;
+    assert_eq!(said.all().len(), 2);
 }
 
 /// The first try of a part may be whole, and the service leaves it waiting. A second one

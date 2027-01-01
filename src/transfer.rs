@@ -822,6 +822,15 @@ fn has_batch_replacement(jobs: &crate::sched::Jobs, from: usize) -> bool {
     })
 }
 
+/// Which small files the receiver can take directly from their source.
+struct SmallFileCopies {
+    clone_all: bool,
+    /// Only files on this source device qualify by their expected hash.
+    checked_from: Option<u64>,
+    /// Where the receiver may read ordinary files itself, without cloning.
+    read_from: Option<u64>,
+}
+
 pub struct Opts {
     /// Worker paths are relative to the selected source base. Keep that
     /// context for verbose output without changing the registered paths.
@@ -973,8 +982,8 @@ pub struct Opts {
     /// `syq rsync --remove-source-files`: the source files this copy
     /// settled, removed once it finishes.
     pub source_removals: Option<source_removal::SourceRemovals>,
-    /// Small files are cloned as well (`Worker::clones_small`).
-    pub clones_small_files: AtomicBool,
+    /// Small files the receiver can take from a registered source.
+    small_file_copies: std::sync::OnceLock<SmallFileCopies>,
     /// The devices of sources that cannot be cloned (`NotCloned::ItsDevice`).
     pub unclonable_devices: Mutex<std::collections::HashSet<u64>>,
     /// This copy belongs to a `syq mv`, which then removes what it copied.
@@ -3474,7 +3483,7 @@ fn run_transfer(
         itemize: args.itemize_changes > 0 && !args.quiet,
         itemize_root_name: srcs.first().map(Location::basename).unwrap_or_default(),
         source_removals: (args.remove_source_files && !args.dry_run).then(Default::default),
-        clones_small_files: Default::default(),
+        small_file_copies: Default::default(),
         unclonable_devices: Default::default(),
         moving: args.copy_policy.moving,
         numbered_devices: Default::default(),
@@ -5654,10 +5663,9 @@ fn run_transfer(
         Ok(_) => true,
         Err(_) => clones_small,
     };
-    if clones_small {
-        opts.clones_small_files.store(true, Relaxed);
-    }
-    let local_digests = !opts.mapping_expected_hashes.is_empty()
+    // Both names must describe local storage. A mounted directory inside
+    // either tree can still be on a different device.
+    let local_roots = opts.same_host
         && initial_destination_filesystem
             .as_ref()
             .is_none_or(|info| !info.network)
@@ -5666,6 +5674,10 @@ fn run_transfer(
                 .iter()
                 .all(|root| !may_be_network(root.filesystem.as_ref()))
         });
+    let local = |it: &FilesystemHint| {
+        !it.network && it.kind != "overlay" && crate::fsops::kind_numbers_files(&it.kind)
+    };
+    let local_digests = local_roots && !opts.mapping_expected_hashes.is_empty();
     if opts.same_host && (opts.moving || local_digests) {
         let sources = source_roots.get().into_iter().flatten();
         let filesystems = sources
@@ -5673,13 +5685,50 @@ fn run_transfer(
             .chain(destination_filesystem.as_ref());
         // A network filesystem can show what is on another one here, and overlayfs
         // shows what is in the directories that it consists of.
-        let local = filesystems.filter(|it| {
-            !it.network && it.kind != "overlay" && crate::fsops::kind_numbers_files(&it.kind)
-        });
-        let devices = local.map(|filesystem| filesystem.device).collect();
+        let devices = filesystems
+            .filter(|it| local(it))
+            .map(|fs| fs.device)
+            .collect();
         opts.local_devices
             .set(devices)
             .expect("devices of both ends set once");
+    }
+    let local_source = source_filesystem.as_ref().filter(|source| {
+        local_roots && local(source) && destination_filesystem.as_ref().is_some_and(local)
+    });
+    // A ZFS source can report too few blocks until a transaction
+    // commits. A refused kernel copy then needs the individual
+    // path to deal with possible holes. Avoid staging files twice
+    // even if another filesystem is mounted below either root.
+    let checked_from = local_source
+        .filter(|source| {
+            local_digests
+                && (source.kind != "zfs"
+                    || (fresh_destination
+                        && Some(&source.device) == opts.numbered_destination.get()))
+        })
+        .map(|source| source.device);
+    // With only one or two workers, sending the data lets us overlap
+    // reading the next files with the receiver's writes of earlier ones.
+    let read_from = local_source
+        .filter(|_| {
+            maximum_workers > 2
+                && initial_destination_filesystem
+                    .as_ref()
+                    .is_some_and(|fs| !fs.synchronous)
+                && opts.copy_policy(bwlimit.is_some()).prefer_whole_files()
+                && !clones_small
+                && !opts.sparse
+                && !opts.inplace
+                && !opts.removes_sources()
+        })
+        .map(|source| source.device);
+    if clones_small || checked_from.is_some() || read_from.is_some() {
+        let _ = opts.small_file_copies.set(SmallFileCopies {
+            clone_all: clones_small,
+            checked_from,
+            read_from,
+        });
     }
     #[cfg(debug_assertions)]
     let test_two_second_mtimes = std::env::var_os("SYQ_TEST_TWO_SECOND_MTIMES").is_some();

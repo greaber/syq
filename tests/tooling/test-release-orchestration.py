@@ -387,6 +387,11 @@ class PathScopeTests(Scratch):
             with self.subTest(path=path):
                 self.assertAll(self.scope(path), SCOPE_KEYS, "false")
 
+    def test_the_report_form_selects_only_its_tooling_test(self):
+        scope = self.scope("infra/syq-report/public/report.js")
+        self.assertScope(scope, tooling="true", tooling_checks="workflows", native="false",
+                         python_sdk="false", conformance="false")
+
     def test_sdk_inputs_and_native_api(self):
         # Documentation exceptions must not hide SDK fixtures, build metadata, or
         # the API specification consumed by the native CLI.

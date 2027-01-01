@@ -1,4 +1,3 @@
-mod continuations;
 pub(super) mod path;
 mod region;
 mod transport;
@@ -37,12 +36,11 @@ use aws_smithy_runtime_api::{
     },
 };
 use aws_smithy_types::config_bag::ConfigBag;
-pub(super) use continuations::previewing;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::atomic::AtomicBool, time::Duration};
 use transport::http_client_for;
 pub(super) use transport::{
-    callback_request, is_shortage, let_close, whole_object, Ahead, Cost, Waited,
+    callback_request, is_shortage, let_close, whole_object, Ahead, Cost, Socket, Waited,
 };
 #[cfg(test)]
 pub(super) use transport::{http_client, left};
@@ -514,7 +512,7 @@ impl Intercept for Headers {
     }
 }
 
-fn query_names(uri: &str) -> impl Iterator<Item = std::borrow::Cow<'_, str>> {
+pub(super) fn query_names(uri: &str) -> impl Iterator<Item = std::borrow::Cow<'_, str>> {
     let query = uri.split_once('?').map_or("", |(_, query)| query);
     url::form_urlencoded::parse(query.as_bytes()).map(|(key, _)| key)
 }
@@ -575,6 +573,11 @@ impl RequestFailure {
     }
     pub(super) fn denied(&self) -> bool {
         self.status == Some(403)
+    }
+    /// Whether the same request would be refused again.
+    pub(super) fn turned_down(&self) -> bool {
+        self.status
+            .is_some_and(|status| matches!(status, 400..=499 | 501) && !matches!(status, 408 | 429))
     }
     #[cfg(test)]
     pub(super) fn refused_for_test(operation: &str) -> Self {
@@ -1730,6 +1733,8 @@ pub(super) fn exclusion<'a>(
 
 pub(super) struct Listing {
     objects: ListingObjects,
+    /// Whether it is in ranges, and so relies on the order of keys.
+    pub in_ranges: bool,
     pub found: bool,
     pub excluded: u64,
 }
@@ -1862,7 +1867,6 @@ pub(super) async fn list_sharing(
 
 #[derive(Default)]
 pub(super) struct ListOptions<'a> {
-    pub overlap_pages: bool,
     pub matcher: Option<&'a ignore::gitignore::Gitignore>,
     pub retain_times: bool,
     pub slots: Option<&'a tokio::sync::Semaphore>,
@@ -1882,6 +1886,8 @@ pub(super) struct ListOptions<'a> {
     /// last page has to show that it is the last beyond doubt
     /// ([`super::listing::engine::Page::ensure_decided`]).
     pub decided: bool,
+    /// Whether not to list in ranges.
+    pub without_ranges: bool,
     /// Given each object as its page arrives, if more pages follow the first.
     /// The listing then returns only the others.
     ///
@@ -1905,13 +1911,16 @@ struct Given<'a, 'b> {
     /// Whether the listing has kept anything back since it started.
     kept: bool,
     keys: Vec<String>,
+    /// The markers of directories among them. A listing that is out of order can
+    /// show one twice before it ends for that.
+    markers: std::collections::HashSet<String>,
     /// Those from before the listing started over, sorted. It shows them again.
     before: Vec<String>,
     /// How many are directly under the prefix, and whether `keys` leaves any out.
     direct: usize,
     forgotten: bool,
-    /// Whether the listing divides even a prefix with many of them.
-    divides: bool,
+    /// Whether the listing can start over even where many are.
+    starts_over: bool,
 }
 impl Given<'_, '_> {
     /// Give `entry` to `each` if the listing `offers` it, or return it. What was
@@ -1926,8 +1935,11 @@ impl Given<'_, '_> {
         if self.before.binary_search(&entry.key).is_ok() {
             return Ok(None);
         }
-        let offers =
-            (offers && !self.kept) || (self.any && is_directory_marker(&entry.key, entry.size));
+        let marker = is_directory_marker(&entry.key, entry.size);
+        if marker && self.markers.contains(&entry.key) {
+            return Ok(None);
+        }
+        let offers = (offers && !self.kept) || (self.any && marker);
         let Some(each) = self.each.as_mut().filter(|_| offers) else {
             self.kept = true;
             return Ok(Some(entry));
@@ -1935,11 +1947,13 @@ impl Given<'_, '_> {
         self.failed = true;
         each(&entry)?;
         (self.any, self.failed) = (true, false);
+        if marker {
+            self.markers.insert(entry.key.clone());
+        }
         // A prefix with more objects directly in it than a page shows is not
-        // listed by directory, now or later. So it will not start over, and
-        // where these are is of no use.
+        // listed by directory, now or later. So where these are is of no use.
         self.direct += usize::from(!entry.key[prefix.len()..].contains('/'));
-        self.forgotten |= !self.divides && self.direct > super::listing::engine::split::PAGE;
+        self.forgotten |= !self.starts_over && self.direct > super::listing::engine::split::PAGE;
         if self.forgotten {
             self.keys = Vec::new();
         } else {
@@ -1978,7 +1992,6 @@ pub(super) async fn list_limited(
     options: ListOptions<'_>,
 ) -> Result<Listing> {
     let ListOptions {
-        overlap_pages,
         matcher,
         retain_times,
         slots,
@@ -1988,6 +2001,7 @@ pub(super) async fn list_limited(
         again,
         beside,
         decided,
+        without_ranges,
         each,
         beside_copies,
     } = options;
@@ -1997,6 +2011,7 @@ pub(super) async fn list_limited(
     };
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    use tokio::sync::oneshot;
     /// Whether the service could not answer, however it was asked.
     fn unanswered(error: &anyhow::Error) -> bool {
         error
@@ -2010,12 +2025,13 @@ pub(super) async fn list_limited(
     }
     /// Notes refusals of requests that an exact-prefix IAM policy may deny.
     struct Checked<'a> {
-        continuations: Option<continuations::Continuations<'a>>,
-        /// The parallel directory check returned a substantial page.
-        use_spare: AtomicBool,
-        inner: &'a listing::S3,
+        inner: listing::S3,
         root: &'a str,
         discovery_denied: AtomicBool,
+        order: Option<engine::Order>,
+        /// Whether its listings have kept to that, and whether there are ranges.
+        ordered: AtomicBool,
+        ranges: AtomicBool,
         first: std::sync::Mutex<Option<Page>>,
         /// Shared with listings that run at the same time.
         slots: Option<&'a tokio::sync::Semaphore>,
@@ -2023,8 +2039,8 @@ pub(super) async fn list_limited(
         beside_copies: Option<&'a std::sync::Arc<super::tuning::Budget>>,
         decided: bool,
         /// Whether a page has shown that more follow, and whether one was out of
-        /// order. For that, the last key of each listing that goes on, if anything
-        /// takes its objects as they arrive.
+        /// order. For that, the last key before each token, if anything takes the
+        /// objects as they arrive.
         goes_on: AtomicBool,
         disordered: AtomicBool,
         last: Option<std::sync::Mutex<std::collections::HashMap<String, String>>>,
@@ -2032,11 +2048,15 @@ pub(super) async fn list_limited(
         began: AtomicBool,
     }
     impl Checked<'_> {
-        /// Note a page of everything under `prefix`, and whether it is the first.
-        fn note(&self, page: &Page, prefix: &str, first: bool) {
+        /// Note a page of objects, which goes on at `token` or starts after
+        /// `start_after`.
+        fn note(&self, page: &Page, token: Option<&str>, start_after: Option<&str>) {
             let Some(last) = &self.last else { return };
             let mut last = last.lock().unwrap();
-            let before = last.remove(prefix).filter(|_| !first);
+            let before = match token {
+                Some(token) => last.remove(token),
+                None => start_after.map(str::to_owned),
+            };
             let follows =
                 |entry: &engine::Entry| before.as_ref().is_none_or(|key| *key < entry.key);
             if !page.entries.is_sorted_by(|a, b| a.key < b.key)
@@ -2044,7 +2064,7 @@ pub(super) async fn list_limited(
             {
                 self.disordered.store(true, Relaxed);
             }
-            if page.next.is_some() {
+            if let Some(next) = &page.next {
                 self.goes_on.store(true, Relaxed);
                 if let Some(key) = page
                     .entries
@@ -2052,7 +2072,7 @@ pub(super) async fn list_limited(
                     .map(|entry| entry.key.clone())
                     .or(before)
                 {
-                    last.insert(prefix.to_owned(), key);
+                    last.insert(next.clone(), key);
                 }
             }
         }
@@ -2070,6 +2090,13 @@ pub(super) async fn list_limited(
         fn divides(&self) -> bool {
             self.inner.divides()
         }
+        fn waits(&self) -> bool {
+            // The user limits the requests.
+            self.beside_copies.is_some()
+        }
+        fn order(&self) -> Option<engine::Order> {
+            self.order.filter(|_| self.ordered.load(Relaxed))
+        }
         async fn page(
             &self,
             prefix: &str,
@@ -2077,15 +2104,37 @@ pub(super) async fn list_limited(
             token: Option<&str>,
             start_after: Option<&str>,
         ) -> Result<Page> {
+            self.ask(prefix, delimiter, token, start_after, None).await
+        }
+
+        async fn page_begun(
+            &self,
+            prefix: &str,
+            token: Option<&str>,
+            start_after: Option<&str>,
+            begun: oneshot::Sender<Vec<engine::Entry>>,
+        ) -> Result<Page> {
+            // Copies can begin with these, so the markers have to come first.
+            let begun = Some(begun).filter(|_| self.order.is_some_and(engine::Order::is_settled));
+            self.ask(prefix, false, token, start_after, begun).await
+        }
+    }
+    impl Checked<'_> {
+        async fn ask(
+            &self,
+            prefix: &str,
+            delimiter: bool,
+            token: Option<&str>,
+            start_after: Option<&str>,
+            begun: Option<oneshot::Sender<Vec<engine::Entry>>>,
+        ) -> Result<Page> {
             // The engine still validates, filters and orders the page.
             // A retry or fallback starts a new listing.
             let first = !delimiter && token.is_none();
+            self.ranges.fetch_or(start_after.is_some(), Relaxed);
             if prefix == self.root && first && start_after.is_none() {
-                if let Some(stream) = &self.continuations {
-                    stream.clear();
-                }
                 if let Some(page) = self.first.lock().unwrap().take() {
-                    self.note(&page, prefix, true);
+                    self.note(&page, None, None);
                     return Ok(page);
                 }
             }
@@ -2094,25 +2143,37 @@ pub(super) async fn list_limited(
                 None => None,
             };
             let began = self.began.load(Relaxed);
+            let alone = prefix == self.root && first && start_after.is_none() && !began;
             let page = async {
-                if let Some((stream, token)) = self.continuations.as_ref().zip(token) {
-                    if prefix == self.root && !delimiter && start_after.is_none() {
-                        let (source, root) = (self.inner, self.root);
-                        let page = stream.page(token, |next| async move {
-                            source.page(root, false, Some(&next), None).await
-                        });
-                        return transport::USE_SPARE
-                            .scope(self.use_spare.load(Relaxed), page)
-                            .await;
-                    }
-                }
-                let page = self.inner.page(prefix, delimiter, token, start_after);
+                let Some(begun) = begun else {
+                    return self.inner.page(prefix, delimiter, token, start_after).await;
+                };
+                let (tell, told) = oneshot::channel();
+                let page = self.inner.page_begun(prefix, token, start_after, tell);
+                tokio::pin!(page);
+                let entries = tokio::select! {
+                    biased;
+                    Ok(entries) = told => entries,
+                    page = &mut page => return page,
+                };
+                // Only a page that others follow tells this.
+                self.goes_on.store(true, Relaxed);
+                // Copies can begin now, so the rest of this page counts with them. The
+                // listing may have ended.
+                let Some(requests) = self.beside_copies.filter(|_| alone) else {
+                    let _ = begun.send(entries);
+                    return page.await;
+                };
+                let slot = requests.acquire().await;
+                let _ = begun.send(entries);
+                slot.run(page).await
+            };
+            let page = async {
                 match began {
                     true => transport::apart(page).await,
                     false => page.await,
                 }
             };
-            let alone = prefix == self.root && first && !began;
             let page = match self.requests.or(self.beside_copies.filter(|_| !alone)) {
                 Some(requests) => requests.acquire().await.run(page).await,
                 None => page.await,
@@ -2127,15 +2188,7 @@ pub(super) async fn list_limited(
                     page.ensure_decided()?;
                 }
                 if !delimiter {
-                    self.note(&page, prefix, first);
-                } else if self.continuations.is_none()
-                    && prefix == self.root
-                    && page.entries.len() >= engine::split::PAGE / 2
-                {
-                    // A short reply naming only directories can leave the
-                    // idle connection several round trips behind the one
-                    // already sending full pages.
-                    self.use_spare.store(true, Relaxed);
+                    self.note(&page, token, start_after);
                 }
                 Ok(page)
             })
@@ -2153,22 +2206,13 @@ pub(super) async fn list_limited(
     // A listing of a directory bucket can reach what is in a directory before its
     // marker.
     let each = each.filter(|_| !inner.slash_only());
-    let overlap_pages = overlap_pages
-        && concurrency > 1
-        && !inner.divides
-        && !inner.slash_only()
-        && requests.is_none()
-        && beside_copies.is_none()
-        && slots.is_none()
-        && matcher.is_none()
-        && each.is_none()
-        && !beside;
-    let mut store = Checked {
-        continuations: None,
-        use_spare: AtomicBool::new(false),
-        inner: &inner,
+    let store = Checked {
+        inner,
         root: prefix,
         discovery_denied: AtomicBool::new(false),
+        order: listing::order(endpoint, bucket).filter(|_| !without_ranges),
+        ordered: AtomicBool::new(true),
+        ranges: AtomicBool::new(false),
         first: std::sync::Mutex::new(first),
         slots,
         requests,
@@ -2185,10 +2229,12 @@ pub(super) async fn list_limited(
         failed: false,
         kept: false,
         keys: Vec::new(),
+        markers: Default::default(),
         before: Vec::new(),
         direct: 0,
         forgotten: false,
-        divides: inner.divides,
+        starts_over: store.inner.divides
+            || (matcher.is_none() && concurrency > 1 && store.order.is_some()),
     };
     let subtree = |key: &str, directory: bool| match exclusion(
         matcher,
@@ -2244,9 +2290,6 @@ pub(super) async fn list_limited(
                 None => {
                     ahead = false;
                     let told = |place| {
-                        // If this split is abandoned, an idle connection
-                        // may be from one of the child requests.
-                        store.use_spare.store(false, Relaxed);
                         if let Some(seen) = seen {
                             seen.expect(place);
                         }
@@ -2263,6 +2306,7 @@ pub(super) async fn list_limited(
                         seen.found(prefix, objects.places(given.all(), &store, prefix));
                     }
                     return Ok(Listing {
+                        in_ranges: false,
                         found: !objects.is_empty() || given.any,
                         objects,
                         excluded: 0,
@@ -2275,9 +2319,6 @@ pub(super) async fn list_limited(
                 // The ordinary listing can still find out what is there. A
                 // service may refuse only what it does not need.
                 Err(_) => {
-                    // A discarded split can leave a cold metadata socket
-                    // idle, even if it got a full page on a different one.
-                    store.use_spare.store(false, Relaxed);
                     fallback = store.discovery_denied.load(Relaxed);
                     places = None;
                     forget();
@@ -2291,11 +2332,6 @@ pub(super) async fn list_limited(
         let mut excluded = 0;
         let mut subtrees = HashSet::new();
         given.start_over();
-        // The root either splits after its first page or continues in
-        // sequence. In the latter case one more slot is available once
-        // we ask for page two. Skip divided walks and one-slot retries.
-        store.continuations = (overlap_pages && !fallback && !store.discovery_denied.load(Relaxed))
-            .then(continuations::Continuations::default);
         let outcome = engine::enumerate_prefix(
             &store,
             prefix,
@@ -2337,7 +2373,8 @@ pub(super) async fn list_limited(
                 // which concurrent subtrees complete.
                 objects.sort();
                 if let Some(seen) = places {
-                    let places = (!given.forgotten)
+                    // These name no directory where many objects are beside them.
+                    let places = (!given.forgotten && given.direct <= engine::split::PAGE)
                         .then(|| objects.places(given.all(), &store, prefix))
                         .flatten();
                     // Where a policy refuses such requests, they are no use.
@@ -2345,6 +2382,7 @@ pub(super) async fn list_limited(
                     seen.found(prefix, places.filter(|_| !refused));
                 }
                 return Ok(Listing {
+                    in_ranges: store.order().is_some() && store.ranges.load(Relaxed),
                     found: !objects.is_empty() || given.any || excluded > 0,
                     objects,
                     excluded,
@@ -2362,10 +2400,19 @@ pub(super) async fn list_limited(
                 fallback = true;
                 forget();
             }
-            // The engine relies on key order only when it lists a prefix in
-            // parts. List it whole instead.
-            Err(error) if !fallback && error.is::<engine::Unordered>() => {
-                fallback = true;
+            // List by directory instead. That relies on key order only when it lists
+            // a prefix in parts. Then list it whole.
+            Err(error) if !fallback && engine::is_out_of_order(&error) => {
+                // Copies that have begun need the markers now.
+                if let Some(misfit) = error.downcast_ref::<engine::Misfit>() {
+                    for marker in &misfit.markers {
+                        if given.any {
+                            given.offer(marker.clone(), prefix, false)?;
+                        }
+                    }
+                    listing::warn(misfit);
+                }
+                fallback = matcher.is_some() || !store.ordered.swap(false, Relaxed);
                 forget();
             }
             Err(error) => return Err(error),
@@ -2898,10 +2945,11 @@ mod tests {
             failed: false,
             kept: false,
             keys: Vec::new(),
+            markers: Default::default(),
             before: Vec::new(),
             direct: 0,
             forgotten: false,
-            divides: true,
+            starts_over: true,
         };
         let keys: Vec<_> = (0..1500).map(|key| format!("p/{key:04}")).collect();
         for listed in [&keys[..1200], &keys[..1300], &keys[..]] {
@@ -2939,10 +2987,11 @@ mod tests {
             failed: false,
             kept: false,
             keys: Vec::new(),
+            markers: Default::default(),
             before: Vec::new(),
             direct: 0,
             forgotten: false,
-            divides: false,
+            starts_over: false,
         };
         let offer = |given: &mut Given, key: &str, offers| {
             let entry = Entry {

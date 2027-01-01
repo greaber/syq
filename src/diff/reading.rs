@@ -202,11 +202,11 @@ impl Digests {
         }
     }
     /// The next digest, unless the comparison has `ended` before it comes.
-    pub(super) fn next(&mut self, ended: &dyn Fn() -> bool) -> Result<String> {
+    fn read(&mut self, ended: &dyn Fn() -> bool) -> Result<ContentDigest> {
         loop {
             ensure!(!ended(), "comparison ended");
             if let Some(hash) = self.batch.next() {
-                return Ok(Digest::from_hash(self.algorithm, &hash).value);
+                return Ok(hash);
             }
             self.batch = match self.receive.recv_timeout(ATTENTION) {
                 Ok(batch) => {
@@ -218,6 +218,23 @@ impl Digests {
                 Err(RecvTimeoutError::Disconnected) => bail!("comparison scan ended early"),
             };
         }
+    }
+
+    pub(super) fn next(&mut self, ended: &dyn Fn() -> bool) -> Result<String> {
+        let hash = self.read(ended)?;
+        Ok(Digest::from_hash(self.algorithm, &hash).value)
+    }
+
+    /// Two answers can be compared without printing them in hex. The wire
+    /// uses the same storage for short and long digests, so ignore padding.
+    pub(super) fn next_matches(
+        &mut self,
+        other: &mut Self,
+        ended: &dyn Fn() -> bool,
+    ) -> Result<bool> {
+        let a = self.read(ended)?;
+        let b = other.read(ended)?;
+        Ok(a[..self.algorithm.output_len()] == b[..other.algorithm.output_len()])
     }
 
     /// Wait until the scan is complete. It can still fail after the last digest.
@@ -237,6 +254,48 @@ impl Digests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comparing_replies_uses_the_whole_digest_and_ignores_padding() {
+        for algorithm in [
+            HashAlgorithm::Blake3,
+            HashAlgorithm::Sha256,
+            HashAlgorithm::Xxh3,
+            HashAlgorithm::Md5,
+        ] {
+            let replies = |hashes| {
+                let (send, receive) = std::sync::mpsc::channel();
+                send.send(Ok(hashes)).unwrap();
+                send.send(Ok(Vec::new())).unwrap();
+                Digests::new(receive, algorithm)
+            };
+            let mut first = replies(vec![[0; 32]; 2]);
+            let mut padded = [0; 32];
+            padded[algorithm.output_len()..].fill(1);
+            let mut other = padded;
+            other[algorithm.output_len() - 1] = 1;
+            let mut second = replies(vec![padded, other]);
+            assert!(first.next_matches(&mut second, &|| false).unwrap());
+            assert!(!first.next_matches(&mut second, &|| false).unwrap());
+            first.finish().unwrap();
+            second.finish().unwrap();
+        }
+    }
+
+    #[test]
+    fn comparing_replies_reports_the_first_error_in_operand_order() {
+        let replies = |reply| {
+            let (send, receive) = std::sync::mpsc::channel();
+            send.send(reply).unwrap();
+            Digests::new(receive, HashAlgorithm::Sha256)
+        };
+        let mut a = replies(Err(anyhow!("first")));
+        let mut b = replies(Err(anyhow!("second")));
+        let mut equal =
+            |a: &mut Digests| a.next_matches(&mut b, &|| false).unwrap_err().to_string();
+        assert_eq!(equal(&mut a), "first");
+        assert_eq!(equal(&mut replies(Ok(vec![[0; 32]]))), "second");
+    }
 
     /// What a scan says after the last digest that was asked for still counts.
     #[test]

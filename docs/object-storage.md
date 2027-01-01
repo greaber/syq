@@ -139,14 +139,23 @@ the same if they wait for a [local port](tuning.md#s3-copies).
 syq: no S3 request has succeeded for 10 s: 32 failed and are being tried again. Last error: a connection was refused
 ```
 
-It also tells you if large uploads have waited a minute for an answer. On a slow
-connection, they may still be on their way. After one of these messages, you see
-another only if the copy gets further and then stops once more, and no more than
-five in all. `--quiet` turns them off.
+It also says so if the other end of the connection has confirmed all data of the
+uploads, and only the answers are missing. Then the service may be slow, or a
+proxy on the way to it, or the answers are late on their way back:
 
-With `--stats`, the copy ends with a line such as `stalled: 41 s` if requests kept
-failing or waiting for a local port like that. It adds up the time of all such
-stalls, but not the time in which uploads only waited for an answer. The
+```text
+syq: no S3 request has succeeded for 10 s: all data of 1 upload was sent and confirmed, but there is no answer yet
+```
+
+syq can't be sure of that on macOS, through an SSH helper, or while a slow
+connection is still sending. It then tells you once large uploads have waited a
+minute for an answer. After one of these messages, you see another only if the
+copy gets further and then stops once more, and no more than five in all.
+`--quiet` turns them off.
+
+With `--stats`, the copy ends with a line such as `stalled: 41 s` if it stood
+still like that. It adds up the time of all such stalls, but not of waits for
+uploads that may still have been on their way. The
 [results](automation.md#result) have it as `stalled_ms`.
 
 A few requests can be much slower than the others, for example on a crowded
@@ -182,21 +191,38 @@ leave it automatic for a service that does this.
 
 Before copying or removing a prefix, for `--prune`, and for `syq find` without
 `--depth`, syq lists the keys under it; a copy from an AWS bucket to another
-bucket can [list while it copies](#large-prefixes). On large prefixes, syq may
-divide the work into parallel listings, trading extra list requests (typically
-up to about a quarter more on large trees) for lower latency.
+bucket can [list while it copies](#large-prefixes).
+
+A page of a listing shows up to a thousand objects. For a prefix with more, syq
+lists several ranges of keys at the same time, also if they are all in one
+directory. With a million objects that can take seconds instead of minutes, above
+all from far away. Syq guesses from the names it has seen where a range could
+start, so it sends more list requests than there are pages: about twice as many
+for ten thousand objects, and about a third more for a million. Names that are
+hard to guess can take more.
 
 A download of one prefix whose directory does not exist yet at the destination
-starts with the first objects that the service lists, usually a thousand, while
-syq lists the rest. If the listing then fails, or shows a name that no file can
-have, the download stops with an error and keeps the files it has copied. Other
-downloads list everything before they copy anything, as do those from directory
-buckets of AWS or with `--prune` or `--auth-from`, and `syq mv`.
+starts with the first objects that the service lists, while syq lists the rest.
+If the listing then fails, or shows a name that no file can have, the download
+stops with an error and keeps the files it has copied. Other downloads list
+everything before they copy anything, as do those from directory buckets of AWS
+or with `--prune` or `--auth-from`, and `syq mv`.
 
-When a bucket policy allows listing only the requested prefix and denies
-narrower prefixes, copies and removals fall back to a sequential listing.
-`syq find` does the same if nothing has printed yet; otherwise it fails and
-tells you to rerun with `--performance-tuning s3-requests=1`.
+Ranges rely on the order in which a service lists keys. So syq uses them only
+for AWS, Backblaze B2, Cloudflare R2, Google Cloud Storage and Tigris, and
+checks the order as it goes. If something does not fit, it warns you and lists
+the prefix again by directory. Only AWS documents the order. For the others,
+`--prune` lists the source once more by directory before it deletes anything,
+which takes longer for a directory with many objects. If that shows one of them,
+syq deletes nothing and the copy fails.
+
+Listings are divided by directory for other services, with `--ignore`, for
+directory buckets of AWS, and for `syq find` with a pattern, with `--limit` or on
+Cloudflare R2. So are those of a copy with `--prune` and `--auth-from`, unless
+AWS has the source. When a bucket policy allows listing only the requested prefix and
+denies narrower prefixes, copies and removals then list one page after another.
+`syq find` does the same if nothing has printed yet; otherwise it fails and tells
+you to rerun with `--performance-tuning s3-requests=1`.
 
 Each answer to a listing says whether more keys follow. If a service leaves
 that out, syq can't tell whether it has seen every key. Unless it can find out
@@ -296,7 +322,8 @@ Listing needs only permission to list the bucket (`s3:ListBucket`).
 `syq ls`, and `syq find` with `--depth`, read one directory at a time, with a
 request for each thousand entries. `syq find` without a depth lists every key
 under the prefix, dividing the work as copies do (see
-[Listing large prefixes](#listing-large-prefixes)). A `path glob` or `path =`
+[Listing large prefixes](#listing-large-prefixes)). It prints them as they arrive,
+in any order; add `--sort path` to sort them. A `path glob` or `path =`
 condition joined to the rest of `--where` with `and` limits requests to the
 prefixes that can hold a match, such as `laptop/photos/2026-*/` rather than all
 of `laptop/`, unless an earlier condition could fail (such as arithmetic on a
@@ -873,6 +900,13 @@ use `--performance-tuning` to set a larger `s3-part-size`, or a number of
 `s3-parts-per-object`: there is room for that many parts of each stream, or
 four, up to 64 in all or the number you set if it is larger. To use less
 memory, set `--resource-limits s3-parts-per-object=N`.
+
+Once syq has read all of an upload's input, it sends late parts
+[a second time](#retries), as it does for files. It keeps those parts in
+memory until the object is complete. In a mapping, this starts when syq has
+read all streams. As an upload may only send an eighth more that way, one of up
+to eight full parts usually waits for a late one. With the usual part size, that
+is up to 128 MiB.
 
 On Linux, syq keeps this within half of the memory that is available when it
 starts, including under a container's limit (cgroup v2). With little memory, a

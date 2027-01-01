@@ -140,6 +140,39 @@ fn wide_directories_list_in_walk_order() {
 }
 
 #[test]
+fn a_limit_resumes_siblings_across_groups_and_uninspected_names() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let mut expected = Vec::new();
+    let batch = crate::scan::FIRST_BATCH;
+    for i in 0..batch + 3 * LIMIT_BATCH {
+        let name = format!("f{i:06}");
+        let path = temp.path().join(&name);
+        if [batch - 3, batch + 1, batch + LIMIT_BATCH + 1].contains(&i) {
+            std::fs::create_dir_all(path.join("in")).unwrap();
+            for child in ["a", "in/b", "z"] {
+                std::fs::write(path.join(child), "x").unwrap();
+                expected.push(format!("{name}/{child}"));
+            }
+            std::fs::write(path.join("in/c.tmp"), "x").unwrap();
+        } else if i < 2 * LIMIT_BATCH {
+            // Leave enough misses to inspect more names after the first groups.
+            std::fs::write(path, "").unwrap();
+        } else {
+            std::fs::write(path, "x").unwrap();
+            expected.push(name);
+        }
+    }
+    let mut opts = options(temp.path());
+    opts.ignore = vec!["*.tmp".into()];
+    opts.where_expression = Some("size > 0B".into());
+    assert_eq!(lines(&opts), expected);
+    for limit in [batch + 4, batch + LIMIT_BATCH] {
+        opts.limit = Some(limit);
+        assert_eq!(lines(&opts), &expected[..limit]);
+    }
+}
+
+#[test]
 fn depth_counts_levels_beneath_each_root() {
     let temp = tree();
     let mut options = options(temp.path());
@@ -194,6 +227,22 @@ fn roots_print_as_given_and_a_file_lists_itself() {
     assert_eq!(root_display(b"/"), b"/");
     assert_eq!(root_display(b"logs//"), b"logs");
     assert_eq!(root_display(b"./"), b"");
+}
+
+#[test]
+fn temporary_paths_match_kept_paths_when_reused_for_different_names() {
+    let mut buffer = Vec::new();
+    for (root, path) in [
+        (b"prefix".as_slice(), b"longer/name".as_slice()),
+        (b"root/", b"\xff"),
+        (b"/", b"from-root"),
+        (b"root", b""),
+        (b"", b"as-is"),
+        (b"", b""),
+        (b".", b"a"),
+    ] {
+        assert_eq!(joined(root, path, &mut buffer), join(root, path));
+    }
 }
 
 #[test]
@@ -620,6 +669,25 @@ fn set_test_xattr(path: &Path) -> bool {
         return false;
     }
     true
+}
+
+/// The filter sees the spelling of the search root. Attribute reads use
+/// its resolved location, including when a small batch defers the filter.
+#[cfg(target_os = "linux")]
+#[test]
+fn deferred_attributes_use_the_resolved_name_and_keep_the_displayed_name() {
+    let temp = tree();
+    if !set_test_xattr(&temp.path().join("src/main.rs")) {
+        return;
+    }
+    let mut opts = options(temp.path());
+    opts.paths = vec![b"link/".to_vec(), b"link/main.rs".to_vec()];
+    opts.follow = true;
+    opts.where_expression = Some("path = 'link/main.rs' and has_xattr('user.syq-test')".into());
+    for limit in [None, Some(1), Some(2)] {
+        opts.limit = limit;
+        assert_eq!(lines(&opts), vec!["link/main.rs"; limit.unwrap_or(2)]);
+    }
 }
 
 /// An entry whose attributes cannot be read is reported and skipped, and

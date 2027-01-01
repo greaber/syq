@@ -1072,9 +1072,6 @@ impl aws_smithy_runtime_api::client::http::HttpConnector for Served {
             url.query_pairs().into_owned().collect();
         let prefix = query.get("prefix").cloned().unwrap_or_default();
         let delimiter = query.contains_key("delimiter");
-        let start: usize = query
-            .get("continuation-token")
-            .map_or(0, |token| token.parse().unwrap());
         let most: usize = query["max-keys"].parse().unwrap();
         let number = {
             let mut requests = self.requests.lock().unwrap();
@@ -1092,6 +1089,11 @@ impl aws_smithy_runtime_api::client::http::HttpConnector for Served {
                 },
             )
             .collect();
+        let start = match (query.get("continuation-token"), query.get("start-after")) {
+            (Some(token), _) => token.parse().unwrap(),
+            (_, Some(after)) => items.iter().take_while(|(key, _)| key <= after).count(),
+            _ => 0,
+        };
         let mut body = String::from("<ListBucketResult>");
         let ending = match self.unsaid {
             Some(unsaid) if unsaid == number => Some(""),
@@ -1179,8 +1181,25 @@ async fn a_response_that_does_not_say_whether_it_goes_on_is_an_error() {
     assert_eq!(format!("{error:#}"), "another failure");
 }
 
+/// Can be listed in ranges.
+struct ByteOrderKnown<'a>(&'a S3);
+impl Store for ByteOrderKnown<'_> {
+    fn order(&self) -> Option<engine::Order> {
+        Some(engine::Order::Bytes)
+    }
+    async fn page(
+        &self,
+        prefix: &str,
+        delimiter: bool,
+        token: Option<&str>,
+        start_after: Option<&str>,
+    ) -> Result<Page> {
+        self.0.page(prefix, delimiter, token, start_after).await
+    }
+}
+
 /// The same for each page of a listing that is large enough to be divided, in
-/// both ways of dividing it. Requests that only help to divide it can do
+/// all ways of dividing it. Requests that only help to divide it can do
 /// without an answer.
 #[tokio::test]
 async fn a_divided_listing_is_whole_or_fails_whichever_page_does_not_say_that_it_ends() {
@@ -1189,7 +1208,7 @@ async fn a_divided_listing_is_whole_or_fails_whichever_page_does_not_say_that_it
         .chain((0..5).map(|i| format!("p/top{i}")))
         .collect();
     keys.sort();
-    for divides in [false, true] {
+    for (ranges, divides) in [(true, false), (false, false), (false, true)] {
         let (mut whole, mut failed, mut unsaid) = (0, 0, 1);
         loop {
             let served = Served {
@@ -1202,14 +1221,21 @@ async fn a_divided_listing_is_whole_or_fails_whichever_page_does_not_say_that_it
                 divides,
             };
             let mut found = Vec::new();
-            let listed = engine::enumerate_prefix(&store, "p/", 8, None, |entry| {
+            let mut emit = |entry: Entry| {
                 found.push(entry.key);
                 Ok(())
-            });
-            match listed.await {
+            };
+            let listed = match ranges {
+                true => {
+                    let store = ByteOrderKnown(&store);
+                    engine::enumerate_prefix(&store, "p/", 8, None, &mut emit).await
+                }
+                false => engine::enumerate_prefix(&store, "p/", 8, None, &mut emit).await,
+            };
+            match listed {
                 Ok(_) => {
                     found.sort();
-                    assert!(found == keys, "divides={divides} response {unsaid}");
+                    assert!(found == keys, "{ranges} {divides} response {unsaid}");
                     whole += 1;
                 }
                 Err(error) => {
@@ -1219,14 +1245,19 @@ async fn a_divided_listing_is_whole_or_fails_whichever_page_does_not_say_that_it
             }
             let requests = served.requests.lock().unwrap();
             if requests.len() < unsaid {
-                // It is divided: there are listings of single directories.
-                assert!(requests.iter().any(|(prefix, _)| prefix != "p/"));
+                // It is divided: there are more than its seven pages, or listings of
+                // single directories.
+                assert!(requests.len() > 7);
+                assert!(ranges || requests.iter().any(|(prefix, _)| prefix != "p/"));
                 break;
             }
             unsaid += 1;
         }
         // The last one had nothing left out, and one more a delimiter page.
-        assert!(whole >= 2 && failed >= 6, "{divides} {whole} {failed}");
+        assert!(
+            whole >= 2 && failed >= 6,
+            "{ranges} {divides} {whole} {failed}"
+        );
     }
 }
 

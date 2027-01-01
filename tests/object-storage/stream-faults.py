@@ -67,8 +67,14 @@ class Handler(fake_s3.Handler):
             if 'list-type=2' in self.path:
                 STATE['lists'] = STATE.get('lists', 0) + 1
                 self.reply(200, fake_s3.LIST_EMPTY)
+            elif STATE['existing'] is None:
+                self.reply(404, b'<Error><Code>NoSuchKey</Code></Error>')
             else:
                 STATE['reads'] = STATE.get('reads', 0) + 1
+                if STATE.get('partial'):
+                    size = len(STATE['existing'])
+                    self.reply(206, STATE['existing'], {'ETag': '"original"', 'Content-Range': f'bytes 0-{size-1}/{size+12}'})
+                    return
                 self.reply(200, STATE['existing'], {'ETag': '"original"', **STATE.get('metadata', {})})
             return
 
@@ -101,6 +107,9 @@ class Handler(fake_s3.Handler):
     def do_PUT(self):
         STATE['writes'] += 1
         data = self.body()
+        if STATE.get('deny_metadata') and self.headers.get('x-amz-copy-source'):
+            self.reply(403, b'<Error><Code>AccessDenied</Code></Error>')
+            return
         if CASE == 'existing-policy' and self.headers.get('x-amz-copy-source'):
             assert self.headers['x-amz-copy-source-if-match'] == '"original"'
             assert urllib.parse.unquote(self.headers['x-amz-copy-source']) == 'bucket/object'
@@ -181,11 +190,22 @@ class Handler(fake_s3.Handler):
             self.reply(200, b'<InitiateMultipartUploadResult><UploadId>metadata</UploadId></InitiateMultipartUploadResult>')
             return
         if 'uploadId=' in self.path:
+            gone = STATE.get('gone')
+            if gone and STATE.get('upload_first'):
+                self.reply(404, b'<Error><Code>NoSuchUpload</Code></Error>')
+                return
             if CASE == 'existing-policy' and STATE['existing'] is not None and self.headers.get('If-None-Match') == '*':
                 self.reply(412, b'<Error><Code>PreconditionFailed</Code></Error>')
                 return
+            if gone:
+                self.reply(404, b'<Error><Code>NoSuchUpload</Code></Error>')
+                return
             STATE['published'] = b''.join(STATE['parts'][n] for n in sorted(STATE['parts']))
             STATE['completed'] = True
+            if STATE.get('loses_answer'):
+                STATE.update(existing=STATE.get('left', STATE['published']), gone=True)
+                self.close_connection = True
+                return
             self.reply(200, b'<CompleteMultipartUploadResult><ETag>"done"</ETag></CompleteMultipartUploadResult>')
         else:
             if CASE != 'existing-policy':
@@ -194,6 +214,9 @@ class Handler(fake_s3.Handler):
 
     def do_DELETE(self):
         STATE['aborts'] += 1
+        if STATE.get('gone'):
+            self.reply(404, STATE.get('abort_error', b'<Error><Code>NoSuchUpload</Code></Error>'))
+            return
         self.reply(204)
 
 
@@ -354,6 +377,53 @@ with tempfile.TemporaryDirectory(prefix='syq-stream-') as temp, Server(('127.0.0
                 assert STATE.get('metadata_changed')
                 assert STATE['published'] is None
             failure(run(base + ['--to', 's3://bucket', '--as-new', 'object'], input=b'stored', env=env))
+            # The upload was completed, but the answer to that got lost. Repeating it finds the
+            # object or that the upload is gone. The object is the right one, and there is nothing
+            # to abort any more.
+            def loses(flags, **state):
+                for name in ('left', 'abort_error', 'partial', 'deny_metadata'):
+                    STATE.pop(name, None)
+                STATE.update(existing=None, parts={}, metadata={}, head_status=404, loses_answer=True, gone=False, aborts=0)
+                STATE.update(state)
+                source = Path(temp) / 'source'
+                source.write_bytes(DATA)
+                with source.open('rb') as stream:
+                    result = run(put + flags, stdin=stream, env=env)
+                assert STATE['published'] == DATA and STATE['gone']
+                assert STATE['aborts'] >= 1, 'the upload was not aborted'
+                return result
+            for upload_first in (False, True):
+                result = loses(['--if-exists=error-if-different'], upload_first=upload_first)
+                success(result)
+                assert result.stderr == b'', result.stderr
+                # Another 404 does not show that.
+                for error in (b'', b'<html>not found</html>', b'<Error><Code>NoSuchBucket</Code></Error>'):
+                    result = loses(['--if-exists=error-if-different'], upload_first=upload_first, abort_error=error)
+                    failure(result)
+                    assert b'could not confirm multipart cleanup' in result.stderr, result.stderr
+            # Something else is there by then, or nothing. What the service said counts.
+            for left in (b'x' * len(DATA), None):
+                result = loses(['--if-exists=error-if-different'], upload_first=True, left=left)
+                failure(result)
+                assert b'destination may have completed' in result.stderr, result.stderr
+                assert b'NoSuchUpload' in result.stderr, result.stderr
+            # What is there may be longer than what came.
+            for upload_first in (False, True):
+                result = loses(['--if-exists=error-if-different'], upload_first=upload_first, partial=True)
+                failure(result)
+                assert b'only a part' in result.stderr, result.stderr
+            # It is the right one, but its metadata cannot be changed.
+            for upload_first in (False, True):
+                flags = ['--if-exists=error-if-different', '--copy-metadata=mtime']
+                result = loses(flags, upload_first=upload_first, head_status=200, deny_metadata=True)
+                failure(result)
+                assert b'AccessDenied' in result.stderr, result.stderr
+                assert (b'NoSuchUpload' in result.stderr) == upload_first, result.stderr
+            # Without the option, nothing tells whether the right object is there.
+            result = loses([], upload_first=False)
+            failure(result)
+            assert b'destination may have completed' in result.stderr, result.stderr
+            assert b'multipart cleanup' not in result.stderr, result.stderr
         elif CASE == 'mapping-callbacks':
             # Exercise real HTTP checksumming with debug and release binaries.
             env.pop('SYQ_TEST_S3_TREAT_HTTP_AS_HTTPS')
@@ -672,6 +742,33 @@ with tempfile.TemporaryDirectory(prefix='syq-stream-') as temp, Server(('127.0.0
                 result = run(put + ['--src-fd', str(source.fileno())], env=env, pass_fds=(source.fileno(),))
                 success(result)
                 assert STATE['published'] == DATA
+        elif CASE == 'diagnostics':
+            result = run(put, input=DATA, env={**env, 'SYQ_S3_DIAGNOSTICS': '1'})
+            success(result)
+            assert STATE['published'] == DATA
+            reports = [line for line in result.stderr.splitlines() if line.startswith(b'S3_DIAGNOSTICS ')]
+            assert len(reports) == 1, result.stderr
+            events = json.loads(reports[0].removeprefix(b'S3_DIAGNOSTICS '))['events']
+            parts = [event for event in events if event.get('operation') == 'UploadPart']
+            assert sorted(part['request_bytes'] for part in parts) == [len(DATA) - PART, PART], parts
+            assert all(part['status'] == 200 for part in parts), parts
+            assert sum(event.get('operation') == 'CompleteMultipartUpload' for event in events) == 1, events
+            # How long the input took to fill each part.
+            read = [event for event in events if event.get('phase') == 'stream_read']
+            assert [event['bytes'] for event in read] == [PART, len(DATA) - PART], events
+            # Also that of a short one, from a producer that takes its time.
+            fifo = Path(temp) / 'fifo'
+            os.mkfifo(fifo)
+            child = spawn(base + ['--src', str(fifo), '--to', 's3://bucket', '--as', 'object'],
+                          env={**env, 'SYQ_S3_DIAGNOSTICS': '1'}, stderr=subprocess.PIPE)
+            time.sleep(1)
+            fifo.write_bytes(b'short')
+            _, error = child.communicate(timeout=10)
+            assert child.returncode == 0, error
+            report = next(line for line in error.splitlines() if line.startswith(b'S3_DIAGNOSTICS '))
+            events = json.loads(report.removeprefix(b'S3_DIAGNOSTICS '))['events']
+            [read] = [event for event in events if event.get('phase') == 'stream_read']
+            assert read['bytes'] == 5 and read['elapsed_s'] > .5, events
         elif CASE == 'object-lock':
             for data in (b'binary\x00\xff', DATA):
                 STATE.update(parts={}, completed=False, rejected=0)

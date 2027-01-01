@@ -372,6 +372,7 @@ pub(super) fn stall(waiting: super::stall::Waiting) {
                 "at_s": trace.start.elapsed().as_secs_f64(),
                 "again": waiting.again,
                 "ports": waiting.ports,
+                "unanswered": waiting.unanswered.map_or(0, |(uploads, _)| uploads),
                 "uploads": waiting.uploads,
             }),
             false,
@@ -415,7 +416,7 @@ pub(super) fn planning(control: Option<Duration>, workers: usize, request_limit:
         );
     }
 }
-pub(super) fn finish() {
+pub(crate) fn finish() {
     if let Some(trace) = trace() {
         let events = trace.events.lock().unwrap();
         let (events, left_out) = events.report();

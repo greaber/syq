@@ -3070,6 +3070,18 @@ impl FsOps {
         })
     }
 
+    /// Tests give each file the delay of distant storage, whether
+    /// the sender or the receiver reads it.
+    #[cfg(debug_assertions)]
+    pub(super) fn delay_small_read() {
+        if let Some(delay) = std::env::var("SYQ_TEST_SMALL_READ_MS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+        {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
+    }
+
     /// Read each small source whole, convert its contents and payload hash
     /// with `convert` as soon as it is read, and attach the source's metadata
     /// rechecked after every read.
@@ -3085,14 +3097,8 @@ impl FsOps {
         }
         let mut blocks = Vec::with_capacity(reads.len());
         for read in reads {
-            // Tests give each file the delay of distant storage.
             #[cfg(debug_assertions)]
-            if let Some(delay) = std::env::var("SYQ_TEST_SMALL_READ_MS")
-                .ok()
-                .and_then(|value| value.parse().ok())
-            {
-                std::thread::sleep(std::time::Duration::from_millis(delay));
-            }
+            Self::delay_small_read();
             // Metadata is enough for an empty file, even with mode 000.
             let result = if read.len() == 0 {
                 self.source_content_target(read.source())
@@ -4445,21 +4451,28 @@ impl FsOps {
         Ok((size, h.finalize()))
     }
 
-    /// Hash a registered file a scan found with `size` bytes. It must have
+    /// Hash a file a scan of `source` found with `size` bytes. It must have
     /// that size and stay unchanged while it is read. `check` runs before and
     /// after each read, as in `file_hash_checked`.
     pub(crate) fn scanned_file_hash(
         &self,
         source: &RegisteredPath,
+        path: &[u8],
         size: u64,
         algorithm: crate::hashing::HashAlgorithm,
         scratch: &mut Option<Vec<u8>>,
         mut check: &mut dyn FnMut(&File, u64) -> Result<()>,
     ) -> Result<ContentDigest> {
         use std::os::unix::fs::MetadataExt;
-        let target = self.registered_source_target(source)?;
-        let file = open_registered_source(&target, self.inode_preservation.open_noatime)?;
-        let before = file.metadata()?;
+        let target = if source.relative().is_empty() {
+            // The scan's path is already relative to the registered root.
+            // Check the selection and validate it directly.
+            self.registered_source_target_at(source.root(), path)?
+        } else {
+            self.registered_source_target(&source.join(path)?)?
+        };
+        let (file, before) =
+            open_registered_source_known(&target, self.inode_preservation.open_noatime)?;
         anyhow::ensure!(before.len() == size, "size changed since the scan");
         let blake3 = algorithm == crate::hashing::HashAlgorithm::Blake3;
         let (read, hash) = if size < 1 << 20 {

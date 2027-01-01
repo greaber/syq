@@ -52,6 +52,10 @@ fn failed_parts_abort_multipart_upload() {
     scenario("upload-error");
 }
 #[test]
+fn streams_report_their_requests() {
+    scenario("diagnostics");
+}
+#[test]
 fn quiet_input_and_blocked_output_cancel() {
     scenario("cancel");
 }

@@ -338,6 +338,13 @@ pub(super) fn compare(
                         let (a, b) = (a.wait(of_a, &ended)?, b.wait(of_b, &ended)?);
                         (difference(&a.value, &b.value, mode)?, a.path)
                     }
+                    Found::Files(path, [None, None]) => {
+                        let [a, b] = &mut digests;
+                        let a = a.as_mut().context("no digests were asked for")?;
+                        let b = b.as_mut().context("no digests were asked for")?;
+                        let same = a.next_matches(b, &ended)?;
+                        ((!same).then_some(Change::Hash), path)
+                    }
                     Found::Files(path, [a, b]) => {
                         let [of_a, of_b] = &mut digests;
                         let a = a.map_or_else(|| next_digest(of_a, &ended), Ok)?;

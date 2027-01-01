@@ -378,6 +378,38 @@ impl http_body::Body for HeldBody {
     }
 }
 
+/// A body that sends the part `data` of a stream, or all of a short one. It goes in chunks as
+/// well. As a single piece, it would seem sent as soon as the connection has it.
+pub(super) fn part(data: &Bytes) -> SdkBody {
+    if data.len() <= CHUNK {
+        return data.clone().into();
+    }
+    let rest = data.clone();
+    SdkBody::from(data.clone())
+        .map_preserve_contents(move |_| SdkBody::from_body_1_x(PartBody { rest: rest.clone() }))
+}
+struct PartBody {
+    rest: Bytes,
+}
+impl http_body::Body for PartBody {
+    type Data = Bytes;
+    type Error = aws_smithy_runtime_api::box_error::BoxError;
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+        let next = self.rest.len().min(CHUNK);
+        let chunk = self.rest.split_to(next);
+        Poll::Ready((next > 0).then(|| Ok(http_body::Frame::data(chunk))))
+    }
+    fn is_end_stream(&self) -> bool {
+        self.rest.is_empty()
+    }
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::SizeHint::with_exact(self.rest.len() as u64)
+    }
+}
+
 /// Sums up a body's chunks in order, on the threads that read them.
 struct Hashing {
     state: PartSum,

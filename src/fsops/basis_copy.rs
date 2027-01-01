@@ -192,63 +192,71 @@ impl<'a> DonorCopy<'a> {
 
     fn extent(&mut self, start: u64, end: u64) -> io::Result<()> {
         #[cfg(target_os = "linux")]
-        {
-            let input = self.input;
-            let output = self.output;
-            let settle = || crate::local_copy::settle(input, output).is_ok();
-            if !*self.settled.get_or_insert_with(settle) {
-                return self.buffered(start, end);
-            }
-            let limit = self.kernel_step.unwrap_or(16 << 20);
-            let mut pos = start;
-            while pos < end {
-                self.check_stop()?;
-                let mut src = pos as libc::loff_t;
-                let mut dst = src;
-                #[cfg(test)]
-                let limit = if COPIES_NOTHING.get() { 0 } else { limit };
-                // SAFETY: both descriptors and explicit offsets remain live; no
-                // userspace buffers are passed to the kernel.
-                let n = unsafe {
-                    libc::copy_file_range(
-                        input.as_raw_fd(),
-                        &mut src,
-                        output.as_raw_fd(),
-                        &mut dst,
-                        (end - pos).min(limit) as usize,
-                        0,
-                    )
-                };
-                if n > 0 {
-                    if let Some(p) = self.pending.as_mut().filter(|_| self.kernel_step.is_some()) {
-                        p.piece(output, n as u64, self.defer_until_checked)?;
-                    }
-                    pos += n as u64;
-                    continue;
-                }
-                if n == 0 {
-                    // The donor ends here, or this kernel or filesystem copied
-                    // nothing without saying so. Reading tells which. A
-                    // concurrent truncation must not fail a copy whose source
-                    // still has all the required bytes.
-                    return self.buffered(pos, end);
-                }
-                let error = io::Error::last_os_error();
-                if error.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                if matches!(
-                    error.raw_os_error(),
-                    Some(libc::EXDEV | libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
-                ) {
-                    return self.buffered(pos, end);
-                }
-                return Err(error);
-            }
-            Ok(())
+        let start = self.kernel(start, end)?;
+        if start == end {
+            return Ok(());
         }
-        #[cfg(not(target_os = "linux"))]
         self.buffered(start, end)
+    }
+
+    /// Return the first byte left to copy after any short kernel copies.
+    /// The caller decides how to read the rest. A donor may end early,
+    /// whereas a new file needs every byte its source promised.
+    #[cfg(target_os = "linux")]
+    pub(super) fn kernel(&mut self, start: u64, end: u64) -> io::Result<u64> {
+        let input = self.input;
+        let output = self.output;
+        let settle = || crate::local_copy::settle(input, output).is_ok();
+        if !*self.settled.get_or_insert_with(settle) {
+            return Ok(start);
+        }
+        let limit = self.kernel_step.unwrap_or(16 << 20);
+        let mut pos = start;
+        while pos < end {
+            self.check_stop()?;
+            let mut src = pos as libc::loff_t;
+            let mut dst = src;
+            #[cfg(test)]
+            let limit = if COPIES_NOTHING.get() { 0 } else { limit };
+            // SAFETY: both descriptors and explicit offsets remain live; no
+            // userspace buffers are passed to the kernel.
+            let n = unsafe {
+                libc::copy_file_range(
+                    input.as_raw_fd(),
+                    &mut src,
+                    output.as_raw_fd(),
+                    &mut dst,
+                    (end - pos).min(limit) as usize,
+                    0,
+                )
+            };
+            if n > 0 {
+                if let Some(p) = self.pending.as_mut().filter(|_| self.kernel_step.is_some()) {
+                    p.piece(output, n as u64, self.defer_until_checked)?;
+                }
+                pos += n as u64;
+                continue;
+            }
+            if n == 0 {
+                // The donor ends here, or this kernel or filesystem copied
+                // nothing without saying so. Reading tells which. A
+                // concurrent truncation must not fail a copy whose source
+                // still has all the required bytes.
+                break;
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::EXDEV | libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
+            ) {
+                break;
+            }
+            return Err(error);
+        }
+        Ok(pos)
     }
 
     fn buffered(&mut self, mut off: u64, end: u64) -> io::Result<()> {
@@ -293,6 +301,26 @@ pub(super) fn buffered(input: &File, output: &File, start: u64, end: u64) -> io:
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_checked_copy_can_tell_when_the_kernel_left_bytes_uncopied() {
+        let tree = crate::test_support::tempdir().unwrap();
+        let input = tree.path().join("input");
+        std::fs::write(&input, [0x73; 4096]).unwrap();
+        let input = File::open(input).unwrap();
+        let output = File::create_new(tree.path().join("output")).unwrap();
+        let mut copy = DonorCopy::new(&input, &output);
+        // A filesystem can refuse the whole range, or copy to EOF.
+        let next = copy.kernel(0, 8192).unwrap();
+        assert!(next <= 4096);
+        assert_eq!(output.metadata().unwrap().len(), next);
+        COPIES_NOTHING.set(true);
+        let remaining = copy.kernel(1024, 4096);
+        COPIES_NOTHING.set(false);
+        assert_eq!(remaining.unwrap(), 1024);
+        assert_eq!(output.metadata().unwrap().len(), next);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import socket
@@ -986,7 +987,7 @@ for i in range(12):
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
                 env = {k: v for k, v in self.env.items() if not k.startswith("AWS_")}
-                env.update(AWS_ACCESS_KEY_ID="fixture", AWS_SECRET_ACCESS_KEY="fixture",
+                env.update(SYQ_S3_DIAGNOSTICS="1", AWS_ACCESS_KEY_ID="fixture", AWS_SECRET_ACCESS_KEY="fixture",
                            AWS_EC2_METADATA_DISABLED="true", AWS_CONFIG_FILE=os.devnull,
                            AWS_SHARED_CREDENTIALS_FILE=os.devnull)
                 client = syq.Client(executable=binary, env=env, timeout=60)
@@ -1001,6 +1002,13 @@ for i in range(12):
         self.assertGreaterEqual(result.timings.stalled_ms, 10_000)
         lines = [line for line in output.read_text().splitlines() if line.startswith("stalled: ")]
         self.assertEqual(lines, [f"stalled: {int(result.timings.stalled_ms / 1000 + 0.5)} s"])
+        # There is also one report of all requests, and of the wait for the callback.
+        name = "S3_DIAGNOSTICS "
+        [report] = [line for line in output.read_text().splitlines() if line.startswith(name)]
+        events = json.loads(report.removeprefix(name))["events"]
+        stored = [e for e in events if e.get("operation") == "PutObject" and e.get("status") == 200]
+        self.assertEqual(len(stored), 2, events)
+        self.assertEqual([e["bytes"] for e in events if e.get("phase") == "stream_read"], [6], events)
 
     def test_s3_into_new_replaces_nothing_that_appears(self):
         import http.server

@@ -780,7 +780,7 @@ fn pipeline_worker(
         itemize: false,
         itemize_root_name: Vec::new(),
         source_removals: None,
-        clones_small_files: Default::default(),
+        small_file_copies: Default::default(),
         unclonable_devices: Default::default(),
         moving: false,
         numbered_devices: Default::default(),
@@ -3987,6 +3987,65 @@ fn no_worker_stays_counted_when_files_change_during_the_copy() {
         });
         assert_eq!(sched.workers_in_directories(), 0);
     }
+}
+
+#[test]
+fn a_mixed_batch_keeps_timed_reads_on_the_sender() {
+    // When just one source is on another device we must still be able
+    // to hand back a slow read's suffix by counting the answered files.
+    let sched = Arc::new(Sched::new(1 << 20, 1 << 20));
+    let size = 16384;
+    for n in 0..12 {
+        let mut job = pipeline_job(&[b'a' + n], size);
+        if n == 1 {
+            job.entry.dev = 2;
+        }
+        sched.push_file(job);
+    }
+    sched.scan_done();
+    sched.read_in_portions(true);
+    let Item::File(first) = sched.next() else {
+        panic!("no file")
+    };
+    assert_eq!(sched.begin_fast_batch(1, 12), 12);
+    let mut batch = vec![first];
+    batch.extend(sched.take_small(size, 11, u64::MAX));
+    batch.sort_unstable();
+    sched.mark_fast(11);
+    let [src, dst] = [(); 2].map(|()| {
+        Arc::new(Mutex::new(PipelineState {
+            auto_small_size: Some(size),
+            ..Default::default()
+        }))
+    });
+    let mut worker = pipeline_worker(&sched, &src, &dst, true);
+    worker.gate = Gate::new(4);
+    worker.batch_budget = WorkBudget::small_copy();
+    worker.batch_budget.fast_reads = true;
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.same_host = true;
+    opts.dst_remote = false;
+    assert!(opts
+        .small_file_copies
+        .set(SmallFileCopies {
+            read_from: Some(1),
+            checked_from: None,
+            clone_all: false
+        })
+        .is_ok());
+    worker.fast_batch(&mut batch).unwrap();
+    let src = src.lock().unwrap();
+    let [Request::ReadSmallBatch(reads)] = src.requests.as_slice() else {
+        panic!("expected one read request, got {}", src.requests.len());
+    };
+    assert_eq!(reads.len(), 12);
+    let dst = dst.lock().unwrap();
+    let [Request::PutSmallBatch(puts)] = dst.requests.as_slice() else {
+        panic!("expected one write request, got {}", dst.requests.len());
+    };
+    assert_eq!(puts.len(), 12);
+    assert!(puts.iter().all(|put| put.clone_of.is_none()));
+    assert_eq!(worker.progress.files_done.load(Relaxed), 12);
 }
 
 #[test]
@@ -7273,6 +7332,36 @@ fn new_files_with_expected_hashes_go_in_batches_unless_they_must_be_new() {
         }
         assert_eq!(worker.fast_eligible(0), batched, "{condition:?} {expected}");
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_checked_copy_below_a_mount_must_be_on_the_planned_source_device() {
+    use crate::hashing::{Digest, HashAlgorithm};
+    let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+    let mut job = pipeline_job(b"file", 8);
+    job.entry.dev = 1;
+    let name = job.rel_bytes().to_vec();
+    sched.push_file(job);
+    let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.same_host = true;
+    opts.same_machine = true;
+    opts.dst_remote = false;
+    opts.local_devices.set([1, 2].into()).unwrap();
+    opts.numbered_destination.set(2).unwrap();
+    let digest = Digest::hash_bytes(HashAlgorithm::Sha256, b"contents");
+    opts.mapping_expected_hashes = [(name, digest)].into();
+    let _ = opts.small_file_copies.set(SmallFileCopies {
+        clone_all: false,
+        checked_from: Some(1),
+        read_from: None,
+    });
+    assert!(worker.fast_eligible(0));
+    // Both devices are local, but only device 1 is the source root.
+    // A bind mount can show the destination's device under the source.
+    sched.jobs.lock().unwrap()[0].entry.dev = 2;
+    assert!(!worker.fast_eligible(0));
 }
 
 /// A dry run compares small files in groups for which each side hashes its

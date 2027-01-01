@@ -698,8 +698,7 @@ impl Engine {
     // With a bandwidth limit, requests wait for each other. A slow
     // response need not mean that starting over would be faster.
     fn paced_link(&self) -> bool {
-        self.options.provider_rate > 0
-            || self.options.gateway.as_ref().is_some_and(|path| path.paced)
+        self.options.paced_link()
     }
 
     pub async fn new(args: Arc<Args>, progress: Arc<Progress>) -> Result<Arc<Self>> {
@@ -1048,9 +1047,9 @@ impl Engine {
             // With nothing left to copy, a worker count that the files would
             // not allow is still refused, before anything is pruned.
             let workers = if plan.is_empty() {
-                self.batch_workers(unchanged.iter().map(|s| s.meta.len), |_| None)?
+                self.upload_workers(&unchanged, |_| None)?
             } else {
-                self.batch_workers(plan.iter().map(|s| s.meta.len), self.probably(&plan))?
+                self.upload_workers(&plan, self.probably(&plan))?
             };
             self.progress
                 .files_total
@@ -3129,10 +3128,13 @@ impl Engine {
                             .send(
                                 content_md5(payload, offset, length, self.go_on(Some(failed))),
                                 |content_md5: Option<String>| {
-                                    // One that goes once more must not come twice again.
-                                    let part = super::tuning::Part { failed, second_try };
-                                    let part = (!again).then_some(part);
-                                    held.upload(length, part, move |report| {
+                                    let part = super::tuning::Part {
+                                        failed,
+                                        second_try,
+                                        again,
+                                        helper: None,
+                                    };
+                                    held.upload(length, Some(part), move |report| {
                                         let content_md5 = content_md5.clone();
                                         async move {
                                             // Another part may have failed since the last attempt.
@@ -3253,17 +3255,13 @@ impl Engine {
                         must_be_new,
                     );
                     let result = self.tuning.completions.run(complete).await;
-                    let error = result.as_ref().err().and_then(|e| e.as_service_error());
-                    let unknown = error.is_some_and(|e| e.meta().code() == Some("InvalidPart"));
+                    let unknown = multipart::lacks_a_part(&result);
                     let doubtful = twice.lock().unwrap().clone();
                     if !unknown || doubtful.is_empty() || resends == 0 {
                         break result
                             .map_err(|e| client::request_error("S3 CompleteMultipartUpload", e))
                             .context("complete multipart upload; rerun the command to recover")?;
                     }
-                    // Of a part that came twice, the service has the last one, and gives
-                    // that another ETag if it encrypts parts with KMS. R2 may have none if
-                    // the last one failed. So these parts go once more.
                     resends -= 1;
                     // If one fails, no other begins, and those in flight end before an
                     // abort could overtake them.
@@ -3392,15 +3390,10 @@ impl Engine {
     async fn abort_unrecorded_upload(&self, key: &str, upload_id: &str) {
         let abort = super::cancel::abort_upload(&self.client, &self.options.bucket, key, upload_id);
         if let Err(error) = abort.await {
-            if error
-                .raw_response()
-                .is_none_or(|r| r.status().as_u16() != 404)
-            {
-                crate::output::diagnostic!(
-                    "syq: warning: failed to abort unfinished upload {key:?} without a recovery record: {}",
-                    error.into_service_error()
-                );
-            }
+            crate::output::diagnostic!(
+                "syq: warning: failed to abort unfinished upload {key:?} without a recovery record: {}",
+                error.into_service_error()
+            );
         }
     }
     /// The part size to upload `key` with, after an interrupted upload that is recorded.
@@ -3446,17 +3439,10 @@ impl Engine {
                     &source.key,
                     &old.upload_id,
                 );
-                match abort.await {
-                    Ok(_) => {}
-                    Err(error)
-                        if error
-                            .raw_response()
-                            .is_some_and(|r| r.status().as_u16() == 404) => {}
-                    Err(error) => {
-                        return Err(client::request_error("S3 AbortMultipartUpload", error))
-                            .context("abort obsolete multipart upload")
-                    }
-                }
+                abort
+                    .await
+                    .map_err(|e| client::request_error("S3 AbortMultipartUpload", e))
+                    .context("abort obsolete multipart upload")?;
                 state.clear()?;
                 previous = None;
             }
@@ -3635,16 +3621,6 @@ impl Engine {
                 .min(self.source_requests().limit().saturating_sub(beside))
                 .max(1),
             client::ListOptions {
-                // The same single-source downloads qualify for listing
-                // ahead when they cannot start copying the first page.
-                overlap_pages: self.may_begin_early()
-                    && self
-                        .options
-                        .gateway
-                        .as_ref()
-                        // Don't make two pages compete for a rate limit
-                        // on either side of the helper.
-                        .is_none_or(|path| !self.paced_link() && path.capacity > 1),
                 matcher,
                 retain_times: self.args.selection.expressions.uses_source_s3_time(),
                 slots: None,
@@ -3661,6 +3637,11 @@ impl Engine {
                         && self.seen.get().is_some_and(|seen| seen.is_empty())),
                 beside: both,
                 decided: false,
+                // Before something is deleted, the source is listed again if that was in
+                // ranges. By then, nothing can be signed any more.
+                without_ranges: self.args.delete
+                    && self.signs_source()
+                    && self.source_order_is_tested(),
                 each: each.map(|each| each as _),
                 beside_copies: limited.then(|| self.source_requests()),
             },
@@ -3874,10 +3855,13 @@ impl Engine {
                     let ask_checksums =
                         !engine.options.route.between_buckets() && engine.uses_provider_checksums();
                     let head = engine.source_head(key, ask_checksums);
-                    let here = maybe
+                    // We only list a prefix alongside its own HEAD for a
+                    // single source. Avoid opening a directory for each name.
+                    let try_directory = maybe && sources.len() == 1;
+                    let here = try_directory
                         && start.is_none()
                         && recall::holds_files(destination.as_ref(), &selector.1);
-                    let expected = maybe && engine.expects_directory(sources, here);
+                    let expected = try_directory && engine.expects_directory(here);
                     let confirmed = start.as_mut().filter(|_| expected);
                     let confirmed = confirmed.map(EarlyStart::confirmation);
                     let contents = Contents::new(&engine, selection, &path, &selector.1);
@@ -4083,6 +4067,13 @@ impl Engine {
                     }
                     if self.args.delete {
                         prune.scope(path.as_bytes());
+                        if listed.in_ranges && self.source_order_is_tested() {
+                            prune.listed.push(crate::s3::prune::Listed {
+                                prefix: prefix.clone(),
+                                selection,
+                                path: path.clone(),
+                            });
+                        }
                     }
                     let (found, prefix, listing) = (&mut found, &prefix, &listing);
                     Box::new(listed.into_entries().filter_map(
@@ -4130,17 +4121,7 @@ impl Engine {
                 }
                 local::claim(&mut claims, &path, directory)?;
                 if self.args.delete {
-                    if directory {
-                        prune.claim(path.as_bytes());
-                    } else if self.options.route.between_buckets()
-                        && !self.args.ignore_existing
-                        && !self.args.existing
-                        && !self.args.selection.expressions.active()
-                    {
-                        prune.claim_file(path.as_bytes());
-                    } else {
-                        prune.protect(path.as_bytes());
-                    }
+                    self.claim_source(&mut prune, &path, directory);
                 }
                 let judged = selection::judge(
                     &self.args.selection.expressions,

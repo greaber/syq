@@ -1,9 +1,6 @@
 //! Cancel every S3 request and streaming response.
 use super::multipart::Place;
-use aws_sdk_s3::{
-    error::SdkError,
-    operation::abort_multipart_upload::{AbortMultipartUploadError, AbortMultipartUploadOutput},
-};
+use aws_sdk_s3::{error::SdkError, operation::abort_multipart_upload::AbortMultipartUploadError};
 use aws_smithy_runtime_api::client::{
     http::{
         http_client_fn, HttpClient, HttpConnector, HttpConnectorFuture, HttpConnectorSettings,
@@ -46,14 +43,15 @@ tokio::task_local! {
     static ABORTING: bool;
 }
 
-/// Abort multipart `upload` of `key`. Cancellation ends all other requests
-/// and their waits at once, but leaves this one `ABORT_GRACE`.
+/// Abort multipart `upload` of `key`, unless it is gone, as when it was completed and the
+/// answer to that was lost. Cancellation ends all other requests and their waits at once, but
+/// leaves this one `ABORT_GRACE`.
 pub(super) async fn abort_upload(
     client: &aws_sdk_s3::Client,
     bucket: &str,
     key: &str,
     upload: &str,
-) -> Result<AbortMultipartUploadOutput, SdkError<AbortMultipartUploadError>> {
+) -> Result<(), SdkError<AbortMultipartUploadError>> {
     let place = Place::of(key, upload);
     let abort = client
         .abort_multipart_upload()
@@ -61,17 +59,19 @@ pub(super) async fn abort_upload(
         .key(&*place.key)
         .upload_id(place.id)
         .send();
-    let aborted = cleaning_up(abort).await;
+    // Another 404 can come from something on the way, or be about the bucket.
     let gone = |error: &SdkError<_>| {
-        let answer = error.raw_response();
-        answer.is_some_and(|answer| answer.status().as_u16() == 404)
+        let error = error.as_service_error();
+        error.is_some_and(AbortMultipartUploadError::is_no_such_upload)
     };
-    // It may have ended because it is complete.
-    if place.is_temporary() && aborted.as_ref().err().is_none_or(gone) {
-        super::multipart::remove_leftover(client, bucket, key, upload).await;
-        return Ok(AbortMultipartUploadOutput::builder().build());
+    match cleaning_up(abort).await {
+        Err(error) if !gone(&error) => Err(error),
+        _ => {
+            // It may have ended because it is complete.
+            super::multipart::remove_leftover(client, bucket, key, upload).await;
+            Ok(())
+        }
     }
-    aborted
 }
 
 /// Leave the requests of `cleanup`, which removes what a failed copy would leave
@@ -153,7 +153,7 @@ impl Cancellation {
 
     fn wrap(
         self: &Arc<Self>,
-        request: HttpRequest,
+        mut request: HttpRequest,
         header_timeout: Option<Duration>,
         body_idle_timeout: Option<Duration>,
         send: impl FnOnce(HttpRequest) -> HttpConnectorFuture,
@@ -163,6 +163,7 @@ impl Cancellation {
         let again = super::stall::any_failed()
             && (super::tuning::is_sent_again() || sdk_sends_again(&request));
         let again = again.then(super::stall::again);
+        let in_flight = super::stall::in_flight(&mut request, super::tuning::tries());
         let request = send(request);
         let under_way = self.state.lock().unwrap().cancelled.is_none();
         let mut stop: Stop = Box::pin(self.clone().stopped(grace(under_way)));
@@ -170,11 +171,6 @@ impl Cancellation {
             let header_wait = async {
                 match header_timeout {
                     Some(limit) => {
-                        // A preview gets one poll. Its own header wait
-                        // begins when the caller reaches that page.
-                        if super::client::previewing() {
-                            tokio::task::yield_now().await;
-                        }
                         tokio::time::sleep(limit).await;
                         limit
                     }
@@ -188,6 +184,7 @@ impl Cancellation {
                     let mut response = result?;
                     let brings_data = get && response.status().is_success();
                     let body = std::mem::replace(response.body_mut(), aws_smithy_types::body::SdkBody::empty());
+                    let goes_on = !http_body::Body::is_end_stream(&body);
                     *response.body_mut() = aws_smithy_types::body::SdkBody::from_body_1_x(ResponseBody {
                         body,
                         stop: Some(stop),
@@ -196,6 +193,7 @@ impl Cancellation {
                         armed: false,
                         brings_data,
                         _again: again.filter(|_| brings_data),
+                        _in_flight: in_flight.and_then(|request| request.answered(goes_on)),
                     });
                     Ok(response)
                 },
@@ -297,6 +295,8 @@ struct ResponseBody {
     brings_data: bool,
     /// Until then, one that failed before.
     _again: Option<super::stall::Again>,
+    /// While more of it can come.
+    _in_flight: Option<super::stall::Counts>,
 }
 impl ResponseBody {
     fn progresses(&mut self) {
@@ -321,6 +321,7 @@ impl http_body::Body for ResponseBody {
         {
             self.stop = None;
             self.armed = false;
+            self._in_flight = None;
             return Poll::Ready(Some(Err(interrupted().into())));
         }
         match Pin::new(&mut self.body).poll_frame(cx) {
@@ -333,13 +334,14 @@ impl http_body::Body for ResponseBody {
             }
             Poll::Ready(None) => {
                 self.armed = false;
+                self._in_flight = None;
                 self.progresses();
                 Poll::Ready(None)
             }
             Poll::Ready(Some(Err(error))) => {
                 self.armed = false;
                 let failure = super::stall::Failure::new(None, error.as_ref());
-                self._again = None;
+                (self._again, self._in_flight) = (None, None);
                 super::stall::failed(failure);
                 super::diagnostics::no_data(failure);
                 Poll::Ready(Some(Err(error)))
@@ -362,6 +364,7 @@ impl http_body::Body for ResponseBody {
                     };
                     if deadline.as_mut().poll(cx).is_ready() {
                         this.armed = false;
+                        this._in_flight = None;
                         super::client::body_stalled();
                         return Poll::Ready(Some(Err(stalled(limit).into())));
                     }

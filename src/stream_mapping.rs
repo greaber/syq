@@ -219,6 +219,9 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
         if result.is_ok() && !*channel.cancelled.borrow() {
             crate::s3::let_close(&runtime);
         }
+        if args.storage.options.is_some() {
+            crate::s3::finish_diagnostics();
+        }
         result
     })();
     // Interrupting a blocked batch write can leave a partial frame.

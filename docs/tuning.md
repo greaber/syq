@@ -107,25 +107,6 @@ streams on each one. A copy can negotiate HTTP/2 on its first listing.
 When downloading small objects, syq can use those connections to
 check the metadata of objects whose files already exist.
 
-If the directory for a prefix already exists, syq usually lists the whole
-prefix before copying. Some services send the token for the next page
-before the object names. On a long round trip, syq can ask for that page
-while the current one is still arriving. This requires two slots for the
-[listing](object-storage.md#listing-large-prefixes) and a single,
-undivided scan of the prefix.
-
-For a direct download, syq can use a spare stream on the same HTTP/2
-connection. With HTTP/1.1, syq can use an idle connection when it first
-checks a directory that already has files. This requires a parallel
-check for subdirectories that returned hundreds of object names.
-Syq skips that check if it has file records from an earlier copy.
-Syq won't open a connection just to ask early.
-
-With a storage helper, syq can share the connection to the helper even
-when the service uses HTTP/1.1, unless a link on either side has a bandwidth
-limit. On either route, one request may go unused if the listing stops.
-Syq waits until it needs the page before retrying.
-
 When you name each source, syq checks the objects individually. On a
 direct download from a distant service, it can reuse the connections
 from those checks for the reads. With up to 2,560 small objects, syq
