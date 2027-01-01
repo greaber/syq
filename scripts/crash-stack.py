@@ -19,6 +19,8 @@ START = "syq_crash_stack"
 
 def distances(stack):
     """Return how far each address lies from START, as `src/unexpected.rs` tells it."""
+    if not stack:
+        raise ToolError("the call stack is empty")
     found, position, value, shift = [], 0, 0, 0
     for letter in stack:
         digit = DIGITS.find(letter)

@@ -42,7 +42,7 @@ class CrashStackTests(unittest.TestCase):
         self.assertEqual(crash_stack.distances("-B"), [31])
 
     def test_what_is_no_stack_and_no_syq(self):
-        for stack in ("a b", "gBg"):
+        for stack in ("", "a b", "gBg"):
             with self.subTest(stack=stack), self.assertRaises(crash_stack.ToolError):
                 crash_stack.distances(stack)
         with self.assertRaises(crash_stack.ToolError):

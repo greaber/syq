@@ -236,17 +236,12 @@ pub(crate) fn emit_diagnostic(args: Arguments<'_>) {
 
 /// Text from the panic hook. The thread that panicked can hold any lock here, and
 /// others may wait for it to unwind. So this waits for no lock, and only shortly for
-/// room where a write fails for lack of it. What is `optional` is left out unless
-/// there is room for it, since a pipe that nobody reads would stop syq there, or at
-/// what it says next.
+/// room where a write fails for lack of it. What is `optional` is left out or cut off
+/// where there is no room for it, since a pipe that nobody reads would stop syq there,
+/// or at what it says next.
 pub(crate) fn emit_from_panic(text: &str, optional: bool) {
     use std::os::fd::FromRawFd as _;
     const PATIENCE: Duration = Duration::from_secs(1);
-    // A pipe says that it is ready once it has room for `PIPE_BUF` bytes.
-    let patience = PATIENCE.as_millis() as libc::c_int;
-    if optional && stream_ready(libc::STDERR_FILENO, libc::POLLOUT, patience) <= 0 {
-        return;
-    }
     // SAFETY: nothing closes stderr, and this does not either.
     let raw = unsafe { std::fs::File::from_raw_fd(libc::STDERR_FILENO) };
     let raw = std::mem::ManuallyDrop::new(raw);
@@ -257,7 +252,22 @@ pub(crate) fn emit_from_panic(text: &str, optional: bool) {
         .try_lock()
         .is_ok_and(|mut terminal| terminal.line.take().is_some());
     let clear = if drawn { "\r\x1b[2K" } else { "" };
-    let _ = writeln!(out, "{clear}{}", safe_message(format_args!("{text}")));
+    let text = format!("{clear}{}\n", safe_message(format_args!("{text}")));
+    // A pipe says that it is ready once it has room for this much, which is less than
+    // a link on macOS.
+    let pieces = match optional {
+        true => libc::PIPE_BUF,
+        false => text.len(),
+    };
+    for piece in text.as_bytes().chunks(pieces) {
+        let patience = end.saturating_duration_since(Instant::now()).as_millis();
+        if optional
+            && stream_ready(libc::STDERR_FILENO, libc::POLLOUT, patience as libc::c_int) <= 0
+            || out.write_all(piece).is_err()
+        {
+            return;
+        }
+    }
 }
 
 // Set in the invoking process before starting any workers. Helpers still
