@@ -482,7 +482,8 @@ async fn parts_behind_a_slow_proxy_have_the_time_they_need() {
 /// Also if syq itself has nothing more to send for now.
 #[tokio::test]
 async fn a_part_that_got_stuck_ends_whatever_its_source_does() {
-    let some = http_body::Frame::data(bytes::Bytes::from(vec![0; 3 << 20]));
+    // The system takes all of this, and more of it than the service.
+    let some = http_body::Frame::data(bytes::Bytes::from(vec![0; 650_000]));
     let some = futures_util::stream::iter([Ok::<_, std::io::Error>(some)]);
     let some = futures_util::StreamExt::chain(some, futures_util::stream::pending());
     let some = SdkBody::from_body_1_x(http_body_util::StreamBody::new(some));
