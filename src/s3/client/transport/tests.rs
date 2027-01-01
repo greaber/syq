@@ -300,10 +300,12 @@ async fn the_service_closes_a_connection_first() {
             });
             if http2 {
                 let Connect { tcp, https, .. } = Connect::new(Arc::default(), Some(trust), false);
+                let ends = tcp::Ends(tcp.end.clone());
                 let stream = connect_to(url.parse().unwrap(), tcp, https, Some(Config::default()));
                 let stream = stream.await.unwrap();
                 assert!(uses_http2(&stream));
-                drop(multiplex::Socket::start(stream).await.unwrap());
+                let socket = multiplex::Socket::start(stream).await.unwrap();
+                drop((ends, socket));
             } else {
                 get(&with_trust(trust), &url).await.unwrap();
             }
@@ -318,6 +320,65 @@ async fn the_service_closes_a_connection_first() {
             assert!(attempts < 10, "HTTP/2: {http2}");
         }
     }
+}
+
+#[tokio::test]
+async fn the_end_comes_once_nobody_has_the_client_any_more() {
+    let connect = Connect::new(Arc::default(), None, false);
+    let end = connect.tcp.end.clone();
+    let client = over(connect);
+    let other = client.clone();
+    let mut comes = Box::pin(end.comes());
+    drop(client);
+    assert!(futures_util::poll!(&mut comes).is_pending());
+    drop(other);
+    assert!(futures_util::poll!(&mut comes).is_ready());
+}
+
+/// A request can take the connection of another while its own is still being opened. That one
+/// can get stuck, and would keep the pool with all the others.
+#[tokio::test]
+async fn a_connection_that_is_still_being_opened_holds_up_no_goodbye() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    async fn read(connection: &mut (impl tokio::io::AsyncRead + Unpin)) {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(connection.read_u8().await.unwrap());
+        }
+    }
+    let (config, trust) = certified();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}/", listener.local_addr().unwrap());
+    let client = with_trust(trust);
+    let (asked, first_asked) = tokio::sync::oneshot::channel::<()>();
+    let service = tokio::spawn(async move {
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let first = listener.accept().await.unwrap().0;
+        let mut first = acceptor.accept(first).await.unwrap();
+        read(&mut first).await;
+        asked.send(()).unwrap();
+        let _stuck = listener.accept().await.unwrap().0;
+        for again in [true, false] {
+            let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+            first.write_all(answer).await.unwrap();
+            first.flush().await.unwrap();
+            if again {
+                read(&mut first).await;
+            }
+        }
+        // This fails if the connection ends without a goodbye.
+        first.read(&mut [0]).await.unwrap()
+    });
+    {
+        let mut first = std::pin::pin!(get(&client, &url));
+        tokio::select! { _ = &mut first => panic!(), asked = first_asked => asked.unwrap() }
+        let (first, second) = tokio::join!(first, get(&client, &url));
+        first.unwrap();
+        second.unwrap();
+    }
+    drop(client);
+    let goodbye = tokio::time::timeout(CONNECT_TIMEOUT / 3, service).await;
+    assert_eq!(goodbye.unwrap().unwrap(), 0);
 }
 
 /// Google Cloud Storage refuses a request that starts an upload in parts or

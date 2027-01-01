@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import socket
 import sys
 import unittest
@@ -786,6 +787,111 @@ for i in range(12):
         fixture = Path(__file__).resolve().parents[3] / "tests/object-storage/stream-faults.py"
         result = subprocess.run([sys.executable, fixture, self.binary, "mapping-few-files"], capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stdout.decode() + result.stderr.decode())
+
+    @unittest.skipUnless(shutil.which("openssl"), "needs openssl for a certificate")
+    def test_s3_connections_of_callbacks_and_files_end_with_a_goodbye(self):
+        import http.server
+        import resource
+        import ssl
+        import subprocess
+        import threading
+        import time
+        # Syq only waits for services if it has opened more than 300 connections.
+        entries, requests = 1000, 400
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        needed = 4096
+        if hard != resource.RLIM_INFINITY and hard < needed:
+            self.skipTest("needs more open files")
+        if soft < needed:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (needed, hard))
+            self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+        fixture = self.root.parent
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=localhost",
+                        "-config", "/dev/stdin", "-extensions", "v3", "-keyout", "key.pem", "-out", "cert.pem"],
+                       cwd=fixture, check=True, capture_output=True,
+                       input=b"[req]\ndistinguished_name=dn\n[dn]\ncommonName=name\n[v3]\nsubjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\n")
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(fixture / "cert.pem", fixture / "key.pem")
+        stored, endings = set(), []
+
+        class Storage(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def setup(self):
+                self.request = context.wrap_socket(self.request, server_side=True, suppress_ragged_eofs=False)
+                super().setup()
+
+            def do_PUT(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                # The others need connections of their own meanwhile.
+                time.sleep(0.2)
+                stored.add(self.path)
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.send_header("ETag", '"stored"')
+                self.end_headers()
+
+            def do_GET(self):
+                listing = b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(listing)))
+                self.end_headers()
+                self.wfile.write(listing)
+
+            def handle(self):
+                try:
+                    super().handle()
+                    endings.append("goodbye")
+                except OSError as error:
+                    endings.append(type(error).__name__)
+                # Leave it to syq to close the connection.
+                raw = socket.socket(fileno=self.request.detach())
+                with raw:
+                    raw.settimeout(20)
+                    try:
+                        while raw.recv(4096):
+                            pass
+                    except OSError:
+                        pass
+
+            def finish(self):
+                pass
+
+        class Server(http.server.ThreadingHTTPServer):
+            request_queue_size = 1024
+
+            def handle_error(self, *args):
+                # A connection that was not needed after all.
+                pass
+
+            def shutdown_request(self, request):
+                request.close()
+
+        env = {k: v for k, v in self.env.items() if not k.startswith("AWS_")}
+        env.update(AWS_ACCESS_KEY_ID="fixture", AWS_SECRET_ACCESS_KEY="fixture", AWS_EC2_METADATA_DISABLED="true",
+                   AWS_CONFIG_FILE=os.devnull, AWS_SHARED_CREDENTIALS_FILE=os.devnull, SSL_CERT_FILE=str(fixture / "cert.pem"))
+        client = syq.Client(executable=self.binary, env=env, timeout=60)
+        for n in range(entries):
+            (self.root / f"file{n}").write_bytes(b"file")
+        callbacks = [syq.MappingEntry(syq.StreamSource(lambda out: out.write(b"data")), f"callback{n}") for n in range(entries)]
+        files = [syq.MappingEntry(f"file{n}", f"file{n}") for n in range(entries)]
+        for plan in (callbacks, files + callbacks[:1]):
+            stored.clear()
+            endings.clear()
+            with Server(("127.0.0.1", 0), Storage) as server:
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+                try:
+                    client.cp(mapping=plan, cwd=self.root if plan is not callbacks else None, to="s3://bucket", into=".",
+                              s3_endpoint=f"https://127.0.0.1:{server.server_port}", s3_region="fixture",
+                              performance_tuning=f"s3-requests={requests}")
+                finally:
+                    server.shutdown()
+            self.assertEqual(len(stored), len(plan))
+            self.assertGreater(len(endings), 300)
+            self.assertEqual(set(endings), {"goodbye"}, {kind: endings.count(kind) for kind in set(endings)})
 
     def test_s3_small_requests_outnumber_live_callbacks_in_both_directions(self):
         import hashlib

@@ -4,9 +4,10 @@
 //! its local port comes from. It also reports only what came of the addresses that it tried
 //! last, even if this machine cannot reach those in any case.
 //!
-//! Whoever closes a TCP connection first holds its port for a minute. So syq lets the service
-//! do that: it says goodbye in TLS, and closes the connection only once the service has. Most
-//! services answer a goodbye like that within a round trip. Plain HTTP has no goodbye.
+//! Whoever closes a TCP connection first holds its port for a minute. So at the [`End`] of a
+//! client, syq lets the service do that: it says goodbye in TLS, and closes the connection only
+//! once the service has. Most services answer a goodbye like that within a round trip. Plain
+//! HTTP has none. Before the end, a connection closes at once, as others may wait for it.
 use super::ports;
 use crate::conn::{ASKS, ASKS_EVERY};
 use futures_util::future::{select, Either};
@@ -18,15 +19,18 @@ use std::{
     net::SocketAddr,
     os::fd::{AsRawFd, RawFd},
     pin::{pin, Pin},
-    sync::{Arc, LazyLock, Mutex},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+        Arc, Mutex,
+    },
     task::{Context, Poll},
     time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpSocket, TcpStream},
-    sync::watch,
-    time::{sleep, timeout, Sleep},
+    sync::Notify,
+    time::{sleep_until, timeout, Instant, Sleep},
 };
 
 /// How long a service has to answer at its addresses of one family, IPv4 or IPv6, before
@@ -36,18 +40,71 @@ const HEAD_START: Duration = Duration::from_millis(300);
 /// least this, as it can get thousands at once, and at most that.
 const SHORTEST: Duration = Duration::from_millis(50);
 const LONGEST: Duration = Duration::from_millis(500);
-/// Nobody waits for the last connections of a copy. Syq has about 21,000 ports on Linux, so
-/// it would take 70 copies in a minute that each leave as many held to use them up. An
-/// upload can open 256 and a few more before it knows how many it needs.
+/// Nobody waits if so few connections are left at the end of a command. Syq has about 21,000
+/// ports on Linux, so it would take 70 copies in a minute that each leave as many held to use
+/// them up. An upload can open 256 and a few more before it knows how many it needs.
 const FEW: usize = 300;
+/// And nobody waits for the last few if most have to close.
+const STRAGGLERS: usize = FEW / 10;
 
-/// How many connections over TLS this process has open.
-static OPEN: LazyLock<watch::Sender<usize>> = LazyLock::new(watch::Sender::default);
+/// How many connections over TLS this process has open, and when only stragglers are left.
+static OPEN: AtomicUsize = AtomicUsize::new(0);
+static MOST_CLOSED: Notify = Notify::const_new();
+#[derive(Debug)]
+pub(in crate::s3) struct Counted(());
+impl Counted {
+    pub fn new() -> Self {
+        OPEN.fetch_add(1, SeqCst);
+        Self(())
+    }
+}
+impl Drop for Counted {
+    fn drop(&mut self) {
+        if OPEN.fetch_sub(1, SeqCst) == STRAGGLERS + 1 {
+            MOST_CLOSED.notify_waiters();
+        }
+    }
+}
 
-/// Wait until the service has closed most connections of a copy that has ended.
-pub(in crate::s3) async fn let_close() {
-    let mut open = OPEN.subscribe();
-    let _ = timeout(LONGEST, open.wait_for(|open| *open <= FEW)).await;
+/// If many connections are open, returns how to wait until services have closed most of them.
+pub(in crate::s3) fn let_close() -> Option<impl Future<Output = ()>> {
+    let most_closed = async {
+        loop {
+            let closed = MOST_CLOSED.notified();
+            if OPEN.load(SeqCst) <= STRAGGLERS {
+                return;
+            }
+            closed.await;
+        }
+    };
+    (OPEN.load(SeqCst) > FEW).then(|| async {
+        let _ = timeout(LONGEST, most_closed).await;
+    })
+}
+
+/// The end of a client, when nothing needs its connections any more.
+#[derive(Debug, Default)]
+pub(super) struct End {
+    has_come: AtomicBool,
+    comes: Notify,
+}
+impl End {
+    pub async fn comes(&self) {
+        let comes = self.comes.notified();
+        if !self.has_come.load(SeqCst) {
+            comes.await;
+        }
+    }
+}
+/// Whoever has this last brings about the end. It must go before the pools, as they let go
+/// of their connections.
+#[derive(Debug)]
+pub(super) struct Ends(pub Arc<End>);
+impl Drop for Ends {
+    fn drop(&mut self) {
+        self.0.has_come.store(true, SeqCst);
+        self.0.comes.notify_waiters();
+    }
 }
 
 /// The open connections of a client.
@@ -74,9 +131,7 @@ impl Sockets {
 pub(super) struct Listed {
     stream: TcpStream,
     sockets: Arc<Sockets>,
-    /// For TLS: how long the service has to close it first, and until when that is.
-    patience: Option<Duration>,
-    until: Option<Pin<Box<Sleep>>>,
+    tls: Option<Goodbye>,
 }
 impl Listed {
     pub fn new(stream: TcpStream, sockets: Arc<Sockets>) -> Self {
@@ -84,33 +139,57 @@ impl Listed {
         Self {
             stream,
             sockets,
-            patience: None,
-            until: None,
+            tls: None,
         }
     }
     /// It took a `round` trip to open.
-    pub fn with_tls(mut self, round: Duration) -> Self {
-        OPEN.send_modify(|open| *open += 1);
-        self.patience = Some((2 * round).clamp(SHORTEST, LONGEST));
+    pub fn with_tls(mut self, end: Arc<End>, round: Duration) -> Self {
+        self.tls = Some(Goodbye {
+            end,
+            patience: (2 * round).clamp(SHORTEST, LONGEST),
+            until: None,
+            timer: None,
+            _open: Counted::new(),
+        });
         self
     }
-    /// The goodbye has been sent. Ready once the service has closed the connection or has had
-    /// enough time, which tells whether it has.
-    fn poll_closed(&mut self, cx: &mut Context<'_>, patience: Duration) -> Poll<bool> {
-        let until = self.until.get_or_insert_with(|| Box::pin(sleep(patience)));
-        if until.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(false);
-        }
-        loop {
+}
+
+/// How a connection over TLS ends.
+#[derive(Debug)]
+struct Goodbye {
+    end: Arc<End>,
+    /// How long the service has to close it first, and until when that is.
+    patience: Duration,
+    until: Option<Instant>,
+    timer: Option<Pin<Box<Sleep>>>,
+    _open: Counted,
+}
+impl Goodbye {
+    /// It has been sent. Ready once the service has closed the connection, or if syq has to.
+    fn poll_closed(&mut self, stream: &mut TcpStream, cx: &mut Context<'_>) -> Poll<bool> {
+        let until = match self.until {
+            Some(until) => until,
+            None if self.end.has_come.load(SeqCst) => {
+                *self.until.insert(Instant::now() + self.patience)
+            }
+            None => return Poll::Ready(false),
+        };
+        while Instant::now() < until {
             let mut rest = [0; 4096];
             let mut rest = ReadBuf::new(&mut rest);
-            match std::task::ready!(Pin::new(&mut self.stream).poll_read(cx, &mut rest)) {
-                // Its own goodbye is short. This is contents that nobody wants any more.
-                Ok(()) if rest.remaining() == 0 => return Poll::Ready(false),
-                Ok(()) if !rest.filled().is_empty() => {}
-                _ => return Poll::Ready(true),
+            match Pin::new(&mut *stream).poll_read(cx, &mut rest) {
+                // If syq closed it without reading everything, that would be a reset.
+                Poll::Ready(Ok(())) if !rest.filled().is_empty() => {}
+                Poll::Ready(_) => return Poll::Ready(true),
+                Poll::Pending => {
+                    let timer = || Box::pin(sleep_until(until));
+                    let timer = self.timer.get_or_insert_with(timer);
+                    return timer.as_mut().poll(cx).map(|()| false);
+                }
             }
         }
+        Poll::Ready(false)
     }
 }
 impl AsRawFd for Listed {
@@ -123,9 +202,6 @@ impl Drop for Listed {
         // The next connection can get this number as soon as the stream is closed.
         let socket = self.stream.as_raw_fd();
         self.sockets.0.lock().unwrap().remove(&socket);
-        if self.patience.is_some() {
-            OPEN.send_modify(|open| *open -= 1);
-        }
     }
 }
 impl AsyncRead for Listed {
@@ -159,12 +235,13 @@ impl AsyncWrite for Listed {
         Pin::new(&mut self.stream).poll_flush(cx)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some(patience) = self.patience {
-            if std::task::ready!(self.poll_closed(cx, patience)) {
+        let Self { stream, tls, .. } = &mut *self;
+        if let Some(goodbye) = tls {
+            if std::task::ready!(goodbye.poll_closed(stream, cx)) {
                 return Poll::Ready(Ok(()));
             }
         }
-        Pin::new(&mut self.stream).poll_shutdown(cx)
+        Pin::new(stream).poll_shutdown(cx)
     }
 }
 impl Connection for Listed {
@@ -286,55 +363,70 @@ mod tests {
         assert_eq!(sockets.sent(), 0);
     }
 
-    /// Two ends of a connection that lets the other one close first, for as long as this.
-    async fn patient(patience: Duration) -> (Listed, TcpStream) {
+    /// Two ends of a connection over TLS that waits for so long at the `end` of its client.
+    async fn patient(patience: Duration, end: Arc<End>) -> (Listed, TcpStream) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let stream = open(listener.local_addr().unwrap(), None).await.unwrap();
-        let mut stream = Listed::new(stream, Arc::default()).with_tls(Duration::ZERO);
-        stream.patience = Some(patience);
+        let stream = Listed::new(stream, Arc::default());
+        let mut stream = stream.with_tls(end, Duration::ZERO);
+        stream.tls.as_mut().unwrap().patience = patience;
         (stream, listener.accept().await.unwrap().0)
+    }
+    /// The end of a client that has gone.
+    fn come() -> Arc<End> {
+        Ends(Arc::default()).0.clone()
     }
     const FOREVER: Duration = Duration::from_secs(600);
     const SOON: Duration = Duration::from_secs(20);
 
+    /// Requests may wait for that, and there may be no room for more open files.
+    #[tokio::test]
+    async fn a_connection_closes_at_once_while_others_are_needed() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (mut stream, mut peer) = patient(FOREVER, Arc::default()).await;
+        let closed = futures_util::poll!(Box::pin(stream.shutdown()));
+        assert!(matches!(closed, Poll::Ready(Ok(()))));
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+    }
+
     #[tokio::test]
     async fn a_connection_ends_once_the_service_has_closed_it_or_had_time_to() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        // The service says goodbye, too, and closes.
-        let (mut stream, mut peer) = patient(FOREVER).await;
+        // The service still sends something, and closes.
+        let (mut stream, mut peer) = patient(FOREVER, come()).await;
         let mut ends = Box::pin(stream.shutdown());
         assert!(futures_util::poll!(&mut ends).is_pending());
-        peer.write_all(&[1; 24]).await.unwrap();
+        peer.write_all(&[1; 100_000]).await.unwrap();
         let early = timeout(Duration::from_millis(50), &mut ends).await;
         assert!(early.is_err());
-        // Syq has not closed its end either.
+        // Syq has not closed its end, which would be a reset before it has read everything.
         let read = peer.try_read(&mut [0]).unwrap_err();
         assert_eq!(read.kind(), io::ErrorKind::WouldBlock);
         drop(peer);
         timeout(SOON, ends).await.unwrap().unwrap();
 
         // It never closes.
-        let (mut stream, mut peer) = patient(Duration::from_millis(20)).await;
+        let (mut stream, mut peer) = patient(Duration::from_millis(20), come()).await;
         timeout(SOON, stream.shutdown()).await.unwrap().unwrap();
         assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
 
-        // It goes on to send what nobody wants any more.
-        let (mut stream, mut peer) = patient(FOREVER).await;
-        tokio::spawn(async move { while peer.write_all(&[1; 1 << 16]).await.is_ok() {} });
+        // It does not stop sending.
+        let (mut stream, mut peer) = patient(Duration::from_millis(20), come()).await;
+        tokio::spawn(async move { while peer.write_all(&[1; 10]).await.is_ok() {} });
         timeout(SOON, stream.shutdown()).await.unwrap().unwrap();
     }
 
     #[tokio::test]
-    async fn nobody_waits_for_the_last_connections() {
-        let mut open = Vec::new();
-        for _ in 0..FEW + 1 {
-            open.push(patient(FOREVER).await);
-        }
-        let mut waits = Box::pin(let_close());
-        assert!(futures_util::poll!(&mut waits).is_pending());
-        open.pop();
-        assert!(futures_util::poll!(&mut waits).is_ready());
-        assert!(futures_util::poll!(Box::pin(let_close())).is_ready());
+    async fn nobody_waits_for_a_few_connections() {
+        let mut open: Vec<_> = (0..FEW).map(|_| Counted::new()).collect();
+        assert!(let_close().is_none());
+        open.push(Counted::new());
+        let mut closed = Box::pin(let_close().unwrap());
+        assert!(futures_util::poll!(&mut closed).is_pending());
+        open.truncate(STRAGGLERS + 1);
+        assert!(futures_util::poll!(&mut closed).is_pending());
+        open.truncate(STRAGGLERS);
+        assert!(futures_util::poll!(&mut closed).is_ready());
     }
 
     /// A machine without IPv6 gets to know why it cannot connect over IPv4, in whatever

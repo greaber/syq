@@ -55,6 +55,8 @@ pub(in crate::s3) use multiplex::{callback_request, whole_object};
 pub(super) use multiplex::{shareable, short_object};
 pub(in crate::s3) use ports::{is_shortage, Held, Waited};
 pub(in crate::s3) use tcp::let_close;
+#[cfg(test)]
+pub(in crate::s3) use tcp::Counted;
 
 /// Keep this distinct through the helper, where only a private error
 /// code crosses the data path. Repeating the PUT can turn a premature
@@ -133,6 +135,7 @@ fn over(connect: Connect) -> Transport {
             .build(connect.clone())
     };
     Transport {
+        _ends: Arc::new(tcp::Ends(connect.tcp.end.clone())),
         usual: pool(usize::MAX),
         apart: pool(usize::MAX),
         fresh: pool(0),
@@ -209,6 +212,8 @@ impl Pool {
 /// themselves.
 #[derive(Clone, Debug)]
 pub(super) struct Transport {
+    /// Goes first.
+    _ends: Arc<tcp::Ends>,
     usual: legacy::Client<Connect, SdkBody>,
     apart: legacy::Client<Connect, SdkBody>,
     /// Opens a new one for each request.
@@ -450,6 +455,7 @@ impl Connect {
             ports: Arc::new(ports::Ports::of_syq()),
             patience: None,
             turn: None,
+            end: Arc::default(),
         };
         let https = tls.map_or_else(OnceLock::new, |tls| OnceLock::from(with_http1(tls)));
         let https = Arc::new(https);
@@ -585,7 +591,16 @@ impl Service<http::Uri> for Connect {
             connect_to(uri, tcp, https, None).await
         };
         let connect = pool::open(connect, started);
-        Box::pin(async move { ports::within_time(patience.as_ref(), connect).await? })
+        let end = self.tcp.end.clone();
+        Box::pin(async move {
+            tokio::select! {
+                biased;
+                connected = ports::within_time(patience.as_ref(), connect) => connected?,
+                // The request took another connection. The pool lives for as long as this, and
+                // the others cannot say goodbye before it lets go of them.
+                () = end.comes() => Err("nothing needs it any more".into()),
+            }
+        })
     }
 }
 /// Whether the service has kept its end of a `stream` open that was not used yet. It
@@ -608,6 +623,7 @@ struct Tcp {
     /// Without it, a connection fails if there is no port.
     patience: Option<ports::Patience>,
     turn: Option<Turn>,
+    end: Arc<tcp::End>,
 }
 impl Tcp {
     /// Also returns how long this took once the address of the service was known.
@@ -656,7 +672,7 @@ impl Service<http::Uri> for Tcp {
             let sockets = tcp.ahead.upgrade().map(|ahead| ahead.sockets.clone());
             let mut stream = tcp::Listed::new(stream, sockets.unwrap_or_default());
             if uri.scheme() == Some(&http::uri::Scheme::HTTPS) {
-                stream = stream.with_tls(took);
+                stream = stream.with_tls(tcp.end, took);
             }
             Ok(TokioIo::new(stream))
         })
