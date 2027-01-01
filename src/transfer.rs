@@ -321,18 +321,14 @@ impl ControlLimits {
     /// - Over TCP, a new connection starts slowly, so 4 MiB came sooner over the login,
     ///   and in half the time with 30 ms and more. So did 16 MiB. But where packets are
     ///   lost, one connection alone can be many times slower than several.
-    /// - Over UDP, more than 16 KiB sent took one round trip less than this way. One
-    ///   worker receives new files this small in one batch, whose new stream only
-    ///   delays them: 256 KiB came sooner over the login, and 512 KiB sometimes later.
+    /// - Over UDP, more than 16 KiB sent took one round trip less than this way. For what
+    ///   is received, see `login_download`.
     fn new(opts: &Opts, route: DataRoute, round_trip: Option<std::time::Duration>) -> Self {
         let bytes = match (route, opts.src_remote) {
             (DataRoute::Ssh, _) => 16 << 20,
             (DataRoute::Unknown | DataRoute::Tcp, _) => 4 << 20,
             (DataRoute::Udp, false) => 16 << 10,
-            // Copies with some options wait for the route unless they take less than
-            // what three round trips bring over the login: UDP is faster then.
-            (DataRoute::Udp, true) if waits_for_route(opts) => 48 << 10,
-            (DataRoute::Udp, true) => 256 << 10,
+            (DataRoute::Udp, true) => login_download(opts, opts.sooner_over_udp),
         };
         let is_near = round_trip.is_some_and(|time| time < crate::conn::LONG_ROUND_TRIP);
         let round_trip = round_trip.unwrap_or_default();
@@ -401,15 +397,38 @@ fn waits_for_route(opts: &Opts) -> bool {
     opts.inplace || opts.sparse || opts.hardlinks || opts.source_removals.is_some()
 }
 
+/// How much file data one worker receives over the login where more comes over UDP.
+///
+/// What comes with the listing needs no further request. But a login begins anew with some
+/// 14 KB after each pause, and twice as much in each round trip. Over UDP, 200 KB come with
+/// the first one, a round trip after the listing. Measured at 10 to 200 ms and 50 Mbit/s to
+/// 1 Gbit/s: 100 to 250 KB took one or two round trips less that way, unless not much more is
+/// on the way at once. And to a server near by it is the other way round, as it is in a loop,
+/// where the login has no pause and soon brings all of that at once. The server knows better
+/// for what comes with the listing (`ContentsAhead::after_pause`).
+fn login_download(opts: &Opts, sooner_over_udp: bool) -> u64 {
+    match sooner_over_udp {
+        // Copies with some options wait for the route unless they take less than
+        // what three round trips bring over the login.
+        _ if waits_for_route(opts) => 48 << 10,
+        true => 88 << 10,
+        false => 256 << 10,
+    }
+}
+
+fn asks_for_udp(args: &Args, spec: &RemoteSpec) -> bool {
+    spec.asks_for_udp(args.no_tcp_encryption, args.tcp_congestion.as_deref())
+}
+
 /// How much file data goes along with the first request, or comes with its reply, if
 /// it is probably needed. No more than one worker would copy over that connection,
 /// whatever the route for data will be. `tcp` is whether there can be another one.
 fn bytes_ahead(opts: &Opts, tcp: bool, replaces: bool) -> u64 {
     match (tcp, opts.src_remote) {
-        (true, true) if waits_for_route(opts) => 48 << 10,
+        (true, true) => login_download(opts, false),
         (true, false) if replaces => 32 << 10,
         (true, false) => 128 << 10,
-        (true, true) | (false, false) => SMALL_UPDATE_BYTES / 2,
+        (false, false) => SMALL_UPDATE_BYTES / 2,
         (false, true) => SMALL_UPDATE_BYTES,
     }
 }
@@ -810,6 +829,9 @@ pub struct Opts {
     source_host: Option<String>,
     hashed_ahead: foreseen::HashedAhead,
     done_ahead: ahead::Done,
+    /// Whether data from this server comes sooner over UDP than over the login, by what an
+    /// earlier copy found out (`conn::Distance`).
+    sooner_over_udp: bool,
     pub expressions: crate::expression::Policy,
     pub hash_policy: crate::hashing::HashPolicy,
     /// What came with the listing of a small source (`early_contents`).
@@ -3330,6 +3352,10 @@ fn run_transfer(
     let mut opts = Opts {
         hashed_ahead: Default::default(),
         done_ahead: Default::default(),
+        sooner_over_udp: real_remote_spec(&src_ep).is_some_and(|spec| {
+            let may_be = use_tcp && !dst_ep.is_remote() && asks_for_udp(&args, spec);
+            may_be && spec.distance().is_sooner_over_udp()
+        }),
         source_base: args
             .native
             .source_root
@@ -4510,11 +4536,15 @@ fn run_transfer(
             requested("scan")?;
             // What one worker would receive over this connection anyway.
             // Larger files are not copied in a batch.
-            let bytes = bytes_ahead(&opts, tcp_ports.is_some(), false)
-                .min(fast_file_size_limit(&opts, None));
+            let most = fast_file_size_limit(&opts, None);
+            let bytes = bytes_ahead(&opts, tcp_ports.is_some(), false).min(most);
+            let after_pause = match opts.sooner_over_udp {
+                true => login_download(&opts, true).min(bytes),
+                false => bytes,
+            };
             let contents = if contents_ahead {
                 let last = last_listing.as_ref();
-                early_contents::wanted(&args, &opts, (srcs, dst), last, bytes)
+                early_contents::wanted(&args, &opts, (srcs, dst), last, (bytes, after_pause))
             } else {
                 None
             };
@@ -6092,6 +6122,8 @@ fn run_transfer(
         sched.limit_jobs(estimate.job_limit(false, local_room));
     }
     let connections = std::cell::Cell::new(args.transfer.connections);
+    // No data port of the server could be reached.
+    let has_no_route = std::cell::Cell::new(false);
     let finish_transport_setup = || -> Result<_> {
         let _setup = progress.clock.setup.begin();
         start_history();
@@ -6101,6 +6133,7 @@ fn run_transfer(
                 progress.clock.setup.record(span);
             }
             if let Err(error) = result {
+                has_no_route.set(has_no_route.get() || !spec.local_process);
                 handle_tcp_setup_error(
                     &args,
                     &spec,
@@ -6430,9 +6463,7 @@ fn run_transfer(
     let is_over_udp = |it: &Arc<AtomicBool>| it.load(Relaxed);
     let may_be_over_udp = || {
         let mut remote = [&src_ep, &dst_ep].into_iter().filter_map(real_remote_spec);
-        let asks = |it: &RemoteSpec| {
-            it.asks_for_udp(args.no_tcp_encryption, args.tcp_congestion.as_deref())
-        };
+        let asks = |it: &RemoteSpec| asks_for_udp(&args, it);
         // Nobody has asked for it yet if the server was near by the last time.
         !has_asked.get() && remote.any(asks) || over_udp.borrow().iter().any(is_over_udp)
     };
@@ -6478,6 +6509,18 @@ fn run_transfer(
         let limits = limits.within(rates.min().unwrap_or(u64::MAX));
         limits.besides(&opts.done_ahead)
     };
+    // What came with the listing needs no connection. A worker takes it from there.
+    let listed = std::cell::Cell::new(0);
+    let control_limits_on = |route| {
+        let mut limits = control_limits_on(route);
+        if opts.sooner_over_udp {
+            let contents = opts.listed_contents.lock().unwrap();
+            let bytes = contents.values().map(|block| block.data.len() as u64);
+            listed.set(bytes.sum::<u64>().max(listed.get()));
+            limits.bytes += listed.get();
+        }
+        limits
+    };
     let control_limits = || control_limits_on(likely_route());
     let refined_start = || transport_setup.get().and_then(|(_, refine)| refine);
     let planning = std::cell::RefCell::new(Some(progress.clock.planning.begin()));
@@ -6485,7 +6528,11 @@ fn run_transfer(
     // While planning can still turn out that small, workers wait for it a
     // little: connecting takes longer than the rest of most small plans.
     let hold_early_connections = || {
-        let limits = control_limits();
+        // What comes is known once it is planned.
+        let mut limits = control_limits();
+        if opts.sooner_over_udp {
+            limits.bytes = limits.bytes.max(login_download(&opts, false));
+        }
         let (files, bytes) = sched.jobs.lock().unwrap().planned_size();
         if let (true, Some(files), Some(bytes)) = (
             may_copy_on_control,
@@ -7676,12 +7723,36 @@ fn run_transfer(
     }
     let latest_change = st.latest_change.found();
     drop(st);
-    for (_, pending) in pending_tcp_setups.take() {
-        pending.remember();
+    // Whether UDP got through, if this copy found out.
+    let mut over_udp = has_no_route.get().then_some(false);
+    for (spec, pending) in pending_tcp_setups.take() {
+        let gets_through = pending.remember();
+        if !spec.local_process {
+            over_udp = over_udp.or(gets_through);
+        }
     }
     for endpoint in [&src_ep, &dst_ep] {
         if let Some(spec) = real_remote_spec(endpoint) {
             spec.remember_way(is_paced);
+        }
+    }
+    // For the next download from there (`login_download`).
+    let specs = [&src_ep, &dst_ep].into_iter().filter_map(real_remote_spec);
+    if let (Some(time), [spec]) = (round_trip, &specs.collect::<Vec<_>>()[..]) {
+        // It wanted UDP, but that was not there in time, as where a firewall lets in only SSH.
+        let in_vain = opts.sooner_over_udp
+            && !opts.dry_run
+            && progress.bytes_total.load(Relaxed) > control_limits_on(DataRoute::Udp).bytes;
+        let gets_through = spec.got_through_over_udp().or(over_udp);
+        let gets_through = gets_through.or(in_vain.then_some(false));
+        // What the user ruled out tells nothing, nor does a copy that ended early.
+        let tells = use_tcp && asks_for_udp(&args, spec) && !is_paced && !aborted;
+        if let Some(gets_through) = gets_through.filter(|_| tells) {
+            let thin = spec.is_line_thin();
+            spec.distance().note_udp(time, gets_through, thin);
+        }
+        if opts.src_remote && !aborted && !opts.dry_run {
+            spec.distance().note_download();
         }
     }
     args.transfer.connections = connections.get();

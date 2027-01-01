@@ -302,7 +302,7 @@ What counts as small depends on how the data would travel otherwise:
 | Route | Files | Data |
 |---|---|---|
 | TCP | 2,048, or 512 for a nearby server | 4 MiB |
-| UDP | 128 | 256 KiB for a download, 16 KiB for an upload |
+| UDP | 128 | 16 KiB for an upload, 256 KiB for a download, or 88 KiB from a server 8 ms or more away that UDP reached before |
 | SSH, because the [data port](server-tuning.md#make-tcp-reachable) didn't answer the last copy, or with `--no-tcp` | 2,048 | 16 MiB |
 | Not known yet | 2,048 | 4 MiB |
 
@@ -367,18 +367,23 @@ a server, so that the next ones needn't find it out again:
 - that a round trip took less than 4 ms, for a day or until it takes longer. An
   upload of up to 16 files with up to 4 MiB in all then asks the server to open a
   data port only if it turns out to need workers
+- that UDP got through from a server whose round trip takes 8 ms or more, for a
+  day or until it doesn't. A
+  [small download](#remembered-connection-counts) then gets less over the
+  connection that planned the copy, unless the line holds less than 128 KiB at
+  once or a download from that server ended just before
 - how fast data went over UDP each way, for an hour. If a round trip still
   takes about as long, the next copy begins near that speed, which it would
   otherwise find out over a few round trips. If something else now uses the
   connection too, or it has become slower, the copy sends too much at first and
   loses a round trip or two
 
-How long a round trip takes counts for the server's name. The rest counts for one
-server as you reach it from one network, which syq tells by the address that the
-server sees you at. So a laptop that goes to another network starts afresh there.
-Through a jump host, all your networks look the same. Where your address changes
-often, each new one starts afresh, except IPv6 addresses of the same `/64`
-network.
+How long a round trip takes, and whether UDP gets through from far away, counts
+for the server's name. The rest counts for one server as you reach it from one
+network, which syq tells by the address that the server sees you at. So a laptop
+that goes to another network starts afresh there. Through a jump host, all your
+networks look the same. Where your address changes often, each new one starts
+afresh, except IPv6 addresses of the same `/64` network.
 
 The files hold no names or addresses, only digits that syq computes from them. `syq tuning-cache clear` deletes them along
 with the history, and an empty `SYQ_TUNING_CACHE` turns both off. What the

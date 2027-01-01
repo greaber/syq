@@ -699,6 +699,7 @@ fn pipeline_worker(
     let opts = Arc::new(Opts {
         hashed_ahead: Default::default(),
         done_ahead: Default::default(),
+        sooner_over_udp: false,
         source_base: None,
         source_host: None,
         local_copy_fd_budget: true,

@@ -798,11 +798,16 @@ impl Engine {
                 // The command's storage class replaces the copied one in every
                 // request, so expect it, or each run would rewrite the object.
                 if self.args.storage.metadata.storage_class {
-                    let added = self
+                    let added = |name: &str| {
+                        let headers = self.options.headers_for("PUT", []);
+                        headers.filter(|header| header.0 == name).last()
+                    };
+                    // As in `google::own_form`.
+                    let own = self
                         .options
-                        .headers_for("PUT", [])
-                        .filter(|header| header.0 == "x-amz-storage-class")
-                        .last();
+                        .is_google()
+                        .then(|| added("x-goog-storage-class"));
+                    let added = own.flatten().or_else(|| added("x-amz-storage-class"));
                     if let Some(super::super::Header(_, class)) = added {
                         desired_head.storage_class = Some(class.as_str().into());
                     }

@@ -27,7 +27,7 @@ fn a_signature_is_what_google_expects() {
     let time = headers["x-goog-date"];
     let path = "/bucket/a%20b/c%2Bd";
     assert_eq!(
-        sign(path, &headers, time, "auto", &credentials()).unwrap(),
+        sign(("PUT", path, ""), &headers, time, "auto", &credentials()).unwrap(),
         "GOOG4-HMAC-SHA256 Credential=fixture-key/20261231/auto/storage/goog4_request, \
          SignedHeaders=content-type;host;x-goog-content-sha256;x-goog-date;\
          x-goog-if-generation-match;x-goog-meta-note, \
@@ -47,7 +47,7 @@ fn a_link_is_what_google_expects() {
         .header("content-md5", "abc==");
     let lasts = (1_798_761_599, 604_800);
     let link = |request: &Unsigned| link(address, request, lasts, "auto", &credentials());
-    assert!(has_condition(&request));
+    assert!(needs_own_form(&request));
     assert_eq!(
         link(&request).unwrap(),
         "https://storage.googleapis.com:443/bucket/a%20b/../c%2Bd\
@@ -62,13 +62,194 @@ fn a_link_is_what_google_expects() {
         ("if-none-match", "\"tag\""),
         // These would take the place of others.
         (IF_GENERATION, "7"),
-        ("x-goog-meta-note", "other"),
+        ("x-goog-copy-source", "bucket/other"),
+        ("x-goog-copy-source-generation", "8"),
     ] {
         assert!(
             link(&request.clone().header(name, value)).is_err(),
             "{name}"
         );
     }
+    // What the user says goes before what the object has.
+    let mut mine = request.clone().header("x-goog-meta-note", "mine");
+    let both = link(&mine).unwrap();
+    mine.headers.remove("x-amz-meta-note");
+    assert_eq!(both, link(&mine).unwrap());
+    assert_ne!(both, link(&request).unwrap());
+}
+
+/// The same for a request with a query, which has to be signed in order, and for one that
+/// tells a version.
+#[test]
+fn a_query_is_signed_as_google_expects() {
+    let asked = "x=&prefix=a%20b/(%C3%BC)%2B&list-type=2&delimiter=%2F";
+    assert_eq!(
+        canonical(asked).unwrap(),
+        "delimiter=%2F&list-type=2&prefix=a%20b%2F%28%C3%BC%29%2B&x="
+    );
+    assert_eq!(canonical("uploads").unwrap(), "uploads=");
+    let headers = BTreeMap::from([
+        ("host", "storage.googleapis.com"),
+        ("x-goog-content-sha256", "UNSIGNED-PAYLOAD"),
+        ("x-goog-date", "20261231T235959Z"),
+        ("x-goog-user-project", "mine"),
+    ]);
+    let query = canonical(&asked[3..]).unwrap();
+    let target = ("GET", "/bucket/", query.as_str());
+    let signed = sign(
+        target,
+        &headers,
+        headers["x-goog-date"],
+        "auto",
+        &credentials(),
+    );
+    let signature = "c9f2479b4982cdc1f3028750a47192976283559a1c8b386fef8a0f057153c8ce";
+    let signed = signed.unwrap();
+    assert!(signed.ends_with(signature), "{signed}");
+
+    let request = Unsigned::new("GET", "a b/../c")
+        .query("versionId", "7")
+        .query("prefix", "a b/+")
+        .header("x-goog-user-project", "mine");
+    assert!(needs_own_form(&request));
+    // It may be encoded in another way here.
+    let address = "https://storage.googleapis.com/bucket/a%20b/../c?prefix=a+b%2F%2B&versionId=7";
+    let lasts = (1_798_761_599, 60);
+    assert_eq!(
+        link(address, &request, lasts, "auto", &credentials()).unwrap(),
+        "https://storage.googleapis.com/bucket/a%20b/../c\
+         ?X-Goog-Algorithm=GOOG4-HMAC-SHA256\
+         &X-Goog-Credential=fixture-key%2F20261231%2Fauto%2Fstorage%2Fgoog4_request\
+         &X-Goog-Date=20261231T235959Z&X-Goog-Expires=60\
+         &X-Goog-SignedHeaders=host%3Bx-goog-user-project&prefix=a%20b%2F%2B&versionId=7\
+         &X-Goog-Signature=ff5b7e0576e89a5020c400222f73502aed763cf8600d067ac1281ae670f185a6"
+    );
+    // Google would complete an upload whatever is there.
+    let complete = Unsigned::new("POST", "key").query("uploadId", "id");
+    for condition in [("if-none-match", "*"), (IF_GENERATION, "0")] {
+        let complete = complete.clone().header(condition.0, condition.1);
+        assert!(link(address, &complete, lasts, "auto", &credentials()).is_err());
+    }
+}
+
+/// What the user says to Google goes before what syq or the user says to S3.
+#[test]
+fn googles_own_settings_go_first() {
+    let given = [
+        ("x-goog-storage-class", "COLDLINE"),
+        ("x-amz-storage-class", "STANDARD"),
+        ("x-amz-acl", "private"),
+        ("x-amz-tagging", "a=b"),
+        ("content-type", "text/x"),
+    ];
+    let expected = [
+        ("content-type", "text/x"),
+        ("x-goog-acl", "private"),
+        ("x-goog-storage-class", "COLDLINE"),
+    ];
+    let expected = expected.map(|(name, value)| (name.to_owned(), value.to_owned()));
+    assert_eq!(own_form(given.into_iter()).unwrap(), expected.into());
+}
+
+/// Google does not apply these, and says nothing about it.
+#[test]
+fn a_header_that_google_would_ignore_is_refused() {
+    let own = "x-goog-user-project: mine";
+    let key = "x-amz-server-side-encryption-customer-key: c2VjcmV0";
+    for (headers, lost) in [
+        (
+            &[key][..],
+            Some("x-amz-server-side-encryption-customer-key"),
+        ),
+        (
+            &[own, key],
+            Some("x-amz-server-side-encryption-customer-key"),
+        ),
+        (&[own, "x-amz-tagging: a=b"], Some("x-amz-tagging")),
+        (&["x-amz-tagging: a=b", own], Some("x-amz-tagging")),
+        (&["x-amz-tagging: a=b"], Some("x-amz-tagging")),
+        (
+            &["x-amz-server-side-encryption: aws:kms"],
+            Some("x-amz-server-side-encryption"),
+        ),
+        (
+            &[
+                "x-amz-server-side-encryption: aws:kms",
+                "x-amz-server-side-encryption: AES256",
+            ],
+            None,
+        ),
+        (&["x-amz-grant-read: id=1"], Some("x-amz-grant-read")),
+        (&[own, "x-amz-request-payer: a"], Some("request-payer")),
+        (&["x-amz-request-payer: a"], None),
+        (&["x-amz-server-side-encryption: AES256"], None),
+        (
+            &[own, "x-amz-storage-class: NEARLINE", "cache-control: x"],
+            None,
+        ),
+    ] {
+        let headers: Vec<crate::s3::Header> = headers.iter().map(|h| h.parse().unwrap()).collect();
+        let error = check_headers(headers.iter()).err().map(|e| e.to_string());
+        assert_eq!(error.is_some(), lost.is_some(), "{error:?}");
+        let error = error.unwrap_or_default();
+        assert!(error.contains(lost.unwrap_or_default()), "{error}");
+        assert!(!error.contains("c2Vj"), "{error}");
+    }
+}
+
+/// An object with metadata that syq cannot read is not one without it.
+#[tokio::test]
+async fn answers_of_google_have_the_names_for_s3() {
+    #[derive(Debug, Clone)]
+    struct Found(&'static [u8]);
+    impl HttpConnector for Found {
+        fn call(&self, _: HttpRequest) -> HttpConnectorFuture {
+            let label = http::HeaderValue::from_bytes(self.0).unwrap();
+            let response = http::Response::builder()
+                .header("content-length", "0")
+                .header("x-goog-meta-label", label)
+                .header("x-goog-generation", "7")
+                .header(
+                    "x-goog-hash",
+                    "crc32c=AAAAAA==,md5=1B2M2Y8AsgTpgAmY7PhCfg==",
+                )
+                .body(SdkBody::empty())
+                .unwrap();
+            HttpConnectorFuture::ready(Ok(HttpResponse::try_from(response).unwrap()))
+        }
+    }
+    for (label, versioned) in [("café", true), ("café", false)] {
+        let client = answering(Found(label.as_bytes()));
+        let head = client.head_object().bucket("bucket").key("key");
+        let head = head.set_version_id(versioned.then(|| "7".into()));
+        let head = head.send().await.unwrap();
+        assert_eq!(head.metadata().unwrap()["label"], label);
+        assert_eq!(head.version_id(), versioned.then_some("7"));
+        assert_eq!(head.checksum_crc32_c(), Some("AAAAAA=="));
+    }
+    let client = answering(Found(b"caf\xe9"));
+    let head = client.head_object().bucket("bucket").key("key");
+    let error = aws_sdk_s3::error::DisplayErrorContext(head.send().await.unwrap_err());
+    assert!(error.to_string().contains("x-goog-meta-label"), "{error}");
+    // Nobody looks at it where only the object itself matters.
+    let head = client.head_object().bucket("bucket").key("key").customize();
+    let head = head.interceptor(crate::s3::remove::SkipUnusedHeaders);
+    let head = head.send().await.unwrap();
+    assert!(head.metadata().is_none_or(|m| m.is_empty()));
+}
+
+fn answering(connector: impl HttpConnector + 'static) -> Client {
+    let connector = SharedHttpConnector::new(connector);
+    let config = Builder::new()
+        .behavior_version_latest()
+        .region(Region::new("auto"))
+        .endpoint_url("https://storage.googleapis.com")
+        .force_path_style(true)
+        .credentials_provider(credentials())
+        .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
+        .http_client(http_client_fn(move |_, _| connector.clone()))
+        .interceptor(Answers);
+    Client::from_conf(config.build())
 }
 
 /// Keeps the last request.
@@ -158,7 +339,13 @@ async fn an_upload_that_must_be_new_is_one_of_google() {
         signed.insert(name, request.headers()[name].to_str().unwrap());
     }
     let path = request.uri().path();
-    let expected = sign(path, &signed, time, "europe-west3", &credentials());
+    let expected = sign(
+        ("PUT", path, ""),
+        &signed,
+        time,
+        "europe-west3",
+        &credentials(),
+    );
     assert_eq!(signature, expected.unwrap());
 }
 
@@ -266,7 +453,13 @@ async fn a_condition_that_google_would_ignore_is_not_sent() {
         assert!(put.if_none_match("\"tag\"").send().await.is_err());
     });
     assert!(request.await.is_none());
-    for name in [IF_GENERATION, "x-goog-copy-source", "x-goog-meta-syq-mode"] {
+    for name in [
+        IF_GENERATION,
+        "x-goog-content-sha256",
+        "x-goog-copy-source",
+        "x-goog-date",
+        "x-goog-meta-syq-mode",
+    ] {
         assert!(format!("{name}: 1").parse::<crate::s3::Header>().is_err());
     }
 }
