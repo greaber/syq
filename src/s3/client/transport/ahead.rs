@@ -279,6 +279,17 @@ fn spread(times: &[Option<Instant>]) -> Option<Duration> {
     let later = middle(last)?.saturating_duration_since(middle(first)?);
     Some(2 * later / times.len() as u32)
 }
+/// How much later each was than the one before where a quarter of them came closest together.
+/// Whatever holds them up does not let them through any sooner, if none of them got lost.
+fn closest(times: &[Option<Instant>]) -> Duration {
+    let mut known: Vec<_> = times.iter().flatten().collect();
+    known.sort_unstable();
+    let quarter = (times.len() / 4).max(1);
+    let together = known
+        .windows(quarter + 1)
+        .map(|some| *some[quarter] - *some[0]);
+    together.min().unwrap_or_default() / quarter as u32
+}
 
 /// A connection that is being opened for as long as this is kept. `None` if that failed.
 pub(super) struct Opening(JoinHandle<Result<Ready, BoxError>>, Turn);
@@ -436,9 +447,28 @@ impl Ahead {
             let few = seen.failed.iter().take(together.go_on.few);
             few.filter(|failed| !**failed).count()
         };
-        let ready = seen.went_on.iter().map(|place| seen.ready[*place]);
-        let ready = ready.chain(std::iter::repeat(None)).take(at_once);
-        let all = spread(&ready.collect::<Vec<_>>());
+        let of_all = |time: &dyn Fn(usize) -> Option<Instant>| {
+            let times = seen.went_on.iter().map(|place| time(*place));
+            let times = times.chain(std::iter::repeat(None));
+            times.take(at_once).collect::<Vec<_>>()
+        };
+        let ready = of_all(&|place| seen.ready[place]);
+        let all = spread(&ready).map(|each| {
+            // The network can send connections to the same address to places at different
+            // distances. The nearest are ready first, so the later half may only have had a
+            // longer way. TLS takes as long again as connecting did, unless an attempt got
+            // lost, which is repeated after whole seconds.
+            let started: HashMap<_, _> = seen.started.iter().copied().collect();
+            let without_way = of_all(&|place| {
+                let (there, ready) = (seen.there[place]?, seen.ready[place]?);
+                let way = there.saturating_duration_since(*started.get(&place)?);
+                ready.checked_sub(2 * Duration::from_nanos(way.subsec_nanos().into()))
+            });
+            let least = spread(&without_way).unwrap_or_default();
+            // On a slow path, those with a longer way find the nearest still in line, and that hides
+            // some of the cost. But then none come closer together than it takes.
+            each.min(least.max(closest(&ready)))
+        });
         Some(Cost {
             path: (HANDSHAKE * seen.each).as_secs_f64(),
             spaced: seen.spaced,
