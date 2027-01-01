@@ -1291,6 +1291,29 @@ fn payload_integrity_checks_are_explicit() {
 }
 
 #[test]
+fn expected_hash_reads_reuse_only_as_much_space_as_the_file_needs() {
+    use crate::hashing::{Digest, HashAlgorithm};
+    let directory = crate::test_support::tempdir().unwrap();
+    let mut operations = destination_ops(directory.path());
+    let path = directory.path().join("file");
+    for (size, retained) in [(0, 4096), (19, 4096), (65537, 131072), (12, 131072)] {
+        let contents = vec![size as u8; size];
+        fs::write(&path, &contents).unwrap();
+        let expected = Digest::hash_bytes(HashAlgorithm::Sha256, &contents).into();
+        operations
+            .validate_expected_path(b"file", &expected)
+            .unwrap();
+        let buffer = operations.read_buffer.as_ref().unwrap();
+        assert_eq!(buffer.len(), retained);
+        let address = buffer.as_ptr();
+        operations
+            .validate_expected_path(b"file", &expected)
+            .unwrap();
+        assert_eq!(operations.read_buffer.as_ref().unwrap().as_ptr(), address);
+    }
+}
+
+#[test]
 fn expected_hash_failure_preserves_existing_destination() {
     use crate::hashing::{Digest, HashAlgorithm, HashPolicy};
     let directory = crate::test_support::tempdir().unwrap();

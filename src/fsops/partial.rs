@@ -3969,6 +3969,7 @@ impl FsOps {
         relative: &RelativePath,
         file: &File,
         expected: &crate::hashing::ExpectedHashes,
+        buffer: &mut [u8],
     ) -> Result<()> {
         // SAFETY: F_GETFL only reads the descriptor's status flags.
         let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
@@ -3978,35 +3979,39 @@ impl FsOps {
             if (written.dev(), written.ino()) != (read.dev(), read.ino()) {
                 bail!("destination changed before digest validation");
             }
-            return Self::verify_expected_file(&reader, expected);
+            return Self::verify_expected_file(&reader, expected, buffer);
         }
         expected
-            .verify_reader(&mut ReadAt { file, pos: 0 })
+            .verify_reader(&mut ReadAt { file, pos: 0 }, buffer)
             .context("expected file digest mismatch")
     }
 
     pub(super) fn verify_expected_file(
         file: &File,
         expected: &crate::hashing::ExpectedHashes,
+        buffer: &mut [u8],
     ) -> Result<()> {
         let mut reader = file;
         reader.seek(SeekFrom::Start(0))?;
         expected
-            .verify_reader(&mut reader)
+            .verify_reader(&mut reader, buffer)
             .context("expected file digest mismatch")
     }
 
     pub(super) fn validate_expected_path(
-        &self,
+        &mut self,
         path: &[u8],
         expected: &crate::hashing::ExpectedHashes,
     ) -> Result<()> {
         self.stop.check()?;
         let target = self.destination_mutation_target(path)?;
-        let file = target.root.open_regular_read(&target.relative)?;
+        let (file, metadata) = target.root.open_regular_read_known(&target.relative)?;
         let mut reader = self.stop.reading(file);
         expected
-            .verify_reader(&mut reader)
+            .verify_reader(
+                &mut reader,
+                crate::hashing::reusable_buffer(&mut self.read_buffer, Some(metadata.len())),
+            )
             .context("expected file digest mismatch")
     }
 
@@ -4024,6 +4029,7 @@ impl FsOps {
             Self::verify_expected_file(
                 &self.held_basis.as_ref().context("no retained basis")?.file,
                 expected,
+                crate::hashing::reusable_buffer(&mut self.read_buffer, None),
             )?;
         }
         self.finish_basis(path, copy_id, meta, flags, condition)
@@ -4244,7 +4250,13 @@ impl FsOps {
                     self.finish_update_length(target, &file, current, held.declared, written_end)?;
             }
             if let Some(expected) = expected {
-                Self::verify_expected_held(&target.root, &target.relative, &file, expected)?;
+                Self::verify_expected_held(
+                    &target.root,
+                    &target.relative,
+                    &file,
+                    expected,
+                    crate::hashing::reusable_buffer(&mut self.read_buffer, Some(held.declared)),
+                )?;
             }
             if !created {
                 finish_updated_metadata(target, &file, &current, meta, flags)?;
@@ -4314,7 +4326,13 @@ impl FsOps {
         let dev = created.as_ref().map(MetadataExt::dev);
         check_written_file(&target.root, dev, &file, &src)?;
         if let Some(expected) = expected {
-            Self::verify_expected_held(&target.root, &src_relative, &file, expected)?;
+            Self::verify_expected_held(
+                &target.root,
+                &src_relative,
+                &file,
+                expected,
+                crate::hashing::reusable_buffer(&mut self.read_buffer, Some(held.declared)),
+            )?;
         }
 
         #[cfg(target_os = "linux")]
