@@ -19,6 +19,11 @@
 //! So however the service behaves, and however fast the machine is, no request is sent much later
 //! than if all of those had started at once. A path that is full holds the answers up as well, so
 //! there are as many then, too.
+//!
+//! With more than a few processors, something else mostly is the limit. Many uploads then end up
+//! with as many requests, but they open more connections on the way there: each request that ends
+//! while others still open theirs hands its own to one of them, and the next one opens another.
+//! With TLS, such uploads were seen to take up to a fifth longer. So all start at once there.
 use super::{Budget, FAR_SMALL_REQUESTS, FIRST_TRIP};
 use std::{
     sync::{Arc, Weak},
@@ -28,13 +33,14 @@ use tokio::time::Instant;
 
 /// The time from one look to the next.
 const STEP: Duration = Duration::from_millis(10);
-/// The least that a request and each byte of it take, in seconds: as if 50,000 requests or 20
-/// Gbit could be sent per second. A machine with 48 cores was seen to send up to 40,000 files of
-/// 1 KiB, or 23,000 of 32 KiB.
-const REQUEST: f64 = 0.00002;
-const BYTE: f64 = 0.4e-9;
-/// The least processor time for a request. With four of those cores, it was 0.31 ms.
+/// The most processors that are likely to be the limit. Four or fewer were seen to be for files
+/// of 32 KiB, unless the line was slow, and no upload was slower. Eight were not always, and 24
+/// were not.
+const FEW: usize = 4;
+/// The least processor time for a request, in seconds. It was 0.31 ms with four processors.
 const PROCESSOR: f64 = 0.00025;
+/// The least that each byte takes, in seconds: as if 20 Gbit could be sent per second.
+const BYTE: f64 = 0.4e-9;
 /// How many times as many may go, for machines that are faster than that.
 const MARGIN: f64 = 2.0;
 /// The bytes that a request sends besides the file.
@@ -51,6 +57,7 @@ pub(super) struct Processors {
     pub worked: fn() -> Option<Duration>,
 }
 impl Processors {
+    /// Those of this machine, if they are few.
     pub fn here() -> Option<Self> {
         let worked = || {
             let mut time = libc::timespec {
@@ -62,7 +69,7 @@ impl Processors {
             (result == 0).then(|| Duration::new(time.tv_sec as u64, time.tv_nsec as u32))
         };
         let number = std::thread::available_parallelism().ok()?.get();
-        Some(Self { number, worked })
+        (number <= FEW).then_some(Self { number, worked })
     }
 }
 
@@ -86,7 +93,7 @@ impl Spare {
     /// Upload files of `size` bytes on average to a service a `round` trip away.
     pub fn new(size: u64, round: Duration, processors: Processors) -> Self {
         let now = Instant::now();
-        let request = REQUEST.max(PROCESSOR / processors.number as f64) + BYTE * size as f64;
+        let request = PROCESSOR / processors.number as f64 + BYTE * size as f64;
         let sends = |time: Duration| (MARGIN * time.as_secs_f64() / request) as usize;
         // A new connection sends twice as much with each round trip.
         let trips = (size as f64 + HEADERS) / FIRST_TRIP as f64 + 1.0;

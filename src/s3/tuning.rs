@@ -37,8 +37,8 @@
 //!   has asked for yet to keep new ones busy.
 //! - Uploads and checks of tiny files at a distant service have as many requests in
 //!   flight as can be sent while a usual one waits for its answer (`opening`), instead
-//!   of all this. If that is not known, uploads of small files have more as long as the
-//!   processors have time to spare (`spare`).
+//!   of all this. If that is not known, and there are few processors, uploads of small
+//!   files have more as long as those have time to spare (`spare`).
 //!
 //! A refused request gives its slot up and waits in line for another, rather
 //! than sleep through a backoff of its own in it. The backoffs of requests
@@ -453,8 +453,8 @@ impl Tuning {
     }
     /// Start a batch of small uploads of `size` bytes on average, whose memory and
     /// descriptors allow `ceiling` requests in flight at once, with fewer than `enough` if
-    /// that will do. Returns whether it is known how far away the service is, and how many
-    /// processors there are.
+    /// that will do. Returns whether it is known how far away the service is, and there are
+    /// few processors.
     pub fn fill(&self, size: u64, enough: usize, ceiling: usize) -> bool {
         let round = self.control.ahead.tells().or(self.control.ahead.round());
         let Some((round, processors)) = round.zip(Processors::here()) else {

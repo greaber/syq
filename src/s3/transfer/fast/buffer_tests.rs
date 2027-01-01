@@ -1204,14 +1204,6 @@ async fn tiny_uploads_start_by_what_their_connections_cost() {
     // 133 connections take a round trip, and fewer requests.
     let (first, then, _) = limits(6000, 256, 100, &[]).await;
     assert_eq!((first, then), (80, 80));
-    // Larger files start with twice as many as a machine can send while they take two round
-    // trips.
-    let processors = std::thread::available_parallelism().unwrap().get();
-    let (first, then, most) = limits(15_000, 256, 100, &[]).await;
-    let each = 0.000_02_f64.max(0.000_25 / processors as f64) + 0.000_006;
-    let start = most.min((2.0 * 0.2 / each) as usize);
-    assert_eq!((first, then), (start, start));
-    // Memory does not allow many more than pay of still larger ones, so all of those start.
     for (size, connections, ms) in [(6000, 31, 100), (65_537, 256, 100), (6000, 256, 10)] {
         let (first, then, most) = limits(size, connections, ms, &[]).await;
         let start = if ms < 20 { 64 } else { most };
