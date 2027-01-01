@@ -4519,6 +4519,19 @@ impl RemoteSpec {
         Err(last.unwrap())
     }
 
+    /// How a worker's connection is paced, if at all. A source that sends over it is told
+    /// so with its `role`.
+    fn worker_pacing(&self, role: &mut ConnectionRole) -> Option<TransportPacing> {
+        if matches!(role, ConnectionRole::Control | ConnectionRole::Pacer { .. }) {
+            return None;
+        }
+        let pacing = self.pacing.lock().unwrap().clone();
+        if let ConnectionRole::SourceWorker { send_budget, .. } = role {
+            *send_budget = pacing.as_ref().and_then(|p| p.remote_budget.clone());
+        }
+        pacing
+    }
+
     /// A connection over a Unix socket the receiver serves directly. A
     /// worker's sends are paced as over SSH, the receiving machine's socket
     /// included.
@@ -4526,11 +4539,9 @@ impl RemoteSpec {
         &self,
         stream: std::os::unix::net::UnixStream,
         compress: bool,
-        role: ConnectionRole,
+        mut role: ConnectionRole,
     ) -> Result<RemoteConn> {
-        let pacing = (!matches!(role, ConnectionRole::Control | ConnectionRole::Pacer { .. }))
-            .then(|| self.pacing.lock().unwrap().clone())
-            .flatten();
+        let pacing = self.worker_pacing(&mut role);
         if crate::destination::is_named(&self.restricted_grant)
             && matches!(
                 role,
@@ -4850,12 +4861,7 @@ impl RemoteSpec {
             }
         };
         let mut role = role;
-        let pacing = (!matches!(role, ConnectionRole::Control | ConnectionRole::Pacer { .. }))
-            .then(|| self.pacing.lock().unwrap().clone())
-            .flatten();
-        if let ConnectionRole::SourceWorker { send_budget, .. } = &mut role {
-            *send_budget = pacing.as_ref().and_then(|p| p.remote_budget.clone());
-        }
+        let pacing = self.worker_pacing(&mut role);
         if let Some(setup) = &worker_setup {
             if ssh_connection == SshConnection::Trial {
                 setup.started_session(child.id());
