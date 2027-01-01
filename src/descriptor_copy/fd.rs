@@ -249,7 +249,7 @@ impl Descriptor {
         Ok(result)
     }
     pub(crate) fn prepend(&mut self, prefix: bytes::Bytes) {
-        debug_assert!(self.prefix.is_empty());
+        assert!(self.prefix.is_empty());
         self.prefix = prefix;
     }
     pub(crate) fn remaining_len(&self) -> Result<Option<u64>> {

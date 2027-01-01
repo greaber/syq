@@ -472,7 +472,7 @@ fn settle(mut relay: Relay, settlement: Settlement<'_>) -> Result<i32> {
     } else {
         None
     };
-    debug_assert_eq!(outcome.rejects, settlement_error.is_some());
+    crate::unexpected::check(outcome.rejects == settlement_error.is_some());
     // The destination reports what landed; only the coordinator knows what
     // it left out, so a run without its final result is not a success.
     if relay.results.is_some()

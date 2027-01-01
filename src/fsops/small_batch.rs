@@ -923,7 +923,7 @@ impl FsOps {
         block: u64,
         expected: &[Option<ContentDigest>],
     ) -> Result<bool> {
-        debug_assert_eq!(bytes.len().div_ceil(block as usize), expected.len());
+        assert_eq!(bytes.len().div_ceil(block as usize), expected.len());
         let len = bytes.len() as u64;
         let held = if ends_short(len, block) {
             let known = file.metadata()?;

@@ -3286,7 +3286,7 @@ fn run_transfer(
         // Delegated operands are base64 in the remote argv, so every
         // non-relay remote-to-remote copy took the direct return above; the
         // only way here is the operator's explicit --coordinate-at local.
-        debug_assert!(args.route.relay);
+        assert!(args.route.relay, "nobody asked for this route");
         if !args.quiet {
             crate::output::diagnostic!(
                 "syq: remote-to-remote transfer: relaying data through this machine"
