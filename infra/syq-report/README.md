@@ -57,3 +57,17 @@ To try it locally, replace `--remote` by `--local` and run
 
 `reports` has the single ones. Those with a comment or a contact that no email
 told of have `mailed = 0`.
+
+## Name a call stack
+
+The `stack` of a crash holds positions in the executable, and released ones have
+no symbols. Build that release again with them, on the system of the report
+(`linux-x86_64`, say), which takes some minutes:
+
+    tag=v0.13.0
+    nix --extra-experimental-features 'nix-command flakes' build --impure \
+      -f nix/symbols.nix -o target/symbols \
+      --argstr flake "git+file://$PWD?rev=$(git rev-parse "$tag^{commit}")"
+    scripts/crash-stack.py target/symbols/bin/syq STACK
+
+After `strip`, the executable has to be the same file as the published one.
