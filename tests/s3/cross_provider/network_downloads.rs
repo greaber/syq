@@ -162,3 +162,56 @@ fn larger_files_end_in_a_network_mount_as_on_a_local_disk() {
         }
     }
 }
+
+/// A copy can make a directory writable, and gives its permissions back in the end. If
+/// it is interrupted, a file that is being created there has to be removed before.
+#[test]
+fn an_interrupted_copy_removes_a_new_file_before_its_directory_is_protected() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    for threads in ["2", "8"] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let path = |name: &str| temp.path().join(name);
+        let directory = path("new");
+        let mode = || directory.metadata().unwrap().mode() & 0o777;
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, PermissionsExt::from_mode(0o500)).unwrap();
+        let body = vec![b'n'; SIZE];
+        let source = Store::start("source-key", &[("data", "large", &body, &[])]);
+        let other = Store::start("destination-key", &[]);
+        let mut command = syq(temp.path());
+        configure(&mut command, &source, &other);
+        let mut child = command
+            .args(["cp", "--no-progress", "--from", "src://data", "large"])
+            .args(["--into", "new", "--widen-dirs=all"])
+            .env("SYQ_TEST_NETWORK_FILESYSTEM", "1")
+            .env("SYQ_TEST_S3_THREADS", threads)
+            .env("SYQ_TEST_S3_CREATED_READY_FILE", path("created"))
+            .env("SYQ_TEST_S3_CREATED_CONTINUE_FILE", path("continue"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn_guarded()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !path("created").exists() {
+            let ended = child.try_wait().unwrap();
+            assert!(ended.is_none() && Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+        // Time enough for a copy that does not wait to end.
+        thread::sleep(Duration::from_millis(300));
+        let protected = mode() == 0o500;
+        std::fs::write(path("continue"), b"").unwrap();
+        let output = child.wait_with_output().unwrap();
+        let errors = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{errors}");
+        assert!(errors.contains("interrupted"), "{errors}");
+        let left = std::fs::read_dir(&directory).unwrap().count();
+        assert_eq!((left, mode()), (0, 0o500), "{threads} threads: {errors}");
+        assert!(!protected, "{threads} threads");
+    }
+}

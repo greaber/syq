@@ -7227,12 +7227,32 @@ mod tests {
         (names, file.len())
     }
 
-    /// Whether this process has any of them open.
+    /// What happens to files in a directory: they are closed after writing, or removed.
     #[cfg(target_os = "linux")]
-    fn holds_temporary_files() -> bool {
-        let open = std::fs::read_dir("/proc/self/fd").unwrap();
-        let names = open.filter_map(|open| std::fs::read_link(open.unwrap().path()).ok());
-        names.into_iter().any(|name| name.to_string_lossy().ends_with(".partial"))
+    struct Events(File);
+    #[cfg(target_os = "linux")]
+    impl Events {
+        fn watch(directory: &std::path::Path) -> Self {
+            use std::os::{fd::FromRawFd as _, unix::ffi::OsStrExt as _};
+            let path = std::ffi::CString::new(directory.as_os_str().as_bytes()).unwrap();
+            let events = libc::IN_CLOSE_WRITE | libc::IN_DELETE;
+            // SAFETY: the descriptor is new, and the path is valid during the call.
+            unsafe {
+                let queue = libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK);
+                assert!(libc::inotify_add_watch(queue, path.as_ptr(), events) >= 0);
+                Self(File::from_raw_fd(queue))
+            }
+        }
+        fn seen(mut self) -> Vec<u32> {
+            let mut buffer = [0; 4096];
+            let length = std::io::Read::read(&mut self.0, &mut buffer).unwrap();
+            let (mut rest, mut seen) = (&buffer[..length], Vec::new());
+            while let [_, _, _, _, a, b, c, d, _, _, _, _, e, f, g, h, more @ ..] = rest {
+                seen.push(u32::from_ne_bytes([*a, *b, *c, *d]));
+                rest = &more[u32::from_ne_bytes([*e, *f, *g, *h]) as usize..];
+            }
+            seen
+        }
     }
 
     /// Wait for the next turn of `download`, and take all others from then on.
@@ -7449,26 +7469,20 @@ mod tests {
                 (about.mtime(), about.mtime_nsec())
             };
             let before = changed();
-            // What was written is closed, then it is removed, and then the turn ends.
-            let busy = created.then(|| Busy::hold(&destination.root));
+            let events = Events::watch(directory.path());
             drop(release);
             assert!(thread.await.unwrap().is_err());
-            if let Some(busy) = busy {
-                let deadline = std::time::Instant::now() + Duration::from_secs(20);
-                while holds_temporary_files() {
-                    assert!(std::time::Instant::now() < deadline, "it is still open");
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-                assert_eq!(inside(&directory), (2, 4));
-                assert_eq!(LOOKING.available_permits(), lookups() - 1);
-                busy.release();
-                cancelled(download.await);
+            // Once the turn has ended, the file is gone.
+            drop(all_turns().await);
+            assert_eq!(inside(&directory), (1, 4));
+            cancelled(download.await);
+            if created {
+                let in_order = [libc::IN_CLOSE_WRITE, libc::IN_DELETE];
+                assert_eq!(events.seen(), in_order);
             } else {
-                cancelled(download.await);
                 assert_eq!(changed(), before, "it was created after all");
             }
             assert_eq!(LOOKING.available_permits(), lookups());
-            assert_eq!(inside(&directory), (1, 4));
         }
         // It is being finished.
         let (destination, directory) = network_destination();
