@@ -116,14 +116,16 @@ Only `s3://` buckets work with `--auth-from` and in
 
 ### Retries
 
-With the default of 10, one request can keep retrying for several minutes if
-the service stops answering. A request other than an upload counts as failed,
-and is retried, when the service sends nothing for 60 seconds; a copy inside
-the service, or the request that completes a multipart upload, may take 10
-minutes to answer. The service may take any time to answer an upload, but the
-upload is retried if its connection is dead, for example because your computer
-changed networks. That can take a quarter of an hour to notice; if you don't
-want to wait, interrupt the copy and rerun the command. A transfer that keeps
+With the default of 10, one request can keep retrying for several minutes if the
+service stops answering. A request other than an upload counts as failed, and is
+retried, when the service sends nothing for 60 seconds; a copy inside the
+service, or the request that completes a multipart upload, may take 10 minutes
+to answer. The service may take any time to answer an upload, but the upload is
+retried if its connection is dead, for example because your computer changed
+networks. That can take a quarter of an hour to notice; if you don't want to
+wait, interrupt the copy and rerun the command. If the service accepts a
+connection, but doesn't go on to set up encryption within a second, syq opens
+another one beside it, or several one after another. A transfer that keeps
 making progress has no time limit. If 8 requests in a row still fail, syq stops;
 rerun the command once the service is back. If the service refuses requests
 (HTTP 429 or 503), syq first gives it about a minute to answer any other. That

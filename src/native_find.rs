@@ -544,7 +544,7 @@ pub fn write_local(options: &Options, out: &mut impl Sink) -> Result<usize> {
         out,
         matches: Matches::new(options, false),
         read_link_targets: matches!(options.format, Format::Long | Format::TerminalLong)
-            || policy.selection.is_some()
+            || policy.uses_source_link_target()
             || options
                 .include
                 .as_ref()

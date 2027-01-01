@@ -50,7 +50,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::{net::TcpStream, time::Instant};
+use tokio::{net::TcpStream, sync::Semaphore, time::Instant};
 use tower_service::Service;
 
 mod ahead;
@@ -487,6 +487,7 @@ impl Connect {
             short_of_memory,
             ahead: Arc::downgrade(&ahead),
             ports: Arc::new(ports::Ports::of_syq()),
+            beside: false,
             patience: None,
             turn: None,
         };
@@ -499,8 +500,7 @@ fn with_http1(mut tls: rustls::ClientConfig) -> Arc<rustls::ClientConfig> {
     tls.alpn_protocols = vec![b"http/1.1".to_vec()];
     Arc::new(tls)
 }
-/// Let the usual HTTPS connector finish a TCP connection after the group
-/// has decided whether to go on to TLS without a waiting request.
+/// Lets the usual HTTPS connector go on with a TCP connection that is there.
 struct Connected(Option<TokioIo<tcp::Listed>>);
 impl Service<http::Uri> for Connected {
     type Response = TokioIo<tcp::Listed>;
@@ -542,31 +542,57 @@ async fn connect_to(
         }
         None => return Err(std::io::Error::other("missing scheme").into()),
     }
-    let tls = certificates(&https).await?;
-    let negotiated = |http2: &Config| {
-        http2
-            .get_or_init(|| {
-                let mut config = (*tls).clone();
-                config.alpn_protocols.insert(0, b"h2".to_vec());
-                Arc::new(config)
-            })
-            .clone()
-    };
-    if let Some(http2) = http2 {
-        if let Some(turn) = tcp.turn.clone() {
-            let connected = Connected(Some(tcp.call(uri.clone()).await?));
-            let tls = if turn.offers_http2() {
-                negotiated(&http2)
-            } else {
-                tls
-            };
-            return HttpsConnector::from((connected, tls)).call(uri).await;
-        }
-        return HttpsConnector::from((tcp, negotiated(&http2)))
-            .call(uri)
-            .await;
+    let mut tls = certificates(&https).await?;
+    let connected = tcp.call(uri.clone()).await?;
+    let offers_http2 = || tcp.turn.as_ref().is_none_or(Turn::offers_http2);
+    if let Some(http2) = http2.filter(|_| offers_http2()) {
+        let negotiated = || {
+            let mut config = (*tls).clone();
+            config.alpn_protocols.insert(0, b"h2".to_vec());
+            Arc::new(config)
+        };
+        tls = http2.get_or_init(negotiated).clone();
     }
-    HttpsConnector::from((tcp, tls)).call(uri).await
+    let secure = |connected| {
+        let connected = Connected(Some(connected));
+        HttpsConnector::from((connected, tls.clone())).call(uri.clone())
+    };
+    let first = secure(connected);
+    let another = async {
+        let _turn = ANOTHER.acquire().await?;
+        tokio::time::sleep(LATE).await;
+        let mut tcp = Tcp {
+            beside: true,
+            patience: None,
+            turn: None,
+            ..tcp.clone()
+        };
+        secure(tcp.call(uri.clone()).await?).await
+    };
+    tokio::select! {
+        // If it fails, the request is sent again.
+        result = first => result,
+        Ok(stream) = another => {
+            if let Some(turn) = &tcp.turn {
+                turn.is_replaced();
+            }
+            REPLACED.fetch_add(1, Relaxed);
+            Ok(stream)
+        }
+    }
+}
+/// A TLS handshake that takes longer than this gets another connection beside it. The copy
+/// uses the one that is ready first. On about one new connection in 10,000, AWS doesn't
+/// answer at all, and on the next one at once.
+const LATE: Duration = Duration::from_secs(1);
+/// Over a slow path, hundreds can take that long, and more connections would only add to
+/// that. So one handshake is watched at a time, and there is at most one more in a second.
+static ANOTHER: Semaphore = Semaphore::const_new(1);
+static REPLACED: AtomicU64 = AtomicU64::new(0);
+/// How many connections another one took the place of so far. What a request took says little
+/// of the service if that has changed meanwhile.
+pub(super) fn replaced() -> u64 {
+    REPLACED.load(Relaxed)
 }
 
 async fn certificates(
@@ -640,6 +666,8 @@ struct Tcp {
     short_of_memory: bool,
     ahead: Weak<Ahead>,
     ports: Arc<ports::Ports>,
+    /// Whether it is opened beside another one that is late.
+    beside: bool,
     /// Without it, a connection fails if there is no port.
     patience: Option<ports::Patience>,
     turn: Option<Turn>,
@@ -674,7 +702,7 @@ impl Service<http::Uri> for Tcp {
                 turn.starts();
             }
             // Those that are opened ahead of requests may never be needed.
-            let asked = tcp.turn.is_none();
+            let asked = tcp.turn.is_none() && !tcp.beside;
             let connect = || tcp.connect(&uri);
             let (stream, took) = tcp
                 .ports
@@ -685,7 +713,7 @@ impl Service<http::Uri> for Tcp {
             }
             if let Some(turn) = tcp.turn {
                 turn.comes().await;
-            } else if let Some(ahead) = tcp.ahead.upgrade() {
+            } else if let Some(ahead) = tcp.ahead.upgrade().filter(|_| asked) {
                 ahead.connected(&uri, took);
             }
             let sockets = tcp.ahead.upgrade().map(|ahead| ahead.sockets.clone());
