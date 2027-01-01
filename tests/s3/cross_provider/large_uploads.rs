@@ -373,9 +373,6 @@ fn parts_from_slow_storage_are_read_ahead_of_their_requests() {
         let output = upload_from(true, temp.path(), &store, &args);
         let text = output_text(&output);
         succeeds(output);
-        // Each arrived whole once, and the refused one twice.
-        let parts = 2 * files.len() + 1;
-        assert_eq!(parts_sent(&store).len(), parts, "{requests}");
         let report = text
             .lines()
             .find_map(|line| line.strip_prefix("S3_DIAGNOSTICS "))
@@ -387,14 +384,23 @@ fn parts_from_slow_storage_are_read_ahead_of_their_requests() {
                 .filter(|event| event["phase"] == phase && event["bytes"] == bytes)
                 .count()
         };
-        // The refused one is a short one.
-        assert_eq!(count("part_read_ahead", 1000), files.len() + 1, "{text}");
-        // On a slow machine, a long one can take so long that syq begins it anew,
-        // and reads it ahead again for that.
-        let again = count("request_overdue", PART) + count("request_late", PART);
-        let expected = files.len()..=files.len() + again;
-        let long = count("part_read_ahead", PART);
-        assert!(expected.contains(&long), "{long} {expected:?} {text}");
+        // Each arrived whole once, and the refused one twice. On a slow machine, one
+        // can take so long that syq sends it a second time beside the first, or
+        // begins it anew.
+        let again = |bytes| count("request_overdue", bytes) + count("request_late", bytes);
+        let parts = 2 * files.len() + 1;
+        let expected = parts..=parts + again(PART) + again(1000);
+        let sent = parts_sent(&store).len();
+        assert!(
+            expected.contains(&sent),
+            "{requests} {sent} {expected:?} {text}"
+        );
+        // They are read ahead again for that. The refused one is a short one.
+        for (bytes, parts) in [(1000, files.len() + 1), (PART, files.len())] {
+            let expected = parts..=parts + again(bytes);
+            let read = count("part_read_ahead", bytes);
+            assert!(expected.contains(&read), "{read} {expected:?} {text}");
+        }
         for (name, data) in &files {
             assert_stored(&store, name, data);
         }
