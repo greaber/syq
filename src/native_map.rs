@@ -19,7 +19,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::cli::{native_basename, Args, SourceSelection};
-use crate::fsops::{PinnedSource, SourceSelector};
+use crate::fsops::{joined, PinnedSource, SourceSelector};
 use crate::proto::{Entry, Kind, OperatorSymlinkPolicy, SourceLeafIdentity, SourceRootBase};
 use crate::rooted::{PinnedPath, Root, OPERATOR_SYMLINK_FOLLOW_ADVICE};
 use crate::scan::ahead::{Directory, Order, Reader, Reading};
@@ -121,10 +121,16 @@ impl<W: Write> Emitter<'_, W> {
         s3_last_modified: Option<i64>,
     ) -> Result<()> {
         crate::mapping::validate_manifest_path(src, "src")?;
-        crate::mapping::validate_manifest_path(dst, "dst")?;
+        let (src, dst) = if src == dst {
+            let path = utf8(src)?;
+            (path, path)
+        } else {
+            crate::mapping::validate_manifest_path(dst, "dst")?;
+            (utf8(src)?, utf8(dst)?)
+        };
         let record = MapRecord {
-            src: tagged(utf8(src)?),
-            dst: tagged(utf8(dst)?),
+            src: tagged(src),
+            dst: tagged(dst),
             kind: kind.filter(|_| self.fields.contains(&Field::Kind)),
             size: size.filter(|_| self.fields.contains(&Field::Size)),
             mtime: mtime.filter(|_| self.fields.contains(&Field::Mtime)),
@@ -170,7 +176,9 @@ struct MapSelection {
 /// What is left of a walk, the next last.
 enum Work {
     /// An entry, with its directory if it is one.
-    Entry(Entry, Option<Arc<Directory>>),
+    Entry(Row, Option<Arc<Directory>>),
+    /// A filter failure, reported in its place in walk order.
+    Failed(anyhow::Error),
     /// A directory to read.
     Directory(Arc<Directory>),
 }
@@ -342,18 +350,16 @@ fn emit_selection(
     destination_prefix: &[u8],
     out: &mut Emitter<'_, impl Write>,
 ) -> Result<()> {
-    let contents = location.selection == SourceSelection::Contents;
     let (metadata, root_entry) = selected_root(&selection)?;
     check_selected_root(location, root_entry.kind)?;
-    if !contents {
-        emit(
-            out,
-            &selection.emitted_source,
-            destination_prefix,
-            &root_entry,
-        )?;
+    let directory = root_entry.kind == Kind::Dir;
+    if location.selection != SourceSelection::Contents {
+        let src = &selection.emitted_source;
+        if let Some(row) = Row::selected(&out.policy, src, root_entry)? {
+            row.write(out, src, destination_prefix)?;
+        }
     }
-    if root_entry.kind != Kind::Dir {
+    if !directory {
         return Ok(());
     }
     walk_directory(
@@ -361,7 +367,6 @@ fn emit_selection(
         metadata,
         &selection.emitted_source,
         destination_prefix,
-        contents,
         out,
     )
 }
@@ -376,31 +381,35 @@ fn walk_directory(
     metadata: crate::rooted::RootMetadata,
     source_prefix: &[u8],
     destination_prefix: &[u8],
-    contents: bool,
     out: &mut Emitter<'_, impl Write>,
 ) -> Result<()> {
     let mut reader = Reader::new(Reading {
         bases: vec![(root, relative, Some(metadata.dev))],
         ignore: None,
         report_ignored: false,
-        link_targets: out.policy.selection.is_some(),
+        link_targets: out.policy.uses_source_link_target(),
         depth: None,
         selects: None,
         order: Order::Nested,
         hold: None,
     });
+    // Both prefixes are empty with --srcs-in. A named source may also
+    // have the same path on both sides.
+    let same = source_prefix == destination_prefix;
+    let (mut src, mut dst) = (Vec::new(), Vec::new());
     let mut pending = vec![Work::Directory(reader.start(b"", metadata))];
     while let Some(work) = pending.pop() {
         match work {
-            Work::Entry(entry, directory) => {
-                let relative = &entry.path;
-                if contents {
-                    emit(out, relative, relative, &entry)?;
+            Work::Failed(error) => return Err(error),
+            Work::Entry(row, directory) => {
+                let relative = &row.path;
+                let source = joined(source_prefix, relative, &mut src);
+                let destination = if same {
+                    source
                 } else {
-                    let source = join_rel(source_prefix, relative);
-                    let destination = join_rel(destination_prefix, relative);
-                    emit(out, &source, &destination, &entry)?;
-                }
+                    joined(destination_prefix, relative, &mut dst)
+                };
+                row.write(out, source, destination)?;
                 pending.extend(directory.map(Work::Directory));
             }
             Work::Directory(directory) => {
@@ -408,9 +417,22 @@ fn walk_directory(
                 // also where that comes in parts, so that an entry that cannot
                 // be read leaves out its siblings too.
                 let start = pending.len();
+                let mut failed = false;
                 reader.take_whole(&directory, |found| {
                     let (entry, directory, ..) = found.map_err(|(_, error)| error)?;
-                    pending.push(Work::Entry(entry, directory));
+                    // Finish inspection even after a filter error, but don't
+                    // evaluate more conditions that the walk won't reach.
+                    if failed {
+                        return Ok(());
+                    }
+                    match Row::selected(&out.policy, source_prefix, entry) {
+                        Ok(Some(row)) => pending.push(Work::Entry(row, directory)),
+                        Ok(None) => {}
+                        Err(error) => {
+                            pending.push(Work::Failed(error));
+                            failed = true;
+                        }
+                    }
                     Ok(())
                 })?;
                 pending[start..].reverse();
@@ -434,29 +456,53 @@ fn hold_map_selection_for_test() -> Result<()> {
     Ok(())
 }
 
-fn emit(out: &mut Emitter<'_, impl Write>, src: &[u8], dst: &[u8], entry: &Entry) -> Result<()> {
-    if out.policy.selection.is_some()
-        && !out.policy.selects(
-            &crate::expression::file_from_entry(entry),
-            crate::expression::source_path(src, &entry.path),
-        )?
-    {
-        return Ok(());
+/// After selection the mapping needs neither the rest of the metadata
+/// nor the target of a symlink.
+struct Row {
+    path: Vec<u8>,
+    kind: Kind,
+    size: u64,
+    mtime: i64,
+}
+
+impl Row {
+    fn selected(
+        policy: &crate::expression::Policy,
+        root: &[u8],
+        entry: Entry,
+    ) -> Result<Option<Self>> {
+        if policy.selection.is_some()
+            && !policy.selects(
+                &crate::expression::file_from_entry(&entry),
+                crate::expression::source_path(root, &entry.path),
+            )?
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            path: entry.path,
+            kind: entry.kind,
+            size: entry.size,
+            mtime: entry.mtime,
+        }))
     }
-    let kind = match entry.kind {
-        Kind::Dir => "dir",
-        Kind::File => "file",
-        Kind::Symlink => "symlink",
-        _ => "special",
-    };
-    out.entry(
-        src,
-        dst,
-        Some(kind),
-        (entry.kind == Kind::File).then_some(entry.size),
-        (entry.kind == Kind::File).then_some(entry.mtime),
-        None,
-    )
+
+    fn write(&self, out: &mut Emitter<'_, impl Write>, src: &[u8], dst: &[u8]) -> Result<()> {
+        let kind = match self.kind {
+            Kind::Dir => "dir",
+            Kind::File => "file",
+            Kind::Symlink => "symlink",
+            _ => "special",
+        };
+        out.entry(
+            src,
+            dst,
+            Some(kind),
+            (self.kind == Kind::File).then_some(self.size),
+            (self.kind == Kind::File).then_some(self.mtime),
+            None,
+        )
+    }
 }
 
 fn tagged(value: &str) -> TaggedPath<'_> {
@@ -473,17 +519,6 @@ fn utf8(path: &[u8]) -> Result<&str> {
             String::from_utf8_lossy(path)
         )
     })
-}
-
-fn join_rel(prefix: &[u8], name: &[u8]) -> Vec<u8> {
-    if prefix.is_empty() {
-        return name.to_vec();
-    }
-    let mut joined = Vec::with_capacity(prefix.len() + 1 + name.len());
-    joined.extend_from_slice(prefix);
-    joined.push(b'/');
-    joined.extend_from_slice(name);
-    joined
 }
 
 fn display(path: &[u8]) -> String {
