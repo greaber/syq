@@ -398,6 +398,16 @@ impl Ahead {
     /// One plan for this copy, known only once all the lookups have finished.
     pub fn named_downloads(&self, files: usize) {
         let _ = self.named.set(files);
+        // When the checks have already established HTTP/1.1, the reads
+        // can grow straight onto the ordinary pool. Reuse connections
+        // opening in the background before starting another wave of
+        // handshakes that may finish after the last read.
+        if files > super::multiplex::KEEP_LOOKUP_CONNECTIONS {
+            let mut state = self.state.lock().unwrap();
+            if state.http1 {
+                state.wait_for_pool = true;
+            }
+        }
     }
     pub fn named_files(&self) -> Option<usize> {
         self.named.get().copied()
