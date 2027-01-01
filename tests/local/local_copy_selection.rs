@@ -400,7 +400,7 @@ fn a_checked_small_file_keeps_its_hole_when_a_clone_is_refused() {
         .args(["cp", "--no-progress", "--mapping", &mapping])
         .args(["-C", &t.s("src"), "--into", &t.s("dst")])
         .env("SYQ_TEST_DESTINATION_ZFS", "unsynced")
-        .env("SYQ_TEST_COPY_LOCAL_HOLES", t.path("holes"))
+        .env("SYQ_TEST_SMALL_CLONES", t.path("clones"))
         .run()
         .unwrap();
     assert_output_ok(&out);
@@ -411,7 +411,7 @@ fn a_checked_small_file_keeps_its_hole_when_a_clone_is_refused() {
     let file = fs::File::open(&path).unwrap();
     let mount = syq_rooted::fs_caps::file_system_of(&file).unwrap();
     if mount.facts().kind == "xfs" && file.metadata().unwrap().blocks() == 0 {
-        assert_eq!(fs::read_to_string(t.path("holes")).unwrap(), "0 65536\n");
+        assert_eq!(taken_and_read(&t)[0], 0);
         assert!(fs::metadata(dst).unwrap().blocks() * 512 < 65536);
     }
 }
