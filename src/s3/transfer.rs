@@ -639,19 +639,48 @@ fn explicit_directory(selection: SourceSelection) -> bool {
 /// takes its own copy when admitted, before it moves to another task.
 struct SourceChecks {
     names: std::sync::atomic::AtomicUsize,
+    matching: Option<std::sync::atomic::AtomicUsize>,
     dry_run: bool,
 }
 
 impl SourceChecks {
-    fn new(names: usize, dry_run: bool) -> Self {
+    fn new(names: usize, dry_run: bool, filtered: bool) -> Self {
         Self {
             names: names.into(),
+            // A filter can leave a short plan even for thousands of
+            // checks. Count only named objects that entered the plan.
+            matching: (filtered && names != 0).then(Default::default),
             dry_run,
         }
     }
 
     fn sharing(&self) -> usize {
-        self.names.load(Relaxed)
+        let names = self.names.load(Relaxed);
+        self.matching
+            .as_ref()
+            .map_or(names, |n| names.min(n.load(Relaxed)))
+    }
+
+    /// Keep the first measurements on ordinary connections. On a
+    /// distant service an early switch to shared connections can
+    /// make the next round much slower and end growth too soon.
+    fn for_lookups<'a>(
+        &'a self,
+        requests: &'a super::tuning::Budget,
+        most: usize,
+    ) -> impl FnMut() -> usize + 'a {
+        let full = most.min(requests.capacity());
+        let mut growing = true;
+        move || {
+            let names = self.sharing();
+            if names != 0 && growing {
+                if requests.limit() < full {
+                    return 0;
+                }
+                growing = false;
+            }
+            names
+        }
     }
 
     fn planned(&self, size: u64) {
@@ -659,6 +688,8 @@ impl SourceChecks {
         // establish connections that the reads can reuse.
         if !self.dry_run && size > super::tuning::FIRST_TRIP {
             self.names.store(0, Relaxed);
+        } else if let Some(matching) = &self.matching {
+            matching.fetch_add(1, Relaxed);
         }
     }
 }
@@ -3890,7 +3921,11 @@ impl Engine {
         let mapped = self.args.mapping.input.is_some();
         let several = locations.len() > 1 && self.options.source_version.is_none();
         let download = self.options.route == Route::Download;
-        let checks = SourceChecks::new(self.direct_source_checks(locations), self.args.dry_run);
+        let checks = SourceChecks::new(
+            self.direct_source_checks(locations),
+            self.args.dry_run,
+            matcher.is_some() || self.args.selection.expressions.active(),
+        );
         let named = download && locations.iter().any(|l| !explicit_directory(l.selection));
         let most = if mapped {
             lookup_room()
@@ -3907,21 +3942,10 @@ impl Engine {
         let mut early = start;
         let mut start = None;
         let target: Arc<str> = destination_prefix.into();
-        // Keep the first measurements on ordinary connections. On a
-        // distant service an early switch to shared connections can
-        // make the next round much slower and end growth too soon.
-        let requests = self.source_requests();
-        let full = most.min(requests.capacity());
-        let mut warming = true;
+        let mut sharing = checks.for_lookups(self.source_requests(), most);
         let lookups = selectors.map(|selector| {
             let (engine, base, matcher) = (self.clone(), base.clone(), matcher.clone());
-            let mut direct_names = checks.sharing();
-            if direct_names != 0 && warming {
-                warming = requests.room() < full;
-                if warming {
-                    direct_names = 0;
-                }
-            }
+            let direct_names = sharing();
             let (destination, target) = (destination.cloned(), target.clone());
             let start = early.take();
             async move {
@@ -7162,10 +7186,51 @@ mod tests {
     }
 
     #[test]
+    fn source_checks_keep_the_first_rounds_on_ordinary_connections() {
+        use super::super::tuning::Budget;
+        let checks = SourceChecks::new(8192, false, false);
+        let requests = Budget::new(None, None);
+        let mut sharing = checks.for_lookups(&requests, 256);
+        assert_eq!(sharing(), 0);
+        requests.set_limit(128);
+        assert_eq!(sharing(), 0);
+        requests.set_limit(256);
+        assert_eq!(sharing(), 8192);
+        // A later reduction should not discard an established pool.
+        requests.set_limit(128);
+        assert_eq!(sharing(), 8192);
+        checks.planned(1 << 20);
+        assert_eq!(sharing(), 0);
+    }
+
+    #[test]
+    fn source_checks_can_reach_a_lower_ceiling_and_count_only_matches() {
+        use super::super::tuning::Budget;
+        let checks = SourceChecks::new(8192, false, true);
+        let requests = Budget::new(None, Some(64));
+        let mut sharing = checks.for_lookups(&requests, 256);
+        requests.set_limit(64);
+        assert_eq!(sharing(), 0);
+        for expected in 1..=2561 {
+            checks.planned(4096);
+            assert_eq!(sharing(), expected);
+        }
+        checks.planned(1 << 20);
+        checks.planned(4096);
+        assert_eq!(sharing(), 0);
+        let fixed = Budget::new(Some(96), None);
+        let direct = SourceChecks::new(8192, false, false);
+        assert_eq!(direct.for_lookups(&fixed, 256)(), 8192);
+        let excluded = SourceChecks::new(0, false, true);
+        excluded.planned(4096);
+        assert_eq!(excluded.for_lookups(&fixed, 256)(), 0);
+    }
+
+    #[test]
     fn only_a_planned_large_read_ends_sharing_for_later_checks() {
         let last = super::super::tuning::FIRST_TRIP;
         for dry_run in [false, true] {
-            let checks = SourceChecks::new(8192, dry_run);
+            let checks = SourceChecks::new(8192, dry_run, false);
             checks.planned(last);
             assert_eq!(checks.sharing(), 8192);
             checks.planned(last + 1);

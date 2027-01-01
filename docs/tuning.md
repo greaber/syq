@@ -108,12 +108,17 @@ When downloading small objects, syq can use those connections to
 check the metadata of objects whose files already exist.
 
 When you name more than 2,560 objects on the command line, syq can try
-HTTP/2 while checking their metadata, before it knows their sizes. This
-applies to direct downloads that syq signs locally. Explicit directories
-and names in mappings don't count. When syq adds a named object larger
-than 14,600 bytes to the download plan, it starts new checks over
-HTTP/1.1 so connections are ready for larger reads. Checks already
-scheduled and dry runs can keep sharing.
+HTTP/2 while checking their metadata. This applies to direct downloads
+that syq signs locally. Explicit directories and names in mappings don't
+count. With ignore patterns or selection expressions, syq waits until
+more than 2,560 named objects have entered the download plan.
+
+Syq keeps the first checks on ordinary connections until the request
+limit reaches the most checks it can run at once. This keeps the cost
+of trying a new protocol out of the first speed measurements. When syq
+adds a named object larger than 14,600 bytes to the download plan, it
+starts new checks over HTTP/1.1 so connections are ready for larger reads.
+Checks already scheduled and dry runs can keep sharing.
 
 If a connection offering HTTP/2 for those checks or the reads that
 follow fails to open, syq can use a spare stream or an ordinary HTTPS
