@@ -25,13 +25,6 @@ use tokio::sync::watch;
 /// that waiting shows the request limit there is demand for more.
 const OBJECTS_PER_REQUEST: usize = 2;
 
-/// A download has up to so many objects in progress while it could send more
-/// requests. An object that has arrived keeps its place until it is written,
-/// which can take far longer than its request, as on a network filesystem. Few
-/// requests are in flight then, so that nothing raises their limit, wherever it
-/// was. If it alone decided, the destination could run out of files to write.
-pub(super) const DOWNLOADS: usize = 256;
-
 pub(super) struct Concurrency {
     /// The most objects in progress: what the batch's memory and
     /// descriptors allow, or a count the user fixed. `requests` can say
@@ -42,9 +35,6 @@ pub(super) struct Concurrency {
     /// upload buffers can hold while they wait: one prepared without room
     /// is read twice.
     pub ready: usize,
-    /// The most objects in progress while more requests could be sent, if their
-    /// limit would allow fewer objects.
-    pub idle: usize,
     /// The request limit the objects in progress follow. `None` keeps
     /// `objects` in progress.
     pub requests: Option<Arc<super::tuning::Budget>>,
@@ -56,12 +46,12 @@ impl Concurrency {
         match &self.requests {
             Some(requests) => {
                 let limit = requests.room();
-                let idle = if requests.is_idle() { self.idle } else { 0 };
-                limit
+                let objects = limit
                     .saturating_mul(OBJECTS_PER_REQUEST)
-                    .max(idle)
                     .min(self.ready)
-                    .max(limit)
+                    .max(limit);
+                requests
+                    .beside_arrived(objects)
                     .min(requests.objects().unwrap_or(self.objects))
             }
             None => self.objects,

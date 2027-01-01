@@ -4,7 +4,7 @@ use super::{
     *,
 };
 use crate::s3::{
-    admission::{Concurrency, DOWNLOADS},
+    admission::Concurrency,
     tuning::{self, FIRST_TRIP},
     writer,
 };
@@ -470,7 +470,6 @@ impl Engine {
             return Ok(Concurrency {
                 objects: 1,
                 ready: usize::MAX,
-                idle: 0,
                 requests: None,
             });
         }
@@ -656,6 +655,16 @@ impl Engine {
             self.configure_source(initial, capacity, gradual);
         }
         self.tuning.ahead().wait_for_pool(wait_for_pool);
+        if *route == Route::Download
+            && copying
+            && !self.args.dry_run
+            && self.request_limits() == (None, None)
+        {
+            // Each can need as many open files as any other small object.
+            let room = tuning::small_object_capacity_reserving(1, reserve).unwrap_or(0);
+            let most = room.min(tuning::WITH_ARRIVED);
+            self.tuning.requests.count_arrived(most);
+        }
         self.divide(&mix, objects);
         // Bound preparation by the usual pool. The smaller memory budget
         // above limits active objects separately, including preparation.
@@ -669,10 +678,6 @@ impl Engine {
         let concurrency = Concurrency {
             objects,
             ready,
-            idle: match route {
-                Route::Download if copying => DOWNLOADS,
-                _ => 0,
-            },
             requests: fixed_workers
                 .is_none()
                 .then(|| self.tuning.requests.clone()),

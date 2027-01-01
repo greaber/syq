@@ -5319,6 +5319,7 @@ impl Engine {
                     .0
                 }
             };
+            let _arrived = self.tuning.requests.arrived();
             if digests
                 .first()
                 .is_some_and(|expected| expected.value != hash)

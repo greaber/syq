@@ -39,16 +39,34 @@ fn resource_ceilings_bound_initial_and_adaptive_s3_concurrency() {
 }
 
 #[test]
-fn only_downloads_go_on_while_more_requests_could_be_sent() {
-    let idle = |route, more: &[&str]| {
-        let mut engine = planning_engine(more);
+fn arrived_files_make_room_only_in_downloads_and_within_the_open_files() {
+    const MIB: u64 = 1 << 20;
+    let most = |route, extra: &[&str]| {
+        let mut engine = planning_engine(extra);
         engine.options.route = route;
-        let workers = engine.object_workers(std::iter::repeat_n(1024, 1024));
-        workers.unwrap().idle
+        // Mostly small files, a larger one and one in parts.
+        let sizes = std::iter::repeat_n(1024, 1000).chain([2 * MIB, 64 * MIB]);
+        engine.object_workers(sizes).unwrap();
+        engine.tuning.requests.most_with_arrived()
     };
-    assert_eq!(idle(Route::Download, &[]), DOWNLOADS);
-    // More files to upload would only take memory while they wait.
-    assert_eq!(idle(Route::Upload, &[]), 0);
+    crate::raise_nofile();
+    assert_eq!(most(Route::Download, &[]), tuning::WITH_ARRIVED);
+    assert_eq!(most(Route::Upload, &[]), 0);
+    assert_eq!(most(Route::Download, &["--dry-run"]), 0);
+    // A count that the user chose keeps its meaning.
+    for option in ["--performance-tuning", "--resource-limits"] {
+        assert_eq!(most(Route::Download, &[option, "s3-requests=64"]), 0);
+    }
+
+    let mut limits = crate::fsops::nofile_limits().unwrap();
+    for allowed in [208, 112, 64] {
+        limits.rlim_cur = allowed;
+        crate::fsops::set_nofile_limits(&limits).unwrap();
+        let open = crate::fsops::current_open_descriptor_count(allowed).unwrap();
+        let room = (allowed as usize).saturating_sub(open + 64) / 4;
+        let most = most(Route::Download, &[]);
+        assert!(most <= room, "{most} of {room} with {allowed}");
+    }
 }
 
 #[test]

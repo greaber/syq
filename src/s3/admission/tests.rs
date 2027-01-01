@@ -30,7 +30,6 @@ fn objects_in_progress_are_twice_the_request_limit_within_their_ceiling() {
     let following = |objects| Concurrency {
         objects,
         ready: usize::MAX,
-        idle: 0,
         requests: Some(requests.clone()),
     };
     assert_eq!(following(4096).limit(), 64);
@@ -40,7 +39,6 @@ fn objects_in_progress_are_twice_the_request_limit_within_their_ceiling() {
     let fixed = Concurrency {
         objects: 7,
         ready: usize::MAX,
-        idle: 0,
         requests: None,
     };
     assert_eq!(fixed.limit(), 7);
@@ -60,7 +58,6 @@ async fn admission_follows_the_request_limit_as_it_grows_and_shrinks() {
                 Concurrency {
                     objects: 300,
                     ready: usize::MAX,
-                    idle: 0,
                     requests: Some(requests),
                 },
                 |n: usize| {
@@ -123,7 +120,6 @@ async fn every_job_runs_once_while_the_limit_moves() {
         Concurrency {
             objects: 256,
             ready: usize::MAX,
-            idle: 0,
             requests: Some(requests.clone()),
         },
         |n: usize| {
@@ -152,7 +148,6 @@ async fn a_fixed_count_keeps_that_many_objects_in_progress() {
         Concurrency {
             objects: 7,
             ready: usize::MAX,
-            idle: 0,
             requests: None,
         },
         |_: usize| {
@@ -179,7 +174,6 @@ async fn a_failure_stops_admission_and_drains_started_jobs() {
         Concurrency {
             objects: 2,
             ready: usize::MAX,
-            idle: 0,
             requests: None,
         },
         |n: usize| {
@@ -216,7 +210,6 @@ async fn objects_that_need_no_request_do_not_wait_for_the_request_limit() {
         Concurrency {
             objects: 4096,
             ready: usize::MAX,
-            idle: 0,
             requests: Some(requests.clone()),
         },
         |n: usize| {
@@ -239,87 +232,107 @@ async fn objects_that_need_no_request_do_not_wait_for_the_request_limit() {
     assert!(started.elapsed() <= Duration::from_millis(350));
 }
 
-/// Run `jobs` that each send a request that takes `request` and are written for
-/// `write`. Return the most in progress, and how long all took.
-async fn download(jobs: usize, workers: Concurrency, request: u64, write: u64) -> (usize, u128) {
-    let requests = workers.requests.clone().unwrap();
+/// Four requests at a time, and up to `most` objects in progress with those that
+/// have arrived.
+fn four_requests(most: usize) -> Arc<Budget> {
+    let requests = Arc::new(Budget::new(Some(4), None));
+    requests.count_arrived(most);
+    requests
+}
+
+/// Download 1,000 files with a request of 1 ms each, and write them for a second.
+/// `small` ones need no more once they have arrived. Return the most in progress,
+/// and the milliseconds that all took.
+async fn download(requests: Arc<Budget>, small: bool) -> (usize, u128) {
     let (progress, started) = (Progress::default(), tokio::time::Instant::now());
+    let workers = Concurrency {
+        objects: 4096,
+        ready: usize::MAX,
+        requests: Some(requests.clone()),
+    };
     let work = |_: usize| {
         let (requests, progress) = (requests.clone(), progress.clone());
         async move {
             progress.start();
             let permit = requests.acquire().await;
-            tokio::time::sleep(Duration::from_millis(request)).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
             drop(permit);
-            tokio::time::sleep(Duration::from_millis(write)).await;
+            let _arrived = small.then(|| requests.arrived());
+            tokio::time::sleep(Duration::from_secs(1)).await;
             progress.finish();
             Ok(())
         }
     };
-    parallel((0..jobs).collect(), workers, work).await.unwrap();
+    parallel((0..1000).collect(), workers, work).await.unwrap();
     (progress.peak(), started.elapsed().as_millis())
-}
-
-/// A download of up to `objects` at once with `requests` in flight.
-fn downloads(objects: usize, requests: usize) -> Concurrency {
-    Concurrency {
-        objects,
-        ready: usize::MAX,
-        idle: DOWNLOADS,
-        requests: Some(Arc::new(Budget::new(Some(requests), None))),
-    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_slow_destination_has_files_to_write_however_few_requests_there_are() {
-    // Four requests at a time bring far more files than get written, which is
-    // why their limit could come down to that. With twice as many files, the
-    // destination would take 125 rounds.
-    let (most, took) = download(1000, downloads(4096, 4), 1, 1000).await;
-    assert_eq!(most, DOWNLOADS);
-    assert!((4000..6000).contains(&took), "{took} ms");
-    // There may be fewer than that.
-    assert_eq!(download(1000, downloads(40, 4), 1, 1000).await.0, 40);
+    // The requests take a quarter of a second in all. So files are there to be
+    // written as soon as others have begun to be, and take four rounds.
+    let (most, took) = download(four_requests(256), true).await;
+    assert_eq!(most, 256);
+    assert!((4000..4300).contains(&took), "{took} ms");
+    // Where fewer files may be open, there are fewer.
+    assert_eq!(download(four_requests(40), true).await.0, 40);
 }
 
 #[tokio::test(start_paused = true)]
-async fn no_more_files_begin_while_requests_take_all_slots() {
-    let (most, took) = download(1000, downloads(4096, 4), 10, 1).await;
-    assert_eq!(most, 8);
-    assert!((2500..2600).contains(&took), "{took} ms");
+async fn files_count_towards_the_request_limit_until_they_have_arrived() {
+    // Larger files never do before they are written, and others only count if
+    // they are to.
+    assert_eq!(download(four_requests(256), false).await.0, 8);
+    let requests = four_requests(0);
+    assert!(requests.arrived().is_none());
+    assert_eq!(download(requests, true).await.0, 8);
 }
 
 #[tokio::test(start_paused = true)]
-async fn files_that_need_no_request_say_nothing_about_requests() {
-    let workers = downloads(4096, 4);
-    let progress = Progress::default();
-    let work = |_: usize| {
-        let progress = progress.clone();
-        async move {
-            progress.start();
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            progress.finish();
-            Ok(())
+async fn no_more_files_begin_while_the_service_refuses_requests() {
+    let requests = Arc::new(Budget::new(None, None));
+    requests.configure(4, 4096, false);
+    requests.count_arrived(256);
+    let (begun, arrived) = (Arc::new(AtomicUsize::new(0)), Progress::default());
+    let workers = Concurrency {
+        objects: 4096,
+        ready: usize::MAX,
+        requests: Some(requests.clone()),
+    };
+    let work = {
+        let (requests, begun, arrived) = (requests.clone(), begun.clone(), arrived.clone());
+        move |n: usize| {
+            let (requests, arrived) = (requests.clone(), arrived.clone());
+            begun.fetch_add(1, SeqCst);
+            async move {
+                let permit = requests.acquire().await;
+                if n >= 50 {
+                    let (refused, wait) = (Some(503), Duration::from_secs(600));
+                    permit
+                        .run(async { crate::s3::tuning::attempted(refused, wait) })
+                        .await;
+                    permit.back_off(Duration::ZERO).await;
+                }
+                drop(permit);
+                let _arrived = requests.arrived();
+                arrived.start();
+                // Some are written during the pause.
+                tokio::time::sleep(Duration::from_secs(10 * n as u64)).await;
+                arrived.finish();
+                Ok(())
+            }
         }
     };
-    parallel((0..100).collect(), workers, work).await.unwrap();
-    assert_eq!(progress.peak(), 8);
-}
-
-#[tokio::test]
-async fn a_request_that_is_given_up_no_longer_waits() {
-    let requests = Arc::new(Budget::new(Some(1), None));
-    assert!(!requests.is_idle(), "none has ended");
-    drop(requests.acquire().await);
-    assert!(requests.is_idle());
-    let held = requests.acquire().await;
-    assert!(!requests.is_idle(), "no slot is free");
-    let mut next = Box::pin(requests.acquire());
-    assert!(futures_util::poll!(next.as_mut()).is_pending());
-    drop(held);
-    assert!(!requests.is_idle(), "another one waits");
-    drop(next);
-    assert!(requests.is_idle());
+    let run = tokio::spawn(parallel((0..1000).collect(), workers, work));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(arrived.active.load(SeqCst) >= 49);
+    let to_arrive = || begun.load(SeqCst) - 50;
+    for _ in 0..10 {
+        let most = 2 * requests.room();
+        assert!(to_arrive() <= most, "{} of {most}", to_arrive());
+        tokio::time::sleep(Duration::from_secs(50)).await;
+    }
+    run.abort();
 }
 
 #[tokio::test(start_paused = true)]
@@ -339,7 +352,6 @@ async fn streamed_jobs_run_as_they_arrive_within_the_limit() {
     let fixed = Concurrency {
         objects: 3,
         ready: usize::MAX,
-        idle: 0,
         requests: None,
     };
     parallel_stream(receiver, vec![1000, 1001], fixed, |_| {
@@ -365,7 +377,6 @@ async fn a_stream_can_lower_its_limit_while_admitting_queued_jobs() {
     let workers = Concurrency {
         objects: 8,
         ready: usize::MAX,
-        idle: 0,
         requests: Some(requests.clone()),
     };
     let (sender, receiver) = tokio::sync::mpsc::channel(8);
@@ -406,7 +417,6 @@ async fn streamed_jobs_stop_arriving_after_an_error() {
     let fixed = Concurrency {
         objects: 2,
         ready: usize::MAX,
-        idle: 0,
         requests: None,
     };
     let result = parallel_stream(receiver, Vec::new(), fixed, |job: usize| {

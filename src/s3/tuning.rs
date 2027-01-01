@@ -179,6 +179,10 @@ pub(super) fn small_object_requests(far: bool) -> (usize, bool) {
     }
 }
 
+/// The most files in progress where some of them have arrived and are being
+/// written ([`Budget::arrived`]).
+pub(super) const WITH_ARRIVED: usize = 256;
+
 /// The parts one object has in flight at most when a batch has others to
 /// fill the request limit, and the requests a batch in parts starts with.
 pub(super) const OBJECT_PARTS: usize = 64;
@@ -930,10 +934,6 @@ struct State {
     progress: Instant,
     /// When the task that runs `Budget::keep_time` looks again, if one does.
     alarm: Option<Instant>,
-    /// Whether a request of the batch has ended, and how many new ones wait for
-    /// a slot.
-    begun: bool,
-    waiting: usize,
     /// Refused requests that will be sent again.
     refused: usize,
     /// Those of them that may go in the next free slot, in order: the ones
@@ -1289,6 +1289,10 @@ pub(super) struct Budget {
     room: watch::Sender<usize>,
     /// The most objects in progress since `fit`, or 0 before.
     objects: AtomicUsize,
+    /// How many files that arrived are being written, and the most objects in
+    /// progress together with them. None counts if that is 0.
+    arrived: AtomicUsize,
+    with_arrived: AtomicUsize,
     /// Wakes `keep_time` when a pause ends before it means to look.
     earlier: Arc<Notify>,
     /// How often a request is sent again at most.
@@ -1299,6 +1303,14 @@ pub(super) struct Budget {
     shared: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
     /// The copy whose long requests to follow, if they may go again.
     job: std::sync::OnceLock<overdue::Job>,
+}
+
+/// A file that has arrived and is being written.
+pub(super) struct Arrived(Arc<Budget>);
+impl Drop for Arrived {
+    fn drop(&mut self) {
+        self.0.arrived.fetch_sub(1, Relaxed);
+    }
 }
 
 /// One request, across its retries.
@@ -1505,14 +1517,6 @@ impl Drop for Permit {
     }
 }
 
-/// A new request that waits for a slot, until it has one or is given up.
-struct Waits<'a>(&'a Budget);
-impl Drop for Waits<'_> {
-    fn drop(&mut self) {
-        self.0.state.lock().unwrap().waiting -= 1;
-    }
-}
-
 /// Leaves the line if the wait is given up.
 struct InLine<'a>(&'a Arc<Turn>);
 impl Drop for InLine<'_> {
@@ -1625,8 +1629,6 @@ impl Budget {
                 persistent: super::DEFAULT_RETRIES >= ENOUGH_RETRIES,
                 progress: now,
                 alarm: None,
-                begun: false,
-                waiting: 0,
                 refused: 0,
                 room: limit,
                 due: VecDeque::new(),
@@ -1638,6 +1640,8 @@ impl Budget {
             changed: Notify::new(),
             room: watch::Sender::new(limit),
             objects: AtomicUsize::new(0),
+            arrived: AtomicUsize::new(0),
+            with_arrived: AtomicUsize::new(0),
             earlier: Default::default(),
             retries: super::DEFAULT_RETRIES,
             shared: std::sync::OnceLock::new(),
@@ -1725,8 +1729,8 @@ impl Budget {
     }
     fn start(&self, initial: usize, ceiling: usize, with: impl FnOnce(&mut Control)) {
         self.objects.store(0, Relaxed);
+        self.with_arrived.store(0, Relaxed);
         let mut state = self.state.lock().unwrap();
-        state.begun = false;
         let Some(control) = &mut state.control else {
             return;
         };
@@ -1774,6 +1778,36 @@ impl Budget {
     /// The most objects in progress, if that has changed since the batch began.
     pub fn objects(&self) -> Option<usize> {
         Some(self.objects.load(Relaxed)).filter(|objects| *objects > 0)
+    }
+    /// Let files that have arrived make room for others, until `most` objects are
+    /// in progress.
+    pub fn count_arrived(&self, most: usize) {
+        self.with_arrived.store(most, Relaxed);
+    }
+    #[cfg(test)]
+    pub fn most_with_arrived(&self) -> usize {
+        self.with_arrived.load(Relaxed)
+    }
+    /// A file has arrived whole, and is being written until this is dropped. It
+    /// needs no more requests, so that their limit says nothing about it. Writing
+    /// can take far longer than a request, as on a network filesystem. Then most
+    /// files in progress are being written, and few requests are in flight, which
+    /// gives their limit no reason to grow. If such files counted towards it, the
+    /// destination could run out of files to write.
+    pub fn arrived(self: &Arc<Self>) -> Option<Arrived> {
+        if self.with_arrived.load(Relaxed) == 0 {
+            return None;
+        }
+        self.arrived.fetch_add(1, Relaxed);
+        let arrived = Arrived(self.clone());
+        // Admission looks again.
+        self.room.send_modify(|_| {});
+        Some(arrived)
+    }
+    /// The most objects in progress if `objects` may be that have yet to arrive.
+    pub fn beside_arrived(&self, objects: usize) -> usize {
+        let all = objects.saturating_add(self.arrived.load(Relaxed));
+        all.min(self.with_arrived.load(Relaxed)).max(objects)
     }
     /// Start with as many requests as lookups of single objects do on an
     /// endpoint that is `far` away or not. A lookup holds a connection and no
@@ -1827,13 +1861,6 @@ impl Budget {
     pub fn room(&self) -> usize {
         *self.room.borrow()
     }
-    /// Whether requests have ended, and another could be sent at once, so that
-    /// it is not the limit that holds the copy back.
-    pub fn is_idle(&self) -> bool {
-        let state = self.state.lock().unwrap();
-        let waiting = state.waiting + state.refused;
-        state.begun && waiting == 0 && state.active < state.limit
-    }
     /// Move the limit as a measurement would.
     #[cfg(test)]
     pub fn set_limit(&self, after: usize) {
@@ -1872,9 +1899,7 @@ impl Budget {
                     self.pass_on(&state, now);
                     break permit;
                 }
-                state.waiting += 1;
             }
-            let _waits = Waits(self);
             ready.await;
         };
         permit.turn.enter_shared().await;
@@ -1995,7 +2020,6 @@ impl Budget {
         let mut state = self.state.lock().unwrap();
         let mut place = permit.turn.place.lock().unwrap();
         let (now, before) = (Instant::now(), state.limit);
-        state.begun = true;
         place.shared = None;
         if place.status == Status::Sent {
             state.advance(now);
