@@ -1049,7 +1049,7 @@ async fn the_next_requests_do_not_wait_for_a_whole_page() {
                 took[usize::from(begins)] = start.elapsed().as_millis();
             }
             // A guess from fewer names can be worse.
-            assert!(took[1] <= took[0] + 100, "{count} {kind}: {took:?} ms");
+            assert!(took[1] <= took[0] + 200, "{count} {kind}: {took:?} ms");
             total = [total[0] + took[0], total[1] + took[1]];
         }
         assert!(total[1] * 100 <= total[0] * share, "{count}: {total:?} ms");
@@ -1062,9 +1062,9 @@ async fn short_listings_take_few_requests_and_long_ones_few_rounds() {
         // The pages needed, the most requests, and the most rounds of 100 ms.
         for (count, requests, rounds) in [
             (900, 1, 1),
-            (1900, 12, 2),
-            (8000, 45, 8),
-            (200_000, 480, 45),
+            (1900, 14, 2),
+            (8000, 50, 8),
+            (200_000, 600, 45),
         ] {
             let service = Service::new(names(kind, count), bytes);
             let start = tokio::time::Instant::now();

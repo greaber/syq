@@ -1837,6 +1837,13 @@ impl Listing {
 
 /// The most requests one listing sends at a time.
 pub(super) const LISTING_REQUESTS: usize = 32;
+/// The same if it is in ranges, and there can be enough open files. Small prefixes do not
+/// need so many. With more than this, the processor core that takes the names in is the
+/// limit.
+pub(super) fn range_requests() -> usize {
+    let room = super::tuning::small_object_capacity(0).unwrap_or(0);
+    (2 * LISTING_REQUESTS).min(room.max(LISTING_REQUESTS))
+}
 
 /// List every object under a literal prefix with the bounded parallel engine.
 /// `endpoint` is the custom endpoint the client uses, if any: it decides
@@ -2343,6 +2350,7 @@ pub(super) async fn list_limited(
         Some(Exclusion::Subtree(boundary)) => Some(boundary.len()),
         _ => None,
     };
+    let most_ranges = concurrency.min(range_requests());
     let concurrency = concurrency.min(LISTING_REQUESTS);
     let width = if beside {
         concurrency.div_ceil(2)
@@ -2453,7 +2461,11 @@ pub(super) async fn list_limited(
         let outcome = engine::enumerate_prefix(
             &store,
             prefix,
-            if fallback { 1 } else { concurrency },
+            match fallback {
+                true => 1,
+                false if store.order.is_some() && matcher.is_none() => most_ranges,
+                false => concurrency,
+            },
             prune.as_ref(),
             |entry| {
                 if !std::mem::replace(&mut begun, true) {

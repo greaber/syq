@@ -343,6 +343,11 @@ impl<W: Write> Finder<'_, W> {
         loop {
             let state = State::new(self, prefix.clone(), display.clone());
             let paced = state.paced(&prefix, ordered);
+            let in_ranges = !self.fixed && self.ignore.is_none() && paced.order().is_some();
+            let requests = match in_ranges {
+                true => client::range_requests(),
+                false => concurrency,
+            };
             let result = match &pattern {
                 Some(pattern) => {
                     state
@@ -370,7 +375,7 @@ impl<W: Write> Finder<'_, W> {
                             let pruned = engine::enumerate_prefix(
                                 &paced,
                                 &prefix,
-                                concurrency,
+                                requests,
                                 prune.as_ref(),
                                 |entry| {
                                     state.key(entry, true);

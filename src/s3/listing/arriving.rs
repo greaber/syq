@@ -583,7 +583,9 @@ impl Intercept for Reader {
         if response.status().as_u16() == 200 && !response.headers().contains_key("content-encoding")
         {
             let length = response.headers().get("content-length");
-            let length = length.and_then(|length| length.parse().ok()).unwrap_or(0);
+            // Only what is used of it takes memory.
+            let length = length.and_then(|length| length.parse().ok());
+            let length = length.unwrap_or(LARGE);
             let body = std::mem::replace(response.body_mut(), SdkBody::taken());
             *response.body_mut() = SdkBody::from_body_1_x(Arriving {
                 body,
