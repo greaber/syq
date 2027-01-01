@@ -155,6 +155,8 @@ pub(super) struct Pressure {
     refused: bool,
     accepted: Option<Instant>,
     refusals: usize,
+    /// When the last one was refused.
+    last: Instant,
     /// Since when no refusal has arrived for what is in flight, and the
     /// longest that one took to arrive lately.
     quiet: Instant,
@@ -213,6 +215,7 @@ impl Pressure {
             refused: false,
             accepted: None,
             refusals: 0,
+            last: now,
             quiet: now,
             slowest: Duration::ZERO,
         }
@@ -222,6 +225,10 @@ impl Pressure {
     }
     pub fn goal(&self) -> usize {
         self.goal
+    }
+    /// Whether the service has refused nothing for longer than it takes to refuse a request.
+    pub fn is_calm(&self, now: Instant) -> bool {
+        now >= self.last + QUIET.max(self.slowest * 5 / 4)
     }
     /// Have at most `goal` requests in flight from now on, if that is fewer than
     /// were allowed before.
@@ -365,7 +372,7 @@ impl Pressure {
         now: Instant,
     ) -> Change {
         if refused {
-            self.quiet = now;
+            (self.quiet, self.last) = (now, now);
             self.refusals += 1;
             self.slowest = took.min(DOWN).max(self.slowest / 2);
             // More are in flight than there are slots only once some went for

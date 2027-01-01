@@ -24,7 +24,7 @@
 //! second try if the service has everything and does not answer. Some services
 //! take ten seconds for one part in a thousand, and a tenth of a second for the
 //! others.
-use super::{super::stall, Budget, ControlSamples, InLine, Permit, Status};
+use super::{super::stall, Budget, ControlSamples, InLine, Permit, Pressure, Status};
 use aws_sdk_s3::{error::SdkError, primitives::ByteStream};
 use aws_smithy_runtime_api::box_error::BoxError;
 use aws_smithy_types::body::SdkBody;
@@ -409,13 +409,16 @@ impl Overdue {
     }
     /// Have requests go again that hold the copy up, which has `left` bytes to
     /// move, all those of the requests in flight included. `slots` are those in
-    /// use and all.
+    /// use and all. While the service refuses requests, how many it takes sets the pace. Under
+    /// such `pressure`, only the last uploads may have second tries, once it is calm: nothing
+    /// that it refused still waits, and it has refused nothing for a while.
     fn look(
         &mut self,
         at: Instant,
         (round, connect): (f64, f64),
         left: u64,
         (active, limit): (usize, usize),
+        pressure: Option<bool>,
     ) {
         let began = *self.began.get_or_insert(at);
         let now = at.saturating_duration_since(began).as_secs_f64();
@@ -485,8 +488,11 @@ impl Overdue {
         if last {
             let room = self.rate - lately.unwrap_or(self.rate);
             let path = room.max(1.0) / (second_tries + 1) as f64;
-            let slot = second_tries < SECOND_TRIES && active < limit;
+            let slot = second_tries < SECOND_TRIES && active < limit && pressure != Some(false);
             self.try_twice(at, pace, path, slot && room > ROOM * self.rate);
+        }
+        if pressure.is_some() {
+            return;
         }
         let mut overdue: Vec<_> = self
             .moving
@@ -656,12 +662,11 @@ impl Budget {
         let now = Instant::now();
         state.overdue.moving.iter().for_each(|m| m.note_wait(now));
         let round = job.round();
-        // While the service refuses requests, how many it takes sets the pace.
-        if state.pressure.is_none() {
-            let (left, slots) = ((job.left)().0, (state.active, state.limit));
-            let rounds = (round.as_secs_f64(), job.round_to_connect().as_secs_f64());
-            state.overdue.look(now, rounds, left, slots);
-        }
+        let (left, slots) = ((job.left)().0, (state.active, state.limit));
+        let rounds = (round.as_secs_f64(), job.round_to_connect().as_secs_f64());
+        let calm = |pressure: &Pressure| state.refused == 0 && pressure.is_calm(now);
+        let pressure = state.pressure.as_ref().map(calm);
+        state.overdue.look(now, rounds, left, slots, pressure);
         Some(round.clamp(OFTEN, SELDOM))
     }
     async fn watch(budget: Weak<Self>) {

@@ -26,6 +26,8 @@ enum Try {
     /// The service refuses it so many seconds after all of it, for good or with a 500.
     Refused(u64),
     Fails(u64),
+    /// It is refused at once, as there are too many.
+    Busy,
 }
 
 /// A service with one upload. Each part that comes to it whole replaces the one before,
@@ -96,6 +98,7 @@ impl Store {
             Try::Refused(seconds) => {
                 Some((seconds, 403, "<Error><Code>AccessDenied</Code></Error>"))
             }
+            Try::Busy => Some((0, 503, "<Error><Code>SlowDown</Code></Error>")),
             Try::Fails(seconds) => {
                 Some((seconds, 500, "<Error><Code>InternalError</Code></Error>"))
             }
@@ -103,6 +106,8 @@ impl Store {
         };
         if let Some((seconds, status, body)) = refusal {
             tokio::time::sleep(Duration::from_secs(seconds)).await;
+            // As the interceptor of a real client does.
+            tuning::attempted(Some(status), Duration::ZERO);
             return reply(status, body);
         }
         let etag = |attempt| match self.encrypts {
@@ -606,4 +611,44 @@ async fn opening_a_connection_shows_when_a_part_is_late() {
             .unwrap();
         assert_eq!(store.seen.tries(LATE), tries, "{round:?}");
     }
+}
+
+/// Once the requests that it refused have gone through, a service has nothing against one more.
+#[tokio::test(start_paused = true)]
+async fn refusals_that_are_over_leave_the_last_parts_their_second_tries() {
+    let some_refused = |part, attempt| match (part, attempt) {
+        (4 | 9, 1) => Try::Busy,
+        _ => silent(part, attempt),
+    };
+    let (store, session) = upload(some_refused, 1);
+    let data = data();
+    finishes(copy(&session, "object", input(&data), true, None))
+        .await
+        .unwrap();
+    assert!(store.seen.object.lock().unwrap().as_ref() == Some(&data));
+    assert_eq!(store.seen.tries(LATE), 2);
+}
+
+/// It would only add to what the service refuses already.
+#[tokio::test(start_paused = true)]
+async fn a_service_that_still_refuses_requests_gets_no_second_tries() {
+    let refuses = |part, attempt| match (part, attempt) {
+        (PARTS, ..6) => Try::Busy,
+        _ => silent(part, attempt),
+    };
+    let (store, session) = upload(refuses, 1);
+    let data = data();
+    let copied = copy(&session, "object", input(&data), true, None);
+    let looks = async {
+        let tries = |part| store.seen.tries.lock().unwrap().get(&part).copied();
+        while tries(PARTS) != Some(6) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert!(tries(LATE) < Some(2), "{:?}", tries(PARTS));
+        }
+    };
+    let both = async { tokio::join!(copied, looks).0 };
+    let copied = tokio::time::timeout(Duration::from_secs(300), both).await;
+    copied.expect("it waits forever").unwrap();
+    assert!(store.seen.object.lock().unwrap().as_ref() == Some(&data));
+    assert_eq!(store.seen.tries(LATE), 2);
 }
