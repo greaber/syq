@@ -210,6 +210,60 @@ async fn many_files_at_once_all_get_their_names() {
     assert!(copy.is_done());
 }
 
+/// A file that has arrived makes room for another one (`Budget::arrived`), also
+/// while it waits for others to go together with, or for room. One that was kept
+/// from a comparison does not, as it holds space that others need for that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_that_wait_have_arrived_unless_they_were_compared() {
+    let copy = Copy::new(&[]);
+    let (engine, root) = (&copy.engine, &copy.root);
+    engine.tuning.requests.count_arrived(256);
+    let arrived = || engine.tuning.requests.beside_arrived(0);
+    let crowd = copy.crowd().await;
+    let download = |name: String, body: SingleBody, size: u64| async move {
+        let object = Object {
+            key: name.clone(),
+            size,
+            etag: "\"object\"".into(),
+            version: None,
+            metadata: None,
+            checksums: Default::default(),
+            mtime: 1,
+        };
+        let path = RelativePath::new(format!("many/{name}").as_bytes()).unwrap();
+        let metadata = object.metadata_or_plain();
+        let validation = (&metadata, None, Default::default());
+        let put = engine.download_single(&object, root, &path, validation, (None, None), body);
+        put.await.unwrap()
+    };
+    let mut downloads = Vec::new();
+    for index in 0..8 {
+        let (body, size) = if index < 5 {
+            (SingleBody::Request(None, None), 0)
+        } else {
+            let space = engine.comparison_space(1, true).unwrap();
+            let bytes = vec![b'x'];
+            let body = ComparedBody {
+                bytes,
+                _space: space,
+            };
+            let slot = engine.tuning.requests.acquire().await;
+            (SingleBody::Compared(body, slot), 1)
+        };
+        let mut download = Box::pin(download(index.to_string(), body, size));
+        assert!(futures_util::poll!(&mut download).is_pending());
+        downloads.push(download);
+        assert_eq!((copy.waiting(), arrived()), (index + 1, 5.min(index + 1)));
+    }
+    drop(crowd);
+    let sizes = futures_util::future::join_all(downloads).await;
+    assert_eq!(sizes.into_iter().flatten().sum::<u64>(), 3);
+    assert_eq!(arrived(), 0);
+    let put = fs::read_dir(copy.tree.path().join("many")).unwrap();
+    assert_eq!(put.count(), 8);
+    assert!(copy.is_done());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn downloads_that_end_early_let_the_others_go_on() {
     let copy = Copy::new(&[]);
