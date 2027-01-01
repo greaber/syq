@@ -53,6 +53,8 @@ const UNKNOWN: Duration = Duration::from_millis(100);
 /// Entries in directories that are not the same that are looked up before the plan
 /// begins: as many as the planner would begin with.
 const LOOKED_UP: usize = crate::scan::BATCH;
+/// The same if most directories are the same. Then this is probably all.
+const LOOKED_UP_AT_MOST: usize = 4 * crate::scan::BATCH;
 
 /// What a copy does with an entry of its source.
 pub(super) enum Takes {
@@ -356,6 +358,10 @@ impl Told {
             self.take(dst)?;
         }
         let (mut directories, mut others, mut bytes) = (Vec::new(), Vec::new(), 0);
+        let most = match self.mostly_differs() {
+            true => LOOKED_UP,
+            false => LOOKED_UP_AT_MOST,
+        };
         'parts: for part in 0..self.parts {
             let PeekedPart::Shown(shown, _) = src.peek_scan_part(part, Instant::now()) else {
                 break;
@@ -375,8 +381,7 @@ impl Told {
                 }
                 bytes += path.len();
                 list.push(path);
-                if directories.len() + others.len() >= LOOKED_UP || bytes > SOURCE_BATCH_PATH_BYTES
-                {
+                if directories.len() + others.len() >= most || bytes > SOURCE_BATCH_PATH_BYTES {
                     break 'parts;
                 }
             }
@@ -816,6 +821,31 @@ mod tests {
         // One that the copy doesn't take for its size isn't there.
         let found = compared.entry(b"to/a/one", &entry("", Kind::File), || false, Some(4));
         assert!(found.unwrap().is_none());
+    }
+
+    /// Where most has changed, no more is looked up than the planner would begin with.
+    #[test]
+    fn more_is_looked_up_if_most_directories_are_the_same() {
+        for (same, most) in [(1, LOOKED_UP_AT_MOST), (0, LOOKED_UP)] {
+            let mut src = Peer::default();
+            src.scan.push(entry("", Kind::Dir));
+            let names = (0..LOOKED_UP_AT_MOST + 10).map(|index| format!("{index:06}"));
+            src.scan.extend(names.map(|name| entry(&name, Kind::File)));
+            let mut told = Told {
+                groups: (same, 2),
+                parts: src.scan.chunks(4).count(),
+                ..Default::default()
+            };
+            told.same.insert("elsewhere".into(), false);
+            let mut dst = Peer {
+                next: [Response::BatchPlanDeferred].into(),
+                ..Default::default()
+            };
+            let takes = |_: &Entry| Takes::It;
+            told.settle(&mut src, &mut dst, (b"to", &takes), false)
+                .unwrap();
+            assert_eq!(looked_up(&dst).len(), most);
+        }
     }
 
     #[test]
