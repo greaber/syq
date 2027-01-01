@@ -1,8 +1,9 @@
-//! What requests do while no local port is free for another connection.
+//! Which local ports connections take, and what requests do while there is none for another.
 //!
 //! Each connection to a service takes a local port, and Linux keeps that of a closed one
 //! for a minute. So a few large batches of small files soon after each other can use up
-//! all of them. A request then waits until a connection that is open has nothing else to
+//! all that syq may take. It leaves some to other programs where it can, as those fail
+//! without one. A request then waits until a connection that is open has nothing else to
 //! do, or until there is a port again.
 //!
 //! It must not fail and try again later instead. Before a connection fails for this
@@ -131,6 +132,8 @@ pub(super) async fn within_time<T>(
 pub(super) struct Ports {
     towards: Mutex<HashMap<Authority, Arc<Towards>>>,
     said: AtomicBool,
+    /// Connections take this one or one above it. Any that the system chooses without it.
+    pub lowest: Option<u16>,
     /// So many connections can be made, as if there were no port for others.
     #[cfg(test)]
     room: Option<std::sync::atomic::AtomicUsize>,
@@ -166,12 +169,17 @@ pub(in crate::s3) fn is_shortage(error: &(dyn Error + 'static)) -> bool {
         ipv6 || error.kind() == std::io::ErrorKind::AddrNotAvailable
     })
 }
-
-/// Whether a TCP connection failed before it left this machine.
-pub(super) fn is_ours(error: &(dyn Error + 'static)) -> bool {
-    is_shortage(error) || super::source::<std::io::Error>(error).is_some_and(lacks_route)
+/// A machine without an address that reaches this one reports the same error as one without
+/// a port. Return another for that.
+pub(super) fn or_unreachable(error: std::io::Error, address: IpAddr) -> std::io::Error {
+    match is_shortage(&error) && !has_route(address) {
+        true => std::io::Error::new(std::io::ErrorKind::NetworkUnreachable, error),
+        false => error,
+    }
 }
-fn lacks_route(error: &std::io::Error) -> bool {
+
+/// Whether a connection failed as this machine has no address or route for it.
+pub(super) fn lacks_route(error: &std::io::Error) -> bool {
     use std::io::ErrorKind::{AddrNotAvailable, HostUnreachable, NetworkUnreachable};
     let kinds = [AddrNotAvailable, HostUnreachable, NetworkUnreachable];
     kinds.contains(&error.kind()) || error.raw_os_error() == Some(libc::EAFNOSUPPORT)
@@ -179,7 +187,7 @@ fn lacks_route(error: &std::io::Error) -> bool {
 /// Whether this machine has an address and a route to reach this one. UDP has ports of its own,
 /// so a lack of those for TCP does not matter. This sends nothing. Other errors, as from a
 /// firewall for UDP, say nothing about TCP.
-pub(super) fn has_route(address: IpAddr) -> bool {
+fn has_route(address: IpAddr) -> bool {
     let any = match address {
         IpAddr::V4(_) => IpAddr::from(Ipv4Addr::UNSPECIFIED),
         IpAddr::V6(_) => IpAddr::from(Ipv6Addr::UNSPECIFIED),
@@ -187,41 +195,96 @@ pub(super) fn has_route(address: IpAddr) -> bool {
     let connected = UdpSocket::bind((any, 0)).and_then(|socket| socket.connect((address, 443)));
     !connected.is_err_and(|error| lacks_route(&error))
 }
-/// Those of the `addresses` that this machine has a route to, or all if it has none.
-pub(super) fn reachable(
-    mut addresses: Vec<IpAddr>,
-    has_route: impl Fn(IpAddr) -> bool,
-) -> Vec<IpAddr> {
-    let routes: Vec<_> = addresses
-        .iter()
-        .map(|address| has_route(*address))
-        .collect();
-    if routes.contains(&true) {
-        let mut routes = routes.into_iter();
-        addresses.retain(|_| routes.next().unwrap());
+
+/// The lowest port that connections to services take, which is the same for all syq
+/// processes. Linux takes ports from there up to the end of its own range.
+#[cfg(target_os = "linux")]
+fn lowest() -> Option<u16> {
+    let read = |name: &str| {
+        // The kernel gives as much as fits into the first read, and nothing after that. The
+        // longest list, of every other port, takes 191 kB.
+        let mut text = vec![0; 1 << 18];
+        let mut file = std::fs::File::open(format!("/proc/sys/net/ipv4/{name}")).ok()?;
+        let length = std::io::Read::read(&mut file, &mut text).ok()?;
+        text.truncate(length);
+        String::from_utf8(text)
+            .ok()?
+            .strip_suffix('\n')
+            .map(str::to_owned)
+    };
+    lowest_of(
+        &read("ip_local_port_range")?,
+        &read("ip_local_reserved_ports")?,
+    )
+}
+/// This leaves a quarter of the ports in the system's `range` to other programs. Those that
+/// are `reserved` don't count, as the system gives them to nobody.
+///
+/// It is the lower quarter, since Linux looks there first for programs that listen on any
+/// free port with `SO_REUSEADDR`, as most servers do.
+#[cfg(target_os = "linux")]
+fn lowest_of(range: &str, reserved: &str) -> Option<u16> {
+    let port = |text: &str| text.parse::<u16>().ok();
+    let (low, high) = range.split_once('\t')?;
+    let mut free = vec![true; 1 << 16];
+    for ports in reserved.split(',').filter(|ports| !ports.is_empty()) {
+        let (from, to) = ports.split_once('-').unwrap_or((ports, ports));
+        free.get_mut(port(from)?.into()..=port(to)?.into())?
+            .fill(false);
     }
-    addresses
+    let ports = port(low)?..=port(high)?;
+    let ports = || ports.clone().filter(|port| free[usize::from(*port)]);
+    ports().nth(ports().count() / 4)
+}
+#[cfg(not(target_os = "linux"))]
+fn lowest() -> Option<u16> {
+    None
+}
+/// Have the system take the port for this connection from the `lowest` one or above. If the
+/// system has changed its range so that this is no longer in there, or if it is older than
+/// Linux 6.3, it takes any.
+pub(super) fn stay_above(socket: &tokio::net::TcpSocket, lowest: u16) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        use std::os::fd::AsRawFd;
+        // From `linux/in.h`. The upper half is the highest port, or zero to leave it as it is.
+        const IP_LOCAL_PORT_RANGE: libc::c_int = 51;
+        let range = u32::from(lowest);
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IP,
+            IP_LOCAL_PORT_RANGE,
+            std::ptr::from_ref(&range).cast(),
+            size_of_val(&range) as libc::socklen_t,
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (socket, lowest);
 }
 
 impl Ports {
+    /// Those that syq takes, which leaves some to other programs.
+    pub fn of_syq() -> Self {
+        Self {
+            lowest: lowest(),
+            ..Self::default()
+        }
+    }
+
     /// Make a TCP connection to `to` with `connect`, and with `patience` wait for a port if
-    /// there is none. If a request `asked` for it, the user gets to know of that. A system without an address that `reaches` the service fails in the
-    /// same way as one without a port.
-    pub async fn connect<T, E, F, R>(
+    /// there is none. If a request `asked` for it, the user gets to know of that.
+    pub async fn connect<T, F>(
         &self,
         to: &http::Uri,
         asked: bool,
         patience: Option<&Patience>,
-        reaches: impl Fn() -> R,
         mut connect: impl FnMut() -> F,
     ) -> Result<T, BoxError>
     where
-        E: Into<BoxError>,
-        F: Future<Output = Result<T, E>>,
-        R: Future<Output = bool>,
+        F: Future<Output = Result<T, BoxError>>,
     {
         let Some(authority) = to.authority() else {
-            return connect().await.map_err(Into::into);
+            return connect().await;
         };
         let towards = {
             let mut all = self.towards.lock().unwrap();
@@ -236,7 +299,7 @@ impl Ports {
                 Err(error) => error,
                 Ok(looks) => {
                     let connected = match self.has_room() {
-                        true => connect().await.map_err(Into::into),
+                        true => connect().await,
                         false => Err(none_free()),
                     };
                     match connected {
@@ -245,9 +308,6 @@ impl Ports {
                             return Err(error);
                         }
                         Err(error) if is_shortage(&*error) => {
-                            if looks.is_none() && !reaches().await {
-                                return Err(error);
-                            }
                             towards.failed();
                             error
                         }
@@ -381,5 +441,55 @@ impl Towards {
         let (before, since) = &mut *patience.waited.lock().unwrap();
         *before += since.take().map_or(Duration::ZERO, |since| since.elapsed());
         waited
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_quarter_of_the_ports_is_left_to_other_programs() {
+        for (range, reserved, lowest) in [
+            ("32768\t60999", "", Some(39826)),
+            ("1024\t65535", "", Some(17152)),
+            ("65535\t65535", "", Some(65535)),
+            // Syq takes all of a few ports, and no less than three quarters of others.
+            ("30000\t30002", "", Some(30000)),
+            ("30000\t30003", "", Some(30001)),
+            ("30000\t30006", "", Some(30001)),
+            // Reserved ports are not there for anybody.
+            ("30000\t30099", "22,30000-30059", Some(30070)),
+            ("30000\t30099", "30010-30099", Some(30002)),
+            ("30000\t30007", "30001,30003,30005", Some(30002)),
+            ("30000\t30099", "1-65535", None),
+            // What this does not understand.
+            ("", "", None),
+            ("30000 30099", "", None),
+            ("30000\t30099", "all", None),
+            ("30000\t30099", "30050-30010", None),
+        ] {
+            assert_eq!(lowest_of(range, reserved), lowest, "{range} {reserved}");
+        }
+    }
+
+    /// The network that tests run in has no way to other machines.
+    #[test]
+    fn a_machine_without_an_address_is_not_short_of_ports() {
+        for (address, short) in [("127.0.0.1", true), ("2001:db8::1", false)] {
+            let error = std::io::Error::from_raw_os_error(libc::EADDRNOTAVAIL);
+            let error = or_unreachable(error, address.parse().unwrap());
+            assert_eq!(is_shortage(&error), short);
+        }
+    }
+
+    #[test]
+    fn the_range_of_this_system_is_known() {
+        let range = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").unwrap();
+        let ports: Vec<u16> = range
+            .split_whitespace()
+            .map(|n| n.parse().unwrap())
+            .collect();
+        assert!((ports[0]..=ports[1]).contains(&lowest().unwrap()));
     }
 }
