@@ -487,6 +487,7 @@ impl Connect {
             short_of_memory,
             ahead: Arc::downgrade(&ahead),
             ports: Arc::new(ports::Ports::of_syq()),
+            beside: false,
             patience: None,
             turn: None,
         };
@@ -558,9 +559,10 @@ async fn connect_to(
     };
     let first = secure(connected);
     let another = async {
+        let _turn = ANOTHER.acquire().await?;
         tokio::time::sleep(LATE).await;
-        let _one_at_a_time = ANOTHER.acquire().await?;
         let mut tcp = Tcp {
+            beside: true,
             patience: None,
             turn: None,
             ..tcp.clone()
@@ -568,10 +570,14 @@ async fn connect_to(
         secure(tcp.call(uri.clone()).await?).await
     };
     tokio::select! {
+        // If it fails, the request is sent again.
         result = first => result,
         Ok(stream) = another => {
             if let Some(turn) = &tcp.turn {
                 turn.is_replaced();
+            }
+            if let Some(patience) = &tcp.patience {
+                patience.was_held();
             }
             Ok(stream)
         }
@@ -581,8 +587,8 @@ async fn connect_to(
 /// uses the one that is ready first. On about one new connection in 10,000, AWS doesn't
 /// answer at all, and on the next one at once.
 const LATE: Duration = Duration::from_secs(1);
-/// Over a slow path, hundreds can take that long, and more of them would only add to that.
-/// So all that wait get one at a time.
+/// Over a slow path, hundreds can take that long, and more connections would only add to
+/// that. So one handshake is watched at a time, and there is at most one more in a second.
 static ANOTHER: Semaphore = Semaphore::const_new(1);
 
 async fn certificates(
@@ -656,6 +662,8 @@ struct Tcp {
     short_of_memory: bool,
     ahead: Weak<Ahead>,
     ports: Arc<ports::Ports>,
+    /// Whether it is opened beside another one that is late.
+    beside: bool,
     /// Without it, a connection fails if there is no port.
     patience: Option<ports::Patience>,
     turn: Option<Turn>,
@@ -690,7 +698,7 @@ impl Service<http::Uri> for Tcp {
                 turn.starts();
             }
             // Those that are opened ahead of requests may never be needed.
-            let asked = tcp.turn.is_none();
+            let asked = tcp.turn.is_none() && !tcp.beside;
             let connect = || tcp.connect(&uri);
             let (stream, took) = tcp
                 .ports
@@ -701,7 +709,7 @@ impl Service<http::Uri> for Tcp {
             }
             if let Some(turn) = tcp.turn {
                 turn.comes().await;
-            } else if let Some(ahead) = tcp.ahead.upgrade() {
+            } else if let Some(ahead) = tcp.ahead.upgrade().filter(|_| asked) {
                 ahead.connected(&uri, took);
             }
             let sockets = tcp.ahead.upgrade().map(|ahead| ahead.sockets.clone());

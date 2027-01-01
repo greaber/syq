@@ -340,17 +340,18 @@ async fn a_request_takes_the_next_connection_if_one_has_failed() {
     }
 }
 
-/// If the service leaves one that was opened ahead without an answer, a request can take the
-/// one that replaces it. That one took so long that it tells nothing of what others cost.
+/// If the service leaves one that was opened ahead without an answer, a request takes the one
+/// that replaces it.
 #[tokio::test]
-async fn a_replaced_connection_is_used_and_does_not_count() {
+async fn a_request_takes_the_connection_that_replaces_another() {
     let (config, trust) = certified();
     let tls = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("https://{}/", listener.local_addr().unwrap());
     let accepted = Arc::new(AtomicUsize::new(0));
-    let (count, answers) = (accepted.clone(), Arc::new(Semaphore::new(1)));
-    let answered = answers.clone();
+    // The requests that are there, and the permits to answer them.
+    let (arrived, answers) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(1)));
+    let (count, arrives, answered) = (accepted.clone(), arrived.clone(), answers.clone());
     tokio::spawn(async move {
         let mut silent = Vec::new();
         while let Ok((socket, _)) = listener.accept().await {
@@ -358,11 +359,12 @@ async fn a_replaced_connection_is_used_and_does_not_count() {
                 silent.push(socket);
                 continue;
             }
-            let (tls, answers) = (tls.clone(), answered.clone());
+            let (tls, arrives, answers) = (tls.clone(), arrives.clone(), answered.clone());
             tokio::spawn(async move {
                 let mut connection = tls.accept(socket).await.unwrap();
                 let mut head = [0; 1024];
                 while connection.read(&mut head).await.is_ok_and(|read| read > 0) {
+                    arrives.add_permits(1);
                     answers.acquire().await.unwrap().forget();
                     let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
                     connection.write_all(answer).await.unwrap();
@@ -376,21 +378,25 @@ async fn a_replaced_connection_is_used_and_does_not_count() {
     ahead.expect(2);
     get(&client, &url).await.unwrap();
     let together = ahead.state.lock().unwrap().together.clone().unwrap();
-    while together.seen.lock().unwrap().replaced.is_empty() {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    let replaced = async {
+        while together.seen.lock().unwrap().ready[0].is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let limit = Duration::from_secs(20);
+    tokio::time::timeout(limit, replaced).await.unwrap();
+    assert_eq!(together.seen.lock().unwrap().replaced, [0]);
     // Each needs a connection, as neither gets an answer before both are there.
     let both = futures_util::future::join(get(&client, &url), get(&client, &url));
     let answer = async {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        arrived.acquire_many(3).await.unwrap().forget();
         answers.add_permits(2);
     };
-    let ((one, other), ()) = tokio::join!(both, answer);
+    let all = async { tokio::join!(both, answer) };
+    let ((one, other), ()) = tokio::time::timeout(limit, all).await.unwrap();
     one.unwrap();
     other.unwrap();
     assert_eq!(accepted.load(Relaxed), 3);
-    let seen = together.seen.lock().unwrap();
-    assert!(seen.there[0].is_some() && seen.ready[0].is_none());
 }
 
 /// Over HTTPS, a service may send session tickets before it gets a request.
@@ -662,6 +668,7 @@ async fn looking_up_a_name_does_not_count() {
         short_of_memory: false,
         ahead: Arc::downgrade(&ahead),
         ports: Arc::default(),
+        beside: false,
         patience: None,
         turn: None,
     };

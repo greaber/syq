@@ -443,7 +443,10 @@ impl Ahead {
             let few = seen.failed.iter().take(together.go_on.few);
             few.filter(|failed| !**failed).count()
         };
-        let ready = seen.went_on.iter().map(|place| seen.ready[*place]);
+        let went_on = seen.went_on.iter();
+        let went_on = went_on.filter(|place| !seen.replaced.contains(place));
+        let ready = went_on.map(|place| seen.ready[*place]);
+        let at_once = at_once.saturating_sub(seen.replaced.len());
         let ready = ready.chain(std::iter::repeat(None)).take(at_once);
         let all = spread(&ready.collect::<Vec<_>>());
         Some(Cost {
@@ -602,9 +605,7 @@ impl Ahead {
                 .await??;
                 let now = Instant::now();
                 let mut seen = together.seen.lock().unwrap();
-                if !seen.replaced.contains(&place) {
-                    seen.ready[place] = Some(now);
-                }
+                seen.ready[place] = Some(now);
                 if let Ready::Shared(socket) = &ready {
                     seen.shared[place] = Some((Arc::downgrade(socket), now.duration_since(since)));
                 }
