@@ -1919,8 +1919,8 @@ struct Given<'a, 'b> {
     /// Whether the listing has kept anything back since it started.
     kept: bool,
     keys: Vec<String>,
-    /// The markers of directories among them. A listing that is out of order can
-    /// show one twice.
+    /// The markers of directories that the listing has shown since it started. One
+    /// that is out of order can show them twice.
     markers: std::collections::HashSet<String>,
     /// Those from before the listing started over, sorted. It shows them again.
     before: Vec<String>,
@@ -1946,7 +1946,7 @@ impl Given<'_, '_> {
         }
         let offers = offers && !self.kept;
         let marker = is_directory_marker(&entry.key, entry.size);
-        if marker && self.markers.contains(&entry.key) {
+        if marker && self.each.is_some() && !self.markers.insert(entry.key.clone()) {
             return Ok(None);
         }
         let late = self.any && !offers && marker;
@@ -1958,9 +1958,6 @@ impl Given<'_, '_> {
         }
         if !offers || self.each.is_none() {
             return Ok(Some(entry));
-        }
-        if marker {
-            self.markers.insert(entry.key.clone());
         }
         // A prefix with more objects directly in it than a page shows is not
         // listed by directory, now or later. So where these are is of no use.
@@ -1975,6 +1972,7 @@ impl Given<'_, '_> {
     }
     fn start_over(&mut self) {
         self.kept = false;
+        self.markers.clear();
         self.before.append(&mut self.keys);
         self.before.sort_unstable();
     }
@@ -3085,6 +3083,7 @@ mod tests {
             ("q/", false, false),
             ("q/a", true, false),
             ("r/", true, false),
+            ("q/", false, true),
         ] {
             assert_eq!(offer(&mut given, key, offers).unwrap(), taken, "{key}");
         }
