@@ -6581,6 +6581,10 @@ async fn open_source(
     })
     .await?
 }
+/// Files that are [read again](Attempts::next) can take so much memory beside the usual buffers.
+/// A file takes its share while its request holds a slot, and until it is sent.
+static READ_AGAIN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64 << 20);
+
 /// What the attempts at an upload send.
 struct Attempts {
     payload: std::sync::Mutex<Option<Payload>>,
@@ -6611,9 +6615,11 @@ impl Attempts {
             return Ok(payload);
         }
         let (source, stored) = (source.clone(), metadata.clone());
+        let size = super::file_body::held_size(source.meta.len);
+        let room = READ_AGAIN.acquire_many(size).await?;
         tokio::task::spawn_blocking(move || {
             let file = source.open()?;
-            let held = super::file_body::Held::read(&file, source.meta.len, ())?;
+            let held = super::file_body::Held::read(&file, source.meta.len, room)?;
             source.check(&file)?;
             let whole = stored.hash_algorithm;
             let hashes = upload_hashes::bytes(held.chunks(), Algorithm::None, whole, None);

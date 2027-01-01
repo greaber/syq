@@ -1500,7 +1500,8 @@ pub(super) fn attempted(status: Option<u16>, wait: Duration) {
             place.retries = place.retries.saturating_sub(failed.into());
             let early = place.early;
             drop(place);
-            if failed {
+            // Some other errors are tried again as well.
+            if status.is_none_or(|status| status >= 400) {
                 waiting::upload_failed(turn);
             }
             if early {

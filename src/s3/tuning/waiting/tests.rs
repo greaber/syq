@@ -206,6 +206,7 @@ async fn another_attempt_does_not_wait_yet() {
 async fn a_failed_attempt_makes_no_room() {
     for (status, waits) in [
         (Some(200), LIMIT),
+        (Some(400), LIMIT - 1),
         (Some(500), LIMIT - 1),
         (None, LIMIT - 1),
     ] {

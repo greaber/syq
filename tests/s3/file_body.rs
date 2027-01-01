@@ -95,6 +95,10 @@ pub(super) fn serve(
             reply(socket, 503, &[], error, false);
             return;
         }
+        "file-body-each-once" if std::fs::File::create_new(seen(&source)).is_ok() => {
+            reply(socket, 500, &[], b"", false);
+            return;
+        }
         "file-body-checksum" => {
             if let Some(md5) = headers.get("content-md5") {
                 assert_eq!(*md5, content_md5(&body));
@@ -111,6 +115,15 @@ pub(super) fn serve(
     }
     gate.1.store(true, Ordering::Release);
     reply(socket, 200, &[("ETag".into(), "\"x\"".into())], b"", false);
+}
+
+/// Is there once the server has had this file.
+fn seen(source: &Path) -> std::path::PathBuf {
+    let name = source.file_name().unwrap().to_str().unwrap();
+    source
+        .parent()
+        .unwrap()
+        .with_file_name(format!("{name}-seen"))
 }
 
 /// Larger than the single-request files syq keeps in memory between hashing
@@ -203,18 +216,24 @@ fn names(count: usize) -> Vec<String> {
     (0..count).map(|i| format!("file-{i}")).collect()
 }
 
-/// Another attempt reads a file again that has left memory.
+/// Another attempt reads a file again that has left memory. If there is no room for all of them
+/// at once, some wait.
 #[test]
 fn another_attempt_reads_a_file_that_has_left_memory() {
-    for (case, files) in [("cut-once", 80), ("busy-once", 80), ("busy-once", 20)] {
+    for (case, files, again) in [
+        ("cut-once", 80, 1),
+        ("busy-once", 80, 1),
+        ("busy-once", 20, 1),
+        ("each-once", 100, 100),
+    ] {
         let temp = crate::test_support::tempdir().unwrap();
         let server = start(case, temp.path());
         let output = upload_many(&server, temp.path(), &names(files));
         let case = format!("{case} {files}");
         assert!(output.status.success(), "{case}: {}", output_text(&output));
-        // A listing, and one file twice.
+        // A listing, and one file or all of them twice.
         let requests = server.requests.load(Ordering::Relaxed);
-        assert_eq!(requests, files + 2, "{case}");
+        assert_eq!(requests, 1 + files + again, "{case}");
     }
 }
 
