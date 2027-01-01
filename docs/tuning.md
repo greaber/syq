@@ -142,9 +142,10 @@ once. That takes CPU time and memory, and if the server can't accept them that
 fast, some of them wait for a second. Files of up to about 14 KB on average
 start with fewer connections where that is enough, such as over a slow link.
 Each connection needs a local port, and a closed one can hold its port for a
-minute. If several such uploads in a row use up the ports, syq says so and waits
-for a free one. If an upload is slow, try a lower limit, such as
-`--resource-limits s3-requests=512`.
+minute. On Linux 6.3 or later, connections to S3 services leave about a quarter
+of the ports to other programs. If several such uploads in a row use up the
+ports that syq can take, it says so and waits for one. If an upload is slow, try
+a lower limit, such as `--resource-limits s3-requests=512`.
 
 With two services, `--performance-tuning s3-requests=N` sets a count for
 each service. Use `--resource-limits s3-requests=N` for a single ceiling
@@ -311,6 +312,9 @@ a server, so that the next ones needn't find it out again:
 - that its [data port](server-tuning.md#make-tcp-reachable) didn't answer, for a
   day. Copies then wait less for it
 - that the port did answer, for 30 days
+- which of the server's addresses didn't answer although another one did, for 30 days
+  or until it answers. A server behind a router often has one that only its private
+  network knows. Copies then don't wait for it once another address answers
 - which of the server's addresses UDP got through to, for a day. The next copy
   sends its data there at once, and doesn't wait a round trip to hear whether UDP
   still gets through. If it doesn't, that copy takes TCP or SSH instead, which

@@ -142,6 +142,11 @@ connection, they may still be on their way. After one of these messages, you see
 another only if the copy gets further and then stops once more, and no more than
 five in all. `--quiet` turns them off.
 
+With `--stats`, the copy ends with a line such as `stalled: 41 s` if requests kept
+failing or waiting for a local port like that. It adds up the time of all such
+stalls, but not the time in which uploads only waited for an answer. The
+[results](automation.md#result) have it as `stalled_ms`.
+
 A few requests can be much slower than the others, for example on a crowded
 network. At the end of a download, connections that have nothing left to do
 fetch part of what the slowest requests still lack. Before that, syq only
@@ -183,8 +188,8 @@ A download of one prefix whose directory does not exist yet at the destination
 starts with the first objects that the service lists, usually a thousand, while
 syq lists the rest. If the listing then fails, or shows a name that no file can
 have, the download stops with an error and keeps the files it has copied. Other
-downloads list everything before they copy anything, as do those from AWS
-buckets or with `--prune` or `--auth-from`, and `syq mv`.
+downloads list everything before they copy anything, as do those from directory
+buckets of AWS or with `--prune` or `--auth-from`, and `syq mv`.
 
 When a bucket policy allows listing only the requested prefix and denies
 narrower prefixes, copies and removals fall back to a sequential listing.
@@ -382,6 +387,17 @@ with one HEAD request for the bucket itself.
   directories' names have little in common, instead of one for each 1,000.
   The first repeat of a download on another machine can send up to 30 more, and
   so can the first copies between two directories of one service.
+
+  A small upload to AWS, Cloudflare R2, Google Cloud Storage or Tigris, of up to
+  64 files with up to 2 MiB in all, doesn't ask first what is there. It tells the
+  service to refuse a file if something has its name, and then copies the refused
+  ones as usual. So nothing is replaced unseen, but if the files are there
+  already, syq has sent them in vain. To avoid that, it does so only for names
+  that this machine hasn't sent before, starting an hour after its first upload to
+  the bucket. `~/.cache/syq/s3-sent/` holds 8 bytes for each name. Copies with
+  `--prune`, `--auth-from`, `--copy-if`, `--only-existing`, `--compare size`, a
+  bandwidth limit, or any `--if-exists` other than `update` always ask first. So
+  do `syq mv`, and copies to Google with headers of your own.
 
   Since it goes by the listing, a repeated copy doesn't notice an object that
   someone else replaces after syq has listed it, or that the listing doesn't

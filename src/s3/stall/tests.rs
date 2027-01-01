@@ -197,7 +197,7 @@ async fn a_copy_that_stands_still_says_so_once_and_again_after_it_went_on() {
     for ((at, message), began) in said.iter().zip([0, 100]) {
         assert!((began + 9..=began + 12).contains(at), "{said:?}");
         assert!(message.starts_with("no S3 request has succeeded for 10 s: "));
-        let end = " failed and are being tried again. Last error: no local port was free for another connection";
+        let end = " failed and are being tried again. Last error: there was no local port to spare for another connection";
         assert!(message.ends_with(end), "{message}");
     }
     let stalled = stalled().as_secs();
@@ -207,9 +207,11 @@ async fn a_copy_that_stands_still_says_so_once_and_again_after_it_went_on() {
 /// Requests may take long, and copies inside the service even more.
 #[tokio::test(start_paused = true)]
 async fn a_short_failure_after_a_quiet_minute_is_no_stall() {
-    let copy = Copy::new(|request, at| match (request.method(), at) {
-        ("PUT", _) => Reply::After(100),
-        (_, 70..72) => Reply::Error(libc::ECONNRESET),
+    // Only once, since the pauses between more failures can add up to a stall.
+    let failed = AtomicBool::new(false);
+    let copy = Copy::new(move |request, _| match request.method() {
+        "PUT" => Reply::After(100),
+        _ if !failed.swap(true, Relaxed) => Reply::Error(libc::ECONNRESET),
         _ => Reply::Status(200),
     });
     let put = copy.client.put_object().bucket("bucket").key("key");
@@ -322,6 +324,27 @@ async fn a_copy_that_only_waits_for_local_ports_stands_still() {
         message.ends_with("10 s: 1 waits for a local port"),
         "{message}"
     );
+}
+
+/// It does not count while it looks for a port, which can be just when the watch looks.
+#[tokio::test(start_paused = true)]
+async fn one_request_that_looks_for_a_port_again_and_again_stands_still() {
+    let said = Said::listen();
+    let request = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let waits = waits_for_port();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(waits);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::select! {
+        () = request => {}
+        () = said.until(15) => {}
+    }
+    let (_, message) = said.once();
+    assert!(message.ends_with(": 1 waits for a local port"), "{message}");
 }
 
 /// One service can refuse requests while there is no port for the other.
@@ -448,6 +471,17 @@ fn each_moment_of_a_stall_counts_once() {
 
 pub(in crate::s3) fn is_watched() -> bool {
     WATCHED.load(Relaxed)
+}
+
+/// Only copies to or from object storage measure it.
+#[test]
+fn results_and_statistics_tell_of_stalls() {
+    assert_eq!((stalled_ms(), stalled_line()), (None, None));
+    WATCHED.store(true, Relaxed);
+    assert_eq!((stalled_ms(), stalled_line()), (Some(0), None));
+    STALLED_MS.store(40_600, Relaxed);
+    assert_eq!(stalled_ms(), Some(40_600));
+    assert_eq!(stalled_line().unwrap(), "stalled: 41 s");
 }
 
 #[test]

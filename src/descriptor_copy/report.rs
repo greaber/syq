@@ -192,7 +192,7 @@ impl Report {
             files_excluded: u64::from(skipped),
             errors: u64::from(!success),
             bytes_transferred: if skipped { 0 } else { bytes },
-            timings: progress.timings(),
+            timings: progress.final_timings(),
             bytes_total_known: Some(known),
             ..results::ResultRecord::new(status, if success { 0 } else { 1 }, self.dry_run)
         });

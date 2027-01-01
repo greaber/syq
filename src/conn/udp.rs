@@ -997,7 +997,8 @@ impl UdpRoute {
         let found = untested.tcp.get_or_init(|| {
             let (candidates, resolved) = untested.candidates.clone();
             let wait = tcp_probe_wait(Some(self.listener.round_trip));
-            find_tcp(candidates, &resolved, wait).unwrap_or_default()
+            let memory = self.listener.memory.of_addresses();
+            find_tcp(candidates, &resolved, wait, memory).unwrap_or_default()
         });
         found.clone()
     }
@@ -1726,7 +1727,15 @@ mod tests {
                     same_as_ssh_target: false,
                 })
                 .collect();
-            probe_candidates(candidates, self.port, wait, true, Some(listener)).unwrap()
+            probe_candidates(
+                candidates,
+                self.port,
+                wait,
+                true,
+                Some(listener),
+                &Memory::default(),
+            )
+            .unwrap()
         }
     }
 
@@ -2139,7 +2148,14 @@ mod tests {
             };
             let started = Instant::now();
             let port = address.port();
-            let probed = probe_candidates(vec![candidate], port, wait, false, Some(listener));
+            let probed = probe_candidates(
+                vec![candidate],
+                port,
+                wait,
+                false,
+                Some(listener),
+                &Memory::default(),
+            );
             (probed.unwrap(), started.elapsed())
         };
         let (probed, took) = probe(server.listener(20, 0));

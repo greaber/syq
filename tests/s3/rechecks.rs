@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 use std::os::fd::AsRawFd as _;
 use std::sync::{atomic::AtomicI64, Mutex};
 
+#[path = "rechecks/at_once.rs"]
+mod at_once;
 #[path = "rechecks/early_start.rs"]
 mod early_start;
 
@@ -53,6 +55,10 @@ struct State {
     undivided: AtomicUsize,
     /// An object that may be listed, but not read.
     unreadable: Mutex<Option<&'static str>>,
+    /// An object that cannot be written, as if the service had a problem.
+    unwritable: Mutex<Option<&'static str>>,
+    /// Refuse all requests with this status and code.
+    refuses: Mutex<Option<(u16, &'static str)>>,
     /// The marker of the directory that is listed has expired.
     expired: AtomicBool,
     /// Leave out that a page is the last.
@@ -92,6 +98,8 @@ struct Store {
     divides: &'static str,
     /// Whether it takes files to be in memory.
     in_memory: &'static str,
+    /// The service that some tests have syq take it for.
+    known_as: &'static str,
     /// Whether syq takes any later change to a file to show in its times, as it
     /// can on some filesystems, in debug builds.
     changes_show: bool,
@@ -221,10 +229,18 @@ fn respond(
     }
     let mut objects = state.objects.lock().unwrap();
     state.log.lock().unwrap().push(request);
+    if let Some((status, code)) = *state.refuses.lock().unwrap() {
+        let text = format!("<Error><Code>{code}</Code></Error>");
+        return reply_and_stay(socket, status, &[date], text.as_bytes(), method == "HEAD");
+    }
     let metadata = || {
         let given = headers.iter();
         given
-            .filter_map(|(name, value)| Some((name.strip_prefix("x-amz-meta-")?, value)))
+            .filter_map(|(name, value)| {
+                let google = || name.strip_prefix("x-goog-meta-");
+                let name = name.strip_prefix("x-amz-meta-").or_else(google)?;
+                Some((name, value))
+            })
             .map(|(name, value)| (name.to_owned(), value.clone()))
             .collect::<BTreeMap<_, _>>()
     };
@@ -362,6 +378,16 @@ fn respond(
             reply_and_stay(socket, 412, &[date], text, false);
         }
         "PUT" => {
+            if *state.unwritable.lock().unwrap() == Some(&key[..]) {
+                let text = b"<Error><Code>RequestTimeout</Code></Error>";
+                return reply_and_stay(socket, 400, &[date], text, false);
+            }
+            let new = ["if-none-match", "x-goog-if-generation-match"];
+            let new = new.iter().any(|condition| headers.contains_key(*condition));
+            if new && objects.contains_key(&key) {
+                let text = b"<Error><Code>PreconditionFailed</Code></Error>";
+                return reply_and_stay(socket, 412, &[date], text, false);
+            }
             let object = Stored {
                 bytes: body,
                 modified: now,
@@ -435,6 +461,8 @@ impl Store {
             unlisted: AtomicBool::new(false),
             undivided: AtomicUsize::new(0),
             unreadable: Mutex::default(),
+            unwritable: Mutex::default(),
+            refuses: Mutex::default(),
             expired: AtomicBool::new(false),
             undecided: AtomicBool::new(false),
             empty_token: AtomicBool::new(false),
@@ -480,6 +508,7 @@ impl Store {
             temp: test_support::tempdir().unwrap(),
             divides: "0",
             in_memory: "1",
+            known_as: "",
             changes_show: true,
             said: Mutex::default(),
         }
@@ -507,9 +536,12 @@ impl Store {
         self.command(args).capture_output().unwrap()
     }
     fn command(&self, args: &[&str]) -> Command {
+        self.command_of("cp", args)
+    }
+    fn command_of(&self, name: &str, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
         command
-            .args(["cp", "--no-progress", "--s3-region", "us-east-1"])
+            .args([name, "--no-progress", "--s3-region", "us-east-1"])
             .args(["--s3-endpoint", &self.address])
             .args(args)
             .env("AWS_ACCESS_KEY_ID", "test-access")

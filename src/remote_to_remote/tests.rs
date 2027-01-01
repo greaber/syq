@@ -259,6 +259,7 @@ fn a_relayed_final_result_keeps_fields_this_build_does_not_know() {
     terminal["future_count"] = 7.into();
     terminal["future_detail"] = serde_json::json!({"nested": [1, "two"]});
     terminal["timings"]["future_ms"] = 9.into();
+    terminal["timings"]["stalled_ms"] = 41_000.into();
     terminal["deletions_planned"] = 3.into();
     terminal["deletions_completed"] = 2.into();
     terminal["deletions_blocked"] = 0.into();

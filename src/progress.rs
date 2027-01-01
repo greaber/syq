@@ -232,7 +232,7 @@ impl Progress {
                     .map_or(0, |writer| writer.relayed_errors()),
             bytes_transferred: self.bytes_done.load(Relaxed),
             bytes_unchanged: self.bytes_unchanged.load(Relaxed),
-            timings: self.timings(),
+            timings: self.final_timings(),
             deletions_planned: prune.then(|| self.deletions_planned.load(Relaxed)),
             deletions_completed: prune.then(|| self.deletions_completed.load(Relaxed)),
             deletions_blocked: prune.then(|| self.deletions_blocked.load(Relaxed)),
@@ -376,6 +376,14 @@ impl Progress {
             timings.transfer_ms = transfer.map(|elapsed| elapsed.as_millis() as u64);
         }
         timings
+    }
+
+    /// The timings of the final record.
+    pub fn final_timings(&self) -> Timings {
+        Timings {
+            stalled_ms: crate::s3::stalled_ms(),
+            ..self.timings()
+        }
     }
 
     /// Setup before file work began, in whole milliseconds as the results
