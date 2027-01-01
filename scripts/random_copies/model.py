@@ -250,7 +250,7 @@ def expect(op, src, dst):
                 out.final[to] = {have}
                 continue
             if not both:
-                out.final[to] = {have, wants} if op.verb == "cp" else {wants}
+                out.final[to] = ({have, wants} if op.verb == "cp" else {wants}) | others
                 continue
         if same:
             # Linked names may bring the contents of the first one along, and a file whose

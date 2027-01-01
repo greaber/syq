@@ -100,6 +100,28 @@ class RandomCopiesTests(unittest.TestCase):
                 self.assertEqual(sorted(model.final), [b"d"])
                 self.assertEqual(bool(model.fails), fails)
 
+    def test_a_file_of_a_snapshot_may_take_the_place_of_a_link(self):
+        src, snapshot = self.seen("src", a=b"new"), self.seen("snapshot", a=b"old")
+        root = str(self.root / "link").encode()
+        write_tree(root, {b"a": Node("link", b"missing", mtime=T0 - 9 * 10**9)})
+        link, newer = look(root), self.seen("newer", a=(b"kept", -9))
+        other_time = self.seen("other-time", a=(b"old", 9))
+        for policy in ("update", "update-if-older"):
+            for dst, donor, compare, allowed in [
+                (link, snapshot, "size", True),
+                (link, snapshot, "metadata", True),
+                (link, snapshot, "hash", False),
+                (link, other_time, "size", False),
+                (newer, snapshot, "size", policy == "update"),
+            ]:
+                with self.subTest(policy, dst=dst, donor=donor, compare=compare):
+                    op = self.copy(exists=policy, compare=compare, snapshots=[donor])
+                    wrong = self.judged(op, src, dst, donor)
+                    if allowed:
+                        self.assertEqual(wrong, [])
+                    else:
+                        self.assert_found("b'a' is", wrong)
+
     def test_a_move_may_not_lose_or_change_a_file(self):
         src = self.seen("src", a=b"a", b=b"b")
         op = self.copy(verb="mv")
