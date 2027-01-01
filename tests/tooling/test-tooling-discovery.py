@@ -95,7 +95,7 @@ class DiscoveryTests(unittest.TestCase):
         selected = runner.select_tests(root, groups=["release", "package"])
         self.assertEqual([path.name for path in selected],
                          ["test-cargo-package.py", "test-python-sdk-release-tools.py",
-                          "test-release-tools.py"])
+                          "test-release-profile.py", "test-release-tools.py"])
         with self.assertRaisesRegex(ToolError, "unknown group: bogus"):
             runner.select_tests(root, groups=["bogus"])
 
