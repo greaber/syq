@@ -56,6 +56,10 @@ impl Plan {
         self.scopes.push(destination.to_vec());
         self.claim(destination);
     }
+    /// How much it keeps. That only grows.
+    pub fn claimed(&self) -> usize {
+        self.claims.len() + self.files.len() + self.protected.len()
+    }
     pub fn claim(&mut self, path: &[u8]) {
         self.claims.insert(self.spelling.of_path(path).into());
     }

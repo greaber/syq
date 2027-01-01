@@ -166,6 +166,7 @@ impl Engine {
         access: Option<&mut directory_permissions::TemporaryAccess>,
     ) -> Result<()> {
         let bucket = self.options.route.source_bucket();
+        let known = plan.claimed();
         for listed in std::mem::take(&mut plan.listed) {
             let objects = client::list_limited(
                 self.source_client(),
@@ -189,6 +190,9 @@ impl Engine {
                 }
             }
         }
+        if plan.claimed() == known {
+            return Ok(());
+        }
         // This has the plan keep other names of what it keeps. Others can have added or
         // removed something since, so what it finds does not matter.
         self.deletion_candidates(&mut plan, local, access).await?;
@@ -200,7 +204,7 @@ impl Engine {
             return Ok(());
         };
         bail!(
-            "nothing was deleted: the source has an object for {:?}, but its first listing left it out. If it has just been written, run the copy again. Otherwise the listing of this S3 service cannot be relied on. Please report this at https://github.com/greaber/syq/issues",
+            "nothing was deleted: the source has an object for {:?}, but its first listing left it out. If something has just changed there, run the copy again. Otherwise the listing of this S3 service cannot be relied on. Please report this at https://github.com/greaber/syq/issues",
             String::from_utf8_lossy(&kept.path)
         )
     }
