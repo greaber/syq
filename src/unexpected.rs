@@ -6,10 +6,12 @@
 use clap::{Arg, ArgAction};
 use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 use std::any::TypeId;
+use std::collections::BTreeSet;
 use std::ffi::{c_int, c_void, OsStr, OsString};
 use std::fmt::Write as _;
-use std::panic::PanicHookInfo;
+use std::panic::{Location, PanicHookInfo};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Mutex, PoisonError};
 
 const FORM: &str = "https://report.syq.christmas/";
 
@@ -171,18 +173,76 @@ impl Facts {
     }
 }
 
-fn link(event: &str, at: &str, facts: &Facts, said: &str, stack: &str) -> String {
+/// What a link tells of an event. It cannot hold text from the run, which could
+/// name something.
+#[derive(Clone, Copy)]
+pub(crate) enum Detail {
+    Word(&'static str),
+    Number(u64),
+}
+impl std::fmt::Display for Detail {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Word(word) => out.write_str(word),
+            Self::Number(number) => write!(out, "{number}"),
+        }
+    }
+}
+
+fn link(
+    event: &str,
+    at: &str,
+    details: &[(&'static str, Detail)],
+    facts: &Facts,
+    said: &str,
+    stack: &str,
+) -> String {
+    let link = Link::new(event).with("at", at);
+    let link = details.iter().fold(link, |link, (name, detail)| {
+        link.with(name, &detail.to_string())
+    });
     // The stack comes last: some terminals leave the punctuation at the end of an
     // address out of a link.
-    Link::new(event)
-        .with("at", at)
-        .with("syq", &facts.version)
+    link.with("syq", &facts.version)
         .with("sys", &facts.system)
         .with("run", &facts.command)
         .with("env", &facts.variables)
         .with_start("said", said, "&stack=".len() + stack.len())
         .with("stack", stack)
         .0
+}
+
+const ALWAYS: &str = "This should never happen. Please";
+
+fn asking(why: &str, link: &str) -> String {
+    format!("{why} tell us by opening this link. Nothing is sent until you press Send report:\n  {link}")
+}
+
+/// Tell people of an event that should never happen, and ask for a report, once for
+/// each `event` in a process. This is for what syq notices and gets by, not for what
+/// can happen in ordinary use. `what` is only shown here. `unless` names the one
+/// innocent cause, if there is one: "If nobody was changing the bucket".
+#[track_caller]
+pub(crate) fn surprise(
+    event: &'static str,
+    details: &[(&'static str, Detail)],
+    what: std::fmt::Arguments<'_>,
+    unless: Option<&str>,
+) {
+    static TOLD: Mutex<BTreeSet<&str>> = Mutex::new(BTreeSet::new());
+    let mut told = TOLD.lock().unwrap_or_else(PoisonError::into_inner);
+    if !told.insert(event) {
+        return;
+    }
+    drop(told);
+    let location = Location::caller();
+    let at = format!("{}:{}", place(location.file()), location.line());
+    let link = link(event, &at, details, &Facts::gather(), "", "");
+    let (kind, why) = match unless {
+        Some(unless) => ("warning", format!("{unless}, please")),
+        None => ("unexpected", ALWAYS.into()),
+    };
+    crate::output::diagnostic!("syq: {kind}: {what}\n{}", asking(&why, &link));
 }
 
 /// Tell people about a crash, which is any panic: a failed assertion, an
@@ -215,9 +275,9 @@ fn tell(crash: &PanicHookInfo<'_>) {
     let line = format!("syq: unexpected: syq crashed. It panicked at {at}: {text}");
     crate::output::emit_from_panic(&line, false);
     if first {
-        let link = link("crash", &at, &Facts::gather(), text, &syq_crash_stack());
-        let asking = format!("This should never happen. Please tell us by opening this link. Nothing is sent until you press Send report:\n  {link}");
-        crate::output::emit_from_panic(&asking, true);
+        let (facts, stack) = (Facts::gather(), syq_crash_stack());
+        let link = link("crash", &at, &[], &facts, text, &stack);
+        crate::output::emit_from_panic(&asking(ALWAYS, &link), true);
     }
 }
 

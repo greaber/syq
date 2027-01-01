@@ -73,6 +73,7 @@ impl Source {
             Some(outage.clone()),
         )
         .await?;
+        crate::s3::surprises::reads_from(&options);
         if let Some(note) = note.filter(|_| args.verbose > 0) {
             progress.println(&format!("source: {note}"));
         }
@@ -600,6 +601,14 @@ impl Engine {
                         || output.content_range() != expected_range.as_deref()
                     {
                         source.outage.responded();
+                        if etag.is_some() && range.is_some() {
+                            let asked = (offset, offset + length);
+                            crate::s3::surprises::check_bytes(
+                                output.content_range(),
+                                asked.0,
+                                asked.1,
+                            );
+                        }
                         return Err(anyhow::Error::new(Resized(format!(
                             "S3 source object {:?} changed during the copy: expected {length} bytes at offset {offset} of {}; rerun the command",
                             relay.source_key,
