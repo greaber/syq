@@ -153,7 +153,7 @@ impl Cancellation {
 
     fn wrap(
         self: &Arc<Self>,
-        request: HttpRequest,
+        mut request: HttpRequest,
         header_timeout: Option<Duration>,
         body_idle_timeout: Option<Duration>,
         send: impl FnOnce(HttpRequest) -> HttpConnectorFuture,
@@ -163,6 +163,7 @@ impl Cancellation {
         let again = super::stall::any_failed()
             && (super::tuning::is_sent_again() || sdk_sends_again(&request));
         let again = again.then(super::stall::again);
+        let in_flight = super::stall::in_flight(&mut request, super::tuning::tries());
         let request = send(request);
         let under_way = self.state.lock().unwrap().cancelled.is_none();
         let mut stop: Stop = Box::pin(self.clone().stopped(grace(under_way)));
@@ -183,6 +184,7 @@ impl Cancellation {
                     let mut response = result?;
                     let brings_data = get && response.status().is_success();
                     let body = std::mem::replace(response.body_mut(), aws_smithy_types::body::SdkBody::empty());
+                    let goes_on = !http_body::Body::is_end_stream(&body);
                     *response.body_mut() = aws_smithy_types::body::SdkBody::from_body_1_x(ResponseBody {
                         body,
                         stop: Some(stop),
@@ -191,6 +193,7 @@ impl Cancellation {
                         armed: false,
                         brings_data,
                         _again: again.filter(|_| brings_data),
+                        _in_flight: in_flight.and_then(|request| request.answered(goes_on)),
                     });
                     Ok(response)
                 },
@@ -292,6 +295,8 @@ struct ResponseBody {
     brings_data: bool,
     /// Until then, one that failed before.
     _again: Option<super::stall::Again>,
+    /// While more of it can come.
+    _in_flight: Option<super::stall::Counts>,
 }
 impl ResponseBody {
     fn progresses(&mut self) {
@@ -316,6 +321,7 @@ impl http_body::Body for ResponseBody {
         {
             self.stop = None;
             self.armed = false;
+            self._in_flight = None;
             return Poll::Ready(Some(Err(interrupted().into())));
         }
         match Pin::new(&mut self.body).poll_frame(cx) {
@@ -328,13 +334,14 @@ impl http_body::Body for ResponseBody {
             }
             Poll::Ready(None) => {
                 self.armed = false;
+                self._in_flight = None;
                 self.progresses();
                 Poll::Ready(None)
             }
             Poll::Ready(Some(Err(error))) => {
                 self.armed = false;
                 let failure = super::stall::Failure::new(None, error.as_ref());
-                self._again = None;
+                (self._again, self._in_flight) = (None, None);
                 super::stall::failed(failure);
                 super::diagnostics::no_data(failure);
                 Poll::Ready(Some(Err(error)))
@@ -357,6 +364,7 @@ impl http_body::Body for ResponseBody {
                     };
                     if deadline.as_mut().poll(cx).is_ready() {
                         this.armed = false;
+                        this._in_flight = None;
                         super::client::body_stalled();
                         return Poll::Ready(Some(Err(stalled(limit).into())));
                     }

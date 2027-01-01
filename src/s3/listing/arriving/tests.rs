@@ -269,3 +269,26 @@ async fn a_page_that_breaks_off_is_read_anew() {
     assert_eq!(page.unwrap().entries.len(), 3);
     assert!(told.unwrap().len() >= ENOUGH);
 }
+
+/// As long as the rest arrives, the copy does not only wait for answers to its uploads. Nobody may
+/// want it any more.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_page_is_in_flight_until_it_has_arrived_or_is_dropped() {
+    use crate::s3::stall::tests::others;
+    for dropped in [false, true] {
+        let store = store([(many(1000), true)], 5000);
+        let (begun, told) = oneshot::channel();
+        let mut page = Box::pin(store.page_begun("p/", None, None, begun));
+        tokio::select! {
+            _ = &mut page => panic!("it told nothing before the end"),
+            begun = told => assert!(begun.is_ok()),
+        }
+        assert_eq!(others(), 1);
+        if !dropped {
+            page.as_mut().await.unwrap();
+        }
+        drop(page);
+        assert_eq!(others(), 0);
+    }
+}
