@@ -1342,9 +1342,33 @@ impl Worker {
     /// the receiver checks it there, and it does not first decide whether the
     /// existing file is kept.
     fn batches_expected(&self, job: &FileJobData, existing: Option<&Destination>) -> bool {
-        !self.opts.has_expected_for(job)
-            || (self.verifies_in_batch(job)
-                && !existing.is_some_and(|existing| self.digest_decides(job, existing)))
+        if !self.opts.has_expected_for(job) {
+            return true;
+        }
+        if !self.verifies_in_batch(job) {
+            return false;
+        }
+        if self.opts.same_host {
+            #[cfg(debug_assertions)]
+            if std::env::var("SYQ_TEST_CLONE_SMALL_FILES").as_deref() == Ok("0") {
+                return false;
+            }
+            // A new local file can take the same clone as CopyLocal.
+            // Keep repairs and block comparisons on their per-file path.
+            return existing.is_none()
+                && !self.opts.sparse
+                && !job.not_cloned
+                && self
+                    .opts
+                    .clones_small_files
+                    .get()
+                    .is_some_and(|which| which.checked_from == Some(job.entry.dev))
+                && self
+                    .opts
+                    .copy_policy(self.bwlimit.is_some())
+                    .prefer_whole_files();
+        }
+        !existing.is_some_and(|existing| self.digest_decides(job, existing))
     }
 
     pub(super) fn fail_small_batch(
@@ -1870,16 +1894,26 @@ impl Worker {
     /// cloned by `CopyLocal`.
     fn clones_small(&self, jobs: &[WorkerJob]) -> Vec<bool> {
         // A clone keeps zeros that are allocated.
-        if !self.opts.clones_small_files.load(Relaxed) || self.opts.sparse {
+        let Some(which) = self
+            .opts
+            .clones_small_files
+            .get()
+            .filter(|_| !self.opts.sparse)
+        else {
             return vec![false; jobs.len()];
-        }
+        };
         let policy = self.opts.copy_policy(self.bwlimit.is_some());
-        let unclonable = self.opts.unclonable_devices.lock().unwrap();
+        let unclonable = which
+            .all
+            .then(|| self.opts.unclonable_devices.lock().unwrap());
         let clones = |job: &WorkerJob| {
             policy.file_operation(job.entry.size) == crate::copy_policy::FileOperation::ReceiverCopy
                 && !job.inplace
                 && !job.not_cloned
-                && !unclonable.contains(&job.entry.dev)
+                // A checked file can still use copy_file_range when an
+                // ordinary one has failed to clone from the same device.
+                && (unclonable.as_ref().is_some_and(|devices| !devices.contains(&job.entry.dev))
+                    || (which.checked_from == Some(job.entry.dev) && self.opts.has_expected_for(job)))
         };
         jobs.iter().map(clones).collect()
     }
@@ -1963,6 +1997,11 @@ impl Worker {
             usize::MAX
         };
         let initial = self.claim_limit();
+        // The receiver reads back each checked stage before publishing.
+        // Keep only a few such reads in each group, even when the files
+        // are tiny. Leave ordinary small copies together.
+        let local_checks = self.opts.same_host && !self.opts.mapping_expected_hashes.is_empty();
+        let mut checks = 0;
         let mut groups = Vec::new();
         let mut start = 0;
         let mut bytes = 0u64;
@@ -1972,6 +2011,7 @@ impl Worker {
         let mut replies = crate::proto::SmallFileReplies::default();
         let reply_hint = |job: &WorkerJob| crate::proto::failed_small_file_hint(&job.dst());
         for (i, job) in jobs.iter().enumerate() {
+            let check = local_checks && self.opts.has_expected_for(job);
             let source_bytes = job_source_request_bytes(job);
             let file_bytes = job.entry.size.saturating_add(
                 job.entry
@@ -1991,6 +2031,7 @@ impl Worker {
                         .min(first_limit.bytes)
                     || path_bytes.saturating_add(source_bytes) > SOURCE_BATCH_PATH_BYTES
                     || i - start >= group_files.min(first_limit.files)
+                    || (check && checks >= 4)
                     || !replies.fits(
                         job.paths.dst_len(),
                         || jobs[start..i].iter().map(reply_hint).sum(),
@@ -1999,10 +2040,12 @@ impl Worker {
             {
                 groups.push(start..i);
                 start = i;
+                checks = 0;
                 bytes = 0;
                 path_bytes = 0;
                 replies.start();
             }
+            checks += usize::from(check);
             bytes += file_bytes;
             path_bytes = path_bytes.saturating_add(source_bytes);
             replies.add(job.paths.dst_len(), || reply_hint(job));
@@ -2061,7 +2104,8 @@ impl Worker {
             };
             if let Err(e) = res {
                 if let Some(refusal) = crate::fsops::not_cloned(&e) {
-                    // The next batch with this file reads it.
+                    // Send the contents on retry, or take the per-file
+                    // path for a file with an expected hash.
                     match refusal {
                         NotCloned::ThisFile => {
                             self.sched.jobs.lock().unwrap()[*idx].not_cloned = true;
@@ -5025,7 +5069,16 @@ impl Worker {
         destination: DestinationAtRecheck,
         now: Option<Entry>,
     ) -> Result<bool> {
-        let changed = self.opts.source_changed(&job.entry, now.as_ref());
+        // A checked clone can have been refused because its source was
+        // replaced. Keep the receiver's identity check on the individual
+        // retry, too: matching size and mtime don't justify publishing a
+        // replacement with the old file's permissions.
+        let changed = self.opts.source_changed(&job.entry, now.as_ref())
+            || (job.not_cloned
+                && self.opts.has_expected_for(job)
+                && now
+                    .as_ref()
+                    .is_some_and(|e| e.identity() != job.entry.identity()));
         if changed {
             if self.may_retry(job, &destination) {
                 if let Some(e) = now.filter(|now| now.kind == Kind::File) {

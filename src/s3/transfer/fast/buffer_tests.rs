@@ -74,6 +74,68 @@ fn arrived_files_make_room_only_in_downloads_and_within_the_open_files() {
 }
 
 #[test]
+fn a_marker_can_make_the_largest_local_entry_an_empty_upload() {
+    crate::raise_nofile();
+    let temp = crate::test_support::tempdir().unwrap();
+    std::fs::write(temp.path().join("file"), b"").unwrap();
+    std::fs::create_dir(temp.path().join("folder")).unwrap();
+    let make = |extra: &[&str]| {
+        let args = [
+            "cp",
+            "--srcs-in",
+            temp.path().to_str().unwrap(),
+            "--to",
+            "s3://bucket",
+            "--into",
+            "backup",
+        ];
+        super::super::tests::engine(&[&args[..], extra].concat())
+    };
+    let fixed = make(&["--performance-tuning=s3-objects=257"]);
+    let mut sources = local::upload_plan(&fixed.args).unwrap().sources;
+    sources.sort_by_key(|s| s.meta.is_dir());
+    let [mut file, mut dir]: [_; 2] = sources.try_into().ok().unwrap();
+    assert!(dir.meta.is_dir());
+    // At 257 workers these files fit individually but not as a whole.
+    // Supply the lengths directly so this holds on every filesystem.
+    file.meta.len = SMALL_UPLOAD - 4096;
+    dir.meta.len = SMALL_UPLOAD;
+    let mut plan = vec![file; 258];
+    plan.push(dir);
+    let fresh = |_| Some(Listed::Absent);
+    assert!(fixed
+        .batch_workers(plan.iter().map(|s| s.meta.len), fresh)
+        .is_err());
+    assert_eq!(fixed.upload_workers(&plan, fresh).unwrap().objects, 257);
+    assert_eq!(fixed.upload_workers(&plan, |_| None).unwrap().objects, 257);
+    // The directory shouldn't limit the requests in this new case either.
+    assert_eq!(fixed.tuning.request_capacity(), 257);
+    // With fewer files the batch fit even at local sizes. Its existing
+    // allowance for extra object workers does not raise its request cap.
+    let smaller = make(&["--performance-tuning=s3-objects=257"]);
+    assert_eq!(
+        smaller.upload_workers(&plan[3..], fresh).unwrap().objects,
+        257
+    );
+    assert_eq!(smaller.tuning.request_capacity(), 256);
+    // Automatic scheduling stays the same.
+    let automatic = make(&[]);
+    let before = automatic
+        .batch_workers(plan.iter().map(|s| s.meta.len), fresh)
+        .unwrap();
+    assert_eq!(
+        automatic.upload_workers(&plan, fresh).unwrap().objects,
+        before.objects
+    );
+    // A real file of that size still limits the batch. A directory
+    // above the small-upload cutoff still leaves the check to preparation.
+    plan[0].meta.len = SMALL_UPLOAD;
+    assert!(fixed.upload_workers(&plan, fresh).is_err());
+    plan.last_mut().unwrap().meta.len += 1;
+    assert_eq!(fixed.upload_workers(&plan, fresh).unwrap().objects, 257);
+}
+
+#[test]
 fn explicit_small_uploads_can_fit_as_a_whole() {
     // At 257 slots, assuming every file is the largest would exceed
     // the 256 MiB budget. The actual batch fits exactly, counting one
@@ -1588,8 +1650,18 @@ async fn tiny_uploads_that_share_connections_do_not_go_by_what_these_cost() {
         if let Some(streams) = streams {
             ahead.sharing(streams);
         }
-        let files = std::iter::repeat_n(4096, files).chain(larger);
-        let workers = engine.upload_workers(files, new, || share).unwrap();
+        if share {
+            let _ = engine.empty_destination.set(String::new());
+        }
+        let mut file = local::upload_plan(&engine.args).unwrap().sources.remove(0);
+        file.meta.len = 4096;
+        let mut plan = vec![file; files];
+        plan.extend(larger.map(|len| {
+            let mut file = plan[0].clone();
+            file.meta.len = len;
+            file
+        }));
+        let workers = engine.upload_workers(&plan, new).unwrap();
         (engine.tuning.request_limit(), workers.objects)
     };
     const MEMORY: u64 = 512 << 20;
