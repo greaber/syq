@@ -1157,7 +1157,7 @@ impl Engine {
                 mut service_times,
                 ..
             } = plan;
-            let workers = self.object_workers(plan.iter().map(|s| s.size))?;
+            let workers = self.download_workers(plan.iter().map(|s| s.size), early)?;
             self.prepare_downloads(whole, &plan, workers.limit());
             self.progress.files_total.store(plan.len() as u64, Relaxed);
             self.progress

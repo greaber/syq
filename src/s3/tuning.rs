@@ -1730,6 +1730,17 @@ impl Budget {
     pub fn configure(&self, initial: usize, ceiling: usize, gradual: bool) {
         self.start(initial, ceiling, |control| control.policy.start(gradual));
     }
+    #[cfg(test)]
+    pub fn doubles_to(&self) -> Option<usize> {
+        let state = self.state.lock().unwrap();
+        state.control.as_ref()?.policy.double_to
+    }
+    /// Double to no more than `most` requests, and grow slowly from there on.
+    pub fn double_to(&self, most: usize) {
+        if let Some(control) = &mut self.state.lock().unwrap().control {
+            control.policy.double_to = Some(most);
+        }
+    }
     /// A run of tiny files must not leave the next, larger ones opening
     /// a connection per request at the higher limit. Check the whole plan
     /// before the first request. Fixed limits have no controller.

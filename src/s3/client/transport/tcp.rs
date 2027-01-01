@@ -194,6 +194,10 @@ mod tests {
         // What comes from there does not count.
         peer.write_all(&[1; 5000]).await.unwrap();
         stream.read_exact(&mut [0; 5000]).await.unwrap();
+        if crate::conn::sent_without_gaps(&stream).is_none() {
+            eprintln!("skipped: this system does not tell what has arrived");
+            return;
+        }
         while sockets.sent() < 1000 {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }

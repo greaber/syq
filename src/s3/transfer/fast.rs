@@ -32,8 +32,19 @@ pub(super) const SMALL_PAYLOAD: u64 = 64 << 10;
 /// client memory per added request. This is an estimate, not a bound.
 const REQUEST_MEMORY: u64 = 256 << 10;
 
-/// The longest round trip over which too many small downloads at once were slower.
-const SHORT_ROUND: Duration = Duration::from_millis(15);
+/// The longest round trip over which too many small downloads at once were slower, and the
+/// average size from which on they were.
+const SHORT_ROUND: Duration = Duration::from_millis(8);
+const SMALL_DOWNLOAD: u64 = 200 << 10;
+/// What the requests of a batch are for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Batch {
+    /// To compare files, before any is copied.
+    Lookups,
+    Files,
+    /// Files to download to where nothing is yet.
+    NewFiles,
+}
 /// How many files of a plan to look at for whether most are there already.
 const FIRST_FILES: u64 = 1000;
 
@@ -375,11 +386,25 @@ impl Engine {
         self.batch_workers(sizes, |_| Some(Listed::Unknown))
     }
 
+    /// The workers for a download, if there is `nothing` yet that it could replace, or if
+    /// there may be.
+    pub(super) fn download_workers(
+        &self,
+        sizes: impl Iterator<Item = u64>,
+        nothing: bool,
+    ) -> Result<Concurrency> {
+        let batch = match nothing {
+            true => Batch::NewFiles,
+            false => Batch::Files,
+        };
+        self.plan_batch(sizes, |_| Some(Listed::Unknown), 0, batch)
+    }
+
     pub(super) fn comparison_workers(
         &self,
         sizes: impl Iterator<Item = u64>,
     ) -> Result<Concurrency> {
-        self.plan_batch(sizes, |_| Some(Listed::Unknown), 0, false)
+        self.plan_batch(sizes, |_| Some(Listed::Unknown), 0, Batch::Lookups)
     }
 
     pub(super) fn batch_workers(
@@ -387,7 +412,7 @@ impl Engine {
         sizes: impl Iterator<Item = u64>,
         listed: impl Fn(usize) -> Option<Listed>,
     ) -> Result<Concurrency> {
-        self.plan_batch(sizes, listed, 0, true)
+        self.plan_batch(sizes, listed, 0, Batch::Files)
     }
 
     /// Plan the workers of a small batch with a fixed count before deleting. A
@@ -436,7 +461,7 @@ impl Engine {
         } else {
             deletes.min(limit.maximum).saturating_sub(workers)
         };
-        self.plan_batch(prepared, |_| Some(Listed::Unknown), reserve, true)
+        self.plan_batch(prepared, |_| Some(Listed::Unknown), reserve, Batch::Files)
             .map(Some)
     }
 
@@ -445,8 +470,9 @@ impl Engine {
         sizes: impl Iterator<Item = u64>,
         listed: impl Fn(usize) -> Option<Listed>,
         reserve: usize,
-        copying: bool,
+        batch: Batch,
     ) -> Result<Concurrency> {
+        let copying = batch != Batch::Lookups;
         let mut mix = Mix::default();
         let mut empty = 0u64;
         let budget = self.tuning.upload_buffer_bytes;
@@ -652,14 +678,20 @@ impl Engine {
         };
         // For files that are there already, an upload mostly takes a question.
         let are_new = 2 * there <= count.min(FIRST_FILES);
-        let suits = match route {
-            _ if !copying => None,
-            Route::Upload if single_request && are_new => self.first_uploads(average),
-            Route::Download => self.first_downloads(&mix),
-            _ => None,
+        let suits = match batch {
+            Batch::Lookups => None,
+            _ if *route == Route::Upload && single_request && are_new => {
+                self.first_uploads(average)
+            }
+            Batch::NewFiles => self.first_downloads(&mix),
+            Batch::Files => None,
         };
         let suits = suits.map(|suits| suits.min(capacity));
+        let usual = initial;
         let (initial, gradual) = match suits {
+            // If more are faster after all, as on a path of 25 Gbit/s, it takes a few steps
+            // to the usual number.
+            Some(suits) if suits < initial && batch == Batch::NewFiles => (suits, false),
             Some(suits) if suits <= initial => (suits, true),
             _ => (initial, gradual),
         };
@@ -700,6 +732,9 @@ impl Engine {
         } else {
             self.tuning.configure(initial, capacity, gradual);
             self.configure_source(initial, capacity, gradual);
+            if batch == Batch::NewFiles && initial < usual {
+                self.tuning.requests.double_to(usual);
+            }
             // If less than another round of files waits, each gets a slot soon anyway. Small
             // files hardly wait for the path.
             let waits = count >= 2 * initial as u64 && !tiny && *route == Route::Upload;
@@ -883,17 +918,19 @@ impl Engine {
             && !self.short_of_memory();
         self.suits(average).filter(|_| applies)
     }
-    /// The same for a download of small files, if most of it is in files that take one
-    /// request each. Larger ones start with fewer anyway, and a storage helper sends all
-    /// over one connection. On a long round trip, connections take long to come up to speed,
-    /// and more of them make up for that.
+    /// The same for a download of small files to where nothing is yet, if most of it is in
+    /// files that take one request each. Otherwise many may only be looked up. Larger ones
+    /// start with fewer anyway, and tiny ones hardly fill a path. Over a long round trip,
+    /// connections take long to come up to speed, and more of them make up for that.
     fn first_downloads(&self, mix: &Mix) -> Option<usize> {
+        let average = mix.bytes / mix.count;
         let round = self.tuning.ahead().round();
-        let applies = mix.tiny()
+        let applies = (SMALL_DOWNLOAD..1 << 20).contains(&average)
             && mix.divided.1 <= mix.bytes / 2
             && self.options.gateway.is_none()
+            && self.tuning.far()
             && round.is_some_and(|round| round <= SHORT_ROUND);
-        self.suits(mix.bytes / mix.count).filter(|_| applies)
+        self.suits(average).filter(|_| applies)
     }
     fn suits(&self, average: u64) -> Option<usize> {
         if self.args.dry_run || self.bandwidth.is_some() || self.paced_link() {
