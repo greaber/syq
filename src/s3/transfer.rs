@@ -3690,6 +3690,7 @@ impl Engine {
                 without_ranges: self.args.delete
                     && self.signs_source()
                     && self.source_order_is_tested(),
+                checked_again: self.args.delete && self.source_order_is_tested(),
                 each: each.map(|each| each as _),
                 beside_copies: limited.then(|| self.source_requests()),
             },

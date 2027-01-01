@@ -41,8 +41,8 @@
 //! the listings they have started whose first page has not shown yet how
 //! large they are (`Lister::unproven`).
 use super::{
-    lookahead, read, refused, Batch, Entry, Job, LimitedStore, Page, PartFailed, Prune, Store,
-    SPLIT_QUEUE_LIMIT,
+    lookahead, read, refused, Batch, Entry, Job, LimitedStore, Order, Page, PartFailed, Prune,
+    Starts, Store, SPLIT_QUEUE_LIMIT,
 };
 use crate::s3::listing::pattern::Pattern;
 use anyhow::{ensure, Context, Result};
@@ -434,6 +434,9 @@ pub(in crate::s3) struct Expected {
     /// The directories in the last of them.
     children: Vec<String>,
     keys: usize,
+    /// Where to start ranges, if the order of the keys is known.
+    #[serde(default)]
+    starts: Starts,
 }
 
 /// Fewer keys than this are not worth listing in several places.
@@ -441,12 +444,17 @@ const EXPECTED_LEAST: usize = 500;
 /// Keys on each first page of an expected listing, at the least. A connection
 /// starts out slowly, so small pages arrive sooner over a long distance.
 const EXPECTED_KEYS: usize = 250;
+/// How finely to note where keys are. What a listing starts with depends on how many
+/// requests it can send.
+const FINE_KEYS: usize = 64;
+const MOST_STARTS: usize = 256;
 
 impl Expected {
     /// Where the `len` keys are that `key` gives, sorted, under `prefix`.
     /// `None` when a listing of `store` has no use for that.
     pub fn new<'a>(
         store: &impl Store,
+        order: Option<Order>,
         prefix: &str,
         len: usize,
         key: impl Fn(usize) -> &'a str,
@@ -454,6 +462,28 @@ impl Expected {
         if len < EXPECTED_LEAST {
             return None;
         }
+        let directories = Self::directories(store, prefix, len, &key);
+        let Some(order) = order else {
+            return directories;
+        };
+        let parts = (len / FINE_KEYS).min(MOST_STARTS);
+        let start = |part| key(part * len / parts - 1).to_owned();
+        let mut after: Vec<_> = (1..parts).map(start).collect();
+        order.sort(&mut after);
+        let starts = Starts {
+            after,
+            each: len.div_ceil(parts),
+        };
+        let place = directories.unwrap_or_else(|| Self::somewhere(prefix, len));
+        Some(Self { starts, ..place })
+    }
+    /// Only in which directories they are.
+    fn directories<'a>(
+        store: &impl Store,
+        prefix: &str,
+        len: usize,
+        key: impl Fn(usize) -> &'a str,
+    ) -> Option<Self> {
         let mut levels = vec![prefix.to_owned()];
         let mut under = 0..len;
         loop {
@@ -500,6 +530,7 @@ impl Expected {
                         levels,
                         children,
                         keys: len,
+                        starts: Starts::default(),
                     });
                 }
             }
@@ -511,6 +542,22 @@ impl Expected {
             levels: vec![prefix.to_owned()],
             children: Vec::new(),
             keys,
+            starts: Starts::default(),
+        }
+    }
+    /// Where to start ranges, if up to `requests` of them can be sent at once.
+    pub fn starts(&self, requests: usize) -> Starts {
+        let Starts { after, each } = &self.starts;
+        let parts = after.len() + 1;
+        // As many as can run at once, as long as their pages are not very small. Those
+        // would not arrive any sooner.
+        let together = parts
+            .div_ceil(requests.max(1))
+            .max(EXPECTED_KEYS.div_ceil((*each).max(1)));
+        let after = after.iter().skip(together - 1).step_by(together);
+        Starts {
+            after: after.cloned().collect(),
+            each: each * together,
         }
     }
     pub fn prefix(&self) -> &str {
@@ -529,16 +576,29 @@ impl Expected {
             levels: self.levels.iter().map(moved).collect(),
             children: self.children.iter().map(moved).collect(),
             keys: self.keys,
+            starts: Starts {
+                after: self.starts.after.iter().map(moved).collect(),
+                each: self.starts.each,
+            },
         }
     }
     /// Whether there were more keys than a page shows.
     pub fn goes_on(&self) -> bool {
         self.keys > PAGE
     }
-    /// Whether both name the same directories, with about as much in them.
+    /// Whether both name the same directories, with about as much in them, and ranges that
+    /// start where one says divide the other about evenly.
     pub fn agrees(&self, other: &Self) -> bool {
         let (few, many) = (self.keys.min(other.keys), self.keys.max(other.keys));
-        (&self.levels, &self.children) == (&other.levels, &other.children) && many <= 2 * few
+        // Each range asks for a sixteenth more keys than were noted. With fewer, there would
+        // be more ranges than they are worth.
+        let near = match self.starts.after.is_empty() {
+            true => many <= 2 * few,
+            false => 16 * many <= 17 * few,
+        };
+        (&self.levels, &self.children) == (&other.levels, &other.children)
+            && self.starts.divide(&other.starts)
+            && near
     }
     /// What to list first with up to `concurrency` requests at once. `None`
     /// when so few, or so many for the keys, are of no use.
@@ -679,6 +739,7 @@ pub(in crate::s3) async fn list_ahead(
             levels: vec![prefix.to_owned()],
             children: names,
             keys: target * EXPECTED_KEYS,
+            starts: Starts::default(),
         });
         let pages = first_pages(store, &groups).await?;
         Ok(Some((level, (groups, pages))))

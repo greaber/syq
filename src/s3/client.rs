@@ -1798,12 +1798,12 @@ impl ListingObjects {
             Self::Timed(objects) => objects[at].0.as_str(),
         };
         if taken.is_empty() {
-            return Expected::new(store, prefix, count, key);
+            return Expected::new(store, store.order(), prefix, count, key);
         }
         let taken = taken.iter().map(String::as_str);
         let mut keys: Vec<_> = (0..count).map(key).chain(taken).collect();
         keys.sort_unstable();
-        Expected::new(store, prefix, keys.len(), |at| keys[at])
+        Expected::new(store, store.order(), prefix, keys.len(), |at| keys[at])
     }
 }
 impl Listing {
@@ -1902,6 +1902,9 @@ pub(super) struct ListOptions<'a> {
     pub decided: bool,
     /// Whether not to list in ranges.
     pub without_ranges: bool,
+    /// Whether everything is listed again before something is deleted, if this was in
+    /// ranges. So if it is known in which directories the objects are, it is not.
+    pub checked_again: bool,
     /// Given objects as they arrive, if the first page does not come all at once or
     /// others follow it. The listing then returns only the others.
     ///
@@ -2020,6 +2023,7 @@ pub(super) async fn list_limited(
         beside,
         decided,
         without_ranges,
+        checked_again,
         each,
         beside_copies,
     } = options;
@@ -2047,6 +2051,7 @@ pub(super) async fn list_limited(
         root: &'a str,
         discovery_denied: AtomicBool,
         order: Option<engine::Order>,
+        starts: engine::Starts,
         /// Whether its listings have kept to that, and whether there are ranges.
         ordered: AtomicBool,
         ranges: AtomicBool,
@@ -2115,6 +2120,9 @@ pub(super) async fn list_limited(
         fn order(&self) -> Option<engine::Order> {
             self.order.filter(|_| self.ordered.load(Relaxed))
         }
+        fn starts(&self) -> engine::Starts {
+            self.starts.clone()
+        }
         async fn page(
             &self,
             prefix: &str,
@@ -2131,11 +2139,13 @@ pub(super) async fn list_limited(
             prefix: &str,
             token: Option<&str>,
             start_after: Option<&str>,
+            most: usize,
             begun: UnboundedSender<engine::Begun>,
         ) -> Result<engine::Keys> {
             // Copies can begin with these, so the markers have to come first.
             if !self.order.is_some_and(engine::Order::is_settled) {
-                let page = self.inner.page(prefix, false, token, start_after);
+                let inner = &self.inner;
+                let page = inner.request(prefix, false, token, start_after, most as i32);
                 let page = self.ask(prefix, false, token, start_after, page).await?;
                 return Ok(page.into());
             }
@@ -2150,10 +2160,13 @@ pub(super) async fn list_limited(
             let alone = alone && !self.began.load(Relaxed);
             let keys = async {
                 if !alone {
-                    return self.inner.keys(prefix, token, start_after, begun).await;
+                    return self
+                        .inner
+                        .keys(prefix, token, start_after, most, begun)
+                        .await;
                 }
                 let (tell, mut told) = unbounded_channel();
-                let keys = self.inner.keys(prefix, token, start_after, tell);
+                let keys = self.inner.keys(prefix, token, start_after, most, tell);
                 tokio::pin!(keys);
                 let first = tokio::select! {
                     biased;
@@ -2276,11 +2289,12 @@ pub(super) async fn list_limited(
     // A listing of a directory bucket can reach what is in a directory before its
     // marker.
     let each = each.filter(|_| !inner.slash_only());
-    let store = Checked {
+    let mut store = Checked {
         inner,
         root: prefix,
         discovery_denied: AtomicBool::new(false),
         order: listing::order(endpoint, bucket).filter(|_| !without_ranges),
+        starts: engine::Starts::default(),
         ordered: AtomicBool::new(true),
         ranges: AtomicBool::new(false),
         first: std::sync::Mutex::new(first),
@@ -2322,11 +2336,24 @@ pub(super) async fn list_limited(
     } else {
         concurrency
     };
-    let mut plan = places
-        .and_then(|seen| seen.expected(prefix))
-        .and_then(|expected| expected.plan(&store, width));
-    let mut ahead =
-        again && places.is_some() && plan.is_none() && engine::split::goes_ahead(&store, width);
+    let expected = places.and_then(|seen| seen.expected(prefix));
+    let plan = expected.clone();
+    let mut plan = plan.and_then(|expected| expected.plan(&store, width));
+    // If objects are given to somebody early, a file could be copied before the marker of
+    // its directory is known.
+    let in_ranges = store.order.is_some() && concurrency > 1 && given.each.is_none();
+    if in_ranges && !(checked_again && plan.is_some()) {
+        let starts = expected.map(|expected| expected.starts(width));
+        store.starts = starts.unwrap_or_default();
+    }
+    if !store.starts.after.is_empty() {
+        plan = None;
+    }
+    let mut ahead = again
+        && places.is_some()
+        && plan.is_none()
+        && store.starts.after.is_empty()
+        && engine::split::goes_ahead(&store, width);
     let mut fallback = false;
     let forget = || {
         if let Some(seen) = seen {
@@ -2339,6 +2366,7 @@ pub(super) async fn list_limited(
             probes: AtomicUsize::new(if fallback { 0 } else { LOOKAHEAD_PROBES }),
         });
         let mut objects = ListingObjects::new(retain_times);
+        store.ranges.store(false, Relaxed);
         if plan.is_some() || ahead {
             let mut emit = |entry: engine::Entry| {
                 // This takes several pages.
@@ -2444,7 +2472,8 @@ pub(super) async fn list_limited(
                 objects.sort();
                 if let Some(seen) = places {
                     // These name no directory where many objects are beside them.
-                    let places = (!given.forgotten && given.direct <= engine::split::PAGE)
+                    let many = given.direct > engine::split::PAGE && store.order().is_none();
+                    let places = (!given.forgotten && !many)
                         .then(|| objects.places(given.all(), &store, prefix))
                         .flatten();
                     // Where a policy refuses such requests, they are no use.
@@ -2457,6 +2486,11 @@ pub(super) async fn list_limited(
                     objects,
                     excluded,
                 });
+            }
+            // A policy could refuse smaller pages than usual.
+            Err(error) if !store.starts.after.is_empty() && denied(&error) => {
+                store.starts = engine::Starts::default();
+                forget();
             }
             // Exact-prefix IAM policies can permit the original LIST while
             // denying discovery or child prefixes. No caller has consumed the

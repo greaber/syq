@@ -1190,13 +1190,14 @@ fn place(keys: &[String], root: &str) -> Expected {
     keys.sort();
     // Small trees are not worth it, and are here for their shapes.
     let store = Fake::new([], Order::Bytes);
-    let mut expected = Expected::new(&store, root, keys.len().max(EXPECTED_LEAST), |at| {
+    let mut expected = Expected::new(&store, None, root, keys.len().max(EXPECTED_LEAST), |at| {
         &keys[at.min(keys.len() - 1)]
     })
     .unwrap_or(Expected {
         levels: vec![root.to_owned()],
         children: Vec::new(),
         keys: 0,
+        starts: Starts::default(),
     });
     expected.keys = expected.keys.max(PAGE);
     expected
@@ -1438,7 +1439,7 @@ async fn an_expected_listing_is_not_for_every_service() {
     for (large, used) in [(PAGE, true), (PAGE + 1, false)] {
         let keys = (0..large).map(|i| format!("a/{i:05}"));
         let keys: Vec<_> = keys.chain(["b/1".to_owned()]).collect();
-        let places = Expected::new(&store, "", keys.len(), |at| &keys[at]);
+        let places = Expected::new(&store, None, "", keys.len(), |at| &keys[at]);
         assert_eq!(places.is_some(), used);
     }
     // Few requests at once, or names that have nothing in common.
@@ -1454,12 +1455,75 @@ async fn an_expected_listing_is_not_for_every_service() {
     assert!(many.plan(&store, 32).is_none());
 }
 
+/// Where ranges start depends on how many requests there can be at once. Each has enough
+/// keys to be worth a request, and no more than a page shows.
+#[test]
+fn a_listing_shows_where_to_start_ranges_next_time() {
+    let store = Fake::new([], Order::Bytes);
+    let order = Some(engine::Order::Bytes);
+    let note = |count: usize| {
+        let keys: Vec<_> = (0..count).map(|i| format!("p/{i:07}")).collect();
+        Expected::new(&store, order, "p/", count, |at| &keys[at])
+    };
+    assert_eq!(note(EXPECTED_LEAST - 1), None);
+    for (count, requests, parts) in [
+        (600, 32, 3),
+        (2000, 32, 8),
+        (6000, 32, 24),
+        (20_000, 32, 32),
+        (20_000, 16, 16),
+        (100_000, 32, 32),
+        (1_000_000, 32, 32),
+        (1_000_000, 200, 128),
+        (100_000, 2, 2),
+    ] {
+        let note = note(count).unwrap();
+        let starts = note.starts(requests);
+        let all = starts.after.len() + 1;
+        assert_eq!(all, parts, "{count} {requests}");
+        assert!(starts.each * all >= count, "{count} {requests}");
+        assert!(starts.after.is_sorted());
+        let same: Expected = serde_json::from_slice(&serde_json::to_vec(&note).unwrap()).unwrap();
+        assert!(same == note && same.agrees(&note));
+    }
+    // Notes are only written again once they are of little use.
+    let noted = |keys: &mut dyn Iterator<Item = usize>| {
+        let keys: Vec<_> = keys.map(|i| format!("p/{i:07}")).collect();
+        Expected::new(&store, order, "p/", keys.len(), |at| &keys[at]).unwrap()
+    };
+    let all = noted(&mut (0..20_000));
+    for (now, same) in [
+        (noted(&mut (0..19_000)), true),
+        (noted(&mut (0..20_000).filter(|i| i % 20 > 0)), true),
+        (noted(&mut (0..20_000).filter(|i| i % 7 > 0)), false),
+        (noted(&mut (0..20_200)), true),
+        // Many have gone from one place, are new in one, or have other names.
+        (noted(&mut (9500..20_000)), false),
+        (noted(&mut (0..25_000)), false),
+        (noted(&mut (50_000..70_000)), false),
+    ] {
+        assert_eq!(all.agrees(&now), same, "{}", now.keys);
+    }
+    // They are in the order of the service.
+    let order = Some(engine::Order::Composed);
+    let mut keys: Vec<_> = (0..600).map(|i| format!("e\u{301}/{i:04}")).collect();
+    keys.extend((0..5400).map(|i| format!("f/{i:04}")));
+    let starts = Expected::new(&store, order, "", keys.len(), |at| &keys[at]);
+    let after = starts.unwrap().starts(32).after;
+    assert_eq!(after.len(), 23);
+    let last = after.iter().position(|key| key.starts_with('e')).unwrap();
+    assert!(after[..last].iter().all(|key| key.starts_with("f/")) && last > 18);
+    // Another prefix has its own.
+    let moved = note(2000).unwrap().moved("q/r/").starts(32);
+    assert!(moved.after.iter().all(|key| key.starts_with("q/r/0")));
+}
+
 #[test]
 fn a_listing_shows_where_to_look_next_time() {
     let places = |keys: Vec<String>, root: &str| {
         let at = |at: usize| keys[at].as_str();
         let store = Fake::new([], Order::Bytes);
-        Expected::new(&store, root, keys.len(), at)
+        Expected::new(&store, None, root, keys.len(), at)
             .map(|found| (found.levels.len(), found.children))
     };
     let two = |root: &str| {
