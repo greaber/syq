@@ -2011,7 +2011,7 @@ pub(super) async fn list_limited(
     };
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
-    use tokio::sync::oneshot;
+    use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
     /// Whether the service could not answer, however it was asked.
     fn unanswered(error: &anyhow::Error) -> bool {
         error
@@ -2104,70 +2104,131 @@ pub(super) async fn list_limited(
             token: Option<&str>,
             start_after: Option<&str>,
         ) -> Result<Page> {
-            self.ask(prefix, delimiter, token, start_after, None).await
+            let page = self.inner.page(prefix, delimiter, token, start_after);
+            self.ask(prefix, delimiter, token, start_after, page).await
         }
 
-        async fn page_begun(
+        async fn keys(
             &self,
             prefix: &str,
             token: Option<&str>,
             start_after: Option<&str>,
-            begun: oneshot::Sender<Vec<engine::Entry>>,
-        ) -> Result<Page> {
+            begun: UnboundedSender<engine::Begun>,
+        ) -> Result<engine::Keys> {
             // Copies can begin with these, so the markers have to come first.
-            let begun = Some(begun).filter(|_| self.order.is_some_and(engine::Order::is_settled));
-            self.ask(prefix, false, token, start_after, begun).await
+            if !self.order.is_some_and(engine::Order::is_settled) {
+                let page = self.inner.page(prefix, false, token, start_after);
+                let page = self.ask(prefix, false, token, start_after, page).await?;
+                return Ok(page.into());
+            }
+            self.ranges.fetch_or(start_after.is_some(), Relaxed);
+            let alone = prefix == self.root && token.is_none() && start_after.is_none();
+            if alone {
+                if let Some(page) = self.first.lock().unwrap().take() {
+                    self.goes_on.fetch_or(page.next.is_some(), Relaxed);
+                    return Ok(page.into());
+                }
+            }
+            let alone = alone && !self.began.load(Relaxed);
+            let keys = async {
+                if !alone {
+                    return self.inner.keys(prefix, token, start_after, begun).await;
+                }
+                let (tell, mut told) = unbounded_channel();
+                let keys = self.inner.keys(prefix, token, start_after, tell);
+                tokio::pin!(keys);
+                let first = tokio::select! {
+                    biased;
+                    Some(first) = told.recv() => first,
+                    keys = &mut keys => {
+                        // All of it came at once.
+                        while let Ok(some) = told.try_recv() {
+                            let _ = begun.send(some);
+                        }
+                        return keys;
+                    }
+                };
+                // Copies can begin with these. From now on, the rest of the page counts
+                // with them.
+                self.goes_on.store(true, Relaxed);
+                let slot = match self.beside_copies {
+                    Some(requests) => Some(requests.acquire().await),
+                    None => None,
+                };
+                // The listing may have ended.
+                let _ = begun.send(first);
+                let rest = async {
+                    loop {
+                        tokio::select! {
+                            biased;
+                            Some(more) = told.recv() => drop(begun.send(more)),
+                            keys = &mut keys => {
+                                while let Ok(more) = told.try_recv() {
+                                    let _ = begun.send(more);
+                                }
+                                return keys;
+                            }
+                        }
+                    }
+                };
+                match slot {
+                    Some(slot) => slot.run(rest).await,
+                    None => rest.await,
+                }
+            };
+            let keys = self.send(alone, prefix != self.root, keys).await?;
+            if self.decided {
+                keys.ensure_decided()?;
+            }
+            self.goes_on.fetch_or(keys.next.is_some(), Relaxed);
+            Ok(keys)
         }
     }
     impl Checked<'_> {
+        /// Ask for a page with `page`, which is not sent if the page is there already.
         async fn ask(
             &self,
             prefix: &str,
             delimiter: bool,
             token: Option<&str>,
             start_after: Option<&str>,
-            begun: Option<oneshot::Sender<Vec<engine::Entry>>>,
+            page: impl std::future::Future<Output = Result<Page>>,
         ) -> Result<Page> {
             // The engine still validates, filters and orders the page.
             // A retry or fallback starts a new listing.
-            let first = !delimiter && token.is_none();
+            let first = !delimiter && token.is_none() && start_after.is_none();
             self.ranges.fetch_or(start_after.is_some(), Relaxed);
-            if prefix == self.root && first && start_after.is_none() {
+            if prefix == self.root && first {
                 if let Some(page) = self.first.lock().unwrap().take() {
                     self.note(&page, None, None);
                     return Ok(page);
                 }
             }
+            let alone = prefix == self.root && first && !self.began.load(Relaxed);
+            let page = self.send(alone, delimiter || prefix != self.root, page);
+            let page = page.await?;
+            if self.decided && !delimiter {
+                page.ensure_decided()?;
+            }
+            if !delimiter {
+                self.note(&page, token, start_after);
+            }
+            Ok(page)
+        }
+
+        /// Send a request within the limits. The first page is `alone`, as no copy can
+        /// have begun. A policy can refuse one that only helps `discovery`.
+        async fn send<T>(
+            &self,
+            alone: bool,
+            discovery: bool,
+            page: impl std::future::Future<Output = Result<T>>,
+        ) -> Result<T> {
             let _slot = match self.slots {
                 Some(slots) => Some(slots.acquire().await?),
                 None => None,
             };
             let began = self.began.load(Relaxed);
-            let alone = prefix == self.root && first && start_after.is_none() && !began;
-            let page = async {
-                let Some(begun) = begun else {
-                    return self.inner.page(prefix, delimiter, token, start_after).await;
-                };
-                let (tell, told) = oneshot::channel();
-                let page = self.inner.page_begun(prefix, token, start_after, tell);
-                tokio::pin!(page);
-                let entries = tokio::select! {
-                    biased;
-                    Ok(entries) = told => entries,
-                    page = &mut page => return page,
-                };
-                // Only a page that others follow tells this.
-                self.goes_on.store(true, Relaxed);
-                // Copies can begin now, so the rest of this page counts with them. The
-                // listing may have ended.
-                let Some(requests) = self.beside_copies.filter(|_| alone) else {
-                    let _ = begun.send(entries);
-                    return page.await;
-                };
-                let slot = requests.acquire().await;
-                let _ = begun.send(entries);
-                slot.run(page).await
-            };
             let page = async {
                 match began {
                     true => transport::apart(page).await,
@@ -2179,18 +2240,9 @@ pub(super) async fn list_limited(
                 None => page.await,
             };
             page.inspect_err(|error| {
-                if (delimiter || prefix != self.root) && denied(error) {
+                if discovery && denied(error) {
                     self.discovery_denied.store(true, Relaxed);
                 }
-            })
-            .and_then(|page| {
-                if self.decided && !delimiter {
-                    page.ensure_decided()?;
-                }
-                if !delimiter {
-                    self.note(&page, token, start_after);
-                }
-                Ok(page)
             })
         }
     }

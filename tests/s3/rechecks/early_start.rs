@@ -771,15 +771,18 @@ fn a_request_limit_holds_for_a_listing_beside_copies() {
 /// From then on, that page counts, too.
 #[test]
 fn a_download_begins_within_the_first_page_and_keeps_to_a_request_limit() {
-    let keys: Vec<_> = (0..1500).map(|f| format!("d/{f:04}")).collect();
-    let store = listed(&keys.iter().map(String::as_str).collect::<Vec<_>>(), 0);
-    store.state.slow.store(5, Ordering::Relaxed);
-    store.state.halves.store(16, Ordering::Relaxed);
-    let some = "--where=src.path glob '**/00*'";
-    let limit = "--resource-limits=s3-requests=4";
-    let counts = store.cp(&["--from", "s3://bucket", "d", some, limit, "--as", "out"]);
-    assert_eq!(asked(&counts, "GET"), 100);
-    assert_eq!(store.state.most.load(Ordering::Relaxed), 4);
+    // Also if that is the only one.
+    for count in [1500, 300] {
+        let keys: Vec<_> = (0..count).map(|f| format!("d/{f:04}")).collect();
+        let store = listed(&keys.iter().map(String::as_str).collect::<Vec<_>>(), 0);
+        store.state.slow.store(5, Ordering::Relaxed);
+        store.state.halves.store(16, Ordering::Relaxed);
+        let some = "--where=src.path glob '**/00*'";
+        let limit = "--resource-limits=s3-requests=4";
+        let counts = store.cp(&["--from", "s3://bucket", "d", some, limit, "--as", "out"]);
+        assert_eq!(asked(&counts, "GET"), 100);
+        assert_eq!(store.state.most.load(Ordering::Relaxed), 4);
+    }
 }
 
 /// How a move runs its copy.

@@ -8,7 +8,7 @@
 //!
 //! It gets the original body when that holds anything unexpected. Then the SDK
 //! decides what to make of it, or reports what is wrong with it.
-use super::engine::Entry;
+use super::{block::Block, engine::Begun};
 use anyhow::{Context as _, Result};
 use aws_smithy_runtime_api::{
     box_error::BoxError,
@@ -20,17 +20,21 @@ use aws_smithy_runtime_api::{
 use aws_smithy_types::{body::SdkBody, config_bag::ConfigBag};
 use bytes::Bytes;
 use http_body::{Body, Frame};
+use memchr::{memchr, memchr2};
 use std::{
+    borrow::Cow,
     pin::Pin,
     sync::{Arc, Mutex},
     task::{ready, Context, Poll},
 };
-use tokio::sync::oneshot;
+use tokio::sync::mpsc::UnboundedSender;
 
 /// What a response to ListObjectsV2 holds.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(super) struct Listed {
-    pub entries: Vec<Entry>,
+    pub objects: Block,
+    /// How many of this response were told before.
+    pub told: usize,
     pub prefixes: Vec<String>,
     pub truncated: Option<bool>,
     pub token: Option<String>,
@@ -40,14 +44,39 @@ pub(super) struct Listed {
 }
 
 /// URL encoding lets keys hold characters XML cannot carry.
-pub(super) fn decoded(value: &str) -> Result<String> {
+fn decoded(value: &str) -> Result<Cow<'_, str>> {
     if !value.bytes().any(|byte| matches!(byte, b'%' | b'+')) {
-        return Ok(value.to_owned());
+        return Ok(value.into());
     }
     let value = value.replace('+', " ");
     let value = percent_encoding::percent_decode_str(&value).decode_utf8();
     let value = value.context("S3 listing returned a key that is not UTF-8")?;
-    Ok(value.into_owned())
+    Ok(value.into_owned().into())
+}
+
+/// Append `value`, decoded.
+fn decode(value: &str, to: &mut String) -> Result<()> {
+    let (start, mut rest) = (to.len(), value);
+    while let Some(at) = memchr2(b'%', b'+', rest.as_bytes()) {
+        to.push_str(&rest[..at]);
+        let byte = match rest.as_bytes()[at] {
+            b'+' => Some((b' ', 1)),
+            _ => {
+                let hex = rest.get(at + 1..at + 3).filter(|hex| !hex.starts_with('+'));
+                hex.and_then(|hex| Some((u8::from_str_radix(hex, 16).ok()?, 3)))
+            }
+        };
+        let Some((byte, length)) = byte.filter(|(byte, _)| byte.is_ascii()) else {
+            // Part of another character, or no code.
+            to.truncate(start);
+            to.push_str(&decoded(value)?);
+            return Ok(());
+        };
+        to.push(char::from(byte));
+        rest = &rest[at + length..];
+    }
+    to.push_str(rest);
+    Ok(())
 }
 
 impl Listed {
@@ -56,19 +85,25 @@ impl Listed {
     /// contain '%' and '+'.
     pub fn decode(&mut self) -> Result<()> {
         if self.encoded {
-            let keys = self.entries.iter_mut().map(|entry| &mut entry.key);
-            for key in keys.chain(&mut self.prefixes) {
-                if key.bytes().any(|byte| matches!(byte, b'%' | b'+')) {
-                    *key = decoded(key)?;
+            if !self.plain() {
+                self.objects = self.objects.with_keys(decode)?;
+            }
+            for prefix in &mut self.prefixes {
+                if let Cow::Owned(name) = decoded(prefix)? {
+                    *prefix = name;
                 }
             }
         }
         Ok(())
     }
+    /// Whether no key looks encoded.
+    fn plain(&self) -> bool {
+        let plain = |text: &str| memchr2(b'%', b'+', text.as_bytes()).is_none();
+        plain(self.objects.text()) || self.objects.iter().all(|object| plain(object.key))
+    }
     /// Whether it is certain what the keys are, although more may follow.
     fn certain(&self) -> bool {
-        let plain = |entry: &Entry| !entry.key.bytes().any(|byte| matches!(byte, b'%' | b'+'));
-        self.encoded || self.entries.iter().all(plain)
+        self.encoded || self.plain()
     }
 }
 
@@ -88,16 +123,25 @@ struct Rest<'a>(&'a str);
 impl<'a> Rest<'a> {
     /// The text up to the next tag, and the tag.
     fn next(&mut self) -> Option<(&'a str, Tag<'a>)> {
-        let (text, rest) = self.0.split_once('<')?;
-        let (tag, rest) = rest.split_once('>')?;
-        let (name, tag) = match (tag.strip_prefix('/'), tag.strip_suffix('/')) {
-            (Some(name), _) => (name, Tag::End(name)),
-            (_, Some(name)) => (name.trim_ascii_end(), Tag::Empty(name.trim_ascii_end())),
-            _ => (tag, Tag::Start(tag)),
+        let (text, tag) = self.0.split_at(memchr(b'<', self.0.as_bytes())?);
+        let tag = &tag[1..];
+        let (ends, tag) = tag
+            .strip_prefix('/')
+            .map_or((false, tag), |tag| (true, tag));
+        let plain = |byte: &u8| byte.is_ascii_alphanumeric();
+        let (name, rest) = tag.split_at(tag.bytes().position(|byte| !plain(&byte))?);
+        let tag = match (ends, rest.strip_prefix('>')) {
+            _ if name.is_empty() => return None,
+            (true, Some(_)) => Tag::End(name),
+            (false, Some(_)) => Tag::Start(name),
+            (true, None) => return None,
+            (false, None) => {
+                let rest = rest.trim_ascii_start();
+                self.0 = rest.strip_prefix("/>")?;
+                return Some((text, Tag::Empty(name)));
+            }
         };
-        let plain = !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_alphanumeric());
-        plain.then_some(())?;
-        self.0 = rest;
+        self.0 = &rest[1..];
         Some((text, tag))
     }
     /// What comes before the contents of the element `name`, the only one that can
@@ -127,13 +171,21 @@ impl<'a> Rest<'a> {
     }
     /// The text of the element `name`, which has begun and holds only that.
     fn text(&mut self, name: &str) -> Option<&'a str> {
-        match self.next()? {
-            (text, Tag::End(end)) if end == name => Some(text),
-            _ => None,
-        }
+        let (text, end) = self.0.split_at(memchr(b'<', self.0.as_bytes())?);
+        self.0 = end
+            .strip_prefix("</")?
+            .strip_prefix(name)?
+            .strip_prefix('>')?;
+        Some(text)
     }
     /// Skip the rest of the element `name`, which has begun.
     fn skip(&mut self, name: &'a str) -> Option<()> {
+        // Most hold only text.
+        let mut simple = Rest(self.0);
+        if simple.text(name).is_some() {
+            *self = simple;
+            return Some(());
+        }
         let mut open = vec![name];
         while let Some(name) = open.last() {
             match self.next()?.1 {
@@ -147,21 +199,16 @@ impl<'a> Rest<'a> {
     }
 }
 
-/// Text with its entities replaced.
-fn unescaped(text: &str) -> Option<String> {
-    if !text.contains('&') {
-        return Some(text.to_owned());
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut pieces = text.split('&');
-    out.push_str(pieces.next()?);
-    for piece in pieces {
-        let (entity, rest) = piece.split_once(';')?;
+/// Append `text` with its entities replaced.
+fn unescape(mut text: &str, out: &mut String) -> Option<()> {
+    while let Some(at) = memchr(b'&', text.as_bytes()) {
+        out.push_str(&text[..at]);
+        let (entity, rest) = text[at + 1..].split_once(';')?;
         out.push(match entity {
+            "quot" => '"',
             "amp" => '&',
             "lt" => '<',
             "gt" => '>',
-            "quot" => '"',
             "apos" => '\'',
             _ => {
                 let number = entity.strip_prefix('#')?;
@@ -172,9 +219,14 @@ fn unescaped(text: &str) -> Option<String> {
                 char::from_u32(number.ok()?)?
             }
         });
-        out.push_str(rest);
+        text = rest;
     }
-    Some(out)
+    out.push_str(text);
+    Some(())
+}
+fn unescaped(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    unescape(text, &mut out).map(|()| out)
 }
 
 /// The time `2018-07-09T20:39:21.000Z`, in seconds and nanoseconds since the
@@ -228,20 +280,18 @@ fn time(text: &str) -> Option<(i64, u32)> {
     Some((days * 86_400 + hour * 3600 + minute * 60 + second, nanos))
 }
 
-/// An object, whose element has begun.
-fn object(rest: &mut Rest) -> Option<Entry> {
+/// Add an object, whose element has begun, to `objects`.
+fn object(rest: &mut Rest, objects: &mut Block) -> Option<()> {
     let (mut key, mut size) = (None, None);
-    let (mut last_modified, mut etag, mut storage_class) = (None, None, None);
+    let (mut last_modified, mut etag, mut storage_class) = (None, "", "");
     loop {
         match rest.next()?.1 {
             Tag::End("Contents") => break,
-            Tag::Start("Key") => key = Some(unescaped(rest.text("Key")?)?),
+            Tag::Start("Key") => key = Some(rest.text("Key")?),
             Tag::Start("Size") => size = Some(rest.text("Size")?.parse().ok()?),
             Tag::Start("LastModified") => last_modified = Some(time(rest.text("LastModified")?)?),
-            Tag::Start("ETag") => etag = Some(unescaped(rest.text("ETag")?)?),
-            Tag::Start("StorageClass") => {
-                storage_class = Some(unescaped(rest.text("StorageClass")?)?.as_str().into());
-            }
+            Tag::Start("ETag") => etag = rest.text("ETag")?,
+            Tag::Start("StorageClass") => storage_class = rest.text("StorageClass")?,
             // This is only there if asked for.
             Tag::Start("RestoreStatus") => return None,
             Tag::Start(other) => rest.skip(other)?,
@@ -249,13 +299,8 @@ fn object(rest: &mut Rest) -> Option<Entry> {
             Tag::Empty(_) | Tag::End(_) => return None,
         }
     }
-    Some(Entry {
-        key: key?,
-        size: size?,
-        last_modified,
-        etag,
-        storage_class,
-    })
+    let texts = [key?, etag, storage_class].map(|text| |to: &mut String| unescape(text, to));
+    objects.push(texts, size?, last_modified)
 }
 
 /// A directory, whose element has begun.
@@ -321,7 +366,7 @@ impl Parser {
         let listed = &mut self.listed;
         match tag {
             Tag::End("ListBucketResult") => self.ended = true,
-            Tag::Start("Contents") => listed.entries.push(object(rest)?),
+            Tag::Start("Contents") => object(rest, &mut listed.objects)?,
             Tag::Start("CommonPrefixes") => listed.prefixes.push(common_prefix(rest)?),
             Tag::Start(name @ "IsTruncated") => {
                 listed.truncated = Some(rest.text(name)?.parse().ok()?);
@@ -349,14 +394,14 @@ impl Parser {
     }
 }
 
-/// Objects that make the start of a page worth telling.
+/// Objects that are worth telling before the rest of a page.
 const ENOUGH: usize = 16;
 
 #[derive(Debug, Default)]
 struct Shared {
     listed: Option<Listed>,
-    /// Told once what a page begins with.
-    begun: Option<oneshot::Sender<Vec<Entry>>>,
+    /// Told of the objects of the first response as they come.
+    begun: Option<UnboundedSender<Begun>>,
 }
 
 /// Takes the place of the SDK in reading the response to ListObjectsV2.
@@ -364,7 +409,7 @@ struct Shared {
 pub(super) struct Reader(Arc<Mutex<Shared>>);
 
 impl Reader {
-    pub fn new(begun: Option<oneshot::Sender<Vec<Entry>>>) -> Self {
+    pub fn new(begun: Option<UnboundedSender<Begun>>) -> Self {
         let listed = None;
         Self(Arc::new(Mutex::new(Shared { listed, begun })))
     }
@@ -384,23 +429,34 @@ impl Intercept for Reader {
         _: &RuntimeComponents,
         _: &mut ConfigBag,
     ) -> Result<(), BoxError> {
-        // The one before may have ended halfway.
-        self.0.lock().unwrap().listed = None;
+        // The one before may have ended halfway. Then this one has all of the page.
+        let begun = {
+            let mut shared = self.0.lock().unwrap();
+            shared.listed = None;
+            shared.begun.take()
+        };
         let response = context.response_mut();
         if response.status().as_u16() == 200 && !response.headers().contains_key("content-encoding")
         {
+            let length = response.headers().get("content-length");
+            let length = length.and_then(|length| length.parse().ok()).unwrap_or(0);
             let body = std::mem::replace(response.body_mut(), SdkBody::taken());
             *response.body_mut() = SdkBody::from_body_1_x(Arriving {
                 body,
-                document: Vec::new(),
+                document: Vec::with_capacity(length.min(LARGE)),
                 parser: Parser::default(),
                 shared: self.0.clone(),
+                begun,
+                told: 0,
                 left: None,
             });
         }
         Ok(())
     }
 }
+
+/// More than a page has.
+const LARGE: usize = 1 << 20;
 
 /// All that is left for the SDK.
 const NOTHING: &[u8] = b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
@@ -410,6 +466,8 @@ struct Arriving {
     document: Vec<u8>,
     parser: Parser,
     shared: Arc<Mutex<Shared>>,
+    begun: Option<UnboundedSender<Begun>>,
+    told: usize,
     /// What the SDK gets, once the body has ended.
     left: Option<Option<Bytes>>,
 }
@@ -420,25 +478,31 @@ impl Arriving {
         self.parser.read(&self.document);
         self.tell();
     }
-    /// Tell what the page begins with, once it is certain that more pages follow
-    /// and what its names are. Cloudflare R2 only says both at the end.
-    fn tell(&self) {
-        let listed = &self.parser.listed;
-        let enough = listed.entries.len() >= ENOUGH && listed.truncated == Some(true);
-        let enough = enough && listed.prefixes.is_empty();
+    /// Tell what has come, once it is certain whether other pages follow and what the
+    /// names are. Cloudflare R2 only says both at the end.
+    fn tell(&mut self) {
+        let listed = &mut self.parser.listed;
+        let (Some(begun), Some(more)) = (&self.begun, listed.truncated) else {
+            return;
+        };
+        let enough = listed.objects.len() >= ENOUGH && listed.prefixes.is_empty();
         if !enough || self.parser.ended || !listed.certain() {
             return;
         }
-        if let Some(begun) = self.shared.lock().unwrap().begun.take() {
-            let mut shown = Listed {
-                entries: listed.entries.clone(),
-                encoded: listed.encoded,
-                ..Listed::default()
-            };
-            if shown.decode().is_ok() {
+        let mut some = Listed {
+            objects: std::mem::take(&mut listed.objects),
+            encoded: listed.encoded,
+            ..Listed::default()
+        };
+        // A name that is wrong fails with the rest of the page.
+        match some.decode() {
+            Ok(()) => {
+                self.told += some.objects.len();
+                let objects = some.objects.into();
                 // Nobody may be waiting any more.
-                let _ = begun.send(shown.entries);
+                let _ = begun.send(Begun { objects, more });
             }
+            Err(_) => listed.objects = some.objects,
         }
     }
     fn end(&mut self) -> Bytes {
@@ -447,7 +511,8 @@ impl Arriving {
         if !self.parser.ended || !after.trim_ascii().is_empty() {
             return document.into();
         }
-        let listed = std::mem::take(&mut self.parser.listed);
+        let mut listed = std::mem::take(&mut self.parser.listed);
+        listed.told = self.told;
         self.shared.lock().unwrap().listed = Some(listed);
         Bytes::from_static(NOTHING)
     }

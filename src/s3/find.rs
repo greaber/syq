@@ -33,7 +33,7 @@ use std::{
     sync::atomic::AtomicUsize,
     task::{Poll, Waker},
 };
-use tokio::sync::oneshot;
+use tokio::sync::mpsc::UnboundedSender;
 
 /// The most objects looked up under `--limit` beyond the matches still wanted.
 const LIMIT_AHEAD: usize = 32;
@@ -1044,29 +1044,26 @@ impl<W: Write> Store for Paced<'_, '_, '_, W> {
         self.pace(prefix, delimiter, page).await
     }
 
-    async fn page_begun(
+    async fn keys(
         &self,
         prefix: &str,
         token: Option<&str>,
         start_after: Option<&str>,
-        begun: oneshot::Sender<Vec<Entry>>,
-    ) -> Result<Page> {
-        let page = self
-            .state
-            .finder
-            .store
-            .page_begun(prefix, token, start_after, begun);
-        self.pace(prefix, false, page).await
+        begun: UnboundedSender<engine::Begun>,
+    ) -> Result<engine::Keys> {
+        let store = self.state.finder.store;
+        let keys = store.keys(prefix, token, start_after, begun);
+        self.pace(prefix, false, keys).await
     }
 }
 
 impl<W: Write> Paced<'_, '_, '_, W> {
-    async fn pace(
+    async fn pace<T>(
         &self,
         prefix: &str,
         delimiter: bool,
-        page: impl Future<Output = Result<Page>>,
-    ) -> Result<Page> {
+        page: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
         self.state.room().await;
         self.state.finder.out.borrow_mut().flush()?;
         self.state.check()?;

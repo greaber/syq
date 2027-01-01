@@ -46,8 +46,7 @@ struct State {
     /// Milliseconds before an answer to a question, and before the second half of
     /// an object.
     slow: AtomicUsize,
-    /// How many objects have to be asked for before the second half of each page that
-    /// others follow.
+    /// How many objects have to be asked for before the second half of each page.
     halves: AtomicUsize,
     pauses: AtomicUsize,
     /// Refuse a listing that starts after a key.
@@ -390,7 +389,7 @@ fn respond(
                 fields.push(("x-goog-metageneration".into(), "1".into()));
             }
             let reads = state.halves.load(Ordering::Relaxed);
-            if more && reads > 0 {
+            if reads > 0 && delimiter.is_empty() {
                 drop(objects);
                 // It is under way until all of it is sent.
                 let active = state.active.fetch_add(1, Ordering::Relaxed) + 1;

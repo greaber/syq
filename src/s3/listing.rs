@@ -1,6 +1,7 @@
 //! ListObjectsV2 listings: `find` and `ls`, `map`, and copy, download and
 //! removal planning.
 mod arriving;
+pub(super) mod block;
 pub(super) mod engine;
 pub(super) mod ordered;
 pub(super) mod pattern;
@@ -9,10 +10,11 @@ mod tests;
 
 use anyhow::{Context, Result};
 use arriving::{Listed, Reader};
-use engine::{Entry, Order, Page, Store};
+use block::Block;
+use engine::{Begun, Entry, Keys, Order, Page, Store};
 #[cfg(test)]
 use pattern::Pattern;
-use tokio::sync::oneshot;
+use tokio::sync::mpsc::UnboundedSender;
 
 /// ListObjectsV2 pages for every S3 listing: `find` and `ls`, `map`, and
 /// copy, download and removal planning.
@@ -252,6 +254,26 @@ pub(super) fn before_deleting(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
+/// What an answer shows.
+struct Shown {
+    objects: Block,
+    /// How many were told before.
+    told: usize,
+    prefixes: Vec<String>,
+    next: Option<String>,
+    complete: bool,
+}
+impl From<Shown> for Page {
+    fn from(shown: Shown) -> Self {
+        Self {
+            entries: shown.objects.iter().map(|object| object.entry()).collect(),
+            prefixes: shown.prefixes,
+            next: shown.next,
+            complete: shown.complete,
+        }
+    }
+}
+
 /// A response that the SDK has read.
 fn read_by_sdk(
     response: &aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output,
@@ -276,7 +298,8 @@ fn read_by_sdk(
             .to_owned())
     });
     Ok(Listed {
-        entries,
+        objects: entries.into_iter().collect(),
+        told: 0,
         prefixes: prefixes.collect::<Result<_>>()?,
         truncated: response.is_truncated(),
         token: response.next_continuation_token().map(str::to_owned),
@@ -308,15 +331,21 @@ impl Store for S3 {
             .await
     }
 
-    async fn page_begun(
+    async fn keys(
         &self,
         prefix: &str,
         token: Option<&str>,
         start_after: Option<&str>,
-        begun: oneshot::Sender<Vec<Entry>>,
-    ) -> Result<Page> {
-        self.request_begun(prefix, false, token, start_after, 1000, Some(begun))
-            .await
+        begun: UnboundedSender<Begun>,
+    ) -> Result<Keys> {
+        let shown = self.ask(prefix, false, token, start_after, 1000, Some(begun));
+        let shown = shown.await?;
+        Ok(Keys {
+            objects: shown.objects.into(),
+            told: shown.told,
+            next: shown.next,
+            complete: shown.complete,
+        })
     }
 }
 
@@ -337,21 +366,20 @@ impl S3 {
         start_after: Option<&str>,
         max_keys: i32,
     ) -> Result<Page> {
-        self.request_begun(prefix, delimiter, token, start_after, max_keys, None)
-            .await
+        let shown = self.ask(prefix, delimiter, token, start_after, max_keys, None);
+        Ok(shown.await?.into())
     }
 
-    /// [`Self::request`], telling `begun` what the page begins with if others
-    /// follow it.
-    async fn request_begun(
+    /// Ask for a page, and tell `begun` of its objects as they come.
+    async fn ask(
         &self,
         prefix: &str,
         delimiter: bool,
         token: Option<&str>,
         start_after: Option<&str>,
         max_keys: i32,
-        begun: Option<oneshot::Sender<Vec<Entry>>>,
-    ) -> Result<Page> {
+        begun: Option<UnboundedSender<Begun>>,
+    ) -> Result<Shown> {
         // Tigris returns nothing for a delimiter listing that starts after a
         // key ending in '/'; syq never sends StartAfter with a delimiter.
         debug_assert!(!(delimiter && start_after.is_some()));
@@ -399,8 +427,9 @@ impl S3 {
         // Preserve the stricter proof of completion for decisions based
         // on absence. Even an empty token field precludes that proof.
         let complete = listed.truncated == Some(false) && listed.token.is_none();
-        let page = Page {
-            entries: listed.entries,
+        let page = Shown {
+            objects: listed.objects,
+            told: listed.told,
             prefixes: listed.prefixes,
             next,
             complete,
@@ -412,7 +441,7 @@ impl S3 {
                 Some(Page {
                     next: None,
                     complete: false,
-                    ..page
+                    ..page.into()
                 }),
             )
             .into());
@@ -420,7 +449,7 @@ impl S3 {
         if page.next.is_none() && listed.truncated.is_none() {
             return Err(InvalidPagination(
                 "incomplete S3 listing: the service did not say whether more objects follow. Try again, and tell the storage provider if it keeps happening",
-                Some(page),
+                Some(page.into()),
             )
             .into());
         }

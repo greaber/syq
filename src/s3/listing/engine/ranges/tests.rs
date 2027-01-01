@@ -1,12 +1,13 @@
 //! Listings in ranges, from services that list in several orders, and from some
 //! that make mistakes.
 use super::*;
-use crate::s3::listing::engine;
+use crate::s3::listing::{block::Block, engine};
 use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
     time::Duration,
 };
+use tokio::sync::mpsc::UnboundedSender;
 
 /// A service's order, as what it compares for a string.
 type Rank = fn(&str) -> Vec<u8>;
@@ -242,8 +243,8 @@ impl Service {
         delimiter: bool,
         token: Option<&str>,
         after: Option<&str>,
-        begun: Option<oneshot::Sender<Vec<Entry>>>,
-    ) -> Result<Page> {
+        begun: Option<UnboundedSender<Begun>>,
+    ) -> Result<(Page, usize)> {
         self.calls
             .borrow_mut()
             .push((delimiter, after.map(str::to_owned)));
@@ -273,19 +274,39 @@ impl Service {
         }
         self.change();
         let mut page = self.answer(prefix, delimiter, token, after);
-        if let Some(begun) = begun.filter(|_| self.begins && page.next.is_some()) {
-            let _ = begun.send(page.entries.iter().take(50).cloned().collect());
-            if self.calls.borrow().len().is_multiple_of(self.breaks) {
-                if self.fails {
-                    return Err(anyhow::Error::msg("the connection was lost"));
-                }
-                tokio::time::sleep(time).await;
-                self.change();
-                page = self.answer(prefix, delimiter, token, after);
-            }
+        let Some(begun) = begun.filter(|_| self.begins) else {
+            tokio::time::sleep(time * 3 / 4).await;
+            return Ok((page, 0));
+        };
+        // More and more of it comes at a time, and can end anywhere.
+        let breaks = self.calls.borrow().len().is_multiple_of(self.breaks);
+        let (mut some, mut left) = (50, 1 + self.random.borrow_mut().below(5));
+        let mut told = 0;
+        while page.entries.len() > some && left > 0 {
+            let rest = page.entries.split_off(some);
+            let objects: Block = std::mem::replace(&mut page.entries, rest)
+                .into_iter()
+                .collect();
+            told += objects.len();
+            let more = page.next.is_some();
+            let _ = begun.send(Begun {
+                objects: objects.into(),
+                more,
+            });
+            tokio::time::sleep(time / 8).await;
+            (some, left) = (some * 2, left - 1);
         }
-        tokio::time::sleep(time * 3 / 4).await;
-        Ok(page)
+        if breaks {
+            if self.fails {
+                return Err(anyhow::Error::msg("the connection was lost"));
+            }
+            tokio::time::sleep(time).await;
+            self.change();
+            page = self.answer(prefix, delimiter, token, after);
+            told = 0;
+        }
+        tokio::time::sleep(time / 4).await;
+        Ok((page, told))
     }
 }
 
@@ -297,26 +318,31 @@ impl Store for Service {
         token: Option<&str>,
         after: Option<&str>,
     ) -> Result<Page> {
-        self.ask(prefix, delimiter, token, after, None).await
+        let page = self.ask(prefix, delimiter, token, after, None).await?;
+        Ok(page.0)
     }
-    async fn page_begun(
+    async fn keys(
         &self,
         prefix: &str,
         token: Option<&str>,
         after: Option<&str>,
-        begun: oneshot::Sender<Vec<Entry>>,
-    ) -> Result<Page> {
-        self.ask(prefix, false, token, after, Some(begun)).await
+        begun: UnboundedSender<Begun>,
+    ) -> Result<Keys> {
+        let page = self.ask(prefix, false, token, after, Some(begun)).await?;
+        let (page, told) = page;
+        Ok(Keys {
+            told,
+            ..page.into()
+        })
     }
 }
 
 async fn list(service: &Service, prefix: &str, most: usize) -> Result<Vec<String>> {
     let mut keys = Vec::new();
-    let emit = |entry: Entry| {
-        keys.push(entry.key);
+    let mut emit = |objects: Piece| {
+        keys.extend(objects.keys().map(str::to_owned));
         Ok(())
     };
-    let mut emit = emit;
     enumerate(service, prefix, service.order, most, &mut emit).await?;
     assert!(service.peak.get() <= most, "{} at once", service.peak.get());
     Ok(keys)
