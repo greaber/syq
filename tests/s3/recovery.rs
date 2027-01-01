@@ -80,11 +80,11 @@ pub(super) fn serve_upload(
         // Accept a part that has hardly begun to arrive. Closing the socket
         // would reset the connection, maybe before the answer is read, so its
         // test says when the copy has ended.
-        // A gateway's page that asks who you are names nothing that was stored.
-        let fields = match fault == "recovery-upload-early-page" {
-            true => vec![],
-            false => vec![("ETag".into(), "\"early\"".into())],
-        };
+        let mut fields = vec![("ETag".into(), "\"early\"".into())];
+        // A gateway's page that asks who you are has one of its own.
+        if fault == "recovery-upload-early-page" {
+            fields.push(("Content-Type".into(), "text/html".into()));
+        }
         reply(socket, 200, &fields, b"", false);
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while !gate.1.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {

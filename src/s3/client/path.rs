@@ -504,7 +504,11 @@ impl HttpConnector for Limited {
             if response.status().is_success()
                 && delivered.is_some_and(|sent| !sent.load(Ordering::Acquire))
             {
-                crate::s3::surprises::accepted_early(response.headers().contains_key("etag"));
+                let headers = response.headers();
+                crate::s3::surprises::accepted_early(crate::s3::surprises::names_what_is_stored(
+                    headers.contains_key("etag"),
+                    headers.get("content-type").map(str::as_bytes),
+                ));
                 return Err(Permanent::connector(
                     "storage accepted an upload before all of it was sent",
                 ));

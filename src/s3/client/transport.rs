@@ -81,7 +81,11 @@ impl AcceptedEarly {
     /// The answer had these `headers`.
     #[track_caller]
     pub(super) fn error(headers: &http::HeaderMap) -> ConnectorError {
-        let stored = headers.contains_key(http::header::ETAG);
+        let content_type = headers.get(http::header::CONTENT_TYPE);
+        let stored = crate::s3::surprises::names_what_is_stored(
+            headers.contains_key(http::header::ETAG),
+            content_type.map(http::HeaderValue::as_bytes),
+        );
         crate::s3::surprises::accepted_early(stored);
         let error = crate::s3::retry::Permanent::new(
             "storage accepted an upload before all of it was sent",

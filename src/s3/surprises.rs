@@ -22,11 +22,7 @@ static SOURCE: AtomicU8 = AtomicU8::new(0);
 
 fn kind(options: &Options) -> u8 {
     let host = options.endpoint_host();
-    let amazon = |host: String| {
-        [".amazonaws.com", ".amazonaws.com.cn"]
-            .iter()
-            .any(|end| host.ends_with(end))
-    };
+    let amazon = |host: String| super::aws::endpoint(&host).is_some();
     let is = [
         options.endpoint.is_none() || host.is_some_and(amazon),
         options.is_backblaze(),
@@ -108,9 +104,15 @@ pub(super) fn left_out() {
     );
 }
 
+/// Whether an answer names what was stored, as one of S3 does by an ETag. A gateway can
+/// answer for the service, with a page that asks who you are or says that it refused.
+pub(super) fn names_what_is_stored(has_etag: bool, content_type: Option<&[u8]>) -> bool {
+    let html = |kind: &[u8]| kind.to_ascii_lowercase().starts_with(b"text/html");
+    has_etag && !content_type.is_some_and(html)
+}
+
 /// A service reported success for an upload of which some was still to be sent. The
-/// upload fails. That is only a surprise if the service names what it has `stored`, by
-/// an ETag: a gateway can answer for it, with a page that asks who you are.
+/// upload fails. It is only a surprise if the answer names what is `stored`.
 #[track_caller]
 pub(super) fn accepted_early(stored: bool) {
     // A helper that uploads has not connected to a service by itself, and leaves this
@@ -179,6 +181,12 @@ mod tests {
             (None, "aws"),
             (Some("https://s3.eu-west-1.amazonaws.com"), "aws"),
             (Some("https://s3-accelerate.amazonaws.com"), "aws"),
+            (Some("https://s3.eusc-de-east-1.amazonaws.eu"), "aws"),
+            // Somebody's own server there.
+            (
+                Some("https://ec2-192-0-2-1.compute-1.amazonaws.com"),
+                "other",
+            ),
             (Some("https://storage.googleapis.com"), "google"),
             (Some("https://fly.storage.tigris.dev"), "tigris"),
             (Some("https://s3.us-west-004.backblazeb2.com"), "backblaze"),
@@ -209,6 +217,19 @@ mod tests {
         );
         assert_eq!(words(told(aws, aws)), ["from", "aws", "to", "aws"]);
         assert_eq!(words(told(0, 0)), [""; 0]);
+    }
+
+    #[test]
+    fn a_page_names_nothing_that_was_stored() {
+        for (has_etag, content_type, stored) in [
+            (true, None, true),
+            (true, Some("application/xml"), true),
+            (true, Some("Text/HTML; charset=utf-8"), false),
+            (false, None, false),
+        ] {
+            let named = names_what_is_stored(has_etag, content_type.map(str::as_bytes));
+            assert_eq!(named, stored, "{has_etag} {content_type:?}");
+        }
     }
 
     #[test]
