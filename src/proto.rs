@@ -498,6 +498,9 @@ pub(crate) struct SmallPut {
 pub(crate) enum SmallCopy {
     /// Try a clone, with the usual fallbacks on refusal.
     TryClone,
+    /// Clone it, or else copy it in the kernel where possible, as `CopyLocal`
+    /// does. A file with holes is left to that request.
+    InKernel,
     /// Use the same buffered I/O as when the sender supplies the data.
     Read,
 }

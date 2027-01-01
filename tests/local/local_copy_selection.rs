@@ -45,7 +45,10 @@ fn local_batch_boundary_and_scheduler_agree() {
         assert!((1..=started as usize).contains(&connected), "{workers}");
         assert_same_tree(&t.path("src"), &t.path("dst"));
         let observed = tuning_observed(&out);
-        assert_eq!(observed["local_whole_files"], 3, "{out:?}");
+        // The smallest of the three goes with others where both ends are
+        // known local storage.
+        let alone = 3 - u64::from(batches_checked_files(&t));
+        assert_eq!(observed["local_whole_files"], alone, "{out:?}");
         assert_eq!(observed["range_requests"], 0);
         assert!(observed["small_batches"].as_u64().unwrap() > 0);
         assert!(partial_files(&t.0).is_empty());
@@ -408,6 +411,17 @@ fn ordinary_local_batches_let_the_receiver_read_the_larger_files() {
 #[cfg(all(debug_assertions, target_os = "linux"))]
 #[test]
 fn ordinary_local_batches_recheck_the_source_before_using_its_permissions() {
+    recheck_sources_before_using_their_permissions(32768);
+}
+
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn larger_files_copied_together_get_the_permissions_of_their_replacements() {
+    recheck_sources_before_using_their_permissions(100_000);
+}
+
+#[cfg(all(debug_assertions, target_os = "linux"))]
+fn recheck_sources_before_using_their_permissions(size: usize) {
     let t = Tmp::new();
     let dir = fs::File::open(&t.0).unwrap();
     let mount = syq_rooted::fs_caps::file_system_of(&dir).unwrap();
@@ -416,11 +430,11 @@ fn ordinary_local_batches_recheck_the_source_before_using_its_permissions() {
     }
     // Give each worker a file. With only one active worker the sender reads.
     let files = ["a", "b", "c", "d"];
-    let replacement = prng(32768, 2);
+    let replacement = prng(size, 2);
     for name in files {
         let file = t.path(&format!("src/{name}"));
         let next = t.path(name);
-        write(&file, &prng(32768, 1));
+        write(&file, &prng(size, 1));
         write(&next, &replacement);
         fs::set_permissions(&file, fs::Permissions::from_mode(0o664)).unwrap();
         fs::set_permissions(&next, fs::Permissions::from_mode(0o600)).unwrap();
@@ -466,6 +480,103 @@ fn ordinary_local_batches_recheck_the_source_before_using_its_permissions() {
         let dst = t.path(&format!("out/{name}"));
         assert_eq!(read(&dst), replacement);
         assert_eq!(fs::metadata(dst).unwrap().mode() & 0o777, 0o600);
+    }
+}
+
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_local_receiver_copies_several_larger_files_for_one_request() {
+    let t = Tmp::new();
+    let local = batches_checked_files(&t);
+    let together = [65537, 65537, 100_000, 300_000, 512 << 10];
+    for (i, size) in together
+        .into_iter()
+        .chain([4096, (512 << 10) + 1])
+        .enumerate()
+    {
+        let file = t.path(&format!("src/{i}"));
+        write(&file, &prng(size, i as u64));
+        set_mtime(&file, 1_600_000_000);
+    }
+    for (dst, args, grouped) in [
+        ("automatic", &[][..], true),
+        ("one", &["--performance-tuning=workers=1"], true),
+        ("hash", &["--compare", "hash"], true),
+        ("limited", &["--resource-limits=bandwidth=1G"], false),
+        ("ranges", &["--performance-tuning=copy-path=ranges"], false),
+        ("sparse", &["--sparse"], false),
+        ("inplace", &["--in-place=new"], false),
+        // The destination turns out to be a mount that writes synchronously.
+        ("sync", &[], false),
+        ("existing", &[], false),
+    ] {
+        if dst == "existing" {
+            for i in 0..7 {
+                write(&t.path(&format!("existing/{i}")), b"older");
+            }
+        }
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command
+            .args(["cp", "--no-progress", "--srcs-in", &t.s("src")])
+            .args(["--into", &t.s(dst)])
+            .args(args)
+            .env("SYQ_TEST_SMALL_CLONES", t.path("clones"));
+        if dst == "sync" {
+            command.env("SYQ_TEST_COPY_LOCAL_NFS_SYNC", "1");
+        }
+        assert_output_ok(&command.run().unwrap());
+        assert_same_files(&t.path("src"), &t.path(dst));
+        assert!(partial_files(&t.path(dst)).is_empty());
+        let mut sizes: Vec<usize> = fs::read_to_string(t.path("clones"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| !line.starts_with("read "))
+            .map(|line| line.split_once(' ').unwrap().1.parse().unwrap())
+            .filter(|size| *size > 65536)
+            .collect();
+        taken_and_read(&t);
+        sizes.sort_unstable();
+        let expected = if grouped && local { &together[..] } else { &[] };
+        assert_eq!(sizes, expected, "{dst}");
+    }
+}
+
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn larger_files_copied_together_keep_their_holes() {
+    use std::os::unix::fs::FileExt;
+    let t = Tmp::new();
+    let size = 300 << 10;
+    for name in ["a", "b"] {
+        write(&t.path(&format!("src/{name}")), b"");
+        let file = File::options()
+            .write(true)
+            .open(t.path(&format!("src/{name}")))
+            .unwrap();
+        file.write_all_at(b"data", 200 << 10).unwrap();
+        file.set_len(size).unwrap();
+    }
+    write(&t.path("src/dense"), &prng(size as usize, 3));
+    let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .args(["cp", "--no-progress", "--srcs-in", &t.s("src")])
+        .args(["--into", &t.s("dst")])
+        // The filesystem refuses to clone.
+        .env("SYQ_TEST_DESTINATION_ZFS", "unsynced")
+        .env("SYQ_TEST_SMALL_CLONES", t.path("clones"))
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert_same_files(&t.path("src"), &t.path("dst"));
+    let file = File::open(t.path("src/a")).unwrap();
+    let mount = syq_rooted::fs_caps::file_system_of(&file).unwrap();
+    if matches!(mount.facts().kind, "xfs" | "ext") {
+        // Only the dense one was copied with others. The path for single
+        // files finds the holes.
+        assert_eq!(taken_and_read(&t)[0], 1);
+        for name in ["a", "b"] {
+            let blocks = fs::metadata(t.path("dst").join(name)).unwrap().blocks();
+            assert!(blocks * 512 < size / 2, "{name}: {blocks}");
+        }
     }
 }
 

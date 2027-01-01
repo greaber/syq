@@ -2521,6 +2521,18 @@ impl Sched {
         (g.large_probing.len() < before).then(|| self.count_publication(&mut g, true))
     }
 
+    /// The same for a batch of files too large for a small-file batch.
+    pub fn begin_large_batch(self: &Arc<Self>, files: &[usize]) -> Option<PublicationGuard> {
+        if self.mixed_small_limit.load(Acquire) == u64::MAX {
+            return None;
+        }
+        let mut g = self.inner.lock().unwrap();
+        for idx in files {
+            g.large_probing.remove(idx);
+        }
+        Some(self.count_publication(&mut g, true))
+    }
+
     fn note_if_small_only(&self, g: &mut Inner) {
         let limit = self.mixed_small_limit.load(Acquire);
         if limit < u64::MAX
@@ -3090,7 +3102,7 @@ impl Sched {
         let siblings = Self::take_small_group(
             &mut g,
             Some(first),
-            max_size,
+            0..=max_size,
             target - 1,
             max_bytes.min(share).saturating_sub(size),
             1,
@@ -3670,7 +3682,7 @@ impl Sched {
         Self::take_small_group(
             &mut g,
             None,
-            max_size,
+            0..=max_size,
             max_n,
             max_bytes,
             1,
@@ -3685,11 +3697,23 @@ impl Sched {
         max_n: usize,
         max_bytes: u64,
     ) -> Vec<usize> {
+        self.take_sizes_near(first, 0..=max_size, max_n, max_bytes)
+    }
+
+    /// Take files of these sizes only, and leave smaller ones to batches of
+    /// their own.
+    pub fn take_sizes_near(
+        &self,
+        first: usize,
+        sizes: std::ops::RangeInclusive<u64>,
+        max_n: usize,
+        max_bytes: u64,
+    ) -> Vec<usize> {
         let mut g = self.inner.lock().unwrap();
         Self::take_small_group(
             &mut g,
             Some(first),
-            max_size,
+            sizes,
             max_n,
             max_bytes,
             1,
@@ -3710,7 +3734,7 @@ impl Sched {
         Self::take_small_group(
             &mut g,
             Some(first),
-            max_bytes,
+            0..=max_bytes,
             max_n,
             max_bytes,
             active,
@@ -3721,12 +3745,13 @@ impl Sched {
     fn take_small_group(
         g: &mut Inner,
         first: Option<usize>,
-        max_size: u64,
+        sizes: std::ops::RangeInclusive<u64>,
         max_n: usize,
         max_bytes: u64,
         active: usize,
         small_limit: u64,
     ) -> Vec<usize> {
+        let (min_size, max_size) = sizes.into_inner();
         let Inner {
             files,
             large_probing,
@@ -3754,7 +3779,11 @@ impl Sched {
             let Some(&head) = files.groups[selected].peek() else {
                 break;
             };
-            if head.size() > max_size || head.size() > max_bytes - bytes {
+            if head.size() < min_size && group.take().is_some() {
+                // Only smaller files are left in this directory.
+                continue;
+            }
+            if head.size() < min_size || head.size() > max_size || head.size() > max_bytes - bytes {
                 break;
             }
             // This lock excludes other queue users for the entire batch.
@@ -3766,7 +3795,7 @@ impl Sched {
                         break;
                     };
                     let (size, idx) = (next.size(), next.idx);
-                    if size > max_size || size > max_bytes - bytes {
+                    if size < min_size || size > max_size || size > max_bytes - bytes {
                         break;
                     }
                     heap.pop();

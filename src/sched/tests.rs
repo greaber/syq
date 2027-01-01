@@ -2643,6 +2643,47 @@ fn small_batches_keep_siblings_and_requeue_preserves_directory() {
 }
 
 #[test]
+fn a_batch_of_larger_files_leaves_the_small_ones() {
+    let sched = Arc::new(Sched::new(1 << 20, 1 << 20));
+    sched.set_small_file_limit(128);
+    let mut sizes = std::collections::HashMap::new();
+    for parent in ["a", "b"] {
+        for (i, size) in [300, 100, 200, 128].into_iter().enumerate() {
+            let idx = sched.push_file(test_job(format!("{parent}/{i}").as_bytes(), size));
+            sizes.insert(idx, size);
+        }
+    }
+    sched.set_mixed_small_limit(128);
+    sched.scan_done();
+    let Item::File(first) = sched.next() else {
+        panic!("missing first file")
+    };
+    assert_eq!(sched.begin_fast_batch(1, 8), 8);
+    let mut batch = vec![first];
+    batch.extend(sched.take_sizes_near(first, 129..=400, 7, u64::MAX));
+    let taken: Vec<_> = batch.iter().map(|idx| sizes[idx]).collect();
+    // The larger files of both directories, nearest first.
+    assert_eq!(taken, [300, 200, 300, 200]);
+    assert!(batch[1] < 4 && batch[2..].iter().all(|&idx| idx >= 4));
+    sched.mark_fast(batch.len() - 1);
+    // They count as large until the batch ends.
+    let copying = sched.begin_large_batch(&batch).unwrap();
+    let inner = sched.inner.lock().unwrap();
+    assert!(inner.large_probing.is_empty() && Sched::has_large_work(&inner, 128));
+    drop(inner);
+    sched.complete_fast_batch(batch.len());
+    drop(copying);
+    assert!(!Sched::has_large_work(&sched.inner.lock().unwrap(), 128));
+    let mut left = Vec::new();
+    while let Item::File(idx) = sched.next() {
+        left.push(sizes[&idx]);
+        sched.ranges_ready(idx, Vec::new());
+    }
+    left.sort();
+    assert_eq!(left, [100, 100, 128, 128]);
+}
+
+#[test]
 fn nearby_batches_fill_across_directories_without_skipping_siblings() {
     let sched = Sched::new(64, 128);
     for parent in ["a", "b"] {

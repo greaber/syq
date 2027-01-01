@@ -796,7 +796,7 @@ fn stage_copy_id(put: &SmallPut) -> Result<CopyId> {
 fn waits_for_source(put: &SmallPut) -> bool {
     put.clone_of
         .as_ref()
-        .is_some_and(|s| s.method == SmallCopy::Read || put.expected_hash.is_some())
+        .is_some_and(|s| s.method != SmallCopy::TryClone || put.expected_hash.is_some())
 }
 
 /// Open the stage of `put` for writing only, unless its expected hash is to
@@ -2348,6 +2348,18 @@ impl FsOps {
             }
             return;
         };
+        if let [(index, _)] = run[..] {
+            let clone = puts[index].clone_of.as_ref();
+            if clone.is_some_and(|clone| clone.method == SmallCopy::InKernel) {
+                // With nothing to do together, this file need not wait for its
+                // turn in the directory, which a slow disk can make long.
+                let source = sources.get(index).and_then(Option::as_ref);
+                results[index] = self
+                    .put_small_with_source(&puts[index], source, built, replaced(index))
+                    .map_err(|error| wire_error(&error));
+                return;
+            }
+        }
         let (root, directory) = (first.root.clone(), first.relative.clone());
         let under_way = apart::Run::begin(sidecars::apart_runs(), &root, &directory);
         #[cfg(target_os = "linux")]
@@ -2786,7 +2798,7 @@ impl FsOps {
         if let Some(source) = source {
             self.write_patch_stage(source, stage, unobserved)?;
         } else if let Some(clone) = &put.clone_of {
-            self.clone_small_contents(stage, clone, put.expected_hash.is_some(), unobserved)
+            self.clone_small_contents(stage, clone, waits_for_source(put), unobserved)
                 .inspect_err(|_| stream::discard_stage(stage))?;
         } else {
             self.write_small_contents(stage, &put.data, unobserved)?;
@@ -2831,7 +2843,7 @@ impl FsOps {
         &self,
         stage: &SmallStage,
         clone: &CloneOf,
-        checked: bool,
+        in_kernel: bool,
         unobserved: Option<&AtomicU64>,
     ) -> Result<()> {
         let (source, metadata) = self
@@ -2867,6 +2879,15 @@ impl FsOps {
             record_test_event("SYQ_TEST_SMALL_CLONES", format_args!("read {size}"))?;
             return buffered();
         }
+        // As CopyLocal does. A copy in the kernel then reads from disk in
+        // larger requests. A clone reads nothing, and this costs it little.
+        #[cfg(target_os = "linux")]
+        if in_kernel {
+            // SAFETY: the descriptor stays open, and the advice changes no data.
+            unsafe {
+                libc::posix_fadvise(source.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL);
+            }
+        }
         let copying = unobserved.is_none().then(|| {
             self.operation
                 .span(crate::transfer_observations::Stage::FilesystemCopy)
@@ -2879,11 +2900,14 @@ impl FsOps {
         // In particular, a low block count on ZFS can just mean a recent
         // write, and a SEEK_HOLE there can force the transaction to sync.
         #[cfg(target_os = "linux")]
-        if checked
+        if in_kernel
             && cloned.is_err()
             && metadata.blocks().saturating_mul(512) < size
             && opened_file_system(&source).map_or(true, |(_, fs)| {
                 crate::sparse::Spans::worthwhile(&source, fs.file_system_type, &metadata)
+                    // Btrfs reports few blocks for compressed data, too.
+                    && !crate::sparse::seek_extent(&source, 0, libc::SEEK_HOLE)
+                        .is_ok_and(|hole| hole >= size)
             })
         {
             return Err(NotCloned::ThisFile.into());
@@ -2894,7 +2918,7 @@ impl FsOps {
             format_args!("{} {size}", if cloned.is_ok() { "clone" } else { "copy" }),
         )?;
         #[cfg(target_os = "linux")]
-        if checked && cloned.is_err() {
+        if in_kernel && cloned.is_err() {
             let length = self.stage_length(stage)?;
             let taking = length.as_ref().map(|length| length.alone());
             let copied = basis_copy::DonorCopy::new(&source, &stage.file)
@@ -2931,7 +2955,7 @@ impl FsOps {
             return Ok(());
         };
         drop(copying);
-        if !checked && refusal.raw_os_error() == Some(libc::EXDEV) {
+        if !in_kernel && refusal.raw_os_error() == Some(libc::EXDEV) {
             // They are on different filesystems. Later files from there are
             // refused before they are staged (`check_put`), so that the sender
             // reads them and sees how long that takes.

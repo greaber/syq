@@ -156,6 +156,10 @@ pub(super) struct Worker {
     /// The current batch goes in one request if its size allows that, however
     /// long it takes.
     pub(super) one_request: bool,
+    /// Whether this batch has files that the receiver copies itself although
+    /// they are too large for a batch of small files (`copies_grouped`).
+    pub(super) grouped: bool,
+    pub(super) grouped_budget: WorkBudget,
     /// The receiver staged files of this worker's last request in a directory
     /// of their own.
     pub(super) staged_apart: bool,
@@ -923,14 +927,26 @@ impl Worker {
                             batch_bytes = batch_bytes.min(share).min(FAST_GROUP_BYTES);
                         }
                         let mut batch = vec![idx];
-                        // A worker-paced push must not accumulate data locally
-                        // and then hit the network in a burst.
-                        if self.bwlimit.is_none()
+                        let most = fast_file_size_limit(&self.opts, self.bwlimit.as_deref());
+                        if first_bytes > most {
+                            // Take no more than one request can, so that
+                            // workers go through the queue in its order.
+                            let files = target.min(crate::sched::SLOW_PORTION_FILES);
+                            let bytes = batch_bytes.min(FAST_GROUP_BYTES);
+                            batch.extend(self.sched.take_sizes_near(
+                                idx,
+                                LOCAL_FAST_FILE_BYTES + 1..=LOCAL_GROUPED_FILE_BYTES,
+                                files - 1,
+                                bytes.saturating_sub(first_bytes),
+                            ));
+                        } else if self.bwlimit.is_none()
                             || (self.opts.same_host && first_bytes < batch_bytes)
                         {
+                            // A worker-paced push must not accumulate data locally
+                            // and then hit the network in a burst.
                             batch.extend(self.sched.take_small_near(
                                 idx,
-                                fast_file_size_limit(&self.opts, self.bwlimit.as_deref()),
+                                most,
                                 target - batch.len(),
                                 batch_bytes.saturating_sub(first_bytes),
                             ));
@@ -954,8 +970,10 @@ impl Worker {
                             }
                         });
                         self.sched.mark_fast(fast.len() - 1);
+                        self.grouped = first_bytes > most;
+                        let _large = (self.grouped).then(|| self.sched.begin_large_batch(&fast));
                         let copied = self.copy_claimed(fast, slow, upload, directory);
-                        self.one_request = false;
+                        (self.one_request, self.grouped) = (false, false);
                         copied?;
                     }
                     Way::Alone => {
@@ -1155,7 +1173,8 @@ impl Worker {
             && j.attempt == 0
             && self.batches_expected(j, jobs.destination(idx))
             && !self.opts.tuning.force_ranges()
-            && j.entry.size <= fast_file_size_limit(&self.opts, self.bwlimit.as_deref())
+            && (j.entry.size <= fast_file_size_limit(&self.opts, self.bwlimit.as_deref())
+                || self.copies_grouped(j, jobs.destination(idx)))
             && !j.compare_per_file
             && jobs.destination(idx).map_or_else(
                 || !self.streams_new_file(j),
@@ -1490,7 +1509,11 @@ impl Worker {
             && valid
             && sent.iter().all(|&i| matches!(results[i], Some(Ok(_))))
         {
-            self.batch_budget.observe(
+            let budget = match self.grouped {
+                true => &mut self.grouped_budget,
+                false => &mut self.batch_budget,
+            };
+            budget.observe(
                 WorkSize {
                     bytes: sent.iter().map(|&i| jobs[i].entry.size).sum(),
                     files: sent.len(),
@@ -1741,6 +1764,9 @@ impl Worker {
                 let receiver_reads = count < copies.len()
                     && self.sched.read_portion().is_some()
                     && copies.contains(&Some(SmallCopy::Read));
+                // Larger files take so long to copy that there is little to
+                // gain from a request that waits behind another.
+                let receiver_reads = receiver_reads || copies.contains(&Some(SmallCopy::InKernel));
                 let mut puts = Vec::new();
                 let mut sent = Vec::new();
                 for (idx, method) in group.zip(copies) {
@@ -1925,6 +1951,28 @@ impl Worker {
             .is_some_and(|capacity| capacity.compact(self.gate.active(), self.id));
     }
 
+    /// Whether the receiver copies this file for one request with others like
+    /// it, although it is too large for a batch of small files. Only a new
+    /// file, which `CopyLocal` would copy the same way.
+    fn copies_grouped(&self, job: &FileJobData, existing: Option<&Destination>) -> bool {
+        job.entry.size > LOCAL_FAST_FILE_BYTES
+            && job.entry.size <= LOCAL_GROUPED_FILE_BYTES.min(self.opts.tuning.batch_bytes())
+            && existing.is_none()
+            && !job.inplace
+            && !job.not_cloned
+            && matches!(job.target_condition, TargetCondition::Any)
+            && !self.opts.has_expected_for(job)
+            && self
+                .opts
+                .copy_policy(self.bwlimit.is_some())
+                .prefer_whole_files()
+            && self
+                .opts
+                .small_file_copies
+                .get()
+                .is_some_and(|which| which.grouped_from == Some(job.entry.dev))
+    }
+
     fn reads_small(device: Option<u64>, job: &WorkerJob) -> bool {
         // On smaller files, checking the source again costs more
         // than sending its contents with the request.
@@ -1980,6 +2028,9 @@ impl Worker {
         // More workers may have joined since we formed the groups.
         let mut left = crate::sched::SLOW_PORTION_FILES;
         let source = |job: &WorkerJob| {
+            if self.copies_grouped(job, job.dst_entry.as_deref()) {
+                return Some(SmallCopy::InKernel);
+            }
             if job.entry.size == 0 || job.inplace || job.not_cloned {
                 return None;
             }
@@ -2004,7 +2055,11 @@ impl Worker {
 
     /// How many small files to claim for one request.
     fn claim_limit(&self) -> WorkSize {
-        let mut limit = if self.adaptive_batches() && !self.one_request {
+        let adaptive = self.adaptive_batches() && !self.one_request;
+        if self.grouped && adaptive {
+            return self.grouped_budget.limit();
+        }
+        let mut limit = if adaptive {
             self.batch_budget.limit()
         } else {
             WorkSize::UNLIMITED
@@ -2100,7 +2155,8 @@ impl Worker {
         let reply_hint = |job: &WorkerJob| crate::proto::failed_small_file_hint(&job.dst());
         for (i, job) in jobs.iter().enumerate() {
             let check = local_checks && self.opts.has_expected_for(job);
-            let read = Self::reads_small(device, job) && !check;
+            let read = (Self::reads_small(device, job) && !check)
+                || self.copies_grouped(job, job.dst_entry.as_deref());
             let source_bytes = job_source_request_bytes(job);
             let file_bytes = job.entry.size.saturating_add(
                 job.entry

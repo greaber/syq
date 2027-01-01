@@ -53,6 +53,17 @@ impl WorkBudget {
         self.limit.files = 1;
     }
 
+    /// For larger files that a local receiver copies in groups. A request costs
+    /// little beside a few milliseconds of copying, so let none take longer
+    /// where that can be helped. Slow files then go one at a time, and do not
+    /// hold up others while there are idle workers.
+    pub fn grouped_files() -> Self {
+        let mut budget = Self::default();
+        budget.start_with_one_file();
+        budget.set_latency_target(Duration::from_millis(5));
+        budget
+    }
+
     /// For small files that all go over one connection, as far as their plan says. It
     /// takes a round trip to learn from smaller batches whether larger ones are fine.
     pub fn small_copy() -> Self {
@@ -280,6 +291,24 @@ mod tests {
         assert_eq!(budget.limit().files, 1);
         budget.observe(file, Duration::from_millis(10));
         assert_eq!(budget.limit().files, 4);
+    }
+
+    #[test]
+    fn slow_grouped_files_go_one_at_a_time() {
+        let mut budget = WorkBudget::grouped_files();
+        let mut after = |files: usize, micros| {
+            let bytes = files as u64 * (100 << 10);
+            budget.observe(WorkSize { bytes, files }, Duration::from_micros(micros));
+            budget.limit()
+        };
+        // Files that take 0.1 ms each.
+        assert!(after(1, 100).files >= 2);
+        let fast = after(2, 200);
+        assert!(fast.files >= 8 && fast.bytes == 1 << 20, "{fast:?}");
+        // Then the disk takes 10 ms for each.
+        assert_eq!(after(8, 80_000).files, 1);
+        assert_eq!(after(1, 10_000).files, 1);
+        assert!(after(1, 100).files > 1);
     }
 
     #[test]
