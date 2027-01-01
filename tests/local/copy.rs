@@ -1111,6 +1111,45 @@ fn local_receiver_starts_from_a_reinstalled_same_build() {
     assert_eq!(read(&t.path("dst/file")), b"contents");
 }
 
+/// A mistake in syq could leave a file that a worker has taken and that no worker has
+/// any more. The copy ends then, instead of waiting for it forever.
+#[cfg(debug_assertions)]
+#[test]
+fn a_copy_ends_when_nobody_has_a_file_any_more() {
+    let ends = |workers: &[&str]| {
+        let t = Tmp::new();
+        for name in ["a", "b", "c", "d"] {
+            write(&t.path(&format!("src/{name}")), &prng(6 * 1024 * 1024, 7));
+        }
+        let output = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args(["cp", "--srcs-in", &t.s("src"), "--into", &t.s("dst")])
+            .args(["--no-progress", "--results", &t.s("run.ndjson")])
+            .args(workers)
+            .env("SYQ_TEST_WORKER_FORGETS", t.s("dst/b"))
+            .run()
+            .unwrap();
+        let stderr = stderr_of(&output);
+        assert_eq!(output.status.code(), Some(1), "{workers:?}: {stderr}");
+        let link = "https://report.syq.christmas/#event=copy-stuck&at=src/transfer.rs:";
+        assert_eq!(stderr.matches(link).count(), 1, "{workers:?}: {stderr}");
+        assert!(stderr.contains("&queued=0&files=1&ranges=0&"), "{stderr}");
+        assert!(stderr.contains("the copy is incomplete"), "{stderr}");
+        assert!(!t.path("dst/b").exists());
+        let records = String::from_utf8(read(&t.path("run.ndjson"))).unwrap();
+        let last = records.lines().last().unwrap();
+        let last: serde_json::Value = serde_json::from_str(last).unwrap();
+        assert_eq!(last["type"], "result", "{last}");
+        assert_eq!(last["status"], "aborted", "{last}");
+        assert_eq!(last["exit_code"], 1, "{last}");
+    };
+    // Each of them waits for some seconds to be sure.
+    std::thread::scope(|scope| {
+        scope.spawn(|| ends(&[]));
+        scope.spawn(|| ends(&["--performance-tuning", "workers=1"]));
+        scope.spawn(|| ends(&["--performance-tuning", "workers=4"]));
+    });
+}
+
 /// A worker that fails unexpectedly holds a file the others would wait for
 /// forever. The copy fails instead, saying why, and leaves no process behind.
 #[cfg(debug_assertions)]

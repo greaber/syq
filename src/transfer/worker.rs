@@ -503,6 +503,7 @@ impl Worker {
     pub(super) fn run_inner(&mut self) -> Result<()> {
         let mut first_item = true;
         let upload_only = self.lent.and_then(|_| self.sched.upload_with_companions());
+        let mut works = Some(self.sched.works());
         loop {
             if self.is_outdated() {
                 // Every reply must be read before the connections close.
@@ -520,12 +521,14 @@ impl Worker {
                     .map(|a| a.span(crate::transfer_observations::Stage::Parked));
                 // Parked by the tuner: keep the connections, take no work.
                 let sched = self.sched.clone();
+                drop(works.take());
                 if !self
                     .gate
                     .park(self.id, || sched.is_aborted() || sched.finished())
                 {
                     return Ok(());
                 }
+                works.replace(self.sched.works());
             }
             if !self.publications.is_empty() {
                 // Take further work while publications are in flight, but
@@ -849,6 +852,13 @@ impl Worker {
                 return Ok(());
             }
             Item::File(idx) => {
+                // Or forget that it has taken it.
+                #[cfg(debug_assertions)]
+                if std::env::var_os("SYQ_TEST_WORKER_FORGETS")
+                    .is_some_and(|name| name.as_encoded_bytes() == self.job(idx).dst().as_slice())
+                {
+                    return Ok(());
+                }
                 // Tests make a worker fail unexpectedly while it holds a file.
                 #[cfg(debug_assertions)]
                 if std::env::var_os("SYQ_TEST_WORKER_PANIC")

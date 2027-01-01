@@ -7706,6 +7706,14 @@ fn run_transfer(
         );
     }
 
+    if let Some((left, unexplained)) = sched.left_over() {
+        if unexplained {
+            report_left_over(left);
+        }
+        progress.error("syq: the copy is incomplete: some files were never finished. Run it again");
+        sched.abort();
+    }
+
     st.recover_control(&mut src_ctl);
     progress.finish_transfer();
     let finalization = progress.clock.finalization.begin();
@@ -8160,6 +8168,25 @@ fn stopped_copy_footer(errors: u64) -> &'static str {
         1 => "syq: copy failed; see the error above",
         _ => "syq: copy failed; see the errors above",
     }
+}
+
+/// Ask for a report of a copy whose workers have left something unfinished.
+fn report_left_over(left: crate::sched::LeftOver) {
+    use crate::unexpected::Detail::Number;
+    let number = |n: usize| Number(n as u64);
+    crate::unexpected::surprise(
+        "copy-stuck",
+        &[
+            ("queued", number(left.queued)),
+            ("files", number(left.files)),
+            ("ranges", number(left.ranges)),
+            ("publications", number(left.publications)),
+            ("patches", number(left.patches)),
+            ("workers", number(left.workers)),
+        ],
+        format_args!("syq lost track of some files, and nothing works on them any more."),
+        None,
+    );
 }
 
 /// The message a panic was raised with, when it has one.

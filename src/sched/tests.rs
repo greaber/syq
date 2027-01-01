@@ -4380,3 +4380,63 @@ fn the_tuner_sees_no_work_for_workers_that_would_only_wait() {
     let _range = sched.ranges_ready(large, vec![(0, 1 << 20)]);
     assert!(sched.work_left_for(64, 0, 1));
 }
+
+/// A copy whose only file a worker has taken, and another worker that waits for work.
+fn file_in_hand() -> (Arc<Sched>, Works, std::thread::JoinHandle<Item>) {
+    let sched = Arc::new(Sched::new(1 << 20, 2 << 20));
+    sched.push_file(test_job(b"a", 1));
+    sched.scan_done();
+    let works = sched.works();
+    assert!(matches!(sched.next(), Item::File(0)));
+    let other = sched.clone();
+    let waits = std::thread::spawn(move || {
+        let _works = other.works();
+        other.next()
+    });
+    while sched.inner.lock().unwrap().waiting_workers == 0 {
+        std::thread::yield_now();
+    }
+    (sched, works, waits)
+}
+
+/// A worker may take any time over its file. Once it waits for work or leaves, nobody
+/// has that file any more, and the copy ends.
+#[test]
+fn only_a_file_that_nobody_has_ends_a_copy() {
+    let (sched, _works, waits) = file_in_hand();
+    std::thread::sleep(Sched::STUCK * 2);
+    assert!(!sched.is_aborted());
+    assert!(matches!(sched.next(), Item::Exit));
+    assert!(matches!(waits.join().unwrap(), Item::Exit));
+    let (left, unexplained) = sched.left_over().unwrap();
+    assert_eq!((left.files, left.queued, left.workers), (1, 0, 2));
+    assert!(unexplained);
+
+    let (sched, works, waits) = file_in_hand();
+    sched.worker_exited(true);
+    drop(works);
+    assert!(matches!(waits.join().unwrap(), Item::Exit));
+    let (left, unexplained) = sched.left_over().unwrap();
+    assert_eq!((left.files, left.workers, unexplained), (1, 1, false));
+}
+
+/// Work that comes back while the last worker waits for it lets the copy go on.
+#[test]
+fn a_file_handed_back_in_time_is_still_copied() {
+    let (sched, works, waits) = file_in_hand();
+    drop(works);
+    sched.requeue_probed(0);
+    assert!(matches!(waits.join().unwrap(), Item::File(0)));
+    assert!(!sched.is_aborted());
+}
+
+#[test]
+fn a_finished_copy_leaves_nothing_over() {
+    let sched = Arc::new(Sched::new(1 << 20, 2 << 20));
+    sched.push_file(test_job(b"a", 1));
+    sched.scan_done();
+    assert_eq!(sched.left_over().map(|(left, _)| left.queued), Some(1));
+    assert!(matches!(sched.next(), Item::File(0)));
+    assert!(sched.ranges_ready(0, Vec::new()).is_none());
+    assert_eq!(sched.left_over(), None);
+}

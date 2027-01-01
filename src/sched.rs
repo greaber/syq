@@ -9,7 +9,7 @@ use std::sync::atomic::{
     AtomicBool, AtomicU64, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
 };
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 mod paths;
@@ -1367,6 +1367,40 @@ impl Drop for DonorReservation {
 /// scheduler locking.
 pub struct PublicationGuard(Option<Arc<Sched>>);
 
+/// A worker that can hold claims (`Sched::works`).
+pub struct Works(Arc<Sched>);
+
+impl Drop for Works {
+    fn drop(&mut self) {
+        let inner = self.0.inner.lock();
+        let mut inner = inner.unwrap_or_else(PoisonError::into_inner);
+        inner.working -= 1;
+        if inner.is_stuck() {
+            // Let one of those that wait notice it.
+            self.0.cv.notify_one();
+        }
+    }
+}
+
+/// Work that was never finished, by kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeftOver {
+    /// What no worker had taken.
+    pub queued: usize,
+    pub files: usize,
+    pub ranges: usize,
+    pub publications: usize,
+    pub patches: usize,
+    /// How many workers waited for it.
+    pub workers: usize,
+}
+
+impl LeftOver {
+    fn is_claimed(&self) -> bool {
+        self.files + self.ranges + self.publications + self.patches > 0
+    }
+}
+
 impl Drop for PublicationGuard {
     fn drop(&mut self) {
         if let Some(sched) = &self.0 {
@@ -1409,6 +1443,8 @@ impl EarlyConnection {
 
 struct Inner {
     snapshot_donors: HashSet<(u64, u64)>,
+    /// Workers that could hold a claim, unless they wait in `take` (`works`).
+    working: usize,
     /// Workers that can still use a job index between queue operations.
     users: usize,
     files: FileQueue,
@@ -1523,6 +1559,24 @@ impl Inner {
         self.scan_done && self.empty()
     }
 
+    fn left(&self) -> LeftOver {
+        LeftOver {
+            queued: self.files.len() + self.ranges.len() + self.finishes.len() + self.patches.len(),
+            files: self.probing,
+            ranges: self.inflight.len(),
+            publications: self.finishing,
+            patches: self.patching,
+            workers: self.working,
+        }
+    }
+
+    /// Whether something is claimed although every worker that could hold a claim waits
+    /// for work. A worker hands back or finishes all that it has taken before it waits,
+    /// parks or leaves, so nothing will ever finish this.
+    fn is_stuck(&self) -> bool {
+        self.working == self.waiting_workers && !self.abort && self.left().is_claimed()
+    }
+
     fn empty(&self) -> bool {
         self.probing == 0
             && self.finishing == 0
@@ -1554,6 +1608,10 @@ impl Inner {
 /// end issues it again (`Inner::spent_wakeups`).
 pub struct Sched {
     inner: Mutex<Inner>,
+    /// What the copy was ended for, if nobody worked on it any more.
+    left_over: OnceLock<LeftOver>,
+    /// Whether a worker ended with an error, and may have left what it had.
+    worker_failed: AtomicBool,
     cv: Condvar,
     /// Eager workers waiting to learn whether planning found file work
     /// (`wait_for_anticipated_file_work`). Their own condition variable keeps
@@ -1997,6 +2055,7 @@ impl Sched {
         Sched {
             inner: Mutex::new(Inner {
                 snapshot_donors: HashSet::new(),
+                working: 0,
                 users: 0,
                 files: FileQueue::default(),
                 ranges: RangeQueue::default(),
@@ -2033,6 +2092,8 @@ impl Sched {
                 spent_wakeups: 0,
                 abort: false,
             }),
+            left_over: OnceLock::new(),
+            worker_failed: AtomicBool::new(false),
             cv: Condvar::new(),
             file_work_cv: Condvar::new(),
             donor_cv: Condvar::new(),
@@ -2085,6 +2146,7 @@ impl Sched {
     /// On a terminal error it must advance to the join that reports the
     /// error, even if the tuning thread could not start.
     pub fn worker_exited(&self, failed: bool) {
+        self.worker_failed.fetch_or(failed, Relaxed);
         if failed && self.job_limit.get().is_some() {
             self.abort();
         } else {
@@ -2588,6 +2650,26 @@ impl Sched {
         if guard.scan_done {
             guard.unseen_slow_reads = false;
         }
+    }
+
+    /// How long the workers wait for work that nobody has any more.
+    const STUCK: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 5000 });
+
+    /// Count the caller as a worker that can hold claims, until this is dropped.
+    pub fn works(self: &Arc<Self>) -> Works {
+        self.inner.lock().unwrap().working += 1;
+        Works(self.clone())
+    }
+
+    /// What was left when the copy had to be ended for it (`Inner::is_stuck`), or now
+    /// that every worker has ended, which should leave nothing. And whether no error of
+    /// a worker explains it.
+    pub fn left_over(&self) -> Option<(LeftOver, bool)> {
+        let inner = self.inner.lock().unwrap();
+        let unfinished = !inner.abort && !inner.finished();
+        let left = self.left_over.get().copied();
+        let left = left.or_else(|| unfinished.then(|| inner.left()))?;
+        Some((left, !self.worker_failed.load(Relaxed)))
     }
 
     /// Let speculative workers warm while the planner performs remote
@@ -3438,7 +3520,21 @@ impl Sched {
             {
                 g.waits += 1;
             }
-            g = self.cv.wait(g).unwrap();
+            if g.is_stuck() {
+                // This is the last worker to wait, and would forever. That takes a
+                // mistake in syq, or a worker that failed. Wait some seconds in case
+                // work still comes, then end the copy.
+                let (inner, waited) = self.cv.wait_timeout(g, Self::STUCK).unwrap();
+                g = inner;
+                if waited.timed_out() && g.is_stuck() {
+                    let _ = self.left_over.set(g.left());
+                    drop(g);
+                    self.abort();
+                    g = self.inner.lock().unwrap();
+                }
+            } else {
+                g = self.cv.wait(g).unwrap();
+            }
             g.waiting_workers -= 1;
             woken = true;
         }
