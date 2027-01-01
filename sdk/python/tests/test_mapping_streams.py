@@ -929,9 +929,10 @@ for i in range(12):
         entries = [syq.MappingEntry(syq.StreamSource(asked.append), name) for name in ("first", "second")]
         for options in ({"into_new": "new"}, {"into": "new", "if_exists": "keep"}):
             with self.subTest(options=options):
-                with self.assertRaisesRegex(syq.SyqError, "with Backblaze B2"):
+                with self.assertRaises(syq.SyqOperationError) as refused:
                     client.cp(mapping=entries, to="s3://bucket", s3_region="us-west-004",
                               s3_endpoint="https://s3.us-west-004.backblazeb2.com", s3_retries=0, **options)
+                self.assertIn(b"with Backblaze B2", refused.exception.stderr)
                 self.assertEqual(asked, [])
 
     def test_a_mixed_mapping_tells_once_for_how_long_storage_stalled(self):
