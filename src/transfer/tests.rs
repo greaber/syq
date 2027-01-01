@@ -15809,3 +15809,194 @@ fn an_unidentified_source_filesystem_may_be_a_network_mount() {
     assert!(may_be_network(Some(&hint(true))));
     assert!(may_be_network(None));
 }
+
+/// A worker has found that a file's source ended early, and another that the file fails. The
+/// next file with this number, in the next batch of the plan, has nothing to do with that.
+#[test]
+fn a_file_that_ended_early_and_failed_leaves_nothing_to_the_next_one() {
+    let sched = Arc::new(Sched::new(512, 8192));
+    sched.limit_jobs(1);
+    sched.release_preflighted_work();
+    assert_eq!(sched.push_file(pipeline_job(b"a", 1024)), 0);
+    let access = sched.access_jobs().unwrap();
+    assert!(matches!(sched.next(), Item::File(0)));
+    let first = sched.ranges_ready(0, vec![(0, 512), (512, 1024)]).unwrap();
+    let Item::Range(second) = sched.next() else {
+        panic!("expected the other range")
+    };
+    let error = || anyhow::anyhow!("read a: failed to fill whole buffer");
+    sched.source_ended(0, error());
+    assert!(sched.is_given_up(0) && sched.has_ended(0));
+    assert!(sched.fail_file(0));
+    sched.source_ended(0, error());
+    assert!(!sched.has_ended(0));
+    assert!(sched.range_done_for_publish(&first).is_none());
+    assert!(sched.range_done_for_publish(&second).is_none());
+    drop(access);
+    assert_eq!(sched.retire_jobs(None), Some(false));
+    assert_eq!(sched.push_file(pipeline_job(b"b", 512)), 0);
+    assert!(!sched.is_given_up(0));
+}
+
+/// The connection is lost as the last worker asks whether the source has changed. The next
+/// one asks again. That is so as well if all of it had been read before it got shorter.
+#[test]
+fn a_file_that_ended_early_is_copied_again_after_a_lost_connection() {
+    for read in [0, 512, 1024] {
+        ended_early_and_lost_the_connection(read);
+    }
+}
+
+fn ended_early_and_lost_the_connection(read: u64) {
+    let sched = Arc::new(Sched::new(512, 8192));
+    sched.push_file(pipeline_job(b"a", 1024));
+    sched.jobs.lock().unwrap().done(0).store(read, Relaxed);
+    sched.scan_done();
+    assert!(matches!(sched.next(), Item::File(0)));
+    let range = sched.ranges_ready(0, vec![(0, 1024)]).unwrap();
+    sched.source_ended(0, anyhow::anyhow!("read a: failed to fill whole buffer"));
+    let guard = sched.range_done_for_publish(&range).unwrap();
+    let worker = |fail_receive, now: Option<Entry>| {
+        let src = Arc::new(Mutex::new(PipelineState {
+            fail_receive,
+            replies: [Response::Stats(vec![now])].into(),
+            ..Default::default()
+        }));
+        let dst = Arc::new(Mutex::new(PipelineState::default()));
+        pipeline_worker(&sched, &src, &dst, false)
+    };
+    let mut first = worker(Some(1), None);
+    assert!(first.publish_with(0, None, guard).is_err());
+    assert!(first.transport_dead());
+    drop(first);
+    let mut now = sched.jobs.lock().unwrap()[0].entry.to_entry();
+    now.size = 100;
+    let mut second = worker(None, Some(now));
+    let Item::Finish { idx, matched } = sched.next() else {
+        panic!("expected the publication again")
+    };
+    second.publish(idx, matched).unwrap();
+    sched.finish_done();
+    assert!(!sched.is_failed(0) && !sched.is_given_up(0));
+    assert!(matches!(sched.next(), Item::File(0)));
+    assert_eq!(sched.jobs.lock().unwrap()[0].entry.size, 100);
+}
+
+/// The answer of a source with the contents of `job`, all zeros.
+fn small_block(job: &WorkerJob) -> std::result::Result<SmallBlock, WireError> {
+    let data = vec![0; job.entry.size as usize];
+    Ok(SmallBlock {
+        source: Some(job.entry.to_entry()),
+        hash: content_digest(&data),
+        data,
+    })
+}
+
+/// The answer of one that ended before that.
+fn ended_block() -> std::result::Result<SmallBlock, WireError> {
+    Err(WireError {
+        message: "failed to fill whole buffer".into(),
+        io_kind: Some(WireIoKind::UnexpectedEof),
+        raw_os_error: None,
+        condition_not_met: false,
+    })
+}
+
+/// Claim `count` files of `size` bytes as one batch.
+fn small_file_batch(sched: &Sched, count: usize, size: u64) -> (Vec<usize>, Vec<WorkerJob>) {
+    for n in 0..count {
+        sched.push_file(pipeline_job(format!("file{n}").as_bytes(), size));
+    }
+    sched.scan_done();
+    assert!(matches!(sched.next(), Item::File(0)));
+    assert_eq!(sched.begin_fast_batch(1, count), count);
+    let mut batch = vec![0];
+    batch.extend(sched.take_small(size, count - 1, u64::MAX));
+    sched.mark_fast(count - 1);
+    let jobs = sched.jobs.lock().unwrap();
+    let jobs = batch.iter().map(|&idx| jobs.snapshot(idx)).collect();
+    (batch, jobs)
+}
+
+/// Small files whose sources ended early are asked about. One that can't be looked at, or has
+/// not changed, fails alone. If the connection is lost then, the next worker has them all.
+#[test]
+fn small_files_that_ended_early_are_looked_at_again() {
+    for lost in [false, true] {
+        let sched = Arc::new(Sched::new(512, 8192));
+        let (mut batch, jobs) = small_file_batch(&sched, 5, 300);
+        let mut changed = jobs[3].entry.to_entry();
+        changed.size = 7;
+        let src = Arc::new(Mutex::new(PipelineState {
+            fail_receive: lost.then_some(3),
+            replies: [
+                Response::SmallBlocks(vec![
+                    small_block(&jobs[0]),
+                    ended_block(),
+                    ended_block(),
+                    ended_block(),
+                    small_block(&jobs[4]),
+                ]),
+                Response::Err("no such directory".into()),
+                Response::Stats(vec![Some(jobs[2].entry.to_entry())]),
+                Response::Stats(vec![Some(changed)]),
+            ]
+            .into(),
+            ..Default::default()
+        }));
+        let dst = Arc::new(Mutex::new(PipelineState {
+            replies: [Response::Applied(vec![Ok(Applied::Done); 2])].into(),
+            ..Default::default()
+        }));
+        let mut worker = pipeline_worker(&sched, &src, &dst, false);
+        let result = worker.fast_batch(&mut batch);
+        assert_eq!(result.is_ok(), !lost, "{result:?}");
+        let failed: Vec<_> = batch.iter().map(|&idx| sched.is_failed(idx)).collect();
+        assert_eq!(failed, [false, !lost, !lost, false, false], "lost={lost}");
+        let size = sched.jobs.lock().unwrap()[batch[3]].entry.size;
+        assert_eq!(size, if lost { 300 } else { 7 });
+        sched.complete_fast_batch(batch.len());
+    }
+}
+
+/// The connection to the source is lost later in a batch, whose files are written on this
+/// machine. Those that arrived stay, and the one that ended early is tried again.
+#[test]
+fn a_small_file_that_ended_early_waits_for_another_connection() {
+    let sched = Arc::new(Sched::new(512, 8192));
+    let (mut batch, jobs) = small_file_batch(&sched, 8, 256 << 10);
+    let blocks = vec![
+        small_block(&jobs[0]),
+        ended_block(),
+        small_block(&jobs[2]),
+        small_block(&jobs[3]),
+    ];
+    let src = Arc::new(Mutex::new(PipelineState {
+        synchronous: true,
+        fail_receive: Some(2),
+        replies: [Response::SmallBlocks(blocks)].into(),
+        ..Default::default()
+    }));
+    let dst = Arc::new(Mutex::new(PipelineState {
+        replies: [Response::Applied(vec![Ok(Applied::Done); 3])].into(),
+        ..Default::default()
+    }));
+    let mut worker = pipeline_worker(&sched, &src, &dst, false);
+    Arc::get_mut(&mut worker.opts).unwrap().dst_remote = false;
+    assert!(worker.fast_batch(&mut batch).is_err());
+    assert_eq!(worker.progress.files_done.load(Relaxed), 3);
+    sched.complete_fast_batch(batch.len());
+    let mut again = Vec::new();
+    while !sched.finished() {
+        let Item::File(idx) = sched.next() else {
+            panic!("expected a file")
+        };
+        sched.ranges_ready(idx, vec![]);
+        again.push(idx);
+    }
+    again.sort_unstable();
+    let mut expected = [&batch[1..2], &batch[4..]].concat();
+    expected.sort_unstable();
+    assert_eq!(again, expected);
+    assert!(batch.iter().all(|&idx| !sched.is_failed(idx)));
+}

@@ -3013,6 +3013,8 @@ pub(crate) enum WireIoKind {
     NoSpace,
     QuotaExceeded,
     ReadOnly,
+    /// What was read ended too early: a source has got shorter since the scan.
+    UnexpectedEof,
     Other,
     /// Permission denied, with receiver evidence that owner directory access is missing.
     OwnedDirectoryPermissions,

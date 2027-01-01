@@ -252,6 +252,8 @@ struct Flow {
     /// A window has been asked about: waits for hashes after that mean the
     /// look-ahead is too short.
     started: bool,
+    /// The source refused a read.
+    read_failed: bool,
 }
 
 impl Flow {
@@ -419,7 +421,13 @@ impl Worker {
             crate::conn::drain_range_replies_with(&mut *self.dst, awaited, "write", |awaited| {
                 flow.acknowledge(&self.progress, job, &awaited)
             });
-        let result = result.and(source_end).and(destination_end);
+        let result = self
+            .finish_source_read(
+                (idx, job),
+                (flow.read_failed, result, source_end),
+                destination_end.is_ok(),
+            )
+            .and(destination_end);
         *written = flow.written - start;
         *credited = *written - flow.matched;
         #[cfg(debug_assertions)]
@@ -601,7 +609,8 @@ impl Worker {
             None => (!sizes.source_answers_at_once, self.src.recv_with_arrival()?),
         };
         let arrived = Instant::now();
-        let response = ok(response, "compare source block")?;
+        let response =
+            ok(response, "compare source block").inspect_err(|_| flow.read_failed = true)?;
         let differs = match response {
             Response::RangeMatched { off, len } => {
                 validate_range_reply(read.off, read.len, off, len as usize)?;

@@ -155,6 +155,12 @@ impl Worker {
         self.settle_publications(false)
     }
 
+    /// What the source of `job` is now, if anything.
+    pub(super) fn source_now(&mut self, job: &WorkerJob) -> Result<Option<Entry>> {
+        let request = source_recheck_request(std::slice::from_ref(job));
+        single_recheck_reply(self.src.call(request)?)
+    }
+
     /// The file at `idx` and whether earlier copies left partials of it,
     /// when it is still to be published.
     pub(super) fn publication_checks(
@@ -177,29 +183,23 @@ impl Worker {
         };
         let earlier_partials =
             earlier_partials && !self.progress.partials_may_be_payload.load(Relaxed);
-        if job.done().load(Relaxed) != job.entry.size {
-            if job.attempt == 0 && self.opts.ssh_channels.split_download.load(Relaxed) {
-                let now = single_recheck_reply(
-                    self.src
-                        .call(source_recheck_request(std::slice::from_ref(&job)))?,
-                )?;
-                let error = self
-                    .opts
-                    .ssh_channels
-                    .download_read_error
-                    .lock()
-                    .unwrap()
-                    .take();
-                if let Some(error) = error {
-                    let missing = job.entry.size.saturating_sub(job.done().load(Relaxed));
-                    if !self.source_unchanged(idx, &job, DestinationAtRecheck::Unpublished, now)? {
-                        self.progress.bytes_total.fetch_sub(missing, Relaxed);
-                        return Ok(None);
-                    }
-                    return Err(error);
-                }
+        // A source that ended early can have been read in full all the same: by a worker that
+        // took over a range before, which another one still had asked for.
+        let missing = job.entry.size.saturating_sub(job.done().load(Relaxed));
+        let error = if self.sched.has_ended(idx) {
+            // If the connection is lost now, the next worker asks again.
+            let now = self.source_now(&job)?;
+            let error = self.sched.take_ended(idx);
+            if !self.source_unchanged(idx, &job, DestinationAtRecheck::written(&job), now)? {
+                self.progress.bytes_total.fetch_sub(missing, Relaxed);
+                return Ok(None);
             }
-            bail!("refusing to publish an incomplete file");
+            error
+        } else {
+            None
+        };
+        if job.done().load(Relaxed) != job.entry.size {
+            return Err(error.context("refusing to publish an incomplete file")?);
         }
         #[cfg(debug_assertions)]
         crate::fsops::test_race_barrier(
@@ -290,12 +290,9 @@ impl Worker {
                     return Ok(None);
                 }
                 let now = single_recheck_reply(response)?;
-                let destination = if matched.is_some() {
-                    DestinationAtRecheck::Matched
-                } else if job.inplace {
-                    DestinationAtRecheck::WrittenInPlace
-                } else {
-                    DestinationAtRecheck::Unpublished
+                let destination = match matched {
+                    Some(_) => DestinationAtRecheck::Matched,
+                    None => DestinationAtRecheck::written(&job),
                 };
                 if !self.source_unchanged(idx, &job, destination, now)? {
                     return Ok(None);
