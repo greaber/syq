@@ -1877,6 +1877,11 @@ impl RemoteConn {
     fn receive_next_response(&mut self) -> Result<ReceivedResponse> {
         anyhow::ensure!(self.write_stream.is_none(), "streaming writes are active");
         self.release_requests()?;
+        self.wait_for_response()
+    }
+
+    /// Wait for a reply to a request that has already gone out.
+    fn wait_for_response(&mut self) -> Result<ReceivedResponse> {
         let _wait = self.rpc_observation.as_ref().map(|o| o.span(false));
         // A login under way gets the time `WorkerSetups` gives it.
         let stop = self

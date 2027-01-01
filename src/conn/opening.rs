@@ -75,7 +75,10 @@ impl RemoteConn {
             return Ok(true);
         }
         let answer = if wait {
-            self.receive_next_response()
+            // The Hello was sent before any requests could be held. A later
+            // write may have failed. Trying to flush it here would hide the
+            // server's refusal or the timeout waiting for the Hello.
+            self.wait_for_response()
         } else {
             match self.try_receive_next_response() {
                 Ok(None) => return Ok(false),
@@ -380,6 +383,39 @@ mod tests {
         assert!(reason.contains("too long to answer"), "{reason}");
         assert!(conn.unopened().is_some());
         slow.join().unwrap();
+    }
+
+    #[test]
+    fn a_failed_write_after_hello_still_hears_the_answer() {
+        struct Failed;
+        impl Write for Failed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("cannot write configuration"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                panic!("nothing to flush")
+            }
+        }
+
+        for serves in [Serves::Refuses, Serves::Well] {
+            let (port, _, server) = server(vec![serves]);
+            let mut conn = begun(&found(port));
+            // The Hello has already gone out. Fail only the next request.
+            conn.w = FrameWriter::with_preamble_written(Box::new(Failed), false);
+            let error = configure(&mut conn).unwrap_err();
+            let refused = serves == Serves::Refuses;
+            assert!(conn.is_dead());
+            assert_eq!(conn.unopened().is_some(), refused);
+            assert_eq!(is_worker_initialization_error(&error), refused);
+            let reason = if refused {
+                "no room"
+            } else {
+                "cannot write configuration"
+            };
+            assert!(format!("{error:#}").contains(reason), "{error:#}");
+            drop(conn);
+            server.join().unwrap();
+        }
     }
 
     #[test]
