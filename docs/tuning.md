@@ -167,11 +167,24 @@ new files of 200 KiB or more on average, and a round trip of 8 ms or less, they
 start with as many as keep a path of 10 Gbit/s busy if that is fewer. On Linux
 they go on with 256 if the path is faster than that.
 
-Each connection needs a local port, and a closed one can hold its port for a
-minute. On Linux 6.3 or later, connections to S3 services leave about a quarter
-of the ports to other programs. If several such uploads in a row use up the
-ports that syq can take, it says so and waits for one. If an upload is slow, try
-a lower limit, such as `--resource-limits s3-requests=512`.
+Each connection needs a local port. Some S3 services leave it to syq to hold
+that port for a minute after a connection over HTTPS is closed, so several large
+uploads in a row can use up the ports. On Linux, syq tries to prevent that. At
+the end of a copy with more than 300 open connections, it lets the service close
+them first if, for one of the service's addresses:
+
+- closed connections still hold more than 300 ports, and
+- all connections from this computer take more than a quarter of the system's
+  ports.
+
+That takes about one round trip, and half a second at most. It usually frees the
+ports of this copy, except for a few whose connections the service closes late.
+A mapping with both files and stream callbacks can wait after each.
+
+On Linux 6.3 or later, connections to S3 services also leave about a quarter of
+the ports to other programs. If there are still no more ports that syq can take,
+it says so and waits for one. If an upload is slow, try a lower limit, such as
+`--resource-limits s3-requests=512`.
 
 With two services, `--performance-tuning s3-requests=N` sets a count for
 each service. Use `--resource-limits s3-requests=N` for a single ceiling

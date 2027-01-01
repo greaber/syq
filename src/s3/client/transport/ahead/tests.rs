@@ -671,6 +671,7 @@ async fn looking_up_a_name_does_not_count() {
         beside: false,
         patience: None,
         turn: None,
+        end: Arc::default(),
     };
     tower_service::Service::call(&mut tcp, uri).await.unwrap();
     assert!(ahead.state.lock().unwrap().round.unwrap() < TOOK);

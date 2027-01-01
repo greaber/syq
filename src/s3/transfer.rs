@@ -843,6 +843,11 @@ impl Engine {
         };
         Ok((engine, note))
     }
+    /// What keeps the connections to the services open.
+    pub fn clients(&self) -> impl Sized {
+        let source = self.source.as_ref().map(|source| source.client.clone());
+        (self.client.clone(), source)
+    }
     pub async fn run(self: Arc<Self>) -> Result<()> {
         let engine = self.clone();
         let work = async move {
