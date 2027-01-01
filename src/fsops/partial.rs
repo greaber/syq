@@ -444,7 +444,12 @@ impl FsOps {
     /// longer at its name, the file fails: nothing is written to what is
     /// there now. A stage no longer at its own name, or that failed to keep what
     /// was written, is let go, and a new one is made, as for any stage.
-    fn held_inplace(&self, target: &RootedTarget, copy_id: &CopyId) -> Result<Option<stages::Got>> {
+    /// With it comes its metadata.
+    fn held_inplace(
+        &self,
+        target: &RootedTarget,
+        copy_id: &CopyId,
+    ) -> Result<Option<(stages::Got, fs::Metadata)>> {
         let held_for = stages::of(self.stage_scope, target, copy_id, true);
         let Some(held) = stages::get(held_for)? else {
             return Ok(None);
@@ -461,7 +466,7 @@ impl FsOps {
         if !unkept
             && named.is_some_and(|named| (named.dev, named.ino) == (opened.dev(), opened.ino()))
         {
-            return Ok(Some(held));
+            return Ok(Some((held, opened)));
         }
         if !stage {
             return Err(stages::moved(&target.label));
@@ -488,7 +493,7 @@ impl FsOps {
         create: Option<(u32, Option<u32>)>,
         declared: u64,
     ) -> Result<Option<InplaceOutput>> {
-        if let Some(held) = self.held_inplace(target, copy_id)? {
+        if let Some((held, opened)) = self.held_inplace(target, copy_id)? {
             if let Some(compared) = compared {
                 let (compared, written) = (compared.file.metadata()?, held.file.metadata()?);
                 if (compared.dev(), compared.ino()) != (written.dev(), written.ino()) {
@@ -498,8 +503,26 @@ impl FsOps {
                     );
                 }
             }
-            // The source can have changed since this copy began to write to an
-            // existing file, and more may be able to read that than what is to come.
+            // The source can have changed since this copy created the file, and more may
+            // be able to read that than what is to come. Nobody keeps it open, either.
+            if let Some((mode, group)) = create.filter(|_| held.mode_counts) {
+                let others = match group.is_some_and(|group| opened.gid() != group) {
+                    true => 0,
+                    false => mode & 0o077,
+                };
+                if opened.mode() & 0o077 & !others != 0 {
+                    let removed = target
+                        .root
+                        .unlink_if_same_regular(&target.relative, (opened.dev(), opened.ino()));
+                    anyhow::ensure!(
+                        removed,
+                        "cannot remove {}, whose source has become more private",
+                        target.label.display()
+                    );
+                    stages::take(stages::of(self.stage_scope, target, copy_id, true));
+                    return Err(vouch::start_over(&target.label));
+                }
+            }
             if let Some(update) = update.filter(|_| !held.created) {
                 let refused = vouch::update_refusal(
                     target.into(),
@@ -561,14 +584,12 @@ impl FsOps {
         declared: u64,
     ) -> Result<InplaceOutput> {
         let held_for = stages::of(self.stage_scope, target, copy_id, true);
-        match self.create_inplace_file(
-            &target.root,
-            &target.relative,
-            self.inplace_group_mode(target, mode, group, false),
-        ) {
+        let mode = self.inplace_group_mode(target, mode, group, false);
+        match self.create_inplace_file(&target.root, &target.relative, mode) {
             Ok(file) => {
                 let created = file.metadata()?;
                 note_created_owner(&created);
+                let mode_counts = created.mode() & 0o777 & !(mode | 0o200) == 0;
                 let file = stages::hold(
                     held_for,
                     &target.relative,
@@ -577,6 +598,7 @@ impl FsOps {
                     true,
                     declared,
                 )?;
+                stages::note_mode_counts(held_for, mode_counts);
                 return Ok(InplaceOutput::Created { file, stage: None });
             }
             Err(error) if !error_is_kind(&error, io::ErrorKind::AlreadyExists) => {
@@ -4080,6 +4102,7 @@ impl FsOps {
             held.relative.clone(),
             held.created,
             held.declared,
+            held.mode_counts,
         );
         let result = self.finalize_held(
             target, held, in_place, meta, flags, scanned, condition, expected,
@@ -4092,7 +4115,7 @@ impl FsOps {
             }
         }
         if let Err(error) = &result {
-            let (file, opened, relative, created, declared) = kept;
+            let (file, opened, relative, created, declared, mode_counts) = kept;
             // A stage whose file the copy skips, its name taken under keep
             // or its file gone under `--only-existing`, is no use to a later
             // copy either: it goes, as `publish_partial_rooted` removes one.
@@ -4125,6 +4148,7 @@ impl FsOps {
             };
             if in_place || at_name().unwrap_or(false) {
                 finalizing.hold_again(&relative, &file, opened, created, declared)?;
+                stages::note_mode_counts(held_for, mode_counts);
             }
         }
         result

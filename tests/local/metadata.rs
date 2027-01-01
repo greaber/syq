@@ -3002,6 +3002,18 @@ fn retry_in_place(
     appears: Option<&[u8]>,
     change: impl FnOnce(),
 ) -> Output {
+    retry_in_place_and(t, (command, way), appears, change, &mut [])
+}
+
+/// The same, and then take each of these `steps` as the copy has written `dst/file` again.
+#[cfg(debug_assertions)]
+fn retry_in_place_and(
+    t: &Tmp,
+    (command, way): (&[&str], &str),
+    appears: Option<&[u8]>,
+    change: impl FnOnce(),
+    steps: &mut [&mut dyn FnMut()],
+) -> Output {
     let (written, publish) = (t.path("written"), t.path("publish"));
     let (preparing, prepare) = (t.path("preparing"), t.path("prepare"));
     let (from, to) = (t.s("src/"), t.s("dst/"));
@@ -3060,6 +3072,14 @@ fn retry_in_place(
     }
     wait_for_confinement_marker(&mut child, &written, "source recheck before publication");
     change();
+    for step in steps {
+        fs::remove_file(&written).unwrap();
+        // The copy removes it again and waits for the next one.
+        write(&t.path("once"), b"once");
+        fs::rename(t.path("once"), &publish).unwrap();
+        wait_for_confinement_marker(&mut child, &written, "the same once more");
+        step();
+    }
     release_confinement_barrier(&publish);
     let out = child.wait_with_output().unwrap();
     let log = stderr_of(&out);
@@ -3119,6 +3139,90 @@ fn in_place_retry_gives_a_file_its_mode_when_the_written_bytes_match() {
             assert_eq!(after.mode() & 0o7777, wanted, "{case}");
             assert_eq!(after.mtime(), 1_600_000_000, "{case}");
             assert!(read(&dst) == bytes, "{case}");
+        }
+    }
+}
+
+/// A source can get other contents that fewer may read while it is copied. They never go
+/// into a file that lets others read them, such as the one that the copy has created.
+#[cfg(debug_assertions)]
+#[test]
+fn in_place_retry_lets_nobody_read_what_only_the_first_mode_allowed() {
+    let new = &["cp", "--in-place=new"][..];
+    let update = &["cp", "--in-place=update"][..];
+    let set = &["cp", "--in-place=update", "--copy-metadata=permissions"][..];
+    let rsync = &["rsync", "-rt", "--inplace"][..];
+    let blocks = &["cp", "--in-place=new", "--transfer-strategy=aligned-block"][..];
+    let hashed = &["cp", "--in-place=new", "--compare=hash"][..];
+    // Each has a connection of its own, which could keep the first file open.
+    let workers = &[
+        "cp",
+        "--in-place=new",
+        "--performance-tuning=copy-path=ranges,workers=4",
+    ][..];
+    for (command, last) in [
+        (workers, 0o644),
+        (new, 0o600),
+        (new, 0o644),
+        (blocks, 0o644),
+        (hashed, 0o644),
+        (update, 0o644),
+        (set, 0o640),
+        (rsync, 0o644),
+    ] {
+        for way in ["up", "down", "local"] {
+            let case = format!("{command:?} {last:o} {way}");
+            let t = Tmp::new();
+            let (src, dst) = (t.path("src/file"), t.path("dst/file"));
+            let set_mode = |mode| fs::set_permissions(&src, fs::Permissions::from_mode(mode));
+            let change = |contents: &[u8], mode: u32| {
+                set_mode(0o600).unwrap();
+                write(&src, contents);
+                // Some filesystems count time in steps longer than this takes.
+                set_mtime(&src, 1_600_000_000 + i64::from(contents[0]));
+                set_mode(mode).unwrap();
+            };
+            // The modes of what holds these contents now, under whatever name.
+            let modes_of = |contents: &[u8]| {
+                let files = fs::read_dir(t.path("dst")).unwrap();
+                let files = files.map(|file| file.unwrap().path());
+                let holding = files.filter(|file| read(file) == contents);
+                let mode = |file: PathBuf| fs::metadata(file).unwrap().mode() & 0o7777;
+                holding.map(mode).collect::<Vec<_>>()
+            };
+            let size = if command == workers {
+                40 << 20
+            } else {
+                5 << 20
+            };
+            let [first, second, third] = [41, 42, 43].map(|seed| prng(size, seed));
+            write(&src, &first);
+            set_mode(0o644).unwrap();
+            let out = retry_in_place_and(
+                &t,
+                (command, way),
+                None,
+                || {
+                    assert_eq!(modes_of(&first), [0o644], "{case}");
+                    change(&second, 0o600);
+                },
+                &mut [
+                    &mut || {
+                        assert_eq!(modes_of(&second), [0o600], "{case}");
+                        change(&third, last);
+                    },
+                    &mut || {
+                        // What more may read it can wait until all of it is there.
+                        let modes = modes_of(&third);
+                        assert_eq!(modes.len(), 1, "{case}");
+                        assert_eq!(modes[0] & !last, 0, "{case}: {:o}", modes[0]);
+                    },
+                ],
+            );
+            assert_output_ok(&out);
+            assert_eq!(modes_of(&third), [last], "{case}");
+            assert!(read(&dst) == third, "{case}");
+            assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 1, "{case}");
         }
     }
 }

@@ -145,6 +145,25 @@ pub(crate) fn is_replace_required_wire(error: &WireError) -> bool {
     replace_reason_wire(error).is_some()
 }
 
+/// The copy is to begin the file at `label` anew (`WireIoKind::StartOver`).
+pub(super) fn start_over(label: &Path) -> anyhow::Error {
+    anyhow::Error::new(WireError {
+        message: format!(
+            "{} was removed, as its source has become more private",
+            label.display()
+        ),
+        io_kind: Some(WireIoKind::StartOver),
+        raw_os_error: None,
+        condition_not_met: false,
+    })
+}
+
+/// Whether `error` says so.
+pub(crate) fn starts_over(error: &anyhow::Error) -> bool {
+    let wire = crate::conn::wire_error_of(error);
+    wire.is_some_and(|error| matches!(error.io_kind, Some(WireIoKind::StartOver)))
+}
+
 /// Whether applying `meta` under `flags` through `file`, whose metadata
 /// `current` was read through it, would change anything that needs the
 /// receiver to vouch for the file: anything, as the metadata step judges it

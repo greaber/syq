@@ -145,6 +145,8 @@ pub(super) struct Held {
     pub(super) created: bool,
     /// The size declared for the file, which no write may go past.
     pub(super) declared: u64,
+    /// As `Got::mode_counts`.
+    pub(super) mode_counts: bool,
     used: u64,
 }
 
@@ -165,6 +167,9 @@ pub(super) struct Got {
     pub(super) created: bool,
     /// As `Held::declared`.
     pub(super) declared: u64,
+    /// This copy created the file at its final name, and that got no wider mode than it was to
+    /// have. On some filesystems, all files have the same.
+    pub(super) mode_counts: bool,
 }
 
 /// A request to put a small file at a name that has to be free (`put_request`).
@@ -399,12 +404,17 @@ fn hold_if(
             return Ok(false);
         }
         registry.clock += 1;
+        // A local copy holds the file that it created once more when it is done.
+        let before = registry.held.get(&key);
+        let before = before.filter(|it| created && it.created && it.relative == *relative);
+        let mode_counts = before.is_some_and(|it| it.mode_counts);
         let held = Held {
             file,
             opened,
             relative: relative.clone(),
             created,
             declared,
+            mode_counts,
             used: registry.clock,
         };
         registry.forget_published(&key);
@@ -440,7 +450,15 @@ pub(super) fn get(target: For<'_>) -> io::Result<Option<Got>> {
         relative: held.relative.clone(),
         created: held.created,
         declared: held.declared,
+        mode_counts: held.mode_counts,
     }))
+}
+
+/// Remember whether the mode of the file held for `target` counts (`Got::mode_counts`).
+pub(super) fn note_mode_counts(target: For<'_>, counts: bool) {
+    if let Some(held) = registry().held.get_mut(&target.key()) {
+        held.mode_counts = counts;
+    }
 }
 
 /// Declare the file held for `target` `declared` bytes long, as a request
