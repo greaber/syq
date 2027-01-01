@@ -3547,8 +3547,7 @@ pub struct RemoteDiagnostics {
     pub peer: Option<PeerInfo>,
     pub tcp_probe: Option<TcpProbe>,
     pub tcp_setup_error: Option<String>,
-    /// What the copy knew of the way for its data before it looked for one.
-    memory: Memory,
+    known: memory::Known,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3721,6 +3720,13 @@ impl RemoteSpec {
         Distance(Memory::of_name(&self.host, self.port, &self.rsh))
     }
 
+    /// The same for a download that plans by it, which `-vv` tells.
+    pub(crate) fn distance_for_download(&self) -> Distance {
+        let distance = self.distance();
+        self.diagnostics.lock().unwrap().known.name = Some(distance.0.clone());
+        distance
+    }
+
     /// The copy has moved all its data there or from there.
     pub(crate) fn remember_way(&self, is_limited: bool) {
         let udp = self
@@ -3752,16 +3758,9 @@ impl RemoteSpec {
         }
     }
 
-    /// What earlier copies found out about the server and the way of data to it, or from it.
-    /// A copy notes what it finds out itself only later.
-    pub(crate) fn descriptions_of_memory(&self, from_server: bool) -> [Option<String>; 2] {
-        let way = if from_server {
-            memory::Way::FromServer
-        } else {
-            memory::Way::ToServer
-        };
-        let memory = self.diagnostics().memory;
-        [memory, self.distance().0].map(|memory| memory.describe(way))
+    /// What the copy knew from earlier ones before it looked for a way for its data.
+    pub(crate) fn descriptions_of_memory(&self) -> [Option<String>; 2] {
+        self.diagnostics.lock().unwrap().known.describe()
     }
 
     /// What became of trying UDP, if it was.
@@ -5306,8 +5305,9 @@ impl RemoteSpec {
             let addresses = advertised.iter().map(|(address, _)| address.as_str());
             Memory::of_server(&self.host, self.port, ports, addresses, client)
         };
-        self.diagnostics.lock().unwrap().memory = memory.clone();
         let udp = udp.map(|udp| udp.remembering(&memory));
+        let way = udp.as_ref().and_then(|udp| udp.way);
+        self.diagnostics.lock().unwrap().known.server = (memory.clone(), way);
         let may_get_through = udp.as_ref().is_some_and(|udp| udp.may_get_through());
         let over_udp = std::sync::Arc::new(AtomicBool::new(may_get_through));
         let found = over_udp.clone();

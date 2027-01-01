@@ -131,13 +131,14 @@ pub(super) fn print_remote_control_diagnostics(spec: &RemoteSpec, args: &Args) {
     }
 }
 
-pub(super) fn print_remote_diagnostics(spec: &RemoteSpec, args: &Args, is_source: bool) {
+pub(super) fn print_remote_diagnostics(spec: &RemoteSpec, args: &Args) {
     print_remote_control_diagnostics(spec, args);
     if spec.file_path.is_some() {
         crate::output::diagnostic!("  transport: explicit data path");
     } else {
-        if !args.no_tcp {
-            for found in spec.descriptions_of_memory(is_source).iter().flatten() {
+        // Who asked for it may not read this account's files.
+        if !args.route.for_restricted_requester {
+            for found in spec.descriptions_of_memory().iter().flatten() {
                 crate::output::diagnostic!("  from earlier copies: {found}");
             }
         }
@@ -228,10 +229,10 @@ pub(super) fn print_transport_diagnostics(
     if args.quiet || args.verbose < 2 {
         return;
     }
-    for (endpoint, is_source) in [(src, true), (dst, false)] {
+    for endpoint in [src, dst] {
         if let Endpoint::Remote(spec) = endpoint {
             if !spec.local_process {
-                print_remote_diagnostics(spec, args, is_source);
+                print_remote_diagnostics(spec, args);
             }
         }
     }

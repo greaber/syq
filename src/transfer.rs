@@ -3364,7 +3364,7 @@ fn run_transfer(
         done_ahead: Default::default(),
         sooner_over_udp: real_remote_spec(&src_ep).is_some_and(|spec| {
             let may_be = use_tcp && !dst_ep.is_remote() && asks_for_udp(&args, spec);
-            may_be && spec.distance().is_sooner_over_udp()
+            may_be && spec.distance_for_download().is_sooner_over_udp()
         }),
         source_base: args
             .native
