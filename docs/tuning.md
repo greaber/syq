@@ -159,7 +159,7 @@ uploads, and go on with that many as soon as the first ones show that the path
 is fast, which takes more than 1 Gbit/s. This needs Linux.
 
 Uploads of files of up to 2 MiB on average can go on with 256 or more at once as
-soon as the path proves faster than 10 Gbit/s. This needs Linux, too. Where it
+soon as the path proves faster than 25 Gbit/s. This needs Linux, too. Where it
 doesn't apply, the number grows step by step.
 
 Downloads of files under 1 MiB on average start with at most 256 requests. With

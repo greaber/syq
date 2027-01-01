@@ -20,8 +20,11 @@ use tokio::time::Instant;
 /// What has to arrive in some moment, which takes more than a gigabit per second. No path
 /// delivers faster than it is, so a short time tells. The rest is for what bunches up.
 const ENOUGH: u64 = 800_000;
-/// The same for more than ten gigabits.
-const PLENTY: u64 = 8_000_000;
+/// The same for more than ten gigabits, from where on downloads gain from more requests.
+pub(super) const PLENTY: u64 = 8_000_000;
+/// The same for more than 25 gigabits, from where on uploads do. On slower paths, more of
+/// them only lost packets.
+pub(super) const PLENTY_SENT: u64 = 16_000_000;
 const MOMENT: Duration = Duration::from_millis(5);
 const LOOK: Duration = Duration::from_millis(3);
 /// If it takes this long, as when other files are removed first, there is less of a hurry.
@@ -45,8 +48,9 @@ pub(super) struct Most {
     pub faster: usize,
 }
 
-/// Tells how fast the path is, going by what all connections have `moved` so far.
-pub(super) fn speed(moved: impl Fn() -> u64) -> impl FnMut() -> Path {
+/// Tells how fast the path is, going by what all connections have `moved` so far. It takes
+/// `plenty` for a faster one.
+pub(super) fn speed(plenty: u64, moved: impl Fn() -> u64) -> impl FnMut() -> Path {
     let mut seen = VecDeque::new();
     move || {
         // Asking many connections takes a while, which must not make the path look faster.
@@ -61,7 +65,7 @@ pub(super) fn speed(moved: impl Fn() -> u64) -> impl FnMut() -> Path {
         let arrives =
             |enough: u64| bytes as f64 * MOMENT.as_secs_f64() >= enough as f64 * took.as_secs_f64();
         match took >= MOMENT {
-            true if arrives(PLENTY) => Path::Faster,
+            true if arrives(plenty) => Path::Faster,
             true if arrives(ENOUGH) => Path::Fast,
             _ => Path::Unknown,
         }
