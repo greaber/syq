@@ -66,3 +66,37 @@ fn a_copy_to_backblaze_that_must_replace_nothing_is_refused() {
     refused(&[&["cp", "--src-fd", "0"], &to, &["--as-new", "to"]], new);
     assert!(temp.path().join("file").exists());
 }
+
+/// So is one that runs on a server, before syq logs in there.
+#[test]
+fn a_copy_from_a_server_to_backblaze_is_refused_before_the_login() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let login = temp.path().join("login");
+    let ssh = format!("#!/bin/sh\ntouch {login:?}\nexit 255\n");
+    crate::executable::write_executable(&temp.path().join("bin/ssh"), ssh.as_bytes(), 0o755);
+    let path = std::env::var("PATH").unwrap();
+    let path = format!("{}:{path}", temp.path().join("bin").display());
+    for (code, variable) in [(2, "SYQ_S3_ENDPOINT"), (1, "AWS_ENDPOINT_URL_S3")] {
+        let output = syq(temp.path())
+            .env_remove(TREAT_HTTP_AS_HTTPS)
+            .env("AWS_ACCESS_KEY_ID", "key")
+            .env("AWS_SECRET_ACCESS_KEY", "secret")
+            .env(variable, ENDPOINT)
+            .env("PATH", &path)
+            .args(["cp", "--from", "server", "file"])
+            .args([
+                "--to",
+                "s3://bucket",
+                "--as-new",
+                "to",
+                "--s3-region",
+                "auto",
+            ])
+            .capture_output()
+            .unwrap();
+        let case = format!("{variable}\n{}", output_text(&output));
+        assert_eq!(output.status.code(), Some(code), "{case}");
+        assert!(case.contains("with Backblaze B2"), "{case}");
+        assert!(!login.exists(), "{case}");
+    }
+}

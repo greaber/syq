@@ -373,10 +373,6 @@ fn respond(
             objects.insert(key, object);
             reply_and_stay(socket, 200, &[date], text.as_bytes(), false);
         }
-        "PUT" if headers.contains_key("if-none-match") && objects.contains_key(&key) => {
-            let text = b"<Error><Code>PreconditionFailed</Code></Error>";
-            reply_and_stay(socket, 412, &[date], text, false);
-        }
         "PUT" => {
             if *state.unwritable.lock().unwrap() == Some(&key[..]) {
                 let text = b"<Error><Code>RequestTimeout</Code></Error>";

@@ -91,6 +91,11 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
     let channel = Arc::new(channel::Channel::connect(args.streams.mapping_fd.unwrap())?);
     let outcome = (|| {
         let manifest = read_manifest(args)?;
+        // Before anybody is asked to sign. The AWS settings can name the endpoint too.
+        if let Some(storage) = &args.storage.options {
+            let existence = args.native.target_existence;
+            storage.ensure_replaces_nothing(args.copy_policy.if_exists, existence)?;
+        }
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()

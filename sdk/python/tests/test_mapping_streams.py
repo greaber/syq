@@ -917,6 +917,23 @@ for i in range(12):
                 server.shutdown()
                 worker.join(timeout=5)
 
+    def test_backblaze_is_refused_before_a_callback_when_it_cannot_protect(self):
+        # It has no way to create an object only if there is none. Nothing is sent, so
+        # this needs no network.
+        env = {k: v for k, v in self.env.items() if not k.startswith("AWS_")}
+        env.update(AWS_ACCESS_KEY_ID="fixture", AWS_SECRET_ACCESS_KEY="fixture",
+                   AWS_EC2_METADATA_DISABLED="true", AWS_CONFIG_FILE=os.devnull,
+                   AWS_SHARED_CREDENTIALS_FILE=os.devnull)
+        client = syq.Client(executable=self.binary, env=env, timeout=15)
+        asked = []
+        entries = [syq.MappingEntry(syq.StreamSource(asked.append), name) for name in ("first", "second")]
+        for options in ({"into_new": "new"}, {"into": "new", "if_exists": "keep"}):
+            with self.subTest(options=options):
+                with self.assertRaisesRegex(syq.SyqError, "with Backblaze B2"):
+                    client.cp(mapping=entries, to="s3://bucket", s3_region="us-west-004",
+                              s3_endpoint="https://s3.us-west-004.backblazeb2.com", s3_retries=0, **options)
+                self.assertEqual(asked, [])
+
     def test_a_mixed_mapping_tells_once_for_how_long_storage_stalled(self):
         import http.server
         import shlex
@@ -1051,21 +1068,6 @@ for i in range(12):
                                              (len(appears), len(names) - len(appears)))
                             self.assertEqual(objects, {name: b"theirs" if name in appears else b"ours"
                                                        for name in names})
-                # Backblaze B2 cannot protect them. That is told before anything happens.
-                objects.clear()
-                late.clear()
-                address = f"http://127.0.0.1:{server.server_port}"
-                known = {**env, "SYQ_TEST_S3_KNOWN_AS": f"{address}=s3.us-west-004.backblazeb2.com"}
-                asked = []
-                produce = syq.StreamSource(lambda out: asked.append(out.write(b"ours")))
-                for options in ({"into_new": "new"}, {"into": "new", "if_exists": "keep"}, {"into": "new"}):
-                    with self.subTest(options=options):
-                        result = syq.Client(executable=self.binary, env=known, timeout=15).cp(
-                            mapping=[syq.MappingEntry(produce, "first")], to="s3://bucket", s3_endpoint=address,
-                            s3_region="fixture", s3_retries=0, check=False, **options)
-                        refused = len(options) > 1 or "into_new" in options
-                        self.assertEqual((result.exit_code == 0, len(asked), len(objects)),
-                                         (not refused, int(not refused), int(not refused)))
             finally:
                 server.shutdown()
                 worker.join(timeout=5)
