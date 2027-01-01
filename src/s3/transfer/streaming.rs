@@ -34,10 +34,9 @@ use super::super::listing::{
     self,
     ordered::{Listing, Misordered, Object as Key},
 };
-use super::super::{seen::Shown, spelling::Spelling};
+use super::super::seen::Shown;
 use super::*;
 use aws_sdk_s3::operation::head_object::HeadObjectOutput;
-use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
 use tokio::sync::mpsc;
 
@@ -231,42 +230,6 @@ impl Kept {
     }
 }
 
-/// Names of the source with letters that the service encodes in another way, so that it
-/// can take them for other names. Few are, and a number stands for each.
-struct Respelled {
-    spelling: Spelling,
-    numbers: HashSet<u64>,
-    hasher: std::hash::RandomState,
-}
-
-impl Respelled {
-    fn new(spelling: Spelling) -> Self {
-        Self {
-            spelling,
-            numbers: HashSet::new(),
-            hasher: Default::default(),
-        }
-    }
-
-    /// Note a `path` of the source. Fail if the service takes it for an earlier one. This
-    /// misses an earlier one that is encoded as the service does it, but for nearly all
-    /// letters that comes later in byte order.
-    fn note(&mut self, path: &str) -> Result<()> {
-        if path.is_ascii() || self.spelling == Spelling::Exact {
-            return Ok(());
-        }
-        let name = self.spelling.of(path);
-        let number = self.hasher.hash_one(&*name);
-        let new = match name == path {
-            true => !self.numbers.contains(&number),
-            false => self.numbers.insert(number),
-        };
-        let error = || anyhow::anyhow!("multiple sources map to {path:?}");
-        self.spelling
-            .explain(path, new.then_some(()).ok_or_else(error))
-    }
-}
-
 /// What a source key claims for pruning: the directory or the file at a
 /// path beneath the selector's.
 #[derive(PartialEq, Eq)]
@@ -452,12 +415,10 @@ impl Engine {
         {
             return false;
         }
-        let spelling = self.options.spelling();
         // A path that cannot be a key is the plan's to report.
         let paths: Result<Vec<String>> = locations[..count]
             .iter()
             .map(|location| local::upload_destination(&self.args, target, location))
-            .map(|path| path.map(|path| spelling.of(&path).into()))
             .collect();
         paths.is_ok_and(|paths| !related(&paths))
     }
@@ -630,7 +591,7 @@ impl Engine {
                 }
             }
         }
-        let overlap = server_copy::check_overlap(self.options.spelling(), &sources, &targets);
+        let overlap = server_copy::check_overlap(&sources, &targets);
         if same_bucket {
             return overlap;
         }
@@ -935,7 +896,6 @@ struct Planner {
     /// The ignored directory the source listing is in, counted once.
     subtrees: HashSet<String>,
     claims: Claims,
-    respelled: Respelled,
     kept: Kept,
     /// The source marker waiting, if any: one that waits has nothing
     /// planned beneath it, and so no other marker.
@@ -980,7 +940,6 @@ impl Planner {
         Ok(Self {
             matcher: crate::scan::build_ignore(&engine.args.selection.ignore_lines)?,
             lookup: lookup::Lookup::new(engine.clone())?,
-            respelled: Respelled::new(engine.options.spelling()),
             engine,
             sender: Some(sender),
             target,
@@ -1042,7 +1001,6 @@ impl Planner {
     /// keys, paths and destination.
     fn begin_selector(&mut self) {
         self.claims = Claims::default();
-        self.respelled.numbers.clear();
         self.kept = Kept::default();
         self.found_before = self.found.len();
         self.planned = None;
@@ -1360,7 +1318,6 @@ impl Planner {
         selection::check_placement(&path, directory)?;
         self.claims
             .claim(&selector.path, &relative_path, directory)?;
-        self.respelled.note(&relative_path)?;
         // Where the plan stands at this key, for a rerun to go on from if
         // every job up to this one finishes.
         let mark = self.frontier.as_ref().map(|_| {

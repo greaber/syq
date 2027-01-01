@@ -61,10 +61,13 @@ impl Engine {
         let Some(sources) = self.shared_keys.get() else {
             return Ok(());
         };
+        // The sources are spelled so, too.
+        let spelling = self.options.spelling();
         let in_source = |key: &&str| {
+            let key = spelling.of(key);
             sources.iter().any(|(source, prefix)| match prefix {
                 true => key.starts_with(source.as_str()),
-                false => key == source,
+                false => key == *source,
             })
         };
         let keys = found.iter().filter_map(|c| c.key.as_deref());

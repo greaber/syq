@@ -398,17 +398,15 @@ struct Entry {
 struct Recent {
     /// [`WINDOW`].
     window: usize,
-    spelling: Spelling,
-    /// Each entry's destination path, in order, as the service tells them apart.
+    /// Each entry's destination path, in order.
     order: VecDeque<String>,
     claims: BTreeMap<String, bool>,
 }
 
 impl Recent {
-    fn new(window: usize, spelling: Spelling) -> Self {
+    fn new(window: usize) -> Self {
         Self {
             window,
-            spelling,
             order: VecDeque::new(),
             claims: BTreeMap::new(),
         }
@@ -416,8 +414,8 @@ impl Recent {
 
     /// Claim `path`, as `local::claim` does over a whole plan.
     fn claim(&mut self, path: &str, directory: bool) -> Result<()> {
-        self.spelling.claim(&mut self.claims, path, directory)?;
-        self.order.push_back(self.spelling.of(path).into());
+        local::claim(&mut self.claims, path, directory)?;
+        self.order.push_back(path.to_owned());
         if self.order.len() > self.window {
             let left = self.order.pop_front().unwrap();
             self.claims.remove(&left);
@@ -537,7 +535,7 @@ impl Engine {
             engine: self.clone(),
             base,
             target,
-            recent: Recent::new(window(), self.options.spelling()),
+            recent: Recent::new(window()),
             total: None,
             read: 0,
             placed: false,

@@ -55,6 +55,7 @@ use futures_util::{
 use serde::{Deserialize, Serialize};
 use std::sync::{OnceLock, RwLock};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs::File,
     os::unix::fs::{FileExt, MetadataExt},
@@ -963,7 +964,6 @@ impl Engine {
         if self.options.route == Route::Upload {
             let scanning = super::diagnostics::start();
             let args = self.args.clone();
-            let spelling = self.options.spelling();
             let local::UploadPlan {
                 sources: mut plan,
                 found,
@@ -971,7 +971,11 @@ impl Engine {
                 ignored,
                 excluded,
                 single_object,
-            } = tokio::task::spawn_blocking(move || local::upload_plan(&args, spelling)).await??;
+            } = tokio::task::spawn_blocking(move || local::upload_plan(&args)).await??;
+            let spelling = self.options.spelling();
+            let files = plan.iter().filter(|s| s.kind() != ObjectKind::Dir);
+            spelling.tell_apart(files.map(|source| source.key.as_str()))?;
+            prune.spell(spelling);
             self.progress.paths_ignored.fetch_add(ignored, Relaxed);
             self.progress.files_excluded.fetch_add(excluded, Relaxed);
             super::diagnostics::elapsed(scanning, "source_plan", plan.len() as u64);
@@ -2101,14 +2105,23 @@ impl Engine {
         position: usize,
         key: &str,
     ) -> impl std::future::Future<Output = Listed> + Send + 'static {
-        discovery::listed(
+        let listed = discovery::listed(
             &self.args,
             self.upload_keys.get(),
             self.empty_destination.get().map(String::as_str),
             self.discovery.get(),
             position,
             key,
-        )
+        );
+        let hides = self.hides(key);
+        async move { listed.await.unless_hidden(hides) }
+    }
+    /// Whether an object can be at `key` that listings show under another name, and
+    /// the copy's policy is about what is there. Then it has to ask.
+    fn hides(&self, key: &str) -> bool {
+        self.options.spelling().hides(key)
+            && !discovery::trusts_absence(&self.args)
+            && self.empty_destination.get().is_none()
     }
     /// What `listed` will say about `key`, if the listings have already
     /// decided it.
@@ -2116,14 +2129,15 @@ impl Engine {
         if self.target_is_new() {
             return Some(Listed::Absent);
         }
-        discovery::known(
+        let known = discovery::known(
             &self.args,
             self.upload_keys.get(),
             self.empty_destination.get().map(String::as_str),
             self.discovery.get(),
             position,
             key,
-        )
+        );
+        known.map(|listed| listed.unless_hidden(self.hides(key)))
     }
     /// What is `known` of each file of `plan`, or else what is likely: that it is sent, as if
     /// nothing were there. That says how many to begin with, and not what becomes of it. Short
@@ -3645,8 +3659,7 @@ impl Engine {
         destination: Option<&Arc<Destination>>,
         start: Option<EarlyStart>,
     ) -> Result<DownloadPlan> {
-        let spelling = self.options.spelling();
-        let mut prune = super::prune::Plan::with(spelling);
+        let mut prune = super::prune::Plan::default();
         let count = self.args.native.locations.len() - 1;
         let base: Arc<str> = local::key_path(
             self.args
@@ -4097,7 +4110,7 @@ impl Engine {
                         false,
                     ));
                 }
-                spelling.claim(&mut claims, &path, directory)?;
+                local::claim(&mut claims, &path, directory)?;
                 if self.args.delete {
                     if directory {
                         prune.claim(path.as_bytes());
@@ -4173,7 +4186,18 @@ impl Engine {
                 });
             }
         }
-        let overlap = server_copy::check_overlap(spelling, &copy_sources, &copy_targets);
+        let spelling = self.options.spelling();
+        let mut respelled = false;
+        for (key, _) in copy_sources.iter_mut().chain(&mut copy_targets) {
+            if let Cow::Owned(name) = spelling.of(key) {
+                *key = name;
+                respelled = true;
+            }
+        }
+        let mut overlap = server_copy::check_overlap(&copy_sources, &copy_targets);
+        if respelled {
+            overlap = overlap.context("Cloudflare R2 takes two names for one if they only differ in how Unicode encodes a letter with an accent");
+        }
         if same_bucket {
             overlap?;
         } else if overlap.is_err() {
@@ -7153,7 +7177,7 @@ mod tests {
             "object",
             "--performance-tuning=s3-requests=1",
         ]);
-        let source = local::upload_plan(&engine.args, Default::default())
+        let source = local::upload_plan(&engine.args)
             .unwrap()
             .sources
             .pop()
@@ -7199,9 +7223,7 @@ mod tests {
         }
         let source = temp.path().to_str().unwrap();
         let mut engine = engine(&["cp", "--srcs-in", source, "--to", "s3://bucket"]);
-        let mut plan = local::upload_plan(&engine.args, Default::default())
-            .unwrap()
-            .sources;
+        let mut plan = local::upload_plan(&engine.args).unwrap().sources;
         plan.retain(|source| source.kind() == ObjectKind::File);
         let open = || super::super::seen::Seen::open_in(&temp.path().join("seen"), "bucket");
         let seen = open();
@@ -7253,9 +7275,7 @@ mod tests {
         let expected = |extra: &'static str| async move {
             let to = ["--to", "s3://bucket", "--into", "tree"];
             let engine = engine(&[&["cp", "--srcs-in", source][..], &to, &[extra]].concat());
-            let plan = local::upload_plan(&engine.args, Default::default())
-                .unwrap()
-                .sources;
+            let plan = local::upload_plan(&engine.args).unwrap().sources;
             if records.exists() {
                 let seen = super::super::seen::Seen::open_in(records, "bucket");
                 assert!(engine.seen.set(seen.into()).is_ok());
@@ -7348,7 +7368,7 @@ mod tests {
             "--as",
             "object",
         ]);
-        let source = local::upload_plan(&engine.args, Default::default())
+        let source = local::upload_plan(&engine.args)
             .unwrap()
             .sources
             .pop()

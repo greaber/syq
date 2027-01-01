@@ -1437,9 +1437,7 @@ async fn checksum_waiters_use_a_completed_listing_before_sending_their_heads() {
             }))
             .build(),
     );
-    let mut plan = crate::s3::local::upload_plan(&engine.args, Default::default())
-        .unwrap()
-        .sources;
+    let mut plan = crate::s3::local::upload_plan(&engine.args).unwrap().sources;
     plan.sort_unstable_by(|a, b| a.key.cmp(&b.key));
     assert_eq!(plan.len(), 5);
     let (_sender, reach) = watch::channel(Reach {

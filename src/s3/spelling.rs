@@ -2,13 +2,12 @@
 //!
 //! A letter with an accent can be one character in Unicode or several: `é`, or an `e` and
 //! the accent. Names that differ only in this look alike, and Cloudflare takes them for
-//! the same object, whose name in listings is the last one that it was written with. A
-//! copy that is not aware of this lets one file replace another, and deletes what it has
-//! just copied as an object that has no source. Other services tell such names apart.
-use super::local;
-use anyhow::{Context, Result};
+//! one object, whose name in listings is the last one that it was written with. A copy
+//! that is not aware of this lets one file replace another, and deletes what it has just
+//! copied as an object that has no source. Other services tell such names apart.
+use anyhow::{bail, Result};
 use icu_normalizer::ComposingNormalizerBorrowed;
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{borrow::Cow, collections::HashMap};
 
 /// How a service tells names apart.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -22,6 +21,7 @@ pub(super) enum Spelling {
 
 impl Spelling {
     /// `name` in a form that is the same for all names that the service takes for it.
+    /// It is a new one only if the service encodes `name` in another way.
     pub fn of(self, name: &str) -> Cow<'_, str> {
         match self {
             Self::Composed if !name.is_ascii() => {
@@ -32,28 +32,46 @@ impl Spelling {
     }
 
     pub fn of_path(self, path: &[u8]) -> Cow<'_, [u8]> {
-        match std::str::from_utf8(path).map(|path| self.of(path)) {
-            Ok(Cow::Owned(path)) => path.into_bytes().into(),
-            _ => path.into(),
+        if self == Self::Composed && !path.is_ascii() {
+            if let Ok(Cow::Owned(path)) = std::str::from_utf8(path).map(|path| self.of(path)) {
+                return path.into_bytes().into();
+            }
         }
+        path.into()
     }
 
-    /// [`local::claim`] a `path` at the service.
-    pub fn claim(
-        self,
-        claims: &mut BTreeMap<String, bool>,
-        path: &str,
-        directory: bool,
-    ) -> Result<()> {
-        self.explain(path, local::claim(claims, &self.of(path), directory))
+    /// Whether an object can be there although a listing does not show its `name`.
+    pub fn hides(self, name: &str) -> bool {
+        self == Self::Composed && !name.is_ascii()
     }
 
-    /// Say with an error about a `name` that another one can look just like it.
-    pub fn explain<T>(self, name: &str, result: Result<T>) -> Result<T> {
-        if self == Self::Exact || name.is_ascii() {
-            return result;
+    /// Refuse to write two objects of which one would replace the other. No two of
+    /// `names` are the same.
+    pub fn tell_apart<'a>(self, names: impl Iterator<Item = &'a str> + Clone) -> Result<()> {
+        if self == Self::Exact {
+            return Ok(());
         }
-        result.context("Cloudflare R2 takes two names for one that differ only in how Unicode encodes a letter with an accent")
+        let refuse = |one: &str, other: &str| {
+            bail!("Cloudflare R2 takes the names {one:?} and {other:?} for one object")
+        };
+        // One of the two is encoded in another way than the service does it. Few are.
+        let mut respelled = HashMap::new();
+        for name in names.clone() {
+            if let Cow::Owned(one) = self.of(name) {
+                if let Some(other) = respelled.insert(one, name) {
+                    return refuse(other, name);
+                }
+            }
+        }
+        if respelled.is_empty() {
+            return Ok(());
+        }
+        for name in names.filter(|name| !name.is_ascii()) {
+            if let Some(other) = respelled.get(name) {
+                return refuse(other, name);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -73,10 +91,17 @@ mod tests {
             (["CAF\u{c9}", "caf\u{e9}"], false),
             (["\u{fb01}", "fi"], false),
         ] {
-            let [a, b] = names.map(|name| Spelling::Composed.of(name));
+            let spelling = Spelling::Composed;
+            let [a, b] = names.map(|name| spelling.of(name));
             assert_eq!(a == b, one, "{names:?}");
-            let [a, b] = names.map(|name| Spelling::Composed.of_path(name.as_bytes()));
+            let [a, b] = names.map(|name| spelling.of_path(name.as_bytes()));
             assert_eq!(a == b, one, "{names:?}");
+            let others = ["a", "\u{f6}", "o\u{308}x"];
+            for [a, b] in [names, [names[1], names[0]]] {
+                let all = [a].into_iter().chain(others).chain([b]);
+                assert_eq!(spelling.tell_apart(all.clone()).is_err(), one, "{names:?}");
+                Spelling::Exact.tell_apart(all).unwrap();
+            }
             assert_ne!(Spelling::Exact.of(names[0]), Spelling::Exact.of(names[1]));
         }
         assert_eq!(&*Spelling::Composed.of_path(b"caf\xe9"), b"caf\xe9");

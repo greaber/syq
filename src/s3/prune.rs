@@ -1,6 +1,6 @@
 //! Destination claims and directory scopes for local/S3 pruning.
 use super::spelling::Spelling;
-use std::{collections::BTreeSet, ffi::OsStr, os::unix::ffi::OsStrExt};
+use std::{borrow::Cow, collections::BTreeSet, ffi::OsStr, os::unix::ffi::OsStrExt};
 
 #[derive(Clone, Default)]
 pub(super) struct Plan {
@@ -8,7 +8,7 @@ pub(super) struct Plan {
     pub claims: BTreeSet<Vec<u8>>,
     protected: BTreeSet<Vec<u8>>,
     files: BTreeSet<Vec<u8>>,
-    /// The paths above are as the destination tells them apart.
+    /// How the destination tells the paths above apart.
     spelling: Spelling,
 }
 
@@ -23,10 +23,18 @@ pub(super) fn beneath<'a>(path: &'a [u8], root: &[u8]) -> Option<&'a [u8]> {
 }
 
 impl Plan {
-    pub fn with(spelling: Spelling) -> Self {
-        Self {
-            spelling,
-            ..Self::default()
+    /// Go by what the destination takes for one name.
+    pub fn spell(&mut self, spelling: Spelling) {
+        if spelling == self.spelling {
+            return;
+        }
+        self.spelling = spelling;
+        for paths in [&mut self.claims, &mut self.protected, &mut self.files] {
+            let spelled = |path: Vec<u8>| match spelling.of_path(&path) {
+                Cow::Owned(path) => path,
+                Cow::Borrowed(_) => path,
+            };
+            *paths = std::mem::take(paths).into_iter().map(spelled).collect();
         }
     }
     pub fn scope(&mut self, destination: &[u8]) {

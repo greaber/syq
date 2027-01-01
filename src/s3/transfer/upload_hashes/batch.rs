@@ -957,7 +957,7 @@ mod tests {
             .map(std::ffi::OsString::from),
         )
         .unwrap();
-        crate::s3::local::upload_plan(&args, Default::default())
+        crate::s3::local::upload_plan(&args)
             .unwrap()
             .sources
             .pop()

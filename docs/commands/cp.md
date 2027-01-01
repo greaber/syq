@@ -246,10 +246,9 @@ replaces the other or is reported as a conflict. Rename one source, or use a
 destination that can tell them apart.
 
 Cloudflare R2 takes two Unicode spellings of a name for one object, such as `é`
-written as one character or as `e` and an accent. Syq refuses to copy files with
-both names there, and pruning keeps an object whose name is the other spelling
-of a source's. A copy from AWS S3 doesn't notice this for a few rare characters,
-such as the Ångström sign.
+written as one character or as `e` and an accent. Syq refuses to copy two files
+with such names there. Copies from AWS S3 and copies with `--mapping` don't
+notice this, so one file replaces the other. `syq mv` always does.
 
 Syq never replaces a directory with a non-directory or the reverse, even an
 empty one; move or remove the conflicting entry first.
