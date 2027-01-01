@@ -80,14 +80,14 @@ const IN_NAMES: [bool; 256] = {
 /// The name and the value of a header.
 pub(super) fn header(line: &[u8]) -> Result<(&[u8], &[u8]), Malformed> {
     let colon = find(b':', line).ok_or(Malformed("a header has no value"))?;
-    let (name, value) = (&line[..colon], line[colon + 1..].trim_ascii());
+    let (name, value) = (&line[..colon], &line[colon + 1..]);
     if name.is_empty() || !name.iter().all(|&b| IN_NAMES[usize::from(b)]) {
         return Err(Malformed("a header has no proper name"));
     }
     if value.iter().any(|b| matches!(b, b'\r' | 0)) {
         return Err(Malformed("a header has an odd value"));
     }
-    Ok((name, value))
+    Ok((name, value.trim_ascii()))
 }
 
 /// The headers of a head that [`head`] has read, and found right.
@@ -333,6 +333,7 @@ mod tests {
             "HTTP/1.1 200 OK\r\nx: 1\r\n Content-Length: 1\r\n\r\n",
             "HTTP/1.1 200 OK\nContent-Length: 1\n\n",
             "HTTP/1.1 200 OK\r\nx: a\rb\r\nContent-Length: 1\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 1\r\r\n\r\n",
         ] {
             assert!(read(text).is_err(), "{text:?} gave {:?}", read(text));
         }
