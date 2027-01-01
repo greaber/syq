@@ -3189,6 +3189,9 @@ mod new_directory;
 #[path = "cross_provider/google.rs"]
 mod google;
 
+#[path = "cross_provider/backblaze.rs"]
+mod backblaze;
+
 #[path = "cross_provider/unreadable_versions.rs"]
 mod unreadable_versions;
 

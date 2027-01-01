@@ -715,6 +715,8 @@ impl Engine {
             Some(outage.clone()),
         )
         .await?;
+        options
+            .ensure_replaces_nothing(args.copy_policy.if_exists, args.native.target_existence)?;
         anyhow::ensure!(
             authorization.is_none()
                 || args.storage.signing.is_some()

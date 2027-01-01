@@ -162,6 +162,11 @@ impl Session {
     pub(crate) fn ends(&self) -> impl Drop + use<> {
         window::Ends(self.window.clone())
     }
+    /// The callbacks of a mapping to this destination don't know of its placement.
+    pub(crate) fn ensure_replaces_nothing(&self, args: &crate::cli::Args) -> Result<()> {
+        self.options
+            .ensure_replaces_nothing(args.copy_policy.if_exists, args.native.target_existence)
+    }
     pub(crate) async fn check_container(
         &self,
         path: &[u8],
@@ -609,6 +614,9 @@ async fn check_placement(client: &Client, plan: &Plan<'_>) -> Result<()> {
     }
     let existence = plan.placement.existence;
     let report = &plan.controls.report;
+    let kept = report.only_new.then_some(crate::cli::IfExists::Keep);
+    plan.options
+        .ensure_replaces_nothing(kept.or(plan.controls.metadata.if_exists), existence)?;
     let policy = report.only_new || report.only_existing;
     let inspect_placement = existence != Existence::Any || policy;
     let reject_existing = plan.controls.metadata.if_exists == Some(crate::cli::IfExists::Error);
