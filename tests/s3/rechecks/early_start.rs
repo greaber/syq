@@ -353,7 +353,7 @@ fn a_directory_is_never_more_open_than_its_marker_beside_known_directories() {
 
 /// The same where parts of the listing reach directories before the rest does.
 #[test]
-fn a_directory_is_never_more_open_than_its_marker_in_a_listing_in_parts() {
+fn a_directory_is_never_more_open_than_its_marker_in_a_listing_in_ranges() {
     let directories = ["", "q/"].map(|q| (0..10).map(move |d| format!("d/p{d}/{q}")));
     let directories: Vec<_> = directories.into_iter().flatten().collect();
     let files = |directory: &String| {
@@ -377,8 +377,9 @@ fn a_directory_is_never_more_open_than_its_marker_in_a_listing_in_parts() {
         assert!(output.status.success(), "{}", output_text(&output));
         assert_eq!(seen, [0o700], "{directory}");
         let log = store.log();
-        let parts = log.iter().filter(|entry| entry.starts_with("LIST d/p"));
-        assert!(parts.count() > 3, "not in parts: {log:?}");
+        // It has 15 pages.
+        let lists = log.iter().filter(|entry| *entry == "LIST d/*");
+        assert!(lists.count() > 15, "not in ranges: {log:?}");
         let first = log.iter().position(|entry| entry.starts_with("GET"));
         let last = log.iter().rposition(|entry| entry.starts_with("LIST"));
         assert!(first < last, "{log:?}");
@@ -472,8 +473,8 @@ fn a_download_waits_for_a_listing_in_another_order() {
     assert!(last < first, "{log:?}");
 }
 
-/// A policy refuses the listings of directories that take the place of one of
-/// everything. That starts over, and nothing is copied or counted twice.
+/// A service refuses listings that start after a key. Then the listing starts
+/// over, and nothing is copied or counted twice.
 #[test]
 fn a_listing_that_starts_over_copies_nothing_twice() {
     let directories = (0..40).flat_map(|d| (0..80).map(move |f| format!("d/e{d:02}/{f:02}")));
@@ -483,12 +484,16 @@ fn a_listing_that_starts_over_copies_nothing_twice() {
         .collect();
     let keys: Vec<_> = keys.iter().map(String::as_str).collect();
     let store = listed(&keys, 0);
-    *store.state.only.lock().unwrap() = Some("d/");
+    store.state.from_start_only.store(true, Ordering::Relaxed);
     let some = "--where=src.name = 'a' or src.path glob '**/e0?/79'";
     let counts = store.cp(&["--from", "s3://bucket", "d", some, "--as", "out"]);
-    let log = store.log();
-    let apart = log.iter().any(|entry| entry.starts_with("LIST d/e"));
-    assert!(apart, "not by directory: {log:?}");
+    // Its four pages, and at least the first once more.
+    let lists = store
+        .log()
+        .iter()
+        .filter(|entry| *entry == "LIST d/*")
+        .count();
+    assert!(lists > 5, "did not start over");
     let copied: Vec<_> = (0..10).map(|d| format!("d/e{d:02}/79")).collect();
     let copied: Vec<_> = copied.iter().map(String::as_str).chain(["d/a"]).collect();
     assert_eq!(asked(&counts, "GET"), copied.len());
@@ -497,20 +502,20 @@ fn a_listing_that_starts_over_copies_nothing_twice() {
     assert!(said.contains("3,191"), "{said}");
 }
 
-/// So does a listing of several directories at once, those included that began
-/// before the first object was copied.
+/// So does a listing in ranges, those included that began before the first object
+/// was copied.
 #[test]
-fn a_request_limit_holds_for_listings_of_directories_beside_copies() {
+fn a_request_limit_holds_for_a_listing_in_ranges_beside_copies() {
     let directories = (0..40).flat_map(|d| (0..80).map(move |f| format!("d/e{d:02}/{f:02}")));
     let keys: Vec<_> = directories.collect();
     let keys: Vec<_> = keys.iter().map(String::as_str).collect();
     let store = listed(&keys, 0);
     store.state.slow.store(10, Ordering::Relaxed);
-    // All directories but the first few take long, until those are copied.
-    store.hold_all(|state, request, _| {
+    // All pages but the first take long, until some of that one is copied.
+    store.hold_all(|state, request, from| {
         let log = state.log.lock().unwrap();
         let reads = log.iter().filter(|entry| entry.starts_with("GET")).count();
-        !request.starts_with("LIST d/e") || request.starts_with("LIST d/e0") || reads >= 8
+        request != "LIST d/*" || from.is_none() || reads >= 8
     });
     // The first few of each directory.
     let some = "--where=src.path glob '**/0[0-7]'";
@@ -518,8 +523,8 @@ fn a_request_limit_holds_for_listings_of_directories_beside_copies() {
     let counts = store.cp(&["--from", "s3://bucket", "d", some, limit, "--as", "out"]);
     assert_eq!(asked(&counts, "GET"), 40 * 8);
     let log = store.log();
-    let apart = |entry: &&String| entry.starts_with("LIST d/e");
-    assert!(log.iter().filter(apart).count() > 3, "not by directory");
+    let lists = log.iter().filter(|entry| *entry == "LIST d/*").count();
+    assert!(lists > 4, "not in ranges: {lists}");
     assert_eq!(store.state.most.load(Ordering::Relaxed), 4);
 }
 

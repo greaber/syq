@@ -1,4 +1,3 @@
-mod continuations;
 pub(super) mod path;
 mod region;
 mod transport;
@@ -37,7 +36,6 @@ use aws_smithy_runtime_api::{
     },
 };
 use aws_smithy_types::config_bag::ConfigBag;
-pub(super) use continuations::previewing;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::atomic::AtomicBool, time::Duration};
 #[cfg(test)]
@@ -1855,7 +1853,6 @@ pub(super) async fn list_sharing(
 
 #[derive(Default)]
 pub(super) struct ListOptions<'a> {
-    pub overlap_pages: bool,
     pub matcher: Option<&'a ignore::gitignore::Gitignore>,
     pub retain_times: bool,
     pub slots: Option<&'a tokio::sync::Semaphore>,
@@ -1898,13 +1895,16 @@ struct Given<'a, 'b> {
     /// Whether the listing has kept anything back since it started.
     kept: bool,
     keys: Vec<String>,
+    /// The markers of directories among them. A listing that is out of order can
+    /// show one twice before it ends for that.
+    markers: std::collections::HashSet<String>,
     /// Those from before the listing started over, sorted. It shows them again.
     before: Vec<String>,
     /// How many are directly under the prefix, and whether `keys` leaves any out.
     direct: usize,
     forgotten: bool,
-    /// Whether the listing divides even a prefix with many of them.
-    divides: bool,
+    /// Whether the listing can start over even where many are.
+    starts_over: bool,
 }
 impl Given<'_, '_> {
     /// Give `entry` to `each` if the listing `offers` it, or return it. What was
@@ -1919,8 +1919,11 @@ impl Given<'_, '_> {
         if self.before.binary_search(&entry.key).is_ok() {
             return Ok(None);
         }
-        let offers =
-            (offers && !self.kept) || (self.any && is_directory_marker(&entry.key, entry.size));
+        let marker = is_directory_marker(&entry.key, entry.size);
+        if marker && self.markers.contains(&entry.key) {
+            return Ok(None);
+        }
+        let offers = (offers && !self.kept) || (self.any && marker);
         let Some(each) = self.each.as_mut().filter(|_| offers) else {
             self.kept = true;
             return Ok(Some(entry));
@@ -1928,11 +1931,13 @@ impl Given<'_, '_> {
         self.failed = true;
         each(&entry)?;
         (self.any, self.failed) = (true, false);
+        if marker {
+            self.markers.insert(entry.key.clone());
+        }
         // A prefix with more objects directly in it than a page shows is not
-        // listed by directory, now or later. So it will not start over, and
-        // where these are is of no use.
+        // listed by directory, now or later. So where these are is of no use.
         self.direct += usize::from(!entry.key[prefix.len()..].contains('/'));
-        self.forgotten |= !self.divides && self.direct > super::listing::engine::split::PAGE;
+        self.forgotten |= !self.starts_over && self.direct > super::listing::engine::split::PAGE;
         if self.forgotten {
             self.keys = Vec::new();
         } else {
@@ -1971,7 +1976,6 @@ pub(super) async fn list_limited(
     options: ListOptions<'_>,
 ) -> Result<Listing> {
     let ListOptions {
-        overlap_pages,
         matcher,
         retain_times,
         slots,
@@ -2003,8 +2007,7 @@ pub(super) async fn list_limited(
     }
     /// Notes refusals of requests that an exact-prefix IAM policy may deny.
     struct Checked<'a> {
-        continuations: Option<continuations::Continuations<'a>>,
-        inner: &'a listing::S3,
+        inner: listing::S3,
         root: &'a str,
         discovery_denied: AtomicBool,
         first: std::sync::Mutex<Option<Page>>,
@@ -2014,8 +2017,8 @@ pub(super) async fn list_limited(
         beside_copies: Option<&'a std::sync::Arc<super::tuning::Budget>>,
         decided: bool,
         /// Whether a page has shown that more follow, and whether one was out of
-        /// order. For that, the last key of each listing that goes on, if anything
-        /// takes its objects as they arrive.
+        /// order. For that, the last key before each token, if anything takes the
+        /// objects as they arrive.
         goes_on: AtomicBool,
         disordered: AtomicBool,
         last: Option<std::sync::Mutex<std::collections::HashMap<String, String>>>,
@@ -2023,11 +2026,15 @@ pub(super) async fn list_limited(
         began: AtomicBool,
     }
     impl Checked<'_> {
-        /// Note a page of everything under `prefix`, and whether it is the first.
-        fn note(&self, page: &Page, prefix: &str, first: bool) {
+        /// Note a page of objects, which goes on at `token` or starts after
+        /// `start_after`.
+        fn note(&self, page: &Page, token: Option<&str>, start_after: Option<&str>) {
             let Some(last) = &self.last else { return };
             let mut last = last.lock().unwrap();
-            let before = last.remove(prefix).filter(|_| !first);
+            let before = match token {
+                Some(token) => last.remove(token),
+                None => start_after.map(str::to_owned),
+            };
             let follows =
                 |entry: &engine::Entry| before.as_ref().is_none_or(|key| *key < entry.key);
             if !page.entries.is_sorted_by(|a, b| a.key < b.key)
@@ -2035,7 +2042,7 @@ pub(super) async fn list_limited(
             {
                 self.disordered.store(true, Relaxed);
             }
-            if page.next.is_some() {
+            if let Some(next) = &page.next {
                 self.goes_on.store(true, Relaxed);
                 if let Some(key) = page
                     .entries
@@ -2043,7 +2050,7 @@ pub(super) async fn list_limited(
                     .map(|entry| entry.key.clone())
                     .or(before)
                 {
-                    last.insert(prefix.to_owned(), key);
+                    last.insert(next.clone(), key);
                 }
             }
         }
@@ -2072,11 +2079,8 @@ pub(super) async fn list_limited(
             // A retry or fallback starts a new listing.
             let first = !delimiter && token.is_none();
             if prefix == self.root && first && start_after.is_none() {
-                if let Some(stream) = &self.continuations {
-                    stream.clear();
-                }
                 if let Some(page) = self.first.lock().unwrap().take() {
-                    self.note(&page, prefix, true);
+                    self.note(&page, None, None);
                     return Ok(page);
                 }
             }
@@ -2084,25 +2088,15 @@ pub(super) async fn list_limited(
                 Some(slots) => Some(slots.acquire().await?),
                 None => None,
             };
+            let page = self.inner.page(prefix, delimiter, token, start_after);
             let began = self.began.load(Relaxed);
             let page = async {
-                if let Some((stream, token)) = self.continuations.as_ref().zip(token) {
-                    if prefix == self.root && !delimiter && start_after.is_none() {
-                        let (source, root) = (self.inner, self.root);
-                        return stream
-                            .page(token, |next| async move {
-                                source.page(root, false, Some(&next), None).await
-                            })
-                            .await;
-                    }
-                }
-                let page = self.inner.page(prefix, delimiter, token, start_after);
                 match began {
                     true => transport::apart(page).await,
                     false => page.await,
                 }
             };
-            let alone = prefix == self.root && first && !began;
+            let alone = prefix == self.root && first && start_after.is_none() && !began;
             let page = match self.requests.or(self.beside_copies.filter(|_| !alone)) {
                 Some(requests) => requests.acquire().await.run(page).await,
                 None => page.await,
@@ -2117,7 +2111,7 @@ pub(super) async fn list_limited(
                     page.ensure_decided()?;
                 }
                 if !delimiter {
-                    self.note(&page, prefix, first);
+                    self.note(&page, token, start_after);
                 }
                 Ok(page)
             })
@@ -2135,19 +2129,8 @@ pub(super) async fn list_limited(
     // A listing of a directory bucket can reach what is in a directory before its
     // marker.
     let each = each.filter(|_| !inner.slash_only());
-    let overlap_pages = overlap_pages
-        && concurrency > 1
-        && !inner.divides
-        && !inner.slash_only()
-        && requests.is_none()
-        && beside_copies.is_none()
-        && slots.is_none()
-        && matcher.is_none()
-        && each.is_none()
-        && !beside;
-    let mut store = Checked {
-        continuations: None,
-        inner: &inner,
+    let store = Checked {
+        inner,
         root: prefix,
         discovery_denied: AtomicBool::new(false),
         first: std::sync::Mutex::new(first),
@@ -2166,10 +2149,11 @@ pub(super) async fn list_limited(
         failed: false,
         kept: false,
         keys: Vec::new(),
+        markers: Default::default(),
         before: Vec::new(),
         direct: 0,
         forgotten: false,
-        divides: inner.divides,
+        starts_over: store.inner.divides || (matcher.is_none() && concurrency > 1),
     };
     let subtree = |key: &str, directory: bool| match exclusion(
         matcher,
@@ -2266,11 +2250,6 @@ pub(super) async fn list_limited(
         let mut excluded = 0;
         let mut subtrees = HashSet::new();
         given.start_over();
-        // The root either splits after its first page or continues in
-        // sequence. In the latter case one more slot is available once
-        // we ask for page two. Skip divided walks and one-slot retries.
-        store.continuations = (overlap_pages && !fallback && !store.discovery_denied.load(Relaxed))
-            .then(continuations::Continuations::default);
         let outcome = engine::enumerate_prefix(
             &store,
             prefix,
@@ -2312,7 +2291,8 @@ pub(super) async fn list_limited(
                 // which concurrent subtrees complete.
                 objects.sort();
                 if let Some(seen) = places {
-                    let places = (!given.forgotten)
+                    // These name no directory where many objects are beside them.
+                    let places = (!given.forgotten && given.direct <= engine::split::PAGE)
                         .then(|| objects.places(given.all(), &store, prefix))
                         .flatten();
                     // Where a policy refuses such requests, they are no use.
@@ -2873,10 +2853,11 @@ mod tests {
             failed: false,
             kept: false,
             keys: Vec::new(),
+            markers: Default::default(),
             before: Vec::new(),
             direct: 0,
             forgotten: false,
-            divides: true,
+            starts_over: true,
         };
         let keys: Vec<_> = (0..1500).map(|key| format!("p/{key:04}")).collect();
         for listed in [&keys[..1200], &keys[..1300], &keys[..]] {
@@ -2914,10 +2895,11 @@ mod tests {
             failed: false,
             kept: false,
             keys: Vec::new(),
+            markers: Default::default(),
             before: Vec::new(),
             direct: 0,
             forgotten: false,
-            divides: false,
+            starts_over: false,
         };
         let offer = |given: &mut Given, key: &str, offers| {
             let entry = Entry {

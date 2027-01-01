@@ -726,7 +726,7 @@ impl Ranges {
                 None => false,
             }
         });
-        named.last().unwrap_or(0)
+        named.max().unwrap_or(0)
     }
 
     /// The directories around the last key of the range `at` whose own directories

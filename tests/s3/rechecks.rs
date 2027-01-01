@@ -213,7 +213,17 @@ fn respond(
     let request = format!("{operation} {about}");
     let held = state.held.lock().unwrap().clone();
     if let Some(held) = held {
-        let from = query.get("continuation-token").map(|n| n.parse().unwrap());
+        // How many keys of the prefix come before the page, unless it is the first.
+        let token = query.get("continuation-token").map(String::as_str);
+        let (place, after) = token.map_or(("0", ""), |token| token.split_once(':').unwrap());
+        let after = query.get("start-after").map_or(after, String::as_str);
+        let place = place.parse::<usize>().unwrap() + {
+            let objects = state.objects.lock().unwrap();
+            let before =
+                |key: &&String| list && key.starts_with(&query["prefix"]) && key.as_str() <= after;
+            objects.keys().filter(before).count()
+        };
+        let from = (place > 0).then_some(place);
         let until = std::time::Instant::now() + Duration::from_secs(10);
         let active = state.active.fetch_add(1, Ordering::Relaxed) + 1;
         state.most.fetch_max(active, Ordering::Relaxed);
@@ -272,7 +282,11 @@ fn respond(
             let hidden = *state.unlisted_key.lock().unwrap();
             let listed = |key: &&String| key.starts_with(&prefix) && hidden != Some(key.as_str());
             let mut keys: Vec<_> = objects.keys().filter(listed).collect();
-            let mut after = text("start-after");
+            // A token stands for its place without `start-after`, as services do it.
+            let token = text("continuation-token");
+            let (from, started) = token.split_once(':').unwrap_or(("0", ""));
+            let (from, started): (usize, _) = (from.parse().unwrap(), started.to_owned());
+            let after = text("start-after") + &started;
             let status = state.undivided.load(Ordering::Relaxed);
             if status != 0 && (!delimiter.is_empty() || prefix != "backup/tree/") {
                 let text = b"<Error><Code>Refused</Code></Error>";
@@ -301,18 +315,18 @@ fn respond(
             if most == 1 && (expired || objects.contains_key(&prefix)) {
                 keys.retain(|key| **key == prefix);
             }
-            let from: usize = text("continuation-token").parse().unwrap_or(0);
-            after.clear();
+            let mut common = String::new();
             let page = keys.iter().skip(from).take(most);
             let mut out = String::new();
             for key in page {
                 let rest = &key[prefix.len()..];
                 if let Some(at) = rest.find('/').filter(|_| !delimiter.is_empty()) {
-                    let common = format!("{prefix}{}", &rest[..=at]);
-                    if after != common {
-                        out +=
-                            &format!("<CommonPrefixes><Prefix>{common}</Prefix></CommonPrefixes>");
-                        after = common;
+                    let directory = format!("{prefix}{}", &rest[..=at]);
+                    if common != directory {
+                        out += &format!(
+                            "<CommonPrefixes><Prefix>{directory}</Prefix></CommonPrefixes>"
+                        );
+                        common = directory;
                     }
                     continue;
                 }
@@ -329,7 +343,7 @@ fn respond(
             let more = from + most < keys.len();
             let next = if more {
                 format!(
-                    "<NextContinuationToken>{}</NextContinuationToken>",
+                    "<NextContinuationToken>{}:{after}</NextContinuationToken>",
                     from + most
                 )
             } else if state.empty_token.load(Ordering::Relaxed) {

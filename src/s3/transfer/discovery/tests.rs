@@ -2258,7 +2258,8 @@ mod signed {
     #[tokio::test]
     async fn a_pruned_prefix_s_later_pages_are_signed_as_its_listing_reaches_them() {
         // `b` holds 2500 keys: three pages, the first signed with `a`'s and
-        // `c`'s, each later one continuing from the page before.
+        // `c`'s. Each later one continues from another page or starts after a
+        // key of its own.
         let argv: Vec<&str> = ARGV
             .iter()
             .copied()
@@ -2275,19 +2276,19 @@ mod signed {
             .unwrap();
         let mut signed = signed_listings(&authorization);
         signed.sort();
-        let continued = ("dst/b/".to_owned(), None, true);
-        assert_eq!(
-            signed,
-            [
-                ("dst/a/".to_owned(), None, false),
-                ("dst/b/".to_owned(), None, false),
-                continued.clone(),
-                continued,
-                ("dst/c/".to_owned(), None, false),
-            ]
-        );
-        assert_eq!(authorization.exchanges_so_far(), 3);
-        assert_eq!(served.requests.lock().unwrap().len(), 5);
+        let first = |prefix: &str| (prefix.to_owned(), None, false);
+        let later: Vec<_> = signed
+            .extract_if(.., |(_, after, continued)| after.is_some() || *continued)
+            .collect();
+        assert_eq!(signed, ["dst/a/", "dst/b/", "dst/c/"].map(first));
+        assert!((2..=12).contains(&later.len()), "{later:?}");
+        for (prefix, after, continued) in &later {
+            assert!(prefix == "dst/b/" && after.is_some() != *continued);
+        }
+        // Those that are sent together are signed together.
+        assert!((3..=1 + later.len()).contains(&authorization.exchanges_so_far()));
+        // The listing ends without the answers that it no longer needs.
+        assert!((5..=3 + later.len()).contains(&served.requests.lock().unwrap().len()));
         assert_eq!(engine.upload_keys.get().unwrap().keys.len(), 2502);
     }
 
@@ -2306,16 +2307,15 @@ mod signed {
             .discover_destination(&mut plan, &scopes, |key: &String| key.as_str().into())
             .await
             .unwrap();
-        // One listing of the whole destination, page after page. It asks
-        // for the directories too, but this server ignores the delimiter,
-        // so the listing goes on from its first page.
+        // One listing of the whole destination. It asks for the directories
+        // too, but this server ignores the delimiter, so that is of no help.
         let requests = served.requests.lock().unwrap();
         assert!(requests.iter().all(|query| query["prefix"] == "dst/"));
         let flat: Vec<_> = requests
             .iter()
             .filter(|query| !query.contains_key("delimiter"))
             .collect();
-        assert_eq!((flat.len(), requests.len()), (3, 4));
+        assert!((3..=12).contains(&flat.len()) && requests.len() > flat.len());
         assert!(!flat[0].contains_key("start-after"));
         assert_eq!(engine.upload_keys.get().unwrap().keys.len(), 2504);
     }
@@ -2339,7 +2339,7 @@ mod signed {
         // Every other directory was listed before `d00`'s last page.
         let requests = served.requests.lock().unwrap();
         let prefixes: Vec<&str> = requests.iter().map(|q| q["prefix"].as_str()).collect();
-        assert_eq!(prefixes.len(), 50);
+        assert!((50..=75).contains(&prefixes.len()), "{}", prefixes.len());
         assert_eq!(prefixes.last(), Some(&"dst/d00/"));
         assert_eq!(engine.upload_keys.get().unwrap().keys.len(), 10_060);
     }

@@ -286,7 +286,7 @@ async fn list(
     prune: Option<&engine::Prune<'_>>,
 ) -> Result<(Vec<String>, Vec<String>)> {
     let mut keys = Vec::new();
-    let pruned = engine::enumerate_prefix(store, prefix, concurrency, prune, |entry| {
+    let pruned = engine::by_directory(store, prefix, concurrency, prune, &mut |entry| {
         keys.push(entry.key);
         Ok(())
     })

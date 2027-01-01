@@ -5385,7 +5385,10 @@ fn s3_prune_batches_account_for_every_key_and_continue_after_errors() {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(server.requests.load(Ordering::Relaxed), requests);
+        // A listing that goes on also looks a few keys ahead.
+        let ahead = if planned > 1000 { 8 } else { 0 };
+        let sent = server.requests.load(Ordering::Relaxed);
+        assert!((requests..=requests + ahead).contains(&sent), "{sent}");
         let text = std::fs::read_to_string(temp.path().join("results.ndjson")).unwrap();
         let records: Vec<serde_json::Value> = text
             .lines()
@@ -9240,7 +9243,8 @@ fn serve_unordered_parts(
     items.dedup();
     let next = (items.len() > start + 1000).then_some(start + 1000);
     let mut page: Vec<_> = items.iter().skip(start).take(1000).collect();
-    if prefix == "tree/" && !delimiter && start == 0 {
+    // It does not know `start-after`, as the answers show that this asks for.
+    if prefix == "tree/" && !delimiter && start == 0 && !query.contains_key("start-after") {
         starts.fetch_add(1, Ordering::Relaxed);
     }
     if prefix != "tree/" && !delimiter {
@@ -9367,7 +9371,7 @@ fn a_divided_listing_out_of_order_is_listed_again_whole() {
             "{command}: {}",
             output_text(&output)
         );
-        // Divided first, then listed again whole.
+        // In ranges first, then listed again whole.
         assert_eq!(
             server.probes.load(Ordering::Relaxed),
             2,

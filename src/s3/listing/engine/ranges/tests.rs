@@ -254,7 +254,7 @@ fn names(kind: &str, count: usize) -> Vec<String> {
         ),
         "small directories" => format!("p/user-{}/{}", i / 4, ["a", "b", "c", "d"][i % 4]),
         "pairs" => format!("p/{:06}{}", i / 2, ["", ".txt"][i % 2]),
-        "one large directory" if i % 10 == 0 => format!("p/{:x}/x", random.next()),
+        "one large directory" if i.is_multiple_of(10) => format!("p/{:x}/x", random.next()),
         "one large directory" => format!("p/batch/{i:07}"),
         "letters" => {
             ["A", "b", "É", "😀", "\u{e000}", "-"][random.below(6)].to_owned()

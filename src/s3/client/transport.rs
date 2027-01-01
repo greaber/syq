@@ -250,13 +250,6 @@ impl Transport {
             Pool::Fresh | Pool::Apart => None,
             _ => self.small.choose(&request),
         };
-        // The walk gives a preview one poll and drops it if no stream
-        // was ready. Don't start a handshake or send over HTTP/1.
-        if !turn.as_ref().is_some_and(multiplex::Turn::has_stream)
-            && super::continuations::previewing()
-        {
-            return HttpConnectorFuture::new(std::future::pending());
-        }
         match turn {
             Some(turn) => HttpConnectorFuture::new(turn.send(request, self.usual.clone(), reuse)),
             // A second try would wait for a port of its own, and its first one still goes on.

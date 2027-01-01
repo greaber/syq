@@ -781,10 +781,9 @@ pub(in crate::s3) async fn exact_in_directory(
 /// still be emitted, so callers must classify every entry themselves. With a
 /// concurrency of one, the listing stays flat apart from the lookahead.
 ///
-/// A listing in parts fails with [`Unordered`] when keys arrive out of order
-/// after part of it was handed to others; with a concurrency of one, or a
-/// store that does not divide, it is never in parts. A listing of a narrower
-/// prefix that fails, in parts or by directory, carries [`PartFailed`].
+/// With more, and without `prune`, it is a listing in `ranges`. This fails with
+/// [`Unordered`] if the store does not keep to what it needs. With `prune`,
+/// it is divided by directory ([`by_directory`]).
 pub(in crate::s3) async fn enumerate_prefix(
     store: &impl Store,
     prefix: &str,
@@ -800,8 +799,24 @@ pub(in crate::s3) async fn enumerate_prefix(
         ranges::enumerate(store, prefix, concurrency, &mut emit).await?;
         return Ok(Vec::new());
     }
+    by_directory(store, prefix, concurrency, prune, &mut emit).await
+}
+
+/// [`enumerate_prefix`] for directory buckets and with directories to skip.
+///
+/// A listing in parts fails with [`Unordered`] when keys arrive out of order
+/// after part of it was handed to others; with a concurrency of one, or a
+/// store that does not divide, it is never in parts. A listing of a narrower
+/// prefix that fails, in parts or by directory, carries [`PartFailed`].
+pub(super) async fn by_directory(
+    store: &impl Store,
+    prefix: &str,
+    concurrency: usize,
+    prune: Option<&Prune<'_>>,
+    emit: &mut impl FnMut(Entry) -> Result<()>,
+) -> Result<Vec<String>> {
     if in_parts(store, concurrency) {
-        return parts::enumerate_prefix(store, prefix, concurrency, prune, &mut emit).await;
+        return parts::enumerate_prefix(store, prefix, concurrency, prune, emit).await;
     }
     enumerate_jobs(
         store,
@@ -811,7 +826,7 @@ pub(in crate::s3) async fn enumerate_prefix(
         Job::Recursive {
             prefix: prefix.to_owned(),
         },
-        &mut emit,
+        emit,
     )
     .await
 }

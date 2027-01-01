@@ -49,11 +49,18 @@ impl Service {
         }
     }
     fn page(&self, uri: &str) -> String {
-        let start = uri
-            .split_once("continuation-token=")
-            .map_or(0, |(_, rest)| {
-                rest.split('&').next().unwrap().parse().unwrap()
-            });
+        let value = |name| {
+            let (_, rest) = uri.split_once(name)?;
+            rest.split('&').next()
+        };
+        let start = match (value("continuation-token="), value("start-after=")) {
+            (Some(token), _) => token.parse().unwrap(),
+            (_, Some(after)) => {
+                let passed = |key: &usize| format!("{key:05}").as_str() <= after;
+                (0..self.keys).take_while(passed).count()
+            }
+            _ => 0,
+        };
         let end = self.keys.min(start + 1000);
         let mut body = format!(
             "<ListBucketResult><IsTruncated>{}</IsTruncated>",
@@ -185,7 +192,9 @@ async fn find(
         assert!(error.is::<LimitReached>(), "{error:#}");
     }
     let found = String::from_utf8(out).unwrap();
-    let found = found.lines().map(str::to_owned).collect();
+    // Pages of a long listing come in any order.
+    let mut found: Vec<_> = found.lines().map(str::to_owned).collect();
+    found.sort();
     let seen = std::mem::take(&mut *service.seen.lock().unwrap());
     (found, start.elapsed(), seen)
 }
@@ -215,7 +224,8 @@ async fn a_fixed_count_covers_listing_and_lookups() {
         let options = options("s3_meta('owner') = 'me'");
         let (found, _, seen) = find(Service::new(1500), options, Some(fixed)).await;
         assert_eq!(found, owned(1500));
-        assert_eq!((seen.lists, seen.heads, seen.peak), (2, 1500, fixed));
+        assert_eq!((seen.heads, seen.peak), (1500, fixed));
+        assert!((2..=fixed.max(2)).contains(&seen.lists), "{seen:?}");
     }
     // Two lookups that an object always needs then follow each other.
     let both = options("s3_meta('owner') = s3_tag('owner')");
@@ -308,7 +318,7 @@ async fn an_object_that_always_needs_both_lookups_gets_them_at_once() {
 async fn results_behind_a_slow_object_are_bounded() {
     let service = Service {
         first: Duration::from_secs(5),
-        ..Service::new(12_000)
+        ..Service::new(60_000)
     };
     let seen = service.seen.clone();
     let search = find(service, options("s3_meta('owner') = 'me'"), None);
@@ -318,8 +328,9 @@ async fn results_behind_a_slow_object_are_bounded() {
         (seen.lists, seen.heads, seen.now)
     };
     let ((found, ..), (lists, heads, now)) = tokio::join!(search, waiting);
-    assert_eq!(found, owned(12_000));
+    assert_eq!(found, owned(60_000));
     // Only the slow request is left, and listing has stopped.
     assert_eq!((heads, now), (AHEAD, 1));
-    assert!(lists < 8, "{lists}");
+    // That had up to 32 pages on their way.
+    assert!(lists < 45, "{lists}");
 }
