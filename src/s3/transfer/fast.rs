@@ -39,6 +39,13 @@ const SHORT_ROUND: Duration = Duration::from_millis(8);
 /// that is far away, and each request then takes longer than the rule expects.
 const SHORT_ANSWER: Duration = Duration::from_millis(100);
 const SMALL_DOWNLOAD: u64 = 200 << 10;
+/// From here on, an answer shows that the service takes its time. A server of one's own in the
+/// same network answers sooner.
+const SLOW_ANSWER: Duration = Duration::from_millis(8);
+/// Files at once if the path turns out to be faster than [`PATH`], and up to which average
+/// size. Fewer of the larger ones keep it busy, too.
+const FASTER_REQUESTS: usize = 256;
+const FASTER_AVERAGE: u64 = 2 << 20;
 /// How many files of a plan to look at for whether most are there already.
 const FIRST_FILES: u64 = 1000;
 
@@ -651,7 +658,8 @@ impl Engine {
             }
             capacity.min(requests)
         };
-        let medium = self.medium_from_afar(&mix);
+        let medium_sized = self.medium_download(&mix);
+        let medium = medium_sized && self.tuning.far();
         let average = bytes / count;
         let (initial, gradual) = if self.options.gateway.is_some()
             && self.tuning.far()
@@ -741,16 +749,31 @@ impl Engine {
         } else {
             self.tuning.configure(initial, capacity, gradual);
             self.configure_source(initial, capacity, gradual);
-            if *route == Route::Download && suits.is_some() && initial < usual {
-                self.tuning.widen_if_faster(usual);
-            }
-            // If less than another round of files waits, each gets a slot soon anyway. Small
-            // files hardly wait for the path.
-            let waits = count >= 2 * initial as u64 && !tiny && *route == Route::Upload;
-            let more = suits.filter(|&suits| suits.min(objects) > initial && waits);
-            // A storage helper does not tell what its connections send.
-            if let Some(more) = more.filter(|_| self.options.gateway.is_none()) {
-                self.tuning.widen_if_fast(more);
+            // If less than another round of files waits, each gets a slot soon anyway.
+            let waits = count >= 2 * initial as u64;
+            let small = average <= FASTER_AVERAGE;
+            // A storage helper does not tell what its connections move.
+            match (route, suits) {
+                _ if self.options.gateway.is_some() => {}
+                (Route::Download, Some(_)) if initial < usual => {
+                    self.tuning.widen_if_fast(None, usual);
+                }
+                (Route::Download, _) if medium_sized && small && waits && copying => {
+                    let most = FASTER_REQUESTS.min(tuning::part_room());
+                    if self.slow_answer().is_some() && most > initial {
+                        self.tuning.widen_if_fast(None, most);
+                    }
+                }
+                (Route::Upload, Some(suits)) if waits => {
+                    // Smaller files hardly wait for the path, so their number goes on doubling.
+                    let fast = (suits.min(objects) > initial && !tiny).then_some(suits);
+                    let faster = if small { FASTER_REQUESTS } else { 0 };
+                    let most = suits.max(faster);
+                    if most.min(objects) > initial {
+                        self.tuning.widen_if_fast(fast, most);
+                    }
+                }
+                _ => {}
             }
         }
         self.tuning.ahead().wait_for_pool(wait_for_pool);
@@ -910,14 +933,13 @@ impl Engine {
         Ok(Some(self.unless_cancelled(TURNS.acquire()).await??))
     }
 
-    /// Whether this is a download from a far endpoint, mostly of objects of a few
-    /// megabytes that take one request each, and there is room for `FAR_REQUESTS`.
-    fn medium_from_afar(&self, mix: &Mix) -> bool {
+    /// Whether this is a download mostly of objects of a few megabytes that take one request
+    /// each, and there is room for `FAR_REQUESTS`.
+    fn medium_download(&self, mix: &Mix) -> bool {
         self.options.route == Route::Download
             && !mix.tiny()
             && mix.bytes / mix.count <= tuning::FAR_AVERAGE
             && mix.divided.1 <= mix.bytes / 2
-            && self.tuning.far()
             && tuning::part_room() >= tuning::FAR_REQUESTS
     }
 
@@ -953,11 +975,15 @@ impl Engine {
         round.is_some_and(|round| round <= SHORT_ROUND)
     }
     fn suits(&self, average: u64, waits: f64) -> Option<usize> {
-        if self.args.dry_run || self.bandwidth.is_some() || self.paced_link() {
-            return None;
-        }
-        let answer = self.tuning.first_answer()?;
-        (answer >= tuning::HIGH_LATENCY).then(|| in_flight(average, waits, answer))
+        let answer = self.slow_answer()?;
+        Some(in_flight(average, waits, answer))
+    }
+    /// The service's first answer, if it takes its time and nothing but the path limits how
+    /// fast files are moved.
+    fn slow_answer(&self) -> Option<Duration> {
+        let limited = self.args.dry_run || self.bandwidth.is_some() || self.paced_link();
+        let slow = self.tuning.control_latency() >= Some(SLOW_ANSWER);
+        self.tuning.first_answer().filter(|_| slow && !limited)
     }
 
     pub(super) fn short_of_memory(&self) -> bool {

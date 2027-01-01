@@ -779,8 +779,8 @@ fn from_afar(usual: usize) -> (usize, bool) {
 
 /// A download from far away starts with more requests, and adds some at a time, if
 /// most of it is in files of up to 4 MiB. A few larger ones do not matter.
-#[test]
-fn distant_downloads_of_medium_files_start_with_more_requests() {
+#[tokio::test]
+async fn distant_downloads_of_medium_files_start_with_more_requests() {
     crate::raise_nofile();
     const MIB: u64 = 1 << 20;
     // Where few files can be open, those in parts count like others.
@@ -811,6 +811,17 @@ fn distant_downloads_of_medium_files_start_with_more_requests() {
             assert_eq!(found, start, "{count} × {size} and {other}, {ms} ms");
         }
     }
+}
+
+/// A comparison looks at no path to go on with more requests. Some size themselves before
+/// anything can run beside them.
+#[test]
+fn comparisons_of_medium_files_can_be_sized_outside_tokio() {
+    let engine = planning_engine(&[]);
+    engine.tuning.observe_control(Duration::from_millis(100));
+    let sizes = || std::iter::repeat_n(1 << 20, 900);
+    engine.comparison_workers(sizes()).unwrap();
+    assert_eq!(engine.tuning.requests.widens_to(), None);
 }
 
 #[test]
@@ -929,14 +940,16 @@ async fn small_downloads_start_by_how_long_each_takes() {
         let expected = expected.map_or(usual, |expected| (expected, true, Some(usual.0)));
         assert_eq!(start(&engine), expected, "{case}");
 
-        let tiny = std::iter::repeat_n(KIB, 9 * count);
+        let tiny = std::iter::repeat_n(KIB, 20 * count);
         let mut mix = Mix::default();
         sizes().for_each(|size| engine.count(&mut mix, size));
         engine.go_on_with(&mix, tuning::DownloadRoom::current(), false);
         assert_eq!(engine.tuning.requests.limit(), expected.0, "{case}");
         tiny.for_each(|size| engine.count(&mut mix, size));
         engine.go_on_with(&mix, tuning::DownloadRoom::current(), false);
-        assert_eq!(start(&engine), (usual.0, usual.1, None), "{case}");
+        // Larger files may have started with fewer than small ones do.
+        let small = usual.2.map_or(usual, |most| (most, true, None));
+        assert_eq!(start(&engine), small, "{case}");
     }
     // A service that is closer than it seemed at first, as with a second page.
     let near = planning_engine(&[]);
@@ -979,7 +992,7 @@ async fn uploads_start_by_how_long_each_takes() {
         // Files that are mostly sent in the first round trips.
         (example, 25, 255, "", (1028, false, None)),
         (example, 25, 256, "", (288, true, None)),
-        (example, 25, 512, "", (169, true, None)),
+        (example, 25, 512, "", (169, true, Some(256))),
         (example, 100, 512, "", (512, true, None)),
         // As many would be too much for some paths.
         (example, 100, 2 << 10, "", (usual, false, Some(169))),
@@ -1024,11 +1037,11 @@ async fn uploads_start_by_how_long_each_takes() {
         assert_eq!(engine.tuning.requests.widens_to(), widens, "{count}");
     }
     // A service that is closer than it seemed at first gets a few small files at once, as
-    // before, and the number only doubles.
+    // before. The number doubles, or goes up at once where the path proves fast.
     let (near, _temp) = route_engine("upload", &[]);
     near.tuning
         .observe_answers(Duration::from_millis(30), Duration::from_millis(12));
-    for (kib, start) in [(300, (64, false, None)), (2048, (32, false, Some(85)))] {
+    for (kib, start) in [(300, (64, false, Some(294))), (2048, (32, false, Some(85)))] {
         near.batch_workers(std::iter::repeat_n(kib << 10, 1000), new)
             .unwrap();
         let requests = &near.tuning.requests;

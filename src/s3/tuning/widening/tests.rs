@@ -15,7 +15,11 @@ async fn limit(
     budget.configure(INITIAL_REQUESTS, 256, false);
     let moved = Arc::new(AtomicU64::new(7 << 30));
     let counter = moved.clone();
-    budget.widen_if(moves_fast(ENOUGH, move || counter.load(Relaxed)), 150, true);
+    let most = Most {
+        fast: Some(150),
+        faster: 200,
+    };
+    budget.widen_if(speed(move || counter.load(Relaxed)), most);
     with(&budget);
     for ms in 0..from + 1000 {
         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -33,6 +37,8 @@ async fn only_a_fast_path_gets_more_requests_at_once() {
     for from in [0, 400, 7000] {
         assert_eq!(limit(5000, from, (None, None), as_usual).await, 150);
         assert_eq!(limit(1400, from, (None, None), as_usual).await, 150);
+        // And even more if that is not all it can do.
+        assert_eq!(limit(25_000, from, (None, None), as_usual).await, 200);
         assert_eq!(
             limit(1000, from, (None, None), as_usual).await,
             INITIAL_REQUESTS
@@ -41,6 +47,44 @@ async fn only_a_fast_path_gets_more_requests_at_once() {
     assert_eq!(limit(5000, 0, (None, Some(100)), as_usual).await, 100);
     assert_eq!(limit(5000, 0, (None, Some(20)), as_usual).await, 20);
     assert_eq!(limit(5000, 0, (Some(8), None), as_usual).await, 8);
+}
+
+/// After a first step, the path can still prove faster, unless the service refuses requests.
+#[tokio::test(start_paused = true)]
+async fn a_second_step_follows_the_first() {
+    for (refuses, expected) in [(false, 200), (true, 150)] {
+        let budget = Arc::new(Budget::new(None, None));
+        budget.configure(INITIAL_REQUESTS, 256, false);
+        let moved = Arc::new(AtomicU64::new(0));
+        let counter = moved.clone();
+        let most = Most {
+            fast: Some(150),
+            faster: 200,
+        };
+        budget.widen_if(speed(move || counter.load(Relaxed)), most);
+        let moves = async |megabits: u64| {
+            for _ in 0..50 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                moved.fetch_add(megabits * 125, Relaxed);
+            }
+        };
+        moves(5000).await;
+        assert_eq!(budget.limit(), 150);
+        if refuses {
+            let permit = budget.acquire().now_or_never().unwrap();
+            answer(&permit, 503);
+        }
+        moves(25_000).await;
+        let limit = budget.limit();
+        assert!(
+            if refuses {
+                limit <= expected
+            } else {
+                limit == expected
+            },
+            "{limit}"
+        );
+    }
 }
 
 /// What the connections move counts for the batch that has just started, and no longer once
@@ -70,8 +114,11 @@ async fn a_download_goes_on_with_more_on_a_faster_path() {
         budget.configure(70, 256, true);
         let moved = Arc::new(AtomicU64::new(0));
         let counter = moved.clone();
-        let fast = moves_fast(PLENTY, move || counter.load(Relaxed));
-        budget.widen_if(fast, 256, false);
+        let most = Most {
+            fast: None,
+            faster: 256,
+        };
+        budget.widen_if(speed(move || counter.load(Relaxed)), most);
         for ms in 0..7000 {
             tokio::time::sleep(Duration::from_millis(1)).await;
             if ms >= from {
