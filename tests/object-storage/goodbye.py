@@ -4,6 +4,7 @@
 goodbye.py SYQ CASE. The mapping cases need the Python SDK. Makes a certificate with openssl.
 """
 from concurrent.futures import ThreadPoolExecutor
+import faulthandler
 import http.server
 import json
 import os
@@ -11,6 +12,7 @@ from pathlib import Path
 import resource
 import signal
 import socket
+import socketserver
 import ssl
 import subprocess
 import sys
@@ -19,8 +21,9 @@ import threading
 import time
 
 SYQ, CASE = sys.argv[1:]
-# Syq only waits for services if it has more than 300 connections at the end.
-FILES, REQUESTS = 400, 340
+# Syq only waits for services if it has more than 300 connections at the end. To see to that, the
+# first answer waits for so many requests.
+FILES, REQUESTS, TOGETHER = 400, 340, 310
 # Shells can have SIGINT ignored in the background.
 SIGNAL = signal.SIGTERM
 
@@ -47,9 +50,10 @@ class Storage(http.server.BaseHTTPRequestHandler):
 
     def do_PUT(self):
         self.rfile.read(int(self.headers['Content-Length']))
-        # The others need connections of their own meanwhile.
-        time.sleep(0.2)
         self.server.stored.add(self.path)
+        if len(self.server.stored) >= self.server.together:
+            self.server.all_there.set()
+        self.server.all_there.wait(30)
         self.reply(ETag='"stored"')
 
     def handle(self):
@@ -76,6 +80,11 @@ class Storage(http.server.BaseHTTPRequestHandler):
 class Server(http.server.ThreadingHTTPServer):
     request_queue_size = 1024
 
+    def server_bind(self):
+        # The usual one also looks up the name of the address. That can take half a minute on a Mac.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
+
     def handle_error(self, *args):
         # A connection that was not needed after all.
         pass
@@ -98,10 +107,11 @@ def environment(temp):
             'HOME': str(temp / 'home'), 'XDG_CACHE_HOME': str(temp / 'cache')}
 
 
-def serve(keeps_open=False):
+def serve(keeps_open=False, together=TOGETHER):
     server = Server(('127.0.0.1', 0), Storage)
     server.keeps_open = keeps_open
     server.stored, server.endings = set(), []
+    server.together, server.all_there = together, threading.Event()
     # Most connections have said goodbye, so syq waits if it ever does.
     server.goodbye = threading.Event()
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -170,6 +180,17 @@ def mapping(source, env):
     assert not called, len(called)
 
 
+def running_threads(pid):
+    """On Linux. Those that have ended can still be listed for a moment, without memory."""
+    running = 0
+    for status in Path(f'/proc/{pid}/task').glob('*/status'):
+        try:
+            running += 'VmSize' in status.read_text()
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+    return running
+
+
 def interrupted(child):
     """Send the signal. Returns whether the process was still there."""
     there = child.poll() is None
@@ -195,11 +216,7 @@ def signals(temp, source, env):
             record = json.loads(line)
             if record['type'] == 'result':
                 status = record['status']
-                if sys.platform == 'linux':
-                    try:
-                        threads = len(os.listdir(f'/proc/{child.pid}/task'))
-                    except FileNotFoundError:
-                        pass
+                threads = running_threads(child.pid)
         # A signal can still end syq then, so only the exit itself may be left.
         assert threads < 8, f'the report came while {threads} threads still ran'
         return status, child.stderr.read()
@@ -207,7 +224,9 @@ def signals(temp, source, env):
     def copy(source, since=None, after=0):
         """Returns how syq ended and what it reported, how long it took, whether the signal found it, and the server."""
         began, sent = time.monotonic(), False
-        with serve(keeps_open=since == 'goodbye') as server, ThreadPoolExecutor(1) as pool, \
+        print(len(list(source.iterdir())), 'files, signal after', since, after, flush=True)
+        together = TOGETHER if source != few else 0
+        with serve(since == 'goodbye', together) as server, ThreadPoolExecutor(1) as pool, \
                 subprocess.Popen(command(source, server), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
             try:
                 reading = pool.submit(read, child)
@@ -239,6 +258,8 @@ def signals(temp, source, env):
 
 
 def main():
+    # If it hangs, this tells where.
+    faulthandler.dump_traceback_later(55, exit=True)
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     if hard != resource.RLIM_INFINITY and hard < 4096:
         print('skipped: this needs 4096 open files')
