@@ -295,12 +295,20 @@ fn a_policy_finds_an_object_under_its_other_name() {
             ("x-amz-meta-syq-mtime", "1"),
             ("x-amz-meta-syq-mtime-nsec", "0"),
         ];
-        let objects: [Seed<'_>; 4] = [
+        let mut objects: Vec<Seed<'_>> = vec![
             ("data", &source, b"ours", old),
             ("data", "tree/z", b"z", old),
             ("backup", &there, b"newer", &[]),
             ("backup", "tree/z", b"z", &[]),
         ];
+        // For fewer, a copy that lists as it goes asks about each.
+        let others: Vec<_> = (0..100).map(|i| format!("tree/a{i:02}")).collect();
+        for other in &others {
+            objects.extend([
+                ("data", &**other, &b"a"[..], old),
+                ("backup", other, b"a", &[]),
+            ]);
+        }
         for (from, as_it_lists) in [("", false), ("dst://data", false), ("dst://data", true)] {
             for (policy, keeps) in [
                 ("--if-exists=update-if-older", true),
