@@ -184,8 +184,15 @@ class Handler(fake_s3.Handler):
             if CASE == 'existing-policy' and STATE['existing'] is not None and self.headers.get('If-None-Match') == '*':
                 self.reply(412, b'<Error><Code>PreconditionFailed</Code></Error>')
                 return
+            if STATE.get('gone'):
+                self.reply(404, b'<Error><Code>NoSuchUpload</Code></Error>')
+                return
             STATE['published'] = b''.join(STATE['parts'][n] for n in sorted(STATE['parts']))
             STATE['completed'] = True
+            if STATE.get('loses_answer'):
+                STATE.update(existing=STATE['published'], gone=True)
+                self.close_connection = True
+                return
             self.reply(200, b'<CompleteMultipartUploadResult><ETag>"done"</ETag></CompleteMultipartUploadResult>')
         else:
             if CASE != 'existing-policy':
@@ -194,6 +201,9 @@ class Handler(fake_s3.Handler):
 
     def do_DELETE(self):
         STATE['aborts'] += 1
+        if STATE.get('gone'):
+            self.reply(404, b'<Error><Code>NoSuchUpload</Code></Error>')
+            return
         self.reply(204)
 
 
@@ -354,6 +364,19 @@ with tempfile.TemporaryDirectory(prefix='syq-stream-') as temp, Server(('127.0.0
                 assert STATE.get('metadata_changed')
                 assert STATE['published'] is None
             failure(run(base + ['--to', 's3://bucket', '--as-new', 'object'], input=b'stored', env=env))
+            # The upload was completed, but the answer to that got lost. Repeating it finds the
+            # object, which is the right one, and the upload that it would abort is gone.
+            STATE.update(existing=None, parts={}, metadata={}, head_status=404, loses_answer=True, gone=False)
+            result = run(put + ['--if-exists=error-if-different'], input=DATA, env=env)
+            success(result)
+            assert STATE['published'] == DATA and STATE['gone']
+            assert result.stderr == b'', result.stderr
+            # Without the condition, nothing tells whether the object is there.
+            STATE.update(existing=None, parts={}, gone=False)
+            result = run(put, input=DATA, env=env)
+            failure(result)
+            assert b'destination may have completed' in result.stderr, result.stderr
+            assert b'multipart cleanup' not in result.stderr, result.stderr
         elif CASE == 'mapping-callbacks':
             # Exercise real HTTP checksumming with debug and release binaries.
             env.pop('SYQ_TEST_S3_TREAT_HTTP_AS_HTTPS')

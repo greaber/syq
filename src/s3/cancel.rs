@@ -1,9 +1,6 @@
 //! Cancel every S3 request and streaming response.
 use super::multipart::Place;
-use aws_sdk_s3::{
-    error::SdkError,
-    operation::abort_multipart_upload::{AbortMultipartUploadError, AbortMultipartUploadOutput},
-};
+use aws_sdk_s3::{error::SdkError, operation::abort_multipart_upload::AbortMultipartUploadError};
 use aws_smithy_runtime_api::client::{
     http::{
         http_client_fn, HttpClient, HttpConnector, HttpConnectorFuture, HttpConnectorSettings,
@@ -46,14 +43,15 @@ tokio::task_local! {
     static ABORTING: bool;
 }
 
-/// Abort multipart `upload` of `key`. Cancellation ends all other requests
-/// and their waits at once, but leaves this one `ABORT_GRACE`.
+/// Abort multipart `upload` of `key`, unless it is gone, as when it was completed and the
+/// answer to that was lost. Cancellation ends all other requests and their waits at once, but
+/// leaves this one `ABORT_GRACE`.
 pub(super) async fn abort_upload(
     client: &aws_sdk_s3::Client,
     bucket: &str,
     key: &str,
     upload: &str,
-) -> Result<AbortMultipartUploadOutput, SdkError<AbortMultipartUploadError>> {
+) -> Result<(), SdkError<AbortMultipartUploadError>> {
     let place = Place::of(key, upload);
     let abort = client
         .abort_multipart_upload()
@@ -61,17 +59,18 @@ pub(super) async fn abort_upload(
         .key(&*place.key)
         .upload_id(place.id)
         .send();
-    let aborted = cleaning_up(abort).await;
     let gone = |error: &SdkError<_>| {
         let answer = error.raw_response();
         answer.is_some_and(|answer| answer.status().as_u16() == 404)
     };
-    // It may have ended because it is complete.
-    if place.is_temporary() && aborted.as_ref().err().is_none_or(gone) {
-        super::multipart::remove_leftover(client, bucket, key, upload).await;
-        return Ok(AbortMultipartUploadOutput::builder().build());
+    match cleaning_up(abort).await {
+        Err(error) if !gone(&error) => Err(error),
+        _ => {
+            // It may have ended because it is complete.
+            super::multipart::remove_leftover(client, bucket, key, upload).await;
+            Ok(())
+        }
     }
-    aborted
 }
 
 /// Leave the requests of `cleanup`, which removes what a failed copy would leave

@@ -3392,15 +3392,10 @@ impl Engine {
     async fn abort_unrecorded_upload(&self, key: &str, upload_id: &str) {
         let abort = super::cancel::abort_upload(&self.client, &self.options.bucket, key, upload_id);
         if let Err(error) = abort.await {
-            if error
-                .raw_response()
-                .is_none_or(|r| r.status().as_u16() != 404)
-            {
-                crate::output::diagnostic!(
-                    "syq: warning: failed to abort unfinished upload {key:?} without a recovery record: {}",
-                    error.into_service_error()
-                );
-            }
+            crate::output::diagnostic!(
+                "syq: warning: failed to abort unfinished upload {key:?} without a recovery record: {}",
+                error.into_service_error()
+            );
         }
     }
     /// The part size to upload `key` with, after an interrupted upload that is recorded.
@@ -3446,17 +3441,10 @@ impl Engine {
                     &source.key,
                     &old.upload_id,
                 );
-                match abort.await {
-                    Ok(_) => {}
-                    Err(error)
-                        if error
-                            .raw_response()
-                            .is_some_and(|r| r.status().as_u16() == 404) => {}
-                    Err(error) => {
-                        return Err(client::request_error("S3 AbortMultipartUpload", error))
-                            .context("abort obsolete multipart upload")
-                    }
-                }
+                abort
+                    .await
+                    .map_err(|e| client::request_error("S3 AbortMultipartUpload", e))
+                    .context("abort obsolete multipart upload")?;
                 state.clear()?;
                 previous = None;
             }
