@@ -5847,9 +5847,9 @@ fn udp_upload_start_reserves_only_useful_even_shares() {
         (192 * MIB + 1, Some(4)),
         (255 * MIB, Some(4)),
         (256 * MIB, Some(4)),
-        (256 * MIB + 1, Some(5)),
-        (512 * MIB, Some(8)),
-        (512 * MIB + 1, None),
+        (256 * MIB + 1, None),
+        (257 * MIB, None),
+        (512 * MIB, None),
         (1024 * MIB, None),
         (u64::MAX, None),
     ] {

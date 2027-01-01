@@ -162,14 +162,13 @@ fn initial_range_workers(
 }
 
 /// A fresh UDP upload can finish before the tuner compares worker counts.
-/// Aim for two minimum ranges per sender. Round up so that a file just
-/// below a multiple doesn't leave each sender an extra round of writes.
-/// With fewer than four senders long links lost throughput. Above eight
-/// the senders share a smaller write window and ordinary stealing did as
-/// well. In either case leave the normal start and range ordering alone.
+/// Four even ranges helped on long links when each sender had between
+/// 48 and 64 MiB (at the default split size). Below that band, starting
+/// fewer senders lost throughput. Above it, a fifth could cost more CPU
+/// and receiver memory. Keep the ordinary start outside the measured band.
 fn udp_upload_workers(initial: usize, bytes: u64, min_split: u64) -> Option<usize> {
-    let shares = bytes.div_ceil(min_split.saturating_mul(2));
-    ((4..=8).contains(&shares) && shares < initial as u64).then_some(shares as usize)
+    let per_sender = min_split.saturating_mul(2);
+    (initial > 4 && bytes.div_ceil(per_sender) == 4).then_some(4)
 }
 
 /// How many workers a copy starts with, from what is known when they start.
