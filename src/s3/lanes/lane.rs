@@ -662,10 +662,12 @@ impl<W: Work> Shared<W> {
         // takes a quarter of a millisecond here, and most of the processors have to be left for
         // requests.
         let speed = self.speed.load(Relaxed) as f64;
+        // If it closes them soon, each takes the place of another, and there should be more.
+        let needs = 2.0 * speed / self.most_requests.load(Relaxed) as f64;
         let takes = self.opening.get().map(|time| time.as_secs_f64() * 1e3);
         let soon = takes.map_or(0.0, |takes| UNDER_WAY / takes);
         let processors = self.bounds.processors as f64;
-        speed.max(soon).min(processors).max(OPENINGS)
+        speed.max(needs).max(soon).min(processors).max(OPENINGS)
     }
 
     /// How many of the connections that a lane could open now it should.
