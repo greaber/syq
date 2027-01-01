@@ -2164,6 +2164,63 @@ fn a_worker_rejected_after_the_last_file_does_not_fail_the_copy() {
     assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 0);
 }
 
+/// While the last file is put in place, a worker that isn't connected yet waits. It
+/// makes no login that would most likely be of no use, and could fail the copy.
+#[cfg(debug_assertions)]
+#[test]
+fn a_worker_does_not_connect_while_the_last_file_is_put_in_place() {
+    let t = Tmp::new();
+    let data = prng(18 * 1024 * 1024, 3);
+    write(&t.path("src/file"), &data);
+    let [refuse, refused] = ["refuse", "refused"].map(|name| t.path(name));
+    let rsh = t.path("refusing-rsh");
+    let script = format!(
+        "#!/bin/sh\nif [ -e '{}' ]; then echo >> '{}'; exit 255; fi\nexec '{}' \"$@\"\n",
+        refuse.display(),
+        refused.display(),
+        fake_rsh(&t).display()
+    );
+    executable(&rsh, script.as_bytes());
+    let steps = ["connects", "connect", "copied", "publish"].map(|name| t.path(name));
+    let [connects, connect, copied, publish] = &steps;
+    let mut child = compat_command()
+        .arg("-e")
+        .arg(&rsh)
+        .arg("--rsync-path")
+        .arg(env!("CARGO_BIN_EXE_syq"))
+        .args(["--syq-no-tcp", "-a", "--no-progress"])
+        .arg("--performance-tuning=workers=2")
+        .arg(format!("{}/", t.s("src")))
+        .arg(format!("127.0.0.1:{}/", t.s("dst")))
+        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+        .env("FAKE_RSH_LOG", t.path("rsh.log"))
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
+        .env("SYQ_TEST_WORKER_CONNECT_READY_FILE", connects)
+        .env("SYQ_TEST_WORKER_CONNECT_CONTINUE_FILE", connect)
+        .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", copied)
+        .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", publish)
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !connects.exists() || !copied.exists() {
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    write(&refuse, b"");
+    write(connect, b"");
+    // Time enough for a worker that doesn't wait to be refused.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    write(publish, b"");
+    let out = child.wait_with_output().unwrap();
+    assert_output_ok(&out);
+    assert!(!refused.exists(), "{}", stderr_of(&out));
+    assert_eq!(read(&t.path("dst/file")), data);
+}
+
 /// Once a copy has failed, a worker whose connection fails stops quietly
 /// rather than retrying.
 #[cfg(debug_assertions)]

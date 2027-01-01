@@ -1388,8 +1388,7 @@ impl Works {
 
     fn stop(&self, mut inner: MutexGuard<'_, Inner>) {
         inner.working -= 1;
-        // A worker that panics ends the copy in any case.
-        if !inner.is_stuck() || std::thread::panicking() {
+        if !inner.is_stuck() {
             return;
         }
         if inner.waiting_workers > 0 {
@@ -1403,10 +1402,11 @@ impl Works {
 
 impl Drop for Works {
     fn drop(&mut self) {
-        if self.parked {
+        // A worker that panics ends the copy. Until it has, it counts, so that nobody takes
+        // the copy for a stuck one.
+        if self.parked || std::thread::panicking() {
             return;
         }
-        // Where a worker panicked with the lock, that ends the copy.
         if let Ok(inner) = self.sched.inner.lock() {
             self.stop(inner);
         }
@@ -1443,6 +1443,9 @@ impl Drop for PublicationGuard {
         }
         if g.finished() {
             self.sched.tune_cv.notify_one();
+        }
+        if g.connecting > 0 {
+            self.sched.file_work_cv.notify_all();
         }
         self.sched.wake_takers(g, 0);
     }
@@ -1486,9 +1489,11 @@ struct Inner {
     finishes: Vec<(usize, Option<MetadataOutcome>)>,
     /// Claimed publications remain live until completed or returned to the queue.
     finishing: usize,
-    /// Ordinary publications of files larger than `small_file_limit` in flight.
     /// Files being put in place, after which they are done or queued again.
     publishing: usize,
+    /// Workers that wait for that before they connect.
+    connecting: usize,
+    /// Ordinary publications of files larger than `small_file_limit` in flight.
     large_publishing: usize,
     /// Streamed patches left for any worker, and those claimed and not yet
     /// settled. Each keeps its file unfinished.
@@ -1613,10 +1618,18 @@ impl Inner {
         self.working == self.waiting_workers && !self.abort && self.left().is_claimed()
     }
 
+    /// Whether nothing is left but files that are being put in place.
+    fn only_publishes(&self) -> bool {
+        self.scan_done && !self.abort && self.publishing > 0 && self.only_may_publish()
+    }
+
     fn empty(&self) -> bool {
+        self.publishing == 0 && self.only_may_publish()
+    }
+
+    fn only_may_publish(&self) -> bool {
         self.probing == 0
             && self.finishing == 0
-            && self.publishing == 0
             && self.patching == 0
             && self.inflight.is_empty()
             && self.files.is_empty()
@@ -1649,7 +1662,8 @@ pub struct Sched {
     left_over: OnceLock<LeftOver>,
     cv: Condvar,
     /// Eager workers waiting to learn whether planning found file work
-    /// (`wait_for_anticipated_file_work`). Their own condition variable keeps
+    /// (`wait_for_anticipated_file_work`), and later ones that may not have
+    /// to connect (`wait_for_publications`). Their own condition variable keeps
     /// `cv`'s waiters all of one kind.
     file_work_cv: Condvar,
     donor_cv: Condvar,
@@ -2097,6 +2111,7 @@ impl Sched {
                 finishes: Vec::new(),
                 finishing: 0,
                 publishing: 0,
+                connecting: 0,
                 large_publishing: 0,
                 patches: VecDeque::new(),
                 patching: 0,
@@ -2801,6 +2816,22 @@ impl Sched {
         }
     }
 
+    /// Whether a connection would only be of use if a file that is being put in place
+    /// has to be copied again.
+    pub fn only_publishes(&self) -> bool {
+        self.inner.lock().unwrap().only_publishes()
+    }
+
+    /// Wait while that is so, before a worker connects.
+    pub fn wait_for_publications(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.connecting += 1;
+        while inner.only_publishes() {
+            inner = self.file_work_cv.wait(inner).unwrap();
+        }
+        inner.connecting -= 1;
+    }
+
     pub fn requeue(&self, idx: usize) {
         let size = self.jobs.lock().unwrap()[idx].entry.size;
         let mut g = self.inner.lock().unwrap();
@@ -2902,7 +2933,9 @@ impl Sched {
     }
 
     pub fn abort(&self) {
-        self.inner.lock().unwrap().abort = true;
+        // Also for a worker that panicked with the lock, or the others would wait for it.
+        let inner = self.inner.lock();
+        inner.unwrap_or_else(PoisonError::into_inner).abort = true;
         self.donor_cv.notify_all();
         self.drained.notify_one();
         self.cv.notify_all();
@@ -2992,6 +3025,7 @@ impl Sched {
             && g.probing == last
             && !g.fast_groups.iter().any(shared)
             && g.finishing == 0
+            && g.publishing == 0
             && g.patching == 0
             && g.inflight.is_empty()
             && g.files.is_empty()

@@ -4040,6 +4040,7 @@ fn run_transfer(
                 let mut next = NextConnections::default();
                 let mut allow_planned_sharing = true;
                 loop {
+                    sched.wait_for_publications();
                     // Once every file is finished or the copy has failed, a
                     // connection, or a retry, would have nothing to do.
                     if !gate.connection_needed(id) || sched.finished() || sched.is_aborted() {
@@ -4128,6 +4129,11 @@ fn run_transfer(
                         Err(_) if sched.finished() || sched.is_aborted() => {
                             gate.mark_absent(id);
                             return Ok(());
+                        }
+                        // And most likely, it no longer needs this one either.
+                        Err(_) if sched.only_publishes() => {
+                            gate.mark_warming(id);
+                            continue;
                         }
                         Err(error)
                             if crate::conn::is_tcp_congestion_error(&error)
