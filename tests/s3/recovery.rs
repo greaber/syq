@@ -703,6 +703,8 @@ fn a_part_accepted_before_it_was_sent_fails_the_upload() {
     let text = output_text(&output);
     assert_eq!(output.status.code(), Some(23), "{text}");
     assert!(text.contains("before all of it was sent"), "{text}");
+    let link = "https://report.syq.christmas/#event=s3-accepted-early&at=src/s3/";
+    assert_eq!(text.matches(link).count(), 1, "{text}");
     assert!(
         !server.gate.0.load(Ordering::SeqCst),
         "the upload was completed"
