@@ -3874,10 +3874,13 @@ impl Engine {
                     let ask_checksums =
                         !engine.options.route.between_buckets() && engine.uses_provider_checksums();
                     let head = engine.source_head(key, ask_checksums);
-                    let here = maybe
+                    // We only list a prefix alongside its own HEAD for a
+                    // single source. Avoid opening a directory for each name.
+                    let try_directory = maybe && sources.len() == 1;
+                    let here = try_directory
                         && start.is_none()
                         && recall::holds_files(destination.as_ref(), &selector.1);
-                    let expected = maybe && engine.expects_directory(sources, here);
+                    let expected = try_directory && engine.expects_directory(here);
                     let confirmed = start.as_mut().filter(|_| expected);
                     let confirmed = confirmed.map(EarlyStart::confirmation);
                     let contents = Contents::new(&engine, selection, &path, &selector.1);
