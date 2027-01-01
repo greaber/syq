@@ -2004,8 +2004,6 @@ pub(super) async fn list_limited(
     /// Notes refusals of requests that an exact-prefix IAM policy may deny.
     struct Checked<'a> {
         continuations: Option<continuations::Continuations<'a>>,
-        /// The parallel directory check returned a substantial page.
-        use_spare: AtomicBool,
         inner: &'a listing::S3,
         root: &'a str,
         discovery_denied: AtomicBool,
@@ -2091,11 +2089,10 @@ pub(super) async fn list_limited(
                 if let Some((stream, token)) = self.continuations.as_ref().zip(token) {
                     if prefix == self.root && !delimiter && start_after.is_none() {
                         let (source, root) = (self.inner, self.root);
-                        let page = stream.page(token, |next| async move {
-                            source.page(root, false, Some(&next), None).await
-                        });
-                        return transport::USE_SPARE
-                            .scope(self.use_spare.load(Relaxed), page)
+                        return stream
+                            .page(token, |next| async move {
+                                source.page(root, false, Some(&next), None).await
+                            })
                             .await;
                     }
                 }
@@ -2121,14 +2118,6 @@ pub(super) async fn list_limited(
                 }
                 if !delimiter {
                     self.note(&page, prefix, first);
-                } else if self.continuations.is_none()
-                    && prefix == self.root
-                    && page.entries.len() >= engine::split::PAGE / 2
-                {
-                    // A short reply naming only directories can leave the
-                    // idle connection several round trips behind the one
-                    // already sending full pages.
-                    self.use_spare.store(true, Relaxed);
                 }
                 Ok(page)
             })
@@ -2158,7 +2147,6 @@ pub(super) async fn list_limited(
         && !beside;
     let mut store = Checked {
         continuations: None,
-        use_spare: AtomicBool::new(false),
         inner: &inner,
         root: prefix,
         discovery_denied: AtomicBool::new(false),
@@ -2237,9 +2225,6 @@ pub(super) async fn list_limited(
                 None => {
                     ahead = false;
                     let told = |place| {
-                        // If this split is abandoned, an idle connection
-                        // may be from one of the child requests.
-                        store.use_spare.store(false, Relaxed);
                         if let Some(seen) = seen {
                             seen.expect(place);
                         }
@@ -2268,9 +2253,6 @@ pub(super) async fn list_limited(
                 // The ordinary listing can still find out what is there. A
                 // service may refuse only what it does not need.
                 Err(_) => {
-                    // A discarded split can leave a cold metadata socket
-                    // idle, even if it got a full page on a different one.
-                    store.use_spare.store(false, Relaxed);
                     fallback = store.discovery_denied.load(Relaxed);
                     places = None;
                     forget();
