@@ -563,15 +563,10 @@ impl Ranges {
     /// Take the first objects of a page, while the rest is on its way. They are
     /// reported at once, since guesses go on from them, and a marker among them
     /// has to come before what those find.
-    fn begun(
-        &mut self,
-        turn: (usize, usize),
-        mut entries: Vec<Entry>,
-        found: &mut Vec<Entry>,
-    ) -> Result<()> {
+    fn begun(&mut self, turn: (usize, usize), mut entries: Vec<Entry>, found: &mut Vec<Entry>) {
         let asked = |range: &Range| (range.id, range.turn) == turn && range.state == State::Asked;
         let Some(at) = self.ranges.iter().position(asked) else {
-            return Ok(());
+            return;
         };
         let range = &self.ranges[at];
         let fits = !entries.is_empty()
@@ -581,14 +576,16 @@ impl Ranges {
                 .all(|entry| entry.key.starts_with(&self.prefix));
         if !fits || (range.first.is_none() && !self.starts_with(at, &entries)) {
             // The whole page will show what to make of it.
-            return Ok(());
+            return;
         }
-        let (own, over) = self.own(at, &entries)?;
+        let Ok((own, over)) = self.own(at, &entries) else {
+            return;
+        };
         entries.truncate(own);
         self.proved(at, own, !over);
         if over && own == 0 && at > 0 && self.ranges[at].bare() {
             self.give_up(at);
-            return Ok(());
+            return;
         }
         let range = &mut self.ranges[at];
         range.report(entries, found);
@@ -599,7 +596,6 @@ impl Ranges {
             range.coming = PAGE.saturating_sub(own) as f64;
         }
         self.expect_around(at);
-        Ok(())
     }
 
     /// How many of a range's next keys are its own, and whether the next range
@@ -684,11 +680,7 @@ impl Ranges {
         }
         let range = &mut self.ranges[at];
         if !self.order.sorted(&range.passed, &entries) {
-            // Copies can have begun. They need the markers that come late, whatever comes
-            // of the listing.
-            entries.retain(|entry| entry.size == 0 && entry.key.ends_with('/'));
-            found.append(&mut entries);
-            return Err(Unordered.into());
+            return Err(LateMarkers::of(entries, Unordered.into()));
         }
         if let Some(last) = entries.last() {
             range.passed.clone_from(&last.key);
@@ -698,7 +690,10 @@ impl Ranges {
         let reported = |entry: &Entry| !self.order.follows(&entry.key, &range.last);
         let told = entries.partition_point(reported);
         entries.drain(..told);
-        let (own, over) = self.own(at, &entries)?;
+        let (own, over) = match self.own(at, &entries) {
+            Ok(own) => own,
+            Err(error) => return Err(LateMarkers::of(entries, error)),
+        };
         entries.truncate(own);
         self.proved(at, own + told, !over);
         self.pages += 1;
@@ -1181,6 +1176,25 @@ impl Ranges {
     }
 }
 
+/// The context of a listing that fails because of a page with these markers. Copies can
+/// have begun, and need them whatever comes of the listing.
+#[derive(Debug)]
+pub(in crate::s3) struct LateMarkers(pub Vec<Entry>);
+impl LateMarkers {
+    fn of(mut entries: Vec<Entry>, error: anyhow::Error) -> anyhow::Error {
+        entries.retain(|entry| entry.size == 0 && entry.key.ends_with('/'));
+        match entries.is_empty() {
+            true => error,
+            false => error.context(Self(entries)),
+        }
+    }
+}
+impl std::fmt::Display for LateMarkers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a page of the S3 listing did not fit the others")
+    }
+}
+
 enum Answer {
     /// What a page begins with, if that was told before the rest came.
     Begun((usize, usize), Option<Vec<Entry>>),
@@ -1202,51 +1216,55 @@ pub(super) async fn enumerate(
     if crate::s3::listing::test_reports_splits() {
         crate::output::diagnostic!("syq: test hook: listing in ranges");
     }
-    while !ranges.done() {
-        for request in ranges.requests() {
-            let turn = (request.id, request.turn);
-            let (begun, told) = oneshot::channel();
-            let keys = request.directory.is_none();
-            active.push(Either::Left(async move {
-                let token = request.token.as_deref();
-                let page = match &request.directory {
-                    Some(directory) => read(store, directory, true, token).await,
-                    None => {
-                        let after = request.after.as_deref();
-                        let page = store.page_begun(prefix, token, after, begun).await;
-                        page.and_then(|page| check_page(page, prefix, false, token))
-                    }
-                };
-                Answer::Page(request, page)
-            }));
-            if keys {
-                active.push(Either::Right(async move {
-                    Answer::Begun(turn, told.await.ok())
+    let listed = async {
+        while !ranges.done() {
+            for request in ranges.requests() {
+                let turn = (request.id, request.turn);
+                let (begun, told) = oneshot::channel();
+                let keys = request.directory.is_none();
+                active.push(Either::Left(async move {
+                    let token = request.token.as_deref();
+                    let page = match &request.directory {
+                        Some(directory) => read(store, directory, true, token).await,
+                        None => {
+                            let after = request.after.as_deref();
+                            let page = store.page_begun(prefix, token, after, begun).await;
+                            page.and_then(|page| check_page(page, prefix, false, token))
+                        }
+                    };
+                    Answer::Page(request, page)
                 }));
+                if keys {
+                    active.push(Either::Right(async move {
+                        Answer::Begun(turn, told.await.ok())
+                    }));
+                }
+            }
+            let Some(answer) = active.next().await else {
+                break;
+            };
+            match answer {
+                Answer::Begun(turn, Some(begun)) => ranges.begun(turn, begun, &mut found),
+                Answer::Begun(_, None) => {}
+                // A policy can refuse these, and nothing depends on them.
+                Answer::Page(request, page) if request.directory.is_some() => {
+                    ranges.named(request.id, page.ok());
+                }
+                Answer::Page(request, page) => match page {
+                    Ok(page) => ranges.page(request.id, page, &mut found)?,
+                    Err(error) => ranges.failed(request.id, error)?,
+                },
+            }
+            for entry in found.drain(..) {
+                emit(entry)?;
             }
         }
-        let Some(answer) = active.next().await else {
-            break;
-        };
-        let taken = match answer {
-            Answer::Begun(turn, Some(begun)) => ranges.begun(turn, begun, &mut found),
-            Answer::Begun(_, None) => Ok(()),
-            // A policy can refuse these, and nothing depends on them.
-            Answer::Page(request, page) if request.directory.is_some() => {
-                ranges.named(request.id, page.ok());
-                Ok(())
-            }
-            Answer::Page(request, Ok(page)) => ranges.page(request.id, page, &mut found),
-            Answer::Page(request, Err(error)) => ranges.failed(request.id, error),
-        };
-        for entry in found.drain(..) {
-            emit(entry)?;
-        }
-        taken?;
-    }
-    ensure!(ranges.done(), "S3 listing ended early");
+        ensure!(ranges.done(), "S3 listing ended early");
+        Ok(())
+    };
+    let listed = listed.await;
     while store.waits() && active.next().await.is_some() {}
-    Ok(())
+    listed
 }
 
 #[cfg(test)]

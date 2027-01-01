@@ -110,9 +110,14 @@ impl<'a> Rest<'a> {
         let (tag, rest) = rest.split_once('>')?;
         let mut attributes = tag.strip_prefix('<')?.strip_prefix(name)?;
         while !attributes.is_empty() {
-            let (name, value) = attributes.strip_prefix(' ')?.split_once("=\"")?;
+            let (name, value) = attributes.strip_prefix(' ')?.split_once('=')?;
+            // Google Cloud Storage takes the other one.
+            let quote = value
+                .chars()
+                .next()
+                .filter(|quote| ['"', '\''].contains(quote))?;
             let plain = |byte: u8| byte.is_ascii_alphabetic() || byte == b':';
-            let (value, more) = value.split_once('"')?;
+            let (value, more) = value[1..].split_once(quote)?;
             let known = !name.is_empty() && name.bytes().all(plain) && !value.contains(['&', '<']);
             known.then_some(())?;
             attributes = more;

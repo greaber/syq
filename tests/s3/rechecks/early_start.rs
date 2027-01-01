@@ -456,6 +456,25 @@ fn a_marker_that_comes_late_counts_even_if_the_listing_fails_then() {
     }
 }
 
+/// `syq find` can start over if the first page is out of order. It has printed nothing
+/// by then, not even a marker.
+#[test]
+fn a_find_starts_over_after_a_first_page_in_another_order() {
+    let keys = ["d/z", "d/p/", "d/a", "d/b"];
+    let store = listed(&keys, 2);
+    store.put("d/p/", b"", &[]);
+    *store.state.order.lock().unwrap() = keys.to_vec();
+    let mut find = store.command_of("find", &["--on", "s3://bucket", "d/"]);
+    let output = find.capture_output().unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    let mut found: Vec<_> = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    found.sort_unstable();
+    assert_eq!(found, ["d/a", "d/b", "d/p", "d/z"]);
+}
+
 /// Also if nothing can be listed any more once the order has turned out wrong.
 #[test]
 fn a_marker_that_comes_late_counts_even_if_the_listing_cannot_start_over() {
@@ -564,6 +583,21 @@ fn listings_are_in_ranges_only_where_the_order_is_known() {
             }
         }
     }
+}
+
+/// Also when the listing has to start over: it first waits for what it has asked.
+#[test]
+fn a_request_limit_holds_for_a_listing_that_starts_over_beside_copies() {
+    let keys: Vec<_> = (0..4000).map(|f| format!("d/{f:04}")).collect();
+    let store = listed(&keys.iter().map(String::as_str).collect::<Vec<_>>(), 0);
+    store.state.slow.store(40, Ordering::Relaxed);
+    store.state.backwards.store(true, Ordering::Relaxed);
+    let some = "--where=src.path glob '**/0[0-3]*'";
+    let limit = "--resource-limits=s3-requests=4";
+    let counts = store.cp(&["--from", "s3://bucket", "d", some, limit, "--as", "out"]);
+    assert_eq!(asked(&counts, "GET"), 400);
+    assert!(store.state.starts.load(Ordering::Relaxed) > 1);
+    assert_eq!(store.state.most.load(Ordering::Relaxed), 4);
 }
 
 /// So does a listing in ranges, those included that began before the first object

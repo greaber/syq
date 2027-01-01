@@ -126,6 +126,9 @@ async fn reads_what_the_sdk_reads() {
         page("", &OBJECT.replace("STANDARD", "A&amp;B"), LAST),
         page("", OBJECT, LAST).replace("<ListBucketResult ", "<ListBucketResult xmlns:x=\"b\" "),
         page("", OBJECT, LAST) + "\n",
+        page("", OBJECT, LAST).replace("\"?>", "\" standalone=\"yes\"?>"),
+        // Google Cloud Storage.
+        "<?xml version='1.0' encoding='UTF-8'?><ListBucketResult xmlns='http://doc.s3.amazonaws.com/2006-03-01'><Name>b</Name><Prefix>p%2F</Prefix><MaxKeys>1000</MaxKeys><EncodingType>url</EncodingType><IsTruncated>false</IsTruncated><Contents><Key>p%2Fa</Key><Generation>1767225600000000</Generation><MetaGeneration>1</MetaGeneration><LastModified>2027-01-01T08:00:00.123Z</LastModified><ETag>\"0123456789abcdef0123456789abcdef\"</ETag><Size>4</Size></Contents><KeyCount>1</KeyCount></ListBucketResult>".to_owned(),
     ];
     for document in &read {
         let expected = by_sdk(document).await;
@@ -162,6 +165,7 @@ async fn leaves_to_the_sdk_what_it_does_not_know() {
         page("", &OBJECT.replace("<Size>", "<A><B></A></B><Size>"), LAST),
         page("", &OBJECT.replace("2018-07-09", "2018-02-29"), LAST),
         page("", OBJECT, LAST).replace("<ListBucketResult ", "<ListBucketResult broken "),
+        page("", OBJECT, LAST).replace("<ListBucketResult ", "<ListBucketResult a='b\" "),
         page("", OBJECT, LAST).replace("<ListBucketResult ", "<ListBucketResult a=\"&b;\" "),
         page("", OBJECT, LAST).replace("<ListBucketResult ", "<ListBucketResult 1=\"b\" "),
         page("", OBJECT, LAST).replace("<ListBucketResult ", "<ListBucketResult a=\"<\" "),

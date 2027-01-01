@@ -2391,6 +2391,13 @@ pub(super) async fn list_limited(
             // List by directory instead. That relies on key order only when it lists
             // a prefix in parts. Then list it whole.
             Err(error) if !fallback && error.is::<engine::Unordered>() => {
+                // Copies that have begun need these now.
+                let late = error.downcast_ref::<engine::LateMarkers>();
+                for marker in late.map_or(&[][..], |late| &late.0) {
+                    if given.any {
+                        given.offer(marker.clone(), prefix, false)?;
+                    }
+                }
                 fallback = matcher.is_some() || !store.ordered.swap(false, Relaxed);
                 forget();
             }
