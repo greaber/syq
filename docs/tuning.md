@@ -198,10 +198,16 @@ files of up to 24 MiB each and of 1 MiB or more on average, and no number or
 limit of your own for requests, objects or the bandwidth. It ends if the service
 refuses requests. Uploads to Tigris and through a storage helper don't do this.
 
-Downloads of files under 1 MiB on average start with at most 256 requests. With
-new files of 200 KiB or more on average, and a round trip of 8 ms or less, they
-start with as many as keep a path of 10 Gbit/s busy if that is fewer. On Linux
-they go on with 256 if the path is faster than that.
+Right beside the service, uploads and downloads of files of up to about 14 KB on
+average start with at least 64 requests for each of the computer's processor
+threads, up to 512. That's so if the service uses HTTPS and its first answers
+take 8 ms or more, and without a bandwidth limit. Uploads to Tigris, and Linux
+computers with less than 512 MiB of free memory, keep their usual start.
+
+Other downloads of files under 1 MiB on average start with at most 256 requests.
+With new files of 200 KiB or more on average, and a round trip of 8 ms or less,
+they start with as many as keep a path of 10 Gbit/s busy if that is fewer. On
+Linux they go on with 256 if the path is faster than that.
 
 Each connection needs a local port. Some S3 services leave it to syq to hold
 that port for a minute after a connection over HTTPS is closed, so several large

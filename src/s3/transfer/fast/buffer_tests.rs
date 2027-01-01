@@ -1701,6 +1701,55 @@ async fn tiny_uploads_start_by_what_their_connections_cost() {
     assert_eq!(first, most);
 }
 
+/// Tiny files start with many requests right beside a service that takes its time over each, or
+/// with the usual number if that is higher.
+#[tokio::test]
+async fn tiny_files_start_with_many_beside_a_slow_service() {
+    crate::raise_nofile();
+    assert_eq!([1, 4, 8, 16].map(tiny_beside), [64, 256, 512, 512]);
+    assert_eq!(
+        [511, 512].map(|mib| enough_memory(mib << 20)),
+        [false, true]
+    );
+    let (example, tigris) = ("https://storage.example", "https://t3.storage.dev");
+    let plain = "http://storage.example";
+    for (route, size, endpoint, ms, round, many) in [
+        ("upload", 4096, example, 10, 1, true),
+        ("download", 4096, example, 10, 1, true),
+        ("download", 4096, tigris, 10, 1, true),
+        // These start with more, or about as many.
+        ("upload", 4096, example, 25, 1, true),
+        ("download", 4096, example, 25, 1, true),
+        ("upload", 4096, tigris, 10, 1, false),
+        ("upload", 4096, example, 10, 3, false),
+        ("upload", 4096, example, 7, 1, false),
+        ("upload", 4096, plain, 10, 1, false),
+        ("download", 20_000, example, 10, 1, false),
+    ] {
+        let start = |round: Option<u64>, larger: Option<u64>| {
+            let (engine, _temp) = route_engine(route, &["--s3-endpoint", endpoint]);
+            engine.tuning.observe_control(Duration::from_millis(ms));
+            if let Some(round) = round {
+                let round = Duration::from_millis(round);
+                engine.tuning.ahead().set_round(round);
+            }
+            let files = std::iter::repeat_n(size, 4000).chain(larger);
+            engine.batch_workers(files, new).unwrap();
+            let requests = &engine.tuning.requests;
+            (requests.limit(), requests.capacity())
+        };
+        let many = many && enough_memory(tuning::initial_memory());
+        // A larger file among them changes nothing.
+        for larger in [None, Some(1 << 20)] {
+            let (usual, most) = start(None, larger);
+            let many = many.then(|| tiny_beside(crate::s3::threads()).min(most));
+            let case = format!("{route} {size} {larger:?} {endpoint} {ms} ms, {round} ms");
+            let expected = many.unwrap_or(0).max(usual);
+            assert_eq!(start(Some(round), larger).0, expected, "{case}");
+        }
+    }
+}
+
 /// A service can take far longer for a connection than for an upload. That does not hold back
 /// uploads that share connections.
 #[tokio::test(start_paused = true)]
