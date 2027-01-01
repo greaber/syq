@@ -475,6 +475,25 @@ fn a_find_starts_over_after_a_first_page_in_another_order() {
     assert_eq!(found, ["d/a", "d/b", "d/p", "d/z"]);
 }
 
+/// What it has printed cannot be taken back. Then it stops, and the user hears why.
+#[test]
+fn a_find_that_has_printed_tells_of_a_later_page_in_another_order() {
+    let keys = ["d/a", "d/b", "d/z", "d/c"];
+    let store = listed(&keys, 2);
+    *store.state.order.lock().unwrap() = keys.to_vec();
+    let mut find = store.command_of("find", &["--on", "s3://bucket", "d/"]);
+    let output = find.capture_output().unwrap();
+    let text = output_text(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).starts_with("d/a\nd/b\n"),
+        "{text}"
+    );
+    let link = "https://report.syq.christmas/#event=s3-listing-order&at=src/s3/find.rs:";
+    assert_eq!(text.matches(link).count(), 1, "{text}");
+    assert!(!text.contains("Listing again"), "{text}");
+}
+
 /// Also if nothing can be listed any more once the order has turned out wrong.
 #[test]
 fn a_marker_that_comes_late_counts_even_if_the_listing_cannot_start_over() {
@@ -539,6 +558,9 @@ fn starts_over(backwards: bool) {
     let said = store.said.lock().unwrap().clone();
     let warned = said.matches("in another order than syq relies on").count();
     assert_eq!(warned, usize::from(backwards), "{said}");
+    let link = "https://report.syq.christmas/#event=s3-listing-order&at=src/s3/client.rs:";
+    assert_eq!(said.matches(link).count(), warned, "{said}");
+    assert_eq!(said.matches("&service=other&").count(), warned, "{said}");
     let log = store.log();
     let whole = log.iter().filter(|entry| *entry == "LIST d/*").count();
     let starts = store.state.starts.load(Ordering::Relaxed);

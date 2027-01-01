@@ -163,11 +163,20 @@ fn a_link_is_what_the_form_reads() {
     let link = link(
         "crash",
         "tokio-1.48.0/src/runtime/park.rs:12",
+        &[],
         &facts,
         "cannot open \"/home/me/a&b;c=1\":\n<b> 50% é",
         "mrxqiB-w1_wCzmB9z4B",
     );
     assert_eq!(link, include_str!("crash-link.txt").trim_end());
+
+    let details = [
+        ("service", Detail::Word("google")),
+        ("service", Detail::Word("other")),
+        ("got-to", Detail::Number(99)),
+    ];
+    let link = super::link("s3-wrong-range", "src/a.rs:1", &details, &facts, "", "");
+    assert_eq!(link, include_str!("surprise-link.txt").trim_end());
 }
 
 #[test]
@@ -213,10 +222,21 @@ fn the_longest_link_is_not_longer() {
         command,
         variables: names,
     };
+    let most = [
+        ("from", Detail::Word("cloudflare")),
+        ("to", Detail::Word("backblaze")),
+        ("asked-from", Detail::Number(u64::MAX)),
+        ("asked-to", Detail::Number(u64::MAX)),
+        ("got-from", Detail::Number(u64::MAX)),
+        ("got-to", Detail::Number(u64::MAX)),
+    ];
+    let place = "src/s3/transfer/shared_range.rs:4294967295";
+    let surprise = link("s3-wrong-range", place, &most, &facts, "", "");
+    assert!(surprise.len() <= MOST, "{}", surprise.len());
     // Frames in a large executable lie this far apart.
     let stack = "------".repeat(FRAMES);
     for text in ["x", "é", "\""] {
-        let link = link("crash", &at, &facts, &text.repeat(1000), &stack);
+        let link = link("crash", &at, &[], &facts, &text.repeat(1000), &stack);
         assert!((MOST - 12..=MOST).contains(&link.len()), "{}", link.len());
         let (_, said) = link.split_once("&said=").expect("some of the text");
         assert!(said.len() > stack.len() + 20, "{link}");
