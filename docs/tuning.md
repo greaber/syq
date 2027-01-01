@@ -174,6 +174,12 @@ uploads keep a path of 10 Gbit/s busy, given their size and how soon the service
 answers. Smaller ones start with no more than that. Files of 1 MiB or more start
 with 32 uploads, and go on with that many as soon as the first ones show that the
 path is fast, which takes more than 1 Gbit/s. This needs Linux.
+
+Downloads of files under 1 MiB on average start with at most 256 requests. With new
+files of 200 KiB or more on average, and a round trip of 8 ms or less, they start
+with as many as keep a path of 10 Gbit/s busy if that is fewer. On Linux they go on
+with 256 if the path is faster than that.
+
 Each connection needs a local port, and a closed one can hold its port for a
 minute. On Linux 6.3 or later, connections to S3 services leave about a quarter
 of the ports to other programs. If several such uploads in a row use up the

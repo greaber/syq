@@ -878,6 +878,91 @@ fn transfers_start_by_route_endpoint_and_explicit_limits() {
     }
 }
 
+/// Downloads of small files that are new here start with no more requests than suit their
+/// size and how soon the service answers, if that is not far away. They go on with the usual
+/// number if the path is faster, or if most files turn out to be tiny. Others start with that.
+#[tokio::test]
+async fn small_downloads_start_by_how_long_each_takes() {
+    crate::raise_nofile();
+    const KIB: u64 = 1 << 10;
+    const MIB: u64 = 1 << 20;
+    let answers = |engine: &Engine, ms, round| {
+        engine.tuning.observe_control(Duration::from_millis(ms));
+        let round = Duration::from_millis(round);
+        engine.tuning.ahead().set_round(round);
+    };
+    let start = |engine: &Engine| {
+        let requests = &engine.tuning.requests;
+        (requests.limit(), requests.gradual(), requests.widens_to())
+    };
+    for (ms, round, count, size, other, expected) in [
+        (70, 5, 3000, 250 * KIB, 250 * KIB, Some(220)),
+        (30, 5, 100, 900 * KIB, 900 * KIB, Some(70)),
+        (30, 5, 3000, 250 * KIB, 250 * KIB, Some(123)),
+        (30, 5, 3000, 200 * KIB, 200 * KIB, Some(141)),
+        (70, 5, 3000, 900 * KIB, 9 * MIB, Some(97)),
+        // No more than suit them, smaller and larger files, a longer way, one that takes the
+        // service long, and a service nearby.
+        (30, 5, 69, 900 * KIB, 900 * KIB, None),
+        (22, 5, 3000, 199 * KIB, 199 * KIB, None),
+        (70, 5, 3000, 4 * KIB, 4 * KIB, None),
+        (70, 5, 900, 2 * MIB, 2 * MIB, None),
+        (70, 9, 3000, 900 * KIB, 900 * KIB, None),
+        (101, 5, 3000, 900 * KIB, 900 * KIB, None),
+        (10, 3, 3000, 900 * KIB, 900 * KIB, None),
+    ] {
+        let engine = planning_engine(&[]);
+        answers(&engine, ms, round);
+        let sizes = || std::iter::repeat_n(size, count).chain([other]);
+        // Files that are there may only be looked up.
+        engine.download_workers(sizes(), || false).unwrap();
+        let usual = start(&engine);
+        let looked = std::sync::atomic::AtomicBool::new(false);
+        let new = || !looked.swap(true, Relaxed);
+        engine.download_workers(sizes(), new).unwrap();
+        // Few open files may leave no room for more.
+        let most = usual.0.min(engine.tuning.request_capacity());
+        let expected = expected.filter(|expected| *expected < most);
+        let case = format!("{count} × {size} and {other}, {ms} and {round} ms");
+        // Nothing is looked for in vain.
+        assert_eq!(looked.load(Relaxed), expected.is_some(), "{case}");
+        let expected = expected.map_or(usual, |expected| (expected, true, Some(usual.0)));
+        assert_eq!(start(&engine), expected, "{case}");
+
+        let tiny = std::iter::repeat_n(KIB, 9 * count);
+        let mut mix = Mix::default();
+        sizes().for_each(|size| engine.count(&mut mix, size));
+        engine.go_on_with(&mix, tuning::DownloadRoom::current(), false);
+        assert_eq!(engine.tuning.requests.limit(), expected.0, "{case}");
+        tiny.for_each(|size| engine.count(&mut mix, size));
+        engine.go_on_with(&mix, tuning::DownloadRoom::current(), false);
+        assert_eq!(start(&engine), (usual.0, usual.1, None), "{case}");
+    }
+    // A service that is closer than it seemed at first, as with a second page.
+    let near = planning_engine(&[]);
+    near.tuning
+        .observe_answers(Duration::from_millis(30), Duration::from_millis(9));
+    near.tuning.ahead().set_round(Duration::from_millis(5));
+    let sizes = || std::iter::repeat_n(900 * KIB, 3000);
+    near.download_workers(sizes(), || true).unwrap();
+    assert_eq!(start(&near), (64, false, None));
+    for flags in [
+        ["--dry-run", "--quiet"],
+        ["--performance-tuning", "s3-requests=200"],
+        ["--performance-tuning", "s3-objects=60"],
+        ["--resource-limits", "s3-requests=60"],
+        ["--resource-limits", "s3-objects=60"],
+    ] {
+        let engine = planning_engine(&flags);
+        answers(&engine, 70, 5);
+        let looks = || panic!("nothing to look for");
+        engine.download_workers(sizes(), looks).unwrap();
+        let fixed = start(&engine);
+        engine.object_workers(sizes()).unwrap();
+        assert_eq!(start(&engine), fixed, "{flags:?}");
+    }
+}
+
 /// Uploads of files that take a while to send start with fewer requests where the service
 /// answers soon, and may go on with more where it does not. Tigris keeps the usual start
 /// here, too, and so do fixed numbers.
