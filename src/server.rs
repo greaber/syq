@@ -376,6 +376,9 @@ impl Drop for ConnectionPermit {
 /// the command line had a copy: a control connection's Hello, which is then
 /// answered before the input arrives.
 pub fn run(local_receiver: bool, hello: Option<Vec<u8>>) -> Result<()> {
+    if !local_receiver {
+        crate::sys::enlarge_ssh_pipe(&io::stdin());
+    }
     let sandbox_status = local_receiver.then(crate::sandbox::apply_local_receiver);
     let _termination = clean_up_on_termination();
     let (prefix, hello, repeated) = match hello {
@@ -906,11 +909,14 @@ fn serve_handed(
     #[cfg(debug_assertions)]
     record_handed_connection_for_test();
     match transport {
-        crate::descriptor_broker::HandedTransport::Pipes { input, output } => serve(
-            io::Cursor::new(prefix).chain(input),
-            output,
-            ServeSession::new(descriptor_session),
-        ),
+        crate::descriptor_broker::HandedTransport::Pipes { input, output } => {
+            crate::sys::enlarge_ssh_pipe(&input);
+            serve(
+                io::Cursor::new(prefix).chain(input),
+                output,
+                ServeSession::new(descriptor_session),
+            )
+        }
         crate::descriptor_broker::HandedTransport::Socket(socket) => serve(
             socket.try_clone()?,
             socket.try_clone()?,
@@ -1004,6 +1010,7 @@ fn run_restricted(checker: Checker, watch: crate::restricted::RevocationWatch) -
             .try_clone_to_owned()
             .context("take the copy's input")?,
     );
+    crate::sys::enlarge_ssh_pipe(&input);
     let client_gone = std::sync::atomic::AtomicBool::new(false);
     let result = serve(
         HandshakeReader::starting(

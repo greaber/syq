@@ -971,6 +971,7 @@ fn greet_spare(child: &mut Child) -> Result<(File, File, File)> {
         .take()
         .map(|pipe| unsafe { File::from_raw_fd(pipe.into_raw_fd()) })
         .context("spare session stdout was not piped")?;
+    crate::sys::enlarge_ssh_pipe(&stdout);
     let stderr = child
         .stderr
         .take()

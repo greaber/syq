@@ -4925,6 +4925,9 @@ impl RemoteSpec {
             }
         }
         let output = child.stdout.take().unwrap();
+        if !self.local_process {
+            crate::sys::enlarge_ssh_pipe(&output);
+        }
         let input = child.stdin.take().unwrap();
         let mut ssh_socket = None;
         if let Some(offer) = offer {

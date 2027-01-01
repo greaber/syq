@@ -1,5 +1,29 @@
 pub(crate) use syq_rooted::sys::*;
 
+/// Let `pipe` hold so many bytes, if it holds less. Only a hint: it changes no status flags,
+/// and the kernel can refuse it to a user who has many large pipes.
+pub(crate) fn enlarge_pipe(pipe: &impl std::os::fd::AsFd, bytes: i32) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = pipe.as_fd().as_raw_fd();
+        let size = unsafe { libc::fcntl(fd, libc::F_GETPIPE_SZ) };
+        if size > 0 && size < bytes {
+            unsafe { libc::fcntl(fd, libc::F_SETPIPE_SZ, bytes) };
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (pipe, bytes);
+}
+
+/// The same for the pipe through which ssh or sshd hands on what it receives. It takes up to
+/// 256 KiB from the network at once. What the pipe does not hold then stays in a buffer that
+/// OpenSSH copies and wipes as a whole for every packet that comes, which took 60 ms for 4 MB
+/// at 10 Gbit/s.
+pub(crate) fn enlarge_ssh_pipe(pipe: &impl std::os::fd::AsFd) {
+    enlarge_pipe(pipe, 256 << 10);
+}
+
 /// Whether 4 KiB aligned direct I/O satisfies both advertised alignments.
 /// Older kernels and filesystems may omit this capability.
 #[cfg(target_os = "linux")]
@@ -25,4 +49,23 @@ pub(crate) fn direct_io_supported(file: &std::fs::File) -> Option<bool> {
         let off = stat.stx_dio_offset_align;
         mem != 0 && off != 0 && 4096 % mem == 0 && 4096 % off == 0
     })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn a_pipe_from_ssh_holds_what_ssh_takes_at_once() {
+        let (reader, _writer) = std::io::pipe().unwrap();
+        let size = || unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETPIPE_SZ) };
+        super::enlarge_ssh_pipe(&reader);
+        assert!(size() >= 256 << 10, "{}", size());
+        // One that its user made larger stays so.
+        super::enlarge_pipe(&reader, 512 << 10);
+        super::enlarge_ssh_pipe(&reader);
+        assert_eq!(size(), 512 << 10);
+        // That is nothing for a file.
+        super::enlarge_ssh_pipe(&std::fs::File::open("/dev/null").unwrap());
+    }
 }
