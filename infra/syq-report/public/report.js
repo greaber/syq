@@ -23,7 +23,7 @@ const OWN = {
   syq: ["version", /^[\w.+-]{0,100}$/],
   sys: ["system", /^[\w.-]*$/],
   run: ["command", /^[\w.,:=@+/ -]*$/],
-  env: ["variables", /^[\w,]*$/],
+  env: ["variables", /^[\w,.]*$/],
   stack: ["stack", /^[\w-]*$/],
   said: ["message", /^/],
 };
