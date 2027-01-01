@@ -7741,6 +7741,7 @@ fn run_transfer(
     if let (Some(time), [spec]) = (round_trip, &specs.collect::<Vec<_>>()[..]) {
         // It wanted UDP, but that was not there in time, as where a firewall lets in only SSH.
         let in_vain = opts.sooner_over_udp
+            && !opts.dry_run
             && progress.bytes_total.load(Relaxed) > control_limits_on(DataRoute::Udp).bytes;
         let gets_through = spec.got_through_over_udp().or(over_udp);
         let gets_through = gets_through.or(in_vain.then_some(false));
