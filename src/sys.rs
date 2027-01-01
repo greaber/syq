@@ -17,9 +17,9 @@ pub(crate) fn enlarge_pipe(pipe: &impl std::os::fd::AsFd, bytes: i32) {
 }
 
 /// The same for the pipe through which ssh or sshd hands on what it receives. It takes up to
-/// 256 KiB from the network at once. What the pipe does not hold then stays in a buffer that
-/// OpenSSH copies and wipes as a whole for every packet that comes, which took 60 ms for 4 MB
-/// at 10 Gbit/s.
+/// 256 KiB from the network at once, and keeps what the pipe does not hold. OpenSSH 10.2 lets
+/// that buffer grow for one packet at a time, and copies and wipes all of it each time, which
+/// took 60 ms for 4 MB at 10 Gbit/s.
 pub(crate) fn enlarge_ssh_pipe(pipe: &impl std::os::fd::AsFd) {
     enlarge_pipe(pipe, 256 << 10);
 }
@@ -59,12 +59,18 @@ mod tests {
     fn a_pipe_from_ssh_holds_what_ssh_takes_at_once() {
         let (reader, _writer) = std::io::pipe().unwrap();
         let size = || unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETPIPE_SZ) };
+        // The kernel refuses it to users with many pipes, or to all of them.
+        let (other, _) = std::io::pipe().unwrap();
+        let may_grow =
+            unsafe { libc::fcntl(other.as_raw_fd(), libc::F_SETPIPE_SZ, 256 << 10) } >= 0;
+        drop(other);
         super::enlarge_ssh_pipe(&reader);
-        assert!(size() >= 256 << 10, "{}", size());
-        // One that its user made larger stays so.
-        super::enlarge_pipe(&reader, 512 << 10);
+        assert!(!may_grow || size() >= 256 << 10, "{}", size());
+        // One that is larger stays so.
+        super::enlarge_pipe(&reader, 2 * size());
+        let larger = size();
         super::enlarge_ssh_pipe(&reader);
-        assert_eq!(size(), 512 << 10);
+        assert_eq!(size(), larger);
         // That is nothing for a file.
         super::enlarge_ssh_pipe(&std::fs::File::open("/dev/null").unwrap());
     }

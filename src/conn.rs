@@ -1476,6 +1476,7 @@ impl RemoteConn {
         let observation =
             std::sync::Arc::new(crate::transfer_observations::RemoteSample::default());
         let replies = reply_queue(read_ahead, &ConnectionRole::Control);
+        crate::sys::enlarge_ssh_pipe(&session.stdout);
         let output = given_up.control_input(answers(session.stdout));
         let (rx, reader, batch_receipts) =
             spawn_observed_reader(output, replies, None, observation.clone())?;

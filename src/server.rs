@@ -612,6 +612,7 @@ pub(crate) fn serve_handed_restricted(
         if checker.destination().is_some() {
             record_handed_connection_for_test();
         }
+        crate::sys::enlarge_ssh_pipe(&input);
         let pending = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let reader = HandshakeReader::new(
             input,
@@ -909,14 +910,11 @@ fn serve_handed(
     #[cfg(debug_assertions)]
     record_handed_connection_for_test();
     match transport {
-        crate::descriptor_broker::HandedTransport::Pipes { input, output } => {
-            crate::sys::enlarge_ssh_pipe(&input);
-            serve(
-                io::Cursor::new(prefix).chain(input),
-                output,
-                ServeSession::new(descriptor_session),
-            )
-        }
+        crate::descriptor_broker::HandedTransport::Pipes { input, output } => serve(
+            io::Cursor::new(prefix).chain(input),
+            output,
+            ServeSession::new(descriptor_session),
+        ),
         crate::descriptor_broker::HandedTransport::Socket(socket) => serve(
             socket.try_clone()?,
             socket.try_clone()?,
