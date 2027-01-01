@@ -69,11 +69,11 @@ class Profiles(unittest.TestCase):
         with self.assertRaises(ValueError):
             service.page_body(b"truncated", p)
 
-    def test_path_queues_follow_the_sender_and_method_waits_follow_the_store(self):
+    def test_path_queues_follow_the_sender_and_method_waits_precede_the_store(self):
         with mock.patch.object(service.subprocess, "run") as run, \
              mock.patch.object(service.Path, "write_text") as write:
             service.configure_link(PROFILE)
-        write.assert_called_once_with("0\n")
+        self.assertEqual(write.call_args_list, [mock.call("0\n"), mock.call("1\n")])
         lines = [" ".join(call.args[0]) for call in run.call_args_list]
         delays = [line[line.index("netem"):] for line in lines if "netem" in line]
         self.assertEqual(delays, [
@@ -100,6 +100,38 @@ class Profiles(unittest.TestCase):
             self.assertIn("header_up -Authorization", route)
             self.assertIn("forward_auth unix/./delay.sock", route)
             self.assertIn("uri /" + method, route)
+            self.assertIn("header_up X-Test-Start {time.now.unix_ms}", route)
+
+    def test_wait_for_small_upload_bodies_before_starting_the_timer(self):
+        conf = service.caddyfile(dataclasses.replace(PROFILE, put_ms=40))
+        route = conf.split("handle @PUT ", 1)[1]
+        self.assertIn(f"reverse_proxy 127.0.0.1:{service.UPLOAD}", route)
+        first, second = route.split(f"http://:{service.UPLOAD}")
+        self.assertIn("request_buffers 1MiB", first)
+        self.assertNotIn("uri /PUT", first)
+        self.assertLess(second.index("uri /PUT"), second.index("reverse_proxy 127.0.0.1:9000"))
+
+    def test_command_keeps_its_open_file_limits(self):
+        with (mock.patch.object(service.resource, "getrlimit", return_value=(1024, 65536)),
+              mock.patch.object(service.resource, "setrlimit") as limits,
+              mock.patch.object(service.shutil, "which", return_value="/usr/bin/prlimit")):
+            prefix = service.fixture_limits(["syq", "help"])
+            limits.assert_called_once_with(service.resource.RLIMIT_NOFILE, (65536, 65536))
+            self.assertEqual(prefix, ["prlimit", "--nofile=1024:", "--", "syq", "help"])
+
+    def test_delay_histogram_preserves_tail_and_counts_repeated_values(self):
+        counts = collections.Counter({6: 2, 1: 97, 8: 1})
+        self.assertEqual(service.wait_summary(counts, 100),
+                         {"p50": 1, "p99": 6, "max": 8, "overloaded": False})
+        self.assertTrue(service.wait_summary(counts, 40)["overloaded"])
+
+    def test_count_listener_drops_separately_from_link_drops(self):
+        counts = {"/proc/net/snmp": "Tcp: A RetransSegs\nTcp: 1 77\n",
+                  "/proc/net/netstat": "TcpExt: ListenDrops B\nTcpExt: 3 2\n"}
+        with (mock.patch.object(service.Path, "read_text", lambda p: counts[str(p)]),
+              mock.patch.object(service.subprocess, "check_output",
+                                return_value=b'[{"stats64":{"rx":{"dropped":0}}}]')):
+            self.assertEqual(service.network_counts(), dict(loopback_drops=0, listen_drops=3, retransmits=77))
 
     def test_reuse_the_listing_connection_and_decode_compressed_results(self):
         response = mock.Mock(status=200)
@@ -113,6 +145,23 @@ class Profiles(unittest.TestCase):
                 self.assertEqual(service.fetch("/?list-type=2", headers), (200, PAGE))
             constructor.assert_called_once()
             constructor.return_value.request.assert_called_with("GET", "/?list-type=2", headers=headers)
+
+    def test_retry_only_a_stale_listing_connection_and_only_once(self):
+        reply = mock.Mock(status=200)
+        reply.getheader.return_value = None
+        reply.read.return_value = PAGE
+        with mock.patch.object(service, "connections") as cache:
+            store = cache.store
+            store.getresponse.side_effect = [http.client.RemoteDisconnected(), reply]
+            self.assertEqual(service.fetch("/?list-type=2", {}), (200, PAGE))
+            store.close.assert_called_once()
+            store.getresponse.side_effect = http.client.RemoteDisconnected
+            for sock, attempts in [(object(), 2), (None, 1)]:
+                store.sock = sock
+                store.request.reset_mock()
+                with self.assertRaises(service.ToolError):
+                    service.fetch("/?list-type=2", {})
+                self.assertEqual(store.request.call_count, attempts)
 
 
 class Listing(unittest.IsolatedAsyncioTestCase):
@@ -146,21 +195,37 @@ class Listing(unittest.IsolatedAsyncioTestCase):
     async def test_one_delay_per_connection(self):
         writer = mock.Mock(drain=mock.AsyncMock())
         stats = collections.Counter()
-        with mock.patch.object(service.asyncio, "sleep") as pause:
+        overruns = collections.defaultdict(collections.Counter)
+        with (mock.patch.object(service.asyncio, "timeout", wraps=asyncio.timeout) as pause,
+              mock.patch.object(service.time, "time", return_value=1.008)):
             for path in (b"/GET?x-id=GetObject", b"/HEAD"):
                 reader = asyncio.StreamReader()
-                reader.feed_data(b"GET " + path + b" HTTP/1.1\r\nHost: test\r\n\r\n")
-                reader.feed_eof()
-                await service.pause(reader, writer, PROFILE.waits(), stats)
-        self.assertEqual(pause.await_args_list, [mock.call(.015), mock.call(.004)])
+                reader.feed_data(b"GET " + path + b" HTTP/1.1\r\nX-Test-Start: 1000\r\n\r\n")
+                await service.pause(reader, writer, PROFILE.waits(), overruns, stats)
+        self.assertEqual(pause.call_count, 2)
+        self.assertAlmostEqual(pause.call_args_list[0].args[0], .007)
+        self.assertEqual(pause.call_args_list[1].args[0], 0)
+        self.assertGreaterEqual(service.wait_summary(overruns["HEAD"], 4)["max"], 4)
         self.assertEqual([stats["GET"], stats["HEAD"]], [1, 1])
         self.assertEqual(writer.write.call_args_list, [mock.call(b"HTTP/1.1 204 No Content\r\n\r\n")] * 2)
+
+    async def test_abandoned_delays_neither_wait_nor_count_requests(self):
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"GET /HEAD HTTP/1.1\r\nX-Test-Start: 1000\r\n\r\n")
+        reader.feed_eof()
+        writer = mock.Mock(drain=mock.AsyncMock())
+        stats = collections.Counter()
+        with mock.patch.object(service.time, "time", return_value=1):
+            async with asyncio.timeout(3):
+                await service.pause(reader, writer, {"HEAD": 60000}, {}, stats)
+        writer.write.assert_not_called()
+        self.assertEqual(stats, {"disconnects": 1})
 
     async def test_reject_a_store_request_on_the_delay_socket(self):
         reader = asyncio.StreamReader()
         reader.feed_data(b"PUT /bucket/key HTTP/1.1\r\nHost: test\r\n\r\n")
         with self.assertRaisesRegex(ValueError, "unexpected delay request"):
-            await service.pause(reader, mock.Mock(), PROFILE.waits(), collections.Counter())
+            await service.pause(reader, mock.Mock(), PROFILE.waits(), {}, collections.Counter())
 
     async def test_pace_both_short_and_long_pages_on_first_and_reused_ports(self):
         for padding in (0, 17000):

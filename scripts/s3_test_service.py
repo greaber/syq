@@ -18,8 +18,10 @@ another 24 ms to return a GET, try this synthetic profile. All times are in ms.
 Run as a non-root user. Use the endpoint, test bucket, credentials and CA
 from the environment, as in test_network.py --s3. Use a fresh private network
 without --rtt, one profile per network. Run several copies within COMMAND
-to share an in-memory bucket. The host needs Linux ifb support. Only HTTPS to the fixture
-sees the link delays. Each direction has its own queue after the sender.
+to share an in-memory bucket. The host needs Linux ifb support. The fixture
+uses the hard open-file limit and leaves COMMAND's limits unchanged.
+Only HTTPS to the fixture sees the link delays. Each direction has its own
+queue after the sender.
 Give each room for the delayed packets plus space for a burst. Without a
 rate the only limit is what the host can move.
 Packets have a 1,500 byte MTU. Offloads are off unless "offloads" is true.
@@ -33,16 +35,25 @@ in blocks of at most 16 KiB per thousand entries. "first_list_ms" and
 uses a private alias that makes release builds divide listings as on an
 ordered service.
 
+Each nonzero method wait adds a constant delay before forwarding to the
+store. For PUT, the proxy first reads up to 1 MiB. Use objects smaller
+than that. Local proxy and store work costs extra. There is no model of
+how response times vary between requests or change under load.
+
 Calibrate these separately against cold and reused connections. A replay
 doesn't measure how many connections a provider takes, or reproduce its
 congestion control. Check a whole copy against independent observations.
 A slow proxy or a full queue can limit the copy. Look at delays, drops and
 resends before drawing conclusions about the client. The summary counts
 listings that took longer to prepare than their configured wait and shows
-the largest overrun. TCP retransmissions include local store traffic.
-Drops on loopback invalidate a run. Use these profiles for small objects.
-Method waits start after request headers arrive, before forwarding to the
-store. With larger objects the wait can overlap the arrival of the body.
+the largest overrun. For each delayed method, check the median, 99th
+percentile and maximum extra wait in ms, including time queued at the timer.
+The timer has millisecond resolution. It flags overload when the 99th
+percentile exceeds both 5 ms and 10% of the requested delay. The command
+can still check the files. Lower concurrency or use a quieter machine before
+comparing speeds. TCP retransmissions include local traffic and
+can occur without drops on the simulated path.
+Drops on loopback or at a local TCP listener invalidate a run.
 """
 import argparse
 import asyncio
@@ -56,6 +67,7 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
 import shutil
 import socket
 import ssl
@@ -70,6 +82,7 @@ from tooling import ForwardSignals, ToolError, report_errors
 LOOPBACK = "127.0.0.1"
 HTTPS = 9443
 LIST = 9444
+UPLOAD = 9445
 # Only a general purpose bucket at an AWS endpoint triggers divided listings
 # in release builds. The private network supplies the address and certificate.
 ORDERED = "s3.zz-test-1.amazonaws.com"
@@ -155,6 +168,9 @@ def configure_link(p):
         run("ethtool", "-K", "lo", "tso", "off", "gso", "off", "gro", "off")
     # Keep a closed connection's local port occupied as it would be off loopback.
     Path("/proc/sys/net/ipv4/tcp_tw_reuse").write_text("0\n")
+    # Local store connections share the client's destination IP. Avoid
+    # remembering their TCP metrics for a later connection on the slow path.
+    Path("/proc/sys/net/ipv4/tcp_no_metrics_save").write_text("1\n")
     # An outgoing queue can tell TCP that it is full before the packet
     # leaves. Put the queues on ingress so a dropped packet really is lost.
     run("tc", "qdisc", "add", "dev", "lo", "clsact")
@@ -176,36 +192,69 @@ def configure_link(p):
 
 def network_counts():
     link, = json.loads(subprocess.check_output(["ip", "-s", "-j", "link", "show", "dev", "lo"]))
-    fields, values = (line.split() for line in Path("/proc/net/snmp").read_text().splitlines()
-                      if line.startswith("Tcp:"))
+
+    def counter(file, section, field):
+        names, values = (line.split() for line in Path(file).read_text().splitlines()
+                         if line.startswith(section + ":"))
+        return int(values[names.index(field)])
+
     return {"loopback_drops": link["stats64"]["rx"]["dropped"],
-            "retransmits": int(values[fields.index("RetransSegs")])}
+            "listen_drops": counter("/proc/net/netstat", "TcpExt", "ListenDrops"),
+            "retransmits": counter("/proc/net/snmp", "Tcp", "RetransSegs")}
+
+
+def fixture_limits(command):
+    # The proxy may hold client, delay and storage connections for each
+    # request. Give the fixture the room it has available, without changing
+    # what the client's automatic settings see.
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft == hard:
+        return command
+    if not shutil.which("prlimit"):
+        raise ToolError("need prlimit to preserve the command's open file limit")
+    resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+    return ["prlimit", f"--nofile={soft}:", "--", *command]
 
 
 def caddyfile(p):
     # Each delay gets a fresh Unix connection, before touching the store.
     # Reusing connections in the first of two proxy handlers let pending
     # dials reach the second handler's upstream under concurrent load.
-    upstream = f"""reverse_proxy {LOOPBACK}:9000 {{
+    def proxy(port, buffers=""):
+        return f"""reverse_proxy {LOOPBACK}:{port} {{{buffers}
             transport http {{
                 compression off
                 keepalive_idle_conns_per_host 4096
             }}
         }}"""
 
+    upstream = proxy(9000)
     routes = ""
+    uploads = ""
     for method in p.waits():
-        routes += f"""
-    @{method} method {method}
-    handle @{method} {{
+        wait = f"""
         forward_auth unix/./delay.sock {{
             uri /{method}
             header_up -Authorization
+            header_up X-Test-Start {{time.now.unix_ms}}
             transport http {{
                 keepalive off
             }}
         }}
-        {upstream}
+        {upstream}"""
+        if method == "PUT":
+            # The extra local hop lets the proxy read the body before
+            # starting the wait, including on a rate-limited path.
+            uploads = f"""
+http://:{UPLOAD} {{
+    bind {LOOPBACK}
+    {wait}
+}}
+"""
+            wait = "\n        " + proxy(UPLOAD, "\n            request_buffers 1MiB")
+        routes += f"""
+    @{method} method {method}
+    handle @{method} {{{wait}
     }}"""
     return f"""{{
     admin off
@@ -233,7 +282,7 @@ https://:{HTTPS} {{
     handle {{
         {upstream}
     }}
-}}
+}}{uploads}
 """
 
 
@@ -262,19 +311,44 @@ def fetch(uri, headers):
     if not hasattr(connections, "store"):
         connections.store = http.client.HTTPConnection(LOOPBACK, 9000, timeout=30)
     store = connections.store
-    try:
-        store.request("GET", uri, headers=headers)
-        reply = store.getresponse()
-        body = reply.read()
-        if reply.getheader("Content-Encoding") == "gzip":
-            body = gzip.decompress(body)
-        return reply.status, body
-    except Exception:
-        store.close()
-        raise
+    reused = store.sock is not None
+    while True:
+        try:
+            store.request("GET", uri, headers=headers)
+            reply = store.getresponse()
+            body = reply.read()
+            if reply.getheader("Content-Encoding") == "gzip":
+                body = gzip.decompress(body)
+            return reply.status, body
+        except ConnectionError as e:
+            # Silo can close an idle connection. Retry that LIST here so
+            # Caddy doesn't have to repeat it as a warm request.
+            store.close()
+            if not reused:
+                raise ToolError("local store failed to answer a listing") from e
+            reused = False
+        except Exception:
+            store.close()
+            raise
 
 
-async def pause(reader, writer, waits, stats):
+def wait_summary(counts, target):
+    """Report the median and tail without keeping a sample per request."""
+    total = counts.total()
+    cumulative = 0
+    result = {}
+    for ms, n in sorted(counts.items()):
+        cumulative += n
+        if cumulative * 2 >= total:
+            result.setdefault("p50", ms)
+        if cumulative * 100 >= 99 * total:
+            result.setdefault("p99", ms)
+    result["max"] = max(counts)
+    result["overloaded"] = result["p99"] > max(5, target / 10)
+    return result
+
+
+async def pause(reader, writer, waits, overruns, stats):
     # Caddy sends a bodyless request to this private Unix socket for each
     # wait. The query string may still include the S3 operation.
     try:
@@ -285,14 +359,27 @@ async def pause(reader, writer, waits, stats):
     key = target.partition(b"?")[0].removeprefix(b"/").decode("ascii")
     if method != b"GET" or key not in waits:
         raise ValueError("unexpected delay request")
-    seconds = waits[key] / 1000
-    start = time.monotonic()
-    await asyncio.sleep(seconds)
-    late = round((time.monotonic() - start - seconds) * 1000, 3)
-    stats[key] += 1
-    stats["max_delay_overrun_ms"] = max(stats["max_delay_overrun_ms"], late)
+    # Include the time in the proxy's queue for this socket. The proxy
+    # supplies a millisecond timestamp. Use a monotonic timer from here on.
+    stamp = re.search(rb"\r\nX-Test-Start: (\d+)\r\n", request)
+    if not stamp:
+        raise ValueError("missing delay timestamp")
+    elapsed = time.time() - int(stamp[1]) / 1000
+    seconds = waits[key] / 1000 - elapsed
+    deadline = time.monotonic() + seconds
+    try:
+        async with asyncio.timeout(max(0, seconds)):
+            if await reader.read(1):
+                raise ValueError("unexpected data on delay connection")
+            stats["disconnects"] += 1
+            return
+    except TimeoutError:
+        pass
     writer.write(b"HTTP/1.1 204 No Content\r\n\r\n")
     await writer.drain()
+    stats[key] += 1
+    late = max(0, round((time.monotonic() - deadline) * 1000, 1))
+    overruns[key][late] += 1
 
 
 async def pages(reader, writer, p, seen, stats):
@@ -377,9 +464,22 @@ async def listener(server):
 
 async def serve(p, command, root, host, children):
     # Leave room for all 32 simultaneous LISTs and the child process wait.
-    asyncio.get_running_loop().set_default_executor(concurrent.futures.ThreadPoolExecutor(max_workers=33))
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(concurrent.futures.ThreadPoolExecutor(max_workers=33))
     stats = collections.Counter()
+    overruns = collections.defaultdict(collections.Counter)
     seen = set()
+
+    def failed_accept(loop, context):
+        # A listener can run out of file descriptors before the request
+        # reaches handle(). Avoid one traceback per failed accept.
+        if not stats["errors"]:
+            error = context.get("exception")
+            print(f"test service event loop failed ({type(error).__name__}, "
+                  f"errno {getattr(error, 'errno', None)})", file=sys.stderr)
+        stats["errors"] += 1
+
+    loop.set_exception_handler(failed_accept)
 
     async def handle(callback, reader, writer, *args):
         try:
@@ -398,7 +498,7 @@ async def serve(p, command, root, host, children):
             lambda r, w: handle(pages, r, w, p, seen), LOOPBACK, LIST, backlog=256)))
         if waits := p.waits():
             await stack.enter_async_context(listener(await asyncio.start_unix_server(
-                lambda r, w: handle(pause, r, w, waits), root / "delay.sock", backlog=4096)))
+                lambda r, w: handle(pause, r, w, waits, overruns), root / "delay.sock", backlog=4096)))
         with subprocess.Popen([*CHILD, "caddy", "run", "--config", "Caddyfile"], cwd=root,
                               env={"HOME": str(root), "PATH": os.environ["PATH"]},
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -425,10 +525,13 @@ async def serve(p, command, root, host, children):
             q, = [q for q in queues if q["kind"] == "netem" and q["dev"] == "syq-" + label]
             stats[label + "_drops"] = q["drops"]
             stats[label + "_bytes"] = q["bytes"]
-        print("S3 test service", json.dumps(stats), file=sys.stderr)
+        delays = {key: wait_summary(counts, waits[key]) for key, counts in overruns.items()}
+        if any(d["overloaded"] for d in delays.values()):
+            print("S3 test service overloaded. Discard these timings.", file=sys.stderr)
+        print("S3 test service", json.dumps(dict(stats, delay_overrun_ms=delays)), file=sys.stderr)
         if status:
             return 128 - status if status < 0 else status
-        return int(bool(stats["errors"] or stats["loopback_drops"]))
+        return int(bool(stats["errors"] or stats["loopback_drops"] or stats["listen_drops"]))
 
 
 def main():
@@ -442,6 +545,7 @@ def main():
     children = ForwardSignals()
     try:
         profile = Profile(**json.loads(args.profile.read_text()))
+        command = fixture_limits(args.command)
         host = ORDERED if profile.ordered else LOOPBACK
         if profile.ordered:
             with Path("/run/hosts").open("a") as hosts:
@@ -455,7 +559,7 @@ def main():
                             "-out", "cert.pem"], cwd=root, check=True, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL)
             (root / "Caddyfile").write_text(caddyfile(profile))
-            return asyncio.run(serve(profile, args.command, root, host, children))
+            return asyncio.run(serve(profile, command, root, host, children))
     except (OSError, ValueError, TypeError, subprocess.CalledProcessError) as error:
         raise ToolError(str(error)) from error
 
