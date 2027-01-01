@@ -63,3 +63,32 @@ async fn they_count_in_other_batches_and_while_requests_are_refused() {
     tokio::time::sleep(2 * LOOK).await;
     assert_eq!(budget.waiting(), 0);
 }
+
+/// Uploads that wait make room if most have to wait for long. Otherwise, those are stragglers.
+#[tokio::test(start_paused = true)]
+async fn uploads_make_room_if_most_have_to_wait_for_long() {
+    const MS: Duration = Duration::from_millis(1);
+    let mut answers = Answers::new(5 * MS);
+    let all = |there: [bool; 5]| (0..5).zip(there).collect::<Vec<_>>();
+    assert_eq!(answers.look(all([true, true, true, false, false])), 0);
+    assert!(answers.waits(0) && !answers.waits(3));
+    tokio::time::advance(79 * MS).await;
+    assert_eq!(answers.look(all([true, true, true, true, false])), 0);
+    tokio::time::advance(MS).await;
+    assert_eq!(answers.look(all([true, true, true, true, false])), 4);
+    // Three have their answers, one of them soon.
+    let left = || vec![(2, true), (4, true)];
+    assert_eq!(answers.look(left()), 2);
+    // Two more have them soon. That is as many as were late or still are.
+    answers.look([left(), vec![(5, true), (6, false)]].concat());
+    assert_eq!(answers.look(left()), 0);
+    tokio::time::advance(80 * MS).await;
+    assert_eq!(answers.look(left()), 2);
+    // Over a longer way, a wait is long only later.
+    let mut far = Answers::new(20 * MS);
+    far.look(left());
+    tokio::time::advance(159 * MS).await;
+    assert_eq!(far.look(left()), 0);
+    tokio::time::advance(MS).await;
+    assert_eq!(far.look(left()), 2);
+}

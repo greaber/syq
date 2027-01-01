@@ -693,22 +693,23 @@ mod uploads {
         drop(other);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn that_wait_are_counted_once_they_have_for_long() {
-        const LONG: Duration = Duration::from_millis(60);
-        let (_waiting, sending, mut stuck) = (whole(None), send(None), whole(None));
+    #[test]
+    fn in_flight_tell_whether_the_service_has_them() {
+        let (waiting, sending, mut stuck) = (whole(None), send(None), whole(None));
         stuck.is_stuck();
-        assert_eq!(uploads_waiting(LONG), 0);
-        tokio::time::advance(LONG).await;
-        assert_eq!(uploads_waiting(LONG), 1);
-        // The next one only waits since it was first seen to be there.
-        sending.upload().is_whole();
-        assert_eq!(uploads_waiting(LONG), 1);
-        tokio::time::advance(LONG / 2).await;
-        assert_eq!(uploads_waiting(LONG), 1);
-        assert_eq!(uploads_waiting(LONG / 2), 2);
-        drop(sending);
-        assert_eq!(uploads_waiting(LONG / 2), 1);
+        let number = |sent: &Sent| InFlight::number(sent.upload());
+        let all = |known: usize| {
+            let uploads = uploads_in_flight(|number| number == known);
+            BTreeMap::from_iter(uploads)
+        };
+        let (waits, sends, sticks) = (number(&waiting), number(&sending), number(&stuck));
+        assert_eq!(
+            all(0),
+            [(waits, true), (sends, false), (sticks, false)].into()
+        );
+        assert!(all(sends)[&sends]);
+        drop(waiting);
+        assert_eq!(all(0), [(sends, false), (sticks, false)].into());
     }
 
     #[tokio::test(start_paused = true)]

@@ -6,22 +6,70 @@
 //! limit is for those that send. An upload that the service has confirmed all of does not
 //! count, for up to as many as the limit.
 //!
-//! Another upload needs another connection then. So this only pays if the answer takes longer
-//! than that does to come up to speed ([`OPENS`], [`LEAST`]). Where the service answers sooner, or is far
-//! away, nothing changes. Over a slow path, hardly any of the uploads wait, as sending takes
-//! longest. While the service refuses requests, all of them count, as then it is the service
-//! that takes no more.
+//! Another upload needs another connection then. That only pays if most uploads have to wait
+//! for longer than one takes to come up to speed ([`OPENS`], [`LEAST`]). Where the service
+//! answers most of them sooner, or sending takes longest, as over a slow path, all of them
+//! count. So they do while the service refuses requests, as then it is the service that takes
+//! no more.
 use super::{Budget, State};
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{task::AbortHandle, time::Instant};
 
-/// The round trips until a new connection has come up to speed, and the least time that it has
-/// to save. An upload that gets its answer sooner leaves one that is up to speed already to the
-/// next. Right beside AWS, which takes 30 ms to answer, more connections only lost packets.
-pub(super) const OPENS: u32 = 8;
-pub(super) const LEAST: Duration = Duration::from_millis(60);
+/// The round trips until a new connection has come up to speed, and the least that a wait has to
+/// take. Google and AWS answer most uploads of a megabyte within 50 ms, and were slower with
+/// more of them. Cloudflare takes 170 ms.
+const OPENS: u32 = 8;
+const LEAST: Duration = Duration::from_millis(80);
 /// A file of a megabyte takes a few times as long to send over a fast path.
 const LOOK: Duration = Duration::from_millis(3);
+
+/// How long the uploads of a batch wait for their answers.
+pub(super) struct Answers {
+    long: Duration,
+    /// Those in flight, and since when the service has all of them.
+    uploads: HashMap<usize, Option<Instant>>,
+    /// How many had their answers sooner than after a `long` wait, and how many did not.
+    soon: usize,
+    late: usize,
+}
+impl Answers {
+    /// For a service that is a `round` trip away.
+    pub fn new(round: Duration) -> Self {
+        Self {
+            long: LEAST.max(OPENS * round),
+            uploads: HashMap::new(),
+            soon: 0,
+            late: 0,
+        }
+    }
+    /// Whether this upload was there already at the last look.
+    pub fn waits(&self, upload: usize) -> bool {
+        matches!(self.uploads.get(&upload), Some(Some(_)))
+    }
+    /// How many of the `uploads` in flight are to make room, given whether the service has all
+    /// of each.
+    pub fn look(&mut self, uploads: Vec<(usize, bool)>) -> usize {
+        let (now, before) = (Instant::now(), std::mem::take(&mut self.uploads));
+        let is_late = |there: &Option<Instant>| there.is_some_and(|at| now - at >= self.long);
+        let mut answered = before.clone();
+        self.uploads = uploads
+            .into_iter()
+            .map(|(upload, there)| {
+                answered.remove(&upload);
+                let since = before.get(&upload).copied().flatten();
+                (upload, since.or(there.then_some(now)))
+            })
+            .collect();
+        let late = answered.values().filter(|there| is_late(there)).count();
+        self.soon += answered.len() - late;
+        self.late += late;
+        let waiting = self.uploads.values().filter(|there| is_late(there)).count();
+        match self.late + waiting > self.soon {
+            true => self.uploads.values().flatten().count(),
+            false => 0,
+        }
+    }
+}
 
 /// The uploads of a batch that wait, for as long as it goes on.
 pub(super) struct Waits {
