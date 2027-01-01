@@ -110,6 +110,8 @@ struct Service {
     breaks: usize,
     /// Or not.
     fails: bool,
+    /// What an earlier listing has noted.
+    starts: Starts,
     calls: RefCell<Vec<(bool, Option<String>)>>,
     active: Cell<usize>,
     peak: Cell<usize>,
@@ -138,10 +140,21 @@ impl Service {
             begins: false,
             breaks: usize::MAX,
             fails: false,
+            starts: Starts::default(),
             calls: RefCell::default(),
             active: Cell::new(0),
             peak: Cell::new(0),
         }
+    }
+    /// Note where an earlier listing found its keys, in this many parts.
+    fn note(&mut self, prefix: &str, parts: usize) {
+        let keys = self.keys.borrow();
+        let keys: Vec<&String> = keys.iter().filter(|key| key.starts_with(prefix)).collect();
+        let start = |part: usize| keys[part * keys.len() / parts - 1].clone();
+        self.starts = Starts {
+            after: (1..parts).map(start).collect(),
+            each: keys.len().div_ceil(parts),
+        };
     }
     fn change(&self) {
         let (removed, added) = &mut *self.changes.borrow_mut();
@@ -162,6 +175,7 @@ impl Service {
         delimiter: bool,
         token: Option<&str>,
         after: Option<&str>,
+        most: usize,
     ) -> Page {
         let keys = self.keys.borrow();
         let past = |string: &str| {
@@ -180,6 +194,7 @@ impl Service {
                 delimiter,
                 at.checked_sub(1).map(|at| &*keys[at]),
                 None,
+                most,
             );
         }
         let mut at = match (token, after, self.mistake) {
@@ -201,6 +216,7 @@ impl Service {
             true => 1 + self.random.borrow_mut().below(40),
             false => PAGE,
         };
+        let full = full.min(most);
         let bytes = after.filter(|_| self.mistake == Some(Mistake::Bytes));
         if bytes.is_some() {
             at = 0;
@@ -243,7 +259,7 @@ impl Service {
         delimiter: bool,
         token: Option<&str>,
         after: Option<&str>,
-        begun: Option<UnboundedSender<Begun>>,
+        (most, begun): (usize, Option<UnboundedSender<Begun>>),
     ) -> Result<(Page, usize)> {
         self.calls
             .borrow_mut()
@@ -273,7 +289,7 @@ impl Service {
             return Err(anyhow::Error::msg("AccessDenied").context(failure));
         }
         self.change();
-        let mut page = self.answer(prefix, delimiter, token, after);
+        let mut page = self.answer(prefix, delimiter, token, after, most);
         let Some(begun) = begun.filter(|_| self.begins) else {
             tokio::time::sleep(time * 3 / 4).await;
             return Ok((page, 0));
@@ -302,7 +318,7 @@ impl Service {
             }
             tokio::time::sleep(time).await;
             self.change();
-            page = self.answer(prefix, delimiter, token, after);
+            page = self.answer(prefix, delimiter, token, after, most);
             told = 0;
         }
         tokio::time::sleep(time / 4).await;
@@ -311,6 +327,9 @@ impl Service {
 }
 
 impl Store for Service {
+    fn starts(&self) -> Starts {
+        self.starts.clone()
+    }
     async fn page(
         &self,
         prefix: &str,
@@ -318,7 +337,8 @@ impl Store for Service {
         token: Option<&str>,
         after: Option<&str>,
     ) -> Result<Page> {
-        let page = self.ask(prefix, delimiter, token, after, None).await?;
+        let page = self.ask(prefix, delimiter, token, after, (PAGE, None));
+        let page = page.await?;
         Ok(page.0)
     }
     async fn keys(
@@ -326,10 +346,11 @@ impl Store for Service {
         prefix: &str,
         token: Option<&str>,
         after: Option<&str>,
+        most: usize,
         begun: UnboundedSender<Begun>,
     ) -> Result<Keys> {
-        let page = self.ask(prefix, false, token, after, Some(begun)).await?;
-        let (page, told) = page;
+        let page = self.ask(prefix, false, token, after, (most, Some(begun)));
+        let (page, told) = page.await?;
         Ok(Keys {
             told,
             ..page.into()
@@ -461,6 +482,9 @@ async fn lists_every_key_once_or_fails_in_any_order() {
                 service.order = [Order::Composed, Order::Bytes][seed as usize % 2];
                 service.uneven = true;
                 service.random = RefCell::new(Random(seed));
+                if seed >= 6 {
+                    service.note("p/", 50);
+                }
                 match list(&service, "p/", 8).await {
                     Ok(listed) => {
                         exact(&service, "p/", listed, &format!("{kind}, {order}"));
@@ -492,13 +516,14 @@ async fn a_service_that_starts_at_the_wrong_key_is_found_out() {
     ];
     for mistake in mistakes {
         for kind in KINDS {
-            for begins in [false, true] {
+            for (begins, parts) in [(false, 1), (true, 1), (true, 24), (false, 80)] {
                 // The marker of the directory comes first.
                 let keys = names(kind, 20_000).into_iter().chain(["p/".to_owned()]);
                 let mut service = Service::new(keys.skip(usize::from(begins)), bytes);
+                service.note("p/", parts);
                 service.mistake = Some(mistake);
                 (service.uneven, service.begins) = (true, begins);
-                let case = format!("{kind}, {mistake:?}, {begins}");
+                let case = format!("{kind}, {mistake:?}, {begins}, {parts}");
                 match list(&service, "p/", 16).await {
                     // A range goes on until the next one's first key. So it makes up for
                     // one that starts late, or not at all. One that starts with the
@@ -628,6 +653,7 @@ async fn keys_that_stay_are_listed_once_whatever_comes_together() {
             }
         }
         let other: HashSet<String> = go.iter().chain(&come).cloned().collect();
+        let noted = [stay.clone(), go.clone(), come.clone()].concat();
         if changing < 3 {
             go.sort_by_cached_key(|_| random.next());
         }
@@ -649,6 +675,17 @@ async fn keys_that_stay_are_listed_once_whatever_comes_together() {
         service.short = random.below(4) == 0;
         service.random = RefCell::new(Random(seed));
         let prefix = ["p/", "", "p/1"][random.below(8).saturating_sub(5)];
+        if random.below(2) == 0 {
+            // Some of these are there, and some are not.
+            let parts = 1 + random.below(60);
+            let mut after: Vec<_> = (0..parts.min(noted.len()))
+                .map(|_| noted[random.below(noted.len())].clone())
+                .chain(["p/", "p/~", "p/1", "a", "p/1é"].map(str::to_owned))
+                .collect();
+            after.sort_by_cached_key(|key| order(key));
+            let each = [10, count / parts, 2000][random.below(3)];
+            service.starts = Starts { after, each };
+        }
         let listed = list(&service, prefix, 2 + random.below(31)).await;
         let mut listed = match listed {
             Ok(listed) => listed,
@@ -666,6 +703,55 @@ async fn keys_that_stay_are_listed_once_whatever_comes_together() {
         listed.retain(|key| !other.contains(key));
         stay.retain(|key| key.starts_with(prefix));
         assert!(listed == stay, "{seed}: {} of {}", listed.len(), stay.len());
+    }
+}
+
+/// Once it is known where the keys are, a round of requests is enough, each no larger than
+/// it needs to be.
+#[tokio::test(start_paused = true)]
+async fn a_listing_that_was_noted_takes_one_round() {
+    for kind in KINDS {
+        for (count, parts) in [(2000, 8), (6000, 24), (20_000, 32)] {
+            for order in [Order::Documented, Order::Bytes] {
+                for (begins, uneven) in [(false, false), (true, false), (true, true)] {
+                    let mut service = Service::new(names(kind, count), bytes);
+                    service.note("p/", parts);
+                    (service.order, service.begins, service.uneven) = (order, begins, uneven);
+                    let start = tokio::time::Instant::now();
+                    let listed = list(&service, "p/", 32).await.unwrap();
+                    exact(&service, "p/", listed, kind);
+                    let (calls, took) = (service.calls.borrow().len(), start.elapsed());
+                    assert_eq!(calls, parts, "{kind} {count} {begins} {uneven}");
+                    let most = if uneven { 300 } else { 130 };
+                    assert!(took.as_millis() <= most, "{kind} {count}: {took:?}");
+                }
+            }
+        }
+    }
+}
+
+/// A tenth of the keys has gone, a tenth is new, and some parts have many new ones.
+#[tokio::test(start_paused = true)]
+async fn a_listing_that_was_noted_long_ago_is_whole() {
+    for kind in KINDS {
+        for count in [2000, 20_000, 100_000] {
+            let all = names(kind, count);
+            let mut service = Service::new(all.iter().cloned(), bytes);
+            service.note("p/", (count / 250).min(64));
+            let keys = all.iter().enumerate().filter(|(at, _)| at % 10 > 0);
+            let mut keys: Vec<String> = keys.map(|(_, key)| key.clone()).collect();
+            let more = keys.iter().step_by(9).map(|key| format!("{key}-new"));
+            let many = (0..2500).map(|i| format!("{}-{i}", all[count / 2]));
+            keys.extend(more.chain(many).collect::<Vec<_>>());
+            let mut now = Service::new(keys, bytes);
+            (now.starts, now.begins, now.uneven) = (service.starts, true, true);
+            now.order = Order::Bytes;
+            let start = tokio::time::Instant::now();
+            let listed = list(&now, "p/", 32).await.unwrap();
+            exact(&now, "p/", listed, kind);
+            let (calls, rounds) = (now.calls.borrow().len(), start.elapsed().as_millis() / 100);
+            eprintln!("{kind} {count}: {calls} requests, {rounds} rounds");
+        }
     }
 }
 

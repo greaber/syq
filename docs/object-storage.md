@@ -411,7 +411,9 @@ with one HEAD request for the bucket itself.
   if only an object's metadata changes there, listings don't show it.
 
   To save time over long distances, a repeated copy of a directory with 500
-  objects or more asks for its directories' listings at the same time. It
+  objects or more asks for its directories' listings at the same time. From AWS,
+  Backblaze B2, Cloudflare R2, Google Cloud Storage and Tigris, it also asks for
+  several parts of a large directory at the same time. It
   sends up to one LIST request for each 250 objects, or two where the
   directories' names have little in common, instead of one for each 1,000.
   The first repeat of a download on another machine can send up to 30 more, and
@@ -436,7 +438,7 @@ with one HEAD request for the bucket itself.
   longer read while it stays the same. Once it changes, a download reports it.
   An upload replaces it if your file changed. What syq remembers is in
   `~/.cache/syq/s3-seen/`, which holds 112 bytes per object and the names of
-  some directories, and which you can delete.
+  some directories and objects, and which you can delete.
 - **Updates:** `--if-exists=keep`, `error` and `error-if-different`, `--as-new`,
   and `--into-new` also keep an object that another program creates during the
   copy, but don't protect a whole prefix. Syq asks your storage service to write

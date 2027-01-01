@@ -2043,6 +2043,7 @@ pub(super) async fn list_limited(
         root: &'a str,
         discovery_denied: AtomicBool,
         order: Option<engine::Order>,
+        starts: engine::Starts,
         /// Whether its listings have kept to that, and whether there are ranges.
         ordered: AtomicBool,
         ranges: AtomicBool,
@@ -2111,6 +2112,9 @@ pub(super) async fn list_limited(
         fn order(&self) -> Option<engine::Order> {
             self.order.filter(|_| self.ordered.load(Relaxed))
         }
+        fn starts(&self) -> engine::Starts {
+            self.starts.clone()
+        }
         async fn page(
             &self,
             prefix: &str,
@@ -2127,11 +2131,13 @@ pub(super) async fn list_limited(
             prefix: &str,
             token: Option<&str>,
             start_after: Option<&str>,
+            most: usize,
             begun: UnboundedSender<engine::Begun>,
         ) -> Result<engine::Keys> {
             // Copies can begin with these, so the markers have to come first.
             if !self.order.is_some_and(engine::Order::is_settled) {
-                let page = self.inner.page(prefix, false, token, start_after);
+                let inner = &self.inner;
+                let page = inner.request(prefix, false, token, start_after, most as i32);
                 let page = self.ask(prefix, false, token, start_after, page).await?;
                 return Ok(page.into());
             }
@@ -2146,10 +2152,13 @@ pub(super) async fn list_limited(
             let alone = alone && !self.began.load(Relaxed);
             let keys = async {
                 if !alone {
-                    return self.inner.keys(prefix, token, start_after, begun).await;
+                    return self
+                        .inner
+                        .keys(prefix, token, start_after, most, begun)
+                        .await;
                 }
                 let (tell, mut told) = unbounded_channel();
-                let keys = self.inner.keys(prefix, token, start_after, tell);
+                let keys = self.inner.keys(prefix, token, start_after, most, tell);
                 tokio::pin!(keys);
                 let first = tokio::select! {
                     biased;
@@ -2272,11 +2281,12 @@ pub(super) async fn list_limited(
     // A listing of a directory bucket can reach what is in a directory before its
     // marker.
     let each = each.filter(|_| !inner.slash_only());
-    let store = Checked {
+    let mut store = Checked {
         inner,
         root: prefix,
         discovery_denied: AtomicBool::new(false),
         order: listing::order(endpoint, bucket).filter(|_| !without_ranges),
+        starts: engine::Starts::default(),
         ordered: AtomicBool::new(true),
         ranges: AtomicBool::new(false),
         first: std::sync::Mutex::new(first),
@@ -2318,11 +2328,21 @@ pub(super) async fn list_limited(
     } else {
         concurrency
     };
-    let mut plan = places
-        .and_then(|seen| seen.expected(prefix))
+    let expected = places.and_then(|seen| seen.expected(prefix));
+    let in_ranges = store.order.is_some() && concurrency > 1;
+    if in_ranges && given.each.is_none() {
+        // Otherwise, a file could be copied before the marker of its directory is known.
+        let starts = expected.as_ref().map(|expected| expected.starts(width));
+        store.starts = starts.unwrap_or_default();
+    }
+    let mut plan = expected
+        .filter(|_| store.starts.after.is_empty())
         .and_then(|expected| expected.plan(&store, width));
-    let mut ahead =
-        again && places.is_some() && plan.is_none() && engine::split::goes_ahead(&store, width);
+    let mut ahead = again
+        && places.is_some()
+        && plan.is_none()
+        && store.starts.after.is_empty()
+        && engine::split::goes_ahead(&store, width);
     let mut fallback = false;
     let forget = || {
         if let Some(seen) = seen {
@@ -2440,7 +2460,8 @@ pub(super) async fn list_limited(
                 objects.sort();
                 if let Some(seen) = places {
                     // These name no directory where many objects are beside them.
-                    let places = (!given.forgotten && given.direct <= engine::split::PAGE)
+                    let many = given.direct > engine::split::PAGE && store.order().is_none();
+                    let places = (!given.forgotten && !many)
                         .then(|| objects.places(given.all(), &store, prefix))
                         .flatten();
                     // Where a policy refuses such requests, they are no use.

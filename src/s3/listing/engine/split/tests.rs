@@ -1197,6 +1197,7 @@ fn place(keys: &[String], root: &str) -> Expected {
         levels: vec![root.to_owned()],
         children: Vec::new(),
         keys: 0,
+        starts: Starts::default(),
     });
     expected.keys = expected.keys.max(PAGE);
     expected
@@ -1452,6 +1453,47 @@ async fn an_expected_listing_is_not_for_every_service() {
     let mut many = place(&keys, "");
     many.keys = keys.len();
     assert!(many.plan(&store, 32).is_none());
+}
+
+/// Where ranges start depends on how many requests there can be at once. Each has enough
+/// keys to be worth a request, and no more than a page shows.
+#[test]
+fn a_listing_shows_where_to_start_ranges_next_time() {
+    struct Ranged;
+    impl Store for Ranged {
+        fn order(&self) -> Option<crate::s3::listing::engine::Order> {
+            Some(crate::s3::listing::engine::Order::Bytes)
+        }
+        async fn page(&self, _: &str, _: bool, _: Option<&str>, _: Option<&str>) -> Result<Page> {
+            unreachable!("nothing is listed")
+        }
+    }
+    let note = |count: usize| {
+        let keys: Vec<_> = (0..count).map(|i| format!("p/{i:07}")).collect();
+        Expected::new(&Ranged, "p/", count, |at| &keys[at])
+    };
+    assert_eq!(note(EXPECTED_LEAST - 1), None);
+    for (count, requests, parts) in [
+        (600, 32, 3),
+        (2000, 32, 8),
+        (6000, 32, 24),
+        (20_000, 32, 32),
+        (20_000, 16, 24),
+        (100_000, 32, 128),
+        (1_000_000, 32, 256),
+    ] {
+        let note = note(count).unwrap();
+        let starts = note.starts(requests);
+        let all = starts.after.len() + 1;
+        assert_eq!(all, parts, "{count} {requests}");
+        assert!(starts.each * all >= count, "{count} {requests}");
+        assert!(starts.after.is_sorted());
+        let same: Expected = serde_json::from_slice(&serde_json::to_vec(&note).unwrap()).unwrap();
+        assert!(same == note && same.agrees(&note));
+    }
+    // Another prefix has its own.
+    let moved = note(2000).unwrap().moved("q/r/").starts(32);
+    assert!(moved.after.iter().all(|key| key.starts_with("q/r/0")));
 }
 
 #[test]
