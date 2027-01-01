@@ -473,10 +473,15 @@ fn a_download_waits_for_a_listing_in_another_order() {
     assert!(last < first, "{log:?}");
 }
 
-/// A service refuses listings that start after a key. Then the listing starts
-/// over, and nothing is copied or counted twice.
+/// A service lists in another order what comes after a key, or refuses that. Then the
+/// listing starts over, or goes on without. Nothing is copied or counted twice.
 #[test]
 fn a_listing_that_starts_over_copies_nothing_twice() {
+    for backwards in [true, false] {
+        starts_over(backwards);
+    }
+}
+fn starts_over(backwards: bool) {
     let directories = (0..40).flat_map(|d| (0..80).map(move |f| format!("d/e{d:02}/{f:02}")));
     let keys: Vec<_> = ["d/a".into(), "d/b".into()]
         .into_iter()
@@ -484,22 +489,59 @@ fn a_listing_that_starts_over_copies_nothing_twice() {
         .collect();
     let keys: Vec<_> = keys.iter().map(String::as_str).collect();
     let store = listed(&keys, 0);
-    store.state.from_start_only.store(true, Ordering::Relaxed);
+    let state = &store.state;
+    state.backwards.store(backwards, Ordering::Relaxed);
+    state.from_start_only.store(!backwards, Ordering::Relaxed);
     let some = "--where=src.name = 'a' or src.path glob '**/e0?/79'";
     let counts = store.cp(&["--from", "s3://bucket", "d", some, "--as", "out"]);
-    // Its four pages, and at least the first once more.
-    let lists = store
-        .log()
-        .iter()
-        .filter(|entry| *entry == "LIST d/*")
-        .count();
-    assert!(lists > 5, "did not start over");
+    let log = store.log();
+    let whole = log.iter().filter(|entry| *entry == "LIST d/*").count();
+    let starts = store.state.starts.load(Ordering::Relaxed);
+    assert!(whole > 1, "{log:?}");
+    assert_eq!(starts > 1, backwards, "{starts} listings");
     let copied: Vec<_> = (0..10).map(|d| format!("d/e{d:02}/79")).collect();
     let copied: Vec<_> = copied.iter().map(String::as_str).chain(["d/a"]).collect();
     assert_eq!(asked(&counts, "GET"), copied.len());
     store.holds("out", &copied);
     let said = store.said.lock().unwrap().clone();
     assert!(said.contains("3,191"), "{said}");
+}
+
+/// What a listing leaves out is deleted by a copy that prunes. So it is in ranges only
+/// where those are known to join.
+#[test]
+fn a_copy_that_prunes_relies_on_ranges_only_of_known_services() {
+    let keys: Vec<_> = (0..3000).map(|f| format!("d/{f:04}")).collect();
+    let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+    let store = listed(&keys, 0);
+    store.state.slow.store(20, Ordering::Relaxed);
+    let some = "--where=src.path glob '**/0000'";
+    for (service, prunes, ranges) in [
+        ("s3.example.com", false, true),
+        ("s3.example.com", true, false),
+        ("storage.googleapis.com", true, true),
+        ("account.r2.cloudflarestorage.com", true, true),
+        ("bucket.r2.cloudflarestorage.com.example.com", true, false),
+    ] {
+        store.state.after_key.store(0, Ordering::Relaxed);
+        let args = [
+            "--dry-run",
+            "--from",
+            "s3://bucket",
+            "d",
+            some,
+            "--as",
+            "out",
+        ];
+        let args = [&args[..], if prunes { &["--prune"] } else { &[] }].concat();
+        let mut command = store.command(&args);
+        let known = format!("{}={service}", store.address);
+        command.env("SYQ_TEST_S3_KNOWN_AS", known);
+        let output = command.capture_output().unwrap();
+        assert!(output.status.success(), "{}", output_text(&output));
+        let asked = store.state.after_key.load(Ordering::Relaxed);
+        assert_eq!(asked > 0, ranges, "{service} {prunes}: {asked}");
+    }
 }
 
 /// So does a listing in ranges, those included that began before the first object
@@ -596,7 +638,7 @@ fn a_download_begins_within_the_first_page_and_keeps_to_a_request_limit() {
     let keys: Vec<_> = (0..1500).map(|f| format!("d/{f:04}")).collect();
     let store = listed(&keys.iter().map(String::as_str).collect::<Vec<_>>(), 0);
     store.state.slow.store(5, Ordering::Relaxed);
-    store.state.halves.store(300, Ordering::Relaxed);
+    store.state.halves.store(16, Ordering::Relaxed);
     let some = "--where=src.path glob '**/00*'";
     let limit = "--resource-limits=s3-requests=4";
     let counts = store.cp(&["--from", "s3://bucket", "d", some, limit, "--as", "out"]);

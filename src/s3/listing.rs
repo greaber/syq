@@ -56,6 +56,43 @@ pub(super) fn lists_in_byte_order(endpoint: Option<&str>, bucket: &str) -> bool 
         || general_purpose_bucket(bucket) && endpoint.is_some_and(test_divides_at)
 }
 
+/// What is known of the listings of a bucket, from documentation or from tests of
+/// the service with many kinds of names. Any other service has to show that its
+/// listings are in an order that makes sense, which cannot show all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Known {
+    Nothing,
+    /// One that starts after a string returns the rest of the whole listing.
+    Joins,
+    /// That, and keys come in byte order, so a directory's marker comes before
+    /// anything in it.
+    ByteOrder,
+}
+
+/// What is known of the listings of `bucket` at `endpoint`.
+pub(super) fn known(endpoint: Option<&str>, bucket: &str) -> Known {
+    if aws_bucket(endpoint, bucket) {
+        return Known::ByteOrder;
+    }
+    let host = endpoint.and_then(super::endpoint_host).unwrap_or_default();
+    let of = |name: &str| {
+        host.strip_suffix(name)
+            .is_some_and(|sub| sub.is_empty() || sub.ends_with('.'))
+    };
+    if of("googleapis.com") || of("tigris.dev") || of("t3.storage.dev") || of("backblazeb2.com") {
+        return Known::ByteOrder;
+    }
+    if of("r2.cloudflarestorage.com") {
+        return Known::Joins;
+    }
+    // Unless a test says what service it stands for.
+    let test = cfg!(debug_assertions) && ["127.0.0.1", "localhost", "[::1]"].contains(&&*host);
+    match test {
+        true => Known::ByteOrder,
+        false => Known::Nothing,
+    }
+}
+
 /// Whether `bucket` is a general purpose bucket of AWS. `None` is the AWS endpoint
 /// the SDK chooses.
 pub(super) fn aws_bucket(endpoint: Option<&str>, bucket: &str) -> bool {

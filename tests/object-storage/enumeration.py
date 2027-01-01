@@ -59,10 +59,11 @@ def check_parts():
     """A prefix wide enough that its listing is handed to several listings.
 
     Objects sit beside the directories, start with their names, and need URL
-    encoding, and the last directory is ignored. Only endpoints that document
-    key order divide a listing into parts; a test hook of debug builds lets
-    this server divide too. Without it, the listing is split by directory,
-    and another test hook says so.
+    encoding, and the last directory is ignored. A listing of everything is in
+    ranges. With an ignored directory, it is not. Then only endpoints that
+    document key order divide it into parts; a test hook of debug builds lets
+    this server divide too. Without it, the listing is split by directory.
+    Another test hook says which it was.
     """
     prefix = c.PREFIX + '/wide'
     # Over 64 directories, so that parts cover several directories each.
@@ -88,8 +89,8 @@ def check_parts():
                                  '--s3-region', c.REGION, *c.header_args()],
                                 capture_output=True, text=True, timeout=120, env=run_env)
         assert listed.returncode == 0, listed.stderr
-        assert ('listing divided into parts' in listed.stderr) == divide, listed.stderr
-        assert ('listing split by directory' in listed.stderr) != divide, listed.stderr
+        assert 'listing in ranges' in listed.stderr, listed.stderr
+        assert 'parts' not in listed.stderr and 'split' not in listed.stderr, listed.stderr
         records = [json.loads(line) for line in listed.stdout.splitlines()]
         files = [record['path'] for record in records if record['kind'] == 'file']
         directories = [record['path'] for record in records if record['kind'] == 'dir']
@@ -106,7 +107,7 @@ def check_parts():
             run_env = env | {'SYQ_TEST_S3_DIVIDE_LISTINGS': '1'} if divide else env
             copied = c.run(['--from', remote, '--srcs-in', prefix, '--into', destination,
                             '--ignore', 'zz ignored/'], env=run_env, capture=True)
-            assert said in copied.stderr, copied.stderr
+            assert said in copied.stderr and 'ranges' not in copied.stderr, copied.stderr
             actual = {str(path.relative_to(destination))
                       for path in destination.rglob('*') if path.is_file()}
             assert actual == expected

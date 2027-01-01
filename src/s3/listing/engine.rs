@@ -128,6 +128,13 @@ pub(in crate::s3) trait Store {
         false
     }
 
+    /// Whether a listing that starts after a string returns the rest of the whole
+    /// listing. If not, or if it is not certain enough for the purpose, a prefix is
+    /// listed by directory.
+    fn joins(&self) -> bool {
+        true
+    }
+
     fn page(
         &self,
         prefix: &str,
@@ -814,14 +821,15 @@ pub(in crate::s3) async fn enumerate_prefix(
         (1..=256).contains(&concurrency),
         "concurrency must be between 1 and 256"
     );
-    if concurrency > 1 && prune.is_none() && !store.slash_only() {
+    if concurrency > 1 && prune.is_none() && !store.slash_only() && store.joins() {
         ranges::enumerate(store, prefix, concurrency, &mut emit).await?;
         return Ok(Vec::new());
     }
     by_directory(store, prefix, concurrency, prune, &mut emit).await
 }
 
-/// [`enumerate_prefix`] for directory buckets and with directories to skip.
+/// [`enumerate_prefix`] for directory buckets, with directories to skip, and where
+/// ranges would not join.
 ///
 /// A listing in parts fails with [`Unordered`] when keys arrive out of order
 /// after part of it was handed to others; with a concurrency of one, or a

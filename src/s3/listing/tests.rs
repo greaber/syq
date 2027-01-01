@@ -10,6 +10,8 @@ struct Memory {
     calls: RefCell<Vec<(String, bool)>>,
     active: Cell<usize>,
     peak: Cell<usize>,
+    /// Whether a listing can be in ranges.
+    ranges: bool,
 }
 impl Memory {
     fn new(keys: impl IntoIterator<Item = String>) -> Self {
@@ -18,6 +20,7 @@ impl Memory {
             calls: RefCell::default(),
             active: Cell::new(0),
             peak: Cell::new(0),
+            ranges: false,
         }
     }
 }
@@ -29,6 +32,7 @@ impl Store for Memory {
         token: Option<&str>,
         start_after: Option<&str>,
     ) -> Result<Page> {
+        assert!(start_after.is_none() || self.ranges);
         self.calls.borrow_mut().push((prefix.into(), delimiter));
         self.active.set(self.active.get() + 1);
         self.peak.set(self.peak.get().max(self.active.get()));
@@ -281,7 +285,8 @@ async fn literal_prefix_enumeration_preserves_metacharacters_and_overlap() {
         "literal-other/file".into(),
         "literal*?**[x]-other/file".into(),
     ]);
-    let store = Memory::new(keys);
+    let mut store = Memory::new(keys);
+    store.ranges = true;
     let expected: Vec<_> = store
         .keys
         .iter()
@@ -736,12 +741,13 @@ impl Store for R2Order {
 #[tokio::test]
 async fn listings_from_a_store_not_in_byte_order_miss_no_key() {
     // Two pages end at `c03/k199`; R2 returns `c03/k19` first on the third.
-    let store = R2Order(Memory::new(
+    let mut store = R2Order(Memory::new(
         ["c00", "c01", "c02", "c03"]
             .into_iter()
             .flat_map(|d| (0..600).map(move |i| format!("trap/{d}/k{i:03}")))
             .chain(["trap/c03/k19".into()]),
     ));
+    store.0.ranges = true;
     let expected: Vec<_> = store.0.keys.iter().cloned().collect();
     for concurrency in [1, 32] {
         let mut keys = Vec::new();

@@ -9189,9 +9189,9 @@ fn parallel_listing_failure_stops_copy_and_removal_before_mutation() {
     }
 }
 
-/// Lists `tree/` in order, but every other listing of keys in reverse: once
-/// a divided listing has handed keys over, it must list the prefix again one
-/// request at a time. `starts` counts the listings of `tree/` begun. With
+/// Lists `tree/` in order, but other prefixes and what comes after a key in
+/// reverse: once a divided listing has handed keys over, it must list the prefix
+/// again one request at a time. `starts` counts the listings of `tree/` begun. With
 /// `parts-prefix-policy`, a policy refuses every prefix but `tree/` instead.
 fn serve_unordered_parts(
     socket: &mut TcpStream,
@@ -9228,10 +9228,6 @@ fn serve_unordered_parts(
         );
         return;
     }
-    // A token counts the items of the listing before the page.
-    let start: usize = query
-        .get("continuation-token")
-        .map_or(0, |token| token.parse().unwrap());
     let mut items: Vec<String> = (0..40)
         .flat_map(|d| (0..300).map(move |i| format!("tree/d{d:02}/{i:04}")))
         .filter(|key| key.starts_with(prefix))
@@ -9241,13 +9237,19 @@ fn serve_unordered_parts(
         })
         .collect();
     items.dedup();
+    // A token counts the items of the listing before the page.
+    let start: usize = match (query.get("continuation-token"), query.get("start-after")) {
+        (Some(token), _) => token.parse().unwrap(),
+        (_, Some(after)) => items.partition_point(|item| **item <= **after),
+        _ => 0,
+    };
     let next = (items.len() > start + 1000).then_some(start + 1000);
     let mut page: Vec<_> = items.iter().skip(start).take(1000).collect();
-    // It does not know `start-after`, as the answers show that this asks for.
-    if prefix == "tree/" && !delimiter && start == 0 && !query.contains_key("start-after") {
+    let part = prefix != "tree/" || query.contains_key("start-after");
+    if !part && !delimiter && start == 0 {
         starts.fetch_add(1, Ordering::Relaxed);
     }
-    if prefix != "tree/" && !delimiter {
+    if part && !delimiter && fault == "parts-unordered" {
         page.reverse();
     }
     let body = page
@@ -9275,7 +9277,7 @@ fn serve_unordered_parts(
 fn find_lists_a_prefix_only_its_own_listing_may_list() {
     let temp = crate::test_support::tempdir().unwrap();
     let server = Server::start("parts-prefix-policy");
-    let find = |divide: bool, tuning: Option<&str>| {
+    let find = |divide: bool, more: &[&str]| {
         let process = server.command_for(temp.path(), "cp");
         let mut command = Command::new(process.get_program());
         for (name, value) in process.get_envs() {
@@ -9302,19 +9304,19 @@ fn find_lists_a_prefix_only_its_own_listing_may_list() {
             "--s3-endpoint",
             &server.address,
         ]);
-        if let Some(tuning) = tuning {
-            command.args(["--performance-tuning", tuning]);
-        }
-        command.capture_output().unwrap()
+        command.args(more).capture_output().unwrap()
     };
     // 12,000 keys in 40 directories.
     let complete = 12_000 + 40;
-    // Divided into parts, or listed by directory where the store's order is
+    // Ranges only need the prefix itself. But with directories to ignore, divided
+    // into parts, or listed by directory where the store's order is
     // unknown, a narrower listing is refused. With nothing printed, the
     // listing starts over one page at a time; otherwise the error says what
     // to do.
     for divide in [true, false] {
-        let output = find(divide, None);
+        let output = find(divide, &[]);
+        assert!(output.status.success(), "{}", output_text(&output));
+        let output = find(divide, &["--ignore", "none/"]);
         if output.status.success() {
             assert_eq!(
                 String::from_utf8_lossy(&output.stdout).lines().count(),
@@ -9327,7 +9329,8 @@ fn find_lists_a_prefix_only_its_own_listing_may_list() {
                 output_text(&output)
             );
         }
-        let output = find(divide, Some("s3-requests=1"));
+        let whole = ["--ignore", "none/", "--performance-tuning", "s3-requests=1"];
+        let output = find(divide, &whole);
         assert!(output.status.success(), "{}", output_text(&output));
         assert_eq!(
             String::from_utf8_lossy(&output.stdout).lines().count(),
@@ -9371,10 +9374,9 @@ fn a_divided_listing_out_of_order_is_listed_again_whole() {
             "{command}: {}",
             output_text(&output)
         );
-        // In ranges first, then again whole, unless the first range got everything
-        // before the others had answered.
+        // In ranges, in parts, and then whole.
         let listings = server.probes.load(Ordering::Relaxed);
-        assert!((1..=2).contains(&listings), "{command}: {listings}");
+        assert_eq!(listings, 3, "{command}");
         let (key, kind) = if command == "cp" {
             ("src", "trace")
         } else {

@@ -46,11 +46,17 @@ struct State {
     /// Milliseconds before an answer to a question, and before the second half of
     /// an object.
     slow: AtomicUsize,
-    /// Milliseconds between the halves of each page that others follow.
+    /// How many objects have to be asked for before the second half of each page that
+    /// others follow.
     halves: AtomicUsize,
     pauses: AtomicUsize,
     /// Refuse a listing that starts after a key.
     from_start_only: AtomicBool,
+    /// List backwards what comes after a key.
+    backwards: AtomicBool,
+    /// Listings of a prefix from the start, and those after a key.
+    starts: AtomicUsize,
+    after_key: AtomicUsize,
     /// Refuse every listing, or those of less than a directory, with this
     /// status.
     unlisted: AtomicBool,
@@ -239,6 +245,11 @@ fn respond(
             return reply_and_stay(socket, 403, &[date], text, method == "HEAD");
         }
     }
+    let token = query.get("continuation-token");
+    if state.backwards.load(Ordering::Relaxed) && token.is_some_and(|token| token.ends_with(':')) {
+        // Others get there first.
+        thread::sleep(Duration::from_millis(200));
+    }
     let mut objects = state.objects.lock().unwrap();
     state.log.lock().unwrap().push(request);
     if let Some((status, code)) = *state.refuses.lock().unwrap() {
@@ -302,10 +313,19 @@ fn respond(
                 let text = b"<Error><Code>InvalidArgument</Code></Error>";
                 return reply_and_stay(socket, 400, &[date], text, false);
             }
+            if after.is_empty() && from == 0 && delimiter.is_empty() {
+                state.starts.fetch_add(1, Ordering::Relaxed);
+            }
+            if query.contains_key("start-after") {
+                state.after_key.fetch_add(1, Ordering::Relaxed);
+            }
             if state.reversed {
                 keys.reverse();
             } else {
                 keys.retain(|key| **key > after);
+                if !after.is_empty() && state.backwards.load(Ordering::Relaxed) {
+                    keys.reverse();
+                }
             }
             let order = state.order.lock().unwrap().clone();
             keys.sort_by_key(|key| {
@@ -362,8 +382,8 @@ fn respond(
             if state.google.load(Ordering::Relaxed) {
                 fields.push(("x-goog-metageneration".into(), "1".into()));
             }
-            let pause = state.halves.load(Ordering::Relaxed);
-            if more && pause > 0 {
+            let reads = state.halves.load(Ordering::Relaxed);
+            if more && reads > 0 {
                 drop(objects);
                 // It is under way until all of it is sent.
                 let active = state.active.fetch_add(1, Ordering::Relaxed) + 1;
@@ -371,9 +391,18 @@ fn respond(
                 fields.push(("Content-Length".into(), text.len().to_string()));
                 let (first, rest) = text.split_at(text.len() / 2);
                 reply_and_stay(socket, 200, &fields, first.as_bytes(), false);
-                thread::sleep(Duration::from_millis(pause as u64));
+                let until = std::time::Instant::now() + Duration::from_secs(10);
+                let asked = || {
+                    let log = state.log.lock().unwrap();
+                    log.iter().filter(|entry| entry.starts_with("GET")).count() >= reads
+                };
+                while !asked() && std::time::Instant::now() < until {
+                    thread::sleep(Duration::from_millis(2));
+                }
                 state.active.fetch_sub(1, Ordering::Relaxed);
-                let _ = socket.write_all(rest.as_bytes());
+                if asked() {
+                    let _ = socket.write_all(rest.as_bytes());
+                }
                 return;
             }
             reply_and_stay(socket, 200, &fields, text.as_bytes(), false);
@@ -485,6 +514,9 @@ impl Store {
             halves: AtomicUsize::new(0),
             pauses: AtomicUsize::new(0),
             from_start_only: AtomicBool::new(false),
+            backwards: AtomicBool::new(false),
+            starts: AtomicUsize::new(0),
+            after_key: AtomicUsize::new(0),
             unlisted: AtomicBool::new(false),
             undivided: AtomicUsize::new(0),
             unreadable: Mutex::default(),

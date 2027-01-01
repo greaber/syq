@@ -175,6 +175,7 @@ async fn find(
     let (start, mut out) = (Instant::now(), Vec::new());
     let result = Finder {
         store: &store,
+        known: listing::Known::ByteOrder,
         matches: RefCell::new(Matches::new(&options, true)),
         found: Cell::new(false),
         policy,
@@ -198,8 +199,9 @@ async fn find(
         assert!(error.is::<LimitReached>(), "{error:#}");
     }
     let found = String::from_utf8(out).unwrap();
-    // Pages of a long listing come in any order.
     let mut found: Vec<_> = found.lines().map(str::to_owned).collect();
+    // Only the pages of a long listing come in any order.
+    assert!(found.is_sorted() || (service.keys > 1000 && fixed != Some(1)));
     found.sort();
     let seen = std::mem::take(&mut *service.seen.lock().unwrap());
     (found, start.elapsed(), seen)

@@ -62,6 +62,12 @@ enum Mistake {
     Early(usize),
     /// Returns nothing for every other string.
     Nothing,
+    /// Returns what is greater in byte order, whatever its own order is.
+    Bytes,
+    /// Goes on from there as if the listing had begun with the first key.
+    Forgets,
+    /// Breaks off.
+    Fails,
 }
 
 struct Service {
@@ -71,8 +77,9 @@ struct Service {
     mistake: Option<Mistake>,
     /// Refuse listings with a delimiter or of another prefix, as a policy can.
     only: Option<&'static str>,
-    /// Answers without keys although more follow.
+    /// Answers without keys although more follow, and with a few.
     blanks: bool,
+    short: bool,
     /// Keys to remove and to add, one of each for every page.
     changes: RefCell<(Vec<String>, Vec<String>)>,
     random: RefCell<Random>,
@@ -82,6 +89,8 @@ struct Service {
     /// pages break off then, and are asked for again.
     begins: bool,
     breaks: usize,
+    /// Or not.
+    fails: bool,
     calls: RefCell<Vec<(bool, Option<String>)>>,
     active: Cell<usize>,
     peak: Cell<usize>,
@@ -98,11 +107,13 @@ impl Service {
             mistake: None,
             only: None,
             blanks: false,
+            short: false,
             changes: RefCell::default(),
             random: RefCell::new(Random(1)),
             uneven: false,
             begins: false,
             breaks: usize::MAX,
+            fails: false,
             calls: RefCell::default(),
             active: Cell::new(0),
             peak: Cell::new(0),
@@ -132,6 +143,19 @@ impl Service {
             keys.partition_point(|key| (self.rank)(key) <= rank)
         };
         // A token holds the last key of its page.
+        let forgets = self.mistake == Some(Mistake::Forgets);
+        let start = token
+            .and_then(|token| token.split_once('|'))
+            .filter(|_| forgets);
+        if let Some((start, last)) = start {
+            let at = past(last) - past(start);
+            return self.answer(
+                prefix,
+                delimiter,
+                at.checked_sub(1).map(|at| &*keys[at]),
+                None,
+            );
+        }
         let mut at = match (token, after, self.mistake) {
             (Some(token), _, _) => past(token.trim_start_matches('~')),
             (_, None, _) | (_, _, Some(Mistake::Ignores)) => 0,
@@ -147,13 +171,24 @@ impl Service {
             return page;
         }
         let mut last = None;
+        let full = match self.short && self.random.borrow_mut().below(2) == 0 {
+            true => 1 + self.random.borrow_mut().below(40),
+            false => PAGE,
+        };
+        let bytes = after.filter(|_| self.mistake == Some(Mistake::Bytes));
+        if bytes.is_some() {
+            at = 0;
+        }
         while let Some(key) = keys.get(at) {
             at += 1;
-            if !key.starts_with(prefix) {
+            if !key.starts_with(prefix) || bytes.is_some_and(|after| **key <= *after) {
                 continue;
             }
-            if page.entries.len() + page.prefixes.len() == PAGE {
-                page.next = last;
+            if page.entries.len() + page.prefixes.len() == full {
+                page.next = match after {
+                    Some(after) if forgets => last.map(|last| format!("{after}|{last}")),
+                    _ => last,
+                };
                 break;
             }
             let slash = key[prefix.len()..].find('/').filter(|_| delimiter);
@@ -202,6 +237,9 @@ impl Service {
         };
         let time = Duration::from_millis(time as u64);
         tokio::time::sleep(time / 4).await;
+        if after.is_some() && self.mistake == Some(Mistake::Fails) {
+            return Err(anyhow::Error::msg("the connection was lost"));
+        }
         let refused = self.only.is_some_and(|only| delimiter || prefix != only)
             || (after.is_some() && self.mistake == Some(Mistake::Refuses));
         if refused {
@@ -213,6 +251,9 @@ impl Service {
         if let Some(begun) = begun.filter(|_| self.begins && page.next.is_some()) {
             let _ = begun.send(page.entries.iter().take(50).cloned().collect());
             if self.calls.borrow().len().is_multiple_of(self.breaks) {
+                if self.fails {
+                    return Err(anyhow::Error::msg("the connection was lost"));
+                }
                 tokio::time::sleep(time).await;
                 self.change();
                 page = self.answer(prefix, delimiter, token, after);
@@ -293,6 +334,7 @@ fn names(kind: &str, count: usize) -> Vec<String> {
         ),
         "small directories" => format!("p/user-{}/{}", i / 4, ["a", "b", "c", "d"][i % 4]),
         "pairs" => format!("p/{:06}{}", i / 2, ["", ".txt"][i % 2]),
+        "starts of others" => format!("p/{}", i * 7),
         "one large directory" if i.is_multiple_of(10) => format!("p/{:x}/x", random.next()),
         "one large directory" => format!("p/batch/{i:07}"),
         "letters" => {
@@ -308,7 +350,7 @@ fn names(kind: &str, count: usize) -> Vec<String> {
     });
     names.collect()
 }
-const KINDS: [&str; 9] = [
+const KINDS: [&str; 10] = [
     "hexadecimal",
     "numbers",
     "short numbers",
@@ -316,6 +358,7 @@ const KINDS: [&str; 9] = [
     "dates",
     "small directories",
     "pairs",
+    "starts of others",
     "one large directory",
     "letters",
 ];
@@ -376,27 +419,82 @@ async fn a_service_that_starts_at_the_wrong_key_is_found_out() {
         Mistake::Early(1),
         Mistake::Early(300),
         Mistake::Nothing,
+        Mistake::Bytes,
+        Mistake::Forgets,
+        Mistake::Fails,
     ];
     for mistake in mistakes {
         for kind in KINDS {
             for begins in [false, true] {
-                let mut service = Service::new(names(kind, 20_000), bytes);
+                // The marker of the directory comes first.
+                let keys = names(kind, 20_000).into_iter().chain(["p/".to_owned()]);
+                let mut service = Service::new(keys.skip(usize::from(begins)), bytes);
                 service.mistake = Some(mistake);
                 (service.uneven, service.begins) = (true, begins);
                 let case = format!("{kind}, {mistake:?}, {begins}");
                 match list(&service, "p/", 16).await {
                     // A range goes on until the next one's first key. So it makes up for
                     // one that starts late, or not at all. One that starts with the
-                    // same key as another has nothing of its own.
-                    Ok(listed) => {
-                        assert_ne!(mistake, Mistake::Refuses, "{case}");
-                        exact(&service, "p/", listed, &case);
+                    // same key as another has nothing of its own. And none is needed.
+                    Ok(listed) => exact(&service, "p/", listed, &case),
+                    Err(error) => {
+                        assert!(error.is::<Unordered>(), "{case}: {error:#}");
+                        let needed = [Mistake::Refuses, Mistake::Fails, Mistake::Bytes];
+                        assert!(!needed.contains(&mistake), "{case}");
                     }
-                    Err(error) => assert!(error.is::<Unordered>(), "{case}: {error:#}"),
                 }
             }
         }
     }
+}
+
+/// Such as where a database compares names without case to sort them, but not to find
+/// where a listing starts.
+#[tokio::test(start_paused = true)]
+async fn a_listing_that_starts_in_another_order_is_found_out() {
+    for count in [3000, 30_000] {
+        for (some, seed) in [(2, 1), (20, 2), (200, 3)] {
+            let mut random = Random(seed);
+            let upper = |name: String| match random.below(some) {
+                0 => name.to_uppercase().replacen("P/", "p/", 1),
+                _ => name,
+            };
+            let keys = names("hexadecimal", count).into_iter().map(upper);
+            let mut service = Service::new(keys, ignoring_case);
+            (service.uneven, service.begins) = (true, seed > 1);
+            service.mistake = Some(Mistake::Bytes);
+            let error = list(&service, "p/", 32).await.unwrap_err();
+            assert!(error.is::<Unordered>(), "{error:#}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_page_that_fails_after_its_first_names_fails_the_listing() {
+    for kind in KINDS {
+        for breaks in [1, 2, 3, 7] {
+            let mut service = Service::new(names(kind, 5000), bytes);
+            (service.begins, service.breaks, service.fails) = (true, breaks, true);
+            match list(&service, "p/", 16).await {
+                // It can be a guess that nothing came of.
+                Ok(listed) => {
+                    assert!(breaks > 1);
+                    exact(&service, "p/", listed, kind);
+                }
+                Err(error) => assert_eq!(error.to_string(), "the connection was lost"),
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn directories_in_directories_take_few_requests() {
+    let deep = (0..128).map(|i| format!("d{i}/")).collect::<String>();
+    let service = Service::new((0..1001).map(|i| format!("p/{deep}{i:04}")), bytes);
+    let listed = list(&service, "p/", 32).await.unwrap();
+    exact(&service, "p/", listed, "deep");
+    let calls = service.calls.borrow().len();
+    assert!(calls <= 30, "{calls}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -468,6 +566,7 @@ async fn keys_that_stay_are_listed_once_whatever_comes_together() {
         service.begins = random.below(3) > 0;
         service.breaks = [usize::MAX, 3][random.below(2)];
         service.blanks = random.below(4) == 0;
+        service.short = random.below(4) == 0;
         service.random = RefCell::new(Random(seed));
         let prefix = ["p/", "", "p/1"][random.below(8).saturating_sub(5)];
         let listed = list(&service, prefix, 2 + random.below(31)).await;

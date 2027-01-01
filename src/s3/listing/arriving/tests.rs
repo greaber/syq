@@ -90,7 +90,8 @@ fn by_reader(document: &str, piece: usize) -> Option<Listed> {
         arrived.extend_from_slice(piece);
         parser.read(&arrived);
     }
-    let mut listed = parser.ended.then_some(parser.listed)?;
+    let whole = parser.ended && arrived[parser.used..].trim_ascii().is_empty();
+    let mut listed = whole.then_some(parser.listed)?;
     listed.decode().ok()?;
     Some(listed)
 }
@@ -122,6 +123,9 @@ async fn reads_what_the_sdk_reads() {
         page("", OBJECT, ""),
         page("", "<Contents><Key>k</Key><Size>1</Size><LastModified>1999-12-31T23:59:59Z</LastModified></Contents><Contents><Key>l</Key><Size>1</Size><LastModified>2024-02-29T00:00:00.123456789Z</LastModified></Contents>", LAST),
         page("<IsTruncated>true</IsTruncated><NextContinuationToken></NextContinuationToken>", OBJECT, ""),
+        page("", &OBJECT.replace("STANDARD", "A&amp;B"), LAST),
+        page("", OBJECT, LAST).replace("<ListBucketResult ", "<ListBucketResult xmlns:x=\"b\" "),
+        page("", OBJECT, LAST) + "\n",
     ];
     for document in &read {
         let expected = by_sdk(document).await;
@@ -149,6 +153,14 @@ async fn leaves_to_the_sdk_what_it_does_not_know() {
         "<Error><Code>InternalError</Code></Error>".to_owned(),
         page("", OBJECT, LAST).replace("ListBucketResult", "s3:ListBucketResult"),
         page("", OBJECT, LAST).replace("</ListBucketResult>", ""),
+        page("", OBJECT, LAST) + "<Error/>",
+        page("", OBJECT, LAST).replace("<ListBucketResult ", "<ListBucketResult xmlns:x=\"a>b\" "),
+        // A name with a prefix can stand for the same.
+        page("", &OBJECT.replace("Contents", "s3:Contents"), LAST),
+        page("", &OBJECT.replace("<Key>", "<Key info=\"a>b\">"), LAST),
+        page("<EncodingType>&#117;rl</EncodingType>", &OBJECT.replace("p/a", "p/a%20b"), LAST),
+        page("", &OBJECT.replace("<Size>", "<A><B></A></B><Size>"), LAST),
+        page("", &OBJECT.replace("2018-07-09", "2018-02-29"), LAST),
         String::new(),
     ];
     for document in &left {
@@ -172,6 +184,18 @@ async fn leaves_to_the_sdk_what_it_does_not_know() {
             "{document}"
         );
     }
+}
+
+/// What it cannot read is not looked at again with each piece that arrives.
+#[test]
+fn gives_up_once() {
+    let document = many(1000).replace("<Name>", "<!-- --><Name>");
+    let (mut parser, mut looked) = (Parser::default(), 0);
+    for end in (0..document.len()).step_by(1000) {
+        looked += usize::from(!parser.unknown);
+        parser.read(&document.as_bytes()[..end]);
+    }
+    assert!(parser.unknown && looked < 50, "{looked}");
 }
 
 fn many(count: usize) -> String {

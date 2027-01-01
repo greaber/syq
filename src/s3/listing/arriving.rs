@@ -81,7 +81,8 @@ enum Tag<'a> {
 }
 
 /// The rest of a document. Every step returns `None` at the end of what has
-/// arrived, and for anything that needs a real XML parser.
+/// arrived, and for anything that needs a real XML parser: comments and CDATA,
+/// attributes, and names in a namespace that has a prefix.
 struct Rest<'a>(&'a str);
 
 impl<'a> Rest<'a> {
@@ -89,18 +90,31 @@ impl<'a> Rest<'a> {
     fn next(&mut self) -> Option<(&'a str, Tag<'a>)> {
         let (text, rest) = self.0.split_once('<')?;
         let (tag, rest) = rest.split_once('>')?;
-        let name = |tag: &'a str| tag.split(|c: char| c.is_ascii_whitespace()).next();
-        let tag = match tag.as_bytes().first()? {
-            b'/' => Tag::End(name(&tag[1..])?),
-            // Comments and CDATA can hold a '>'.
-            b'!' => return None,
-            _ => match tag.strip_suffix('/') {
-                Some(tag) => Tag::Empty(name(tag)?),
-                None => Tag::Start(name(tag)?),
-            },
+        let (name, tag) = match (tag.strip_prefix('/'), tag.strip_suffix('/')) {
+            (Some(name), _) => (name, Tag::End(name)),
+            (_, Some(name)) => (name.trim_ascii_end(), Tag::Empty(name.trim_ascii_end())),
+            _ => (tag, Tag::Start(tag)),
         };
+        let plain = !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_alphanumeric());
+        plain.then_some(())?;
         self.0 = rest;
         Some((text, tag))
+    }
+    /// What comes before the contents of the element `name`, the only one that can
+    /// have attributes here.
+    fn open(&mut self, name: &str) -> Option<()> {
+        let mut rest = self.0.trim_ascii_start();
+        if let Some(declaration) = rest.strip_prefix("<?xml ") {
+            rest = declaration.split_once("?>")?.1.trim_ascii_start();
+        }
+        let (tag, rest) = rest.split_once('>')?;
+        let attributes = tag.strip_prefix('<')?.strip_prefix(name)?;
+        let separate = attributes.is_empty() || attributes.starts_with(' ');
+        // A quoted value can hold anything but the quote.
+        let whole = attributes.matches('"').count() % 2 == 0 && !attributes.contains('\'');
+        (separate && whole && !attributes.ends_with('/')).then_some(())?;
+        self.0 = rest;
+        Some(())
     }
     /// The text of the element `name`, which has begun and holds only that.
     fn text(&mut self, name: &str) -> Option<&'a str> {
@@ -110,16 +124,17 @@ impl<'a> Rest<'a> {
         }
     }
     /// Skip the rest of the element `name`, which has begun.
-    fn skip(&mut self, name: &str) -> Option<()> {
-        let mut depth = 0;
-        loop {
+    fn skip(&mut self, name: &'a str) -> Option<()> {
+        let mut open = vec![name];
+        while let Some(name) = open.last() {
             match self.next()?.1 {
-                Tag::Start(_) => depth += 1,
-                Tag::End(end) if depth == 0 => return (end == name).then_some(()),
-                Tag::End(_) => depth -= 1,
+                Tag::Start(inner) => open.push(inner),
+                Tag::End(end) if end == *name => drop(open.pop()),
+                Tag::End(_) => return None,
                 Tag::Empty(_) => {}
             }
         }
+        Some(())
     }
 }
 
@@ -171,7 +186,13 @@ fn time(text: &str) -> Option<(i64, u32)> {
     };
     let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
     let (hour, minute, second) = (number(11, 13)?, number(14, 16)?, number(17, 19)?);
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    let days = match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if !(1..=12).contains(&month) || !(1..=days).contains(&day) {
         return None;
     }
     if hour > 23 || minute > 59 || second > 59 {
@@ -210,7 +231,7 @@ fn object(rest: &mut Rest) -> Option<Entry> {
             Tag::Start("LastModified") => last_modified = Some(time(rest.text("LastModified")?)?),
             Tag::Start("ETag") => etag = Some(unescaped(rest.text("ETag")?)?),
             Tag::Start("StorageClass") => {
-                storage_class = Some(rest.text("StorageClass")?.into());
+                storage_class = Some(unescaped(rest.text("StorageClass")?)?.as_str().into());
             }
             Tag::Start(other) => rest.skip(other)?,
             // The SDK takes an empty element for an empty value. Leave that to it.
@@ -248,11 +269,19 @@ struct Parser {
     /// Whether its root element has begun, and ended.
     begun: bool,
     ended: bool,
+    /// Whether it holds something else than what this knows.
+    unknown: bool,
 }
+
+/// More than an element directly in the root has.
+const LONG: usize = 32 << 10;
 
 impl Parser {
     /// Read on in `document`, which still starts with all that was there before.
     fn read(&mut self, document: &[u8]) {
+        if self.ended || self.unknown {
+            return;
+        }
         let unread = &document[self.used..];
         // The last character may not be all there.
         let whole = match std::str::from_utf8(unread) {
@@ -260,9 +289,10 @@ impl Parser {
             Err(error) => error.valid_up_to(),
         };
         let mut text = std::str::from_utf8(&unread[..whole]).unwrap_or_default();
-        while !self.ended {
+        while !self.ended && !self.unknown {
             let mut rest = Rest(text);
             if self.element(&mut rest).is_none() {
+                self.unknown = text.len() > LONG;
                 break;
             }
             self.used += text.len() - rest.0.len();
@@ -271,15 +301,12 @@ impl Parser {
     }
     /// Read one element directly in the root, or the start or end of that.
     fn element(&mut self, rest: &mut Rest) -> Option<()> {
-        let tag = rest.next()?.1;
         if !self.begun {
-            match tag {
-                Tag::Start("ListBucketResult") => self.begun = true,
-                Tag::Start(name) if name.starts_with('?') => {}
-                _ => return None,
-            }
+            rest.open("ListBucketResult")?;
+            self.begun = true;
             return Some(());
         }
+        let tag = rest.next()?.1;
         let listed = &mut self.listed;
         match tag {
             Tag::End("ListBucketResult") => self.ended = true,
@@ -291,7 +318,9 @@ impl Parser {
             Tag::Start(name @ "NextContinuationToken") => {
                 listed.token = Some(unescaped(rest.text(name)?)?);
             }
-            Tag::Start(name @ "EncodingType") => listed.encoded = rest.text(name)? == "url",
+            Tag::Start(name @ "EncodingType") => {
+                listed.encoded = rest.text(name)?.eq("url").then_some(true)?;
+            }
             Tag::Start(other) => rest.skip(other)?,
             Tag::Empty("Prefix" | "Delimiter" | "StartAfter" | "ContinuationToken" | "Marker") => {}
             Tag::Empty(_) | Tag::End(_) => return None,
@@ -393,7 +422,8 @@ impl Arriving {
     }
     fn end(&mut self) -> Bytes {
         let document = std::mem::take(&mut self.document);
-        if !self.parser.ended {
+        let after = document.get(self.parser.used..).unwrap_or_default();
+        if !self.parser.ended || !after.trim_ascii().is_empty() {
             return document.into();
         }
         let listed = std::mem::take(&mut self.parser.listed);

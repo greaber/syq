@@ -193,14 +193,16 @@ for ten thousand objects, and about a third more for a million. Names that are
 hard to guess can take more.
 
 A download of one prefix whose directory does not exist yet at the destination
-starts with the first objects that the service lists, usually a thousand, while
-syq lists the rest. If the listing then fails, or shows a name that no file can
+starts with the first objects that the service lists, while syq lists the rest. If the listing then fails, or shows a name that no file can
 have, the download stops with an error and keeps the files it has copied. Other
 downloads list everything before they copy anything, as do those from directory
 buckets of AWS or with `--prune` or `--auth-from`, and `syq mv`.
 
-With `--ignore`, and for a pattern in `syq find`, syq divides the listing by
-directory instead. When a bucket policy allows listing only the requested
+With `--ignore`, for a pattern in `syq find`, and for directory buckets of AWS,
+syq divides the listing by directory instead. It also does so if the service
+lists keys in an unusual order, and with `--prune` on services other than AWS,
+Backblaze B2, Cloudflare R2, Google Cloud Storage and Tigris, whose listings are
+known to work in ranges. When a bucket policy allows listing only the requested
 prefix and denies narrower prefixes, copies and removals then list one page
 after another. `syq find` does the same if nothing has printed yet; otherwise it
 fails and tells you to rerun with `--performance-tuning s3-requests=1`.
