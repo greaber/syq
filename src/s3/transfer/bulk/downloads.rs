@@ -253,7 +253,7 @@ impl Work for Downloads {
         }
         let template = self.template.read().unwrap().clone();
         let stamp = template.stamp();
-        let (sending, signed) = (self.engine.tuning.service_clock(), Instant::now());
+        let (sending, signed) = (self.engine.tuning.service_clock(), SystemTime::now());
         let mut writing = Writing::default();
         writing.text = std::mem::take(&mut requests.bytes);
         let (mut held, mut missing) = (None, None);

@@ -137,6 +137,10 @@ pub(super) struct Pace {
     /// were warm. How often the number has doubled before anything was known of that.
     before: Option<(f64, f64)>,
     blind: u32,
+    /// The shortest time that the service has worked on a request, in seconds, and whether it
+    /// takes much longer by now. Then it has more to do than it can.
+    shortest: f64,
+    strained: bool,
     /// What the copy takes of the processors by now.
     computes: f64,
 
@@ -170,8 +174,10 @@ const SOONEST: f64 = 0.04;
 const LATEST: f64 = 1.0;
 /// This much of what more connections should bring is good enough.
 const GAIN: f64 = 0.3;
-/// The number may double so often before any connection is warm.
+/// The number may double so often before any connection is warm, unless requests take so many times
+/// as long as the first ones.
 const BLIND: u32 = 2;
+const STRAINED: f64 = 3.0;
 
 /// So much less than the service took is sent after refusals.
 const LESS: f64 = 0.05;
@@ -214,6 +220,8 @@ impl Pace {
             last: 0,
             before: None,
             blind: 0,
+            shortest: f64::INFINITY,
+            strained: false,
             computes: 0.0,
             limit: None,
             carriers: 1.0,
@@ -253,7 +261,7 @@ impl Pace {
         let ahead = match self.phase {
             _ if self.limit.is_some() => 1,
             // A handshake takes as much of a processor as several requests.
-            Phase::Rising if self.computes > 0.5 => 1,
+            Phase::Rising if self.computes > 0.5 || self.strained => 1,
             Phase::Rising if self.blind > 0 => 4,
             Phase::Rising => 2,
             _ => 1,
@@ -299,8 +307,10 @@ impl Pace {
     pub fn turn(&mut self, took: Duration, observed: Observed) -> usize {
         self.now += took.as_secs_f64();
         self.computes = observed.computes;
-        if let Some(serves) = observed.serves {
-            let share = serves.as_secs_f64() / observed.answer.as_secs_f64().max(1e-6);
+        if let Some(serves) = observed.serves.map(|time| time.as_secs_f64()) {
+            self.shortest = self.shortest.min(serves);
+            self.strained = serves > STRAINED * self.shortest;
+            let share = serves / observed.answer.as_secs_f64().max(1e-6);
             self.carriers = (share * SPARE).max(SPARE_ROOM / observed.depth.max(1) as f64);
         }
         let is_limited = self.keep_to_limit(took, &observed);
@@ -375,7 +385,7 @@ impl Pace {
                 speed * busy > was * had * (1.0 + (busy / had - 1.0) * GAIN)
             }
             (None, Some(_)) => true,
-            (_, None) => self.blind < BLIND,
+            (_, None) => self.blind < BLIND && !self.strained,
         };
         if self.answered == 0 || (self.allowed >= self.most || self.is_busy()) && helps {
             // Nothing is known yet, or there can be no more.

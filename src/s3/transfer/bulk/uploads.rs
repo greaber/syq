@@ -123,7 +123,7 @@ impl Work for Uploads {
                 self.jobs.leave(&job);
                 continue;
             }
-            (job.template, job.signed) = (template.number, Some(Instant::now()));
+            (job.template, job.signed) = (template.number, Some(SystemTime::now()));
             let start = writing.text.len();
             let source = &job.group[job.index as usize];
             let (sent, held) = (&mut job.sent, &mut held);

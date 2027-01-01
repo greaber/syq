@@ -3,6 +3,11 @@
 //! The service takes the requests of a connection one after another. It works on the next
 //! while the answer to the last is on its way here, so a connection is worth as many as fit
 //! into a round trip. How many that are follows from what is measured on it.
+//!
+//! Only their order tells which request each answer is for. HTTP/1.1 demands that they come in the
+//! order of the requests (RFC 9112, section 9.3.2), and nothing here can show that a service does
+//! something else. So whoever gets an answer compares it with what it should be about: a download
+//! with what was listed, and an upload with what was sent ([`super::Receipts`]).
 use super::{
     connection::Connection,
     exchange::{

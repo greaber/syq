@@ -205,7 +205,7 @@ fn ends<const READS: bool>(result: Result<Reply, Lost>, bytes: &[u8], age: u64) 
     work.0.add(names(0..1));
     let (mut taken, _) = work.0.take(1);
     let mut job = taken.pop().unwrap();
-    job.signed = Instant::now().checked_sub(Duration::from_secs(age));
+    job.signed = Some(SystemTime::now() - Duration::from_secs(age));
     work.went_wrong(Answer { job, result }, bytes);
     let waiting = work.0.waiting.lock().unwrap();
     let first = |ended: &Mutex<Vec<(Job<String, ()>, Ending)>>| {

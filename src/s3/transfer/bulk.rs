@@ -22,7 +22,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize},
         Mutex, RwLock,
     },
-    time::Instant,
+    time::{Instant, SystemTime},
 };
 
 mod downloads;
@@ -98,9 +98,10 @@ struct Job<T, S> {
     again: Option<stall::Again>,
     /// How often nobody has even looked at its request.
     unread: u32,
-    /// The template of its last request, when that was signed, and what else is to know of it.
+    /// The template of its last request, when that was signed, and what else is to know of it. The
+    /// machine can have slept since.
     template: u32,
-    signed: Option<Instant>,
+    signed: Option<SystemTime>,
     sent: S,
 }
 impl<T, S> Job<T, S> {
@@ -128,6 +129,7 @@ trait Bulk: Work<Job = Job<Self::What, Self::Sent>> {
         const UNREAD: u32 = 100;
         // Services refuse signatures after a quarter of an hour.
         const OLD: Duration = Duration::from_secs(5 * 60);
+        let is_old = |signed: SystemTime| signed.elapsed().is_ok_and(|age| age > OLD);
         let (jobs, ending) = (self.jobs(), Ending::of(&answer, bytes));
         let mut job = answer.job;
         // Nothing is lost if something is read twice. But a service can have stored a file before
@@ -164,7 +166,7 @@ trait Bulk: Work<Job = Job<Self::What, Self::Sent>> {
                 return false;
             }
             // It waited here for long, or on a slow line. The next one states the time again.
-            Verdict::Disputed if job.signed.is_some_and(|at| at.elapsed() > OLD) => {
+            Verdict::Disputed if job.signed.is_some_and(is_old) => {
                 jobs.try_again(job, ending, false, None);
             }
             Verdict::Disputed => jobs.dispute(job, ending),
