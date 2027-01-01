@@ -1996,8 +1996,8 @@ impl Worker {
         };
         let initial = self.claim_limit();
         // The receiver reads back each checked stage before publishing.
-        // Let another worker take over after a few such reads, even when
-        // the files are tiny. Leave ordinary small copies together.
+        // Keep only a few such reads in each group, even when the files
+        // are tiny. Leave ordinary small copies together.
         let local_checks = self.opts.same_host && !self.opts.mapping_expected_hashes.is_empty();
         let mut checks = 0;
         let mut groups = Vec::new();
@@ -5067,7 +5067,16 @@ impl Worker {
         destination: DestinationAtRecheck,
         now: Option<Entry>,
     ) -> Result<bool> {
-        let changed = self.opts.source_changed(&job.entry, now.as_ref());
+        // A checked clone can have been refused because its source was
+        // replaced. Keep the receiver's identity check on the individual
+        // retry, too: matching size and mtime don't justify publishing a
+        // replacement with the old file's permissions.
+        let changed = self.opts.source_changed(&job.entry, now.as_ref())
+            || (job.not_cloned
+                && self.opts.has_expected_for(job)
+                && now
+                    .as_ref()
+                    .is_some_and(|e| e.identity() != job.entry.identity()));
         if changed {
             if self.may_retry(job, &destination) {
                 if let Some(e) = now.filter(|now| now.kind == Kind::File) {

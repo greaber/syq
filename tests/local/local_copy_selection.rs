@@ -380,14 +380,59 @@ fn the_receiver_checks_its_copies_of_small_mapped_files_before_publication() {
 
 #[cfg(all(debug_assertions, target_os = "linux"))]
 #[test]
+fn a_checked_small_file_keeps_its_hole_when_a_clone_is_refused() {
+    let t = Tmp::new();
+    let path = t.path("src/file");
+    write(&path, b"");
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(65536)
+        .unwrap();
+    let mapping = hashing::expected_mapping(
+        &t,
+        "file",
+        "file",
+        Some("md5:fcd6bcb56c1689fcef28b57c22475bad"),
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .args(["cp", "--no-progress", "--mapping", &mapping])
+        .args(["-C", &t.s("src"), "--into", &t.s("dst")])
+        .env("SYQ_TEST_DESTINATION_ZFS", "unsynced")
+        .env("SYQ_TEST_COPY_LOCAL_HOLES", t.path("holes"))
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    let dst = t.path("dst/file");
+    assert!(read(&dst) == vec![0; 65536]);
+    // On XFS even the ordinary local path copies around holes. A
+    // buffered fallback inside the batch would have allocated every byte.
+    let file = fs::File::open(&path).unwrap();
+    let mount = syq_rooted::fs_caps::file_system_of(&file).unwrap();
+    if mount.facts().kind == "xfs" && file.metadata().unwrap().blocks() == 0 {
+        assert_eq!(fs::read_to_string(t.path("holes")).unwrap(), "0 65536\n");
+        assert!(fs::metadata(dst).unwrap().blocks() * 512 < 65536);
+    }
+}
+
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
 fn a_checked_small_copy_rechecks_its_source_name_before_publication() {
     // Replace the source with a different inode before the recheck.
     // The expected MD5 is that of "abc".
-    for (before, after) in [(b"abc", b"xyz"), (b"xyz", b"abc")] {
+    for (before, after, replacement_mode, same_time) in [
+        (b"abc", b"xyz", 0o664, false),
+        (b"xyz", b"abc", 0o664, false),
+        // The retry must not publish the new inode with the original's
+        // wider permissions just because size and mtime match.
+        (b"xyz", b"abc", 0o600, true),
+    ] {
         let t = Tmp::new();
         let file = t.path("src/file");
         write(&file, before);
         fs::set_permissions(&file, fs::Permissions::from_mode(0o664)).unwrap();
+        set_mtime(&file, 1_600_000_000);
         let mapping = hashing::expected_mapping(
             &t,
             "file",
@@ -404,6 +449,7 @@ fn a_checked_small_copy_rechecks_its_source_name_before_publication() {
                 &mapping,
             ])
             .args(["-C", &t.s("src"), "--into", &t.s("out")])
+            .env("SYQ_TEST_SMALL_CLONES", t.path("clones"))
             .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", &ready)
             .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", &go_on)
             .stdout(Stdio::piped())
@@ -418,15 +464,22 @@ fn a_checked_small_copy_rechecks_its_source_name_before_publication() {
             .collect();
         fs::rename(&file, t.path("old")).unwrap();
         write(&file, after);
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o664)).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(replacement_mode)).unwrap();
+        if same_time {
+            set_mtime(&file, 1_600_000_000);
+        }
         release_confinement_barrier(&go_on);
         let out = copy.wait_with_output().unwrap();
         assert_eq!(modes, [0]);
         let dst = t.path("out/file");
-        if after == b"abc" {
+        // On filesystems that take the per-file path from the start,
+        // matching size and time leave the original bad bytes to fail
+        // verification. A clone's refusal has stronger identity evidence.
+        let retried = !same_time || taken_and_read(&t)[0] > 0;
+        if after == b"abc" && retried {
             assert!(out.status.success(), "{out:?}");
             assert_eq!(read(&dst), b"abc");
-            assert_eq!(fs::metadata(dst).unwrap().mode() & 0o777, 0o664);
+            assert_eq!(fs::metadata(dst).unwrap().mode() & 0o777, replacement_mode);
         } else {
             assert_eq!(out.status.code(), Some(23), "{out:?}");
             assert!(!dst.exists());

@@ -2826,7 +2826,7 @@ impl FsOps {
         checked: bool,
         unobserved: Option<&AtomicU64>,
     ) -> Result<()> {
-        let (source, possible_holes) = self
+        let (source, metadata) = self
             .registered_source_target(&clone.source)
             .and_then(|target| {
                 open_registered_source(&target, self.inode_preservation.open_noatime)
@@ -2835,10 +2835,10 @@ impl FsOps {
                 let metadata = file.metadata()?;
                 let now = fingerprint(&metadata);
                 anyhow::ensure!(now == clone.scanned, "the source changed");
-                Ok((file, metadata.blocks().saturating_mul(512) < now.len))
+                Ok((file, metadata))
             })
             .context(NotCloned::ThisFile)?;
-        let size = clone.scanned.len;
+        let size = metadata.len();
         let copying = unobserved.is_none().then(|| {
             self.operation
                 .span(crate::transfer_observations::Stage::FilesystemCopy)
@@ -2847,13 +2847,16 @@ impl FsOps {
         let mut cloned = crate::local_copy::clone_whole(&source, &stage.file, size);
         #[cfg(not(target_os = "linux"))]
         let cloned: io::Result<()> = Err(io::ErrorKind::Unsupported.into());
-        // A new local file with an expected hash would take CopyLocal if
-        // sent alone. Keep the kernel copy on a filesystem without clones.
-        // Leave possible holes to CopyLocal, which looks for data extents.
+        // Leave a file that CopyLocal would scan for holes to that path.
+        // In particular, a low block count on ZFS can just mean a recent
+        // write, and a SEEK_HOLE there can force the transaction to sync.
+        #[cfg(target_os = "linux")]
         if checked
             && cloned.is_err()
-            && possible_holes
-            && !crate::sparse::seek_extent(&source, 0, libc::SEEK_HOLE).is_ok_and(|off| off >= size)
+            && metadata.blocks().saturating_mul(512) < size
+            && opened_file_system(&source).map_or(true, |(_, fs)| {
+                crate::sparse::Spans::worthwhile(&source, fs.file_system_type, &metadata)
+            })
         {
             return Err(NotCloned::ThisFile.into());
         }
@@ -2866,7 +2869,15 @@ impl FsOps {
         if checked && cloned.is_err() {
             let length = self.stage_length(stage)?;
             let taking = length.as_ref().map(|length| length.alone());
-            let copied = basis_copy::DonorCopy::new(&source, &stage.file).kernel(0, size)?;
+            let copied = basis_copy::DonorCopy::new(&source, &stage.file)
+                .kernel(0, size)
+                .with_context(|| {
+                    format!(
+                        "copy_file_range {} -> {}",
+                        OsStr::from_bytes(clone.source.relative()).to_string_lossy(),
+                        stage.label.display()
+                    )
+                })?;
             drop(taking);
             if copied == size {
                 // As with the buffered fallback, let Linux collect small
@@ -2935,6 +2946,9 @@ impl FsOps {
                 return Err(anyhow::anyhow!("the source changed").context(NotCloned::ThisFile));
             }
             if let Some(expected) = &put.expected_hash {
+                // A directory may be replaced during the readback. The
+                // next name must resolve from the registered root.
+                parent = None;
                 stage.verify(expected, put.size())?;
                 self.prepare_small_stage(put, stage)?;
             }
@@ -3281,6 +3295,52 @@ mod tests {
             );
             assert_eq!(ops.repeated, repeated, "{names:?}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_checked_copy_looks_up_the_next_sibling_after_reading_the_first_stage() {
+        use crate::hashing::{Digest, ExpectedHashes, HashAlgorithm};
+        let tree = crate::test_support::tempdir().unwrap();
+        let dir = tree.path();
+        let parent = dir.join("sub");
+        fs::create_dir(&parent).unwrap();
+        let (mut ops, roots, _control) = crate::fsops::tests::registered_source_worker(&[dir]);
+        ops.install_destination(File::open(dir).unwrap(), b"logical")
+            .unwrap();
+        let files = ["a", "b"].map(|name| {
+            let path = parent.join(name);
+            fs::write(&path, b"old").unwrap();
+            let meta = fs::metadata(path).unwrap();
+            let mut item = put(name, b"");
+            let algo = HashAlgorithm::Sha256;
+            item.expected_hash = Some(ExpectedHashes::Single(Digest::from_hash(
+                algo,
+                &algo.hash(b"old"),
+            )));
+            item.clone_of = Some(Box::new(CloneOf {
+                source: roots[0].join(format!("sub/{name}").as_bytes()).unwrap(),
+                scanned: fingerprint(&meta),
+                mtime: (meta.mtime(), meta.mtime_nsec() as u32),
+            }));
+            let target = ops.small_target(&item).unwrap();
+            let stage = ops.create_small_stage(&item, target).unwrap();
+            stage.file.write_all_at(b"old", 0).unwrap();
+            (item, stage)
+        });
+        // The directory is replaced while the first stage is being
+        // checked. The original directory is still openable under "old".
+        let stages = files.iter().enumerate().map(|(i, (item, stage))| {
+            if i == 1 {
+                fs::rename(&parent, dir.join("old")).unwrap();
+                fs::create_dir(&parent).unwrap();
+                fs::write(parent.join("b"), b"new").unwrap();
+            }
+            (item, stage)
+        });
+        let rechecked = ops.recheck_clones(stages).unwrap();
+        assert!(rechecked[0].is_ok());
+        assert!(rechecked[1].as_ref().unwrap_err().is::<NotCloned>());
     }
 
     /// Only files that may not replace anything are remembered. A clone brings no
