@@ -337,9 +337,11 @@ pub(crate) fn tcp_socket_info(stream: &TcpStream) -> Option<TcpSocketStats> {
 /// closed, and then all at once, which says nothing about the speed.
 #[cfg(target_os = "linux")]
 pub(crate) fn sent_without_gaps(socket: &impl AsRawFd) -> Option<u64> {
-    let (info, _) = linux_info(socket)?;
+    let (info, length) = linux_info(socket)?;
     let gaps = info.tcpi_total_retrans > 0 || info.tcpi_reord_seen > 0;
-    (!gaps).then_some(info.tcpi_bytes_acked)
+    // An older system leaves the last of these out.
+    let all = std::mem::offset_of!(libc::tcp_info, tcpi_reord_seen) + size_of::<u32>();
+    (length >= all && !gaps).then_some(info.tcpi_bytes_acked)
 }
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn sent_without_gaps<S>(_socket: &S) -> Option<u64> {

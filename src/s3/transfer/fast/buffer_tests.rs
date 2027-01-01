@@ -878,6 +878,52 @@ fn transfers_start_by_route_endpoint_and_explicit_limits() {
     }
 }
 
+/// Downloads of small files start with no more requests than suit their size and how soon
+/// the service answers. Others keep their start.
+#[test]
+fn small_downloads_start_by_how_long_each_takes() {
+    crate::raise_nofile();
+    const KIB: u64 = 1 << 10;
+    const MIB: u64 = 1 << 20;
+    let start = |engine: &Engine| {
+        let requests = &engine.tuning.requests;
+        (requests.limit(), requests.gradual())
+    };
+    for (ms, count, size, other, expected) in [
+        (70, 3000, 4 * KIB, 4 * KIB, (256, true)),
+        (70, 3000, 200 * KIB, 200 * KIB, (256, true)),
+        (70, 3000, 250 * KIB, 250 * KIB, (220, true)),
+        (70, 30, 900 * KIB, 900 * KIB, (97, true)),
+        (30, 3000, 900 * KIB, 900 * KIB, (70, true)),
+        (30, 3000, 250 * KIB, 250 * KIB, (123, true)),
+        // A long round trip needs more.
+        (400, 3000, 900 * KIB, 900 * KIB, (256, true)),
+        (70, 3000, 900 * KIB, 9 * MIB, (35, true)),
+        // From nearby nothing changes.
+        (10, 3000, 900 * KIB, 900 * KIB, (64, false)),
+    ] {
+        let engine = planning_engine(&[]);
+        engine.tuning.observe_control(Duration::from_millis(ms));
+        let sizes = std::iter::repeat_n(size, count).chain([other]);
+        engine.object_workers(sizes).unwrap();
+        let case = format!("{count} × {size} and {other}, {ms} ms");
+        assert_eq!(start(&engine), expected, "{case}");
+        assert_eq!(engine.tuning.requests.widens_to(), None, "{case}");
+    }
+    let sizes = || std::iter::repeat_n(900 * KIB, 3000);
+    let preview = planning_engine(&["--dry-run"]);
+    let fixed = planning_engine(&["--performance-tuning", "s3-requests=200"]);
+    for (engine, expected) in [(preview, 256), (fixed, 200)] {
+        engine.tuning.observe_control(Duration::from_millis(70));
+        engine.object_workers(sizes()).unwrap();
+        assert_eq!(engine.tuning.request_limit(), expected);
+    }
+    let engine = planning_engine(&[]);
+    engine.tuning.observe_control(Duration::from_millis(70));
+    engine.comparison_workers(sizes()).unwrap();
+    assert_eq!(start(&engine), (256, true));
+}
+
 /// Uploads of files that take a while to send start with fewer requests where the service
 /// answers soon, and may go on with more where it does not. Tigris keeps the usual start
 /// here, too, and so do fixed numbers.

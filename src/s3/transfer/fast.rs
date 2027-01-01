@@ -12,7 +12,7 @@ use crate::s3::{
 /// Maximum file size for the small-upload worker calculation.
 const SMALL_UPLOAD: u64 = 1 << 20;
 /// From this average size on, sending an upload takes long enough to count
-/// ([`uploads_in_flight`]).
+/// ([`in_flight`]).
 const LARGER_UPLOAD: u64 = 256 << 10;
 /// The objects in progress when each of them has many parts, which already
 /// keep the request limit busy.
@@ -35,17 +35,19 @@ const REQUEST_MEMORY: u64 = 256 << 10;
 /// How many files of a plan to look at for whether most are there already.
 const FIRST_FILES: u64 = 1000;
 
-/// How many uploads of `size` bytes keep a fast path busy, if the service answers the
-/// first request without contents after `answer`. An upload takes about twice that, and
-/// what its connection needs to send the file. With fewer the path is idle in part. More
-/// lose packets, or wait for each other. Different services were fastest with about this
-/// many, though their own numbers were far apart.
-fn uploads_in_flight(size: u64, answer: Duration) -> usize {
+/// How many files of `size` bytes in flight keep a fast path busy, if the service answers
+/// the first request without contents after `answer`. With fewer the path is idle in part.
+/// More lose packets, or wait for each other. Different services were fastest with about
+/// this many, though their own numbers were far apart.
+fn in_flight(route: &Route, size: u64, answer: Duration) -> usize {
     /// Bytes per second on the path, and on one of the connections.
     const PATH: f64 = 1.25e9;
     const CONNECTION: f64 = 25e6;
-    let size = size as f64;
-    let takes = 2.0 * answer.as_secs_f64() + size / CONNECTION;
+    // An upload waits about twice as long, and a download half as long, as its connection
+    // is mostly there already. And both take what that needs to move the file.
+    let answers = if *route == Route::Upload { 2.0 } else { 0.5 };
+    let size = size.max(1) as f64;
+    let takes = answers * answer.as_secs_f64() + size / CONNECTION;
     (PATH * takes / size) as usize
 }
 
@@ -646,11 +648,14 @@ impl Engine {
         } else {
             self.initial_requests(tiny, small_upload, single_request, capacity)
         };
-        let suits = self.first_uploads(average).filter(|_| {
-            // For files that are there already, it mostly takes a question.
-            let are_new = 2 * there <= count.min(FIRST_FILES);
-            single_request && copying && are_new
-        });
+        // For files that are there already, an upload mostly takes a question.
+        let are_new = 2 * there <= count.min(FIRST_FILES);
+        let suits = match route {
+            _ if !copying => None,
+            Route::Upload if single_request && are_new => self.first_uploads(average),
+            Route::Download => self.first_downloads(&mix),
+            _ => None,
+        };
         let suits = suits.map(|suits| suits.min(capacity));
         let (initial, gradual) = match suits {
             Some(suits) if suits <= initial => (suits, true),
@@ -695,7 +700,7 @@ impl Engine {
             self.configure_source(initial, capacity, gradual);
             // If less than another round of files waits, each gets a slot soon anyway. Small
             // files hardly wait for the path.
-            let waits = count >= 2 * initial as u64 && !tiny;
+            let waits = count >= 2 * initial as u64 && !tiny && *route == Route::Upload;
             let more = suits.filter(|&suits| suits.min(objects) > initial && waits);
             // A storage helper does not tell what its connections send.
             if let Some(more) = more.filter(|_| self.options.gateway.is_none()) {
@@ -871,16 +876,25 @@ impl Engine {
     /// known for files of this size, and the service and this machine allow it. Each may
     /// take memory to hash, beside what is set aside for uploads.
     fn first_uploads(&self, average: u64) -> Option<usize> {
-        let applies = self.options.route == Route::Upload
-            && (LARGER_UPLOAD..=tuning::WHOLE_UPLOAD).contains(&average)
+        let applies = (LARGER_UPLOAD..=tuning::WHOLE_UPLOAD).contains(&average)
             && !self.tuning.tigris()
-            && !self.short_of_memory()
-            && !self.args.dry_run
-            && self.bandwidth.is_none()
-            && !self.paced_link();
-        let answer = self.tuning.first_answer();
-        let far = answer.filter(|&answer| applies && answer >= tuning::HIGH_LATENCY);
-        far.map(|answer| uploads_in_flight(average, answer))
+            && !self.short_of_memory();
+        self.suits(average).filter(|_| applies)
+    }
+    /// The same for a download of small files, if most of it is in files that take one
+    /// request each. Larger ones start with fewer anyway, and a storage helper sends all
+    /// over one connection.
+    fn first_downloads(&self, mix: &Mix) -> Option<usize> {
+        let applies =
+            mix.tiny() && mix.divided.1 <= mix.bytes / 2 && self.options.gateway.is_none();
+        self.suits(mix.bytes / mix.count).filter(|_| applies)
+    }
+    fn suits(&self, average: u64) -> Option<usize> {
+        if self.args.dry_run || self.bandwidth.is_some() || self.paced_link() {
+            return None;
+        }
+        let answer = self.tuning.first_answer()?;
+        (answer >= tuning::HIGH_LATENCY).then(|| in_flight(&self.options.route, average, answer))
     }
 
     fn short_of_memory(&self) -> bool {
