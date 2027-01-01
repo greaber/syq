@@ -1123,9 +1123,9 @@ async fn uploads_start_by_how_long_each_takes() {
     for (endpoint, ms, kib, extra, start) in [
         // Files that are mostly sent in the first round trips.
         (example, 25, 255, "", (1028, false, None)),
-        (example, 25, 256, "", (277, true, None)),
-        (example, 25, 512, "", (166, true, None)),
-        (example, 100, 512, "", (512, true, None)),
+        (example, 25, 256, "", (271, true, None)),
+        (example, 25, 512, "", (164, true, None)),
+        (example, 100, 512, "", (509, true, None)),
         // As many would be too much for some paths.
         (example, 100, 2 << 10, "", (usual, false, Some(168))),
         (example, 100, 24 << 10, "", (usual, false, Some(59))),
@@ -1173,7 +1173,7 @@ async fn uploads_start_by_how_long_each_takes() {
     let (near, _temp) = route_engine("upload", &[]);
     near.tuning
         .observe_answers(Duration::from_millis(30), Duration::from_millis(12));
-    for (kib, start) in [(300, (64, false, Some(284))), (2048, (32, false, Some(85)))] {
+    for (kib, start) in [(300, (64, false, Some(279))), (2048, (32, false, Some(85)))] {
         near.batch_workers(std::iter::repeat_n(kib << 10, 1000), new)
             .unwrap();
         let requests = &near.tuning.requests;
@@ -1191,7 +1191,7 @@ async fn uploads_start_by_how_long_each_takes() {
         assert_eq!(engine.tuning.requests.widens_to(), widens, "{later:?}");
     }
     // If most of the files are there already, hardly any are sent.
-    for (there, start) in [(500, 166), (501, 512)] {
+    for (there, start) in [(500, 164), (501, 512)] {
         let files = std::iter::repeat_n(512 << 10, 1200);
         let listed = |i| match i < there {
             true => Some(Listed::Present(512 << 10)),
@@ -1209,18 +1209,18 @@ async fn small_uploads_nearby_start_with_fewer() {
     crate::raise_nofile();
     let usual = tuning::INITIAL_REQUESTS;
     for (ms, round, kib, start) in [
-        (36, 6, 16, (489, true, None)),
-        (36, 6, 32, (356, true, None)),
-        (36, 6, 100, (215, true, None)),
-        (36, 6, 200, (172, true, None)),
-        (36, 6, 512, (144, true, None)),
-        (36, 3, 512, (144, true, None)),
-        (36, 2, 512, (144, true, Some(256))),
+        (36, 6, 16, (516, true, None)),
+        (36, 6, 32, (395, true, None)),
+        (36, 6, 100, (241, true, None)),
+        (36, 6, 200, (188, true, None)),
+        (36, 6, 512, (151, true, None)),
+        (36, 3, 512, (151, true, None)),
+        (36, 2, 512, (151, true, Some(256))),
         (36, 6, 1023, (134, true, None)),
-        (90, 6, 32, (815, true, None)),
-        (90, 8, 100, (463, true, None)),
+        (90, 6, 32, (912, true, None)),
+        (90, 8, 100, (528, true, None)),
         // Over a longer round trip, and for larger files, as before.
-        (36, 9, 512, (217, true, None)),
+        (36, 9, 512, (215, true, None)),
         (36, 9, 255, (1028, false, None)),
         (36, 6, 2 << 10, (usual, false, Some(92))),
     ] {
@@ -1234,14 +1234,6 @@ async fn small_uploads_nearby_start_with_fewer() {
         let found = (requests.limit(), requests.gradual(), requests.widens_to());
         assert_eq!(found, start, "{ms} and {round:?}, {kib} KiB");
     }
-    // Without TLS, a connection takes hardly anything besides the file.
-    let (plain, _temp) = route_engine("upload", &["--s3-endpoint", "http://storage.example"]);
-    plain.tuning.observe_control(Duration::from_millis(36));
-    plain.tuning.ahead().set_round(Duration::from_millis(6));
-    let files = std::iter::repeat_n(16 << 10, 4000);
-    plain.batch_workers(files, new).unwrap();
-    assert_eq!(plain.tuning.request_limit(), 811);
-
     // A file that may be there gets a question first, which may be all it needs.
     let (engine, _temp) = route_engine("upload", &[]);
     engine.tuning.observe_control(Duration::from_millis(36));
@@ -1257,7 +1249,7 @@ async fn small_uploads_nearby_start_with_fewer() {
             };
             engine.batch_workers(files, listed).unwrap();
             let limit = engine.tuning.request_limit();
-            assert_eq!(limit == 215, fewer, "{others} {other:?}");
+            assert_eq!(limit == 241, fewer, "{others} {other:?}");
         }
     }
 }

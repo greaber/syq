@@ -68,13 +68,14 @@ fn in_flight(size: u64, answers: f64, answer: Duration) -> usize {
 /// services. With [`UPLOAD_WAITS`], files under a megabyte would start with so many at once
 /// that they lose packets.
 fn upload_waits(size: u64) -> f64 {
-    (0.25 + 1.75 * size as f64 / SMALL_UPLOAD as f64).min(UPLOAD_WAITS)
+    (0.35 + 1.75 * size as f64 / SMALL_UPLOAD as f64).min(UPLOAD_WAITS)
 }
 /// The same over a longer round trip.
 const UPLOAD_WAITS: f64 = 2.0;
-/// About what the path carries for an upload besides the file, mostly the certificates of its
-/// new connection. With files of 16 KiB, that counts nearly as much as they do.
-const OPENING: u64 = 12_000;
+/// What an upload counts for besides the file, as its connection is mostly a new one, which
+/// takes a while to come up and brings certificates. That is more than a file of 16 KiB. It was
+/// fitted together with [`upload_waits`].
+const OPENING: u64 = 20_000;
 /// The same for a download, whose connection is mostly there already.
 const DOWNLOAD_WAITS: f64 = 0.5;
 
@@ -1008,11 +1009,7 @@ impl Engine {
         let applies = (least..=tuning::WHOLE_UPLOAD).contains(&average)
             && !self.tuning.tigris()
             && !self.short_of_memory();
-        let opening = match crate::s3::checksum::plain_http(self.options.endpoint.as_deref()) {
-            true => 0,
-            false => OPENING,
-        };
-        self.suits(average + opening, waits).filter(|_| applies)
+        self.suits(average + OPENING, waits).filter(|_| applies)
     }
     /// The same for a download of small files, if most of it is in files that take one
     /// request each. Larger ones start with fewer anyway, and tiny ones hardly fill a path.
