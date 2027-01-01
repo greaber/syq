@@ -1037,14 +1037,16 @@ fn options_these_copies_cannot_honor_are_refused() {
         );
     }
     // A customer-provided encryption key would go to the server.
-    for flag in ["--s3-header", "--s3-write-header"] {
-        let output = lab.run(
-            &[
-                UPLOAD,
-                &[flag, "X-Amz-Server-Side-Encryption-Customer-Key: a2V5"],
-            ]
-            .concat(),
-        );
+    for (flag, key) in [
+        ("--s3-header", "X-Amz-Server-Side-Encryption-Customer-Key"),
+        (
+            "--s3-write-header",
+            "X-Amz-Server-Side-Encryption-Customer-Key",
+        ),
+        ("--s3-write-header", "x-goog-encryption-key"),
+    ] {
+        let header = format!("{key}: a2V5");
+        let output = lab.run(&[UPLOAD, &[flag, &header]].concat());
         assert!(!output.status.success(), "{flag}: {}", output_text(&output));
         assert!(
             output_text(&output).contains(

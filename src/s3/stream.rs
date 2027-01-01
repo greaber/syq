@@ -424,10 +424,13 @@ async fn execute(
     let _cancel = crate::descriptor_copy::fd::CancelOnDrop(cancelled.clone());
     let client = &plan.session.client;
     let controls = plan.controls;
-    let mut unmeasured = match &prepared {
-        Some(Prepared::Upload {
-            unmeasured: true, ..
-        }) => plan.session.authorization.as_ref(),
+    // What signs for an upload that may need more signatures.
+    let mut signer = match &prepared {
+        Some(Prepared::Upload { unmeasured, id, .. })
+            if *unmeasured || authorization::is_temporary(id) =>
+        {
+            plan.session.authorization.as_ref()
+        }
         _ => None,
     };
     let mut upload_id = match &prepared {
@@ -537,7 +540,7 @@ async fn execute(
                 &mut upload_id,
                 prepared,
                 &mut metadata_update,
-                &mut unmeasured,
+                &mut signer,
             )
             .await
         };
@@ -577,8 +580,8 @@ async fn execute(
     // A terminal rejection (even before the first part arrived) does not
     // keep the signer attached for the remaining entries. Cleanup that can
     // still require a signature must come first.
-    if let Some(signer) = unmeasured.take() {
-        signer.stream_measured().await;
+    if let Some(signer) = signer.take() {
+        signer.let_go().await;
     }
     for retired in retirements {
         retired.wait().await;
@@ -827,7 +830,7 @@ async fn upload(
     upload_id: &mut Option<String>,
     prepared: Option<Prepared>,
     metadata_update: &mut Option<Box<super::metadata_copy::Prepared>>,
-    unmeasured: &mut Option<&Arc<super::authorization::Authorization>>,
+    signer: &mut Option<&Arc<super::authorization::Authorization>>,
 ) -> Result<()> {
     let controls = plan.controls;
     let options = &plan.options;
@@ -855,13 +858,15 @@ async fn upload(
     let batched = slot.is_some();
     let (input, first) = body.first(plan, batched, &share, first_room).await?;
     check.add(&first)?;
-    if unmeasured.is_some() && first.len() == size {
+    if signer.is_some() && upload_id.is_none() && first.len() == size {
         plan.session
             .prepare_remaining_parts(plan, &metadata, upload_id)
             .await?;
     }
-    if let Some(signer) = unmeasured.take() {
-        signer.stream_measured().await;
+    if !authorization::is_temporary(upload_id) {
+        if let Some(signer) = signer.take() {
+            signer.let_go().await;
+        }
     }
     if first.len() < size {
         drop(share);
@@ -869,6 +874,10 @@ async fn upload(
         if let Some(id) = upload_id.as_ref() {
             plan.session.abort(&plan.key, id).await?;
             *upload_id = None;
+        }
+        // What is left to send has its signature.
+        if let Some(signer) = signer.take() {
+            signer.let_go().await;
         }
         crate::descriptor_copy::fd::await_commit(commit).await?;
         drop(input);
@@ -936,6 +945,9 @@ async fn upload(
         return Ok(());
     }
     let mut input = input.context("missing multipart input")?;
+    if let Some(signer) = signer {
+        signer.ask_to_stay();
+    }
     let id = if let Some(id) = upload_id.as_ref() {
         id.clone()
     } else {
@@ -1006,7 +1018,8 @@ async fn upload(
     drop(slot);
     let publish = multipart::complete(
         client,
-        &options.bucket,
+        options,
+        plan.session.authorization.as_ref(),
         &plan.key,
         &id,
         completed.iter().map(|part| part.0.clone()).collect(),

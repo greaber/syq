@@ -725,7 +725,6 @@ pub(super) async fn connect_authorized(
     authorization: Option<std::sync::Arc<super::authorization::Authorization>>,
     outage: Option<std::sync::Arc<super::outage::Outage>>,
 ) -> Result<Connection> {
-    options.signed_elsewhere = authorization.is_some();
     let shared = if let Some(authorization) = &authorization {
         options.endpoint = Some(authorization.configuration.endpoint.clone());
         options.region = Some(authorization.configuration.region.clone());
@@ -958,6 +957,8 @@ async fn connect_with(
         ),
     };
     let transport = super::cancel::client(transport, uploads);
+    // Otherwise the link that it gets has the form that Google needs.
+    let signs = authorization.is_none();
     let transport = match authorization {
         Some(authorization) => super::authorization::http_client(transport, authorization),
         None => transport,
@@ -991,7 +992,7 @@ async fn connect_with(
     if let Some(endpoint) = endpoint {
         config = config.endpoint_url(endpoint).force_path_style(true);
     }
-    if options.is_google() {
+    if options.is_google() && signs {
         config = config.push_auth_scheme(super::google::Signing::default());
     }
     Ok(connect_region(config, options, shared.region(), fixed_region).await)

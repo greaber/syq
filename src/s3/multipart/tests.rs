@@ -49,6 +49,22 @@ fn a_temporary_name_is_beside_the_one_it_is_for() {
     let [first, second] = [(); 2].map(|()| random_suffix().unwrap());
     assert_ne!(first, second);
     assert_eq!(first.len(), super::SUFFIX);
+    for (temporary, key, right) in [
+        ("a/.file.syq-tmp.", "a/file", true),
+        ("a/.file.syq-tmp.", "file", false),
+        ("a/.file.syq-tmp.", "a/other", false),
+        ("a/file.syq-tmp.", "a/file", false),
+    ] {
+        let temporary = format!("{temporary}{RANDOM}");
+        assert_eq!(is_temporary_of(&temporary, key), right, "{temporary} {key}");
+        assert_eq!(is_temporary(&temporary), temporary.contains("/."));
+    }
+    for parent in ["", "a/", &format!("{}/", "x".repeat(LONGEST_KEY - 27))] {
+        assert!(!is_temporary(&format!("{parent}.syq-tmp.{RANDOM}")));
+    }
+    // That of a long key would be in another directory.
+    let deep = format!("{}/file", "x".repeat(LONGEST_KEY - 5));
+    assert!(!is_temporary_of(&temporary_key(&deep, RANDOM), &deep));
     // Another service may have such an ID of its own.
     assert!(!Place::of("file", "id.syq-tmp.1").is_temporary());
 }
@@ -63,6 +79,8 @@ fn a_temporary_name_is_never_too_long() {
         ("ü".repeat(LONGEST_KEY / 2), true),
         (format!("dir/{}", "🙂".repeat(255)), true),
         (format!("{}/file", "x".repeat(limit - 2)), true),
+        // Nothing of the name is left.
+        (format!("{}/file", "x".repeat(limit - 1)), true),
         // It would be in another directory.
         (format!("{}/file", "x".repeat(limit)), false),
         (format!("{}/file", "x".repeat(LONGEST_KEY - 5)), false),
@@ -70,9 +88,10 @@ fn a_temporary_name_is_never_too_long() {
         assert_eq!(New::of(&google, &key, true).is_ok(), fits, "{key}");
         assert!(New::of(&google, &key, false).is_ok());
         let temporary = temporary_key(&key, RANDOM);
+        assert_eq!(is_temporary_of(&temporary, &key), fits, "{key}");
         assert!(temporary.len() <= LONGEST_KEY, "{temporary}");
         let name = &temporary[parent(&temporary).len()..];
-        let right = (added + 1..=LONGEST_NAME).contains(&name.len());
+        let right = (added..=LONGEST_NAME).contains(&name.len());
         assert!(right || !fits, "{name}");
         assert!(temporary.ends_with(RANDOM));
     }

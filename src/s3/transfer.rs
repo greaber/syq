@@ -1047,6 +1047,9 @@ impl Engine {
                     self.authorize_uploads(prepared.iter().map(|(_, _, _, _, work)| work))
                         .await?;
                     let deletes = self.prepare_pruning(&prune).await?;
+                    for (_, _, _, _, work) in &prepared {
+                        self.stay_open_for(work);
+                    }
                     self.finish_authorization().await?;
                     if self.args.copy_policy.prune_before {
                         if !prepared.is_empty() {
@@ -1072,15 +1075,23 @@ impl Engine {
                 parallel(prepared, workers, |(key, label, kind, expected, work)| {
                     let engine = self.clone();
                     async move {
+                        let signer = engine.signs_until_complete(&work);
                         // Keep admitting jobs after cancellation so each one can
                         // abort its unrecorded upload, but report nothing new.
-                        if engine.check_cancelled().is_err() {
+                        let result = if engine.check_cancelled().is_ok() {
+                            Some(engine.execute_upload(work).await)
+                        } else {
                             if let UploadPreparation::Ready(work) = &work {
                                 engine.abort_unrecorded_preparation(work).await;
                             }
-                            return Ok(());
+                            None
+                        };
+                        if let Some(signer) = signer {
+                            signer.let_go().await;
                         }
-                        let result = engine.execute_upload(work).await;
+                        let Some(result) = result else {
+                            return Ok(());
+                        };
                         engine.settle(&label, &key, kind, &result, expected.as_ref());
                         Ok(())
                     }
@@ -3082,7 +3093,8 @@ impl Engine {
                     source.open()?;
                     let complete = multipart::complete(
                         &self.client,
-                        &self.options.bucket,
+                        &self.options,
+                        self.authorization.as_ref(),
                         &source.key,
                         &upload.upload_id,
                         completed.clone(),

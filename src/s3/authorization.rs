@@ -185,10 +185,43 @@ impl Request {
         Ok(())
     }
 
+    fn is_google(&self) -> bool {
+        self.endpoint.as_deref().is_some_and(super::is_google)
+    }
+
+    /// Whether an upload may delete what it or an earlier one has made under a temporary
+    /// name, as on Google Cloud Storage. `None` if the endpoint is not known yet.
+    pub(crate) fn deletes_temporary(&self) -> Option<bool> {
+        match self.endpoint {
+            None if self.upload => None,
+            _ => Some(self.upload && self.is_google()),
+        }
+    }
+
+    /// Whether a large object that must be new has `key` until it is complete, on Google
+    /// Cloud Storage ([`super::multipart`]). That name is beside its own. Any upload may
+    /// have to remove what an earlier one has left.
+    fn is_temporary(&self, key: &str) -> bool {
+        let names = |scope: &Scope| {
+            super::multipart::is_temporary_of(key, &scope.key)
+                || (scope.contains(key) && super::multipart::is_temporary(key))
+        };
+        self.upload && self.scopes.iter().any(names)
+    }
+
     fn permits(&self, request: &Unsigned) -> Result<()> {
+        let google = self.is_google();
         let bucket = request.bucket.as_deref().unwrap_or(&self.bucket);
-        let destination =
-            bucket == self.bucket && self.scopes.iter().any(|s| s.contains(&request.key));
+        // An upload that may replace objects makes none under such a name. It only has to
+        // remove one that is left.
+        let protects = self.create_only || self.conditional;
+        let removes = matches!(request.method.as_str(), "HEAD" | "DELETE");
+        let temporary = google
+            && bucket == self.bucket
+            && (protects || removes)
+            && self.is_temporary(&request.key);
+        let destination = temporary
+            || bucket == self.bucket && self.scopes.iter().any(|s| s.contains(&request.key));
         let source = self.source.as_ref().is_some_and(|s| {
             s.bucket == bucket && s.scopes.iter().any(|s| s.contains(&request.key))
         });
@@ -227,6 +260,11 @@ impl Request {
                 "storage authorization does not permit the {name} header; the command must add it with --s3-header or --s3-write-header"
             );
         }
+        let has = |name: &str| request.headers.contains_key(name);
+        anyhow::ensure!(
+            !has(super::google::IF_GENERATION) || !has("if-none-match"),
+            "storage authorization permits one condition for a request"
+        );
         let query = &request.query;
         if let Some(version) = &self.source_version {
             if reading && (source || self.source.is_none()) {
@@ -318,6 +356,12 @@ impl Request {
                 && match request.method.as_str() {
                     "GET" | "HEAD" => true,
                     "PUT" => self.upload && query.is_empty(),
+                    // Nothing else that an upload deletes is a certain version.
+                    "DELETE"
+                        if temporary && query.get("versionId").is_some_and(|v| !v.is_empty()) =>
+                    {
+                        true
+                    }
                     "DELETE" => {
                         self.delete
                             && match (&self.removal, query.get("versionId")) {
@@ -353,6 +397,11 @@ impl Request {
                 .context("invalid storage copy source")?;
             anyhow::ensure!(
                 (bucket == self.bucket && key == request.key && !self.create_only)
+                    || (google
+                        && protects
+                        && bucket == self.bucket
+                        && self.is_temporary(key)
+                        && super::multipart::is_temporary_of(key, &request.key))
                     || self
                         .source
                         .as_ref()
@@ -373,8 +422,9 @@ impl Request {
                     );
                 }
             }
+            // The name as it is, since a link of Google has it in another place.
             anyhow::ensure!(
-                url::form_urlencoded::parse(query.as_bytes()).all(|(name, _)| name == "versionId"),
+                query.is_empty() || (query.starts_with("versionId=") && !query.contains('&')),
                 "invalid storage copy source query"
             );
             anyhow::ensure!(
@@ -385,13 +435,16 @@ impl Request {
         let publishes = request.method == "PUT" && !query.contains_key("uploadId")
             || request.method == "POST" && query.contains_key("uploadId");
         if self.create_only && publishes {
-            anyhow::ensure!(
+            // Google does not keep the condition when an upload in parts is completed.
+            let new = if google && request.method == "POST" {
+                temporary
+            } else {
                 request
                     .headers
                     .get("if-none-match")
-                    .is_some_and(|v| v == "*"),
-                "storage authorization requires create-only writes"
-            );
+                    .is_some_and(|v| v == "*")
+            };
+            anyhow::ensure!(new, "storage authorization requires create-only writes");
         }
         Ok(())
     }
@@ -416,6 +469,7 @@ fn sent_by_syq(name: &str) -> bool {
                 | "if-match"
                 | "if-none-match"
                 | "cf-copy-destination-if-none-match"
+                | super::google::IF_GENERATION
                 | "x-amz-acl"
                 | "x-amz-copy-source"
                 | "x-amz-copy-source-if-match"
@@ -541,7 +595,7 @@ impl Signer {
     /// Keep a named service isolated from the signer's ambient settings
     /// just as it is when this machine carries the data itself.
     async fn for_service(
-        request: Request,
+        mut request: Request,
         credentials: Option<super::prefix::Credentials>,
         prefix: String,
     ) -> Result<Self> {
@@ -567,7 +621,6 @@ impl Signer {
             prefix,
             credentials,
             source_service: None,
-            signed_elsewhere: false,
             gateway: None,
             source_gateway: None,
             provider_rate: 0,
@@ -575,12 +628,6 @@ impl Signer {
         };
         let (client, credentials) =
             super::client::connect_local(&mut options, Arc::default(), Arc::default()).await?;
-        anyhow::ensure!(
-            !((request.create_only || request.conditional)
-                && request.upload
-                && options.is_google()),
-            "cannot sign for a copy to Google Cloud Storage that must not replace objects; use storage keys on the machine that copies"
-        );
         let credentials = credentials
             .context("no storage credential provider configured on authorizing machine")?
             .provide_credentials()
@@ -608,6 +655,8 @@ impl Signer {
         let endpoint = options
             .endpoint
             .unwrap_or_else(|| format!("https://s3.{region}.amazonaws.com"));
+        // What is permitted depends on the service.
+        request.endpoint = Some(endpoint.clone());
         Ok(Self {
             configuration: Configuration {
                 endpoint,
@@ -646,12 +695,15 @@ impl Signer {
     /// Refuses an object deletion beyond the command's --max-delete. The
     /// copy asks for all of its deletions together, and for none when it
     /// plans more than the limit, so only a server that ignores the limit
-    /// reaches this. Each signature counts, whatever key it names.
+    /// reaches this. Each signature counts, whatever key it names, but for what the
+    /// copy has made itself under a temporary name.
     fn count_deletion(&self, request: &Unsigned) -> Result<()> {
         let Some(limit) = self.request.max_delete else {
             return Ok(());
         };
-        if request.method != "DELETE" || request.query.contains_key("uploadId") {
+        // Which `permits` allows for nothing else.
+        let own = self.request.removal.is_none() && request.query.contains_key("versionId");
+        if request.method != "DELETE" || request.query.contains_key("uploadId") || own {
             return Ok(());
         }
         let signed = self
@@ -683,12 +735,19 @@ impl Signer {
             "storage authorization requires create-only copies"
         );
         self.count_deletion(request)?;
+        let now = now()?;
         let remaining = self
             .configuration
             .expires_at
-            .checked_sub(now()?)
+            .checked_sub(now)
             .filter(|s| *s > 0)
             .context("storage authorization expired; rerun the copy for fresh approval")?;
+        let url = request_url(&self.configuration.endpoint, &self.request.bucket, request)?;
+        if self.request.is_google() && super::google::has_condition(request) {
+            let region = &self.configuration.region;
+            let lasts = (now, remaining);
+            return super::google::link(&url, request, lasts, region, &self.credentials);
+        }
         let identity = self.credentials.clone().into();
         let mut settings = SigningSettings::default();
         settings.signature_location = SignatureLocation::QueryParams;
@@ -703,7 +762,6 @@ impl Signer {
             .settings(settings)
             .build()?
             .into();
-        let url = request_url(&self.configuration.endpoint, &self.request.bucket, request)?;
         let payload = request.payload_sha256()?;
         let payload_header = payload.as_deref().unwrap_or("UNSIGNED-PAYLOAD");
         let signable = SignableRequest::new(
@@ -827,12 +885,20 @@ pub(crate) struct Authorization {
     /// The machine that started this copy over SSH signs for it, rather
     /// than a receiving machine that approved it.
     started_elsewhere: bool,
+    /// That machine passes the requests on to a receiving machine.
+    relayed: bool,
     /// One ordered session for both grants. The flag selects the source.
     pair: Option<(crate::destination::storage::Relay, bool)>,
-    /// Unknown-length producers in a pipelined mapping that have not yet
-    /// revealed whether they need multipart requests. The pathname phase
-    /// can finish its preparation before they start.
-    unmeasured: std::sync::atomic::AtomicUsize,
+    /// What that session has signed before the request is sent, which it usually does
+    /// not. A request can be sent more than once.
+    ahead: Mutex<BTreeMap<Unsigned, String>>,
+    /// What may still need signatures once preparation finishes: producers of
+    /// unknown length in a pipelined mapping that have not yet revealed
+    /// whether they need multipart requests, and uploads that have a temporary
+    /// name until they are complete.
+    open: std::sync::atomic::AtomicUsize,
+    /// Whether the user knows that uploads need signatures until they are complete.
+    said: std::sync::atomic::AtomicBool,
     /// Whether the storage service has answered a request, and whether one
     /// sent to it got no answer.
     answered: std::sync::atomic::AtomicBool,
@@ -868,8 +934,11 @@ impl Authorization {
             }),
             exchanged: Condvar::new(),
             started_elsewhere: false,
+            relayed: false,
             pair: None,
-            unmeasured: Default::default(),
+            ahead: Default::default(),
+            open: Default::default(),
+            said: Default::default(),
             answered: Default::default(),
             unanswered: Default::default(),
         }
@@ -1055,8 +1124,20 @@ impl Authorization {
                 }
             }
         }
+        if let Some((relay, source)) = &self.pair {
+            let signed = requests.iter().map(|r| relay.sign(*source, r.clone()));
+            let signed = futures_util::future::try_join_all(signed).await?;
+            let mut ahead = self.ahead.lock().unwrap();
+            ahead.extend(requests.into_iter().zip(signed));
+            return Ok(());
+        }
         let authorization = self.clone();
         tokio::task::spawn_blocking(move || authorization.authorize(requests)).await?
+    }
+    /// What was prepared for the object `key` has been sent, as often as needed.
+    pub(super) fn forget(&self, key: &str) {
+        let mut ahead = self.ahead.lock().unwrap();
+        ahead.retain(|request, _| request.key != key);
     }
     /// Every request signed so far.
     #[cfg(test)]
@@ -1118,19 +1199,25 @@ impl Authorization {
             .context("missing storage signing session")?;
         crate::destination::storage::Relay::new(socket, mapping)
     }
-    pub(super) fn await_stream_length(&self) {
-        self.unmeasured
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    /// Something needs signatures until it [lets go](Self::let_go).
+    pub(super) fn stay_open(&self) {
+        self.open.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
-    pub(super) async fn stream_measured(self: &Arc<Self>) {
-        if self
-            .unmeasured
-            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
-            == 1
-        {
+    /// Tell the user that an upload with a temporary name still needs the signer: only
+    /// when it is complete does the service tell the version of the object that the
+    /// last requests name.
+    pub(super) fn ask_to_stay(&self) {
+        let said = self.said.swap(true, std::sync::atomic::Ordering::Relaxed);
+        // The machine that started the copy has to stay anyway.
+        if !said && (self.relayed || !self.started_elsewhere) {
+            crate::output::diagnostic!("syq: keep the authorizing machine connected until the copy ends: on Google Cloud Storage, a large file that must not replace anything needs signatures after it is uploaded");
+        }
+    }
+    pub(super) async fn let_go(self: &Arc<Self>) {
+        if self.open.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
             if let Err(error) = self.finish().await {
-                // This stream has all its signatures. A signer that hung
-                // up before Finish cannot invalidate an independent PUT.
+                // This one has all its signatures. A signer that hung up
+                // before Finish cannot invalidate an independent PUT.
                 crate::output::diagnostic!(
                     "syq: could not confirm the end of storage authorization: {error:#}"
                 );
@@ -1138,7 +1225,7 @@ impl Authorization {
         }
     }
     pub(crate) async fn finish(self: &Arc<Self>) -> Result<()> {
-        if self.unmeasured.load(std::sync::atomic::Ordering::Acquire) != 0 {
+        if self.open.load(std::sync::atomic::Ordering::Acquire) != 0 {
             return Ok(());
         }
         if let Some((relay, _)) = &self.pair {

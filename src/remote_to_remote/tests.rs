@@ -2251,6 +2251,7 @@ mod storage_signing {
                 provider_rate: 4096,
                 headers,
                 write_headers: vec![],
+                relayed: true,
             };
             let (connection, mut receiver) = UnixStream::pair().unwrap();
             std::thread::spawn(move || {
