@@ -37,6 +37,8 @@ fn a_command_is_told_with_its_options_and_without_its_names() {
             "persist auth-from _ --for _",
         ),
         ("cp -- -secret --as", "cp -- _ x2"),
+        // A name can look like a number.
+        ("cp 4111 --as 4111 --ignore=4111", "cp _ --as _ --ignore _"),
         ("cp --secret a", "cp _ x2"),
         ("unknown secret", ""),
     ] {

@@ -5,6 +5,7 @@
 
 use clap::{Arg, ArgAction};
 use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
+use std::any::TypeId;
 use std::ffi::{c_int, c_void, OsStr, OsString};
 use std::fmt::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
@@ -253,10 +254,16 @@ fn needs_value(option: &Arg) -> bool {
 /// An option's value, if it can only be a number or a word of syq's own.
 fn setting(option: &Arg, value: &OsStr) -> String {
     let text = value.to_str().unwrap_or_default();
-    let number = text.trim_end_matches(|ch: char| "kKmMgGtT".contains(ch));
+    let parsed = option.get_value_parser().type_id();
+    let numbers = [
+        TypeId::of::<u16>(),
+        TypeId::of::<u32>(),
+        TypeId::of::<u64>(),
+        TypeId::of::<usize>(),
+    ];
     let word = |ch: char| ch.is_ascii_alphanumeric() || ".,:=-".contains(ch);
     let one_of = option.get_possible_values();
-    if !number.is_empty() && number.len() < 12 && number.bytes().all(|b| b.is_ascii_digit())
+    if numbers.iter().any(|number| parsed == *number) && text.bytes().all(|b| b.is_ascii_digit())
         || one_of.iter().any(|known| known.get_name() == text)
         || option
             .get_long()
