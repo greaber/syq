@@ -595,10 +595,23 @@ fn a_slow_line_is_no_stall() {
 /// Syq itself sends it slowly.
 #[test]
 fn a_limited_rate_is_no_stall() {
+    limited_rate(|_, command| _ = command.arg("file"));
+}
+/// A stream is in memory before that.
+#[test]
+fn a_limited_rate_for_a_stream_is_no_stall() {
+    limited_rate(|file, command| {
+        command.args(["--src-fd", "0"]);
+        command.stdin(std::fs::File::open(file).unwrap());
+    });
+}
+fn limited_rate(from: impl Fn(&Path, &mut Command)) {
     let (said, stalled_ms) = stalls("held-up-slow-line", |temp, command| {
-        std::fs::write(temp.join("file"), vec![0; 400 << 10]).unwrap();
+        let file = temp.join("file");
+        std::fs::write(&file, vec![0; 400 << 10]).unwrap();
+        from(&file, command);
         command.args(["--link", "src->dst,bwlimit=32K"]);
-        command.args(["file", "--to", "s3://bucket", "--as", "file"]);
+        command.args(["--to", "s3://bucket", "--as", "file"]);
     });
     assert_eq!((said, stalled_ms), (vec![], 0));
 }

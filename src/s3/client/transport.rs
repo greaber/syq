@@ -380,8 +380,9 @@ fn ask(
     // The answer to a small one cannot come much too early.
     let is_long = length.is_some_and(|length| length > CHUNK);
     let in_flight = parts.extensions.get::<UploadInFlight>().cloned();
-    // The connection takes a small one that is in memory at once. Others can come in pieces.
-    let at_once = !is_long && (body.bytes().is_some() || body.is_end_stream());
+    // The connection takes a small one that is in memory at once. Others can come in pieces,
+    // also if they come from there, as where the rate is limited.
+    let at_once = !is_long && (!body.is_streaming() || body.is_end_stream());
     if let Some(upload) = &in_flight {
         upload.goes_by(Line::Captured(connection.clone()), at_once);
     }
