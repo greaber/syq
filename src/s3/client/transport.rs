@@ -60,7 +60,7 @@ mod ports;
 mod tcp;
 use ahead::Turn;
 pub(in crate::s3) use ahead::{Ahead, Cost};
-pub(in crate::s3) use multiplex::{callback_request, whole_object};
+pub(in crate::s3) use multiplex::{callback_request, shares_header, shares_upload, whole_object};
 pub(super) use multiplex::{shareable, short_object};
 pub(in crate::s3) use ports::{is_shortage, Held, Waited};
 #[cfg(test)]
@@ -693,3 +693,5 @@ impl Service<http::Uri> for Tcp {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(in crate::s3) use tests::certified;
