@@ -114,6 +114,7 @@ pub(super) fn error_is_kind(error: &anyhow::Error, kind: io::ErrorKind) -> bool 
         .is_some_and(|error| error.kind() == kind)
 }
 
+#[derive(Clone)]
 pub(super) struct RootedTarget {
     pub(super) root: Arc<Root>,
     pub(super) relative: RelativePath,

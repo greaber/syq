@@ -8,6 +8,7 @@ mod directory_permissions;
 mod discovery;
 mod early_start;
 mod fast;
+mod new_files;
 mod one_bucket;
 mod pruning;
 mod recall;
@@ -21,7 +22,7 @@ mod upload_hashes;
 
 use super::seen::Seen;
 use super::{
-    admission::parallel,
+    admission::{parallel, parallel_waiting, Spread, Waiting},
     checksum::{Algorithm, ComparisonAlgorithm, ComparisonDigest},
     client::{self, Metadata, Object, ObjectKind},
     file_body::SentSum,
@@ -54,7 +55,7 @@ use futures_util::{
 use serde::{Deserialize, Serialize};
 use std::sync::{OnceLock, RwLock};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs::File,
     os::unix::fs::{FileExt, MetadataExt},
     pin::pin,
@@ -329,6 +330,8 @@ pub(super) struct Engine {
     content_md5: std::sync::atomic::AtomicBool,
     /// What new downloaded files' directories let them have.
     file_permissions: std::sync::Mutex<local::CreationPermissions>,
+    /// New small files on a network filesystem.
+    gathering: Arc<new_files::Gathering>,
     outage: Arc<super::outage::Outage>,
     /// For a copy between two prefixes, the source service, with its own
     /// client, request limit and outage stop.
@@ -373,6 +376,13 @@ struct DownloadMapping {
     declared_size: bool,
 }
 impl Download {
+    /// The path of the file it puts in a directory, or none if it is for a
+    /// directory's marker. These keep their place in the plan, before what is
+    /// in the directory: how it is then decides whether it is new, and what is
+    /// reported of it.
+    fn fills(&self) -> Option<&str> {
+        (self.kind != ObjectKind::Dir).then_some(&self.path)
+    }
     /// Whether the size is a mapping's word for it. An object found with
     /// another size is looked up and copied as it is now.
     fn declares_size(&self) -> bool {
@@ -790,6 +800,7 @@ impl Engine {
             comparison_buffers: Default::default(),
             content_md5: content_md5.into(),
             file_permissions: Default::default(),
+            gathering: Default::default(),
             copy_tagging_unsupported: Default::default(),
             source_version: Arc::new(source_version),
             outage,
@@ -846,11 +857,25 @@ impl Engine {
             None => bail!("{}", super::outage::Outage::message()),
         }
     }
+    /// Whether files go to the directories beneath `root` in the order and in
+    /// the way that suits those best, as on a network filesystem files for one
+    /// directory wait for each other. With --copy-if everything stays as it is
+    /// elsewhere. It can compare the times of a directory, which writing in it
+    /// changes, and sees what the plan's order leads to.
+    fn suits_directories(&self, root: &Root) -> bool {
+        self.args.selection.expressions.update.is_none() && root.on_network_file_system()
+    }
+    /// How jobs are spread over directories, by the `path` of each.
+    fn spread<T>(&self, path: fn(&T) -> Option<&str>) -> Spread<T> {
+        let gathering = self.gathering.clone();
+        Spread::new(path, move || gathering.most())
+    }
     /// Stop the requests under way, and begin no others.
     fn cancel(&self) {
         self.cancelled.store(true, Relaxed);
         self.cancel_wake.notify_waiters();
         self.uploads.cancel();
+        self.gathering.runs.stop();
     }
     fn check_cancelled(&self) -> Result<()> {
         anyhow::ensure!(!self.cancelled.load(Relaxed), "S3 copy cancelled");
@@ -1233,9 +1258,10 @@ impl Engine {
                     let engine = self.clone();
                     let dst = destination.clone();
                     let dirs = directories.clone();
-                    // Admission invokes this closure in plan order. Preparing
-                    // here keeps queued downloads' directories untouched and
-                    // needs no lock shared by the running file transfers.
+                    // Admission invokes this closure for one job after another.
+                    // Preparing here keeps queued downloads' directories
+                    // untouched and needs no lock shared by the running file
+                    // transfers.
                     let prepared = self
                         .check_cancelled()
                         .and_then(|()| directory_access.prepare(&dst, std::slice::from_ref(&job)));
@@ -1315,7 +1341,13 @@ impl Engine {
                 let paths = plan.iter().filter(|_| moves);
                 let paths = paths.map(|job| (job.path.as_bytes(), job.kind == ObjectKind::Dir));
                 let alike = lookalikes::among(paths);
+                let has_times = service_times.len() != 0;
                 let mut timed = |job| (job, service_times.next().flatten());
+                let spreads = !self.args.dry_run && self.suits_directories(&destination.root);
+                let queue = |jobs: Vec<Planned>| match spreads {
+                    true => Waiting::spread(jobs, self.spread(|(job, _)| job.fills())),
+                    false => jobs.into(),
+                };
                 let mut end_if_failed = |result: Result<()>| {
                     if result.is_err() && !self.cancelled.load(Relaxed) {
                         // The rest cannot be copied, which ends the copy. The
@@ -1330,17 +1362,27 @@ impl Engine {
                     let signing =
                         async { end_if_failed(self.authorize_downloads(plan, ready).await) };
                     let copy = |job| copy((job, None));
-                    let copying =
-                        super::admission::parallel_stream(signed, Vec::new(), workers, copy);
+                    let none = match spreads {
+                        true => Waiting::spread(Vec::new(), self.spread(Download::fills)),
+                        false => Vec::new().into(),
+                    };
+                    let copying = super::admission::parallel_stream(signed, none, workers, copy);
                     let (signing, copying) = tokio::join!(signing, copying);
                     signing.and(copying)?;
                 } else if let Some(arriving) = arriving.filter(|_| !whole) {
                     let planning = async { end_if_failed(self.plan_rest(planning).await) };
-                    let first = plan.into_iter().map(timed).collect();
+                    let first = queue(plan.into_iter().map(timed).collect());
                     let copying =
                         super::admission::parallel_stream(arriving.jobs, first, workers, copy);
                     let (planning, copying) = tokio::join!(planning, copying);
                     early_start::ended(planning, copying)?;
+                } else if spreads && has_times {
+                    let plan = queue(plan.into_iter().map(timed).collect());
+                    parallel_waiting(plan, workers, copy).await?;
+                } else if spreads {
+                    // The plan is large. Pairs would take the same room again.
+                    let plan = Waiting::spread(plan, self.spread(Download::fills));
+                    parallel_waiting(plan, workers, |job| copy((job, None))).await?;
                 } else {
                     parallel(plan, workers, |job| copy(timed(job))).await?;
                 }
@@ -4695,16 +4737,25 @@ impl Engine {
                 return Ok(Outcome::ReplaceLocally(object.size));
             }
             directories.before_write(root, &path);
-            match self
-                .replace_from_local(
-                    root,
-                    &path,
-                    &object,
-                    (&metadata, expected_hash, explicit),
-                    checked,
-                )
-                .await?
-            {
+            // Another job can replace another name of this file meanwhile, which
+            // changes its change time. Then check and copy it again. That ends,
+            // as each time there is one name less.
+            let mut was = existing;
+            let replaced = loop {
+                let validation = (&metadata, expected_hash, explicit);
+                let copying =
+                    self.replace_from_local(root, &path, &object, validation, checked.clone());
+                let error = match copying.await {
+                    Ok(replaced) => break replaced,
+                    Err(error) => error,
+                };
+                let now = root.metadata_optional(&path).ok().flatten();
+                if !lost_a_name(was, now) {
+                    return Err(error);
+                }
+                was = now;
+            };
+            match replaced {
                 LocalReplacement::Done(bytes) => return Ok(Outcome::ReplaceLocally(bytes)),
                 // The file does not hold the object's contents after all:
                 // the object is downloaded as for any changed file.
@@ -5383,44 +5434,19 @@ impl Engine {
             // written. Without that, their contents are fetched twice.
             let arrived = (!compared).then(|| self.tuning.requests.arrived());
             let _arrived = arrived.flatten();
-            let engine = self.clone();
-            let root = root.clone();
-            let path = path.clone();
-            let metadata = metadata.clone();
             let size = object.size;
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                engine.check_cancelled()?;
-                let file = root.create_file(&partial, 0o600)?;
-                let m = file.metadata()?;
-                let identity = (m.dev(), m.ino());
-                let cleanup = PartialCleanup::new(&root, partial.clone(), identity);
-                if engine.args.sparse {
-                    file.set_len(size)?;
-                    crate::sparse::write_at(&file, &chunks.concat(), 0, false)?;
-                } else {
-                    super::writer::write_chunks(&file, &chunks)?;
-                }
-                crate::fsops::check_destination_writes(&file, &path_buf)?;
-                local::apply_file_metadata(
-                    &file,
-                    &metadata,
-                    &engine.args,
-                    replaced,
-                    explicit,
-                    || {
-                        local::CreationPermissions::shared_for_file(
-                            &engine.file_permissions,
-                            &root,
-                            &path,
-                        )
-                    },
-                )?;
-                engine.check_cancelled()?;
-                engine.publish_download(&root, &partial, &path, identity, replaces)?;
-                cleanup.disarm();
-                Ok(())
-            })
-            .await??;
+            let file = new_files::NewFile {
+                engine: self.clone(),
+                root: root.clone(),
+                path: path.clone(),
+                is_new: replaced.is_none() && replaces.is_none(),
+                chunks,
+                size,
+                metadata: metadata.clone(),
+                replaced,
+                explicit,
+            };
+            file.place(partial, replaces).await?;
             return Ok(Some(size));
         }
         let SingleBody::Request(initial, initial_slot) = body else {
@@ -5833,6 +5859,12 @@ impl Engine {
         let (donor, output, size) = (existing.clone(), staged.clone(), before.len());
         let sparse = self.args.sparse;
         tokio::task::spawn_blocking(move || {
+            #[cfg(debug_assertions)]
+            crate::fsops::test_race_barrier(
+                "SYQ_TEST_S3_LOCAL_COPY_READY_FILE",
+                "SYQ_TEST_S3_LOCAL_COPY_CONTINUE_FILE",
+                "copy of a file at the destination",
+            )?;
             if sparse {
                 output.set_len(size)?;
                 crate::fsops::copy_donor_range(&donor, &output, (0, size), false)?;
@@ -6484,6 +6516,16 @@ struct MatchedFile {
     replaced: crate::fsops::Replaced,
 }
 
+/// Whether a file is still as it `was`, except that another name of it is gone.
+fn lost_a_name(
+    was: Option<crate::rooted::RootMetadata>,
+    now: Option<crate::rooted::RootMetadata>,
+) -> bool {
+    let file = |m: crate::rooted::RootMetadata| (m.dev, m.ino, m.len, m.mtime, m.mtime_nsec);
+    was.zip(now)
+        .is_some_and(|(was, now)| file(was) == file(now) && now.nlink < was.nlink)
+}
+
 /// What `replace_from_local` did.
 enum LocalReplacement {
     /// It replaced the file, which counts this many bytes as transferred.
@@ -6655,6 +6697,7 @@ mod tests {
             comparison_buffers: Default::default(),
             content_md5: Default::default(),
             file_permissions: Default::default(),
+            gathering: Default::default(),
             copy_tagging_unsupported: Default::default(),
             source_version: Arc::new(source_version),
             outage,
