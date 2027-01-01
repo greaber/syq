@@ -745,19 +745,21 @@ pub(super) fn run(args: Args) -> Result<i32> {
                 );
                 Ok(())
             };
+            // Another program can still replace an object of a move. Another machine signs
+            // for a deletion without this.
+            let checks = match listed.is_some() && authorization.is_none() {
+                true => delete::Checks::of(&options, entries.len()),
+                false => delete::Checks::Nothing,
+            };
             let deleter = delete::Deleter {
                 client: &client,
                 bucket: &options.bucket,
                 concurrency: crate::deletion::Concurrency::s3(&args),
-                individual: args.storage.remove.individual_deletes(&options, authorization.is_some()),
+                individual: checks == delete::Checks::Single
+                    || args.storage.remove.individual_deletes(&options, authorization.is_some()),
                 retries: options.retries,
             };
-            // AWS checks the ETag of each object in a batch, which costs nothing.
-            // Cloudflare, Tigris and Backblaze ignore it there, and Google refuses the
-            // batch. Another machine signs for a deletion without this.
-            let conditional = listed.is_some()
-                && authorization.is_none()
-                && listing::aws_bucket(endpoint, &options.bucket);
+            let conditional = checks != delete::Checks::Nothing;
             let identify = |entry: &Entry| delete::Target {
                 key: entry.key.clone(),
                 version: entry.version.clone(),

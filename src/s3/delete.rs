@@ -25,8 +25,40 @@ pub(super) struct Target {
     pub key: String,
     pub version: Option<String>,
     /// Delete the object only if it still has this ETag. Only for a service that is
-    /// known to check it: others ignore it in a batch, or refuse the whole batch.
+    /// known to check it ([`Checks`]).
     pub etag: Option<String>,
+}
+
+/// How to have a service delete objects only if they have the ETags that they should.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Checks {
+    Batches,
+    /// One object at a time.
+    Single,
+    /// It doesn't check, as far as is known. Google ignores the ETag, or refuses a batch
+    /// with any. Backblaze refuses it, but ignores it in a batch.
+    Nothing,
+}
+impl Checks {
+    /// The most objects to delete one at a time on AWS. It takes twice as long for a
+    /// batch if it has to check ETags: 1.4 s for 1,000 objects, which took 0.6 s one at
+    /// a time. With more objects, batches that overlap are as fast, and take less CPU.
+    const FEW: usize = 2000;
+
+    /// For so many objects.
+    pub fn of(options: &super::Options, objects: usize) -> Self {
+        if super::listing::aws_bucket(options.endpoint.as_deref(), &options.bucket) {
+            match objects <= Self::FEW {
+                true => Self::Single,
+                false => Self::Batches,
+            }
+        } else if options.is_tigris() || options.is_cloudflare() {
+            // They ignore the ETags in a batch.
+            Self::Single
+        } else {
+            Self::Nothing
+        }
+    }
 }
 
 impl Target {
@@ -60,7 +92,9 @@ impl Failure {
             os_kind,
             attempts: 1,
             changed: code == Some("PreconditionFailed"),
-            bulk_retry: false,
+            // Someone replaced or deleted the object at the same time. Another try shows
+            // what is there now.
+            bulk_retry: code == Some("ConditionalRequestConflict"),
             throttled: super::retry::throttled(code, status),
         }
     }
@@ -409,7 +443,7 @@ impl Deleter<'_> {
                                 error.code(),
                                 None,
                             );
-                            failure.bulk_retry = failure.retryable == "yes";
+                            failure.bulk_retry |= failure.retryable == "yes";
                             Err(failure)
                         } else if let Some(deleted) = deleted.get(&id) {
                             if let Some(version) = target.version.as_deref() {
