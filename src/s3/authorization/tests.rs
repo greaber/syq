@@ -467,8 +467,18 @@ fn explicitly_approved_acl_headers_cannot_be_replaced() {
         .permits(&request.clone().header("x-amz-acl", "public-read"))
         .is_err());
     assert!(permission
-        .permits(&request.header("x-amz-grant-read", "uri=anyone"))
+        .permits(&request.clone().header("x-amz-grant-read", "uri=anyone"))
         .is_err());
+    permission
+        .headers
+        .insert(("x-goog-acl".into(), "public-read".into()));
+    let public = request.header("x-goog-acl", "public-read");
+    assert!(
+        permission.permits(&public).is_err(),
+        "one that is not shown"
+    );
+    permission.acl = [("x-goog-acl".into(), "public-read".into())].into();
+    permission.permits(&public).unwrap();
 }
 
 #[test]

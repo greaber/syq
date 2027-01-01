@@ -96,6 +96,7 @@ impl std::str::FromStr for Header {
             || name.starts_with("x-amz-checksum-")
             || name.starts_with("x-amz-meta-syq-")
             // The same in the form of Google Cloud Storage.
+            || matches!(name, "x-goog-content-sha256" | "x-goog-date")
             || matches!(name, "x-goog-if-generation-match" | "x-goog-metadata-directive")
             || name.starts_with("x-goog-copy-source")
             || name.starts_with("x-goog-meta-syq-")
