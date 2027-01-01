@@ -19,9 +19,15 @@ Examples from a checkout with a release build:
 Use absolute paths for remote files. $HOME holds up to 256 MiB in a
 temporary filesystem. For larger transfers create a fresh directory in
 /dev/shm or on disk and clean up your own files. End the command to reset
-the network, SSH sessions, helper installation and history. Use the same
-invocation to exercise reuse. For a cold login to an installed helper,
-prepare the helper first, then use a new client runtime directory.
+the network, SSH sessions, helper installation and default history. Use
+one invocation to exercise reuse. For a cold login to an installed helper,
+prepare the helper first, then give the next command fresh TMPDIR and
+XDG_RUNTIME_DIR directories under /run/home. Keep their names short
+for OpenSSH control sockets. To reset tuning history as well, give
+the command a fresh XDG_CACHE_HOME.
+
+The command inherits syq options and tuning overrides. For a fixed
+comparison scripts/check-network-replay.py clears those settings.
 
 Use plain ssh. A script passed to -e can disable the faster login.
 Explicit --syq-path or --rsync-path can change the initial handshake too.
@@ -33,14 +39,16 @@ queue and separates storage for packets in flight from the burst buffer.
 Use --queue-packets to vary that buffer. 1,024 is a starting point, not
 an estimate of a provider's queue. The rates include Ethernet overhead
 for full-sized frames. Leave out a rate for no artificial limit that way.
-MTU is 1,500 bytes. Both peers start with Cubic and 4/6 MiB TCP send/receive
+MTU is 1,500 bytes. Both peers start with Cubic and 4/32 MiB TCP send/receive
 limits. Kernel UDP buffer limits and timer resolution depend on the host.
 
-Use this to count trips and compare large effects on steady links. Check
-the actual route, login reuse, traffic and counters. The stderr summary
-covers the entire command. Drops at the delay stage are a fixture limit.
+Use this for large effects and approximate trip counts on steady links.
+Check the actual route, login reuse, traffic and counters. The stderr summary
+covers the entire command. Drops at the delay stage fail the run.
+Interface and queue drop counts can overlap. Do not add them together.
 Rate drops, endpoint buffer errors and TCP retransmissions are different
-events. Test both orders and several queues on a quiet machine. Results
+events. Packet processing on several CPUs can reorder datagrams.
+Compare both orders and several queues on a quiet machine. Results
 that change with buffering, CPU load or the interval between commands
 are conditional. A bandwidth and an RTT cannot predict the UDP repairs
 on a particular path or which side of a readiness race wins after a
@@ -96,7 +104,7 @@ def link(rtt, up, down, queue, block):
     # TCP buffer limits. Use the same Cubic profile as the reference peers.
     for node in ("", "far"):
         run(*inside(node), "sysctl", "-qw", "net.ipv4.tcp_congestion_control=cubic",
-            "net.ipv4.tcp_wmem=4096 16384 4194304", "net.ipv4.tcp_rmem=4096 131072 6291456")
+            "net.ipv4.tcp_wmem=4096 16384 4194304", "net.ipv4.tcp_rmem=4096 131072 33554432")
     for rate, first, second, dev in ((up, "a", "b", "east"), (down, "b", "a", "west")):
         tc = ["tc", "qdisc", "add", "dev", dev, "root", "netem"]
         if rate:
@@ -108,9 +116,9 @@ def link(rtt, up, down, queue, block):
     if block:
         rules = ["create table inet test",
                  "add chain inet test input { type filter hook input priority 0; }",
-                 "add rule inet test input meta l4proto udp counter drop"]
+                 "add rule inet test input iifname west meta l4proto udp counter drop"]
         if block == "direct":
-            rules.append("add rule inet test input tcp dport != 2222 counter drop")
+            rules.append("add rule inet test input iifname west tcp dport != 2222 counter drop")
         run(*inside("far"), "nft", "-f", "-", text=True, input="\n".join(rules) + "\n")
 
 
@@ -121,7 +129,7 @@ def configure():
     home.mkdir(mode=0o700)
     run("mount", "-t", "tmpfs", "-o", "mode=700,nosuid,nodev,size=256M", "tmpfs", home)
     user = pwd.getpwuid(os.getuid()).pw_name
-    passwd = home / "passwd"
+    passwd = Path("/run/passwd")
     passwd.write_text(f"{user}:x:{os.getuid()}:{os.getgid()}::{home}:/bin/sh\n")
     run("mount", "--bind", passwd, "/etc/passwd")
     if Path("/etc/ssh/ssh_config").exists():
@@ -131,7 +139,10 @@ def configure():
             del os.environ[key]
     for role in ("client", "server"):
         (home / role).mkdir(mode=0o700)
-    os.environ.update(HOME=str(home), USER=user, LOGNAME=user, XDG_RUNTIME_DIR=str(home / "client"))
+    # Linux syq keeps reusable login sockets in TMPDIR, even when
+    # XDG_RUNTIME_DIR is set. Keep both ends inside this invocation.
+    os.environ.update(HOME=str(home), USER=user, LOGNAME=user,
+                      XDG_RUNTIME_DIR=str(home / "client"), TMPDIR=str(home / "client"))
     directory = home / ".ssh"
     directory.mkdir(mode=0o700)
     for name in ("id_ed25519", "host"):
@@ -153,7 +164,7 @@ HostKey {directory}/host
 PidFile none
 AuthorizedKeysFile {directory}/id_ed25519.pub
 AuthenticationMethods publickey
-SetEnv XDG_RUNTIME_DIR={home}/server
+SetEnv XDG_RUNTIME_DIR={home}/server TMPDIR={home}/server
 UsePAM no
 DisableForwarding yes
 PermitTTY no
@@ -180,7 +191,19 @@ def statistics():
                     if name in ("RetransSegs", "RcvbufErrors", "SndbufErrors"):
                         counters[name] = int(value)
         queues[label] = counters
-    print("SSH network", json.dumps(queues), file=sys.stderr)
+    # A busy veth may drop a packet before it reaches any qdisc.
+    links = {}
+    for node in ("", "a", "b", "far"):
+        data = subprocess.check_output([*inside(node), "ip", "-j", "-s", "link", "show"])
+        for row in json.loads(data):
+            if row["ifname"] in ("east", "west"):
+                stats = row["stats64"]
+                links[(node or "client") + "." + row["ifname"]] = {
+                    end: stats[end]["dropped"] for end in ("rx", "tx")
+                }
+    print("SSH network", json.dumps(dict(queues, link_drops=links)), file=sys.stderr)
+    if any(v["drops"] for k, v in queues.items() if k.endswith("_delay")):
+        sys.exit("SSH network exceeded the delay queue. Discard these timings.")
 
 
 def execute(command, server):
@@ -214,12 +237,17 @@ def main():
     if not daemon:
         sys.exit("test_network.py --ssh needs sshd on PATH")
     link(*map(float, sys.argv[1:4]), int(sys.argv[4]), sys.argv[5])
-    config = configure()
+    # OpenSSH rejects group-writable configuration and authorized keys.
+    previous = os.umask(0o077)
+    try:
+        config = configure()
+    finally:
+        os.umask(previous)
     command = sys.argv[6:]
     # Drop setup capabilities for both the daemon and the client.
     server = [*inside("far"), "setpriv", "--no-new-privs", "--bounding-set=-all", "--inh-caps=-all",
               "--ambient-caps=-all", os.path.abspath(daemon), "-D", "-e", "-f", config]
-    with subprocess.Popen(server, stdin=subprocess.DEVNULL) as process:
+    with subprocess.Popen(server, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL) as process:
         try:
             until = time.monotonic() + 5
             while process.poll() is None and time.monotonic() < until:

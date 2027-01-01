@@ -132,7 +132,7 @@ assert changed == (os.environ["ADMIN"] == "yes")
         self.assertIn("udp counter drop", firewall)
         self.assertIn("tcp dport != 2222 counter drop", firewall)
 
-    def test_ssh_link_reaches_a_private_peer_and_returns_the_command_status(self):
+    def require_ssh_link(self):
         import shutil
 
         for tool in ("sshd", "ssh", "ssh-keygen", "ethtool", "ss", "nft", "tc", "nsenter"):
@@ -143,27 +143,62 @@ assert changed == (os.environ["ADMIN"] == "yes")
         if subprocess.run(["unshare", "-rn", "tc", "qdisc", "add", "dev", "lo", "root", "netem"],
                           stderr=subprocess.DEVNULL).returncode:
             self.skipTest("this kernel has no netem")
+
+    def test_ssh_link_reaches_a_private_peer_and_returns_the_command_status(self):
+        self.require_ssh_link()
         probe = """
 from pathlib import Path
 import os, pwd, subprocess
 assert os.environ["HOME"] == pwd.getpwuid(os.getuid()).pw_dir == "/run/home"
+assert os.environ["TMPDIR"] == os.environ["XDG_RUNTIME_DIR"] == "/run/home/client"
+assert os.umask(0o077) == 0
+assert Path("/run/home/.ssh/config").stat().st_mode & 0o077 == 0
 assert not subprocess.check_output(["ip", "route", "show", "default"])
 assert "east" in subprocess.check_output(["ip", "route", "get", "10.99.2.2"], text=True)
-remote = subprocess.check_output(["ssh", "far", "readlink /proc/self/ns/net; grep CapEff /proc/self/status"],
+remote = subprocess.check_output(["ssh", "far", "readlink /proc/self/ns/net; grep CapEff /proc/self/status; printenv TMPDIR"],
                                  text=True).splitlines()
 assert remote[0] != os.readlink("/proc/self/ns/net")
 assert int(remote[1].split()[1], 16) == 0
+assert remote[2] == "/run/home/server"
 assert int(Path("/proc/self/status").read_text().split("CapEff:")[1].split()[0], 16) == 0
 raise SystemExit(7)
 """
         result = subprocess.run([sys.executable, SCRIPTS / "test_network.py", "--ssh", "--rtt", ".5",
                                  "--up-mbit", "100", "--block", "udp", sys.executable, "-c", probe],
-                                text=True, capture_output=True, timeout=20)
+                                text=True, capture_output=True, timeout=20, umask=0)
         self.assertEqual(result.returncode, 7, result.stderr)
         stats = json.loads(result.stderr.split("SSH network ")[-1])
         for queue in ("up_rate", "up_delay", "down_delay"):
             self.assertGreater(stats[queue]["bytes"], 0)
         self.assertNotIn("down_rate", stats)
+        self.assertEqual(len(stats["link_drops"]), 6)
+        self.assertIn("rx", stats["link_drops"]["far.west"])
+
+    def test_stopping_ssh_launcher_also_ends_a_separate_session(self):
+        import select
+
+        self.require_ssh_link()
+        # A detached worker holds stdout open. EOF verifies the namespace
+        # went away even though only the launcher's PID got a signal.
+        worker = "import os, time; os.setsid(); print('ready', flush=True); time.sleep(60)"
+        with subprocess.Popen([sys.executable, SCRIPTS / "test_network.py", "--ssh",
+                               sys.executable, "-c", worker], stdout=subprocess.PIPE) as launcher:
+            try:
+                self.assertTrue(select.select([launcher.stdout], [], [], 15)[0])
+                self.assertEqual(launcher.stdout.readline(), b"ready\n")
+                launcher.terminate()
+                launcher.communicate(timeout=5)
+                self.assertNotEqual(launcher.returncode, 0)
+            finally:
+                launcher.kill()
+
+    def test_replay_lists_only_the_revisions_it_needs(self):
+        cmd = [sys.executable, SCRIPTS / "check-network-replay.py", "--revisions"]
+        single = subprocess.check_output([*cmd, "tcp-auto"], text=True).splitlines()
+        pair = subprocess.check_output([*cmd, "tcp-auto", "tcp-four"], text=True).splitlines()
+        self.assertEqual(len(single), 1)
+        self.assertEqual(single, pair)
+        self.assertEqual(subprocess.run([*cmd, "typo"], capture_output=True).returncode, 2)
 
     def test_replay_checks_differences_even_when_each_time_is_close(self):
         import contextlib

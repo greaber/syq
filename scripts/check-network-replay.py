@@ -13,7 +13,8 @@ by the first 12 characters of each commit. To prepare it from a full clone:
   scripts/check-network-replay.py target/reference
 
 Give case names after the directory to select a subset, for example
-names tcp-auto tcp-four. Use nft and a kernel with pidfd support. The
+names tcp-auto tcp-four. Give the same names directly after --revisions
+to list just their builds. Use nft and a kernel with pidfd support. The
 runner creates a fresh network for each sequence and tests the final
 command. It compares medians over four rounds in alternating order.
 
@@ -26,9 +27,10 @@ and five percentage points for bulk copies.
 
 This is a manual accuracy check against historical builds. A MISS
 returns failure and marks a comparison the lab cannot support on this
-machine. In particular expect misses for blocked-probe timing and UDP
-traffic under load. See scripts/ssh_network.py for limits. Do not use
-these times as current syq benchmarks.
+machine. In particular, blocked probes, small differences in login time,
+nearby startup, and UDP traffic under load can miss. Even gigabit rates
+can be CPU-limited. See scripts/ssh_network.py for limits. Do not use
+these observations as current syq benchmarks.
 """
 import argparse
 from dataclasses import dataclass
@@ -99,7 +101,17 @@ CASES = {
     "bulk-download": Case(DEFAULT, 2354, "udp", 100 * MIB, download=True, udp_mib=102.72),
     "tcp-cap": Case(GIGABIT, 9188, "tcp", 1024 * MIB, form="rsync", primer=True,
                     options=("--resource-limits", "workers=4")),
+    # Further checks set aside for the final endpoint configuration.
+    "tiny-upload": Case(DEFAULT, 1287, "ssh+udp", 4096),
+    "four-files": Case(DEFAULT, 315, "udp", 900000, 4, download=True, prior=1),
+    "bulk-upload": Case(DEFAULT, 2683, "udp", 100 * MIB, udp_mib=102.68),
+    "ssh-folder": Case(DEFAULT, 2177, "ssh", 20000, 64, "rsync", block="direct"),
+    "repeat-bulk": Case(DEFAULT, 900, "udp", 100 * MIB, download=True, prior=2, udp_mib=102.71),
 }
+
+RESERVED = {"blocked-download", "fallback", "ssh-only", "unchanged", "download",
+            "near", "bulk-download", "tcp-cap", "tiny-upload", "four-files", "bulk-upload",
+            "ssh-folder", "repeat-bulk"}
 
 
 def counters():
@@ -175,6 +187,11 @@ def sample(binary, case, root):
     # Only ever target our own fresh directory, including for --delete.
     root = root / "sequence"
     root.mkdir(mode=0o700)
+    # The reference commands used no site-specific options or credentials.
+    for variable in list(os.environ):
+        if variable.startswith("SYQ_"):
+            del os.environ[variable]
+    os.environ["SYQ_NO_UPDATE_CHECK"] = "1"
     monitor(case.download)
     source = root / "source"
     fixture(source, case.size, case.count)
@@ -191,9 +208,9 @@ def sample(binary, case, root):
     for index in range(case.prior + 1):
         dest = root / ("existing" if "--delete" in case.options else f"copy{index}")
         dest.mkdir(exist_ok=True)
-        before = counters()
         if next_copy:
             time.sleep(max(0, next_copy - time.monotonic()))
+        before = counters()
         elapsed = copy(binary, case, source, dest)
         next_copy = time.monotonic() + case.gap
         traffic = {k: v - before[k] for k, v in counters().items()}
@@ -208,6 +225,9 @@ def sample(binary, case, root):
 
 def trial(directory, name):
     case = CASES[name]
+    # Ping RTT. For each direction use the median of the four highest
+    # 2 s transmit rates, one peak per real 1 GiB transfer. These are
+    # achieved rates, not measurements of the underlying link capacity.
     profile = ["--rtt", "106", "--up-mbit", "4352", "--down-mbit", "4796"]
     if case.revision == GIGABIT:
         profile = ["--rtt", ".58", "--up-mbit", "1000", "--down-mbit", "1000"]
@@ -239,7 +259,8 @@ def compare(results):
         ok = (abs(ms - case.ms) <= margin and routes == [case.transport]
               and all(r["login"] == login for r in rows)
               and (not case.udp_mib or abs(udp / case.udp_mib - 1) <= .05))
-        print(f"{'ok' if ok else 'MISS':4} {name:18} real {case.ms:4} ms  replay {ms:6.1f} ms  "
+        group = "reserved" if name in RESERVED else "setup"
+        print(f"{'ok' if ok else 'MISS':4} {name:18} {group:8} real {case.ms:4} ms  replay {ms:6.1f} ms  "
               f"UDP {udp:6.2f} MiB  {','.join(routes)}  logins {sum(r['login'] for r in rows)}/{len(rows)}")
         if not ok:
             misses.append(name)
@@ -271,6 +292,8 @@ def main():
     parser.add_argument("directory", type=Path, nargs="?")
     parser.add_argument("cases", nargs="*")
     args = parser.parse_args()
+    if args.revisions and args.directory is not None:
+        args.cases.insert(0, str(args.directory))
     names = list(dict.fromkeys(args.cases or CASES))
     if set(names) - CASES.keys():
         parser.error("choose from " + ", ".join(CASES))

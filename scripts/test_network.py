@@ -27,10 +27,15 @@ The --s3 server keeps its files in memory and ends with COMMAND.
 
 --rtt also keeps the ports of closed connections held for a minute, as they
 are towards a distant server. Loopback otherwise reuses them early.
-For performance comparisons use --ssh to limit bandwidth away from the
-sender, separately in each direction. See scripts/ssh_network.py for
-examples and limits, and scripts/check-network-replay.py for reference
-measurements.
+For a shared loopback limit (also with --s3), use --rtt 50 --net-admin
+and change the queue inside COMMAND. Give tc half the round trip.
+
+  tc qdisc change dev lo root netem delay 25ms rate 1gbit limit 1000000
+
+That queue combines both directions and can drop packets at the sender.
+For SSH comparisons use --ssh to limit bandwidth away from the sender,
+separately in each direction. See scripts/ssh_network.py for examples
+and limits, and scripts/check-network-replay.py for reference measurements.
 
 On macOS COMMAND runs on the host's network.
 """
@@ -201,6 +206,16 @@ def main():
         command = [sys.executable, local_storage.__file__, server, *command]
         memory = local_storage.DATA
     command = isolated(command, rtt=args.rtt, net_admin=args.net_admin, memory=memory, ssh=ssh)
+    if ssh:
+        # unshare --fork can ignore signals sent to its PID alone. Keep a
+        # signalable parent and tie unshare to it, including on SIGKILL.
+        # Check the parent after setting pdeathsig to close the startup race.
+        import signal
+        import subprocess
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        status = subprocess.call(["setpriv", "--pdeathsig", "KILL", "sh", "-c",
+                                  '[ "$PPID" = "$0" ] && exec "$@"', str(os.getpid()), *command])
+        sys.exit(status if status >= 0 else 128 - status)
     os.execvp(command[0], command)
 
 
