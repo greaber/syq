@@ -240,7 +240,7 @@ impl HttpClient for Transport {
 impl HttpConnector for Transport {
     fn call(&self, mut request: HttpRequest) -> HttpConnectorFuture {
         // A helper does not know that, and gives every try as long as a later one.
-        if !super::super::tuning::is_sent_again() {
+        if request.method() == "PUT" && !super::super::tuning::is_sent_again() {
             request.add_extension(Limit(PART_TIMEOUT));
         }
         self.send(request, Pool::current())
