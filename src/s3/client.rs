@@ -2122,6 +2122,8 @@ pub(super) async fn list_limited(
                 Some(slots) => Some(slots.acquire().await?),
                 None => None,
             };
+            let began = self.began.load(Relaxed);
+            let alone = prefix == self.root && first && start_after.is_none() && !began;
             let page = async {
                 let Some(begun) = begun else {
                     return self.inner.page(prefix, delimiter, token, start_after).await;
@@ -2129,26 +2131,28 @@ pub(super) async fn list_limited(
                 let (tell, told) = oneshot::channel();
                 let page = self.inner.page_begun(prefix, token, start_after, tell);
                 tokio::pin!(page);
-                tokio::select! {
+                let entries = tokio::select! {
                     biased;
-                    Ok(entries) = told => {
-                        // Only a page that others follow tells this.
-                        self.goes_on.store(true, Relaxed);
-                        // The listing may have ended.
-                        let _ = begun.send(entries);
-                    }
+                    Ok(entries) = told => entries,
                     page = &mut page => return page,
-                }
+                };
+                // Only a page that others follow tells this.
+                self.goes_on.store(true, Relaxed);
+                // Copies can begin now, so the rest of this page counts with them.
+                let _slot = match self.beside_copies.filter(|_| alone) {
+                    Some(requests) => Some(requests.acquire().await),
+                    None => None,
+                };
+                // The listing may have ended.
+                let _ = begun.send(entries);
                 page.await
             };
-            let began = self.began.load(Relaxed);
             let page = async {
                 match began {
                     true => transport::apart(page).await,
                     false => page.await,
                 }
             };
-            let alone = prefix == self.root && first && start_after.is_none() && !began;
             let page = match self.requests.or(self.beside_copies.filter(|_| !alone)) {
                 Some(requests) => requests.acquire().await.run(page).await,
                 None => page.await,

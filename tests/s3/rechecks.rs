@@ -46,6 +46,8 @@ struct State {
     /// Milliseconds before an answer to a question, and before the second half of
     /// an object.
     slow: AtomicUsize,
+    /// Milliseconds between the halves of each page that others follow.
+    halves: AtomicUsize,
     pauses: AtomicUsize,
     /// Refuse a listing that starts after a key.
     from_start_only: AtomicBool,
@@ -360,6 +362,20 @@ fn respond(
             if state.google.load(Ordering::Relaxed) {
                 fields.push(("x-goog-metageneration".into(), "1".into()));
             }
+            let pause = state.halves.load(Ordering::Relaxed);
+            if more && pause > 0 {
+                drop(objects);
+                // It is under way until all of it is sent.
+                let active = state.active.fetch_add(1, Ordering::Relaxed) + 1;
+                state.most.fetch_max(active, Ordering::Relaxed);
+                fields.push(("Content-Length".into(), text.len().to_string()));
+                let (first, rest) = text.split_at(text.len() / 2);
+                reply_and_stay(socket, 200, &fields, first.as_bytes(), false);
+                thread::sleep(Duration::from_millis(pause as u64));
+                state.active.fetch_sub(1, Ordering::Relaxed);
+                let _ = socket.write_all(rest.as_bytes());
+                return;
+            }
             reply_and_stay(socket, 200, &fields, text.as_bytes(), false);
             if let Some(then) = *state.then.lock().unwrap() {
                 then(&about, &mut objects);
@@ -466,6 +482,7 @@ impl Store {
             reversed,
             order: Mutex::default(),
             slow: AtomicUsize::new(0),
+            halves: AtomicUsize::new(0),
             pauses: AtomicUsize::new(0),
             from_start_only: AtomicBool::new(false),
             unlisted: AtomicBool::new(false),
