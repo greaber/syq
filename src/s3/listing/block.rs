@@ -224,6 +224,15 @@ impl Piece {
         }
         low
     }
+    /// The objects by directory, in the order of their keys. All keys start with what comes
+    /// before `from`. So a directory comes again after one that is in it.
+    pub fn groups(&self, from: usize) -> Groups<'_> {
+        Groups {
+            piece: self,
+            from,
+            at: 0,
+        }
+    }
     /// Only the first `some`.
     pub fn truncate(&mut self, some: usize) {
         self.range.end = self.range.end.min(self.range.start + some);
@@ -231,6 +240,91 @@ impl Piece {
     /// Without the first `some`.
     pub fn skip(&mut self, some: usize) {
         self.range.start = self.range.end.min(self.range.start + some);
+    }
+}
+
+/// Objects that follow each other in one directory, and are all plain or all not.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::s3) struct Group<'a> {
+    /// Which ones of the piece.
+    pub objects: Range<usize>,
+    /// The start of their keys up to the last slash, with that.
+    pub directory: &'a str,
+    /// Whether what comes after `from` is a path that a file can have, as it is. Otherwise
+    /// one of its components is empty, `.`, `..` or longer than 255 bytes, it holds a NUL,
+    /// or the key names a directory itself.
+    pub plain: bool,
+    /// Whether the keys need no encoding in the path of a request.
+    pub verbatim: bool,
+}
+
+pub(in crate::s3) struct Groups<'a> {
+    piece: &'a Piece,
+    from: usize,
+    at: usize,
+}
+
+/// What can be wrong with some bytes of a key.
+const NUL: u8 = 1;
+const ENCODED: u8 = 2;
+const SLASH: u8 = 4;
+/// For every byte, which of these it is.
+static KINDS: [u8; 256] = {
+    let mut kinds = [ENCODED; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        kinds[byte] = match byte as u8 {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => 0,
+            b'/' => SLASH,
+            0 => NUL | ENCODED,
+            _ => ENCODED,
+        };
+        byte += 1;
+    }
+    kinds
+};
+fn kinds(text: &str) -> u8 {
+    let bytes = text.as_bytes().iter();
+    bytes.fold(0, |kinds, &byte| kinds | KINDS[usize::from(byte)])
+}
+fn is_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && name.len() <= 255
+}
+
+impl<'a> Iterator for Groups<'a> {
+    type Item = Group<'a>;
+    fn next(&mut self) -> Option<Group<'a>> {
+        let (start, len) = (self.at, self.piece.len());
+        if start == len {
+            return None;
+        }
+        let first = self.piece.key(start);
+        let end = memchr::memrchr(b'/', first.as_bytes()).map_or(0, |slash| slash + 1);
+        let (directory, name) = first.split_at(end);
+        let inner = directory.get(self.from..).unwrap_or_default();
+        let known = kinds(directory);
+        let whole = known & NUL == 0 && inner.split_terminator('/').all(is_name);
+        let plain = |name: &str, kinds: u8| whole && kinds & NUL == 0 && is_name(name);
+        let mut all = kinds(name);
+        let group = plain(name, all);
+        self.at += 1;
+        while self.at < len {
+            let Some(name) = self.piece.key(self.at).strip_prefix(directory) else {
+                break;
+            };
+            let kinds = kinds(name);
+            if kinds & SLASH != 0 || plain(name, kinds) != group {
+                break;
+            }
+            all |= kinds;
+            self.at += 1;
+        }
+        Some(Group {
+            objects: start..self.at,
+            directory,
+            plain: group,
+            verbatim: (known | all) & ENCODED == 0,
+        })
     }
 }
 
@@ -316,5 +410,83 @@ mod tests {
         assert!(piece.keys().eq(["k2", "k3", "k4", "k5", "k6"]));
         piece.skip(9);
         assert!(piece.is_empty() && piece.first().is_none() && piece.iter().len() == 0);
+    }
+
+    fn piece(keys: &[&str]) -> Piece {
+        let entries = keys.iter().map(|key| entry(key, None, None, None));
+        entries.collect::<Block>().into()
+    }
+
+    #[test]
+    fn objects_are_grouped_by_directory() {
+        let keys = [
+            "p/a", "p/b", "p/d/", "p/d/1", "p/d/2", "p/d/e/1", "p/d/f", "p/d=1/x", "p/z",
+        ];
+        let mut piece = piece(&keys);
+        let groups = |piece: &Piece| -> Vec<(Range<usize>, String, bool, bool)> {
+            let groups = piece.groups("p/".len());
+            groups
+                .map(|group| {
+                    let directory = group.directory.to_owned();
+                    (group.objects, directory, group.plain, group.verbatim)
+                })
+                .collect()
+        };
+        let group = |objects, directory: &str, plain, verbatim| {
+            (objects, directory.to_owned(), plain, verbatim)
+        };
+        let all = [
+            group(0..2, "p/", true, true),
+            // The marker.
+            group(2..3, "p/d/", false, true),
+            group(3..5, "p/d/", true, true),
+            group(5..6, "p/d/e/", true, true),
+            group(6..7, "p/d/", true, true),
+            group(7..8, "p/d=1/", true, false),
+            group(8..9, "p/", true, true),
+        ];
+        assert_eq!(groups(&piece), all);
+        piece.skip(4);
+        piece.truncate(2);
+        let some = [
+            group(0..1, "p/d/", true, true),
+            group(1..2, "p/d/e/", true, true),
+        ];
+        assert_eq!(groups(&piece), some);
+        piece.truncate(0);
+        assert!(groups(&piece).is_empty());
+    }
+
+    /// Plain means the same as to the rest of a copy.
+    #[test]
+    fn plain_keys_are_paths_as_they_are() {
+        let long = "n".repeat(255);
+        let (fits, too_long) = (format!("p//{long}/{long}"), format!("p//{long}n"));
+        for (key, plain) in [
+            ("p//a", true),
+            ("p//a b/é\n", true),
+            ("p//.a/..b/c.", true),
+            (&fits, true),
+            (&too_long, false),
+            ("p//", false),
+            ("p//a/", false),
+            ("p///a", false),
+            ("p//a//b", false),
+            ("p//.", false),
+            ("p//./a", false),
+            ("p//a/..", false),
+            ("p//a/../b", false),
+            ("p//a\0", false),
+            ("p//a\0/b", false),
+        ] {
+            // What is before that does not count.
+            let piece = piece(&[key]);
+            let group = piece.groups("p//".len()).next().unwrap();
+            assert_eq!(group.plain, plain, "{key:?}");
+            let path = crate::s3::local::key_path(&key.as_bytes()["p//".len()..]);
+            let usual = path.is_ok_and(|path| path == key["p//".len()..] && !path.is_empty());
+            assert!(!plain || usual, "{key:?}");
+            assert!(plain || !usual || key.len() > 255, "{key:?}");
+        }
     }
 }
