@@ -1364,11 +1364,16 @@ impl Ranges {
             .collect()
     }
 
-    /// The requests there is room for.
-    fn requests(&mut self) -> Vec<Request> {
+    /// The requests there is room for, and whether each needs a new connection. The first
+    /// of all may find that of something before the listing.
+    fn requests(&mut self) -> Vec<(Request, bool)> {
+        let (open, active) = (self.connections.max(1), self.active);
         let requests = self.next_requests();
         self.connections = self.connections.max(self.active);
+        let requests = requests.into_iter().zip(active + 1..);
         requests
+            .map(|(request, active)| (request, active > open))
+            .collect()
     }
 
     fn next_requests(&mut self) -> Vec<Request> {
@@ -1657,7 +1662,7 @@ pub(super) async fn enumerate(
             false => Vec::new(),
         };
         changed = !requests.is_empty();
-        for request in requests {
+        for (request, opens) in requests {
             active.push(match &request.directory {
                 Some(_) => Either::Left(async move {
                     let directory = request.directory.as_deref().unwrap_or_default();
@@ -1668,11 +1673,7 @@ pub(super) async fn enumerate(
                     let (begun, told) = unbounded_channel();
                     let (after, token) = (request.after.clone(), request.token.clone());
                     let page = page(after, token, request.most, begun);
-                    // The first one may find the connection of an earlier request.
-                    let opened = match store.round_trip() {
-                        Some(_) => active.len() >= ranges.connections.max(1),
-                        None => true,
-                    };
+                    let opened = opens || store.round_trip().is_none();
                     let arriving = Arriving {
                         request,
                         told,

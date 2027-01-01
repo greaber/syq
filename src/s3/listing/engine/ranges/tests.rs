@@ -1184,6 +1184,30 @@ fn new_connections_are_weighed_by_what_was_measured() {
             assert_eq!(weighed(round, &pages), found, "{round:?} {took} {later}");
         }
     }
+    let after: Vec<_> = (1..4).map(|k| format!("p/{k}")).collect();
+    let mut ranges = Ranges::new("p/", Order::Bytes, 3, Starts { after, each: 1 });
+    let opens = |ranges: &mut Ranges| -> Vec<_> {
+        let requests = ranges.requests().into_iter();
+        requests
+            .map(|(request, opens)| (request.id, opens))
+            .collect()
+    };
+    // The first request can find a connection, and those that go on have one.
+    let first = opens(&mut ranges);
+    assert_eq!(
+        first.iter().map(|r| r.1).collect::<Vec<_>>(),
+        [false, true, true]
+    );
+    for (at, (id, _)) in first.into_iter().enumerate() {
+        let next = (at == 0).then(|| "p/0".to_owned());
+        let page = Page {
+            complete: next.is_none(),
+            next,
+            ..Default::default()
+        };
+        ranges.page(id, page.into(), &mut Vec::new()).unwrap();
+    }
+    assert!(opens(&mut ranges).starts_with(&[(0, false)]));
     // A page over an open connection tells more.
     let pages = [(4 * 55, true), (950, false), (300, true)];
     assert_eq!(weighed(Some(55), &pages), [500, 500]);
