@@ -191,10 +191,12 @@ With two services, `--performance-tuning s3-requests=N` sets a count for
 each service. Use `--resource-limits s3-requests=N` for a single ceiling
 across both.
 
-Where each object takes one request, a fixed `s3-requests` also sets how many
-objects are in progress, as far as the limit on open files allows. Of the files
-to upload, 256 MiB are read ahead. The others are read while they are sent, which
-can take about 2 MiB of memory each.
+If you fix `s3-requests` but not `s3-objects`, syq has as many objects in
+progress as these requests need, if each takes one. That can be up to 4,096, or
+fewer if the limit on open files is low. More at once take more memory: an
+upload keeps up to 256 MiB of its files there, and reads the others while it
+sends them, which can take about 2 MiB each. A download can need more space for
+unfinished files.
 
 Fixed counts can leave slots idle. Automatic counts can drop when memory
 or open files are scarce, when a service throttles requests (HTTP 429 or

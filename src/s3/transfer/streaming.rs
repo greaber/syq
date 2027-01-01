@@ -837,7 +837,12 @@ impl Engine {
         super::super::admission::parallel_stream(receiver, first, workers, |work: Work| {
             if small && work.job.size > fast::SMALL_PAYLOAD {
                 larger_bytes = larger_bytes.saturating_add(work.job.size);
-                if !self.small_server_copies(work.job.size, larger_bytes) {
+                // The user may want as many requests, whatever their size.
+                let goes_on = match self.request_limits().0 {
+                    Some(_) => self.single_requests(work.job.size),
+                    None => self.small_server_copies(work.job.size, larger_bytes),
+                };
+                if !goes_on {
                     small = false;
                     let usual = fast::PARTS_IN_PROGRESS;
                     self.tuning.ahead().wait_for_pool(false);

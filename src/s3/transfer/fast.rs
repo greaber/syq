@@ -638,12 +638,9 @@ impl Engine {
         } else {
             room().streamed(&self.args)
         };
-        // Where each object takes one request, a fixed number of these needs as many objects.
-        // Files to upload that find no room in memory are read as they are sent.
-        let one_each = copying && single_request && fixed_workers.is_none();
-        if let Some(asked) = self.request_limits().0.filter(|_| one_each) {
-            let most = tuning::small_object_capacity_reserving(0, reserve).unwrap_or(0);
-            capacity = capacity.max(asked.min(most));
+        if copying && single_request {
+            let files = tuning::small_object_capacity_reserving(0, reserve).ok();
+            capacity = self.as_many_as_asked(capacity, files);
         }
         if let Some(requested) = fixed_workers.filter(|&n| small_upload && n > capacity) {
             // Before refusing a fixed count, check what the objects really
@@ -890,7 +887,7 @@ impl Engine {
     }
 
     /// Whether objects of up to `largest` bytes take one request each.
-    fn single_requests(&self, largest: u64) -> bool {
+    pub(super) fn single_requests(&self, largest: u64) -> bool {
         largest
             <= if self.options.route.is_server_copy() {
                 self.copy_request_limit(largest)
@@ -948,6 +945,18 @@ impl Engine {
         }
     }
 
+    /// Where each object takes one request, a fixed number of these needs as many objects, if
+    /// there can be as many `files` open. Files to upload that find no room in memory are read
+    /// as they are sent.
+    fn as_many_as_asked(&self, capacity: usize, files: Option<usize>) -> usize {
+        let options = self.args.transfer.tuning_options;
+        let fixed = options.and_then(|options| options.s3_object_workers);
+        match (self.request_limits().0, fixed) {
+            (Some(asked), None) => capacity.max(asked.min(files.unwrap_or(0))),
+            _ => capacity,
+        }
+    }
+
     /// Fit the limits of a download that has begun to the objects it is known to
     /// hold by now, as if it had begun with all of them. Only the requests in
     /// flight go on from what has been measured. `room` is the allowance for
@@ -957,7 +966,10 @@ impl Engine {
         let single = self.single_requests(mix.largest);
         let neighbors = self.small_neighbors(mix, || room.small);
         self.tuning.ahead().wait_for_pool(neighbors.is_some());
-        let capacity = neighbors.unwrap_or_else(|| room.capacity(mix.largest, &self.args));
+        let mut capacity = neighbors.unwrap_or_else(|| room.capacity(mix.largest, &self.args));
+        if single {
+            capacity = self.as_many_as_asked(capacity, room.small);
+        }
         let objects = if single || neighbors.is_some() {
             capacity
         } else {
