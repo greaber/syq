@@ -225,18 +225,18 @@ impl Socket {
         self.0.received.load(Relaxed)
     }
     /// End the connection with a reset, as nothing has moved on it for long. False if an answer
-    /// has just come, which is yet to be read.
+    /// has just come, whether it was read yet or not. Before, so many bytes had been `received`.
     ///
     /// No other connection ends like this. If one that got stuck was closed as usual, the system
     /// would go on sending what it has of a part, for minutes if need be. The service could then
     /// have all of it, and take it instead of the one that came after that. Nothing else can use
     /// the connection, since its one request has no answer.
-    pub fn give_up(&self) -> bool {
+    pub fn give_up(&self, received: u64) -> bool {
         let socket = self.0.socket.lock().unwrap();
         let Some(socket) = *socket else { return true };
         let mut unread: libc::c_int = 0;
         let told = unsafe { libc::ioctl(socket, libc::FIONREAD, &raw mut unread) };
-        if told == 0 && unread > 0 {
+        if told == 0 && unread > 0 || self.received() != received {
             return false;
         }
         // The goodbye of TLS would otherwise wait until there is room for it.
@@ -298,7 +298,7 @@ impl Listed {
             return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
         }
         let taken = write(Pin::new(&mut self.stream));
-        if let Poll::Ready(Ok(taken)) = taken {
+        if let Poll::Ready(Ok(taken @ 1..)) = taken {
             self.socket.0.written.fetch_add(taken as u64, Relaxed);
         }
         taken
@@ -392,7 +392,9 @@ impl AsyncRead for Listed {
         let before = buf.filled().len();
         let read = Pin::new(&mut self.stream).poll_read(cx, buf);
         let received = buf.filled().len() - before;
-        self.socket.0.received.fetch_add(received as u64, Relaxed);
+        if received > 0 {
+            self.socket.0.received.fetch_add(received as u64, Relaxed);
+        }
         read
     }
 }

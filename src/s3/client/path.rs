@@ -3,7 +3,7 @@
 //! Small objects can share a stream in either direction. A group never
 //! shares credentials, outcomes or the provider's request slots.
 mod bulk;
-use super::transport::{self, NoAnswer, Pool};
+use super::transport::{self, Doubled, NoAnswer, Pool};
 use crate::{
     bwlimit::BandwidthLimit,
     data_path::{mux, Pipe},
@@ -95,7 +95,8 @@ struct Connector {
 // that value before contacting storage, preserving any signed namesake.
 const POOL: &str = "syq-pool";
 
-fn push_pool(headers: &mut http::HeaderMap, pool: Pool) {
+/// A part also says how long to wait for its answer.
+fn push_pool(headers: &mut http::HeaderMap, pool: Pool, doubled: Option<Doubled>) {
     let value = match pool {
         Pool::Usual => "usual",
         Pool::Small => "small",
@@ -103,24 +104,34 @@ fn push_pool(headers: &mut http::HeaderMap, pool: Pool) {
         Pool::Fresh => "fresh",
         Pool::Apart => "apart",
     };
-    headers.append(POOL, http::HeaderValue::from_static(value));
+    let value = match doubled {
+        Some(Doubled(doubled)) => format!("{value} {doubled}").try_into().unwrap(),
+        None => http::HeaderValue::from_static(value),
+    };
+    headers.append(POOL, value);
 }
 
-fn pop_pool(headers: &mut http::HeaderMap) -> Result<Pool> {
+fn pop_pool(headers: &mut http::HeaderMap) -> Result<(Pool, Option<Doubled>)> {
     let mut values = headers.get_all(POOL).iter().cloned().collect::<Vec<_>>();
     let choice = values.pop().context("missing storage connection choice")?;
     headers.remove(POOL);
     for value in values {
         headers.append(POOL, value);
     }
-    match choice.as_bytes() {
-        b"usual" => Ok(Pool::Usual),
-        b"small" => Ok(Pool::Small),
-        b"callback" => Ok(Pool::Callback),
-        b"fresh" => Ok(Pool::Fresh),
-        b"apart" => Ok(Pool::Apart),
+    let choice = choice.to_str()?;
+    let (choice, doubled) = match choice.split_once(' ') {
+        Some((choice, doubled)) => (choice, Some(Doubled(doubled.parse()?))),
+        None => (choice, None),
+    };
+    let pool = match choice {
+        "usual" => Pool::Usual,
+        "small" => Pool::Small,
+        "callback" => Pool::Callback,
+        "fresh" => Pool::Fresh,
+        "apart" => Pool::Apart,
         _ => anyhow::bail!("unknown storage connection choice"),
-    }
+    };
+    Ok((pool, doubled))
 }
 
 /// With a response, private to the link as well: the request had to wait for a port at the
@@ -143,10 +154,13 @@ fn receive_held(mut response: HttpResponse) -> HttpResponse {
 }
 
 impl HttpConnector for Connector {
-    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+    fn call(&self, mut request: HttpRequest) -> HttpConnectorFuture {
         let channel = self.channel.clone();
         let queue = self.queue.clone();
         let pool = Pool::current();
+        if let Some(doubled) = Doubled::current() {
+            request.add_extension(doubled);
+        }
         HttpConnectorFuture::new(async move {
             let request = request
                 .try_into_http1x()
@@ -173,7 +187,8 @@ async fn individual(
     // The request is already signed. No profile, service credentials,
     // or permission to sign another request goes over the wire.
     parts.version = http::Version::HTTP_2;
-    push_pool(&mut parts.headers, pool);
+    let doubled = parts.extensions.get().copied();
+    push_pool(&mut parts.headers, pool, doubled);
     for (name, value) in &mut parts.headers {
         if matches!(name.as_str(), "authorization" | "x-amz-security-token") {
             value.set_sensitive(true);
@@ -223,6 +238,7 @@ const PROVIDER_REJECTED: u32 = 0x53590005;
 const ACCEPTED_EARLY: u32 = 0x53590006;
 /// The same, and the service named what it had stored.
 const STORED_EARLY: u32 = 0x53590007;
+const STUCK: u32 = 0x53590008;
 // With the seconds for which there was none.
 const NO_ANSWER: u32 = 0x53591000;
 const SECONDS: u32 = 0xfff;
@@ -237,8 +253,11 @@ fn provider_error(error: &ConnectorError) -> h2::Reason {
             };
             return code.into();
         }
-        if let Some(NoAnswer(time)) = cause.downcast_ref() {
+        if let Some(NoAnswer::After(time)) = cause.downcast_ref() {
             return (NO_ANSWER | time.as_secs() as u32 & SECONDS).into();
+        }
+        if cause.is::<NoAnswer>() {
+            return STUCK.into();
         }
         if cause.is::<rustls::Error>()
             || cause
@@ -289,8 +308,9 @@ fn reset_error(reason: h2::Reason) -> ConnectorError {
         }
         code if code & !SECONDS == NO_ANSWER => {
             let time = std::time::Duration::from_secs((code & SECONDS).into());
-            ConnectorError::timeout(NoAnswer(time).into())
+            ConnectorError::timeout(NoAnswer::After(time).into())
         }
+        STUCK => ConnectorError::timeout(NoAnswer::Stuck.into()),
         PROVIDER_IO => ConnectorError::io(
             "the storage helper lost its connection to the service or could not connect".into(),
         ),
@@ -723,7 +743,10 @@ impl Provider {
         response: &mut h2::server::SendResponse<Bytes>,
     ) -> Result<()> {
         let mut request = request.map(incoming);
-        let pool = pop_pool(request.headers_mut())?;
+        let (pool, doubled) = pop_pool(request.headers_mut())?;
+        if let Some(doubled) = doubled {
+            request.extensions_mut().insert(doubled);
+        }
         let (reply, receipt) = tokio::select! {
             biased;
             _ = std::future::poll_fn(|cx| response.poll_reset(cx)) => return Ok(()),
@@ -1010,15 +1033,15 @@ mod tests {
             Pool::Fresh,
             Pool::Apart,
         ] {
-            for existing in [false, true] {
-                let mut headers = http::HeaderMap::new();
+            for (existing, doubled) in [(false, None), (true, None), (true, Some(u32::MAX))] {
+                let (doubled, mut headers) = (doubled.map(Doubled), http::HeaderMap::new());
                 if existing {
                     headers.append(POOL, "signed".parse().unwrap());
                     headers.append(POOL, "also-signed".parse().unwrap());
                 }
                 let before = headers.clone();
-                push_pool(&mut headers, pool);
-                assert_eq!(pop_pool(&mut headers).unwrap(), pool);
+                push_pool(&mut headers, pool, doubled);
+                assert_eq!(pop_pool(&mut headers).unwrap(), (pool, doubled));
                 assert_eq!(headers, before);
             }
         }

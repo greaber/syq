@@ -1392,6 +1392,7 @@ async fn upload_part(
     // If another part fails, nothing waits for this one any more.
     let failed = &tokio::sync::watch::Sender::new(false);
     let second_try = &AtomicBool::new(false);
+    let unanswered = &AtomicBool::new(false);
     let held = &request;
     let output = plan
         .session
@@ -1432,6 +1433,10 @@ async fn upload_part(
                             .disable_payload_signing()
                             .send()
                             .await;
+                        // The service may store it all the same, and after the next try.
+                        if matches!(&sent, Err(error) if error.raw_response().is_none()) {
+                            unanswered.store(true, Relaxed);
+                        }
                         // This answer is of no use, but that to another try can be.
                         if let Ok(output) = &sent {
                             output.e_tag().context("S3 part omitted ETag")?;
@@ -1454,11 +1459,15 @@ async fn upload_part(
         .e_tag(output.e_tag().context("S3 part omitted ETag")?)
         .set_checksum_sha256(algorithm.header(Algorithm::Sha256, checksum.as_deref()))
         .build();
+    // While streams are read, their next parts need the room.
+    let twice = again
+        || second_try.load(Relaxed)
+        || unanswered.load(Relaxed) && plan.session.window.is_all_read();
     Ok(Sent {
         part,
         comparison,
         length,
-        twice: (again || second_try.load(Relaxed)).then_some(data),
+        twice: twice.then_some(data),
     })
 }
 

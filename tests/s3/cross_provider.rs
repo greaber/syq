@@ -222,6 +222,9 @@ struct Faults {
     accept_part_early: Option<u32>,
     /// The connection of the next UploadPart of this part number closes then.
     drop_part_once: Option<u32>,
+    /// The first UploadPart of this part number gets no answer. It is stored after the second
+    /// one, which was answered with another ETag. Counts them.
+    late_part: Option<(u32, usize)>,
     /// The next UploadPart is refused then. The rest is not read, and the
     /// connection stays open until this is set.
     refuse_part_once: Option<Arc<AtomicBool>>,
@@ -577,6 +580,14 @@ fn wait_for_release(released: Option<Arc<AtomicBool>>) {
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while !released.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
         thread::sleep(Duration::from_millis(5));
+    }
+}
+
+impl Faults {
+    /// The store has this part with another ETag than it has answered.
+    fn other_part(&self) -> Option<u32> {
+        let (part, came) = self.late_part?;
+        (came == 2).then_some(part)
     }
 }
 
@@ -1050,7 +1061,7 @@ fn serve_store(
                 let faults = faults.lock().unwrap();
                 (
                     faults.parts_page_size.unwrap_or(1000),
-                    faults.relist_part_differently,
+                    faults.relist_part_differently.or(faults.other_part()),
                 )
             };
             let after: u32 = query
@@ -1238,6 +1249,12 @@ fn serve_store(
                 return;
             }
             let mut once = faults.lock().unwrap();
+            if let Some((_, came)) = once.late_part.as_mut().filter(|(late, _)| *late == number) {
+                *came += 1;
+                if *came == 1 {
+                    return;
+                }
+            }
             if once.fail_part_once == Some(number) {
                 once.fail_part_once = None;
                 drop(once);
@@ -1466,6 +1483,12 @@ fn serve_store(
         "POST" if query.contains_key("uploadId") && refuses_to_complete(&key, state, faults) => {
             let slow_down = b"<Error><Code>SlowDown</Code></Error>";
             reply(&mut socket, 503, &[], slow_down, false);
+        }
+        "POST"
+            if query.contains_key("uploadId") && faults.lock().unwrap().other_part().is_some() =>
+        {
+            let error = b"<Error><Code>InvalidPart</Code></Error>";
+            reply(&mut socket, 400, &[], error, false);
         }
         "POST" if query.contains_key("uploadId") => {
             let xml = String::from_utf8(body).unwrap();
@@ -2274,6 +2297,45 @@ fn failed_parts_abort_the_upload_and_changed_sources_are_detected() {
     );
     source.assert_only_own_credentials();
     destination.assert_only_own_credentials();
+}
+
+/// The destination can get a part twice if one try had no answer, and have another one in the end
+/// than it has confirmed. A rerun then only sends that part again.
+#[test]
+fn a_part_that_came_late_is_all_that_a_rerun_sends() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let big = big();
+    let source = source_store(&big);
+    let destination = Store::start("destination-key", &[]);
+    let copy = || {
+        let mut command = syq(temp.path());
+        configure(&mut command, &source, &destination);
+        command
+            .args(["cp", "--no-progress"])
+            .args(["--performance-tuning", "s3-part-size=5M"])
+            .args(["--s3-retries", "dst=2"])
+            .args(["--from", "src://data/logs", "big.bin"])
+            .args(["--to", "dst://backup"]);
+        command.capture_output().unwrap()
+    };
+    let parts = || {
+        let log = destination.log();
+        let parts = log.iter().filter(|request| request.method == "PUT");
+        parts
+            .filter_map(|request| request.query.get("partNumber").cloned())
+            .collect::<Vec<_>>()
+    };
+    destination.faults.lock().unwrap().late_part = Some((2, 0));
+    let output = copy();
+    assert!(!output.status.success(), "{}", output_text(&output));
+    let text = output_text(&output);
+    assert!(text.contains("InvalidPart"), "{text}");
+    assert!(destination.state.lock().unwrap().aborted.is_empty());
+    let before = parts().len();
+    let output = copy();
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert_eq!(parts()[before..], ["2"]);
+    assert_eq!(destination.object("backup", "big.bin").unwrap().body, big);
 }
 
 #[test]

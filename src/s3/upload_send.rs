@@ -89,7 +89,8 @@ impl Upload<'_> {
                 .algorithm
                 .header(Algorithm::Md5, self.checksum)
                 .or_else(|| fallback.clone());
-            let call = send(header);
+            let part = self.part.map(|_| (attempt, attempt == self.retries));
+            let call = super::client::part_try(part, send(header));
             let result = match self.slot {
                 Some(slot) => slot.run(call).await?,
                 None => call.await?,

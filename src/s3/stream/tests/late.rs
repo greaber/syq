@@ -679,17 +679,29 @@ async fn a_part_goes_again_without_second_tries_until_there_are_no_retries_left(
         _ => Try::Answer(0),
     };
     let data = data();
-    for (script, tries) in [(silent as fn(usize, usize) -> Try, 2), (never, 3)] {
-        let (store, mut session) = upload(script, 1);
+    for (script, encrypts, tries) in [
+        (silent as fn(usize, usize) -> Try, false, 2),
+        // The service has the first one in the end, and lacks the one that it has answered.
+        (silent, true, 3),
+        (never, false, 3),
+    ] {
+        let (store, _) = upload(script, 1);
+        let store = Store { encrypts, ..store };
+        let mut session = connect(&store, 1);
         session.window = Arc::new(Window::new(&session.options, 1, 1, None, None));
         session.options.retries = 2;
         let began = tokio::time::Instant::now();
         let copied = copy(&session, "object", input(&data), true, None).await;
-        assert_eq!(copied.is_ok(), tries == 2, "{copied:?}");
+        let (ends, ok) = match (encrypts, tries) {
+            (true, _) => ((2, 0), true),
+            (false, 2) => ((1, 0), true),
+            _ => ((0, 1), false),
+        };
+        assert_eq!(copied.is_ok(), ok, "{copied:?}");
         assert_eq!(store.seen.tries(LATE), tries);
         // With the pauses before the retries.
         let limit = client::HEADER_TIMEOUT * (tries as u32) + Duration::from_secs(10);
         assert!(began.elapsed() < limit, "{:?}", began.elapsed());
-        assert_eq!(store.seen.ends(), if tries == 2 { (1, 0) } else { (0, 1) });
+        assert_eq!(store.seen.ends(), ends);
     }
 }

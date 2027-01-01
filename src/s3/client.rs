@@ -44,8 +44,8 @@ pub(super) mod for_tests {
 }
 use transport::http_client_for;
 pub(super) use transport::{
-    callback_request, is_shortage, let_close, open_to, pile_up, shares_header, shares_upload, used,
-    whole_object, Ahead, Cost, Socket, Waited,
+    callback_request, is_shortage, let_close, open_to, part_try, pile_up, shares_header,
+    shares_upload, used, whole_object, Ahead, Cost, Socket, Waited,
 };
 #[cfg(test)]
 pub(super) use transport::{client_with, http_client, left};
@@ -119,15 +119,13 @@ impl Intercept for OwnRetries {
 /// Establishing a TCP/TLS connection must complete within this limit.
 pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Waiting for S3 response headers must not stall indefinitely. Uploads and
-/// long server-side operations override this per request. For a part of an upload,
-/// this counts from when the service has all of it, if a try has failed before.
+/// long server-side operations override this per request.
 pub(super) const HEADER_TIMEOUT: Duration = Duration::from_secs(60);
-/// The same for the first try. Services almost always answer a part within seconds. One that
-/// does not may take minutes, or never answer, and then another try usually does not have to
-/// wait. But some services may need longer every time.
+/// The least for the answer to a part of an upload, from when the service has all of it. Most
+/// answer within seconds, and if one does not, it may take minutes, or never answer.
 pub(super) const PART_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long nothing at all may move for a part that the service does not have yet. On a slow
-/// line, one that shares it with many others can wait long for its turn.
+/// The most for that, and how long nothing at all may move for a part. One that shares a slow line
+/// with many others can wait long for its turn.
 pub(super) const STUCK_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// Maximum silence while actively awaiting response-body bytes.
 pub(super) const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);

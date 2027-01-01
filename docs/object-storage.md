@@ -117,24 +117,26 @@ Only `s3://` buckets work with `--auth-from` and in
 ### Retries
 
 With the default of 10, one request can keep retrying for several minutes if the
-service stops answering. A request other than an upload counts as failed, and is
-retried, when the service sends nothing for 60 seconds; a copy inside the
-service, or the request that completes a multipart upload, may take 10 minutes
-to answer. A part of a multipart upload counts as failed when the other end of
-the connection has confirmed all of its data, but the service doesn't answer for
-30 seconds, or for 60 seconds in later tries. It also does if nothing of it
-moves for 5 minutes. The service may take any time to answer an upload in a
-single request. That one is retried if its connection is dead, for example
-because your computer changed networks. That can take a quarter of an hour to
-notice; if you don't want to wait, interrupt the copy and rerun the command. If
-the service accepts a connection, but doesn't go on to set up encryption within
-a second, syq opens another one beside it, or several one after another. A
-transfer that keeps making progress has no time limit. If 8 requests in a row
-still fail, syq stops; rerun the command once the service is back. If the
-service refuses requests (HTTP 429 or 503), syq first gives it about a minute to
-answer any other. That time grows with the number of retries. In an upload or a
-download, one object that the service can't store or read doesn't stop the
-others by itself, however many parts it has.
+service stops answering, and a part of a large upload for most of an hour. A
+request other than an upload counts as failed, and is retried, when the service
+sends nothing for 60 seconds; a copy inside the service, or the request that
+completes a multipart upload, may take 10 minutes to answer. A part of a
+multipart upload counts as failed when the other end of the connection has
+confirmed all of its data, but the service doesn't answer for at least 30
+seconds, longer if it usually takes longer, and up to 5 minutes in later tries.
+A part also counts as failed if none of its data moves for 5 minutes. The
+service may take any time to answer an upload in a single request. That one is
+retried if its connection is dead, for example because your computer changed
+networks. That can take a quarter of an hour to notice; if you don't want to
+wait, interrupt the copy and rerun the command. If the service accepts a
+connection, but doesn't go on to set up encryption within a second, syq opens
+another one beside it, or several one after another. A transfer that keeps
+making progress has no time limit. If 8 requests in a row still fail, syq stops;
+rerun the command once the service is back. If the service refuses requests
+(HTTP 429 or 503), syq first gives it about a minute to answer any other. That
+time grows with the number of retries. In an upload or a download, one object
+that the service can't store or read doesn't stop the others by itself, however
+many parts it has.
 
 If requests keep failing for about 10 seconds and none succeeds meanwhile, syq
 says so on stderr, with how many it is trying again and the last error. It does
