@@ -1232,6 +1232,16 @@ async fn source_heads_can_negotiate_a_connection_for_the_files_to_follow() {
     assert_eq!(head.headers().get("socket"), Some("0"));
     let body = ByteStream::new(head.into_body()).collect().await.unwrap();
     assert!(body.into_bytes().is_empty());
+    // At most eight streams here. Even another whole connection
+    // couldn't serve more checks than the ordinary ones we started with.
+    source_metadata(8192, async {
+        let next = Request::head(&peer.url).body(SdkBody::empty()).unwrap();
+        let first = peer.pools.choose(&next).unwrap();
+        let second = peer.pools.choose(&next).unwrap();
+        let socket = first.socket.as_ref().unwrap();
+        assert!(Arc::ptr_eq(socket, second.socket.as_ref().unwrap()));
+    })
+    .await;
     // A filter can leave fewer reads than would justify probing for HTTP/2.
     // The checks have already negotiated it.
     peer.ahead.named_downloads(640);
@@ -1321,7 +1331,7 @@ async fn a_full_lookup_connection_leaves_checks_and_a_short_read_plan_to_the_usu
 
 #[tokio::test]
 async fn a_source_check_can_use_an_open_stream_if_another_connection_fails() {
-    let mut peer = Peer::start(8).await;
+    let mut peer = Peer::start(100).await;
     peer.bodies.add_permits(2);
     let connector = peer.connector();
     let first = negotiate_on_source_check(&connector, &peer.url).await;

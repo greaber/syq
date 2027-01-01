@@ -461,8 +461,20 @@ impl Pools {
         // streams or open a new connection just because they are full.
         // The usual pool can reuse connections from earlier checks.
         // With no free port, first_free can still take a spare stream.
-        let reuse_only = replacement || short_plan || lookup && state.check_open_failed;
-        if (reuse_only || lookup && !state.ready.is_empty()) && !matches!(best, Choice::Ready(_)) {
+        let reuse_only = if lookup {
+            // A second connection is worth a handshake only if it can
+            // do more than the ordinary connections we started with.
+            state.check_open_failed
+                || match &best {
+                    Choice::Ready(socket) => {
+                        socket.sender.current_max_send_streams() <= INDEPENDENT
+                    }
+                    _ => !state.ready.is_empty(),
+                }
+        } else {
+            replacement || short_plan
+        };
+        if reuse_only && !matches!(best, Choice::Ready(_)) {
             return Some(turn);
         }
         // A square pool gives 16 paths for 256 requests and 64 for 4096.
