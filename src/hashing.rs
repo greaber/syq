@@ -1,5 +1,23 @@
 pub(crate) use syq_proto::hashing::*;
 
+const CHUNK: usize = 1 << 20;
+
+/// This length only sizes the allocation. Read the file up to EOF even
+/// when its size has changed since the scan.
+pub(crate) fn verification_buffer(size: u64) -> Vec<u8> {
+    vec![0; size.clamp(4096, CHUNK as u64) as usize]
+}
+
+/// Use a full-size buffer when one connection handles many files.
+pub(crate) fn reusable_buffer(scratch: &mut Option<Vec<u8>>) -> &mut [u8] {
+    let buffer = scratch.get_or_insert_with(|| vec![0; CHUNK]);
+    if buffer.len() < CHUNK {
+        buffer.reserve_exact(CHUNK - buffer.len());
+        buffer.resize(CHUNK, 0);
+    }
+    &mut buffer[..CHUNK]
+}
+
 pub(crate) fn copy_hashing_from_args(args: &crate::cli::Args) -> CopyHashing {
     CopyHashing {
         policy: args.hashing,
@@ -99,20 +117,14 @@ pub(crate) fn sequential_file_hash(
     let mut input = file;
     // A preview can hash thousands of small files on one connection.
     // Reuse its range buffer instead of clearing a MiB for each file.
-    const CHUNK: usize = 1 << 20;
-    let mut buffer = scratch.take().unwrap_or_else(|| vec![0; CHUNK]);
-    if buffer.len() < CHUNK {
-        buffer.reserve_exact(CHUNK - buffer.len());
-        buffer.resize(CHUNK, 0);
-    }
+    let buffer = reusable_buffer(scratch);
     let mut size = 0u64;
     #[cfg(target_os = "linux")]
     let mut large = None;
     loop {
         check(file, size)?;
-        let n = input.read(&mut buffer[..CHUNK])?;
+        let n = input.read(buffer)?;
         if n == 0 {
-            *scratch = Some(buffer);
             return Ok(size);
         }
         size += n as u64;
@@ -136,6 +148,7 @@ pub(crate) fn sequential_file_hash(
                     #[cfg(test)]
                     let waited = waited || OVERLAP_CACHED_READS.get();
                     if waited {
+                        let mut buffer = scratch.take().expect("reusable read buffer");
                         buffer.truncate(CHUNK);
                         return overlapped_file_hash(file, hasher, size, buffer, check);
                     }
@@ -193,6 +206,40 @@ fn overlapped_file_hash(
             spare = buffer;
         }
     })
+}
+
+#[cfg(test)]
+mod verification_tests {
+    use super::*;
+
+    #[test]
+    fn verification_sizes_are_hints_and_reads_can_reuse_a_range_buffer() {
+        assert_eq!(verification_buffer(0).len(), 4096);
+        assert_eq!(verification_buffer(7777).len(), 7777);
+        assert_eq!(verification_buffer(u64::MAX).len(), CHUNK);
+        let bytes = vec![0x5a; 10001];
+        let expected = Digest::hash_bytes(HashAlgorithm::Sha256, &bytes);
+        let mut short = verification_buffer(0);
+        expected
+            .verify_reader(&mut bytes.as_slice(), &mut short)
+            .unwrap();
+        let mut data = Some(short);
+        let grown = reusable_buffer(&mut data);
+        assert_eq!(grown.len(), CHUNK);
+        let address = grown.as_ptr();
+        expected
+            .verify_reader(&mut bytes.as_slice(), grown)
+            .unwrap();
+        let same = reusable_buffer(&mut data);
+        assert_eq!(same.as_ptr(), address);
+        let mut smaller = &bytes[..17];
+        Digest::hash_bytes(HashAlgorithm::Blake3, smaller)
+            .verify_reader(&mut smaller, same)
+            .unwrap();
+        let mut large = Some(vec![0x55; CHUNK + 1]);
+        assert_eq!(reusable_buffer(&mut large).len(), CHUNK);
+        assert_eq!(large.unwrap().len(), CHUNK + 1);
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
