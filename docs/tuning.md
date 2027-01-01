@@ -191,10 +191,10 @@ proves much faster than 10 Gbit/s, from about 20 Gbit/s on. This needs Linux,
 too. Otherwise, the number grows step by step from there.
 
 Right beside the service, uploads and downloads of files of up to about 14 KB on
-average start with at least 64 requests for each of the computer's processor
-threads, up to 512. That's so if the service uses HTTPS and its first answers
-take 8 ms or more, and without a bandwidth limit. Uploads to Tigris keep their
-usual start.
+average start with at least 64 requests for each of the computer's
+processor threads, up to 512. That's so if the service uses HTTPS and its first
+answers take 8 ms or more, and without a bandwidth limit. Uploads to Tigris and
+computers with less than 512 MiB of free memory keep their usual start.
 
 Other downloads of files under 1 MiB on average start with at most 256 requests.
 With new files of 200 KiB or more on average, and a round trip of 8 ms or less,

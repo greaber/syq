@@ -56,6 +56,10 @@ fn tiny_beside(processors: usize) -> usize {
     let (each, most) = TINY_BESIDE;
     (each * processors).min(most)
 }
+/// Whether that leaves enough for so many. An upload has all its buffers from there on.
+fn enough_memory(available: u64) -> bool {
+    available / 2 >= tuning::UPLOAD_BUFFER_BYTES
+}
 /// How many files of a plan to look at for whether most are there already.
 const FIRST_FILES: u64 = 1000;
 
@@ -745,13 +749,13 @@ impl Engine {
             // Doubling so many would be too much at once for some paths.
             (tuning::FAR_REQUESTS, true)
         } else {
-            let usual = self.initial_requests(tiny, small_upload, single_request, capacity);
-            let many = (tiny_beside(crate::s3::threads()).min(capacity), true);
-            let suits = average <= FIRST_TRIP && copying && self.beside_but_slow();
-            match suits && many.0 > usual.0 {
-                true => many,
-                false => usual,
-            }
+            self.initial_requests(tiny, small_upload, single_request, capacity)
+        };
+        let many = tiny_beside(crate::s3::threads()).min(capacity);
+        let suits = average <= FIRST_TRIP && copying && initial < many;
+        let (initial, gradual) = match suits && self.beside_but_slow() {
+            true => (many, true),
+            false => (initial, gradual),
         };
         // For files that are there already, an upload mostly takes a question. Many small ones
         // can be asked about at once, so most of these have to be known to be sent.
@@ -1067,10 +1071,10 @@ impl Engine {
         let route = &self.options.route;
         (*route == Route::Upload && !self.tuning.tigris() || *route == Route::Download)
             && !(self.args.dry_run || self.bandwidth.is_some() || self.paced_link())
-            && !self.short_of_memory()
             && self.within(BESIDE)
             && self.tuning.control_latency() >= Some(SLOW_ANSWER)
-            && !crate::s3::checksum::plain_http(self.options.endpoint.as_deref())
+            && !crate::s3::client::is_plain_http_endpoint(self.options.endpoint.as_deref())
+            && enough_memory(tuning::initial_memory())
     }
     /// Whether a round trip to the service is known to take no longer than this.
     fn within(&self, most: Duration) -> bool {

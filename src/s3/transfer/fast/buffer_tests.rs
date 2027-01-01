@@ -1645,6 +1645,10 @@ async fn tiny_uploads_start_by_what_their_connections_cost() {
 async fn tiny_files_start_with_many_beside_a_slow_service() {
     crate::raise_nofile();
     assert_eq!([1, 4, 8, 16].map(tiny_beside), [64, 256, 512, 512]);
+    assert_eq!(
+        [511, 512].map(|mib| enough_memory(mib << 20)),
+        [false, true]
+    );
     let (example, tigris) = ("https://storage.example", "https://t3.storage.dev");
     let plain = "http://storage.example";
     for (route, size, endpoint, ms, round, many) in [
@@ -1660,23 +1664,27 @@ async fn tiny_files_start_with_many_beside_a_slow_service() {
         ("upload", 4096, plain, 10, 1, false),
         ("download", 20_000, example, 10, 1, false),
     ] {
-        let start = |round: Option<u64>| {
+        let start = |round: Option<u64>, larger: Option<u64>| {
             let (engine, _temp) = route_engine(route, &["--s3-endpoint", endpoint]);
             engine.tuning.observe_control(Duration::from_millis(ms));
             if let Some(round) = round {
                 let round = Duration::from_millis(round);
                 engine.tuning.ahead().set_round(round);
             }
-            let files = std::iter::repeat_n(size, 4000);
+            let files = std::iter::repeat_n(size, 4000).chain(larger);
             engine.batch_workers(files, new).unwrap();
             let requests = &engine.tuning.requests;
             (requests.limit(), requests.capacity())
         };
-        let (usual, most) = start(None);
-        let many = many.then(|| tiny_beside(crate::s3::threads()).min(most));
-        let case = format!("{route} {size} {endpoint} {ms} ms, {round} ms");
-        let expected = many.unwrap_or(0).max(usual);
-        assert_eq!(start(Some(round)).0, expected, "{case}");
+        let many = many && enough_memory(tuning::initial_memory());
+        // A larger file among them changes nothing.
+        for larger in [None, Some(1 << 20)] {
+            let (usual, most) = start(None, larger);
+            let many = many.then(|| tiny_beside(crate::s3::threads()).min(most));
+            let case = format!("{route} {size} {larger:?} {endpoint} {ms} ms, {round} ms");
+            let expected = many.unwrap_or(0).max(usual);
+            assert_eq!(start(Some(round), larger).0, expected, "{case}");
+        }
     }
 }
 
