@@ -55,6 +55,8 @@ pub(in crate::s3) use multiplex::{callback_request, whole_object};
 pub(super) use multiplex::{shareable, short_object};
 pub(in crate::s3) use ports::{is_shortage, Held, Waited};
 #[cfg(test)]
+pub(super) use tcp::closed_port;
+#[cfg(test)]
 pub(in crate::s3) use tcp::left;
 pub(in crate::s3) use tcp::let_close;
 
