@@ -272,6 +272,10 @@ pub trait Conn: Send {
     fn reply_arrived(&self, pending: &PendingReply) -> bool {
         matches!(pending, PendingReply::Ready(_))
     }
+    /// The same, after reading what has arrived.
+    fn reply_has_arrived(&mut self, pending: &PendingReply) -> Result<bool> {
+        Ok(self.reply_arrived(pending))
+    }
     /// Set if this connection was used before the server had answered its Hello,
     /// and has failed without that. With the reason if nobody has seen it, since
     /// something else failed first. `Endpoint::failed_to_open` takes these.
@@ -405,6 +409,25 @@ pub trait Conn: Send {
         _until: std::time::Instant,
     ) -> crate::scan::Peeked<Vec<Vec<&Entry>>> {
         crate::scan::Peeked::No
+    }
+    /// The part with this number of what the only root of `scan_in_advance` holds, in
+    /// the order of its scan, which gives it nonetheless. This waits for it until
+    /// `until`.
+    fn peek_scan_part(
+        &mut self,
+        _number: usize,
+        _until: std::time::Instant,
+    ) -> crate::scan::PeekedPart<'_> {
+        crate::scan::PeekedPart::No
+    }
+    /// Whether the next scan of this root with these patterns gives what was peeked at.
+    fn scanned_in_advance(
+        &self,
+        _root: &[u8],
+        _source: Option<&RegisteredPath>,
+        _ignore: &[String],
+    ) -> bool {
+        false
     }
     /// The contents of the files among `listed`, each in its source, that are `wanted`
     /// (`FsOps::read_listed`), if the source is in this process.
@@ -2229,6 +2252,12 @@ impl Conn for RemoteConn {
             PendingReply::Ready(_) => true,
             PendingReply::Queued(id) => self.deferred.arrived.contains_key(id),
         }
+    }
+    fn reply_has_arrived(&mut self, pending: &PendingReply) -> Result<bool> {
+        if !self.reply_arrived(pending) {
+            self.receive_arrived_deferred()?;
+        }
+        Ok(self.reply_arrived(pending))
     }
     fn recv(&mut self) -> Result<Response> {
         self.receive_response().map(ReceivedResponse::into_inner)

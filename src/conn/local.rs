@@ -338,6 +338,27 @@ impl Conn for LocalConn {
         }
     }
 
+    fn peek_scan_part(
+        &mut self,
+        number: usize,
+        until: std::time::Instant,
+    ) -> crate::scan::PeekedPart<'_> {
+        match &mut self.named {
+            Some(named) => named.peek_part(number, until),
+            None => crate::scan::PeekedPart::No,
+        }
+    }
+
+    fn scanned_in_advance(
+        &self,
+        root: &[u8],
+        source: Option<&RegisteredPath>,
+        ignore: &[String],
+    ) -> bool {
+        let named = self.named.as_ref();
+        named.is_some_and(|named| named.is_next(root, source, (ignore, false)))
+    }
+
     fn read_listed(
         &mut self,
         listed: &[(&RegisteredPath, &Entry)],

@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 pub(crate) mod ahead;
 mod apply;
 mod basis_copy;
+mod compared;
 mod partial_index;
 pub(crate) use partial_index::PartialDirectories;
 pub(crate) mod snapshots;
@@ -2782,6 +2783,11 @@ impl FsOps {
                 ..
             } => {
                 for path in directories.iter_mut().chain(others) {
+                    map(path)?;
+                }
+            }
+            Request::CompareDirectories { groups, .. } => {
+                for path in groups.iter_mut().flat_map(|group| &mut group.directories) {
                     map(path)?;
                 }
             }

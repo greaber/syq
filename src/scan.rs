@@ -141,6 +141,9 @@ enum ScanEvent {
     Entry(Entry),
     Ignored(PathBytes),
     Warning(ScanWarning),
+    /// There is more to come of this directory, which is a large one. What is in any
+    /// other follows without a break.
+    More(PathBytes),
     /// The scan is complete, and left out so many entries.
     End(u64),
 }
@@ -162,7 +165,9 @@ fn chunk_entries(chunk: &ScanChunk) -> impl Iterator<Item = &Entry> {
 // Concurrent directory updates can make enumeration return the same name twice.
 // Look each name up once against the open directory, clearing cached hints on
 // duplicates so `fstatat` fetches a fresh snapshot.
-fn sorted_directory_entries(mut entries: Vec<RootDirectoryEntry>) -> Vec<RootDirectoryEntry> {
+pub(crate) fn sorted_directory_entries(
+    mut entries: Vec<RootDirectoryEntry>,
+) -> Vec<RootDirectoryEntry> {
     entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     entries.dedup_by(|duplicate, kept| {
         if duplicate.name == kept.name {
@@ -442,7 +447,10 @@ impl Scan {
                     }
                     Some(Contents::Wide(_)) | None => {}
                 }
-                rest.extend(wide.filter(|wide| !wide.is_done()).map(Work::Rest));
+                if let Some(wide) = wide.filter(|wide| !wide.is_done()) {
+                    events.push(ScanEvent::More(reader.path(&directory)))?;
+                    rest.push(Work::Rest(wide));
+                }
             }
             // What is left of large directories comes first, so that few of
             // their names wait at once.
@@ -495,6 +503,7 @@ fn hold_chunk(
                 }
             }
             ScanEvent::Warning(message) => hold(Held::Warning(message)),
+            ScanEvent::More(_) => {}
             ScanEvent::End(_) => unreachable!("`Incoming` takes the end of a scan"),
         }
     }
@@ -713,6 +722,23 @@ pub(crate) enum Peeked<T> {
     No,
 }
 
+/// A part of what a scan finds, before it is received (`Conn::peek_scan_part`).
+pub(crate) enum PeekedPart<'a> {
+    /// These come next. Whether that was all.
+    Shown(Vec<Shown<'a>>, bool),
+    /// It is still under way.
+    NotYet,
+    /// The scan has failed, or there is none.
+    No,
+}
+
+pub(crate) enum Shown<'a> {
+    Entry(&'a Entry),
+    /// The scan comes back to this directory. Of any other, it has shown all once it
+    /// shows something that is not in it.
+    More(&'a [u8]),
+}
+
 /// What a scan leaves out, and whether it is to give the paths.
 pub(crate) type LeftOut<'a> = (&'a [String], bool);
 
@@ -793,6 +819,25 @@ impl Scans {
         } else {
             Peeked::No
         }
+    }
+
+    /// The chunk with this number of the next scan.
+    fn peek_part(&mut self, number: usize, until: Instant) -> PeekedPart<'_> {
+        while self.peeked.len() <= number {
+            let remaining = until.saturating_duration_since(Instant::now());
+            match self.rx.as_ref().map(|rx| rx.recv_timeout(remaining)) {
+                Some(Ok(chunk)) => self.peeked.push_back(chunk),
+                Some(Err(RecvTimeoutError::Timeout)) => return PeekedPart::NotYet,
+                Some(Err(RecvTimeoutError::Disconnected)) | None => return PeekedPart::No,
+            }
+        }
+        let chunk = &self.peeked[number];
+        let shown = chunk.iter().filter_map(|event| match event {
+            ScanEvent::Entry(entry) => Some(Shown::Entry(entry)),
+            ScanEvent::More(directory) => Some(Shown::More(directory)),
+            _ => None,
+        });
+        PeekedPart::Shown(shown.collect(), ends_scan(chunk))
     }
 
     /// What each of the scans has found that have ended.
@@ -960,6 +1005,19 @@ impl NamedRoots {
             std::iter::once(root).chain(held).collect()
         };
         Peeked::All(roots.into_iter().map(with_held).collect())
+    }
+
+    /// A part of what the only root holds, which is itself the first one. Nothing that
+    /// was peeked at is let go of until it is received.
+    pub fn peek_part(&mut self, number: usize, until: Instant) -> PeekedPart<'_> {
+        let ([(_, Ok(root))], []) = self.roots.as_slices() else {
+            return PeekedPart::No;
+        };
+        match (number.checked_sub(1), &mut self.scans) {
+            (None, scans) => PeekedPart::Shown(vec![Shown::Entry(root)], scans.is_none()),
+            (Some(number), Some(scans)) => scans.peek_part(number, until),
+            (Some(_), None) => PeekedPart::No,
+        }
     }
 
     /// Whether all of these are still to be scanned, in this order.

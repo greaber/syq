@@ -361,7 +361,11 @@ impl Planner<'_> {
                 Some(Claim::File { .. } | Claim::Leaf) => &mut others,
                 Some(Claim::Weak) | None => continue,
             };
-            list.push(join(&base, &entry.path));
+            let path = join(&base, &entry.path);
+            // As `inspect_destination_batch`.
+            if self.compared_entry(&path, entry).is_none() {
+                list.push(path);
+            }
         }
         self.early_lookups.shown.push_back(EarlyLookup {
             directories,
@@ -430,29 +434,23 @@ impl Planner<'_> {
         }
     }
 
-    /// The reply to `early` with the paths it asked about, if those are
-    /// exactly the batch's as mapped and nothing else was sent to the
-    /// destination since. None leaves the batch to ask in its turn, which
-    /// also reports a lookup that failed.
+    /// The reply to `early`, if it asked about exactly these paths of the
+    /// batch and nothing else was sent to the destination since. None leaves
+    /// the batch to ask in its turn, which also reports a lookup that failed.
     pub(super) fn early_reply(
         &mut self,
         early: EarlyLookup,
-        mapped: &Mapped,
-    ) -> Option<(Vec<PathBytes>, Vec<PathBytes>, Response)> {
+        directories: &[&PathBytes],
+        others: &[&PathBytes],
+    ) -> Option<Response> {
         let (reply, after) = early.reply?;
         #[cfg(debug_assertions)]
         let prefix = EarlyLookup::trace_prefix(&reply);
         // Taken whether or not it is used, so that it is not kept.
         let response = self.dst.take_reply(reply);
         let current = after == self.other_requests()
-            && early
-                .directories
-                .iter()
-                .eq(mapped.dirs.iter().map(|(path, _, _)| path))
-            && early
-                .others
-                .iter()
-                .eq(mapped.others.iter().map(|planned| &planned.dst));
+            && early.directories.iter().eq(directories.iter().copied())
+            && early.others.iter().eq(others.iter().copied());
         // A deferral carries no observations that can go stale. Even a
         // discarded lookup can tell us to stop requesting rich batches.
         let response = response.ok().filter(|response| match response {
@@ -475,7 +473,7 @@ impl Planner<'_> {
                 }
             ),
         );
-        Some((early.directories, early.others, response?))
+        response
     }
 
     /// Take and drop the reply to a lookup that will not be used.
