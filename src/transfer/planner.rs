@@ -920,18 +920,79 @@ pub(super) fn roots_inside(roots: &[PathBytes], root: &[u8]) -> Vec<PathBytes> {
         .collect()
 }
 
-/// Everything the planner decided about one source entry, made once in the
-/// mapping loop so the directory pass and the per-kind arms can't disagree.
+/// A batch can sit in memory for the entire scan. Its leaves share one
+/// source spelling and registration, even after batches are joined.
+struct LeafRoot {
+    name: PathBytes,
+    selection: RegisteredPath,
+}
+
+/// Keep the scanner's path until we need an owned source for a job.
+pub(super) struct MappedLeaf {
+    root: Arc<LeafRoot>,
+    /// Only a manifest can give the entry a different source spelling.
+    mapped_source: Option<Box<[u8]>>,
+    pub(super) dst: PathBytes,
+    /// `join` leaves the relative path intact at the end of `dst`, even
+    /// when the relative path is empty or the root ends in a slash.
+    dst_start: usize,
+    pub(super) e: Entry,
+    /// Another source already claimed `dst` as a regular file. Resolved once
+    /// the destination is stat'ed: fine if that file *is* this file (a copy
+    /// onto itself), a collision otherwise.
+    contested: bool,
+}
+
+impl MappedLeaf {
+    fn src_relative(&self) -> &[u8] {
+        self.mapped_source.as_deref().unwrap_or(&self.e.path)
+    }
+
+    /// A path with the source's basename, for partial-name checks.
+    fn src_name(&self) -> &[u8] {
+        match self.src_relative() {
+            [] => &self.root.name,
+            relative => relative,
+        }
+    }
+
+    fn relative_name(&self) -> String {
+        relative_name(&self.root.name, self.dst_rel())
+    }
+
+    fn source(&self) -> RegisteredPath {
+        self.root
+            .selection
+            .join(self.src_relative())
+            .expect("validated when mapping the source")
+    }
+
+    pub(super) fn dst_rel(&self) -> &[u8] {
+        &self.dst[self.dst_start..]
+    }
+
+    fn src(&self) -> PathBytes {
+        join(&self.root.name, self.src_relative())
+    }
+
+    fn into_planned(self) -> Planned {
+        Planned {
+            src: self.src(),
+            dst_rel: self.dst_rel().to_vec(),
+            source: self.source(),
+            dst: self.dst,
+            e: self.e,
+        }
+    }
+}
+
+/// A leaf with the owned spellings used for planning and queuing.
 pub(super) struct Planned {
     pub(super) src: PathBytes,
     pub(super) source: RegisteredPath,
     pub(super) dst: PathBytes,
     pub(super) dst_rel: PathBytes,
     pub(super) e: Entry,
-    /// Another source already claimed `dst` as a regular file. Resolved once
-    /// the destination is stat'ed: fine if that file *is* this file (a copy
-    /// onto itself), a collision otherwise.
-    pub(super) contested: bool,
 }
 
 /// Use the relative path the planner already built. When it is empty the
@@ -1038,7 +1099,7 @@ pub(super) struct Mapped {
     directory_expression_sources: std::collections::HashMap<PathBytes, PathBytes>,
     pub(super) dst_root: PathBytes,
     pub(super) dirs: Vec<(PathBytes, PathBytes, Entry)>,
-    pub(super) others: Vec<Planned>,
+    pub(super) others: Vec<MappedLeaf>,
     /// What was found for each of `dirs` and `others`.
     pub(super) dir_stats: Option<Vec<Option<Entry>>>,
     pub(super) other_stats: Option<Vec<Option<Entry>>>,
@@ -1058,7 +1119,7 @@ impl Mapped {
     }
 
     /// The source, if it is not a directory.
-    fn named_leaf(&self) -> Option<&Planned> {
+    fn named_leaf(&self) -> Option<&MappedLeaf> {
         self.others.first().filter(|_| self.dirs.is_empty())
     }
 
@@ -2717,7 +2778,7 @@ impl Planner<'_> {
         // Before any of these files is queued. A mapping can give a file named
         // as a partial another name, or another file such a name.
         for planned in &mapped.others {
-            self.note_partial_names([planned.src.as_slice(), &planned.dst]);
+            self.note_partial_names([planned.src_name(), &planned.dst]);
         }
         self.inspect_destination_batch(&mut mapped, early.take())?;
         match &mut self.buffer {
@@ -2847,9 +2908,12 @@ impl Planner<'_> {
         sub: &[u8],
         dst_root: &[u8],
     ) -> Result<Mapped> {
+        use std::borrow::Cow;
+
         let opts = self.opts;
         let mut dirs: Vec<(PathBytes, PathBytes, Entry)> = Vec::new();
-        let mut others: Vec<Planned> = Vec::new();
+        let mut others = Vec::new();
+        let mut root = None;
         let mut directory_expression_sources = std::collections::HashMap::new();
         for e in batch {
             let Some(claim) = self.claim_for(&e) else {
@@ -2858,7 +2922,11 @@ impl Planner<'_> {
             if let (Kind::Dir, Some(read)) = (e.kind, &mut self.source_directories) {
                 read.insert((e.dev, e.ino));
             }
-            let dst_rel = join(sub, &e.path);
+            let dst_rel = if sub.is_empty() {
+                Cow::Borrowed(e.path.as_slice())
+            } else {
+                Cow::Owned(join(sub, &e.path))
+            };
             if opts.expected_for(&dst_rel).is_some()
                 && e.kind != Kind::File
                 && !self.implicit_dirs.contains(&join(dst_root, &dst_rel))
@@ -2917,16 +2985,9 @@ impl Planner<'_> {
                 }
             }
             self.record_fresh_entry(&dst, &dst_rel, src_root, &e, new_capacity_object)?;
-            let source_relative = self
-                .src_overrides
-                .get(&e.path)
-                .map(Vec::as_slice)
-                .unwrap_or(&e.path);
-            let source = self
-                .active_source
-                .as_ref()
-                .expect("planner source reference initialized")
-                .join(source_relative)
+            let mapped_source = self.src_overrides.get(&e.path).map(Vec::as_slice);
+            let source_relative = mapped_source.unwrap_or(&e.path);
+            crate::proto::validate_relative_path(source_relative)
                 .expect("scanner and manifest paths are strict relative paths");
             match claim {
                 Claim::Dir => {
@@ -2936,7 +2997,7 @@ impl Planner<'_> {
                             crate::expression::source_path(src_root, source_relative).to_vec(),
                         );
                     }
-                    dirs.push((dst, dst_rel, e));
+                    dirs.push((dst, dst_rel.into_owned(), e));
                 }
                 Claim::Weak if e.kind == Kind::Other => {
                     // Unknown type: never transferred.
@@ -2957,26 +3018,40 @@ impl Planner<'_> {
                     self.progress.files_excluded.fetch_add(1, Relaxed);
                 }
                 Claim::Weak => {
-                    let rel = relative_name(src_root, &dst_rel);
                     // Symlink without -l, special without -D. Like rsync,
                     // `syq rsync` says so on stdout unless -q.
+                    let message = || {
+                        format!(
+                            "skipping non-regular file \"{}\"",
+                            relative_name(src_root, &dst_rel)
+                        )
+                    };
                     if !opts.quiet && opts.rsync_creation {
-                        self.progress
-                            .println(&format!("skipping non-regular file \"{rel}\""));
+                        self.progress.println(&message());
                     } else if opts.verbose > 0 {
-                        self.progress
-                            .eprintln(&format!("skipping non-regular file \"{rel}\""));
+                        self.progress.eprintln(&message());
                     }
                     self.progress.files_excluded.fetch_add(1, Relaxed);
                 }
-                Claim::File { .. } | Claim::Leaf => others.push(Planned {
-                    src: join(src_root, source_relative),
-                    source,
-                    dst,
-                    dst_rel,
-                    e,
-                    contested,
-                }),
+                Claim::File { .. } | Claim::Leaf => {
+                    let root = root.get_or_insert_with(|| {
+                        Arc::new(LeafRoot {
+                            name: src_root.to_vec(),
+                            selection: self
+                                .active_source
+                                .clone()
+                                .expect("planner source reference initialized"),
+                        })
+                    });
+                    others.push(MappedLeaf {
+                        root: root.clone(),
+                        mapped_source: mapped_source.map(Into::into),
+                        dst_start: dst.len() - dst_rel.len(),
+                        dst,
+                        e,
+                        contested,
+                    });
+                }
             }
         }
         if let Some(lookalikes) = &mut self.lookalikes {
@@ -3052,7 +3127,7 @@ impl Planner<'_> {
                     Some(Claim::File { dev, ino }) => vec![(*dev, *ino)],
                     _ => Vec::new(),
                 };
-                (relative_name(&p.src, &p.dst_rel), first)
+                (p.relative_name(), first)
             });
             g.1.push((p.e.dev, p.e.ino));
         }
@@ -3569,11 +3644,11 @@ impl Planner<'_> {
     /// destination holds at its path, or held before something went ahead.
     fn leaf_entries(
         &mut self,
-        others: Vec<Planned>,
+        others: Vec<MappedLeaf>,
         other_stats: Option<Vec<Option<Entry>>>,
         root_entry: Option<&Entry>,
         dst_root: &[u8],
-    ) -> Result<Vec<(Planned, Option<Entry>)>> {
+    ) -> Result<Vec<(MappedLeaf, Option<Entry>)>> {
         let mut leaves = self.leaf_entries_now(others, other_stats, root_entry, dst_root)?;
         for (leaf, found) in &mut leaves {
             self.opts.done_ahead.hide(&leaf.dst, found);
@@ -3583,15 +3658,20 @@ impl Planner<'_> {
 
     fn leaf_entries_now(
         &mut self,
-        mut others: Vec<Planned>,
+        mut others: Vec<MappedLeaf>,
         other_stats: Option<Vec<Option<Entry>>>,
         root_entry: Option<&Entry>,
         dst_root: &[u8],
-    ) -> Result<Vec<(Planned, Option<Entry>)>> {
+    ) -> Result<Vec<(MappedLeaf, Option<Entry>)>> {
         if let Some(stats) = other_stats.filter(|_| !self.destination_children_known_missing) {
             anyhow::ensure!(stats.len() == others.len(), "a lookup left out files");
             let leaves = others.into_iter().zip(stats);
-            let open = |(leaf, _): &(Planned, _)| !self.under_blocked_directory(&leaf.dst);
+            // With no exclusions, the exact length lets collect allocate
+            // space for the whole batch of entries and stats in one go.
+            if self.blocked_directory_paths.is_empty() {
+                return Ok(leaves.collect());
+            }
+            let open = |(leaf, _): &(MappedLeaf, _)| !self.under_blocked_directory(&leaf.dst);
             return Ok(leaves.filter(open).collect());
         }
         if !self.blocked_directory_paths.is_empty() {
@@ -3615,7 +3695,7 @@ impl Planner<'_> {
 
     /// The lookup of these leaves, if a single plain one asks about them and takes a
     /// round trip.
-    fn lookup_behind(&self, leaves: &[Planned]) -> LookupBehind {
+    fn lookup_behind(&self, leaves: &[MappedLeaf]) -> LookupBehind {
         let paths = leaves.iter().map(|planned| &planned.dst);
         let paths = paths.filter(|path| !self.under_blocked_directory(path));
         let bytes = paths.clone().map(|path| source_request_bytes(path, None));
@@ -3661,7 +3741,7 @@ impl Planner<'_> {
     }
 
     /// What it found for these leaves, if it was about all of them and still counts.
-    fn looked_up_behind(&mut self, leaves: &[Planned]) -> Option<Vec<Option<Entry>>> {
+    fn looked_up_behind(&mut self, leaves: &[MappedLeaf]) -> Option<Vec<Option<Entry>>> {
         let LookupBehind::Found(found, sent) = std::mem::take(&mut self.behind_creations) else {
             return None;
         };
@@ -3690,16 +3770,20 @@ impl Planner<'_> {
     /// do the same.
     fn plan_leaves(
         &mut self,
-        leaves: Vec<(Planned, Option<Entry>)>,
+        leaves: Vec<(MappedLeaf, Option<Entry>)>,
         dst_root: &[u8],
         leaf_ops: &mut LeafOps,
     ) -> Result<()> {
         let _burst = self.sched.file_burst();
-        self.leaf_parents = self.group_question_parents(
-            leaves
-                .iter()
-                .map(|(leaf, destination)| (leaf, destination.as_ref())),
-        );
+        self.leaf_parents =
+            self.group_question_parents(leaves.iter().map(|(leaf, destination)| {
+                (
+                    &leaf.e,
+                    leaf.dst.as_slice(),
+                    leaf.dst_rel(),
+                    destination.as_ref(),
+                )
+            }));
         let planned = leaves
             .into_iter()
             .try_for_each(|(leaf, entry)| self.plan_leaf(leaf, entry, dst_root, leaf_ops));
@@ -3715,7 +3799,7 @@ impl Planner<'_> {
     /// missed here is asked by itself.
     pub(super) fn group_question_parents<'l>(
         &self,
-        leaves: impl Iterator<Item = (&'l Planned, Option<&'l Entry>)>,
+        leaves: impl Iterator<Item = (&'l Entry, &'l [u8], &'l [u8], Option<&'l Entry>)>,
     ) -> Vec<PathBytes> {
         let opts = self.opts;
         if !(opts.inplace_update || opts.hardlinks) || self.receiver_uid.is_some_and(|uid| uid != 0)
@@ -3723,18 +3807,17 @@ impl Planner<'_> {
             return Vec::new();
         }
         let mut parents: Vec<PathBytes> = Vec::new();
-        for (leaf, destination) in leaves {
+        for (entry, dst, rel, destination) in leaves {
             let Some(destination) = destination.filter(|d| d.kind == Kind::File) else {
                 continue;
             };
-            let asks = leaf.e.kind == Kind::File
-                && opts.flags_for(&leaf.dst_rel) & flags::GROUP == 0
-                && ((opts.hardlinks && leaf.e.nlink > 1)
+            let asks = entry.kind == Kind::File
+                && opts.flags_for(rel) & flags::GROUP == 0
+                && ((opts.hardlinks && entry.nlink > 1)
                     || (opts.inplace_update
-                        && !(opts.keeps_matching_file(&leaf.dst_rel)
-                            && opts.metadata_matches(&leaf.dst_rel, &leaf.e, destination))));
-            let Some(parent) = super::directory_stream::parent_of(&leaf.dst).filter(|_| asks)
-            else {
+                        && !(opts.keeps_matching_file(rel)
+                            && opts.metadata_matches(rel, entry, destination))));
+            let Some(parent) = super::directory_stream::parent_of(dst).filter(|_| asks) else {
                 continue;
             };
             // A directory's files are planned together.
@@ -3750,7 +3833,7 @@ impl Planner<'_> {
     /// Decide what one mapped leaf needs, given what its destination holds.
     fn plan_leaf(
         &mut self,
-        p: Planned,
+        p: MappedLeaf,
         dst_entry: Option<Entry>,
         dst_root: &[u8],
         leaf_ops: &mut LeafOps,
@@ -3803,20 +3886,15 @@ impl Planner<'_> {
                 .as_ref()
                 .map(crate::expression::file_from_entry)
                 .unwrap_or_default();
-            let relative = self
-                .src_overrides
-                .get(&p.e.path)
-                .map(Vec::as_slice)
-                .unwrap_or(&p.e.path);
             if !opts
                 .expressions
                 .permits(
                     &source,
-                    crate::expression::source_path(&p.src, relative),
+                    crate::expression::source_path(&p.root.name, p.src_relative()),
                     &destination,
-                    crate::expression::source_path(&p.dst, &p.dst_rel),
+                    crate::expression::source_path(&p.dst, p.dst_rel()),
                 )
-                .with_context(|| format!("entry {}", relative_name(&p.src, &p.dst_rel)))?
+                .with_context(|| format!("entry {}", p.relative_name()))?
             {
                 self.progress.files_excluded.fetch_add(1, Relaxed);
                 self.progress.filtered.fetch_add(1, Relaxed);
@@ -3830,7 +3908,7 @@ impl Planner<'_> {
         match p.e.kind {
             Kind::File => self.plan_file(p, dst_entry, target_condition, leaf_ops),
             Kind::Symlink | Kind::Fifo | Kind::Socket | Kind::CharDev | Kind::BlockDev => {
-                self.plan_link_or_special(p, dst_entry, leaf_ops)
+                self.plan_link_or_special(p.into_planned(), dst_entry, leaf_ops)
             }
             Kind::Dir | Kind::Other => unreachable!("handled in the mapping loop"),
         }
@@ -3864,20 +3942,15 @@ impl Planner<'_> {
     /// dry-run trace or a transfer.
     fn plan_file(
         &mut self,
-        leaf: Planned,
+        leaf: MappedLeaf,
         dst_entry: Option<Entry>,
         target_condition: TargetCondition,
         leaf_ops: &mut LeafOps,
     ) {
         let opts = self.opts;
-        let Planned {
-            src: src_path,
-            source,
-            dst: dst_path,
-            dst_rel,
-            e,
-            contested,
-        } = leaf;
+        let dst_path = &leaf.dst;
+        let dst_rel = leaf.dst_rel();
+        let e = &leaf.e;
         // Never copy a file onto itself (same path, hardlink, or a
         // symlinked alias) — with --inplace that would truncate the
         // source. Only possible when both ends are the same machine, or
@@ -3885,27 +3958,29 @@ impl Planner<'_> {
         // This is also what settles a contested claim: two sources
         // may map onto one destination file only if one of them
         // *is* that file (so nothing is actually written twice).
-        let same_file = dst_entry.as_ref().filter(|d| opts.is_itself(&e, d));
+        let same_file = dst_entry.as_ref().filter(|d| opts.is_itself(e, d));
         if same_file.is_some() && opts.if_exists == Some(crate::cli::IfExists::Error) {
-            self.existing_conflict(&dst_path, &dst_rel, "destination already exists");
+            self.existing_conflict(dst_path, dst_rel, "destination already exists");
             return;
         }
         if let Some(found) = same_file {
-            self.skip_itself(&relative_name(&src_path, &dst_rel), &e, found);
+            self.skip_itself(&leaf.relative_name(), e, found);
             // --remove-source-files keeps the file and reports it, as it
             // does a file reached through another machine.
-            opts.settled_source_file(&src_path, &source, &e, dst_entry.as_ref());
-            if self.track_claims && !contested {
+            if opts.source_removals.is_some() {
+                opts.settled_source_file(&leaf.src(), &leaf.source(), e, dst_entry.as_ref());
+            }
+            if self.track_claims && !leaf.contested {
                 // Nothing will be written here; let another source have it.
-                self.dst_seen.store(dst_path, Claim::Weak);
+                self.dst_seen.store(leaf.dst, Claim::Weak);
             }
             return;
         }
-        if contested {
-            let rel = relative_name(&src_path, &dst_rel);
+        if leaf.contested {
+            let rel = leaf.relative_name();
             self.report_collision(&format!(
                 "syq: {rel}: two sources map to the same destination {} — refusing to clobber it",
-                display(&dst_path)
+                display(dst_path)
             ));
             return;
         }
@@ -3914,16 +3989,16 @@ impl Planner<'_> {
             || self.skip_existing(&dst_entry)
         {
             if opts.ignore_existing && dst_entry.is_some() {
-                self.note_kept(&dst_path, "destination exists");
+                self.note_kept(dst_path, "destination exists");
             }
             self.progress.files_excluded.fetch_add(1, Relaxed);
             return;
         }
-        if self.refuse_directory_target(&dst_path, &dst_rel, e.kind, dst_entry.as_ref()) {
+        if self.refuse_directory_target(dst_path, dst_rel, e.kind, dst_entry.as_ref()) {
             return;
         }
         if opts.if_exists == Some(crate::cli::IfExists::Error) && dst_entry.is_some() {
-            self.existing_conflict(&dst_path, &dst_rel, "destination already exists");
+            self.existing_conflict(dst_path, dst_rel, "destination already exists");
             return;
         }
         if opts.if_exists == Some(crate::cli::IfExists::ErrorIfDifferent)
@@ -3932,74 +4007,63 @@ impl Planner<'_> {
                 .is_some_and(|d| d.kind != Kind::File || d.size != e.size)
         {
             if dst_entry.as_ref().is_some_and(|d| d.kind == Kind::File) {
-                self.report_existing_conflict(&dst_rel, &opts.file_difference_message(&dst_path));
+                self.report_existing_conflict(dst_rel, &opts.file_difference_message(dst_path));
             } else {
-                self.existing_conflict(&dst_path, &dst_rel, "destination contents differ");
+                self.existing_conflict(dst_path, dst_rel, "destination contents differ");
             }
             return;
         }
         let same = dst_entry
             .as_ref()
-            .is_some_and(|d| opts.metadata_matches(&dst_rel, &e, d));
+            .is_some_and(|d| opts.metadata_matches(dst_rel, e, d));
         let dst_newer = opts.update
             && dst_entry.as_ref().is_some_and(|d| {
                 (d.kind == Kind::File || opts.if_exists.is_some())
                     && (d.mtime, d.mtime_nsec) > (e.mtime, e.mtime_nsec)
             });
         if dst_newer {
-            self.note_kept(&dst_path, "destination is newer");
+            self.note_kept(dst_path, "destination is newer");
             self.progress.files_excluded.fetch_add(1, Relaxed);
             return;
         }
         if opts.hardlinks && e.nlink > 1 {
-            self.plan_hardlinked_file(
-                Planned {
-                    src: src_path,
-                    source,
-                    dst: dst_path,
-                    dst_rel,
-                    e,
-                    contested,
-                },
-                dst_entry,
-                target_condition,
-            );
+            self.plan_hardlinked_file(leaf.into_planned(), dst_entry, target_condition);
             return;
         }
         // Content is up to date, but its metadata differs, and the receiver
         // cannot change it in place: the file is replaced as a changed file
         // is (`must_replace`).
-        let quick = same && opts.keeps_matching_file(&dst_rel);
+        let quick = same && opts.keeps_matching_file(dst_rel);
         let replace = quick
             && dst_entry.as_ref().is_some_and(|d| {
-                (opts.metadata_fix_flags(&dst_rel, &e, d) != 0
-                    || opts.inode_metadata_differs(&dst_rel, &e, d))
-                    && self.must_replace((&dst_path, &dst_rel), &e, d)
+                (opts.metadata_fix_flags(dst_rel, e, d) != 0
+                    || opts.inode_metadata_differs(dst_rel, e, d))
+                    && self.must_replace((dst_path, dst_rel), e, d)
             });
         if quick && !replace {
             // Content is up to date, but still reconcile metadata
             // (mode/owner/group) the way rsync does — a skipped file
             // shouldn't keep stale permissions.
             if let Some(d) = &dst_entry {
-                if let Some(changes) = opts.file_metadata_changes(&dst_rel, &e, d) {
+                if let Some(changes) = opts.file_metadata_changes(dst_rel, e, d) {
                     self.progress.files_unchanged.fetch_add(1, Relaxed);
                     self.progress.bytes_unchanged.fetch_add(e.size, Relaxed);
                     self.progress.add_unchanged_file_bytes(e.size);
                     if opts.dry_run {
                         let report = changes.preview(opts);
                         report.count(self.progress);
-                        self.emit_metadata_trace("transfer_file", &dst_rel, "file", report);
+                        self.emit_metadata_trace("transfer_file", dst_rel, "file", report);
                         if opts.itemize {
                             self.progress.println(&opts.itemized(
                                 Update::Attributes,
-                                &e,
+                                e,
                                 Some(d),
-                                &dst_rel,
+                                dst_rel,
                                 false,
                             ));
                         } else if opts.verbose > 0 {
                             self.progress.println(&report.line(
-                                &opts.display_target(&dst_path),
+                                &opts.display_target(dst_path),
                                 "file",
                                 opts,
                             ));
@@ -4013,19 +4077,19 @@ impl Planner<'_> {
                                 TargetCondition::Any => target_identity(d),
                                 condition => condition,
                             },
-                            meta: opts.metadata_for(&dst_rel, &e),
-                            flags: changes.flags | opts.ownership_flags(&dst_rel),
+                            meta: opts.metadata_for(dst_rel, e),
+                            flags: changes.flags | opts.ownership_flags(dst_rel),
                         },
-                        dst_rel: dst_rel.clone(),
+                        dst_rel: dst_rel.to_vec(),
                         kind: DeclaredKind::File,
                         // Replaced instead if the receiver will not change it
                         // in place.
                         replacement: Some(Box::new(Replacement {
                             inode_changed: changes.other,
-                            source: (src_path, source),
-                            dst: dst_path,
-                            dst_rel,
-                            entry: e,
+                            dst_rel: dst_rel.to_vec(),
+                            source: (leaf.src(), leaf.source()),
+                            dst: leaf.dst,
+                            entry: leaf.e,
                             destination: d.clone(),
                         })),
                     });
@@ -4038,11 +4102,13 @@ impl Planner<'_> {
             if opts.verbose > 0 && !opts.rsync_creation && !opts.dry_run {
                 self.progress.println(&format!(
                     "skip {} ({})",
-                    opts.display_target(&dst_path),
+                    opts.display_target(dst_path),
                     opts.quick_match_reason()
                 ));
             }
-            opts.settled_source_file(&src_path, &source, &e, dst_entry.as_ref());
+            if opts.source_removals.is_some() {
+                opts.settled_source_file(&leaf.src(), &leaf.source(), e, dst_entry.as_ref());
+            }
         } else if opts.dry_run
             && opts.previews_by_comparing()
             && dst_entry
@@ -4052,14 +4118,14 @@ impl Planner<'_> {
             // Equal-size files need a real comparison, as the copy would make
             // one. Hash them through the workers so large trees do not
             // serialize all reads in the planner.
-            self.enqueue((src_path, source), dst_path, dst_rel, e, dst_entry);
+            self.enqueue(leaf.into_planned(), dst_entry);
         } else if opts.dry_run {
-            self.preview_changed_file((&dst_path, &dst_rel), &e, dst_entry.as_ref(), replace);
+            self.preview_changed_file((dst_path, dst_rel), e, dst_entry.as_ref(), replace);
         } else {
-            if opts.changes_directory_certainly(&e, dst_entry.as_ref()) {
-                self.note_directory_change(&dst_path, true);
+            if opts.changes_directory_certainly(e, dst_entry.as_ref()) {
+                self.note_directory_change(dst_path, true);
             }
-            self.enqueue((src_path, source), dst_path, dst_rel, e, dst_entry);
+            self.enqueue(leaf.into_planned(), dst_entry);
         }
     }
 
@@ -4802,7 +4868,7 @@ impl Planner<'_> {
         &mut self,
         planned: &[PlannedDir],
         dst_root: &[u8],
-        leaves: Vec<(Planned, Option<Entry>)>,
+        leaves: Vec<(MappedLeaf, Option<Entry>)>,
         leaf_ops: &mut LeafOps,
         joined: bool,
     ) -> Result<bool> {
@@ -4850,7 +4916,7 @@ impl Planner<'_> {
             // The last request then follows the creations.
             self.behind_creations = LookupBehind::None;
         }
-        let mut waiting: Vec<Vec<(Planned, Option<Entry>)>> =
+        let mut waiting: Vec<Vec<(MappedLeaf, Option<Entry>)>> =
             (0..mkdirs.len()).map(|_| Vec::new()).collect();
         let mut ready = Vec::new();
         let mut last = Vec::new();
@@ -5105,7 +5171,7 @@ impl Planner<'_> {
     fn run_directory_stream(
         &mut self,
         stream: &mut DirectoryStream,
-        waiting: &mut [Vec<(Planned, Option<Entry>)>],
+        waiting: &mut [Vec<(MappedLeaf, Option<Entry>)>],
         pending: &mut super::directory_stream::Anticipated,
         dst_root: &[u8],
         leaf_ops: &mut LeafOps,
@@ -5161,7 +5227,7 @@ impl Planner<'_> {
     fn release_leaves(
         &mut self,
         chosen: Vec<usize>,
-        waiting: &mut [Vec<(Planned, Option<Entry>)>],
+        waiting: &mut [Vec<(MappedLeaf, Option<Entry>)>],
         pending: &mut super::directory_stream::Anticipated,
         dst_root: &[u8],
         leaf_ops: &mut LeafOps,
@@ -6031,8 +6097,6 @@ impl Planner<'_> {
         }
     }
 
-    /// Display name for a source entry: its destination-relative path, or the
-    /// source's basename when a single file is copied to an exact destination.
     /// --mapping: the manifest source path (base-relative) for a destination,
     /// so `--results` records round-trip as retry mapping entries. None
     /// outside mapping mode, where no base-relative source spelling exists.
@@ -6290,19 +6354,12 @@ impl Planner<'_> {
         Ok(())
     }
 
-    pub(super) fn enqueue(
-        &mut self,
-        source_path: (PathBytes, RegisteredPath),
-        dst: PathBytes,
-        rel_bytes: PathBytes,
-        entry: Entry,
-        dst_entry: Option<Entry>,
-    ) -> usize {
+    pub(super) fn enqueue(&mut self, leaf: Planned, dst_entry: Option<Entry>) -> usize {
         self.enqueue_with(
-            source_path,
-            dst,
-            rel_bytes,
-            entry,
+            (leaf.src, leaf.source),
+            leaf.dst,
+            leaf.dst_rel,
+            leaf.e,
             dst_entry,
             (None, false, false),
         )
@@ -9586,6 +9643,7 @@ mod directory_metadata_tests {
 #[cfg(test)]
 mod joined_source_tests {
     use super::*;
+    use crate::descriptor_broker::DescriptorSessionSlot;
 
     #[test]
     fn relative_names_show_the_mapped_path_or_the_source_root_basename() {
@@ -9621,9 +9679,8 @@ mod joined_source_tests {
     }
 
     /// A source called `name`: a directory with one in it, or something else.
-    fn source(name: &str, kind: Kind) -> Mapped {
+    fn source(session: &DescriptorSessionSlot, name: &str, kind: Kind) -> Mapped {
         let root = std::fs::File::open("/").unwrap();
-        let session = crate::descriptor_broker::DescriptorSessionSlot::default();
         let root = session.register(root).unwrap().root_id();
         let destination = |path: String| (format!("dst/{path}").into_bytes(), path.into_bytes());
         let mut mapped = Mapped {
@@ -9643,16 +9700,63 @@ mod joined_source_tests {
             sub.path = b"sub".to_vec();
             mapped.dirs.push((dst, dst_rel, sub));
         } else {
-            mapped.others.push(Planned {
-                src: name.into(),
-                source: RegisteredPath::new(root, name.into()).unwrap(),
+            mapped.others.push(MappedLeaf {
+                root: Arc::new(LeafRoot {
+                    name: name.into(),
+                    selection: RegisteredPath::new(root, name.into()).unwrap(),
+                }),
+                mapped_source: None,
+                dst_start: dst.len() - dst_rel.len(),
                 dst,
-                dst_rel,
                 e: entry(kind, 0),
                 contested: false,
             });
         }
         mapped
+    }
+
+    #[test]
+    fn joined_leaves_keep_their_own_registered_source_and_relative_names() {
+        let session = DescriptorSessionSlot::default();
+        let mut batch = source(&session, "one", File);
+        let mut second = source(&session, "two", File);
+        let first_root = batch.others[0].root.selection.root();
+        let second_root = second.others[0].root.selection.root();
+        assert_ne!(first_root, second_root);
+        let leaf = &mut second.others[0];
+        leaf.e.path = b"mapped/\xff".to_vec();
+        leaf.mapped_source = Some(b"actual/\xfe".as_slice().into());
+        leaf.dst = b"dst/two/mapped/\xff".to_vec();
+        batch.join(second);
+        let mut leaves = batch.others.into_iter();
+        let first = leaves.next().unwrap();
+        assert_eq!(first.src_name(), b"one");
+        let first = first.into_planned();
+        assert_eq!(first.src, b"one");
+        assert_eq!(first.source.root(), first_root);
+        assert_eq!(first.source.relative(), b"one");
+        assert_eq!(first.dst_rel, b"one");
+        let second = leaves.next().unwrap();
+        assert_eq!(second.src_name(), b"actual/\xfe");
+        assert_eq!(second.relative_name(), r#""two/mapped/\xFF""#);
+        let second = second.into_planned();
+        assert_eq!(second.src, b"two/actual/\xfe");
+        assert_eq!(second.source.root(), second_root);
+        assert_eq!(second.source.relative(), b"two/actual/\xfe");
+        assert_eq!(second.dst_rel, b"two/mapped/\xff");
+    }
+
+    #[test]
+    fn exact_target_has_an_empty_relative_path_and_a_source_basename() {
+        let mut leaf = source(&DescriptorSessionSlot::default(), "single", File)
+            .others
+            .pop()
+            .unwrap();
+        leaf.dst = b"dst/renamed".to_vec();
+        leaf.dst_start = leaf.dst.len();
+        assert!(leaf.dst_rel().is_empty());
+        assert_eq!(leaf.relative_name(), "single");
+        assert_eq!(leaf.into_planned().dst_rel, b"");
     }
 
     /// What is found for one entry: its kind, inode, number of links and mode.
@@ -9679,9 +9783,10 @@ mod joined_source_tests {
     /// for a directory, itself, the one in it, and where it has files. Without
     /// any of it, nothing is there.
     fn joined(sources: &[(&str, Kind)], found: &[&[Found]], numbers: bool) -> usize {
+        let session = DescriptorSessionSlot::default();
         let mut mapped: Vec<_> = sources
             .iter()
-            .map(|(name, kind)| source(name, *kind))
+            .map(|(name, kind)| source(&session, name, *kind))
             .collect();
         for (source, found) in mapped.iter_mut().zip(found) {
             let mut found = found.iter().map(|found| {

@@ -1150,26 +1150,32 @@ fn a_sparse_source_is_cloned_in_place_too() {
 }
 
 /// What a copy on one machine found out about the holes of its source can be out of date
-/// when it gets there. A copy in place that fails then leaves a file that takes up no more
-/// than it is long.
+/// when it gets there. A source that has got shorter is copied again. If it is gone as well,
+/// a copy in place leaves a file that takes up no more than it is long.
 #[cfg(all(debug_assertions, target_os = "linux"))]
 #[test]
 fn a_source_whose_holes_change_during_a_local_copy_loses_nothing() {
     use std::os::unix::fs::FileExt;
     const MIB: u64 = 1 << 20;
-    for (command, option, shrink) in [
-        ("cp", "", false),
-        ("cp", "", true),
-        ("cp", "--sparse", false),
-        ("cp", "--sparse", true),
-        ("cp", "--in-place=new", false),
-        ("cp", "--in-place=new", true),
-        ("cp", "--in-place=update", true),
+    let (fills, shrinks, goes) = ("fills", "shrinks", "goes");
+    for (command, option, change) in [
+        ("cp", "", fills),
+        ("cp", "", shrinks),
+        ("cp", "", goes),
+        ("cp", "--sparse", fills),
+        ("cp", "--sparse", shrinks),
+        ("cp", "--in-place=new", fills),
+        ("cp", "--in-place=new", shrinks),
+        ("cp", "--in-place=new", goes),
+        ("cp", "--in-place=update", shrinks),
+        ("cp", "--in-place=update", goes),
         // These fill the holes.
-        ("rsync", "", false),
-        ("rsync", "", true),
-        ("rsync", "--inplace", false),
-        ("rsync", "--inplace", true),
+        ("rsync", "", fills),
+        ("rsync", "", shrinks),
+        ("rsync", "", goes),
+        ("rsync", "--inplace", fills),
+        ("rsync", "--inplace", shrinks),
+        ("rsync", "--inplace", goes),
     ] {
         let in_place = option.contains("place");
         let t = Tmp::new();
@@ -1206,8 +1212,12 @@ fn a_source_whose_holes_change_during_a_local_copy_loses_nothing() {
         let paused = ready.exists();
         if paused {
             let file = OpenOptions::new().write(true).open(t.path("src")).unwrap();
-            if shrink {
+            if change != fills {
                 file.set_len(30 * MIB).unwrap();
+                expected.truncate(30 << 20);
+                if change == goes {
+                    fs::remove_file(t.path("src")).unwrap();
+                }
             } else {
                 let late = prng(70_000, 13);
                 file.write_all_at(&late, 20 * MIB + 3).unwrap();
@@ -1216,7 +1226,7 @@ fn a_source_whose_holes_change_during_a_local_copy_loses_nothing() {
         }
         write(&resume, b"continue");
         let out = child.wait_with_output().unwrap();
-        let name = format!("{command} {option}, shrink {shrink}: {out:?}");
+        let name = format!("{command} {option}, {change}: {out:?}");
         let reserves = command == "cp" || reserves_room(&t.0);
         let looks = tells_holes(&t.0) && (reserves || in_place);
         assert_eq!(paused, looks, "{name}");
@@ -1224,7 +1234,7 @@ fn a_source_whose_holes_change_during_a_local_copy_loses_nothing() {
             // It went past the hole as it had seen it.
             assert!(holes_passed(&events) >= 38 * MIB, "{name}");
         }
-        if paused && shrink {
+        if paused && change == goes {
             assert_eq!(out.status.code(), Some(23), "{name}");
             let error = "source shortened while copying";
             assert!(stderr_of(&out).contains(error), "{name}");
@@ -1238,6 +1248,8 @@ fn a_source_whose_holes_change_during_a_local_copy_loses_nothing() {
         } else {
             assert_output_ok(&out);
             assert!(read(&t.path("dst")) == expected, "{name}");
+            let retries = stderr_of(&out).contains("changed during transfer, retrying");
+            assert!(retries || !paused, "{name}");
         }
     }
 }

@@ -55,10 +55,10 @@ title = "A changed source aborted unrelated later transfers"
 priority = "high"
 impact = "data-integrity"
 status = "covered"
-claim = "A source that shrinks at read time must fail visibly, preserve an existing destination, and not abort unrelated later files."
+claim = "A source that shrinks at read time must be copied again as it is then, and not abort unrelated later files."
 compat_tests = ["source-read-failure-continues"]
 local_tests = []
-note = "The adapted fixture uses an external positioned-read shim and checks all three consequences against ordinary debug or release binaries."
+note = "The adapted fixture uses an external positioned-read shim and checks both against ordinary debug or release binaries."
 
 [[regressions]]
 id = "rsync-remote-shell-newline"

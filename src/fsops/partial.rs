@@ -127,6 +127,13 @@ pub(super) fn cross_fs_userspace_copy(
     }
 }
 
+/// A whole-file copy came to the end of its source too early.
+#[cfg(target_os = "linux")]
+fn source_shortened(source: &Path) -> anyhow::Error {
+    let message = format!("source shortened while copying {}", source.display());
+    io::Error::new(io::ErrorKind::UnexpectedEof, message).into()
+}
+
 /// Takes a whole-file copy past the holes of its source, which are neither read nor
 /// written as zeros.
 #[cfg(target_os = "linux")]
@@ -163,7 +170,7 @@ impl SourceHoles<'_> {
         let source = self.source_label.display();
         let span = match self.spans.at(self.source, at, self.size) {
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
-                bail!("source shortened while copying {source}")
+                return Err(source_shortened(self.source_label))
             }
             span => span.with_context(|| format!("find the data of {source}"))?,
         };
@@ -2566,7 +2573,7 @@ impl FsOps {
                 });
             }
             if n == 0 {
-                bail!("source shortened while copying {}", source_label.display());
+                return Err(source_shortened(&source_label));
             }
             remaining -= n as u64;
             if let Some(p) = pace.as_mut() {
@@ -2642,7 +2649,7 @@ impl FsOps {
                     .read_at(&mut buffer[..want], at)
                     .with_context(|| format!("read {}", source_label.display()))?;
                 if n == 0 {
-                    bail!("source shortened while copying {}", source_label.display());
+                    return Err(source_shortened(&source_label));
                 }
                 let prepare = before.is_some_and(|before| {
                     crate::read_ahead::Activity::sample().read_wait_since(before)
@@ -3734,6 +3741,12 @@ impl FsOps {
         {
             bail!("test read-range failure");
         }
+        #[cfg(debug_assertions)]
+        test_race_barrier(
+            "SYQ_TEST_SOURCE_READ_READY_FILE",
+            "SYQ_TEST_SOURCE_READ_CONTINUE_FILE",
+            "source read",
+        )?;
         let key = if let Some((root_id, target)) = self.source_content_target(source)? {
             let relative = source
                 .expect("rooted source target requires a registered reference")
@@ -4427,6 +4440,7 @@ impl FsOps {
         source: &RegisteredPath,
         size: u64,
         algorithm: crate::hashing::HashAlgorithm,
+        scratch: &mut Option<Vec<u8>>,
         mut check: &mut dyn FnMut(&File, u64) -> Result<()>,
     ) -> Result<ContentDigest> {
         use std::os::unix::fs::MetadataExt;
@@ -4438,7 +4452,14 @@ impl FsOps {
         let (read, hash) = if size < 1 << 20 {
             // One more byte shows that the file ends where the scan said. A
             // file in /proc says that it is empty and is not.
-            let mut contents = vec![0; size as usize + 1];
+            let need = size as usize + 1;
+            let buffer = scratch.get_or_insert_with(|| vec![0; need]);
+            if buffer.len() < need {
+                // Grow geometrically for mixed sizes without exceeding a MiB.
+                buffer.reserve_exact(need.next_power_of_two() - buffer.len());
+                buffer.resize(need, 0);
+            }
+            let contents = &mut buffer[..need];
             let mut read = 0;
             check(&file, 0)?;
             while read < contents.len() {
@@ -4455,15 +4476,16 @@ impl FsOps {
                 }
             }
             check(&file, read as u64)?;
-            contents.truncate(read);
-            (read as u64, algorithm.hash(&contents))
+            (read as u64, algorithm.hash(&contents[..read]))
         } else if size >= 8 << 20 && blake3 {
+            // The parallel reader has its own larger, possibly aligned buffer.
+            *scratch = None;
             let hash = crate::hashing::parallel_file_hash(&file, size, &mut check)?;
             (size, hash)
         } else {
             let mut hasher = algorithm.hasher();
             let read =
-                crate::hashing::sequential_file_hash(&file, &mut hasher, &mut None, &mut check)?;
+                crate::hashing::sequential_file_hash(&file, &mut hasher, scratch, &mut check)?;
             (read, hasher.finalize())
         };
         let after = file.metadata()?;

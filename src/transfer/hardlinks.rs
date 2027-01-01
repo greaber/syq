@@ -196,7 +196,9 @@ fn is_next_group<'a>(last: &mut Option<&'a ReadyGroup>, group: &'a ReadyGroup) -
 /// Hardlink copies already buffer the source scan before destination changes.
 /// Check this structural ACL limitation across batches and source roots, while
 /// allowing a single selected name even when it has links outside the copy.
-pub(super) fn validate_macos_acls<'a>(entries: impl Iterator<Item = &'a Planned>) -> Result<()> {
+pub(super) fn validate_macos_acls<'a>(
+    entries: impl Iterator<Item = &'a super::planner::MappedLeaf>,
+) -> Result<()> {
     let mut protected = std::collections::HashMap::new();
     for entry in entries {
         if entry.e.kind != Kind::File
@@ -210,10 +212,10 @@ pub(super) fn validate_macos_acls<'a>(entries: impl Iterator<Item = &'a Planned>
         {
             continue;
         }
-        if let Some(previous) = protected.insert((entry.e.dev, entry.e.ino), &entry.dst_rel) {
+        if let Some(previous) = protected.insert((entry.e.dev, entry.e.ino), entry.dst_rel()) {
             bail!(
                 "cannot preserve hardlinks with a macOS ACL that denies deletion: {} and {}; copy these names separately without hardlink preservation",
-                display(previous), display(&entry.dst_rel)
+                display(previous), display(entry.dst_rel())
             );
         }
     }
@@ -391,13 +393,7 @@ impl Planner<'_> {
             {
                 self.note_directory_change(&leaf.dst, true);
             }
-            let representative = self.enqueue(
-                (leaf.src, leaf.source),
-                leaf.dst,
-                leaf.dst_rel,
-                leaf.e,
-                destination,
-            );
+            let representative = self.enqueue(leaf, destination);
             self.hardlinks
                 .by_inode
                 .insert(identity, self.hardlinks.groups.len());
@@ -904,17 +900,18 @@ impl Planner<'_> {
                 .groups
                 .iter()
                 .filter_map(|group| group.preview.as_deref())
-                .map(|(leaf, destination)| (leaf, destination.as_ref())),
+                .map(|(leaf, destination)| {
+                    (
+                        &leaf.e,
+                        leaf.dst.as_slice(),
+                        leaf.dst_rel.as_slice(),
+                        destination.as_ref(),
+                    )
+                }),
         );
         for index in 0..self.hardlinks.groups.len() {
             let (leaf, destination) = *self.hardlinks.groups[index].preview.take().unwrap();
-            let representative = self.enqueue(
-                (leaf.src, leaf.source),
-                leaf.dst,
-                leaf.dst_rel,
-                leaf.e,
-                destination,
-            );
+            let representative = self.enqueue(leaf, destination);
             self.hardlinks.groups[index].representative = representative;
         }
         self.leaf_parents = Vec::new();
@@ -1553,7 +1550,6 @@ mod tests {
                 dst: [b"/dst/".as_slice(), &name].concat(),
                 dst_rel: name,
                 e: entry.clone(),
-                contested: false,
             };
             hardlinks.groups.push(Group {
                 representative: 0,

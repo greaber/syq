@@ -162,6 +162,105 @@ fn direct_frames_preserve_buffered_encoding() {
 }
 
 #[test]
+fn raw_serialized_frames_send_the_header_with_the_body_and_respect_holds() {
+    #[derive(Default)]
+    struct Sink {
+        bytes: Vec<u8>,
+        writes: Vec<usize>,
+        flushes: usize,
+    }
+    impl Write for Sink {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.writes.push(data.len());
+            self.bytes.extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
+    let small = Response::Hashes(vec![[3; 32]; 3]);
+    let large = Response::Hashes(vec![[7; 32]; (1 << 15) + 2]);
+    let frame = |value| {
+        let payload = postcard::to_stdvec(value).unwrap();
+        raw_frame(&payload, 0)[local_preamble_len()..].to_vec()
+    };
+    let a = frame(&small);
+    let b = frame(&large);
+    assert!(b.len() > 1 << 20);
+    let mut writer = FrameWriter::with_preamble_written(Sink::default(), false);
+    writer.hold();
+    writer.write_msg(&small).unwrap();
+    writer.write_msg(&small).unwrap();
+    assert!(writer.w.get_ref().bytes.is_empty());
+    assert_eq!(writer.w.get_ref().flushes, 0);
+    assert!(writer.release().unwrap());
+    assert_eq!(writer.w.get_ref().writes, [2 * a.len()]);
+    writer.write_owned(large).unwrap();
+    writer.write_msg(&small).unwrap();
+    let sink = writer.w.get_ref();
+    assert_eq!(sink.writes, [2 * a.len(), b.len(), a.len()]);
+    assert_eq!(sink.flushes, 3);
+    assert_eq!(sink.bytes, [&a[..], &a, &b, &a].concat());
+}
+
+#[test]
+fn a_partial_frame_cannot_be_followed_by_an_error_reply() {
+    // A handler streaming results may try to report a failed write on the
+    // same connection. The peer would take the reply for more frame data.
+    #[derive(Default)]
+    struct Sink {
+        bytes: Vec<u8>,
+        failed: bool,
+    }
+
+    impl Write for Sink {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if self.bytes.is_empty() {
+                self.bytes.extend_from_slice(&data[..3]);
+                return Ok(3);
+            }
+            if !std::mem::replace(&mut self.failed, true) {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            self.bytes.extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut writer = FrameWriter::with_preamble_written(Sink::default(), false);
+    let data = Response::NativeFindData(vec![7; 128]);
+    let error = writer.write_msg(&data).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    let error = writer.write_msg(&Response::Err("find".into())).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    assert_eq!(writer.w.get_ref().bytes.len(), 3);
+    assert!(writer.release().is_err());
+    assert!(writer.into_inner().is_err());
+}
+
+#[test]
+fn a_short_write_of_a_serialized_frame_reports_the_transport_error() {
+    let reply = Response::Hashes(vec![[1; 32]; 9]);
+    let expected = raw_frame(&postcard::to_stdvec(&reply).unwrap(), 0);
+    let mut buffer = [0; 11];
+    {
+        let mut writer = FrameWriter::with_preamble_written(&mut buffer[..], true);
+        let error = writer.write_msg(&reply).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+        assert!(writer.w.buffer().is_empty());
+    }
+    let start = local_preamble_len();
+    assert_eq!(buffer, expected[start..start + buffer.len()]);
+}
+
+#[test]
 fn owned_messages_frame_as_borrowed_ones_do() {
     // Freeing a message once it is encoded leaves the frames unchanged:
     // compressible and incompressible ones, compressed or not.
