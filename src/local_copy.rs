@@ -53,8 +53,9 @@ impl Zfs {
             },
             clones,
             syncs: set("zfs_dmu_offset_next_sync"),
-            // Only confirmed upstream releases. Development builds (including
-            // 2.3.99 and 2.4.99) can sort after a fix they do not contain.
+            // Check for the pending-free fix before adding a release here.
+            // Development builds (including 2.3.99 and 2.4.99) can sort
+            // after a fix they do not contain.
             checks_frees: clones == Some(true)
                 && matches!(
                     std::fs::read_to_string(modules.join("zfs/version")).as_deref(),
@@ -69,14 +70,17 @@ impl Zfs {
         let is = types.contains(&ZFS_SUPER_MAGIC);
         if !types.iter().all(|kind| may_be.contains(kind))
             || self.clones == Some(false)
-            || self.checks_frees
             || (self.loaded == Some(false) && !is)
         {
             Before::Nothing
-        } else if self.syncs == Some(true) {
-            Before::Ask
-        } else {
+        } else if self.syncs != Some(true) {
+            // Don't enable cloning where we copy through a buffer today.
+            // The pending-free fix doesn't cover parallel writes to a clone.
             Before::Refuse
+        } else if self.checks_frees {
+            Before::Nothing
+        } else {
+            Before::Ask
         }
     }
 }
@@ -439,21 +443,30 @@ mod tests {
         let modules = temp.path();
         let parameters = modules.join("zfs/parameters");
         std::fs::create_dir_all(&parameters).unwrap();
-        std::fs::write(parameters.join("zfs_bclone_enabled"), "1\n").unwrap();
         let version = modules.join("zfs/version");
         let pair = [ZFS_SUPER_MAGIC; 2];
-        for (setting, fallback) in [("1", Before::Ask), ("0", Before::Refuse)] {
-            std::fs::write(parameters.join("zfs_dmu_offset_next_sync"), setting).unwrap();
+        let sync = parameters.join("zfs_dmu_offset_next_sync");
+        for (setting, fallback, fixed) in [
+            (None, Before::Refuse, Before::Refuse),
+            (Some("0"), Before::Refuse, Before::Refuse),
+            (Some("1"), Before::Ask, Before::Nothing),
+        ] {
+            if let Some(value) = setting {
+                std::fs::write(&sync, value).unwrap();
+            }
+            let clones = parameters.join("zfs_bclone_enabled");
+            std::fs::write(&clones, "1\n").unwrap();
             assert_eq!(Zfs::among(modules).before(pair), fallback);
             for value in [
                 "",
-                "2.3.9-1",
-                "2.3.99-1",
-                "2.4.0-1",
-                "2.4.4-1",
-                "2.4.99-1",
-                "2.4.5-rc1",
-                "2.4.5-1-custom",
+                "2.3.9-1\n",
+                "2.3.99-1\n",
+                "2.4.0-1\n",
+                "2.4.4-1\n",
+                "2.4.99-1\n",
+                "2.4.5-rc1\n",
+                "2.4.5-1-custom\n",
+                "2.4.5-1",
                 "2.4.5-1\nextra",
                 "unknown",
             ] {
@@ -462,8 +475,10 @@ mod tests {
             }
             for value in ["2.3.10-1\n", "2.4.5-1\n"] {
                 std::fs::write(&version, value).unwrap();
-                assert_eq!(Zfs::among(modules).before(pair), Before::Nothing, "{value}");
+                assert_eq!(Zfs::among(modules).before(pair), fixed, "{value}");
             }
+            std::fs::remove_file(clones).unwrap();
+            assert_eq!(Zfs::among(modules).before(pair), fallback);
             std::fs::remove_file(&version).unwrap();
         }
     }
