@@ -1596,6 +1596,34 @@ pub(super) async fn prefix_exists(client: &Client, bucket: &str, prefix: &str) -
     Ok(!output.contents().is_empty())
 }
 
+/// Whether there is an object `target`, or any below it. Asks for both at once, if
+/// `requests` allows two.
+pub(super) async fn target_exists(
+    client: &Client,
+    requests: &std::sync::Arc<super::tuning::Budget>,
+    bucket: &str,
+    target: &str,
+) -> Result<bool> {
+    let object = async {
+        if target.is_empty() {
+            return Ok(false);
+        }
+        let slot = requests.acquire().await;
+        let head = slot.run(head_output(client, bucket, target, None)).await?;
+        Ok::<_, anyhow::Error>(head.is_some())
+    };
+    let below = async {
+        let prefix = match target {
+            "" => String::new(),
+            _ => format!("{target}/"),
+        };
+        let slot = requests.acquire().await;
+        slot.run(prefix_exists(client, bucket, &prefix)).await
+    };
+    let (object, below) = tokio::try_join!(object, below)?;
+    Ok(object || below)
+}
+
 /// The first excluded ancestor is the boundary a filesystem walk would prune.
 /// Keep that boundary rather than counting every descendant in a flat S3 page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

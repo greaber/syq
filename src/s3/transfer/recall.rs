@@ -536,11 +536,13 @@ impl Engine {
     /// Whether to list the destination of a copy beside its source. One that
     /// prunes has another listing for that. If it goes by what exists, it only
     /// makes that one after the copy, and this one can still spare requests. For
-    /// several sources, it would list more than what is pruned.
+    /// several sources, it would list more than what is pruned. Nothing is in a target
+    /// that must be new.
     pub(super) fn lists_both(&self) -> bool {
         let prunes = self.args.delete
             && !(self.goes_by_existence() && self.args.native.locations.len() == 2);
-        self.sources.get().is_some() && !prunes && self.tuning.request_limit() > 3
+        let of_use = !prunes && !self.target_is_new();
+        self.sources.get().is_some() && of_use && self.tuning.request_limit() > 3
     }
     /// What is noted about the objects that a copy reads, if anything.
     pub(super) fn source_records(&self) -> Option<&Arc<Seen>> {

@@ -176,26 +176,20 @@ impl Session {
             return Ok(());
         }
         let key = super::local::key_path(path)?;
-        let exact = !key.is_empty() && {
-            let head = client::head_output(&self.client, &self.options.bucket, &key, None);
-            self.window.request(head).await?.is_some()
-        };
-        let prefix = if key.is_empty() {
-            key
-        } else {
-            format!("{key}/")
-        };
-        let children = client::prefix_exists(&self.client, &self.options.bucket, &prefix);
-        let children = self.window.request(children).await?;
-        anyhow::ensure!(
-            match existence {
-                crate::cli::Existence::Any => true,
-                crate::cli::Existence::New => !exact && !children,
-                crate::cli::Existence::Existing => children,
-            },
-            "S3 destination container existence condition failed"
-        );
         let new = existence == crate::cli::Existence::New;
+        let fits = if new {
+            let requests = &self.window.requests;
+            !client::target_exists(&self.client, requests, &self.options.bucket, &key).await?
+        } else {
+            let prefix = if key.is_empty() {
+                key
+            } else {
+                format!("{key}/")
+            };
+            let children = client::prefix_exists(&self.client, &self.options.bucket, &prefix);
+            self.window.request(children).await?
+        };
+        anyhow::ensure!(fits, "S3 destination container existence condition failed");
         self.container_is_new.store(new, Relaxed);
         Ok(())
     }
@@ -635,6 +629,12 @@ async fn check_placement(client: &Client, plan: &Plan<'_>) -> Result<()> {
     } else {
         &plan.key
     };
+    if existence == Existence::New {
+        let (requests, bucket) = (&window.requests, &plan.options.bucket);
+        let exists = client::target_exists(client, requests, bucket, target).await?;
+        anyhow::ensure!(!exists, "S3 destination existence condition failed");
+        return Ok(());
+    }
     let exact_head = if target.is_empty() {
         None
     } else {
@@ -662,14 +662,10 @@ async fn check_placement(client: &Client, plan: &Plan<'_>) -> Result<()> {
             || window
                 .request(client::prefix_exists(client, &plan.options.bucket, &prefix))
                 .await?;
-        if (existence == Existence::New && present)
-            || (existence == Existence::Existing && !present)
-        {
-            bail!("S3 destination existence condition failed");
-        }
-        if existence == Existence::New {
-            return Ok(());
-        }
+        anyhow::ensure!(
+            existence != Existence::Existing || present,
+            "S3 destination existence condition failed"
+        );
         if policy {
             let final_present = if container {
                 let head = client::head_output(client, &plan.options.bucket, &plan.key, None);
