@@ -172,6 +172,13 @@ fn a_header_that_google_would_ignore_is_refused() {
             &["x-amz-server-side-encryption: aws:kms"],
             Some("x-amz-server-side-encryption"),
         ),
+        (
+            &[
+                "x-amz-server-side-encryption: aws:kms",
+                "x-amz-server-side-encryption: AES256",
+            ],
+            None,
+        ),
         (&["x-amz-grant-read: id=1"], Some("x-amz-grant-read")),
         (&[own, "x-amz-request-payer: a"], Some("request-payer")),
         (&["x-amz-request-payer: a"], None),

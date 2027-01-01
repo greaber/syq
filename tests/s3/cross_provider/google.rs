@@ -782,33 +782,27 @@ fn a_header_that_google_would_ignore_is_refused() {
     assert!(list.status.success(), "{}", output_text(&list));
 }
 
-/// Nor is a setting of an object that the command says to copy.
+/// Nor is a setting of objects that the command says to copy. This does not depend on
+/// what is there already.
 #[test]
-fn a_setting_that_google_cannot_store_is_not_lost() {
-    for (selected, header, value) in [
-        ("tags", "x-amz-tagging", "a=b"),
-        (
-            "website-redirect",
-            "x-amz-website-redirect-location",
-            "/other",
-        ),
-    ] {
-        for size in [10, BIG] {
-            for from in [From::OtherService, From::Helper] {
-                let google = Google::holding(&contents(size));
-                google.other.set_header("data", "file", header, value);
-                let selected = format!("--copy-metadata={selected}");
-                let output = google.copy(from, &[&selected, "--as"]);
-                let case = format!("{size} {from:?} {selected}\n{}", output_text(&output));
-                assert!(!output.status.success(), "{case}");
-                assert!(case.contains("cannot store"), "{case}");
-                assert!(google.store.keys("backup").is_empty(), "{case}");
-                let output = google.copy(from, &["--as"]);
-                let case = format!("{size} {from:?}\n{}", output_text(&output));
-                assert!(output.status.success(), "{case}");
-            }
+fn a_setting_that_google_cannot_store_is_refused() {
+    for selected in ["tags", "website-redirect"] {
+        for from in [From::OtherService, From::SameService, From::Helper] {
+            let google = Google::holding(b"ours");
+            let option = format!("--copy-metadata={selected}");
+            let output = google.copy(from, &[&option, "--as"]);
+            let case = format!("{from:?} {selected}\n{}", output_text(&output));
+            assert!(!output.status.success(), "{case}");
+            assert!(case.contains("it stores none"), "{case}");
+            assert!(google.store.log().is_empty(), "{case}");
         }
     }
+    // Copies take a redirect along where they can, and go on where they cannot.
+    let google = Google::holding(b"ours");
+    let name = "x-amz-website-redirect-location";
+    google.other.set_header("data", "file", name, "/other");
+    let output = google.copy(From::OtherService, &["--as"]);
+    assert!(output.status.success(), "{}", output_text(&output));
 }
 
 /// Google has a name of its own for the class of an object in any answer.

@@ -742,6 +742,7 @@ impl Engine {
         .await?;
         options
             .ensure_replaces_nothing(args.copy_policy.if_exists, args.native.target_existence)?;
+        options.ensure_stores(&args.storage.metadata)?;
         anyhow::ensure!(
             authorization.is_none()
                 || args.storage.signing.is_some()

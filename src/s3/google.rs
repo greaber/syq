@@ -173,12 +173,13 @@ fn translate_headers(headers: &mut Headers) -> Result<()> {
 
 /// Refuse headers for S3 that the user has given and Google would not apply. It ignores
 /// some, and stores an object without the key that was to encrypt it. Beside one of
-/// Google's own, syq would leave out the others that it has no name for.
-pub(super) fn check_headers<'a>(
-    headers: impl Iterator<Item = &'a super::Header> + Clone,
-) -> Result<()> {
-    let own = headers.clone().any(|header| is_own(&header.0));
-    for super::Header(name, value) in headers {
+/// Google's own, syq would leave out the others that it has no name for. Later `headers`
+/// take the place of earlier ones.
+pub(super) fn check_headers<'a>(headers: impl Iterator<Item = &'a super::Header>) -> Result<()> {
+    let headers = headers.map(|super::Header(name, value)| (name.as_str(), value.as_str()));
+    let headers: BTreeMap<_, _> = headers.collect();
+    let own = headers.keys().any(|name| is_own(name));
+    for (name, value) in headers {
         let lost = name.strip_prefix("x-amz-").is_some_and(|name| match name {
             // Google does this to all objects.
             "server-side-encryption" => value != "AES256",

@@ -699,8 +699,10 @@ lifecycle rule.
 
 The destination keeps the source's user metadata and content headers; tags
 and storage class are copied only when selected with `--copy-metadata`.
-Backblaze B2 and Google Cloud Storage don't store tags, so with `tags` selected,
-copying an object that has tags to them fails. Syq also stores its own metadata with each object:
+Backblaze B2 doesn't store tags, so with `tags` selected, copying an object
+that has tags to B2 fails. Google Cloud Storage stores neither tags nor website
+redirects, so syq refuses to copy there with `tags` or `website-redirect`
+selected. Syq also stores its own metadata with each object:
 the source's, or for an object without it, the source's Last-Modified time as
 its modification time. It checks the data against a hash the source stores,
 and with `--integrity-checking transfer=ALGORITHM` each request also sends a

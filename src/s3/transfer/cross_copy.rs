@@ -671,11 +671,7 @@ impl Engine {
     /// content headers, user metadata and the website redirect, and when
     /// selected, the storage class and tags. Headers the command adds
     /// replace them, as the client adds those to every request.
-    fn relay_headers(
-        &self,
-        head: &HeadObjectOutput,
-        tags: Option<&str>,
-    ) -> Result<Vec<(String, String)>> {
+    fn relay_headers(&self, head: &HeadObjectOutput, tags: Option<&str>) -> Vec<(String, String)> {
         let mut headers = crate::s3::metadata_copy::object_headers(head);
         if self.args.storage.metadata.storage_class {
             headers.insert(
@@ -686,21 +682,10 @@ impl Engine {
         if let Some(tags) = tags.filter(|tags| !tags.is_empty()) {
             headers.insert("x-amz-tagging".into(), tags.into());
         }
-        // Google ignores these. It is as well not told of a redirect that no one asked for.
-        let redirects = self.args.storage.metadata.website_redirect;
-        for (name, selected) in [
-            ("x-amz-tagging", true),
-            ("x-amz-website-redirect-location", redirects),
-        ] {
-            anyhow::ensure!(
-                !(selected && self.options.is_google() && headers.contains_key(name)),
-                "Google Cloud Storage cannot store what the source object has as {name}"
-            );
-        }
         for crate::s3::Header(name, value) in self.options.headers_for("PUT", []) {
             headers.insert(name.clone(), value.clone());
         }
-        Ok(headers.into_iter().collect())
+        headers.into_iter().collect()
     }
 
     /// Copy an object of up to one part: one GET and one PUT. An error
@@ -768,7 +753,7 @@ impl Engine {
         })
         .await??;
         *kind = stored;
-        let headers = Arc::new(self.relay_headers(&head, relay.tags.as_deref())?);
+        let headers = Arc::new(self.relay_headers(&head, relay.tags.as_deref()));
         let mut sent = Sent::default();
         let mut slot = self.tuning.requests.acquire().await;
         let md5 = async {
@@ -954,7 +939,7 @@ impl Engine {
         *kind = stored;
         Ok(Started {
             etag,
-            upload: Upload::New(self.relay_headers(&head, relay.tags.as_deref())?),
+            upload: Upload::New(self.relay_headers(&head, relay.tags.as_deref())),
             check,
             first,
             stored: HashMap::new(),
@@ -1101,7 +1086,7 @@ impl Engine {
         };
         *kind = stored;
         let algorithm = self.relay_checksums();
-        let headers = self.relay_headers(&head, relay.tags.as_deref())?;
+        let headers = self.relay_headers(&head, relay.tags.as_deref());
         // The same source object, cut into the same parts, sent with the
         // same checksums, to make the same destination object.
         if saved.source_etag != etag

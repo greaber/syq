@@ -1049,16 +1049,13 @@ fn serve_store(
             reply(&mut socket, 200, &[], xml.as_bytes(), false);
         }
         "GET" if query.contains_key("tagging") => {
-            let state = state.lock().unwrap();
-            let stored = state.objects.get(&(bucket.clone(), key.clone()));
-            let tags = stored.and_then(|stored| stored.headers.get("x-amz-tagging").cloned());
-            drop(state);
-            let tags = tags.unwrap_or_default();
-            let tags = url::form_urlencoded::parse(tags.as_bytes());
-            let tags = tags.map(|(k, v)| format!("<Tag><Key>{k}</Key><Value>{v}</Value></Tag>"));
-            let tags: String = tags.collect();
-            let xml = format!("<Tagging><TagSet>{tags}</TagSet></Tagging>");
-            reply(&mut socket, 200, &[], xml.as_bytes(), false);
+            reply(
+                &mut socket,
+                200,
+                &[],
+                b"<Tagging><TagSet></TagSet></Tagging>",
+                false,
+            );
         }
         "GET" => {
             let stored = state

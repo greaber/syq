@@ -510,6 +510,20 @@ impl Options {
         Ok(())
     }
 
+    /// Refuse to copy settings of objects that the service ignores without a word.
+    fn ensure_stores(&self, selected: &metadata_fields::Selection) -> Result<()> {
+        for (name, selected) in [
+            ("tags", selected.tags),
+            ("website-redirect", selected.website_redirect),
+        ] {
+            anyhow::ensure!(
+                !(selected && self.is_google()),
+                "cannot use --copy-metadata={name} with Google Cloud Storage: it stores none for objects"
+            );
+        }
+        Ok(())
+    }
+
     pub fn is_google(&self) -> bool {
         self.endpoint.as_deref().is_some_and(is_google)
     }
