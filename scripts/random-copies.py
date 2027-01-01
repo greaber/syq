@@ -143,7 +143,8 @@ def sandbox(options, number):
     setup += ["mount -t tmpfs other /run", "mount -t tmpfs other /tmp"]
     # ssh refuses the files of systemd that this one includes: root is nobody here.
     config = "/etc/ssh/ssh_config"
-    setup += [f"[ ! -e {config} ] || {{ touch /run/empty; mount --bind /run/empty {config}; }}", 'exec "$@"']
+    setup += [f"[ ! -f {config} ] || {{ touch /run/empty; mount --bind /run/empty {config};"
+              f" mount -o remount,bind,ro {config}; }}", 'exec "$@"']
     command = ["nice", "-n", "10", "unshare", "-rnmpf", "--mount-proc", "--kill-child", "bash", "-c",
                "\n".join(setup), "sandbox", str(options.binary), sys.executable, __file__,
                *sys.argv[1:], "--worker", str(number), "--base", str(options.base)]
