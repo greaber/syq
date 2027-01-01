@@ -307,6 +307,63 @@ where
     })
 }
 
+/// A slow lookup at the front can leave nearly all the places occupied
+/// by finished files. Give them another round of places to wait in.
+/// Keep at most `most` lookups that could still use a connection or
+/// hold a directory's first page. Stop admitting names at the first
+/// observed error, which ends the caller's scan when its turn comes.
+pub(super) fn source_lookups<T, F>(
+    mut lookups: impl Iterator<Item = F>,
+    requests: Arc<super::tuning::Budget>,
+    most: usize,
+    is_file: fn(&T) -> bool,
+) -> impl Stream<Item = Result<T>>
+where
+    F: Future<Output = Result<T>> + Send + 'static,
+    T: Send + 'static,
+{
+    let mut open = true;
+    let mut running = stream::FuturesUnordered::new();
+    let mut results = VecDeque::new();
+    let mut first = 0;
+    let mut held = 0;
+    stream::poll_fn(move |cx| {
+        loop {
+            let ahead = requests.room().saturating_mul(OBJECTS_PER_REQUEST);
+            let places = ahead.min(most).max(1);
+            // Reserve in source order. A later directory must never take
+            // the place that an earlier lookup still needs.
+            while open && running.len() + held < places && results.len() < places.saturating_mul(2)
+            {
+                let Some(lookup) = lookups.next() else {
+                    open = false;
+                    break;
+                };
+                let index = first + results.len();
+                let task = Task(tokio::spawn(Box::pin(lookup)));
+                running.push(async move { (index, task.await) });
+                results.push_back(None);
+            }
+            if let Some((result, keeps_place)) = results.front_mut().and_then(Option::take) {
+                results.pop_front();
+                first += 1;
+                held -= usize::from(keeps_place);
+                return Poll::Ready(Some(result));
+            }
+            // Wake for any completed lookup, even while the first is slow.
+            let Some((index, result)) = ready!(running.poll_next_unpin(cx)) else {
+                return Poll::Ready(None);
+            };
+            if result.is_err() {
+                open = false;
+            }
+            let keeps_place = !result.as_ref().is_ok_and(is_file);
+            held += usize::from(keeps_place);
+            results[index - first] = Some((result, keeps_place));
+        }
+    })
+}
+
 /// Completes when the request limit changes.
 async fn changed(limits: &mut Option<watch::Receiver<usize>>) {
     let followed = match limits {
