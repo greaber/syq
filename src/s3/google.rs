@@ -38,7 +38,7 @@ use aws_smithy_runtime_api::{
         orchestrator::HttpRequest,
         runtime_components::{GetIdentityResolver, RuntimeComponents},
     },
-    http::Headers,
+    http::{Headers, NonUtf8HeaderHandling},
 };
 use aws_smithy_types::{
     config_bag::{Storable, StoreReplace},
@@ -171,16 +171,21 @@ fn translate_headers(headers: &mut Headers) -> Result<()> {
     Ok(())
 }
 
-/// Refuse headers for S3 that the user has given and Google would not apply. Beside one of
-/// Google's own, syq would leave them out. Without one, Google does, and stores an object
-/// without the key that was to encrypt it.
+/// Refuse headers for S3 that the user has given and Google would not apply. It ignores
+/// some, and stores an object without the key that was to encrypt it. Beside one of
+/// Google's own, syq would leave out the others that it has no name for.
 pub(super) fn check_headers<'a>(
     headers: impl Iterator<Item = &'a super::Header> + Clone,
 ) -> Result<()> {
     let own = headers.clone().any(|header| is_own(&header.0));
-    for super::Header(name, _) in headers {
-        let lost = name.strip_prefix("x-amz-").is_some_and(|name| {
-            name.starts_with("server-side-encryption-") || own && !is_shared(name)
+    for super::Header(name, value) in headers {
+        let lost = name.strip_prefix("x-amz-").is_some_and(|name| match name {
+            // Google does this to all objects.
+            "server-side-encryption" => value != "AES256",
+            "tagging" | "website-redirect-location" | "object-lock-legal-hold" => true,
+            _ if name.starts_with("grant-") => true,
+            _ if name.starts_with("server-side-encryption-") => true,
+            _ => own && !is_shared(name),
         });
         anyhow::ensure!(
             !lost,
@@ -441,8 +446,12 @@ impl Intercept for Answers {
             .load::<Versioned>()
             .is_some_and(|versioned| versioned.0);
         let headers = context.response_mut().headers_mut();
+        let skips = matches!(
+            config.load::<NonUtf8HeaderHandling>(),
+            Some(NonUtf8HeaderHandling::Skip)
+        );
         let unreadable = headers.iter_bytes().find(|(name, value)| {
-            name.starts_with("x-goog-meta-") && std::str::from_utf8(value).is_err()
+            !skips && name.starts_with("x-goog-meta-") && std::str::from_utf8(value).is_err()
         });
         if let Some((name, _)) = unreadable {
             // Or a copy would lose it without a word.

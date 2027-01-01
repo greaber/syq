@@ -985,7 +985,9 @@ async fn connect_with(
             write: options.write_headers.clone(),
         });
     if options.is_google() {
-        super::google::check_headers(options.headers.iter().chain(&options.write_headers))?;
+        let writes = options.route != super::Route::Download;
+        let written = options.write_headers.iter().filter(|_| writes);
+        super::google::check_headers(options.headers.iter().chain(written))?;
         // Before the next one, which looks at what this has renamed.
         config = config.interceptor(super::google::Answers);
     }

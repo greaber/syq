@@ -70,6 +70,12 @@ fn a_link_is_what_google_expects() {
             "{name}"
         );
     }
+    // What the user says goes before what the object has.
+    let mut mine = request.clone().header("x-goog-meta-note", "mine");
+    let both = link(&mine).unwrap();
+    mine.headers.remove("x-amz-meta-note");
+    assert_eq!(both, link(&mine).unwrap());
+    assert_ne!(both, link(&request).unwrap());
 }
 
 /// The same for a request with a query, which has to be signed in order, and for one that
@@ -161,7 +167,14 @@ fn a_header_that_google_would_ignore_is_refused() {
         ),
         (&[own, "x-amz-tagging: a=b"], Some("x-amz-tagging")),
         (&["x-amz-tagging: a=b", own], Some("x-amz-tagging")),
-        (&["x-amz-tagging: a=b"], None),
+        (&["x-amz-tagging: a=b"], Some("x-amz-tagging")),
+        (
+            &["x-amz-server-side-encryption: aws:kms"],
+            Some("x-amz-server-side-encryption"),
+        ),
+        (&["x-amz-grant-read: id=1"], Some("x-amz-grant-read")),
+        (&[own, "x-amz-request-payer: a"], Some("request-payer")),
+        (&["x-amz-request-payer: a"], None),
         (&["x-amz-server-side-encryption: AES256"], None),
         (
             &[own, "x-amz-storage-class: NEARLINE", "cache-control: x"],
@@ -211,6 +224,10 @@ async fn answers_of_google_have_the_names_for_s3() {
     let head = client.head_object().bucket("bucket").key("key");
     let error = aws_sdk_s3::error::DisplayErrorContext(head.send().await.unwrap_err());
     assert!(error.to_string().contains("x-goog-meta-label"), "{error}");
+    // Nobody looks at it where only the object itself matters.
+    let head = client.head_object().bucket("bucket").key("key").customize();
+    let head = head.interceptor(crate::s3::remove::SkipUnusedHeaders);
+    assert_eq!(head.send().await.unwrap().metadata(), None);
 }
 
 fn answering(connector: impl HttpConnector + 'static) -> Client {

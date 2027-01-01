@@ -154,10 +154,8 @@ impl Google {
 
     /// The source in the same service has this class.
     fn source_is(&self, class: &str) {
-        let mut state = self.store.state.lock().unwrap();
-        let source = state.objects.get_mut(&("data".into(), "file".into()));
-        let headers = &mut source.unwrap().headers;
-        headers.insert("x-amz-storage-class".into(), class.into());
+        let name = "x-amz-storage-class";
+        self.store.set_header("data", "file", name, class);
     }
 
     /// Nothing is left but the object: no other one, and no unfinished upload.
@@ -687,6 +685,7 @@ fn a_server_updates_only_the_metadata_of_what_is_there() {
 fn headers_of_google_go_with_every_copy() {
     const PROJECT: (&str, &str) = ("x-goog-user-project", "mine");
     const CLASS: (&str, &str) = ("x-goog-storage-class", "NEARLINE");
+    const TIME: (&str, &str) = ("x-goog-custom-time", "2027-01-01T00:00:00Z");
     for size in [10, BIG] {
         let ours = contents(size);
         for (from, policy) in ALL.into_iter().zip(POLICIES.into_iter().cycle()) {
@@ -694,8 +693,14 @@ fn headers_of_google_go_with_every_copy() {
                 let google = Google::holding(&ours);
                 // Google cannot change that of a large object.
                 google.source_is(CLASS.1);
-                let [every, write] = [PROJECT, CLASS].map(|(n, v)| format!("src={n}: {v}"));
-                let given = ["--s3-header", &every, "--s3-write-header", &write];
+                let named = [PROJECT, CLASS, TIME].map(|(n, v)| format!("src={n}: {v}"));
+                let [every, write, time] = named;
+                let mut given = vec!["--s3-header", &every, "--s3-write-header", &write];
+                let between_buckets = [From::OtherService, From::SameService, From::Helper];
+                let times = !between_buckets.contains(&from);
+                if times {
+                    given.extend(["--s3-write-header", &time]);
+                }
                 // One of them is enough.
                 let only_writes = google.copy(from, &[&given[2..], policy].concat());
                 let case = format!("{size} {from:?}\n{}", output_text(&only_writes));
@@ -719,6 +724,7 @@ fn headers_of_google_go_with_every_copy() {
                     let creates = request.method == "PUT" && request.query.len() <= 1
                         || request.query.contains_key("uploads");
                     assert!(!creates || has(CLASS), "{case}{request:?}");
+                    assert!(!(creates && times) || has(TIME), "{case}{request:?}");
                     wrote += usize::from(creates);
                 }
                 assert!(wrote > 0, "{case}{log:?}");
@@ -762,25 +768,68 @@ fn a_header_that_google_would_ignore_is_refused() {
         assert!(case.contains("would not apply the header"), "{case}");
         assert!(google.store.log().is_empty(), "{case}");
     }
+    // One for writes only matters for those.
+    let google = Google::holding(b"ours");
+    let mut list = syq(google.temp.path());
+    configure(&mut list, &google.store, &google.other);
+    let key = "src=x-amz-server-side-encryption-aws-kms-key-id: mine";
+    let list = list
+        .env("SYQ_TEST_S3_KNOWN_AS", &google.known_as)
+        .env("SYQ_S3_WRITE_HEADER", key)
+        .args(["ls", "--on", "src://data"])
+        .capture_output()
+        .unwrap();
+    assert!(list.status.success(), "{}", output_text(&list));
+}
+
+/// Nor is a setting of an object that the command says to copy.
+#[test]
+fn a_setting_that_google_cannot_store_is_not_lost() {
+    for (selected, header, value) in [
+        ("tags", "x-amz-tagging", "a=b"),
+        (
+            "website-redirect",
+            "x-amz-website-redirect-location",
+            "/other",
+        ),
+    ] {
+        for size in [10, BIG] {
+            for from in [From::OtherService, From::Helper] {
+                let google = Google::holding(&contents(size));
+                google.other.set_header("data", "file", header, value);
+                let selected = format!("--copy-metadata={selected}");
+                let output = google.copy(from, &[&selected, "--as"]);
+                let case = format!("{size} {from:?} {selected}\n{}", output_text(&output));
+                assert!(!output.status.success(), "{case}");
+                assert!(case.contains("cannot store"), "{case}");
+                assert!(google.store.keys("backup").is_empty(), "{case}");
+                let output = google.copy(from, &["--as"]);
+                let case = format!("{size} {from:?}\n{}", output_text(&output));
+                assert!(output.status.success(), "{case}");
+            }
+        }
+    }
 }
 
 /// Google has a name of its own for the class of an object in any answer.
 #[test]
 fn a_copy_takes_the_class_along_if_it_is_to() {
+    const OURS: &str = "src=x-goog-storage-class: COLDLINE";
     for (given, expected) in [
-        (None, "NEARLINE"),
+        (&[][..], "NEARLINE"),
         // What the command says goes first, also for a second copy.
-        (Some("src=x-amz-storage-class: COLDLINE"), "COLDLINE"),
-        (Some("src=x-goog-storage-class: COLDLINE"), "COLDLINE"),
+        (&["src=x-amz-storage-class: COLDLINE"], "COLDLINE"),
+        (&[OURS], "COLDLINE"),
+        // Google's own name for it does in any order.
+        (&[OURS, "src=x-amz-storage-class: STANDARD"], "COLDLINE"),
+        (&["src=x-amz-storage-class: STANDARD", OURS], "COLDLINE"),
     ] {
         let google = Google::holding(b"ours");
         google.source_is("NEARLINE");
         let mut options = vec!["--copy-metadata=storage-class"];
-        options.extend(
-            given
-                .iter()
-                .flat_map(|header| ["--s3-write-header", header]),
-        );
+        for header in given {
+            options.extend(["--s3-write-header", header]);
+        }
         options.push("--as");
         for written in [1, 0] {
             let output = google.copy(From::SameService, &options);
