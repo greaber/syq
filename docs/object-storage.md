@@ -820,8 +820,8 @@ fails its remaining files and can be rerun.
 
 Headers added with `--s3-header` and `--s3-write-header` are sent to the
 server, so customer-provided encryption key headers
-(`x-amz-server-side-encryption-customer-*`) are refused; run syq on the server
-to copy with such a key.
+(`x-amz-server-side-encryption-customer-*` and Google's `x-goog-encryption-key*`)
+are refused; run syq on the server to copy with such a key.
 
 These copies do not support `--detach`, `--mapping`,
 [stream mappings](stream-mappings.md), or the options for copies between two

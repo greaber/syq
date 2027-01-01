@@ -824,8 +824,9 @@ started from another machine uses the same signed URLs and limits:
 
 Values given with `--s3-header` and `--s3-write-header` are sent to the server,
 so syq refuses customer-provided encryption key headers
-(`x-amz-server-side-encryption-customer-*`) on copies between a server and a
-bucket; run syq on the server to copy with such a key.
+(`x-amz-server-side-encryption-customer-*` and Google's `x-goog-encryption-key*`)
+on copies between a server and a bucket; run syq on the server to copy with such
+a key.
 
 Signed URLs last up to seven days, or until the signing credentials expire if
 that is sooner. Anyone who obtains the URLs, including a compromised server,

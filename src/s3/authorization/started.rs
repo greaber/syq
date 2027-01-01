@@ -121,8 +121,11 @@ pub(crate) fn refuse_customer_keys(options: &crate::s3::Options) -> Result<()> {
                 .map(|header| ("--s3-write-header", header)),
         )
         .find(|(_, crate::s3::Header(name, _))| {
-            name.to_ascii_lowercase()
-                .contains("server-side-encryption-customer-")
+            let name = name.to_ascii_lowercase();
+            // The second is what Google Cloud Storage calls them.
+            name.contains("server-side-encryption-customer-")
+                || name.starts_with("x-goog-encryption-key")
+                || name == "x-goog-encryption-algorithm"
         });
     if let Some((flag, crate::s3::Header(name, _))) = customer_key {
         anyhow::bail!(

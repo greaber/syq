@@ -226,9 +226,10 @@ pub(super) fn link(
     let mut headers = BTreeMap::new();
     for (name, value) in request.headers.iter().flat_map(|(n, v)| translated(n, v)) {
         // Only one of them would be signed, perhaps not the one that was checked.
-        if let Some(other) = headers.insert(name.clone(), value) {
-            bail!("two headers of a request mean {name}, one of them {other:?}");
-        }
+        anyhow::ensure!(
+            headers.insert(name.clone(), value).is_none(),
+            "two headers of a request mean {name}"
+        );
     }
     let covered = headers.iter().map(|(n, v)| (n.as_str(), v.as_str()));
     let mut covered: BTreeMap<&str, &str> = covered.collect();
