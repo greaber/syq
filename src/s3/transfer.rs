@@ -5286,6 +5286,7 @@ impl Engine {
         // Writer task and skips creating a partial if a GET or digest fails.
         if object.size <= INLINE_DOWNLOAD {
             let mut chunks = Vec::new();
+            let compared = matches!(body, SingleBody::Compared(..));
             let hash = match body {
                 SingleBody::Compared(body, slot) => {
                     // Hold the GET's request slot through bandwidth pacing,
@@ -5319,7 +5320,6 @@ impl Engine {
                     .0
                 }
             };
-            let _arrived = self.tuning.requests.arrived();
             if digests
                 .first()
                 .is_some_and(|expected| expected.value != hash)
@@ -5334,6 +5334,10 @@ impl Engine {
                 expected.verify(&hasher.finalize())?;
             }
             self.check_cancelled()?;
+            // One kept from a comparison holds space that others need until it is
+            // written. Without that, their contents are fetched twice.
+            let arrived = (!compared).then(|| self.tuning.requests.arrived());
+            let _arrived = arrived.flatten();
             let engine = self.clone();
             let root = root.clone();
             let path = path.clone();

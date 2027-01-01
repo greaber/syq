@@ -262,3 +262,88 @@ async fn only_a_copy_is_watched() {
     Engine::new(Arc::new(args), progress).await.unwrap();
     assert!(is_watched());
 }
+
+/// Contents kept from a comparison take part of a limited space until they are
+/// written. If that takes long, others must not begin and find it full.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)]
+async fn slow_writes_do_not_have_compared_contents_fetched_twice() {
+    // The space is enough for 128 of them.
+    const FILES: usize = 200;
+    let dir = crate::test_support::tempdir().unwrap();
+    let root = Arc::new(Root::open(dir.path()).unwrap());
+    let service = Service {
+        bytes: vec![1; INLINE_DOWNLOAD as usize].into(),
+        ..Default::default()
+    };
+    let mut engine = crate::s3::transfer::tests::engine(&[
+        "cp",
+        "--from",
+        "s3://bucket",
+        "object",
+        "--as",
+        "destination",
+        "--performance-tuning",
+        "s3-requests=16",
+    ]);
+    engine.client = crate::s3::client::throttling_tests::client(service.clone());
+    let engine = Arc::new(engine);
+    engine.tuning.requests.count_arrived(tuning::WITH_ARRIVED);
+    let workers = Concurrency {
+        objects: 4096,
+        ready: usize::MAX,
+        requests: Some(engine.tuning.requests.clone()),
+    };
+    for n in 0..FILES {
+        let old = vec![0; INLINE_DOWNLOAD as usize];
+        std::fs::write(dir.path().join(n.to_string()), old).unwrap();
+    }
+    let copy = {
+        let (engine, root) = (engine.clone(), root.clone());
+        move |n: usize| {
+            let (engine, root) = (engine.clone(), root.clone());
+            async move {
+                let path = RelativePath::new(n.to_string().as_bytes()).unwrap();
+                let object = Object {
+                    key: format!("plain{n}"),
+                    size: INLINE_DOWNLOAD,
+                    etag: "\"object\"".into(),
+                    version: None,
+                    metadata: None,
+                    checksums: Default::default(),
+                    mtime: 1,
+                };
+                let existing = root.metadata_optional(&path)?.unwrap();
+                let check = engine.verify_download(&root, &path, &object, &existing, false);
+                let DownloadCheck::Different(body) = check.await? else {
+                    panic!("the contents differ");
+                };
+                let metadata = object.metadata_or_plain();
+                let body = body.unwrap_or(SingleBody::Request(None, None));
+                let validation = (&metadata, None, Default::default());
+                engine
+                    .download_single(&object, &root, &path, validation, (None, None), body)
+                    .await?;
+                anyhow::Ok(())
+            }
+        }
+    };
+    // Whoever writes a file needs this.
+    let writing = engine.file_permissions.lock().unwrap();
+    let copies = tokio::spawn(crate::s3::admission::parallel(
+        (0..FILES).collect(),
+        workers,
+        copy,
+    ));
+    // Long enough for all to arrive that may begin.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    drop(writing);
+    copies.await.unwrap().unwrap();
+    let requests = service.requests.lock().unwrap();
+    assert_eq!(
+        requests.iter().filter(|method| *method == "GET").count(),
+        FILES
+    );
+    let new = std::fs::read(dir.path().join("199")).unwrap();
+    assert!(new == service.bytes);
+}

@@ -1799,9 +1799,9 @@ impl Budget {
         if most == 0 {
             return None;
         }
-        self.arrived.fetch_add(1, Relaxed);
+        let others = self.arrived.fetch_add(1, Relaxed);
         let arrived = Arrived(self.clone());
-        if self.room().saturating_mul(OBJECTS_PER_REQUEST) < most {
+        if self.room().saturating_mul(OBJECTS_PER_REQUEST) + others < most {
             // There may be room for another one now, so admission looks again.
             self.room.send_modify(|_| {});
         }

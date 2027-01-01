@@ -40,6 +40,9 @@ fn resource_ceilings_bound_initial_and_adaptive_s3_concurrency() {
 
 #[test]
 fn arrived_files_make_room_only_in_downloads_and_within_the_open_files() {
+    if !in_own_process("arrived_files_make_room_only_in_downloads_and_within_the_open_files") {
+        return;
+    }
     const MIB: u64 = 1 << 20;
     let most = |route, extra: &[&str]| {
         let mut engine = planning_engine(extra);
@@ -57,6 +60,8 @@ fn arrived_files_make_room_only_in_downloads_and_within_the_open_files() {
     for option in ["--performance-tuning", "--resource-limits"] {
         assert_eq!(most(Route::Download, &[option, "s3-requests=64"]), 0);
     }
+    let fixed = ["--performance-tuning", "s3-objects=64"];
+    assert_eq!(most(Route::Download, &fixed), 0);
 
     let mut limits = crate::fsops::nofile_limits().unwrap();
     for allowed in [208, 112, 64] {
@@ -64,8 +69,7 @@ fn arrived_files_make_room_only_in_downloads_and_within_the_open_files() {
         crate::fsops::set_nofile_limits(&limits).unwrap();
         let open = crate::fsops::current_open_descriptor_count(allowed).unwrap();
         let room = (allowed as usize).saturating_sub(open + 64) / 4;
-        let most = most(Route::Download, &[]);
-        assert!(most <= room, "{most} of {room} with {allowed}");
+        assert_eq!(most(Route::Download, &[]), room, "{allowed}");
     }
 }
 

@@ -659,6 +659,7 @@ impl Engine {
             && copying
             && !self.args.dry_run
             && self.request_limits() == (None, None)
+            && fixed_workers.is_none()
         {
             // Each can need as many open files as any other small object.
             let room = tuning::small_object_capacity_reserving(1, reserve).unwrap_or(0);
