@@ -479,6 +479,21 @@ async fn parts_behind_a_slow_proxy_have_the_time_they_need() {
     sent.unwrap();
 }
 
+/// Also if syq itself has nothing more to send for now.
+#[tokio::test]
+async fn a_part_that_got_stuck_ends_whatever_its_source_does() {
+    let some = http_body::Frame::data(bytes::Bytes::from(vec![0; 3 << 20]));
+    let some = futures_util::stream::iter([Ok::<_, std::io::Error>(some)]);
+    let some = futures_util::StreamExt::chain(some, futures_util::stream::pending());
+    let some = SdkBody::from_body_1_x(http_body_util::StreamBody::new(some));
+    let went = put(PART, (4 << 20, some), Serves::Stuck, (false, Some(1))).await;
+    let text = format!("{:?}", anyhow::Error::from(went.sent.unwrap_err()));
+    assert!(
+        text.contains("no data of the upload moved for 300 s"),
+        "{text}"
+    );
+}
+
 /// It can take any time as long as something moves, or as syq has nothing to send. Other
 /// requests have no such limit, and no connection with an answer ends with a reset.
 #[tokio::test]

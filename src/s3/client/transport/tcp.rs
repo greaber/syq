@@ -760,6 +760,28 @@ mod tests {
         assert_eq!(socket.confirmed(), None);
     }
 
+    /// An answer may come just then, and may be read at once.
+    #[tokio::test]
+    async fn a_connection_with_an_answer_is_not_given_up() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = open(listener.local_addr().unwrap(), None).await.unwrap();
+        let mut stream = Listed::new(stream, Arc::default());
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let socket = Socket::of(&stream.connected()).unwrap();
+        peer.write_all(b"answer").await.unwrap();
+        stream.stream.readable().await.unwrap();
+        assert!(!socket.give_up(0));
+        stream.read_exact(&mut [0; 6]).await.unwrap();
+        assert!(!socket.give_up(0));
+        stream.write_all(b"more").await.unwrap();
+        assert!(socket.give_up(6));
+        assert!(stream.write_all(b"more").await.is_err());
+        drop(stream);
+        let end = peer.read_to_end(&mut Vec::new()).await.unwrap_err();
+        assert_eq!(end.kind(), io::ErrorKind::ConnectionReset);
+    }
+
     /// A machine without IPv6 gets to know why it cannot connect over IPv4, in whatever
     /// order the addresses come.
     #[tokio::test]
