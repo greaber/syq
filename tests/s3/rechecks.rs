@@ -75,6 +75,8 @@ struct State {
     empty_token: AtomicBool,
     /// An object that listings leave out.
     unlisted_key: Mutex<Option<&'static str>>,
+    /// But only until a prefix is listed from the start again.
+    unlisted_once: AtomicBool,
     /// What another client does right after a page of a listing.
     then: Mutex<Option<Change>>,
     /// The keys on a page, unless it is 0. It names all directories.
@@ -292,7 +294,12 @@ fn respond(
                 let text = b"<Error><Code>AccessDenied</Code></Error>";
                 return reply_and_stay(socket, 403, &[date], text, false);
             }
-            let hidden = *state.unlisted_key.lock().unwrap();
+            let again = state.starts.load(Ordering::Relaxed) > 1
+                || (state.starts.load(Ordering::Relaxed) == 1
+                    && !query.contains_key("continuation-token")
+                    && !query.contains_key("start-after"));
+            let shown = again && state.unlisted_once.load(Ordering::Relaxed);
+            let hidden = (*state.unlisted_key.lock().unwrap()).filter(|_| !shown);
             let listed = |key: &&String| key.starts_with(&prefix) && hidden != Some(key.as_str());
             let mut keys: Vec<_> = objects.keys().filter(listed).collect();
             // A token stands for its place without `start-after`, as services do it.
@@ -517,6 +524,7 @@ impl Store {
             backwards: AtomicBool::new(false),
             starts: AtomicUsize::new(0),
             after_key: AtomicUsize::new(0),
+            unlisted_once: AtomicBool::new(false),
             unlisted: AtomicBool::new(false),
             undivided: AtomicUsize::new(0),
             unreadable: Mutex::default(),

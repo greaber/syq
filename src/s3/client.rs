@@ -1731,6 +1731,8 @@ pub(super) fn exclusion<'a>(
 
 pub(super) struct Listing {
     objects: ListingObjects,
+    /// Whether it is in ranges, and so relies on the order of keys.
+    pub in_ranges: bool,
     pub found: bool,
     pub excluded: u64,
 }
@@ -1789,6 +1791,12 @@ impl ListingObjects {
     }
 }
 impl Listing {
+    pub fn len(&self) -> usize {
+        match &self.objects {
+            ListingObjects::Plain(objects) => objects.len(),
+            ListingObjects::Timed(objects) => objects.len(),
+        }
+    }
     pub fn into_objects(self) -> Vec<(String, u64)> {
         match self.objects {
             ListingObjects::Plain(objects) => objects,
@@ -1882,6 +1890,8 @@ pub(super) struct ListOptions<'a> {
     /// last page has to show that it is the last beyond doubt
     /// ([`super::listing::engine::Page::ensure_decided`]).
     pub decided: bool,
+    /// Whether not to list in ranges.
+    pub without_ranges: bool,
     /// Given each object as its page arrives, if more pages follow the first.
     /// The listing then returns only the others.
     ///
@@ -1995,6 +2005,7 @@ pub(super) async fn list_limited(
         again,
         beside,
         decided,
+        without_ranges,
         each,
         beside_copies,
     } = options;
@@ -2022,8 +2033,9 @@ pub(super) async fn list_limited(
         root: &'a str,
         discovery_denied: AtomicBool,
         order: Option<engine::Order>,
-        /// Whether its listings have kept to that.
+        /// Whether its listings have kept to that, and whether there are ranges.
         ordered: AtomicBool,
+        ranges: AtomicBool,
         first: std::sync::Mutex<Option<Page>>,
         /// Shared with listings that run at the same time.
         slots: Option<&'a tokio::sync::Semaphore>,
@@ -2123,6 +2135,7 @@ pub(super) async fn list_limited(
             // The engine still validates, filters and orders the page.
             // A retry or fallback starts a new listing.
             let first = !delimiter && token.is_none();
+            self.ranges.fetch_or(start_after.is_some(), Relaxed);
             if prefix == self.root && first && start_after.is_none() {
                 if let Some(page) = self.first.lock().unwrap().take() {
                     self.note(&page, None, None);
@@ -2201,8 +2214,9 @@ pub(super) async fn list_limited(
         inner,
         root: prefix,
         discovery_denied: AtomicBool::new(false),
-        order: listing::order(endpoint, bucket),
+        order: listing::order(endpoint, bucket).filter(|_| !without_ranges),
         ordered: AtomicBool::new(true),
+        ranges: AtomicBool::new(false),
         first: std::sync::Mutex::new(first),
         slots,
         requests,
@@ -2296,6 +2310,7 @@ pub(super) async fn list_limited(
                         seen.found(prefix, objects.places(given.all(), &store, prefix));
                     }
                     return Ok(Listing {
+                        in_ranges: false,
                         found: !objects.is_empty() || given.any,
                         objects,
                         excluded: 0,
@@ -2371,6 +2386,7 @@ pub(super) async fn list_limited(
                     seen.found(prefix, places.filter(|_| !refused));
                 }
                 return Ok(Listing {
+                    in_ranges: store.order().is_some() && store.ranges.load(Relaxed),
                     found: !objects.is_empty() || given.any || excluded > 0,
                     objects,
                     excluded,
@@ -2390,7 +2406,7 @@ pub(super) async fn list_limited(
             }
             // List by directory instead. That relies on key order only when it lists
             // a prefix in parts. Then list it whole.
-            Err(error) if !fallback && error.is::<engine::Unordered>() => {
+            Err(error) if !fallback && engine::is_out_of_order(&error) => {
                 // Copies that have begun need the markers now.
                 if let Some(misfit) = error.downcast_ref::<engine::Misfit>() {
                     for marker in &misfit.markers {

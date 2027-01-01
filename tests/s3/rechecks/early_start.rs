@@ -636,7 +636,7 @@ fn pruning_deletes_nothing_that_the_source_still_has() {
                 assert!(said.iter().all(|said| text.contains(said)), "{text}");
             }
         }
-        // What is really gone is deleted. Each file is asked for, and no directory.
+        // What is really gone is deleted.
         *store.state.unlisted_key.lock().unwrap() = None;
         store.cp(&prune);
         assert!(!store.path("out/old").exists() && !store.path("out/extra").exists());
@@ -645,6 +645,45 @@ fn pruning_deletes_nothing_that_the_source_still_has() {
             let log = store.log();
             let asked = log.iter().filter(|it| it.contains("extra")).count();
             assert_eq!(asked, 2, "{log:?}");
+        }
+    }
+}
+
+/// Where a name does not tell what its source is called, or there are many, the source is
+/// listed once more instead, and not in ranges: a service or a file system can take
+/// several names for one, or refuse a name.
+#[test]
+fn pruning_lists_the_source_again_where_names_do_not_tell() {
+    let many: Vec<_> = (0..600).map(|i| format!("more{i}")).collect();
+    let many: Vec<_> = many.iter().map(String::as_str).collect();
+    for extras in [&["é"][..], &["Icon\r"], &["extra", "EXTRA"], &many] {
+        let keys: Vec<_> = (0..1500).map(|f| format!("d/{f:04}")).collect();
+        let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+        let store = listed(&keys, 0);
+        store.cp(&["--from", "s3://bucket", "d", "--as", "out"]);
+        let first = store.path(&format!("out/{}", extras[0]));
+        std::fs::write(&first, "x").unwrap();
+        for extra in &extras[1..] {
+            // As if the file system ignored case.
+            std::fs::hard_link(&first, store.path(&format!("out/{extra}"))).unwrap();
+        }
+        let prune = ["--from", "s3://bucket", "d", "--as", "out", "--prune"];
+        for hidden in [true, false] {
+            let state = &store.state;
+            *state.unlisted_key.lock().unwrap() = hidden.then_some("d/0700");
+            state.unlisted_once.store(true, Ordering::Relaxed);
+            state.starts.store(0, Ordering::Relaxed);
+            state.log.lock().unwrap().clear();
+            let output = store.run(&prune);
+            let text = output_text(&output);
+            assert_eq!(output.status.success(), !hidden, "{extras:?} {text}");
+            assert_eq!(text.contains("\"d/0700\""), hidden, "{text}");
+            assert_eq!(first.exists(), hidden, "{text}");
+            assert!(store.path("out/0700").exists());
+            assert_eq!(state.starts.load(Ordering::Relaxed), 2, "{:?}", store.log());
+            for extra in extras {
+                assert!(!store.log().contains(&format!("HEAD d/{extra}")));
+            }
         }
     }
 }

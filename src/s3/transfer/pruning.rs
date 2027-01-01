@@ -1,7 +1,9 @@
 use super::*;
 use crate::proto::NameVerdict;
 use crate::rooted::RootMetadata;
+use crate::s3::listing::engine::Order;
 use crate::s3::prune::{self, Plan};
+use crate::s3::spelling::Spelling;
 use crate::transfer::CopyFailure;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -128,20 +130,99 @@ impl Engine {
         self.delete_objects(&found).await
     }
 
-    /// Whether the source is listed in an order that the service does not document.
-    pub(super) fn source_order_is_tested(&self) -> bool {
+    /// The order in which the source is listed, if that is known.
+    fn source_order(&self) -> Option<Order> {
         let bucket = self.options.route.source_bucket();
         let bucket = bucket.unwrap_or(&self.options.bucket);
-        let order = crate::s3::listing::order(self.source_endpoint(), bucket);
-        order.is_some_and(|order| order != crate::s3::listing::engine::Order::Documented)
+        crate::s3::listing::order(self.source_endpoint(), bucket)
+    }
+    /// Whether the service does not document it.
+    pub(super) fn source_order_is_tested(&self) -> bool {
+        self.source_order()
+            .is_some_and(|order| order != Order::Documented)
     }
 
-    /// Ask the source for each object whose copy is about to be deleted because it was
-    /// not listed. A listing that relies on the order of keys could leave it out, if the
-    /// service has changed that. Asking by name does not depend on it.
-    async fn look_for_sources(&self, plan: &Plan, found: &[Candidate]) -> Result<()> {
-        let files = found.iter().filter(|candidate| candidate.kind != "dir");
-        let keys = files.flat_map(|candidate| plan.sources(&candidate.path));
+    /// Whether the requests to the source are signed on another machine.
+    pub(super) fn signs_source(&self) -> bool {
+        self.authorization.is_some() || self.args.storage.source_authorization.is_some()
+    }
+
+    /// Look at the source for what is about to be deleted because it was not listed
+    /// there. A listing in ranges relies on the order of keys, and could leave something
+    /// out if the service has changed that. Asking by name does not depend on it, nor
+    /// does listing by directory.
+    async fn look_for_sources(
+        &self,
+        plan: &mut Plan,
+        found: &[Candidate],
+        local: Option<(&Destination, &Directories)>,
+    ) -> Result<()> {
+        if plan.listed.is_empty() || found.is_empty() {
+            return Ok(());
+        }
+        // Few are faster to ask for than all are to list.
+        let objects: usize = plan.listed.iter().map(|listed| listed.objects).sum();
+        let few = found.len() / LOOKUPS <= objects / 1000;
+        let root = local.map(|(destination, _)| &*destination.root);
+        let missed = match few && self.names_are_exact(found, root)? {
+            true => self.ask_for_sources(plan, found).await?,
+            false => match self.list_again(plan).await? {
+                // That can be new, and need not have a copy.
+                Some(key) => {
+                    let (left, ..) = self.deletion_candidates(plan, local, None).await?;
+                    (left.len() < found.len()).then_some(key)
+                }
+                None => None,
+            },
+        };
+        let Some(key) = missed else {
+            return Ok(());
+        };
+        bail!(
+            "nothing was deleted: the source has {key:?}, but its listing left it out. If it has just been written, run the copy again. Otherwise the listing of this S3 service cannot be relied on. Please report this at https://github.com/greaber/syq/issues"
+        )
+    }
+
+    /// Whether a copy can only have the name of its source, and a source of that name can
+    /// be asked for. Otherwise a service or a file system can take several names for one,
+    /// or refuse one.
+    fn names_are_exact(&self, found: &[Candidate], root: Option<&Root>) -> Result<bool> {
+        let source = self.source_order() == Some(Order::Composed);
+        let composed = source || self.spelling == Spelling::Composed;
+        let mut known = HashSet::new();
+        for candidate in found {
+            let path = &candidate.path;
+            let plain = path.iter().all(|byte| (b' '..=b'~').contains(byte));
+            if !plain || (composed && Spelling::Composed.hides(path)) {
+                return Ok(false);
+            }
+            let Some(root) = root else { continue };
+            let ends = path.iter().enumerate().filter(|(_, byte)| **byte == b'/');
+            let ends = ends.map(|(end, _)| end).chain([path.len()]);
+            for end in ends.filter(|end| known.insert(&path[..*end])) {
+                let start = path[..end].iter().rposition(|byte| *byte == b'/');
+                let mut flipped = path[..end].to_vec();
+                for byte in &mut flipped[start.map_or(0, |slash| slash + 1)..] {
+                    *byte ^= u8::from(byte.is_ascii_alphabetic()) << 5;
+                }
+                if flipped == path[..end] {
+                    continue;
+                }
+                let of = |path| anyhow::Ok(claimed_entry(root, path)?.map(|it| (it.dev, it.ino)));
+                let there = of(&flipped)?;
+                if there.is_some() && there == of(&path[..end])? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    async fn ask_for_sources(&self, plan: &Plan, found: &[Candidate]) -> Result<Option<String>> {
+        let keys = found.iter().flat_map(|candidate| {
+            let marker = if candidate.kind == "dir" { "/" } else { "" };
+            plan.sources(&candidate.path).map(move |key| key + marker)
+        });
         let lookups = keys.map(|key| async {
             let object = self.source_head(&key, false).await?;
             anyhow::Ok(object.map(|_| key))
@@ -149,13 +230,45 @@ impl Engine {
         let mut lookups = stream::iter(lookups).buffer_unordered(LOOKUPS);
         while let Some(there) = lookups.try_next().await? {
             self.check_cancelled()?;
-            if let Some(key) = there {
-                bail!(
-                    "nothing was deleted: the source has {key:?}, but its listing left it out. If it has just been written, run the copy again. Otherwise the listing of this S3 service cannot be relied on. Please report this at https://github.com/greaber/syq/issues"
-                );
+            if there.is_some() {
+                return Ok(there);
             }
         }
-        Ok(())
+        Ok(None)
+    }
+
+    /// List the source without ranges, and have `plan` keep what comes from that. Returns
+    /// an object that it did not know of.
+    async fn list_again(&self, plan: &mut Plan) -> Result<Option<String>> {
+        let bucket = self.options.route.source_bucket();
+        let mut missed = None;
+        for listed in plan.listed.clone() {
+            let objects = client::list_limited(
+                self.source_client(),
+                self.source_endpoint(),
+                bucket.unwrap_or(&self.options.bucket),
+                &listed.prefix,
+                self.source_listing_concurrency(),
+                client::ListOptions {
+                    requests: Some(self.source_requests()),
+                    without_ranges: true,
+                    ..Default::default()
+                },
+            );
+            let contents =
+                early_start::Contents::new(self, listed.selection, &listed.prefix, &listed.path);
+            for (key, size) in objects.await?.into_objects() {
+                self.check_cancelled()?;
+                let Some((path, _)) = contents.place(&key, size)? else {
+                    continue;
+                };
+                if !plan.keeps(path.as_bytes()) {
+                    plan.protect(path.as_bytes());
+                    missed.get_or_insert(key);
+                }
+            }
+        }
+        Ok(missed)
     }
 
     /// Count the planned deletions and hold them to `--max-delete`. Returns
@@ -236,7 +349,8 @@ impl Engine {
             return Ok(());
         }
         self.refuse_deleting_sources(&found).await?;
-        self.look_for_sources(&plan, &found).await?;
+        self.look_for_sources(&mut plan, &found, destination)
+            .await?;
         if destination.is_none() && !self.args.dry_run {
             self.delete_objects(&found).await?;
         } else if self.args.dry_run {

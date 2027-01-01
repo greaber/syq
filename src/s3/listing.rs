@@ -85,7 +85,7 @@ pub(super) fn warn(misfit: &engine::Misfit) {
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     static WARNED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
     if !WARNED[usize::from(misfit.disorder)].swap(true, Relaxed) {
-        crate::output::diagnostic!("syq: warning: {}", misfit.warning());
+        crate::output::diagnostic!("syq: warning: listing again in a slower way: {misfit}");
     }
 }
 

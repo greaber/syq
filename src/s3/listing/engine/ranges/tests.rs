@@ -440,7 +440,7 @@ async fn lists_every_key_once_or_fails_in_any_order() {
                         exact(&service, "p/", listed, &format!("{kind}, {order}"));
                         listed_all += 1;
                     }
-                    Err(error) => assert!(error.is::<Unordered>(), "{kind}, {order}: {error:#}"),
+                    Err(error) => assert!(error.is::<Misfit>(), "{kind}, {order}: {error:#}"),
                 }
             }
         }
@@ -479,7 +479,7 @@ async fn a_service_that_starts_at_the_wrong_key_is_found_out() {
                     // same key as another has nothing of its own. And none is needed.
                     Ok(listed) => exact(&service, "p/", listed, &case),
                     Err(error) => {
-                        assert!(error.is::<Unordered>(), "{case}: {error:#}");
+                        assert!(error.is::<Misfit>(), "{case}: {error:#}");
                         let needed = [Mistake::Refuses, Mistake::Fails, Mistake::Bytes];
                         assert!(!needed.contains(&mistake), "{case}");
                     }
@@ -505,7 +505,7 @@ async fn a_listing_that_starts_in_another_order_is_found_out() {
             (service.uneven, service.begins) = (true, seed > 1);
             service.mistake = Some(Mistake::Bytes);
             let error = list(&service, "p/", 32).await.unwrap_err();
-            assert!(error.is::<Unordered>(), "{error:#}");
+            assert!(error.is::<Misfit>(), "{error:#}");
         }
     }
 }
@@ -629,7 +629,7 @@ async fn keys_that_stay_are_listed_once_whatever_comes_together() {
             // Where a range begins, all keys by which to know it can go at once. Where the
             // order is documented, they are not needed.
             Err(error) => {
-                assert!(changing > 0 && error.is::<Unordered>(), "{seed}: {error:#}");
+                assert!(changing > 0 && error.is::<Misfit>(), "{seed}: {error:#}");
                 assert_ne!(service.order, Order::Documented, "{seed}");
                 continue;
             }

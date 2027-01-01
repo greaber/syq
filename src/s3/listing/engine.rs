@@ -241,6 +241,12 @@ impl std::fmt::Display for Unordered {
 }
 impl std::error::Error for Unordered {}
 
+/// Whether a listing that divides a prefix failed because the keys did not come as it
+/// relies on. Another one can do without that.
+pub(in crate::s3) fn is_out_of_order(error: &anyhow::Error) -> bool {
+    error.is::<Unordered>() || error.is::<Misfit>()
+}
+
 /// The context of a failed listing of a narrower prefix that a listing in
 /// parts made: a policy may allow listing only the prefix itself.
 #[derive(Debug)]

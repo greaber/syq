@@ -400,7 +400,7 @@ impl<W: Write> Finder<'_, W> {
                 && (state.discovery_denied.get()
                     || error.downcast_ref::<engine::PartFailed>().is_some());
             if (pattern.is_none() && concurrency == 1)
-                || !(denied || error.is::<engine::Unordered>())
+                || !(denied || engine::is_out_of_order(&error))
             {
                 return Err(error);
             }

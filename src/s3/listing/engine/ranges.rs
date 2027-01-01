@@ -11,7 +11,7 @@
 //! rest of what the whole listing returns, and the keys come in a known order
 //! ([`Order`]). So only services are listed like this that have been seen to do
 //! both, with many kinds of names ([`crate::s3::listing::order`]). If keys come in
-//! another order after all, this fails with [`Unordered`], and the caller lists the
+//! another order after all, this fails with [`Misfit`], and the caller lists the
 //! prefix in another way.
 //!
 //! Where to start ranges is guessed from the names listed so far
@@ -27,7 +27,7 @@
 //! directory before the listing has passed its marker: a guess only goes on
 //! from directories around a key that is reported, and one from the name of a
 //! directory starts before that name, so that its range has the marker.
-use super::{check_page, read, Entry, Order, Page, Store, Unordered};
+use super::{check_page, read, Entry, Order, Page, Store};
 use anyhow::{ensure, Result};
 use futures_util::{future::Either, stream::FuturesUnordered, StreamExt};
 use std::{
@@ -1184,7 +1184,7 @@ macro_rules! issues {
     };
 }
 
-/// The context of a listing that fails because a page does not fit what came before it.
+/// A listing in ranges fails because a page does not fit what came before it.
 #[derive(Debug)]
 pub(in crate::s3) struct Misfit {
     /// Whether the page itself is out of order. Otherwise it does not fit another range.
@@ -1196,36 +1196,27 @@ pub(in crate::s3) struct Misfit {
 impl Misfit {
     fn of(mut entries: Vec<Entry>, disorder: bool) -> anyhow::Error {
         entries.retain(|entry| entry.size == 0 && entry.key.ends_with('/'));
-        anyhow::Error::new(Unordered).context(Self {
+        anyhow::Error::new(Self {
             disorder,
             markers: entries,
         })
-    }
-    /// What the user should know, given that the prefix is listed again.
-    pub fn warning(&self) -> &'static str {
-        match self.disorder {
-            true => concat!(
-                "this S3 service lists names in another order than syq relies on. syq lists them again in a slower way that does not depend on it, so this run misses nothing. Other runs could. Please report this at ",
-                issues!()
-            ),
-            false => concat!(
-                "the parts of an S3 listing did not fit together, so syq lists again in a slower way. That can happen while many objects are being deleted. If nobody changes the bucket, please report this at ",
-                issues!()
-            ),
-        }
     }
 }
 impl std::fmt::Display for Misfit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self.disorder {
             true => concat!(
-                "this S3 service lists names in another order than syq relies on. Please report this at ",
+                "this S3 service lists names in another order than syq relies on. Other runs could miss some. Please report this at ",
                 issues!()
             ),
-            false => "the parts of an S3 listing did not fit together",
+            false => concat!(
+                "the parts of an S3 listing did not fit together. That can happen while objects are being added or deleted. If nobody changes the bucket, please report this at ",
+                issues!()
+            ),
         })
     }
 }
+impl std::error::Error for Misfit {}
 
 enum Answer {
     /// What a page begins with, if that was told before the rest came.

@@ -3637,6 +3637,11 @@ impl Engine {
                         && self.seen.get().is_some_and(|seen| seen.is_empty())),
                 beside: both,
                 decided: false,
+                // What is deleted is looked for at the source, if need be. That cannot be
+                // signed any more by then.
+                without_ranges: self.args.delete
+                    && self.signs_source()
+                    && self.source_order_is_tested(),
                 each: each.map(|each| each as _),
                 beside_copies: limited.then(|| self.source_requests()),
             },
@@ -4062,8 +4067,13 @@ impl Engine {
                     }
                     if self.args.delete {
                         prune.scope(path.as_bytes());
-                        if matcher.is_none() && self.source_order_is_tested() {
-                            prune.relies_on(&prefix, path.as_bytes());
+                        if listed.in_ranges && self.source_order_is_tested() {
+                            prune.listed.push(crate::s3::prune::Listed {
+                                prefix: prefix.clone(),
+                                selection,
+                                path: path.clone(),
+                                objects: listed.len(),
+                            });
                         }
                     }
                     let (found, prefix, listing) = (&mut found, &prefix, &listing);

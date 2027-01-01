@@ -201,11 +201,12 @@ or with `--prune` or `--auth-from`, and `syq mv`.
 
 Ranges rely on the order in which a service lists keys. So syq uses them only
 for AWS, Backblaze B2, Cloudflare R2, Google Cloud Storage and Tigris, and
-checks the order as it goes. If keys come in another order, it warns you and
-lists the prefix again by directory. Only AWS documents the order. For the
-others, `--prune` also asks the source for each file by name before deleting its
-copy. If the source still has one of them, syq deletes nothing and the copy
-fails.
+checks the order as it goes. If something does not fit, it warns you and lists
+the prefix again by directory. Only AWS documents the order. For the others,
+`--prune` looks at the source once more before deleting anything. It asks for
+each file by name, or lists the source again if there are many, or if a name
+could stand for several. If the source still has one of them, syq deletes nothing
+and the copy fails.
 
 Listings are divided by directory for other services, with `--ignore`, for
 directory buckets of AWS, and for `syq find` with a pattern, with `--limit` or on
