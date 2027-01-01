@@ -1,0 +1,593 @@
+//! Many small files at a time, by way of the [`lanes`].
+//!
+//! Here is what only depends on a file, and not on what the service holds: reading it, and
+//! what becomes of it with the answer. Anything out of the ordinary goes the usual way, as do
+//! files that the service says something else about than that all is well. So nothing here
+//! decides what an error means.
+use super::*;
+use crate::rooted::HeldParent;
+use crate::s3::{
+    lanes::{
+        self, Answer, Answers, Caller, Ending, Kind, Lanes, Lost, Own, Prepared, Request, Requests,
+        Setup, Stamp, Template, Verdict, Work, Writing,
+    },
+    outage::Outage,
+    retry, stall,
+};
+use std::{
+    future::Future,
+    io,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, AtomicUsize},
+        Mutex, RwLock,
+    },
+    time::Instant,
+};
+
+mod downloads;
+mod uploads;
+pub(super) use uploads::Finding;
+
+/// The largest file that goes this way.
+const SMALL: u64 = 128 << 10;
+/// With fewer files, there is little to gain. Tests have every file go this way.
+fn few() -> usize {
+    match lanes_asked_for() {
+        Some(Asked::All(_)) => 1,
+        _ => 64,
+    }
+}
+/// The most connections to begin with, and that there ever are.
+const FIRST: usize = 4 << 10;
+const MOST: usize = 16 << 10;
+
+/// When to ask the SDK for other credentials, if these still work for the time that is `left`.
+fn until_others_are_due(left: Duration) -> Duration {
+    // Some providers have others five minutes before. The SDK itself keeps those that it has
+    // until ten seconds before.
+    const EARLY: Duration = Duration::from_secs(5 * 60);
+    const LATE: Duration = Duration::from_secs(10);
+    const AGAIN: Duration = Duration::from_secs(20);
+    if left > EARLY {
+        left - EARLY
+    } else if left > LATE {
+        (left - LATE + Duration::from_millis(100)).min(AGAIN)
+    } else {
+        Duration::from_secs(1)
+    }
+}
+
+/// While this way is new, it is only taken if `SYQ_S3_LANES` says so: `1` for as many files as
+/// it is good for. Tests have any number go this way with `all`, and with `all:3` over at most
+/// so many connections, which then have several requests on their way.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    Many,
+    All(usize),
+}
+fn lanes_asked_for() -> Option<Asked> {
+    static ASKED: OnceLock<Option<Asked>> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let asked = std::env::var("SYQ_S3_LANES").ok()?;
+        match asked.strip_prefix("all") {
+            None => (asked == "1").then_some(Asked::Many),
+            Some("") => Some(Asked::All(MOST)),
+            Some(most) => most.strip_prefix(':')?.parse().ok().map(Asked::All),
+        }
+    })
+}
+
+/// An upload or a download, and how often it was tried in vain.
+///
+/// There can be millions of them, and many threads deal with each. So that takes no memory of
+/// its own, which those threads would have to give back one after another. It is one of a
+/// `group` that came together, and the last one to go takes the group with it.
+struct Job<T, S> {
+    group: Arc<[T]>,
+    index: u32,
+    tries: u32,
+    /// How often nobody has even looked at its request.
+    unread: u32,
+    /// The template of its last request, and what else is to know of that.
+    template: u32,
+    sent: S,
+}
+impl<T, S> Job<T, S> {
+    fn what(&self) -> &T {
+        &self.group[self.index as usize]
+    }
+}
+
+/// What can have gone wrong for an upload or a download, besides what happens to requests.
+trait Bulk: Work<Job = Job<Self::What, Self::Sent>> {
+    type What: Clone + Send + Sync;
+    type Sent: Default + Send;
+    fn jobs(&self) -> &Jobs<Self::What, Self::Sent>;
+    fn template(&self) -> &RwLock<Arc<Template>>;
+    fn key(what: &Self::What) -> &str;
+    /// The error that the SDK would have given if it had sent the last request.
+    async fn error(&self, what: &Self::What, ending: Ending) -> anyhow::Error;
+    /// It has failed for good.
+    fn failed(&self, what: &Self::What, error: anyhow::Error);
+
+    /// Deal with an answer that is no success, or with none. Returns whether the service has
+    /// at least responded.
+    fn went_wrong(&self, answer: Answer<Self::Job>, bytes: &[u8]) -> bool {
+        // Nobody can have looked at one that often without something odd.
+        const UNREAD: u32 = 100;
+        let (jobs, ending) = (self.jobs(), Ending::of(&answer, bytes));
+        let mut job = answer.job;
+        match answer.result {
+            Err(Lost::Unread) if job.unread < UNREAD => {
+                job.unread += 1;
+                jobs.put_back(job, None);
+                return false;
+            }
+            Err(Lost::Cut(_)) => {
+                jobs.try_again(job, ending, false, None);
+                return true;
+            }
+            _ => {}
+        }
+        match ending.verdict() {
+            Verdict::Again { throttled, wait } => {
+                let damaged = ending.says_damaged().filter(|_| job.tries < jobs.retries);
+                if let Some(code) = damaged {
+                    crate::output::diagnostic!(
+                        "syq: warning: {}: the destination received corrupted data ({code}); retrying",
+                        Self::key(job.what())
+                    );
+                }
+                jobs.try_again(job, ending, throttled, wait);
+                return false;
+            }
+            Verdict::Disputed => jobs.dispute(job, ending),
+            Verdict::TheUsualWay => jobs.does_not_suit(&job),
+            Verdict::Final => jobs.fail(job, ending),
+        }
+        true
+    }
+}
+
+/// Uploads or downloads, wherever they are at the time: waiting here for their turn, or with a
+/// thread or a lane, which then have to say what has come of them.
+struct Jobs<T, S> {
+    waiting: Mutex<Waiting<T, S>>,
+    /// How many wait, how many somebody has, and how many others may come.
+    count: AtomicUsize,
+    under_way: AtomicUsize,
+    expected: AtomicUsize,
+    /// Some have come, and no others do.
+    begun: AtomicBool,
+    complete: AtomicBool,
+    /// How often requests are sent again.
+    retries: u32,
+    outage: Arc<Outage>,
+    /// Those that have to go the usual way, and those that failed for good or whose requests may
+    /// have to look different.
+    left: Mutex<Vec<T>>,
+    failed: Mutex<Vec<(Job<T, S>, Ending)>>,
+    disputed: Mutex<Vec<(Job<T, S>, Ending)>>,
+    /// Somebody should look at the last two.
+    failures: tokio::sync::Notify,
+    /// So many answers called for the usual way. After a few, everything takes that.
+    unsuited: AtomicUsize,
+    gave_up: AtomicBool,
+}
+
+/// Work that lanes have begun with, or are about to.
+struct UnderWay<W: Work> {
+    work: Arc<W>,
+    lanes: Caller<Arc<W>>,
+    /// Goes on until the lanes are done with everything, and sees to what they leave to others
+    /// ([`Engine::until_done`]). Then there is a result.
+    done: Pin<Box<dyn Future<Output = Result<()>> + Send>>,
+    result: Option<Result<()>>,
+}
+
+impl<W: Bulk> UnderWay<W> {
+    /// Wait for something else, without leaving alone what comes up here.
+    async fn meanwhile<T>(&mut self, other: impl Future<Output = T>) -> T {
+        let mut other = pin!(other);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut other => return result,
+                result = &mut self.done, if self.result.is_none() => self.result = Some(result),
+            }
+        }
+    }
+
+    /// Wait until everything is done, after the last jobs have been added. Returns those that
+    /// have to go the usual way.
+    async fn end(mut self) -> Result<Vec<W::What>> {
+        self.work.jobs().complete();
+        self.lanes.arrived();
+        match self.result.take() {
+            Some(result) => result?,
+            None => self.done.await?,
+        }
+        Ok(std::mem::take(&mut *self.work.jobs().left.lock().unwrap()))
+    }
+}
+
+struct Waiting<T, S> {
+    /// Groups, and the next of the first one.
+    groups: VecDeque<Arc<[T]>>,
+    next: usize,
+    /// Those that were taken before: to go at once, or after a time.
+    again: Vec<Job<T, S>>,
+    later: Vec<(Instant, Job<T, S>)>,
+}
+
+impl<T: Clone, S: Default> Jobs<T, S> {
+    fn new(retries: u32, outage: &Arc<Outage>, expected: usize) -> Self {
+        Self {
+            waiting: Mutex::new(Waiting {
+                groups: VecDeque::new(),
+                next: 0,
+                again: Vec::new(),
+                later: Vec::new(),
+            }),
+            count: AtomicUsize::new(0),
+            under_way: AtomicUsize::new(0),
+            expected: AtomicUsize::new(expected),
+            begun: AtomicBool::new(false),
+            complete: AtomicBool::new(false),
+            retries,
+            outage: outage.clone(),
+            left: Mutex::default(),
+            failed: Mutex::default(),
+            disputed: Mutex::default(),
+            failures: tokio::sync::Notify::new(),
+            unsuited: AtomicUsize::new(0),
+            gave_up: AtomicBool::new(false),
+        }
+    }
+
+    fn add(&self, jobs: Vec<T>) {
+        /// Few threads at a time deal with jobs of one group.
+        const GROUP: usize = 256;
+        let count = jobs.len();
+        let mut jobs = jobs.into_iter();
+        let groups = (0..count.div_ceil(GROUP)).map(|_| jobs.by_ref().take(GROUP).collect());
+        let groups: Vec<Arc<[T]>> = groups.collect();
+        let mut waiting = self.waiting.lock().unwrap();
+        self.count.fetch_add(count, Relaxed);
+        waiting.groups.extend(groups);
+        drop(waiting);
+        self.begun.store(true, Relaxed);
+        self.expected.store(0, Relaxed);
+    }
+
+    /// Whether any have been added.
+    fn has_begun(&self) -> bool {
+        self.begun.load(Relaxed)
+    }
+
+    /// There will be about so many, for which connections can be opened by now.
+    fn expect(&self, jobs: usize) {
+        self.expected.store(jobs, Relaxed);
+    }
+
+    /// The last one has been added.
+    fn complete(&self) {
+        self.expected.store(0, Relaxed);
+        self.complete.store(true, Release);
+    }
+
+    /// Whether everything has come of all jobs, and no others come.
+    fn is_over(&self) -> bool {
+        // A job that is put back counts as waiting before it stops being under way, and the
+        // other way round. So whoever looks for both has to look twice for one of them.
+        self.complete.load(Acquire)
+            && self.under_way.load(Acquire) == 0
+            && self.count.load(Acquire) == 0
+            && self.under_way.load(Acquire) == 0
+    }
+
+    /// Take the next jobs, `most` of them, and tell whether there are others.
+    fn take(&self, most: usize) -> (Vec<Job<T, S>>, Prepared) {
+        let mut jobs = Vec::with_capacity(most);
+        let mut waiting = self.waiting.lock().unwrap();
+        let waiting = &mut *waiting;
+        if !waiting.later.is_empty() {
+            let now = Instant::now();
+            let due = |(at, _): &mut (Instant, _)| *at <= now;
+            let due = waiting.later.extract_if(.., due).take(most);
+            jobs.extend(due.map(|(_, job)| job));
+        }
+        let again = waiting.again.len().min(most - jobs.len());
+        jobs.extend(waiting.again.drain(waiting.again.len() - again..));
+        while jobs.len() < most {
+            let Some(group) = waiting.groups.front() else {
+                break;
+            };
+            let end = group.len().min(waiting.next + most - jobs.len());
+            jobs.extend((waiting.next..end).map(|index| Job {
+                group: group.clone(),
+                index: index as u32,
+                tries: 0,
+                unread: 0,
+                template: 0,
+                sent: S::default(),
+            }));
+            waiting.next = end;
+            if end == group.len() {
+                waiting.groups.pop_front();
+                waiting.next = 0;
+            }
+        }
+        let prepared = match waiting.groups.is_empty() && waiting.again.is_empty() {
+            true => Prepared::None(waiting.later.iter().map(|(at, _)| *at).min()),
+            false => Prepared::Some,
+        };
+        self.under_way.fetch_add(jobs.len(), Relaxed);
+        self.count.fetch_sub(jobs.len(), Release);
+        (jobs, prepared)
+    }
+
+    /// Something has come of so many jobs that were taken.
+    fn done(&self, jobs: usize) {
+        self.under_way.fetch_sub(jobs, Release);
+    }
+
+    fn put_back(&self, job: Job<T, S>, after: Option<Duration>) {
+        let mut waiting = self.waiting.lock().unwrap();
+        match after {
+            Some(after) => waiting.later.push((Instant::now() + after, job)),
+            None => waiting.again.push(job),
+        }
+        self.count.fetch_add(1, Relaxed);
+        drop(waiting);
+        self.done(1);
+    }
+
+    fn leave(&self, job: &Job<T, S>) {
+        self.left.lock().unwrap().push(job.what().clone());
+        self.done(1);
+    }
+
+    /// Have everything that waits go the usual way.
+    fn give_up(&self) {
+        self.gave_up.store(true, Relaxed);
+        loop {
+            let (jobs, _) = self.take(1000);
+            if jobs.is_empty() {
+                break;
+            }
+            jobs.iter().for_each(|job| self.leave(job));
+        }
+        let later = std::mem::take(&mut self.waiting.lock().unwrap().later);
+        self.under_way.fetch_add(later.len(), Relaxed);
+        self.count.fetch_sub(later.len(), Release);
+        later.iter().for_each(|(_, job)| self.leave(job));
+    }
+
+    /// Send the request for `job` again, unless that was done often enough. Then it failed for
+    /// good, with this `ending`.
+    fn try_again(
+        &self,
+        mut job: Job<T, S>,
+        ending: Ending,
+        throttled: bool,
+        wait: Option<Duration>,
+    ) {
+        if throttled {
+            self.outage.refused();
+        }
+        if job.tries >= self.retries {
+            self.outage.exhausted();
+            return self.fail(job, ending);
+        }
+        // How many connections there are decides how much the service gets to do. So one request
+        // that was refused can soon go again. The others may be done by then.
+        let usual = retry::delay(job.tries, throttled && job.tries > 0);
+        job.tries += 1;
+        self.put_back(job, Some(wait.unwrap_or_default().max(usual)));
+    }
+
+    /// The usual way has to find out what is the matter with this one.
+    fn does_not_suit(&self, job: &Job<T, S>) {
+        // If it were not for a reason of its own, it would happen to all.
+        const MANY: usize = 8;
+        self.leave(job);
+        if self.unsuited.fetch_add(1, Relaxed) + 1 == MANY {
+            self.give_up();
+        }
+    }
+
+    fn fail(&self, job: Job<T, S>, ending: Ending) {
+        self.failed.lock().unwrap().push((job, ending));
+        self.failures.notify_one();
+    }
+
+    /// The service may want the request to look different.
+    fn dispute(&self, job: Job<T, S>, ending: Ending) {
+        self.disputed.lock().unwrap().push((job, ending));
+        self.failures.notify_one();
+    }
+}
+
+/// What makes somebody else than the lanes do something.
+enum Event {
+    Finished,
+    /// Some failed, or are disputed.
+    Failed,
+    Expires,
+}
+
+impl Engine {
+    /// Take note of the service's time. Answers that are handed on together came at about the
+    /// same time, so one of them is enough.
+    fn note_time<J>(&self, answers: &Answers<J>) {
+        let replies = answers.each.iter().rev();
+        let mut heads = replies.filter_map(|answer| answer.result.as_ref().ok());
+        let head = heads.next().map(|reply| &answers.bytes[reply.head.clone()]);
+        if let Some(time) = head.and_then(lanes::time) {
+            self.tuning.told_time(time);
+        }
+    }
+
+    /// Whether copies of many small files can go by way of the lanes. What a user has fixed
+    /// or what someone else signs for goes the usual way.
+    fn suits_lanes(&self) -> bool {
+        let fixed = self.request_limits() != (None, None) || self.object_limit().is_some();
+        let asked = match lanes_asked_for() {
+            Some(Asked::All(_)) => true,
+            Some(Asked::Many) => !fixed && self.options.automatic_concurrency,
+            None => false,
+        };
+        asked
+            && matches!(self.options.route, Route::Upload | Route::Download)
+            && self.authorization.is_none()
+            && self.source.is_none()
+            && self.options.gateway.is_none()
+            && self.options.source_version.is_none()
+            && self.bandwidth.is_none()
+            && !self.paced_link()
+            && !self.args.dry_run
+            && !self.short_of_memory()
+    }
+
+    /// Whether it is certain by now where the bucket is.
+    pub(super) fn knows_region(&self) -> bool {
+        self.discovered_region.is_none()
+    }
+
+    /// Learn what requests look like, if they can be made here.
+    async fn template(&self, kind: Kind) -> Option<Template> {
+        let credentials = || self.options.signed_with.last();
+        let learned = Template::learn(&self.client, &self.options.bucket, kind, credentials).await;
+        if let Err(error) = &learned {
+            crate::s3::diagnostics::record(serde_json::json!({
+                "phase": "no_lanes",
+                "reason": format!("{error:#}"),
+            }));
+        }
+        learned.ok()
+    }
+
+    /// Wait until the `lanes` are done with all of `work`, and see to what they leave to others.
+    /// Then they end.
+    async fn until_done<W: Bulk>(&self, work: &W, mut lanes: Lanes<Arc<W>>) -> Result<()> {
+        let worked = self.see_to(work, &mut lanes).await;
+        lanes.end().await;
+        worked?;
+        self.check_cancelled()
+    }
+
+    async fn see_to<W: Bulk>(&self, work: &W, lanes: &mut Lanes<Arc<W>>) -> Result<()> {
+        let (jobs, template, caller) = (work.jobs(), work.template(), lanes.caller());
+        loop {
+            let (expires, kind) = {
+                let template = template.read().unwrap();
+                (template.expires, template.kind)
+            };
+            let event = self.watch(lanes, jobs, expires).await?;
+            let failed = std::mem::take(&mut *jobs.failed.lock().unwrap());
+            for (job, ending) in failed {
+                work.failed(job.what(), work.error(job.what(), ending).await);
+                jobs.done(1);
+                // That may have been the last one.
+                caller.arrived();
+            }
+            let disputed = std::mem::take(&mut *jobs.disputed.lock().unwrap());
+            for (job, ending) in disputed {
+                self.settle_dispute(work, job, ending).await;
+                caller.arrived();
+            }
+            match event {
+                Event::Finished => return Ok(()),
+                Event::Failed => {}
+                Event::Expires => match self.template(kind).await {
+                    Some(new) => *template.write().unwrap() = Arc::new(new),
+                    None => {
+                        jobs.give_up();
+                        caller.arrived();
+                    }
+                },
+            }
+        }
+    }
+
+    /// The service disputes the time that the request for `job` states, or wants a checksum.
+    /// Send another if the SDK would now make a different one.
+    async fn settle_dispute<W: Bulk>(&self, work: &W, job: W::Job, ending: Ending) {
+        let (jobs, current) = (work.jobs(), work.template().read().unwrap().clone());
+        let wants_checksum = ending.wants_checksum();
+        // Otherwise, another job has led to a new form since.
+        if job.template == current.number {
+            // By this, the SDK learns what the service says, such as its time.
+            let error = work.error(job.what(), ending.clone()).await;
+            let kind = match current.kind {
+                Kind::Put { must_be_new, .. } if wants_checksum => {
+                    self.content_md5.store(true, Relaxed);
+                    Kind::Put {
+                        must_be_new,
+                        md5: true,
+                    }
+                }
+                kind => kind,
+            };
+            match self.template(kind).await {
+                Some(new) if kind != current.kind || new.differs_in_time(&current) => {
+                    *work.template().write().unwrap() = Arc::new(new);
+                }
+                _ => {
+                    work.failed(job.what(), error);
+                    return jobs.done(1);
+                }
+            }
+        }
+        match wants_checksum {
+            true => jobs.put_back(job, None),
+            false => jobs.try_again(job, ending, false, None),
+        }
+    }
+
+    /// Wait until `lanes` have to do with something else than files: they have finished, some
+    /// of the `jobs` failed, or the credentials are about to expire.
+    async fn watch<T, S, W: lanes::Work>(
+        &self,
+        lanes: &mut Lanes<W>,
+        jobs: &Jobs<T, S>,
+        expires: Option<std::time::SystemTime>,
+    ) -> Result<Event> {
+        let expiring = async {
+            let Some(at) = expires else {
+                return std::future::pending().await;
+            };
+            let left = at.duration_since(std::time::SystemTime::now());
+            tokio::time::sleep(until_others_are_due(left.unwrap_or_default())).await;
+        };
+        let event = async {
+            tokio::select! {
+                () = lanes.finished() => Event::Finished,
+                () = jobs.failures.notified() => Event::Failed,
+                () = expiring => Event::Expires,
+            }
+        };
+        self.unless_cancelled(event).await
+    }
+
+    /// The most connections that there is room for.
+    fn room_for_lanes(&self) -> usize {
+        let most = match lanes_asked_for() {
+            Some(Asked::All(most)) => most.max(1),
+            _ => MOST,
+        };
+        // What a connection takes, which must be little of what there is.
+        const EACH: u64 = 48 << 10;
+        const SHARE: u64 = 8;
+        // Files and directories, of which each thread has a few open.
+        const FILES: usize = 256;
+        let memory = crate::s3::tuning::initial_memory();
+        let room = crate::s3::tuning::connection_room(FILES, 1);
+        room.min((memory / SHARE / EACH) as usize).clamp(1, most)
+    }
+}
+
+#[cfg(test)]
+mod tests;

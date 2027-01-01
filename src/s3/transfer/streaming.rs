@@ -1367,6 +1367,7 @@ impl Planner {
             key: entry.key,
             path,
             size: entry.size,
+            etag: None,
             mapping: None,
             copy_source: entry.exact,
             source_object: None,

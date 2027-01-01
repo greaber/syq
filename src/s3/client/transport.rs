@@ -145,6 +145,26 @@ fn over(connect: Connect) -> Transport {
     }
 }
 
+/// A TCP connection for requests that do not go through the SDK. Connections spread over the
+/// addresses of the service, and leave some local ports to other programs, as others do.
+pub(in crate::s3) async fn connect_directly(
+    names: &CoalescingDns,
+    host: &str,
+    port: u16,
+) -> std::io::Result<TcpStream> {
+    static LOWEST: OnceLock<Option<u16>> = OnceLock::new();
+    let lowest = *LOWEST.get_or_init(|| ports::Ports::of_syq().lowest);
+    let found = match host.parse() {
+        Ok(address) => vec![address],
+        Err(_) => {
+            let found = names.resolve_dns(host).await;
+            found.map_err(std::io::Error::other)?
+        }
+    };
+    let addresses = found.into_iter().map(|ip| SocketAddr::new(ip, port));
+    tcp::connect(addresses.collect(), lowest).await
+}
+
 /// What the kernel takes of an upload before it can send it, where memory is
 /// short. It would otherwise keep several megabytes for each connection, of parts
 /// that are in memory already. What is on its way comes on top, so this does not

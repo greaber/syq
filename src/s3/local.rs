@@ -15,11 +15,14 @@ use std::{
     ffi::OsStr,
     fs::File,
     io::Read,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{FileExt, MetadataExt},
+    },
     path::{Path, PathBuf},
     sync::Arc,
 };
-use syq_rooted::fs_caps::renumbers_files;
+use syq_rooted::{fs_caps::renumbers_files, HeldParent};
 
 /// The file at a source's path is no longer the one selected for the copy.
 #[derive(Debug)]
@@ -77,10 +80,13 @@ impl Source {
         }
     }
     pub fn open(&self) -> Result<File> {
-        let file = self
-            .root
-            .open_regular_read(&RelativePath::new(&self.path)?)?;
-        self.check(&file)?;
+        self.open_held(&mut None)
+    }
+    /// [`Self::open`], with `held` keeping its directory open for the next one there.
+    fn open_held(&self, held: &mut Option<HeldParent>) -> Result<File> {
+        let path = RelativePath::new(&self.path)?;
+        let (file, metadata) = self.root.open_regular_read_held(&path, held)?;
+        self.check_metadata(&metadata, &file)?;
         crate::inode_metadata::prepare_read(&file, self.open_noatime);
         if self.meta.len == 0 && self.root.may_understate_sizes_on(self.meta.dev) {
             crate::fsops::refuse_understated_size(&file)
@@ -88,9 +94,24 @@ impl Source {
         }
         Ok(file)
     }
+    /// Read all of it to the end of `out`, with `held` as for [`Self::open_held`]. What is
+    /// there afterwards is no use if this fails.
+    pub fn read_held(&self, held: &mut Option<HeldParent>, out: &mut Vec<u8>) -> Result<()> {
+        let file = self.open_held(held)?;
+        let start = out.len();
+        out.resize(start + self.meta.len as usize, 0);
+        file.read_exact_at(&mut out[start..], 0)
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::UnexpectedEof => self.changed(),
+                _ => error.into(),
+            })?;
+        self.check(&file)
+    }
     pub fn check(&self, file: &File) -> Result<()> {
-        let m = file.metadata()?;
-        if self.is_renumbered(root_metadata_from_std(&m)?, || renumbers_files(file)) {
+        self.check_metadata(&file.metadata()?, file)
+    }
+    fn check_metadata(&self, m: &std::fs::Metadata, file: &File) -> Result<()> {
+        if self.is_renumbered(root_metadata_from_std(m)?, || renumbers_files(file)) {
             return Ok(());
         }
         if (
@@ -116,6 +137,24 @@ impl Source {
             return Err(self.changed());
         }
         Ok(())
+    }
+    /// Check that the selected file is still there, as it was. [`Self::open`] tells the same.
+    pub fn is_still_there(&self, held: &mut Option<HeldParent>) -> Result<()> {
+        let path = RelativePath::new(&self.path)?;
+        // Opening it says what is wrong, if anything is.
+        let now = self.root.metadata_held(&path, held).ok();
+        let same = |now: RootMetadata| {
+            let renumbers = || {
+                let directory = self.root.parent_directory(&path);
+                directory.is_ok_and(|it| renumbers_files(&it))
+            };
+            now.same_except_access_time(self.meta) || self.is_renumbered(now, renumbers)
+        };
+        match now.is_some_and(same) {
+            true => Ok(()),
+            // That says what is wrong, if it is not simply another file.
+            false => self.open().map(drop).and(Err(self.changed())),
+        }
     }
     /// Whether what is there `now` is the selected file or symlink with another
     /// inode number, on a filesystem that `renumbers` what nobody has open, as that
@@ -303,7 +342,20 @@ pub(super) struct UploadPlan {
     pub single_object: Option<bool>,
 }
 
+#[cfg(test)]
 pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
+    upload_plan_shown(args, |_| {})
+}
+
+/// The same, which shows the sources that it has found so far now and then. Those that are
+/// taken away meanwhile are not in the plan.
+pub(super) fn upload_plan_shown(
+    args: &Args,
+    mut found_some: impl FnMut(&mut Vec<Source>),
+) -> Result<UploadPlan> {
+    /// So many others have to be found before the next time.
+    const SOME: usize = 512;
+    let mut next = SOME;
     let mut ignored_count = 0;
     let mut excluded = 0;
     let mut prune = super::prune::Plan::default();
@@ -626,6 +678,10 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
                 );
             }
             out.push(source);
+            if out.len() >= next {
+                found_some(&mut out);
+                next = out.len() + SOME;
+            }
         }
     }
     let (mode, extra_paths) = args

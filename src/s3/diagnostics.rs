@@ -400,6 +400,29 @@ pub(super) fn connections_ahead(
         }));
     }
 }
+/// How things stand with the connections for small files. Of several within a tenth of a
+/// second, one is kept.
+pub(super) fn lanes(stand: impl FnOnce() -> Value) {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let Some(trace) = trace() else {
+        return;
+    };
+    let at = trace.start.elapsed();
+    let tenth = at.as_millis() as u64 / 100 + 1;
+    if LAST.swap(tenth, Relaxed) != tenth {
+        record(json!({ "phase": "lanes", "at_s": at.as_secs_f64(), "stand": stand() }));
+    }
+}
+/// What went by way of the lanes in all.
+pub(super) fn lanes_ended(totals: Value) {
+    if let Some(trace) = trace() {
+        record(json!({
+            "phase": "lanes_ended",
+            "at_s": trace.start.elapsed().as_secs_f64(),
+            "totals": totals,
+        }));
+    }
+}
 pub(super) fn start() -> Option<Instant> {
     trace().map(|_| Instant::now())
 }

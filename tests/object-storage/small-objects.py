@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Check small copies against a loopback S3 service, with disposable credentials.
 
-Run with one debug syq, or compare two debug builds, for example
+With one debug syq, compare what the SDK sends with what syq sends over its own
+connections (SYQ_S3_LANES): over several, and over one, which must then have
+several requests on their way. Or compare two debug builds, for example
 scripts/test_network.py python3 tests/object-storage/small-objects.py OLD NEW
 Add --require-pipeline to require several outstanding requests on one HTTP/1.1
 connection in the last build. Reusing an idle connection doesn't count.
@@ -186,7 +188,14 @@ class Service:
         history = self.trace[method, name]
         event = case.event if method == case.method and name == 'data/000' and not history else ''
         status, reply, data, action = self.answer(method, name, headers, body, event)
-        history.append((fields, digest(body), status, reply.get('ETag'), digest(data), action))
+        # After an answer that was cut short, a client can ask for the whole object with or
+        # without a range. Either way it gets the same contents.
+        seen, whole = status, f'bytes=0-{len(data)-1}'
+        if (history and history[-1][-1] == 'cut' and status == 206 and fields.get('range') == whole
+                and reply['Content-Range'] == f'bytes 0-{len(data)-1}/{len(data)}'):
+            del fields['range']
+            seen = 200
+        history.append((fields, digest(body), seen, reply.get('ETag'), digest(data), action))
         return status, reply, data, action
 
     def answer(self, method, name, headers, body, event):
@@ -331,13 +340,21 @@ class Service:
             writer.close()
 
 
-async def run(binary, case, root, require_pipeline=False):
-    service = Service(case, require_pipeline)
+async def start(service, root, lanes):
+    """Listen for `service`. Returns the server and what syq needs to use it."""
     server = await asyncio.start_server(service.serve, '127.0.0.1', 0)
     service.host = f'127.0.0.1:{server.sockets[0].getsockname()[1]}'
     endpoint = 'http://' + service.host
     env = dict(HOME=str(root), AWS_REGION=REGION, AWS_EC2_METADATA_DISABLED='true',
                SYQ_NO_UPDATE_CHECK='1', AWS_ENDPOINT_URL_S3=endpoint)
+    if lanes:
+        env['SYQ_S3_LANES'] = lanes
+    return server, endpoint, env
+
+
+async def run(binary, case, root, require_pipeline=False, lanes=None):
+    service = Service(case, require_pipeline)
+    server, endpoint, env = await start(service, root, lanes)
     if case.event == 'refresh':
         env['AWS_CONTAINER_CREDENTIALS_FULL_URI'] = endpoint + '/credentials'
     else:
@@ -438,13 +455,70 @@ async def run(binary, case, root, require_pipeline=False):
     return service
 
 
+class TreeService(Service):
+    """Takes what is uploaded, and knows nothing else."""
+    def __init__(self):
+        super().__init__(Case('PUT', 'batch'))
+        self.files = {}
+        self.writes = defaultdict(int)
+
+    def answer(self, method, name, headers, body, event):
+        if method == 'HEAD':
+            return 404, {}, b'', ''
+        assert method == 'PUT'
+        self.writes[name] += 1
+        self.stored[name] = headers['x-amz-meta-syq-kind'], body
+        return 200, {'ETag': f'"{digest(body)}"'}, b'', ''
+
+
+async def check_trees(binary):
+    """An upload can begin while its source is still being read, unless something
+    else such as --results-fd needs the whole plan. What it stores must not show that."""
+    with tempfile.TemporaryDirectory() as work:
+        source, expected = Path(work) / 'source', {}
+        for d in range(150):
+            (source / 'empty' / f'{d:03}').mkdir(parents=True)
+            directory = source / f'{d:03}'
+            directory.mkdir()
+            expected |= {f'data/{d:03}/': ('dir', b''), f'data/empty/{d:03}/': ('dir', b'')}
+            for f in range(8):
+                (directory / f'{f}').write_text(f'{d}/{f}')
+                expected[f'data/{d:03}/{f}'] = 'file', f'{d}/{f}'.encode()
+            (directory / 'link').symlink_to('0')
+            expected[f'data/{d:03}/link'] = 'symlink', b'0'
+        expected['data/empty/'] = 'dir', b''
+        for markers, lanes in [('empty', '1'), ('all', '1'), ('none', 'all:2')]:
+            service = TreeService()
+            server, _, env = await start(service, Path(work), lanes)
+            env.update(AWS_ACCESS_KEY_ID=service.credentials[0], AWS_SECRET_ACCESS_KEY=service.credentials[1],
+                       SYQ_TEST_S3_SEND_EARLY='1')
+            async with server:
+                child = await asyncio.create_subprocess_exec(
+                    binary, 'cp', '-q', f'--s3-directory-markers={markers}', '--srcs-in', source,
+                    '--to', f's3://{BUCKET}', '--into', 'data', env=env,
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                status = await asyncio.wait_for(child.wait(), 40)
+            if service.errors:
+                raise service.errors[0]
+            wanted = {k: v for k, v in expected.items() if not k.endswith('/') or markers == 'all'
+                      or markers == 'empty' and k.startswith('data/empty/') and k != 'data/empty/'}
+            differ = {k for k in service.stored.keys() | wanted.keys() if service.stored.get(k) != wanted.get(k)}
+            print(f'Tree with {markers} markers over {lanes}: {len(service.stored)} objects', flush=True)
+            assert status == 0 and not differ, (markers, lanes, status, len(differ), sorted(differ)[:5])
+            assert max(service.writes.values()) == 1, 'an object was sent twice'
+
+
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
     parser.add_argument('candidate', type=Path, nargs='?')
     parser.add_argument('--require-pipeline', action='store_true')
     args = parser.parse_args()
-    binaries = [args.binary] + ([args.candidate] if args.candidate else [])
+    if args.candidate:
+        runs = [(args.binary, None), (args.candidate, None)]
+    else:
+        runs = [(args.binary, lanes) for lanes in (None, 'all', 'all:1')]
+        args.require_pipeline = True
     pipelined = defaultdict(set)
     for case in [
         Case('PUT', 'batch', 32), Case('GET', 'batch', 32),
@@ -464,11 +538,16 @@ async def main():
     ]:
         print(case, flush=True)
         reference = None
-        for i, binary in enumerate(binaries):
-            with tempfile.TemporaryDirectory() as work:
-                require = args.require_pipeline and i == len(binaries) - 1
-                copy = run(binary.resolve(strict=True), case, Path(work), require)
-                service = await asyncio.wait_for(copy, 45)
+        for i, (binary, lanes) in enumerate(runs):
+            require = args.require_pipeline and i == len(runs) - 1
+            for _ in range(5):
+                with tempfile.TemporaryDirectory() as work:
+                    copy = run(binary.resolve(strict=True), case, Path(work), require, lanes)
+                    service = await asyncio.wait_for(copy, 45)
+                # The object that something happens to can be the last one on its connection.
+                short = case.count > 1 and case.event in ('lost', 'cut', 'cut-header')
+                if not (require and short) or case.event in service.overlap:
+                    break
             if reference is not None:
                 assert service.result == reference.result, (case, 'copy result differs')
                 for key in service.trace.keys() | reference.trace.keys():
@@ -476,6 +555,8 @@ async def main():
             reference = service
         if service.overlap:
             pipelined[case.method].update(service.overlap)
+    if not args.candidate:
+        await check_trees(args.binary.resolve(strict=True))
     print('Observed pipelining', dict(pipelined))
     if args.require_pipeline:
         assert 'lost' in pipelined['PUT'], 'no queued PUT at the lost reply'

@@ -185,6 +185,11 @@ impl EarlyStart {
             key: entry.key.clone(),
             path,
             size: entry.size,
+            etag: engine
+                .in_bulk
+                .load(Relaxed)
+                .then(|| entry.etag.clone())
+                .flatten(),
             mapping: None,
             copy_source: None,
             source_object: None,

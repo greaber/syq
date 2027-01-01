@@ -249,6 +249,9 @@ impl Engine {
     /// Have connections opened for the files of `plan` that will be sent at once. Those
     /// that need nothing according to the records will not.
     pub(super) fn expect_uploads(&self, plan: &[Source]) {
+        if self.in_bulk.load(Relaxed) {
+            return;
+        }
         // The connections must not take descriptors that the files need.
         let limit = self.object_limit();
         let room = tuning::small_object_capacity(0).unwrap_or(0);
@@ -287,6 +290,9 @@ impl Engine {
     pub(super) fn expect_downloads(&self) {
         // The connections must not take descriptors that the files need.
         let room = || tuning::small_object_capacity(0).unwrap_or(0);
+        if self.in_bulk.load(Relaxed) {
+            return;
+        }
         if self.bandwidth.is_none() && room() >= ROOM_TO_SPARE {
             let most = self.object_limit().unwrap_or(EARLY);
             self.tuning.may_expect(EARLY.min(most));
@@ -596,6 +602,37 @@ impl Engine {
             true => name,
             false => format!("{name}/"),
         }))
+    }
+    /// Ask for the first keys of the destination before there is a plan, which then need not
+    /// wait for that. Whatever goes wrong is found out once it counts.
+    pub(super) async fn look_at_destination(&self) {
+        let lists = discovery::lists_destination(&self.args, &self.options.bucket);
+        if self.args.delete || self.args.ignore_existing || self.target_is_new() || !lists {
+            return;
+        }
+        let Ok(prefixes) = self.destination_prefixes() else {
+            return;
+        };
+        let store = self.destination_pages(discovery::SAMPLE);
+        let slot = self.tuning.requests.acquire().await;
+        let page = listing::engine::read(&store, &prefixes[0], false, None);
+        if let Ok(page) = slot.run(page).await {
+            *self.sampled.lock().unwrap() = Some((prefixes[0].clone(), page));
+        }
+    }
+    /// Whether [`Self::look_at_destination`] has found nothing there.
+    pub(super) fn is_destination_empty(&self) -> bool {
+        let sampled = self.sampled.lock().unwrap();
+        let page = sampled.as_ref().map(|(_, page)| page);
+        page.is_some_and(|page| page.complete && page.entries.is_empty())
+    }
+    /// Open the notes on what earlier copies have stored, for an upload of at least so many
+    /// files that begins before there is a plan.
+    pub(super) fn open_notes(&self, files: usize) {
+        if let (true, Ok(prefixes)) = (self.remembers(), self.destination_prefixes()) {
+            self.seen
+                .get_or_init(|| self.open_seen(&prefixes[0], Some(files)));
+        }
     }
     /// List the destination, for a copy that lists its source meanwhile and
     /// tells `planned` when it has. If neither was listed before, the source

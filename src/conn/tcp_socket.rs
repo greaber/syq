@@ -343,6 +343,34 @@ pub(crate) fn sent_without_gaps(socket: &impl AsRawFd) -> Option<u64> {
     let all = std::mem::offset_of!(libc::tcp_info, tcpi_reord_seen) + size_of::<u32>();
     (length >= all && !gaps).then_some(info.tcpi_bytes_acked)
 }
+/// The shortest round trip that the system has seen on a connection. It leaves out packets that
+/// were sent again, which make a connection look much further.
+pub(crate) fn round_trip(socket: &impl AsRawFd) -> Option<std::time::Duration> {
+    #[cfg(target_os = "linux")]
+    {
+        let (info, length) = linux_info(socket)?;
+        let known = length >= std::mem::offset_of!(libc::tcp_info, tcpi_min_rtt) + size_of::<u32>();
+        let micros = u64::from(info.tcpi_min_rtt);
+        // It is at the largest value until something is known.
+        let is_known = known && micros > 0 && micros < u64::from(u32::MAX);
+        is_known.then(|| std::time::Duration::from_micros(micros))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = socket;
+        None
+    }
+}
+/// What the other end has confirmed of what was sent there, whatever was lost on the way.
+pub(crate) fn confirmed(socket: &impl AsRawFd) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    return linux_info(socket).map(|(info, _)| info.tcpi_bytes_acked);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = socket;
+        None
+    }
+}
 /// The same for what has come from there.
 #[cfg(target_os = "linux")]
 pub(crate) fn received_without_gaps(socket: &impl AsRawFd) -> Option<u64> {

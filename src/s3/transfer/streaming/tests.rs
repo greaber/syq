@@ -34,6 +34,7 @@ async fn server_copies_fit_a_larger_object_after_the_sample() {
                 key: String::new(),
                 path: String::new(),
                 size,
+                etag: None,
                 mapping: None,
                 copy_source: None,
                 source_object: None,

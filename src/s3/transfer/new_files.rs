@@ -381,7 +381,7 @@ impl NewFile {
         )
     }
 
-    fn put_beside(&self, partial: &RelativePath, replaces: Option<MatchedFile>) -> Result<()> {
+    pub fn put_beside(&self, partial: &RelativePath, replaces: Option<MatchedFile>) -> Result<()> {
         let Self { engine, root, .. } = self;
         engine.check_cancelled()?;
         // Where files can go together, others count this one, and it pauses

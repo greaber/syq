@@ -46,19 +46,36 @@ static TRUST: LazyLock<Trust> = LazyLock::new(|| {
     }
 });
 
-static CLIENT: LazyLock<ClientConfig> = LazyLock::new(|| {
+static CLIENT: LazyLock<ClientConfig> = LazyLock::new(|| client(default_provider()));
+
+/// For many connections that each carry little. Of two ciphers that are as good, the one comes
+/// first with the hash that processors have instructions for: a handshake mostly hashes.
+static MANY: LazyLock<ClientConfig> = LazyLock::new(|| {
+    use rustls::CipherSuite::TLS13_AES_128_GCM_SHA256;
+    let mut provider = default_provider();
+    let suites = &mut provider.cipher_suites;
+    suites.sort_by_key(|suite| suite.suite() != TLS13_AES_128_GCM_SHA256);
+    client(provider)
+});
+
+fn client(provider: rustls::crypto::CryptoProvider) -> ClientConfig {
     let mut roots = RootCertStore::empty();
     roots.add_parsable_certificates(ROOTS.certs.iter().cloned());
-    ClientConfig::builder_with_provider(Arc::new(default_provider()))
+    ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .expect("the provider supports the default TLS versions")
         .with_root_certificates(roots)
         .with_no_client_auth()
-});
+}
 
 /// The configuration of a client that trusts the system's certificates.
 pub(crate) fn client_config() -> ClientConfig {
     CLIENT.clone()
+}
+
+/// The same for a client that opens a lot of connections.
+pub(crate) fn many_connections_config() -> ClientConfig {
+    MANY.clone()
 }
 
 /// The system's certificates for a client that takes them as PEM. It would

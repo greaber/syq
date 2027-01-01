@@ -624,6 +624,7 @@ impl Signer {
             source_gateway: None,
             provider_rate: 0,
             source_rate: 0,
+            signed_with: Default::default(),
         };
         let (client, credentials) =
             super::client::connect_local(&mut options, Arc::default(), Arc::default()).await?;

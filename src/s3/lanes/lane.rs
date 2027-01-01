@@ -1,0 +1,1336 @@
+//! A thread with connections, each of which has several requests on its way.
+//!
+//! The service takes the requests of a connection one after another. It works on the next
+//! while the answer to the last is on its way here, so a connection is worth as many as fit
+//! into a round trip. How many that are follows from what is measured on it.
+use super::{
+    connection::Connection,
+    exchange::{processor_time, Answer, Answers, Exchange, Lost, Reply, Requests, Work, BATCH},
+    http1::{self, Body},
+    pace::{Observed, Pace},
+    template::Service,
+};
+use crate::s3::{
+    client::{connect_directly, is_shortage, CONNECT_TIMEOUT, HEADER_TIMEOUT},
+    dns::CoalescingDns,
+};
+use rustls::{pki_types::ServerName, ClientConfig};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    io::{self, IoSlice},
+    os::fd::RawFd,
+    rc::Rc,
+    sync::{
+        atomic::{
+            AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
+            Ordering::{Relaxed, SeqCst},
+        },
+        Arc, Mutex,
+    },
+    task::{Context, Poll, Waker},
+    time::{Duration, Instant},
+};
+
+/// The most requests on their way on a connection. More would take longer to come back to
+/// than they save, and all wait behind one that takes long.
+pub(super) const DEEPEST: usize = 16;
+/// The same until it is known how long the service works on one. Fast services could do with more,
+/// and with slow ones, as many wait for others that have taken their place.
+const FIRST_DEPTH: usize = 5;
+/// More files than this share connections, if they have to. To open one takes about as long as
+/// two others do.
+const APART: usize = 512;
+const SHARE: usize = 3;
+/// Connections that are opened at once, and as many as there are at first with a service that
+/// is near.
+const EARLY: usize = 64;
+/// With a service this near, few connections are as good as many, and it soon shows if more
+/// would help. Further away, a file that has a connection of its own saves the time that the
+/// service works on others.
+const NEAR: Duration = Duration::from_millis(2);
+/// But if it takes this long to answer, it makes no difference how near it is. Some are near
+/// everywhere, and have to ask another machine that is far away.
+const SLOW: Duration = Duration::from_millis(5);
+/// Connections to begin with in other cases, and how long a service has to take for that not to be
+/// enough.
+const USUAL: usize = 2 << 10;
+const SLOWER: Duration = Duration::from_millis(90);
+/// Connections that are opened in a millisecond at least, and so many that can be under way at any
+/// time. Those to a service that is near are soon there, and then others follow.
+const OPENINGS: f64 = 3.0;
+const UNDER_WAY: f64 = 128.0;
+/// The most that an answer to anything but a successful read has to say.
+const EXPLANATION: usize = 256 << 10;
+/// What connections read into, one after another.
+const BUFFER: usize = 256 << 10;
+/// How often lanes look at things that nobody tells them.
+const TICK: Duration = Duration::from_millis(10);
+/// And how often at connections on which nothing has come for that long.
+const LOOK: Duration = Duration::from_secs(1);
+
+/// So many threads can deal with files that are in memory as fast as the other processors can
+/// send them.
+pub(super) fn few_file_threads(processors: usize) -> usize {
+    processors.div_ceil(2)
+}
+
+/// How many requests a connection is worth if the service works on each for so many seconds: as
+/// many as arrive there during a round trip, and a few that wait for their turn.
+fn depth(round: Duration, serves: f64) -> usize {
+    let fit = round.as_secs_f64() / serves.max(1e-4);
+    (fit.ceil() as usize + 2).clamp(2, DEEPEST)
+}
+
+/// How many connections are enough to begin with, however many files there are. The service is so
+/// far `away`, and `serves` a request in that time, or in none as long as that is not known. Before
+/// there are any jobs, their number is a `guess`.
+fn enough_at_first(away: Duration, serves: Duration, guess: bool) -> usize {
+    if serves >= SLOWER {
+        usize::MAX
+    } else if serves < SLOW && away < NEAR {
+        EARLY
+    } else if guess {
+        // Others can be there in little more than a round trip, once they are needed.
+        EARLY.max((away.as_secs_f64() * 1e3 * OPENINGS) as usize)
+    } else {
+        USUAL
+    }
+}
+
+/// How long the service worked on each of `answered` requests. Their answers came together by
+/// `now`, after others did at `last`. The `first` of these requests was sent then, and the way
+/// there and back takes a `round`.
+fn worked(
+    answered: usize,
+    now: Instant,
+    first: Instant,
+    last: Instant,
+    round: Duration,
+) -> Duration {
+    // The service did not begin with these before it was done with those others, nor before they
+    // had arrived there. As it goes from each to the next, the later of the two is when it did.
+    let since_first = (now - first).saturating_sub(round);
+    since_first.min(now - last) / answered as u32
+}
+
+/// What is known before the first connection is opened.
+pub(super) struct Bounds {
+    /// The largest contents that an answer may have.
+    pub largest: usize,
+    /// The service closes connections after so many requests, if that is known.
+    pub most_requests: Option<usize>,
+    /// How often in a row opening a connection may fail while there is no other.
+    pub patience: u32,
+    pub processors: usize,
+    /// Handshakes that can be under way at a time at first.
+    pub at_once: usize,
+    /// Nothing is known of the jobs yet, which may be few.
+    pub guess: bool,
+}
+
+/// What the lanes know about the service, and have in common otherwise.
+pub(super) struct Shared<W: Work> {
+    pub exchange: Exchange<W>,
+    pub service: Service,
+    pub tls: Option<(Arc<ClientConfig>, ServerName<'static>)>,
+    pub names: CoalescingDns,
+    bounds: Bounds,
+    /// If it is not known how many requests the service takes on a connection, two that it closed
+    /// after the same number tell.
+    most_requests: AtomicUsize,
+    closed_after: AtomicUsize,
+    pace: Mutex<(Pace, Instant, Counted)>,
+    /// How many connections to begin with unless the service is near, and the shortest time in
+    /// microseconds that it took to reach it.
+    first: AtomicUsize,
+    nearest: AtomicU64,
+    /// As in [`Bounds`], until there are jobs.
+    guess: AtomicBool,
+    /// There were enough answers to know how long the service takes, and until then how long it
+    /// took for something else, in microseconds, or 0.
+    has_answered: AtomicBool,
+    answers: AtomicU64,
+    openings: Mutex<Openings>,
+    /// How many requests are answered in a millisecond.
+    speed: AtomicUsize,
+    pub file_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    /// How many connections may carry requests, and how many are to be open.
+    allowed: AtomicUsize,
+    to_open: AtomicUsize,
+    /// Connections that are open or being opened, those that are ready for requests, those that
+    /// carry some, and the requests on their way.
+    open: AtomicUsize,
+    ready: AtomicUsize,
+    busy: AtomicUsize,
+    /// Those of them that could carry more if there were any.
+    idle: AtomicUsize,
+    sent: AtomicUsize,
+    /// Those that have carried requests for some round trips.
+    warm: AtomicUsize,
+    answered: AtomicU64,
+    warm_answered: AtomicU64,
+    refused: AtomicU64,
+    /// Means in microseconds, or 0 if nothing is known yet.
+    opening: Mean,
+    round: Mean,
+    answering: Mean,
+    serving: Mean,
+    /// The shortest time that the service took for one, in microseconds. What makes others seem
+    /// longer can also be this machine, which has a lot to do at first.
+    shortest: AtomicU64,
+    /// Connections that could not be opened since one could.
+    failed: AtomicU32,
+    /// For the log.
+    opened: AtomicU64,
+    lost: AtomicU64,
+    most_open: AtomicUsize,
+}
+
+/// How many connections are opened at a time, and how fast they follow each other.
+///
+/// The answers to many handshakes come at about the same time, and are more than an ordinary line
+/// can take in at once. Services also only take so many from one client, and hold back the others
+/// or lose them. It takes longer to find out about that than to open them one after the other.
+struct Openings {
+    /// So many may begin by now, as of this time.
+    credit: f64,
+    at: Instant,
+    /// Those that have begun, and the most of them. That grows with each that does not take
+    /// longer than the `fastest`, and becomes less if one does.
+    under_way: usize,
+    most: f64,
+    fastest: Duration,
+    reduced: Instant,
+}
+
+impl Openings {
+    fn new(most: usize) -> Self {
+        let now = Instant::now();
+        Self {
+            credit: EARLY as f64,
+            at: now,
+            under_way: 0,
+            most: most as f64,
+            fastest: Duration::MAX,
+            reduced: now,
+        }
+    }
+
+    /// How many of `wanted` connections may begin now, at a `rate` a millisecond.
+    fn begin(&mut self, wanted: usize, rate: f64) -> usize {
+        let more = self.at.elapsed().as_secs_f64() * 1e3 * rate;
+        self.at = Instant::now();
+        let most = rate * 4.0 * TICK.as_millis() as f64;
+        self.credit = (self.credit + more).min(most.max(EARLY as f64));
+        let room = (self.most as usize).saturating_sub(self.under_way);
+        let may = (self.credit as usize).min(wanted).min(room);
+        self.credit -= may as f64;
+        self.under_way += may;
+        may
+    }
+
+    fn end(&mut self, took: Option<Duration>) {
+        // Something that was lost is sent again after a fifth of a second at the soonest.
+        const LATE: Duration = Duration::from_millis(150);
+        self.under_way = self.under_way.saturating_sub(1);
+        let Some(took) = took else {
+            return;
+        };
+        self.fastest = self.fastest.min(took);
+        if took < self.fastest * 3 / 2 + LATE {
+            self.most += 1.0;
+        } else if self.reduced.elapsed() > took {
+            // Others that are late now had begun before.
+            self.reduced = Instant::now();
+            self.most = (self.most * 0.7).max(EARLY as f64);
+        }
+    }
+}
+
+/// What was counted at the last turn.
+#[derive(Default)]
+pub(super) struct Counted {
+    answered: u64,
+    warm_answered: u64,
+    refused: u64,
+    /// The processor time of all threads, and about how much of the processors that is.
+    computed: Duration,
+    computes: f64,
+}
+
+#[derive(Default)]
+struct Mean(AtomicU64);
+impl Mean {
+    fn add(&self, sample: Duration) {
+        let (old, new) = (self.0.load(Relaxed), sample.as_micros() as u64);
+        let next = if old == 0 { new } else { (old * 31 + new) / 32 };
+        self.0.store(next.max(1), Relaxed);
+    }
+    fn get(&self) -> Option<Duration> {
+        match self.0.load(Relaxed) {
+            0 => None,
+            micros => Some(Duration::from_micros(micros)),
+        }
+    }
+}
+
+impl<W: Work> Shared<W> {
+    pub fn new(
+        exchange: Exchange<W>,
+        service: Service,
+        tls: Option<(Arc<ClientConfig>, ServerName<'static>)>,
+        pace: Pace,
+        bounds: Bounds,
+    ) -> Self {
+        Self {
+            exchange,
+            service,
+            tls,
+            names: CoalescingDns::default(),
+            most_requests: bounds.most_requests.unwrap_or(usize::MAX).into(),
+            closed_after: AtomicUsize::new(0),
+            allowed: pace.allowed().into(),
+            to_open: pace.open().into(),
+            pace: Mutex::new((pace, Instant::now(), Counted::default())),
+            first: AtomicUsize::new(0),
+            nearest: AtomicU64::new(u64::MAX),
+            guess: bounds.guess.into(),
+            has_answered: AtomicBool::new(false),
+            answers: AtomicU64::new(0),
+            openings: Mutex::new(Openings::new(bounds.at_once)),
+            speed: AtomicUsize::new(0),
+            bounds,
+            file_threads: Mutex::default(),
+            open: AtomicUsize::new(0),
+            ready: AtomicUsize::new(0),
+            busy: AtomicUsize::new(0),
+            idle: AtomicUsize::new(0),
+            sent: AtomicUsize::new(0),
+            warm: AtomicUsize::new(0),
+            answered: AtomicU64::new(0),
+            warm_answered: AtomicU64::new(0),
+            refused: AtomicU64::new(0),
+            opening: Mean::default(),
+            round: Mean::default(),
+            answering: Mean::default(),
+            serving: Mean::default(),
+            shortest: AtomicU64::new(u64::MAX),
+            failed: AtomicU32::new(0),
+            opened: AtomicU64::new(0),
+            lost: AtomicU64::new(0),
+            most_open: AtomicUsize::new(0),
+        }
+    }
+
+    /// For the log.
+    pub fn totals(&self) -> serde_json::Value {
+        let micros = |mean: &Mean| mean.get().map(|time| time.as_micros() as u64);
+        serde_json::json!({
+            "answered": self.answered.load(Relaxed),
+            "refused": self.refused.load(Relaxed),
+            "connections": self.opened.load(Relaxed),
+            "most_open": self.most_open.load(Relaxed),
+            "lost": self.lost.load(Relaxed),
+            "allowed": self.allowed.load(Relaxed),
+            "open_us": micros(&self.opening),
+            "answer_us": micros(&self.answering),
+            "serves_us": micros(&self.serving),
+        })
+    }
+
+    /// See whether the service takes more, or wants less. Whichever lane comes first does it.
+    fn take_stock(&self) {
+        let Ok(mut pace) = self.pace.try_lock() else {
+            return;
+        };
+        let (pace, last, counted) = &mut *pace;
+        let took = last.elapsed();
+        if took < 2 * TICK {
+            return;
+        }
+        *last = Instant::now();
+        let computed = processor_time();
+        let share = computed.saturating_sub(counted.computed).as_secs_f64()
+            / (took.as_secs_f64() * self.bounds.processors as f64);
+        let now = Counted {
+            answered: self.answered.load(Relaxed),
+            warm_answered: self.warm_answered.load(Relaxed),
+            refused: self.refused.load(Relaxed),
+            computed,
+            // A moment tells little.
+            computes: counted.computes * 0.75 + share.min(1.0) * 0.25,
+        };
+        let usual = Duration::from_millis(100);
+        let serves = self.serving.get();
+        let round = self.round.get().unwrap_or(usual);
+        // With less than half of what the connections could carry on its way, something else than
+        // their number decides how fast it goes.
+        let busy = self.busy.load(Relaxed);
+        let depth = serves.map_or(1, |serves| depth(round, serves.as_secs_f64()));
+        let short = 2 * self.sent.load(Relaxed) < busy * depth;
+        let observed = Observed {
+            answered: now.answered - counted.answered,
+            refused: now.refused - counted.refused,
+            ready: self.ready.load(Relaxed) as u64,
+            warm: self.warm.load(Relaxed) as u64,
+            warm_answered: now.warm_answered - counted.warm_answered,
+            answer: round + serves.unwrap_or(usual / 4),
+            open: self.opening.get().unwrap_or(usual),
+            serves,
+            short,
+            computes: now.computes,
+        };
+        // A few tell.
+        if now.answered >= 16 && !self.has_answered.swap(true, SeqCst) {
+            self.begin(pace);
+        }
+        let (now_answered, now_refused) = (now.answered, now.refused);
+        *counted = now;
+        let speed = observed.answered as f64 / (took.as_secs_f64() * 1e3);
+        self.speed.store(speed as usize, Relaxed);
+        let allowed = pace.turn(took, observed);
+        self.follow(pace);
+        self.exchange
+            .wants(allowed.saturating_mul(DEEPEST).min(1 << 15));
+        crate::s3::diagnostics::lanes(|| {
+            let [open, ready, busy, sent] =
+                [&self.open, &self.ready, &self.busy, &self.sent].map(|count| count.load(Relaxed));
+            serde_json::json!({
+                "allowed": allowed,
+                "connections": {
+                    "open": open, "ready": ready, "busy": busy,
+                    "idle": self.idle.load(Relaxed), "warm": observed.warm,
+                },
+                "requests": { "sent": sent, "answered": now_answered, "refused": now_refused },
+                "left": self.exchange.left(),
+                "files": self.exchange.stock(),
+                "computes": observed.computes,
+                "state": pace.state(),
+                "answer_s": observed.answer.as_secs_f64(),
+                "serves_s": observed.serves.map(|time| time.as_secs_f64()),
+            })
+        });
+    }
+
+    fn follow(&self, pace: &Pace) {
+        self.allowed.store(pace.allowed(), Relaxed);
+        self.to_open.store(pace.open(), Relaxed);
+    }
+
+    /// Begin with `first` connections after all, if it was to be fewer.
+    pub fn begin_with(&self, first: usize) {
+        self.first.fetch_max(first, SeqCst);
+        if let Ok(mut pace) = self.pace.lock() {
+            self.begin(&mut pace.0);
+        }
+    }
+
+    /// Have `pace` begin with what is known by now. The first connections have got through long
+    /// before there could be too many.
+    fn begin(&self, pace: &mut Pace) {
+        let first = self.first.load(SeqCst);
+        let serves = match self.has_answered.load(SeqCst) {
+            true => Duration::from_micros(self.shortest.load(Relaxed)),
+            false => self.serves(),
+        };
+        let enough = match self.nearest.load(SeqCst) {
+            u64::MAX => USUAL,
+            away => {
+                let away = Duration::from_micros(away);
+                enough_at_first(away, serves, self.guess.load(SeqCst))
+            }
+        };
+        pace.begin_with(first.min(enough));
+        self.follow(pace);
+    }
+
+    /// About how long the service takes for a request, or nothing if that is not known.
+    fn serves(&self) -> Duration {
+        if self.has_answered.load(SeqCst) {
+            return self.serving.get().unwrap_or_default();
+        }
+        // What it took for something else can have been the way there, and that several times if it
+        // was for the first request on a connection.
+        let away = self.nearest.load(SeqCst);
+        let answers = self.answers.load(SeqCst);
+        Duration::from_micros(answers.saturating_sub(away.saturating_mul(4)))
+    }
+
+    /// There are jobs, so what is said of their number from now on is no guess. The service took so
+    /// long for something else.
+    pub fn knows_jobs(&self, answers: Option<Duration>) {
+        self.guess.store(false, SeqCst);
+        let micros = answers.map_or(0, |time| time.as_micros() as u64);
+        self.answers.store(micros, SeqCst);
+    }
+
+    /// A connection took this long to reach the service, by one round trip.
+    fn reached(&self, took: Duration) {
+        let took = took.as_micros() as u64;
+        if self.nearest.fetch_min(took, SeqCst) == u64::MAX {
+            self.begin_with(0);
+        }
+    }
+
+    /// Start as many threads for files as would find something to do.
+    fn add_file_threads(self: &Arc<Self>) {
+        for _ in 0..self
+            .exchange
+            .lacks_threads(few_file_threads(self.bounds.processors))
+        {
+            // Without another thread, this only takes longer.
+            if self.add_file_thread().is_err() {
+                break;
+            }
+        }
+    }
+
+    pub fn add_file_thread(self: &Arc<Self>) -> io::Result<()> {
+        let shared = self.clone();
+        let thread = std::thread::Builder::new().name("syq-s3-files".into());
+        let thread = thread.spawn(move || shared.exchange.deal_with_files())?;
+        self.file_threads.lock().unwrap().push(thread);
+        Ok(())
+    }
+
+    /// How many connections there should be now.
+    fn wanted(&self) -> usize {
+        let left = self.exchange.left() + self.exchange.work.expected();
+        if left == 0 || self.exchange.is_over() {
+            return 0;
+        }
+        let files = left + self.sent.load(Relaxed);
+        // With twice as many, each has half the work, and the last one begins twice as late. The
+        // two times are the same for this number, if all of them are still to be opened.
+        let serves = self.serves().as_secs_f64() * 1e3;
+        let even = (files as f64 * serves * self.openings_in_a_millisecond()).sqrt() as usize;
+        let worth = files
+            .min(APART)
+            .max(files.div_ceil(SHARE))
+            .max(even)
+            .min(files);
+        let wanted = self.to_open.load(Relaxed).min(worth);
+        // If many have nothing to do, others would not have either.
+        match self.idle.load(Relaxed) > self.ready.load(Relaxed) / 8 {
+            true => wanted.min(self.open.load(Relaxed)),
+            false => wanted,
+        }
+    }
+
+    fn openings_in_a_millisecond(&self) -> f64 {
+        // A service that answers many requests also takes as many connections. But a handshake
+        // takes a quarter of a millisecond here, and most of the processors have to be left for
+        // requests.
+        let speed = self.speed.load(Relaxed) as f64;
+        let takes = self.opening.get().map(|time| time.as_secs_f64() * 1e3);
+        let soon = takes.map_or(0.0, |takes| UNDER_WAY / takes);
+        let processors = self.bounds.processors as f64;
+        speed.max(soon).min(processors).max(OPENINGS)
+    }
+
+    /// How many of the connections that a lane could open now it should.
+    fn may_open(&self, wanted: usize) -> usize {
+        if wanted == 0 {
+            return 0;
+        }
+        let rate = self.openings_in_a_millisecond();
+        let openings = self.openings.lock();
+        openings.map_or(0, |mut openings| openings.begin(wanted, rate))
+    }
+
+    /// A connection that [`Self::may_open`] has allowed took so long to open, or has failed.
+    fn has_opened(&self, took: Option<Duration>) {
+        if let Ok(mut openings) = self.openings.lock() {
+            openings.end(took);
+        }
+    }
+
+    /// Whether another connection may carry requests. Then it counts as one that does.
+    fn let_work(&self) -> bool {
+        let allowed = self.allowed.load(Relaxed);
+        let another = |busy: usize| (busy < allowed).then_some(busy + 1);
+        self.busy.fetch_update(Relaxed, Relaxed, another).is_ok()
+    }
+
+    /// The system has no room for more connections than there are.
+    fn no_more(&self) {
+        let open = self.open.load(Relaxed);
+        if let Ok(mut pace) = self.pace.lock() {
+            pace.0.limit(open.saturating_sub(1));
+            self.follow(&pace.0);
+        }
+    }
+}
+
+/// What the connections of a lane share. They take turns, so nothing is ever borrowed twice.
+struct Lane<W: Work> {
+    shared: Arc<Shared<W>>,
+    number: usize,
+    /// Requests that this lane has taken, and answers that it has yet to hand on.
+    requests: RefCell<Requests<W::Job>>,
+    /// There were no others the last time, so its connections need not ask again.
+    dry: Cell<bool>,
+    answers: RefCell<Answers<W::Job>>,
+    told: Cell<bool>,
+    hand_on: tokio::sync::Notify,
+    buffer: RefCell<Vec<u8>>,
+    /// Connections that could take requests when there were none, and those that may not carry
+    /// any yet.
+    idle: RefCell<Vec<Rc<Watch>>>,
+    spare: RefCell<Vec<Rc<Watch>>>,
+    watched: RefCell<Vec<std::rc::Weak<Watch>>>,
+}
+
+/// What others may see of a connection.
+struct Watch {
+    socket: RawFd,
+    /// Since when something is on its way without a sign of the service.
+    since: Cell<Option<Instant>>,
+    /// What the other end had confirmed when somebody looked last, and when that had changed.
+    /// This is for the silence that began at the time before it.
+    confirmed: Cell<Option<(Instant, u64, Instant)>>,
+    expired: Cell<bool>,
+    waker: RefCell<Option<Waker>>,
+    /// It is in a list of those that wait for requests, and it has ended.
+    listed: Cell<bool>,
+    ended: Cell<bool>,
+}
+
+struct Sent<J> {
+    job: J,
+    at: Instant,
+    /// How often everything had left the connection before, and where this ends in what goes next
+    /// ([`Connection::has_left`]).
+    flush: usize,
+    place: usize,
+}
+
+/// A connection and what is on its way there.
+struct Link<W: Work> {
+    lane: Rc<Lane<W>>,
+    connection: Connection,
+    watch: Rc<Watch>,
+    sent: VecDeque<Sent<W::Job>>,
+    /// Requests that it got in all, and how often those have all left this machine.
+    total: usize,
+    flushes: usize,
+    /// It gets no more, and the service has said that it takes none.
+    closing: bool,
+    refuses: bool,
+    /// Nothing more can be sent, for this reason.
+    broken: Option<io::Error>,
+    /// It no longer counts as open, so that another can take its place.
+    retired: bool,
+    counts_as_ready: bool,
+    busy: bool,
+    waits: bool,
+    /// Since when it has carried requests, and whether that is long enough to be warm.
+    began: Option<Instant>,
+    warm: bool,
+    /// The round trip, and how long the service works on a request here.
+    round: Duration,
+    serves: Option<f64>,
+    last_answer: Instant,
+}
+
+impl<W: Work> Drop for Link<W> {
+    fn drop(&mut self) {
+        self.retire();
+        self.watch.ended.set(true);
+    }
+}
+
+impl<W: Work> Link<W> {
+    fn retire(&mut self) {
+        if !std::mem::replace(&mut self.retired, true) {
+            self.lane.shared.open.fetch_sub(1, Relaxed);
+        }
+        if std::mem::take(&mut self.counts_as_ready) {
+            self.lane.shared.ready.fetch_sub(1, Relaxed);
+        }
+        if std::mem::take(&mut self.busy) {
+            self.lane.shared.busy.fetch_sub(1, Relaxed);
+        }
+        if std::mem::take(&mut self.warm) {
+            self.lane.shared.warm.fetch_sub(1, Relaxed);
+        }
+    }
+
+    /// Go on until there is nothing to do but wait. Ready once the connection has ended.
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        loop {
+            let filled = {
+                let mut buffer = self.lane.buffer.borrow_mut();
+                self.connection.poll_fill(cx, &mut buffer)
+            };
+            let filled = match filled {
+                Poll::Ready(Ok(())) => true,
+                Poll::Ready(Err(error)) => {
+                    return Poll::Ready(Err(self.broken.take().unwrap_or(error)));
+                }
+                Poll::Pending => false,
+            };
+            if filled {
+                self.watch.since.set(None);
+            }
+            self.take_answers()?;
+            if self.connection.has_ended() {
+                let ended = || io::ErrorKind::UnexpectedEof.into();
+                return Poll::Ready(match self.sent.is_empty() {
+                    true => Ok(()),
+                    false => Err(self.broken.take().unwrap_or_else(ended)),
+                });
+            }
+            if self.watch.expired.get() {
+                return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+            }
+            self.become_ready();
+            self.send_more()?;
+            if self.broken.is_none() && !self.connection.is_sent() {
+                match self.connection.poll_flush(cx) {
+                    Poll::Ready(Ok(())) => self.flushes += 1,
+                    Poll::Ready(Err(error)) => {
+                        // What the service has said before that is worth hearing first. Then this
+                        // ends for whoever reads, too.
+                        self.broken.get_or_insert(error);
+                        self.closing = true;
+                        self.retire();
+                    }
+                    Poll::Pending => {}
+                }
+                // An answer can have come before the end of its request had left.
+                if !self.connection.unused().is_empty() {
+                    self.take_answers()?;
+                }
+            }
+            if self.closing && self.sent.is_empty() {
+                return Poll::Ready(Ok(()));
+            }
+            if !filled {
+                break;
+            }
+        }
+        if self.sent.is_empty() {
+            self.watch.since.set(None);
+        } else if self.watch.since.get().is_none() {
+            self.watch.since.set(Some(Instant::now()));
+        }
+        let mut waker = self.watch.waker.borrow_mut();
+        if !waker.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+            *waker = Some(cx.waker().clone());
+        }
+        drop(waker);
+        if std::mem::take(&mut self.waits) && !self.watch.listed.replace(true) {
+            if self.busy || self.retired {
+                self.lane.shared.idle.fetch_add(1, Relaxed);
+                self.lane.idle.borrow_mut().push(self.watch.clone());
+            } else {
+                self.lane.spare.borrow_mut().push(self.watch.clone());
+            }
+        }
+        Poll::Pending
+    }
+
+    fn become_ready(&mut self) {
+        if !self.counts_as_ready && !self.retired && self.connection.is_ready() {
+            self.counts_as_ready = true;
+            self.lane.shared.ready.fetch_add(1, Relaxed);
+            self.lane.shared.failed.store(0, Relaxed);
+        }
+    }
+
+    /// Match what the service has sent to the requests it is for, in their order.
+    fn take_answers(&mut self) -> io::Result<()> {
+        let first = self.sent.front().map(|sent| sent.at);
+        let (before, last) = (self.sent.len(), self.last_answer);
+        let result = self.take_each();
+        let answered = before - self.sent.len();
+        if let (Some(first), true, Ok(())) = (first, answered > 0, &result) {
+            self.measure(answered, first, last);
+        }
+        result
+    }
+
+    /// So many answers have come together, after others did at `last`. The `first` of their
+    /// requests was sent then.
+    fn measure(&mut self, answered: usize, first: Instant, last: Instant) {
+        let took = worked(answered, self.last_answer, first, last, self.round);
+        self.lane.shared.serving.add(took);
+        let micros = took.as_micros() as u64;
+        self.lane.shared.shortest.fetch_min(micros, Relaxed);
+        let took = took.as_secs_f64();
+        let serves = self.serves.map_or(took, |old| old * 0.8 + took * 0.2);
+        self.serves = Some(serves);
+    }
+
+    fn take_each(&mut self) -> io::Result<()> {
+        let malformed = |error| io::Error::new(io::ErrorKind::InvalidData, error);
+        let shared = self.lane.shared.clone();
+        loop {
+            let input = self.connection.unused();
+            if input.is_empty() {
+                return Ok(());
+            }
+            let Some(sent) = self.sent.front() else {
+                return Err(malformed(http1::Malformed("nobody has asked for it")));
+            };
+            let Some(head) = http1::head(input).map_err(malformed)? else {
+                return Ok(());
+            };
+            if head.status < 200 {
+                // The answer itself is still to come.
+                let length = head.length;
+                self.connection.uses(length);
+                continue;
+            }
+            let good = head.status < 300;
+            let has_left = sent.flush < self.flushes || self.connection.has_left(sent.place);
+            if good && !has_left {
+                // So this cannot be meant for all of the request. It counts only if the rest goes
+                // out after all.
+                return Ok(());
+            }
+            let most = match head.status {
+                200 => shared.bounds.largest.max(EXPLANATION),
+                _ => EXPLANATION,
+            };
+            let mut answers = self.lane.answers.borrow_mut();
+            let start = answers.bytes.len();
+            let used = match head.body {
+                Body::Length(length) => {
+                    if length > most as u64 {
+                        return Err(malformed(http1::Malformed("its contents are too long")));
+                    }
+                    let end = head.length + length as usize;
+                    let Some(answer) = input.get(..end) else {
+                        return Ok(());
+                    };
+                    answers.bytes.extend_from_slice(answer);
+                    end
+                }
+                Body::Chunked => {
+                    answers.bytes.extend_from_slice(&input[..head.length]);
+                    let rest = &input[head.length..];
+                    match http1::chunks(rest, most, &mut answers.bytes).map_err(malformed)? {
+                        Some(length) => head.length + length,
+                        None => {
+                            answers.bytes.truncate(start);
+                            return Ok(());
+                        }
+                    }
+                }
+            };
+            let now = Instant::now();
+            shared.answering.add(now - sent.at);
+            self.last_answer = now;
+            let end = answers.bytes.len();
+            let sent = self.sent.pop_front().expect("it is there");
+            shared.sent.fetch_sub(1, Relaxed);
+            answers.each.push(Answer {
+                job: sent.job,
+                result: Ok(Reply {
+                    status: head.status,
+                    head: start..start + head.length,
+                    body: start + head.length..end,
+                }),
+            });
+            let many = answers.each.len();
+            drop(answers);
+            self.lane.answered(many);
+            self.connection.uses(used);
+            match head.status {
+                429 | 503 => {
+                    shared.refused.fetch_add(1, Relaxed);
+                }
+                _ => {
+                    shared.answered.fetch_add(1, Relaxed);
+                }
+            }
+            if self.warm {
+                shared.warm_answered.fetch_add(1, Relaxed);
+            } else if !self.retired {
+                // Its first packets are on their way one round trip after the other, more each
+                // time.
+                let warms =
+                    (self.round + Duration::from_secs_f64(self.serves.unwrap_or(0.0))).mul_f64(1.5);
+                if self.began.is_some_and(|began| now - began >= warms) {
+                    self.warm = true;
+                    shared.warm.fetch_add(1, Relaxed);
+                }
+            }
+            if head.closes {
+                // It takes this many on a connection, or has had enough for another reason.
+                let served = self.total - self.sent.len();
+                if good && served > 1 && shared.closed_after.swap(served, Relaxed) == served {
+                    shared.most_requests.fetch_min(served, Relaxed);
+                }
+                self.closing = true;
+                self.refuses = true;
+                self.retire();
+                if !self.sent.is_empty() {
+                    return Err(io::ErrorKind::ConnectionAborted.into());
+                }
+                return Ok(());
+            }
+            if !good && !has_left {
+                // It did not want the rest of this request, but that is on its way.
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+        }
+    }
+
+    /// Send as many requests as the connection is worth, if there are any.
+    fn send_more(&mut self) -> io::Result<()> {
+        let shared = self.lane.shared.clone();
+        if self.closing || !self.connection.is_ready() || !self.connection.is_sent() {
+            return Ok(());
+        }
+        let most = shared.most_requests.load(Relaxed);
+        let over = match self.busy {
+            true => shared.busy.load(Relaxed) > shared.allowed.load(Relaxed),
+            false => shared.open.load(Relaxed) > shared.to_open.load(Relaxed),
+        };
+        if self.total >= most || shared.exchange.is_over() || over && !self.retired {
+            self.closing = true;
+            self.retire();
+            return Ok(());
+        }
+        // Another connection takes this long to get ready.
+        let opening = shared.opening.get().unwrap_or_default().as_secs_f64();
+        let meanwhile = self.serves.map_or(0.0, |serves| opening / serves.max(1e-4));
+        if !self.retired && most - self.total <= meanwhile as usize {
+            self.retire();
+        }
+        if shared.exchange.is_full() {
+            self.waits = true;
+            return Ok(());
+        }
+        if !self.busy && !self.retired {
+            self.busy = shared.exchange.left() > 0 && shared.let_work();
+            if !self.busy {
+                self.waits = true;
+                return Ok(());
+            }
+        }
+        // Few are shared fairly, as all of them take their time on a connection. That goes for
+        // those that are on their way, too, and for connections that are about to be there.
+        let unanswered = shared.exchange.left() + shared.sent.load(Relaxed);
+        let open = shared.open.load(Relaxed).max(shared.wanted());
+        let carry = open.min(shared.allowed.load(Relaxed));
+        let fair = unanswered.div_ceil(carry.max(1)).max(1);
+        // Others may have found out how long the service takes.
+        let depth = match self
+            .serves
+            .or(shared.serving.get().map(|time| time.as_secs_f64()))
+        {
+            Some(serves) => depth(self.round, serves),
+            None => FIRST_DEPTH,
+        };
+        let room = depth
+            .min(fair)
+            .saturating_sub(self.sent.len())
+            .min(most - self.total);
+        let mut wanted = room;
+        while wanted > 0 {
+            let mut requests = self.lane.requests.borrow_mut();
+            if requests.each.is_empty() && !self.lane.takes_more(&mut requests) {
+                self.waits = true;
+                break;
+            }
+            let Requests { bytes, each } = &mut *requests;
+            let count = wanted.min(each.len());
+            let parts: Vec<_> = each
+                .iter()
+                .take(count)
+                .flat_map(|request| [request.head.clone(), request.body.clone()])
+                .filter(|range| !range.is_empty())
+                .map(|range| IoSlice::new(&bytes[range]))
+                .collect();
+            let mut behind: usize = parts.iter().map(|part| part.len()).sum();
+            self.connection.send(&parts)?;
+            let at = Instant::now();
+            for request in each.drain(..count) {
+                behind -= request.head.len() + request.body.len();
+                self.sent.push_back(Sent {
+                    job: request.job,
+                    at,
+                    flush: self.flushes,
+                    place: self.connection.place_before(behind),
+                });
+            }
+            self.began.get_or_insert(at);
+            self.total += count;
+            shared.sent.fetch_add(count, Relaxed);
+            shared.exchange.sent(count);
+            wanted -= count;
+        }
+        Ok(())
+    }
+
+    /// Hand back what nobody has answered.
+    fn end(&mut self, error: Option<io::Error>) {
+        if self.sent.is_empty() {
+            return;
+        }
+        let error = Arc::new(error.unwrap_or_else(|| io::ErrorKind::ConnectionAborted.into()));
+        let shared = &self.lane.shared;
+        shared.sent.fetch_sub(self.sent.len(), Relaxed);
+        if !self.refuses {
+            shared.lost.fetch_add(1, Relaxed);
+        }
+        let mut answers = self.lane.answers.borrow_mut();
+        // The first one may have been about to succeed.
+        let input = self.connection.unused();
+        let head = http1::head(input).ok().flatten();
+        let mut cut = head
+            .filter(|head| head.status == 200 && !self.refuses)
+            .map(|head| {
+                let start = answers.bytes.len();
+                answers.bytes.extend_from_slice(input);
+                Lost::Cut(Reply {
+                    status: head.status,
+                    head: start..start + head.length,
+                    body: start + head.length..answers.bytes.len(),
+                })
+            });
+        // The service answers one after the other. So it was the turn of the first one, and the
+        // others have lost nothing but their place.
+        for (place, sent) in self.sent.drain(..).enumerate() {
+            let lost = cut
+                .take()
+                .unwrap_or_else(|| match self.refuses || place > 0 {
+                    true => Lost::Unread,
+                    false => Lost::Unknown(error.clone()),
+                });
+            answers.each.push(Answer {
+                job: sent.job,
+                result: Err(lost),
+            });
+        }
+        let many = answers.each.len();
+        drop(answers);
+        self.lane.answered(many);
+    }
+}
+
+impl<W: Work> Lane<W> {
+    /// There are so many answers to hand on now. What a batch takes besides its answers is the
+    /// same for one as for many, so they wait for others, if only until the next tick. When
+    /// there is nothing left to ask for, somebody waits for the last of them.
+    fn answered(&self, many: usize) {
+        if many >= self.shared.exchange.enough() {
+            self.hand_on();
+        } else if self.shared.exchange.left() == 0 && !self.told.replace(true) {
+            // Once the other connections that have something now had their turn.
+            self.hand_on.notify_one();
+        }
+    }
+
+    fn hand_on(&self) {
+        let mut answers = self.answers.borrow_mut();
+        if !answers.each.is_empty() {
+            let next = Answers {
+                bytes: self.shared.exchange.buffer(),
+                each: Vec::with_capacity(BATCH),
+            };
+            let answers = std::mem::replace(&mut *answers, next);
+            self.shared.exchange.give(answers);
+        }
+    }
+
+    /// Put other requests in the place of those that have all been sent. Returns whether there
+    /// are any.
+    fn takes_more(&self, requests: &mut Requests<W::Job>) -> bool {
+        if self.dry.get() {
+            return false;
+        }
+        match self.shared.exchange.take(self.number) {
+            Some(more) => {
+                let empty = std::mem::replace(requests, more);
+                self.shared.exchange.reuse(empty.bytes);
+                true
+            }
+            None => {
+                self.dry.set(true);
+                false
+            }
+        }
+    }
+
+    /// Have connections send what there is for them by now.
+    fn serve_idle(&self) {
+        self.dry.set(false);
+        if self.shared.exchange.is_full() {
+            return;
+        }
+        let mut requests = self.requests.borrow_mut();
+        if requests.each.is_empty() && !self.takes_more(&mut requests) {
+            return;
+        }
+        // Each finds at least one. If there are more batches, the next to find none takes one.
+        let more = match self.shared.exchange.has_batches() {
+            true => 4 * BATCH,
+            false => 0,
+        };
+        let most = requests.each.len() + more;
+        drop(requests);
+        self.wake_idle(most);
+    }
+
+    /// Have up to `most` connections look again that could take requests, and as many of the
+    /// spare ones as may carry some now.
+    fn wake_idle(&self, most: usize) {
+        let shared = &self.shared;
+        let more = shared
+            .allowed
+            .load(Relaxed)
+            .saturating_sub(shared.busy.load(Relaxed));
+        for (waiting, most) in [(&self.idle, most), (&self.spare, more.min(most))] {
+            let is_idle = std::ptr::eq(waiting, &self.idle);
+            let mut waiting = waiting.borrow_mut();
+            let left = waiting.len().saturating_sub(most);
+            if is_idle {
+                shared.idle.fetch_sub(waiting.len() - left, Relaxed);
+            }
+            for watch in waiting.drain(left..) {
+                watch.listed.set(false);
+                if let Some(waker) = watch.waker.borrow_mut().take() {
+                    waker.wake();
+                }
+            }
+        }
+    }
+
+    /// Whether any connection waits for requests that it may send.
+    fn has_idle(&self) -> bool {
+        let shared = &self.shared;
+        let forget = |waiting: &RefCell<Vec<Rc<Watch>>>| {
+            let mut waiting = waiting.borrow_mut();
+            let before = waiting.len();
+            waiting.retain(|watch| !watch.ended.get());
+            (waiting.len(), before - waiting.len())
+        };
+        let (idle, ended) = forget(&self.idle);
+        shared.idle.fetch_sub(ended, Relaxed);
+        let more_may = || shared.busy.load(Relaxed) < shared.allowed.load(Relaxed);
+        idle > 0 || forget(&self.spare).0 > 0 && more_may()
+    }
+
+    /// Open a connection and use it until it ends.
+    async fn connect(self: Rc<Self>) {
+        let shared = self.shared.clone();
+        let started = Instant::now();
+        let service = &shared.service;
+        let connecting = connect_directly(&shared.names, &service.host, service.port);
+        let tcp = match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
+            Ok(Ok(tcp)) => tcp,
+            Ok(Err(error)) => return self.failed(error),
+            Err(_) => return self.failed(io::ErrorKind::TimedOut.into()),
+        };
+        // Without TLS, requests go out a round trip after this began, and otherwise two or three.
+        let round = started.elapsed();
+        shared.reached(round);
+        use std::os::fd::AsRawFd as _;
+        let socket = tcp.as_raw_fd();
+        let connection = match Connection::new(tcp, shared.tls.clone()) {
+            Ok(connection) => connection,
+            Err(error) => return self.failed(error),
+        };
+        let watch = Rc::new(Watch {
+            socket,
+            since: Cell::new(None),
+            confirmed: Cell::new(None),
+            expired: Cell::new(false),
+            waker: RefCell::new(None),
+            listed: Cell::new(false),
+            ended: Cell::new(false),
+        });
+        self.watched.borrow_mut().push(Rc::downgrade(&watch));
+        let mut link = Link {
+            lane: self.clone(),
+            connection,
+            watch,
+            sent: VecDeque::new(),
+            total: 0,
+            flushes: 0,
+            closing: false,
+            refuses: false,
+            broken: None,
+            retired: false,
+            counts_as_ready: false,
+            busy: false,
+            waits: false,
+            began: None,
+            warm: false,
+            round,
+            serves: None,
+            last_answer: started,
+        };
+        let handshake = std::future::poll_fn(|cx| match link.poll(cx) {
+            Poll::Pending if link.connection.is_ready() => Poll::Ready(Ok(())),
+            result => result,
+        });
+        match tokio::time::timeout(CONNECT_TIMEOUT, handshake).await {
+            Ok(Ok(())) if link.connection.is_ready() && !link.connection.has_ended() => {}
+            Ok(Ok(())) => return self.failed_link(link, io::ErrorKind::UnexpectedEof.into()),
+            Ok(Err(error)) => return self.failed_link(link, error),
+            Err(_) => return self.failed_link(link, io::ErrorKind::TimedOut.into()),
+        }
+        if let Some(round) = crate::conn::round_trip(&socket) {
+            link.round = link.round.min(round);
+        }
+        shared.round.add(link.round);
+        shared.opening.add(started.elapsed());
+        shared.has_opened(Some(started.elapsed()));
+        shared.opened.fetch_add(1, Relaxed);
+        shared
+            .most_open
+            .fetch_max(shared.open.load(Relaxed), Relaxed);
+        let ended = std::future::poll_fn(|cx| link.poll(cx)).await;
+        link.end(ended.err());
+    }
+
+    fn failed_link(&self, mut link: Link<W>, error: io::Error) {
+        if link.connection.is_ready() {
+            // That came after the handshake, like any other loss.
+            self.shared.has_opened(None);
+            return link.end(Some(error));
+        }
+        // It counts as open until it is gone.
+        link.retired = true;
+        drop(link);
+        self.failed(error);
+    }
+
+    /// A connection could not be opened.
+    fn failed(&self, error: io::Error) {
+        let shared = &self.shared;
+        shared.has_opened(None);
+        shared.open.fetch_sub(1, Relaxed);
+        if is_shortage(&error) || matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
+        {
+            // Those that are there go on.
+            return shared.no_more();
+        }
+        let failed = shared.failed.fetch_add(1, Relaxed) + 1;
+        if failed > shared.bounds.patience && shared.ready.load(Relaxed) == 0 {
+            shared.exchange.unreachable(error);
+        }
+    }
+
+    /// Look for connections on which the service has been silent for too long.
+    fn look_after(&self) {
+        let mut watched = self.watched.borrow_mut();
+        watched.retain(|watch| {
+            let Some(watch) = watch.upgrade() else {
+                return false;
+            };
+            let silent = |since: &Instant| since.elapsed() >= LOOK;
+            let Some(since) = watch.since.get().filter(silent) else {
+                return true;
+            };
+            // A slow path can take long for what is on its way. As long as that arrives, the
+            // service has nothing to answer yet.
+            let confirmed = crate::conn::confirmed(&watch.socket).unwrap_or(0);
+            let last = match watch.confirmed.get() {
+                Some((of, before, last)) if of == since => match confirmed == before {
+                    true => last,
+                    false => Instant::now(),
+                },
+                _ => since,
+            };
+            watch.confirmed.set(Some((since, confirmed, last)));
+            if last.elapsed() >= HEADER_TIMEOUT {
+                watch.expired.set(true);
+                if let Some(waker) = watch.waker.borrow_mut().take() {
+                    waker.wake();
+                }
+            }
+            true
+        });
+    }
+}
+
+/// Run connections until everything is over, or `stop` says so.
+pub(super) async fn run<W: Work>(shared: Arc<Shared<W>>, number: usize, stop: &AtomicBool) {
+    let lane = Rc::new(Lane {
+        shared: shared.clone(),
+        number,
+        requests: RefCell::default(),
+        dry: Cell::new(false),
+        answers: RefCell::default(),
+        told: Cell::new(false),
+        hand_on: tokio::sync::Notify::new(),
+        buffer: RefCell::new(vec![0; BUFFER]),
+        idle: RefCell::default(),
+        spare: RefCell::default(),
+        watched: RefCell::default(),
+    });
+    let handing_on = lane.clone();
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn_local(async move {
+        loop {
+            handing_on.hand_on.notified().await;
+            handing_on.told.set(false);
+            handing_on.hand_on();
+        }
+    });
+    let mut ticks = tokio::time::interval(TICK);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let (mut looked, mut next_try) = (Instant::now(), Instant::now());
+    let mut kept = 0;
+    let exchange = &shared.exchange;
+    while !exchange.is_over() && !stop.load(Relaxed) {
+        lane.hand_on();
+        shared.take_stock();
+        if number == 0 {
+            shared.add_file_threads();
+        }
+        let wanted = shared.wanted();
+        let now = Instant::now();
+        // Where one could not be opened, others are only tried one at a time, and less and less
+        // often.
+        let failed = shared.failed.load(Relaxed);
+        let lacks = wanted.saturating_sub(shared.open.load(Relaxed)).min(64);
+        let mut may_open = 0;
+        if failed == 0 {
+            may_open = shared.may_open(lacks);
+        } else if now >= next_try {
+            next_try = now + (TICK * 10 * (1 << failed.min(6))).min(Duration::from_secs(5));
+            may_open = shared.may_open(lacks.min(1));
+        }
+        let another = |open: usize| (open < wanted).then_some(open + 1);
+        while may_open > 0 {
+            may_open -= 1;
+            match shared.open.fetch_update(Relaxed, Relaxed, another) {
+                Ok(_) => drop(tasks.spawn_local(lane.clone().connect())),
+                Err(_) => shared.has_opened(None),
+            }
+        }
+        // Requests that this lane has taken are for the next of its connections that has room.
+        // If none has any for long, others can have them.
+        let mine = lane.requests.borrow().each.len();
+        let has_idle = lane.has_idle();
+        if mine > 0 && mine == kept && !has_idle {
+            exchange.put_back(lane.requests.take());
+        }
+        kept = mine;
+        if has_idle && exchange.left() > 0 {
+            lane.serve_idle();
+        }
+        if now.duration_since(looked) >= LOOK {
+            looked = now;
+            lane.look_after();
+        }
+        while tasks.try_join_next().is_some() {}
+        tokio::select! {
+            _ = ticks.tick() => {}
+            () = exchange.told(number) => {}
+        }
+    }
+    lane.hand_on();
+}
+
+#[cfg(test)]
+mod tests;

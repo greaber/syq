@@ -43,7 +43,9 @@ use std::{collections::HashMap, sync::atomic::AtomicBool, time::Duration};
 #[cfg(test)]
 pub(super) use transport::http_client;
 use transport::http_client_for;
-pub(super) use transport::{callback_request, is_shortage, whole_object, Ahead, Cost, Waited};
+pub(super) use transport::{
+    callback_request, connect_directly, is_shortage, whole_object, Ahead, Cost, Waited,
+};
 
 // The SDK retries throttling only by known error codes in an XML body. HEAD
 // responses have no body, and some providers send HTTP 429 with other codes,
@@ -180,6 +182,45 @@ pub(super) fn upload_config() -> aws_sdk_s3::config::Builder {
             .disable_operation_attempt_timeout()
             .build(),
     )
+}
+
+/// An object that is uploaded whole.
+pub(super) struct Put<'a> {
+    pub bucket: &'a str,
+    pub key: &'a str,
+    pub body: aws_sdk_s3::primitives::ByteStream,
+    pub length: u64,
+    pub sha256: Option<String>,
+    pub md5: Option<String>,
+    pub metadata: &'a Metadata,
+    /// Only if nothing has this key yet.
+    pub must_be_new: bool,
+}
+impl Put<'_> {
+    /// Its request, which goes by `config`.
+    pub fn request(
+        self,
+        client: &Client,
+        config: aws_sdk_s3::config::Builder,
+    ) -> aws_sdk_s3::client::customize::CustomizableOperation<
+        aws_sdk_s3::operation::put_object::PutObjectOutput,
+        aws_sdk_s3::operation::put_object::PutObjectError,
+        aws_sdk_s3::operation::put_object::builders::PutObjectFluentBuilder,
+    > {
+        client
+            .put_object()
+            .bucket(self.bucket)
+            .key(self.key)
+            .body(self.body)
+            .content_length(self.length as i64)
+            .set_checksum_sha256(self.sha256)
+            .set_content_md5(self.md5)
+            .set_metadata(Some(self.metadata.encode()))
+            .set_if_none_match(self.must_be_new.then(|| "*".into()))
+            .customize()
+            .config_override(config)
+            .disable_payload_signing()
+    }
 }
 
 /// Longer header and response-body idle limit for server-side copy and
@@ -744,7 +785,8 @@ pub(super) async fn connect_authorized(
             .behavior_version(aws_config::BehaviorVersion::latest())
             .build()
     } else {
-        local_config(options).await?
+        options.signed_with = Default::default();
+        options.signed_with.listens(local_config(options).await?)
     };
     connect_with(
         options,
@@ -756,6 +798,57 @@ pub(super) async fn connect_authorized(
         false,
     )
     .await
+}
+
+/// The credentials that the SDK got last. It decides when it needs others, and asks for them
+/// through this.
+#[derive(Clone, Default)]
+pub(super) struct Remembered(
+    std::sync::Arc<std::sync::Mutex<Option<aws_credential_types::Credentials>>>,
+);
+impl std::fmt::Debug for Remembered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Remembered")
+    }
+}
+impl Remembered {
+    pub fn last(&self) -> Option<aws_credential_types::Credentials> {
+        self.0.lock().unwrap().clone()
+    }
+    /// Have the SDK ask its provider for credentials by way of this.
+    fn listens(&self, config: aws_types::SdkConfig) -> aws_types::SdkConfig {
+        let Some(inner) = config.credentials_provider() else {
+            return config;
+        };
+        let provider = Listening {
+            inner,
+            remembered: self.clone(),
+        };
+        let provider = aws_credential_types::provider::SharedCredentialsProvider::new(provider);
+        config.into_builder().credentials_provider(provider).build()
+    }
+}
+#[derive(Debug)]
+struct Listening {
+    inner: aws_credential_types::provider::SharedCredentialsProvider,
+    remembered: Remembered,
+}
+impl aws_credential_types::provider::ProvideCredentials for Listening {
+    fn provide_credentials<'a>(
+        &'a self,
+    ) -> aws_credential_types::provider::future::ProvideCredentials<'a>
+    where
+        Self: 'a,
+    {
+        aws_credential_types::provider::future::ProvideCredentials::new(async {
+            let credentials = self.inner.provide_credentials().await?;
+            *self.remembered.0.lock().unwrap() = Some(credentials.clone());
+            Ok(credentials)
+        })
+    }
+    fn fallback_on_interrupt(&self) -> Option<aws_credential_types::Credentials> {
+        self.inner.fallback_on_interrupt()
+    }
 }
 
 /// Connects with this machine's own configuration, and also
@@ -1140,20 +1233,20 @@ impl Metadata {
         values
     }
     pub fn decode(values: Option<&HashMap<String, String>>) -> Result<Option<Self>> {
-        let Some(values) = values else {
-            return Ok(None);
-        };
-        let Some(version) = values.get("syq-format") else {
+        match values {
+            Some(values) => Self::from_values(|name| values.get(name).map(String::as_str)),
+            None => Ok(None),
+        }
+    }
+    /// As [`Self::decode`], from wherever `value` finds what has a name.
+    fn from_values<'a>(value: impl Fn(&str) -> Option<&'a str>) -> Result<Option<Self>> {
+        let Some(version) = value("syq-format") else {
             return Ok(None);
         };
         if version != "1" && version != "2" {
             bail!("unsupported syq object metadata version {version}; use a syq version that supports this format");
         }
-        let get = |name| {
-            values
-                .get(name)
-                .with_context(|| format!("missing object metadata {name}"))
-        };
+        let get = |name| value(name).with_context(|| format!("missing object metadata {name}"));
         let kind = get("syq-kind")?.parse()?;
         let result = Self {
             kind,
@@ -1163,15 +1256,15 @@ impl Metadata {
             mtime: get("syq-mtime")?.parse()?,
             nsec: get("syq-mtime-nsec")?.parse()?,
             hash: if version == "1" {
-                values.get("syq-blake3").cloned()
+                value("syq-blake3").map(str::to_owned)
             } else {
-                Some(get("syq-hash")?.clone())
+                Some(get("syq-hash")?.to_owned())
             },
             hash_algorithm: if version == "1" {
                 crate::hashing::HashAlgorithm::Blake3
             } else {
                 serde_json::from_value(serde_json::Value::String(
-                    get("syq-hash-algorithm")?.clone(),
+                    get("syq-hash-algorithm")?.to_owned(),
                 ))?
             },
         };
@@ -1732,49 +1825,52 @@ pub(super) struct Listing {
     pub excluded: u64,
 }
 
-type TimedListingObject = (String, u64, Option<(i64, u32)>);
+/// With what a copy may want to know besides the key and the size: the time and the ETag.
+type DetailedObject = (String, u64, Option<(i64, u32)>, Option<String>);
 
-// Store timestamps with their keys when requested. Plain listings retain the
-// compact pair representation and pay no per-object cost for unused times.
+// Store times and ETags with their keys when requested. Plain listings retain the
+// compact pair representation and pay no per-object cost for what is not used.
 enum ListingObjects {
     Plain(Vec<(String, u64)>),
-    Timed(Vec<TimedListingObject>),
+    Detailed(Vec<DetailedObject>),
 }
 impl ListingObjects {
-    fn new(retain_times: bool) -> Self {
-        if retain_times {
-            Self::Timed(Vec::new())
+    fn new(retain_details: bool) -> Self {
+        if retain_details {
+            Self::Detailed(Vec::new())
         } else {
             Self::Plain(Vec::new())
         }
     }
-    fn push(&mut self, key: String, size: u64, time: Option<(i64, u32)>) {
+    fn push(&mut self, entry: super::listing::engine::Entry) {
         match self {
-            Self::Plain(objects) => objects.push((key, size)),
-            Self::Timed(objects) => objects.push((key, size, time)),
+            Self::Plain(objects) => objects.push((entry.key, entry.size)),
+            Self::Detailed(objects) => {
+                objects.push((entry.key, entry.size, entry.last_modified, entry.etag));
+            }
         }
     }
     fn is_empty(&self) -> bool {
         match self {
             Self::Plain(objects) => objects.is_empty(),
-            Self::Timed(objects) => objects.is_empty(),
+            Self::Detailed(objects) => objects.is_empty(),
         }
     }
     fn sort(&mut self) {
         match self {
             Self::Plain(objects) => objects.sort_unstable_by(|a, b| a.0.cmp(&b.0)),
-            Self::Timed(objects) => objects.sort_unstable_by(|a, b| a.0.cmp(&b.0)),
+            Self::Detailed(objects) => objects.sort_unstable_by(|a, b| a.0.cmp(&b.0)),
         }
     }
     /// Where these objects are, once sorted, and those with the keys `taken`.
     fn places(&self, taken: &[String], store: &impl Store, prefix: &str) -> Option<Expected> {
         let count = match self {
             Self::Plain(objects) => objects.len(),
-            Self::Timed(objects) => objects.len(),
+            Self::Detailed(objects) => objects.len(),
         };
         let key = |at: usize| match self {
             Self::Plain(objects) => objects[at].0.as_str(),
-            Self::Timed(objects) => objects[at].0.as_str(),
+            Self::Detailed(objects) => objects[at].0.as_str(),
         };
         if taken.is_empty() {
             return Expected::new(store, prefix, count, key);
@@ -1789,21 +1885,21 @@ impl Listing {
     pub fn into_objects(self) -> Vec<(String, u64)> {
         match self.objects {
             ListingObjects::Plain(objects) => objects,
-            ListingObjects::Timed(objects) => objects
+            ListingObjects::Detailed(objects) => objects
                 .into_iter()
-                .map(|(key, size, _)| (key, size))
+                .map(|(key, size, ..)| (key, size))
                 .collect(),
         }
     }
-    pub fn into_entries(self) -> impl Iterator<Item = TimedListingObject> {
-        let (plain, timed) = match self.objects {
+    pub fn into_entries(self) -> impl Iterator<Item = DetailedObject> {
+        let (plain, detailed) = match self.objects {
             ListingObjects::Plain(objects) => (objects, Vec::new()),
-            ListingObjects::Timed(objects) => (Vec::new(), objects),
+            ListingObjects::Detailed(objects) => (Vec::new(), objects),
         };
         plain
             .into_iter()
-            .map(|(key, size)| (key, size, None))
-            .chain(timed)
+            .map(|(key, size)| (key, size, None, None))
+            .chain(detailed)
     }
 }
 
@@ -1862,7 +1958,8 @@ pub(super) async fn list_sharing(
 pub(super) struct ListOptions<'a> {
     pub overlap_pages: bool,
     pub matcher: Option<&'a ignore::gitignore::Gitignore>,
-    pub retain_times: bool,
+    /// Keep the times and ETags of objects.
+    pub retain_details: bool,
     pub slots: Option<&'a tokio::sync::Semaphore>,
     /// The request limit its pages count against, if any.
     pub requests: Option<&'a std::sync::Arc<super::tuning::Budget>>,
@@ -1978,7 +2075,7 @@ pub(super) async fn list_limited(
     let ListOptions {
         overlap_pages,
         matcher,
-        retain_times,
+        retain_details,
         slots,
         requests,
         first,
@@ -2220,7 +2317,7 @@ pub(super) async fn list_limited(
             subtree: &subtree,
             probes: AtomicUsize::new(if fallback { 0 } else { LOOKAHEAD_PROBES }),
         });
-        let mut objects = ListingObjects::new(retain_times);
+        let mut objects = ListingObjects::new(retain_details);
         if plan.is_some() || ahead {
             let mut emit = |entry: engine::Entry| {
                 // This takes several pages.
@@ -2229,7 +2326,7 @@ pub(super) async fn list_limited(
                     seen.listed(&entry);
                 }
                 if let Some(entry) = given.offer(entry, prefix, store.offers())? {
-                    objects.push(entry.key, entry.size, entry.last_modified);
+                    objects.push(entry);
                 }
                 store.began.store(given.any, Relaxed);
                 Ok(())
@@ -2284,7 +2381,7 @@ pub(super) async fn list_limited(
                     }
                 }
             }
-            objects = ListingObjects::new(retain_times);
+            objects = ListingObjects::new(retain_details);
         }
         let mut excluded = 0;
         let mut subtrees = HashSet::new();
@@ -2315,7 +2412,7 @@ pub(super) async fn list_limited(
                             seen.listed(&entry);
                         }
                         if let Some(entry) = given.offer(entry, prefix, store.offers())? {
-                            objects.push(entry.key, entry.size, entry.last_modified);
+                            objects.push(entry);
                         }
                         store.began.store(given.any, Relaxed);
                     }
@@ -2371,6 +2468,8 @@ pub(super) async fn list_limited(
     }
 }
 
+const OTHER_SIZE: &str = "S3 object size changed after listing or GET returned an unexpected range";
+
 // GET metadata is authoritative for the body returned by that same request.
 pub(super) fn from_get(
     key: &str,
@@ -2384,7 +2483,7 @@ pub(super) fn from_get(
     if output.content_length() != Some(size.min(part_size) as i64)
         || output.content_range() != range.as_deref()
     {
-        bail!("S3 object size changed after listing or GET returned an unexpected range");
+        bail!(OTHER_SIZE);
     }
     let object = Object {
         key: key.into(),
@@ -2394,6 +2493,55 @@ pub(super) fn from_get(
         metadata: Metadata::decode(output.metadata())?,
         checksums: Default::default(),
         mtime: output.last_modified().map_or(0, |t| t.secs()),
+    };
+    check_marker_kind(key, size, object.metadata.as_ref())?;
+    Ok(object)
+}
+
+/// As [`from_get`], from the headers of a whole object that syq asked for without the SDK.
+pub(super) fn from_headers<'a>(
+    key: &str,
+    size: u64,
+    headers: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+) -> Result<Object> {
+    const META: &[u8] = b"x-amz-meta-";
+    let (mut etag, mut version, mut modified, mut length) = (None, None, None, None);
+    let mut metadata = Vec::with_capacity(10);
+    for (name, value) in headers {
+        let is = |other: &str| name.eq_ignore_ascii_case(other.as_bytes());
+        let text = || std::str::from_utf8(value);
+        match name.len() {
+            4 if is("etag") => etag = Some(text()?),
+            13 if is("last-modified") => modified = Some(text()?),
+            13 if is("content-range") => {
+                length = None;
+                break;
+            }
+            14 if is("content-length") => length = text()?.parse().ok(),
+            16 if is("x-amz-version-id") => version = Some(text()?),
+            long if long > META.len() && name[..META.len()].eq_ignore_ascii_case(META) => {
+                metadata.push((&name[META.len()..], text()?));
+            }
+            _ => {}
+        }
+    }
+    anyhow::ensure!(length == Some(size), OTHER_SIZE);
+    let modified = modified.and_then(|time| {
+        let format = aws_smithy_types::date_time::Format::HttpDate;
+        aws_smithy_types::DateTime::from_str(time, format).ok()
+    });
+    let stored = |wanted: &str| {
+        let is = |(name, _): &&(&[u8], _)| name.eq_ignore_ascii_case(wanted.as_bytes());
+        metadata.iter().find(is).map(|(_, value)| *value)
+    };
+    let object = Object {
+        key: key.into(),
+        size,
+        etag: etag.context("S3 GET omitted ETag")?.into(),
+        version: version.map(str::to_owned),
+        metadata: Metadata::from_values(stored)?,
+        checksums: Default::default(),
+        mtime: modified.map_or(0, |time| time.secs()),
     };
     check_marker_kind(key, size, object.metadata.as_ref())?;
     Ok(object)
