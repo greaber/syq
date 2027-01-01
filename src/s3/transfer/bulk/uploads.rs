@@ -165,8 +165,7 @@ impl Work for Uploads {
                             self.try_again(answer.job, Ending::OtherContents, false, None);
                             continue;
                         }
-                        // If its ETag is not what it is for others, nobody knows.
-                        Receipt::OtherEtag => {
+                        Receipt::Unclear => {
                             self.jobs.does_not_suit(job);
                             continue;
                         }

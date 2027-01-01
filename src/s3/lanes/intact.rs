@@ -104,9 +104,9 @@ pub(in crate::s3) enum Receipt {
     Fits,
     /// Its checksum is that of something else.
     OtherContents,
-    /// Its ETag is not the hash of what was sent, though that of others was. So this is about
-    /// something else, or the service has another kind of ETag for this one.
-    OtherEtag,
+    /// It does not show that, though the answers to others did, by their checksum or their ETag. So
+    /// this is about something else, or the service does not treat all objects the same.
+    Unclear,
 }
 
 /// Whether the answers to uploads are about what was sent.
@@ -115,33 +115,35 @@ pub(in crate::s3) enum Receipt {
 /// show that a service does not keep to that. But most of them send a checksum of what they have
 /// stored, or an ETag that is one. This also shows that nothing has happened to it on its way.
 pub(in crate::s3) struct Receipts {
-    /// Whether ETags are the MD5s of contents, once that is known: [`NO`] or [`YES`].
-    etags: AtomicU8,
+    /// What the answer to each upload shows by: its checksum, its ETag or nothing. Zero until that
+    /// is known.
+    by: AtomicU8,
     /// So many answers left that open.
     without: AtomicU32,
 }
-const NO: u8 = 1;
-const YES: u8 = 2;
+const NOTHING: u8 = 1;
+const ETAG: u8 = 2;
+const SUM: u8 = 3;
 const CRC64NVME: usize = 0;
 const CRC32C: usize = 1;
 /// After so many answers, it is not expected to show any more.
 const SOME: u32 = 64;
 
 impl Receipts {
-    /// Go by `etags`, too, if there is no checksum. Where a service has other ones for some
-    /// objects, these are stored again. So they must be allowed to be.
-    pub fn new(etags: bool) -> Self {
+    /// What is unclear is stored again. Unless it may be, only the checksum of something else
+    /// counts.
+    pub fn new(may_repeat: bool) -> Self {
         Self {
-            etags: if etags { 0 } else { NO }.into(),
+            by: if may_repeat { 0 } else { NOTHING }.into(),
             without: AtomicU32::new(0),
         }
     }
 
     /// The checksums of each of these `contents`.
     pub fn sums(&self, contents: &[&[u8]]) -> Vec<Sums> {
-        let mut md5 = match self.etags.load(Relaxed) {
-            NO => Vec::new(),
-            _ => hashes(contents),
+        let mut md5 = match self.by.load(Relaxed) {
+            0 | ETAG => hashes(contents),
+            _ => Vec::new(),
         }
         .into_iter();
         let sums = contents.iter().map(|contents| {
@@ -158,30 +160,38 @@ impl Receipts {
 
     /// Compare an answer with the upload that it seems to be for.
     pub fn look_at(&self, head: &[u8], sums: &Sums) -> Receipt {
-        let told = told(head);
+        let (told, by) = (told(head), self.by.load(Relaxed));
         let ours = told.as_ref().and_then(|(rank, _)| sums.of(*rank));
         if let (Some((rank, theirs)), Some(ours)) = (&told, ours) {
             if ours != theirs {
                 confirmed_other_contents(CHECKSUMS[*rank].0);
                 return Receipt::OtherContents;
             }
-            if self.etags.load(Relaxed) != NO {
-                self.etags.store(NO, Relaxed);
+            if by == 0 {
+                self.by.store(SUM, Relaxed);
             }
             return Receipt::Fits;
         }
-        let etag = headers(head).find(|(name, _)| name.eq_ignore_ascii_case(b"etag"));
-        let etag = etag.and_then(|(_, value)| hash(value));
-        let same = etag.zip(sums.md5).map(|(theirs, ours)| theirs == ours);
-        match (self.etags.load(Relaxed), same) {
-            (YES, Some(false)) => {
-                confirmed_other_contents("etag");
-                return Receipt::OtherEtag;
-            }
-            (0, Some(true)) => self.etags.store(YES, Relaxed),
+        let etag = || {
+            let (_, value) = headers(head).find(|(name, _)| name.eq_ignore_ascii_case(b"etag"))?;
+            hash(value)
+        };
+        let same = || Some(etag()? == sums.md5?);
+        match by {
+            NOTHING => {}
+            SUM => return Receipt::Unclear,
+            ETAG => match same() {
+                Some(true) => {}
+                Some(false) => {
+                    confirmed_other_contents("etag");
+                    return Receipt::Unclear;
+                }
+                None => return Receipt::Unclear,
+            },
+            _ if same() == Some(true) => self.by.store(ETAG, Relaxed),
             // If the service encrypts, its ETags can be hashes of something else. Then all are.
-            (0, _) if self.without.fetch_add(1, Relaxed) + 1 == SOME => {
-                self.etags.store(NO, Relaxed);
+            _ if self.without.fetch_add(1, Relaxed) + 1 == SOME => {
+                self.by.store(NOTHING, Relaxed);
             }
             _ => {}
         }
@@ -267,10 +277,8 @@ mod tests {
             (Receipt::OtherContents, &|text| {
                 format!("x-goog-hash: crc32c={}", base64(CRC32C, text))
             }),
-            (Receipt::OtherEtag, &|text| {
-                format!("ETag: \"{}\"", hex(text))
-            }),
-            (Receipt::OtherEtag, &|text| {
+            (Receipt::Unclear, &|text| format!("ETag: \"{}\"", hex(text))),
+            (Receipt::Unclear, &|text| {
                 format!("etag: {}", hex(text).to_uppercase())
             }),
         ];
@@ -285,15 +293,15 @@ mod tests {
             for (file, sums) in files.iter().zip(&sums[1..]) {
                 assert_eq!(look(file, sums), other);
             }
-            // One that says nothing is all right, and changes nothing.
+            // One that says nothing of it could be about anything, and changes nothing.
             for sums in &sums {
-                assert_eq!(
-                    receipts.look_at(&answer("Server: some"), sums),
-                    Receipt::Fits
-                );
+                for header in ["Server: some", "ETag: \"a-1\"", "x-amz-checksum-sha1: AAAA"] {
+                    let found = receipts.look_at(&answer(header), sums);
+                    assert_eq!(found, Receipt::Unclear, "{header}");
+                }
             }
             let sums = receipts.sums(&files[..1])[0];
-            assert_eq!(sums.md5.is_some(), other == Receipt::OtherEtag);
+            assert_eq!(sums.md5.is_some(), other == Receipt::Unclear);
             assert_eq!(look(files[1], &sums), other);
             // A service can have several kinds of machines.
             let wrong = answer(&crc32c(files[1]));
@@ -306,10 +314,12 @@ mod tests {
             let sums = receipts.sums(&files[..1])[0];
             let found = receipts.look_at(&answer(&says(files[1])), &sums);
             let expected = match other {
-                Receipt::OtherEtag => Receipt::Fits,
+                Receipt::Unclear => Receipt::Fits,
                 other => other,
             };
             assert_eq!((sums.md5, found), (None, expected));
+            let found = receipts.look_at(&answer("Server: some"), &sums);
+            assert_eq!(found, Receipt::Fits);
         }
     }
 
