@@ -571,3 +571,26 @@ async fn a_part_that_cannot_go_once_more_may_belong_to_a_complete_object() {
     assert!(error.contains("destination may have completed"), "{error}");
     assert!(error.contains("AccessDenied"), "{error}");
 }
+
+/// A stream may send nothing else that shows how far away the service is.
+#[tokio::test(start_paused = true)]
+async fn opening_a_connection_shows_when_a_part_is_late() {
+    let late = |part, attempt| match (part, attempt) {
+        (LATE, 1) => Try::Answer(1),
+        _ => Try::Answer(0),
+    };
+    for (round, tries) in [(None, 1), (Some(Duration::from_millis(10)), 2)] {
+        let (store, mut session) = upload(late, 1);
+        let control = tuning::ControlSamples::default();
+        if let Some(round) = round {
+            control.ahead.set_round(round);
+        }
+        let window = Window::new(&session.options, 1, 1, None, None);
+        window.follow(Arc::new(control));
+        session.window = Arc::new(window);
+        finishes(copy(&session, "object", input(&data()), true, None))
+            .await
+            .unwrap();
+        assert_eq!(store.seen.tries(LATE), tries, "{round:?}");
+    }
+}

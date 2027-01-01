@@ -261,17 +261,12 @@ impl Window {
     /// then, the others go on beside those, and their parts need the memory.
     pub(super) fn follow(&self, control: Arc<ControlSamples>) {
         let unsent = self.unsent.clone();
-        self.requests.follow(control.clone(), move || {
-            if unsent.streams.load(Acquire) > 0 {
+        self.requests.follow(control, move || {
+            match unsent.streams.load(Acquire) {
+                0 => (unsent.bytes.load(Relaxed), 0),
                 // Nobody knows how much is still to come.
-                return (u64::MAX, u64::MAX);
+                _ => (u64::MAX, u64::MAX),
             }
-            // For files, a small request shows about how long a round trip takes. A stream may
-            // have none, but opening its first connection has shown that as well.
-            if let Some(round) = control.ahead.round() {
-                control.observe(round);
-            }
-            (unsent.bytes.load(Relaxed), 0)
         });
     }
     /// One stream was read to its end.

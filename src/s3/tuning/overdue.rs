@@ -127,6 +127,8 @@ pub(super) struct Overdue {
 struct Pace {
     now: f64,
     round: f64,
+    /// A round trip to open a connection, which can be known before `round` is.
+    connect: f64,
     /// The time over which a request's speed counts.
     span: f64,
     /// What all requests together have moved, and what is left.
@@ -330,7 +332,7 @@ impl Moving {
         let moved = self.progress();
         let taken = moved.taken.filter(|_| self.part && !moved.second_try)?;
         let waited = now.saturating_duration_since(taken).as_secs_f64();
-        let next = (CONNECT + RAMP) * pace.round + self.size as f64 / path + usual;
+        let next = (CONNECT + RAMP) * pace.connect + self.size as f64 / path + usual;
         (waited > next.max(WAITS * usual).max(LEAST)).then_some(waited)
     }
 }
@@ -408,7 +410,13 @@ impl Overdue {
     /// Have requests go again that hold the copy up, which has `left` bytes to
     /// move, all those of the requests in flight included. `slots` are those in
     /// use and all.
-    fn look(&mut self, at: Instant, round: f64, left: u64, (active, limit): (usize, usize)) {
+    fn look(
+        &mut self,
+        at: Instant,
+        (round, connect): (f64, f64),
+        left: u64,
+        (active, limit): (usize, usize),
+    ) {
         let began = *self.began.get_or_insert(at);
         let now = at.saturating_duration_since(began).as_secs_f64();
         // Short parts are only followed for their answers. They do not fill the path.
@@ -465,6 +473,7 @@ impl Overdue {
         let pace = Pace {
             now,
             round,
+            connect,
             span,
             total,
             left,
@@ -566,6 +575,13 @@ impl Job {
     pub fn round(&self) -> Duration {
         self.control.round_trip().unwrap_or(UNKNOWN_ROUND)
     }
+    /// The same for a new connection. An upload of a stream may send nothing that shows how long
+    /// a round trip takes, except that it opens the first one.
+    fn round_to_connect(&self) -> Duration {
+        let shown = self.control.round_trip();
+        let shown = shown.or_else(|| self.control.ahead.round());
+        shown.unwrap_or(UNKNOWN_ROUND)
+    }
     /// A round trip, as opening the first connection has shown, or about one if none was opened.
     /// The other estimate can be twice as long.
     pub fn exact_round(&self) -> Duration {
@@ -643,8 +659,8 @@ impl Budget {
         // While the service refuses requests, how many it takes sets the pace.
         if state.pressure.is_none() {
             let (left, slots) = ((job.left)().0, (state.active, state.limit));
-            let round = round.as_secs_f64();
-            state.overdue.look(now, round, left, slots);
+            let rounds = (round.as_secs_f64(), job.round_to_connect().as_secs_f64());
+            state.overdue.look(now, rounds, left, slots);
         }
         Some(round.clamp(OFTEN, SELDOM))
     }
