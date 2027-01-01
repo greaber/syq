@@ -2852,6 +2852,7 @@ fn run_remote(
                                 provider_rate: rates.0,
                                 headers,
                                 write_headers,
+                                relayed: true,
                             },
                         );
                         if matches!(ended, Ok(None)) && !quiet {

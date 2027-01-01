@@ -82,7 +82,7 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
-/// Hash `file` from its current position in `capacity`-byte reads, calling
+/// Hash `file` from its current position in 1 MiB reads, calling
 /// `check` with the bytes read so far before each read and before hashing
 /// what the read returned. Returns the size hashed.
 ///
@@ -92,19 +92,27 @@ thread_local! {
 pub(crate) fn sequential_file_hash(
     file: &std::fs::File,
     hasher: &mut Hasher,
-    capacity: usize,
+    scratch: &mut Option<Vec<u8>>,
     check: &mut impl FnMut(&std::fs::File, u64) -> anyhow::Result<()>,
 ) -> anyhow::Result<u64> {
     use std::io::Read;
     let mut input = file;
-    let mut buffer = vec![0u8; capacity];
+    // A preview can hash thousands of small files on one connection.
+    // Reuse its range buffer instead of clearing a MiB for each file.
+    const CHUNK: usize = 1 << 20;
+    let mut buffer = scratch.take().unwrap_or_else(|| vec![0; CHUNK]);
+    if buffer.len() < CHUNK {
+        buffer.reserve_exact(CHUNK - buffer.len());
+        buffer.resize(CHUNK, 0);
+    }
     let mut size = 0u64;
     #[cfg(target_os = "linux")]
     let mut large = None;
     loop {
         check(file, size)?;
-        let n = input.read(&mut buffer)?;
+        let n = input.read(&mut buffer[..CHUNK])?;
         if n == 0 {
+            *scratch = Some(buffer);
             return Ok(size);
         }
         size += n as u64;
@@ -128,6 +136,7 @@ pub(crate) fn sequential_file_hash(
                     #[cfg(test)]
                     let waited = waited || OVERLAP_CACHED_READS.get();
                     if waited {
+                        buffer.truncate(CHUNK);
                         return overlapped_file_hash(file, hasher, size, buffer, check);
                     }
                 }
@@ -212,7 +221,7 @@ mod tests {
         OVERLAP_CACHED_READS.set(true);
         let file = File::open(path).unwrap();
         let mut hasher = algorithm.hasher();
-        let size = sequential_file_hash(&file, &mut hasher, 1 << 20, &mut |mut file, size| {
+        let size = sequential_file_hash(&file, &mut hasher, &mut None, &mut |mut file, size| {
             assert_eq!(file.stream_position().unwrap(), size);
             check(size)
         })?;

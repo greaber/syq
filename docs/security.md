@@ -789,7 +789,12 @@ signs nothing else:
 - **The operations.** A download can only read. An upload can also write. It
   can delete only with `--prune` or `--prune-before`, and then no more objects
   than `--max-delete` allows: the signing machine counts the deletions it
-  signs and refuses the rest. With `--dry-run` it can only read.
+  signs and refuses the rest. With `--dry-run` it can only read. On Google Cloud
+  Storage, an upload can also delete objects with the
+  [temporary names](object-storage.md#new-objects-on-google-cloud-storage) that
+  syq gives to large files under these paths, which don't count for
+  `--max-delete`. One that protects existing objects can create and read them
+  too.
 
 Because the signing machine does not see the server's files, `--where`,
 `--ignore`, and `--copy-if` do not narrow what is signed: a compromised server
@@ -819,8 +824,9 @@ started from another machine uses the same signed URLs and limits:
 
 Values given with `--s3-header` and `--s3-write-header` are sent to the server,
 so syq refuses customer-provided encryption key headers
-(`x-amz-server-side-encryption-customer-*`) on copies between a server and a
-bucket; run syq on the server to copy with such a key.
+(`x-amz-server-side-encryption-customer-*` and Google's `x-goog-encryption-key*`)
+on copies between a server and a bucket; run syq on the server to copy with such
+a key.
 
 Signed URLs last up to seven days, or until the signing credentials expire if
 that is sooner. Anyone who obtains the URLs, including a compromised server,

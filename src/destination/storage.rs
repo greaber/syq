@@ -80,6 +80,8 @@ pub(crate) struct Opening {
     /// command line, which other accounts there can read.
     pub headers: Vec<(String, String)>,
     pub write_headers: Vec<(String, String)>,
+    /// Whether a receiving machine signs, and this one only passes the requests on.
+    pub relayed: bool,
 }
 
 /// Serves a signing session to the server this machine started a copy on.
@@ -100,6 +102,7 @@ pub(crate) fn serve_started_copy(
             provider_rate,
             headers,
             write_headers,
+            relayed: false,
         },
     )?;
     serve_signing(stream, signer, || false)
@@ -123,6 +126,7 @@ pub(crate) fn serve_relay(
             provider_rate: rates.0,
             headers,
             write_headers,
+            relayed: false,
         },
     )?;
     write_message(
@@ -132,6 +136,7 @@ pub(crate) fn serve_relay(
             provider_rate: rates.1,
             headers: source_headers,
             write_headers: Vec::new(),
+            relayed: false,
         },
     )?;
     // Both ends must agree that this is a mapping. The server needs a
@@ -720,6 +725,7 @@ mod pipeline_tests {
                     provider_rate: 0,
                     headers: vec![("x-amz-storage-class".into(), "STANDARD_IA".into())],
                     write_headers: vec![],
+                    relayed: false,
                 },
             )
         });
@@ -856,6 +862,7 @@ mod pipeline_tests {
                     provider_rate: 0,
                     headers: vec![],
                     write_headers: vec![],
+                    relayed: false,
                 },
             )
         });

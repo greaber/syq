@@ -6,7 +6,8 @@
 //! not rely on a listed absence, one request still shows an empty
 //! destination; otherwise the destination is listed for the jobs' keys, by a
 //! listing that follows them where the store documents byte order
-//! ([`Follower`]) and by a short complete listing elsewhere. A copy with
+//! ([`Follower`]) and by a short complete listing elsewhere. Nothing is asked
+//! about a target that must be new. A copy with
 //! `--only-existing` or `--if-exists=keep` goes on without a listing that is
 //! refused. Here the jobs arrive one at a time, so the first of them wait
 //! until there are enough to tell which of these applies.
@@ -66,7 +67,10 @@ impl Lookup {
         let args = &engine.args;
         let options = &engine.options;
         let optional = args.existing || args.ignore_existing;
-        let mode = if optional && !engine.goes_by_existence() {
+        let mode = if engine.target_is_new() {
+            // Nothing is there.
+            Mode::Unlisted
+        } else if optional && !engine.goes_by_existence() {
             // A listing would settle none of these.
             if engine.trusts_empty() {
                 Mode::Probe

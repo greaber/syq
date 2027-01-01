@@ -215,8 +215,9 @@ impl ControlLatency {
         }
     }
 }
+/// When a request was sent, and whether it is sure to open a connection.
 #[derive(Debug)]
-struct ControlStart(tokio::time::Instant);
+struct ControlStart(tokio::time::Instant, bool);
 impl aws_smithy_types::config_bag::Storable for ControlStart {
     type Storer = aws_smithy_types::config_bag::StoreReplace<Self>;
 }
@@ -362,8 +363,12 @@ impl Intercept for ControlLatency {
         if request.method() == "HEAD"
             || (request.method() == "GET" && request.uri().contains("list-type="))
         {
+            let answered = self
+                .seen_response
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let connects = !answered && TOGETHER.try_with(|()| ()).is_ok();
             cfg.interceptor_state()
-                .store_put(ControlStart(tokio::time::Instant::now()));
+                .store_put(ControlStart(tokio::time::Instant::now(), connects));
         }
         Ok(())
     }
@@ -384,7 +389,7 @@ impl Intercept for ControlLatency {
                 self.samples.observe_google();
             }
         }
-        if let Some(ControlStart(start)) = cfg.load::<ControlStart>() {
+        if let Some(&ControlStart(start, connects)) = cfg.load::<ControlStart>() {
             let held = response.extension::<transport::Held>().is_some();
             if !held && ((200..300).contains(&status) || status == 404) {
                 let signing = response
@@ -393,10 +398,10 @@ impl Intercept for ControlLatency {
                 let elapsed = start.elapsed().saturating_sub(signing);
                 // The first response may include connection setup; see
                 // `ControlSamples`.
-                if self
+                let first = !self
                     .seen_response
-                    .swap(true, std::sync::atomic::Ordering::Relaxed)
-                {
+                    .swap(true, std::sync::atomic::Ordering::Relaxed);
+                if !first && !connects {
                     self.samples.observe(elapsed);
                 } else {
                     self.samples.observe_first(elapsed);
@@ -720,7 +725,6 @@ pub(super) async fn connect_authorized(
     authorization: Option<std::sync::Arc<super::authorization::Authorization>>,
     outage: Option<std::sync::Arc<super::outage::Outage>>,
 ) -> Result<Connection> {
-    options.signed_elsewhere = authorization.is_some();
     let shared = if let Some(authorization) = &authorization {
         options.endpoint = Some(authorization.configuration.endpoint.clone());
         options.region = Some(authorization.configuration.region.clone());
@@ -953,6 +957,8 @@ async fn connect_with(
         ),
     };
     let transport = super::cancel::client(transport, uploads);
+    // Otherwise the link that it gets has the form that Google needs.
+    let signs = authorization.is_none();
     let transport = match authorization {
         Some(authorization) => super::authorization::http_client(transport, authorization),
         None => transport,
@@ -986,7 +992,7 @@ async fn connect_with(
     if let Some(endpoint) = endpoint {
         config = config.endpoint_url(endpoint).force_path_style(true);
     }
-    if options.is_google() {
+    if options.is_google() && signs {
         config = config.push_auth_scheme(super::google::Signing::default());
     }
     Ok(connect_region(config, options, shared.region(), fixed_region).await)
@@ -1594,6 +1600,49 @@ pub(super) async fn prefix_exists(client: &Client, bucket: &str, prefix: &str) -
         "incomplete S3 existence listing without an object"
     );
     Ok(!output.contents().is_empty())
+}
+
+tokio::task_local! {
+    /// Present while several requests to one service go at once.
+    static TOGETHER: ();
+}
+
+/// Whether there is an object `target`, or any below it. Asks for both at once, if
+/// `requests` allows two.
+pub(super) async fn target_exists(
+    client: &Client,
+    requests: &std::sync::Arc<super::tuning::Budget>,
+    bucket: &str,
+    target: &str,
+) -> Result<bool> {
+    // What is there ends the other question, like an error.
+    let absent = |found: Result<bool>| match found {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(None),
+        Err(error) => Err(Some(error)),
+    };
+    let object = async {
+        if target.is_empty() {
+            return Ok(());
+        }
+        let slot = requests.acquire().await;
+        let head = slot.run(head_output(client, bucket, target, None)).await;
+        absent(head.map(|head| head.is_some()))
+    };
+    let below = async {
+        let prefix = match target {
+            "" => String::new(),
+            _ => format!("{target}/"),
+        };
+        let slot = requests.acquire().await;
+        absent(slot.run(prefix_exists(client, bucket, &prefix)).await)
+    };
+    let both = async { tokio::try_join!(object, below) };
+    match TOGETHER.scope((), both).await {
+        Ok(_) => Ok(false),
+        Err(None) => Ok(true),
+        Err(Some(error)) => Err(error),
+    }
 }
 
 /// The first excluded ancestor is the boundary a filesystem walk would prune.

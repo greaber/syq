@@ -809,6 +809,7 @@ impl Turn {
             "authorization",
             "x-amz-security-token",
             "x-amz-server-side-encryption-customer-key",
+            "x-goog-encryption-key",
         ] {
             if let Some(value) = request.headers_mut().get_mut(name) {
                 value.set_sensitive(true);

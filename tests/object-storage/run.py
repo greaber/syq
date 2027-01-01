@@ -21,7 +21,7 @@ GROUPS = (
     ('listing',),
     ('check', 'fast-provider', 'mv'),
     ('server-copy', 'outage', 'streams', 'selection', 'remove', 'prune', 'directories',
-     'expressions'),
+     'expressions', 'network-mount'),
 )
 
 

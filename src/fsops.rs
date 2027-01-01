@@ -229,7 +229,9 @@ mod paths;
 mod receiver_mode;
 mod sidecars;
 mod small_batch;
-pub(crate) use small_batch::{reproduces_basis, PARALLEL_WRITES};
+#[cfg(target_os = "linux")]
+pub(crate) use small_batch::small_writers;
+pub(crate) use small_batch::{apart, reproduces_basis, PARALLEL_WRITES};
 mod source_selection;
 mod stages;
 mod stop;
@@ -258,7 +260,7 @@ pub(crate) use receiver_mode::warm_unmapped_ids;
 pub(crate) use receiver_mode::{with_kept_set_id, Replaced};
 use sidecars::Sidecar;
 pub(crate) use sidecars::{
-    forget as forget_sidecar, sweep as sweep_sidecars, track as track_sidecars, Swept,
+    forget as forget_sidecar, sweep as sweep_sidecars, track as track_sidecars, ApartRuns, Swept,
     RESUMABLE_PARTIAL_MIN,
 };
 #[cfg(all(test, target_os = "linux"))]
@@ -849,7 +851,7 @@ pub struct FsOps {
     comparison_window: Option<ComparisonWindow>,
     /// How long the next small-file read may take (`Conn::limit_small_read`).
     pub(crate) small_read_limit: Option<std::time::Duration>,
-    /// Scratch space for range reads and block comparisons on this connection.
+    /// Scratch space for range reads and for hashing blocks and whole files.
     /// A served range can give its allocation back once sent (`reuse_read_buffer`).
     read_buffer: Option<Vec<u8>>,
     /// A local source can lend its range buffer to the outgoing compressor.
@@ -4474,6 +4476,8 @@ impl FsOps {
 mod tests;
 #[cfg(test)]
 pub(crate) use tests::registered_source_worker;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use tests::{posix_acl, set_acl_or_skip};
 
 #[cfg(test)]
 mod completion_details_tests {
