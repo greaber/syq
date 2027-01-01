@@ -383,6 +383,8 @@ struct Range {
     told: usize,
     /// The last key that it passed before that page.
     before: String,
+    /// Whether it has asked for its first page again, and had none of its keys since.
+    again: bool,
     /// The latest page that reported any, and how many did.
     sample: Option<Sample>,
     pages: usize,
@@ -453,6 +455,7 @@ impl Range {
             first: None,
             passed: last.clone(),
             before: last.clone(),
+            again: false,
             brought: Vec::new(),
             final_page: false,
             told: 0,
@@ -650,6 +653,24 @@ impl Ranges {
         self.expect(at - 1);
     }
 
+    /// Whether a range that has asked for its first page again now begins after the first
+    /// key that it had shown. The range before has left to it what comes from there on.
+    fn begins_later(&mut self, at: usize, objects: &Piece) -> bool {
+        let range = &mut self.ranges[at];
+        let (ends, again) = (range.token.is_none(), range.again);
+        let shown = range.first.as_ref().and_then(|first| first.first());
+        let Some(shown) = shown.filter(|_| again && self.order != Order::Documented) else {
+            return false;
+        };
+        match objects.first() {
+            Some(first) => {
+                range.again = false;
+                self.order.follows(first, shown)
+            }
+            None => ends,
+        }
+    }
+
     /// Note the first keys of a range. Returns whether they come after what it was to
     /// start after.
     fn starts_with(&mut self, at: usize, objects: &Piece) -> bool {
@@ -702,6 +723,9 @@ impl Ranges {
         if self.ranges[at].first.is_none() && !self.starts_with(at, &objects) {
             self.drop_guess(at);
             return Ok(());
+        }
+        if self.begins_later(at, &objects) {
+            return Err(Misfit::of(&objects, false));
         }
         let range = &mut self.ranges[at];
         if !self.order.sorted(&range.passed, &objects) {
@@ -936,19 +960,14 @@ impl Ranges {
         (range.token, range.coming, range.final_page) = (page.next, 0.0, false);
         // If the page had to be asked for again, it has all, and begins anew.
         if whole && before > 0 {
-            // A service could start later this time. The range before has left to this one
-            // what comes from the first key that it showed on.
-            let shown = range.first.as_ref().and_then(|first| first.first());
-            let later = shown.is_some_and(|shown| match objects.first() {
-                Some(first) => self.order.follows(first, shown),
-                None => range.token.is_none(),
-            });
-            if later && range.pages == 0 && self.order != Order::Documented {
-                return Err(Misfit::of(&objects, false));
-            }
+            range.again = range.pages == 0;
             range.passed.clone_from(&range.before);
             range.held.clear();
         }
+        if self.begins_later(at, &objects) {
+            return Err(Misfit::of(&objects, false));
+        }
+        let range = &mut self.ranges[at];
         if whole && objects.is_empty() && range.token.is_some() {
             // If some of its keys are reported, those can be on the next one.
             range.state = State::Ready;

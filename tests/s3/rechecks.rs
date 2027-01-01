@@ -51,8 +51,9 @@ struct State {
     pauses: AtomicUsize,
     /// Refuse a listing that starts after a key.
     from_start_only: AtomicBool,
-    /// Refuse a listing that asks for fewer keys than usual.
+    /// Refuse a listing that asks for fewer keys than usual, and how many have been.
     whole_pages: AtomicBool,
+    too_small: AtomicUsize,
     /// List backwards what comes after a key.
     backwards: AtomicBool,
     /// Listings of a prefix from the start, and those after a key.
@@ -322,6 +323,7 @@ fn respond(
             }
             let keys_asked: usize = query["max-keys"].parse().unwrap();
             if keys_asked < 1000 && state.whole_pages.load(Ordering::Relaxed) {
+                state.too_small.fetch_add(1, Ordering::Relaxed);
                 let text = b"<Error><Code>AccessDenied</Code></Error>";
                 return reply_and_stay(socket, 403, &[date], text, false);
             }
@@ -531,6 +533,7 @@ impl Store {
             pauses: AtomicUsize::new(0),
             from_start_only: AtomicBool::new(false),
             whole_pages: AtomicBool::new(false),
+            too_small: AtomicUsize::new(0),
             backwards: AtomicBool::new(false),
             starts: AtomicUsize::new(0),
             after_key: AtomicUsize::new(0),
@@ -2146,7 +2149,7 @@ fn a_rerun_that_prunes_lists_known_directories_once() {
 /// large directory in many parts at once. What has changed since is found all the same.
 #[test]
 fn a_rerun_of_a_download_asks_for_all_of_a_large_directory_at_once() {
-    let mut store = uploaded(3000);
+    let store = uploaded(3000);
     store.wait(10);
     store.setup_copy(&DOWNLOAD);
     store.state.slow.store(400, Ordering::Relaxed);
@@ -2185,14 +2188,18 @@ fn a_rerun_of_a_download_asks_for_all_of_a_large_directory_at_once() {
     // That was noted, too.
     assert_eq!(asked(&store.download(), "GET"), 0);
     // A policy can refuse such requests, also where pages are taken whole.
-    store.state.whole_pages.store(true, Ordering::Relaxed);
-    assert_eq!(asked(&store.download(), "GET"), 0);
-    store.state.whole_pages.store(false, Ordering::Relaxed);
-    store.download();
-    let known = format!("{}=a.r2.cloudflarestorage.com", store.address);
-    store.known_as = known.leak();
-    store.state.whole_pages.store(true, Ordering::Relaxed);
-    assert_eq!(asked(&store.download(), "GET"), 0);
+    for service in ["storage.googleapis.com", "a.r2.cloudflarestorage.com"] {
+        let known = format!("{}={service}", store.address);
+        for refuses in [false, true] {
+            store.state.whole_pages.store(refuses, Ordering::Relaxed);
+            let mut command = store.command_of("cp", &DOWNLOAD);
+            command.env("SYQ_TEST_S3_KNOWN_AS", &known);
+            let output = command.capture_output().unwrap();
+            assert!(output.status.success(), "{}", output_text(&output));
+            let refused = store.state.too_small.swap(0, Ordering::Relaxed);
+            assert_eq!(refused > 0, refuses, "{service}");
+        }
+    }
 }
 
 /// So does a rerun for several names. The first copy reads the first page of

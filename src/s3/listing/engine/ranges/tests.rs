@@ -571,6 +571,77 @@ async fn ranges_that_start_late_unevenly_lose_nothing() {
     assert!(whole > 500, "{whole}");
 }
 
+/// The same if its second answer is empty at first, and goes on after what is missing.
+#[tokio::test(start_paused = true)]
+async fn an_empty_second_answer_hides_nothing() {
+    /// Whether the rest comes in pieces.
+    struct Skipping(bool);
+    impl Store for Skipping {
+        fn starts(&self) -> Starts {
+            let after = vec!["p/k50".to_owned()];
+            Starts { after, each: 3 }
+        }
+        async fn page(&self, _: &str, _: bool, _: Option<&str>, _: Option<&str>) -> Result<Page> {
+            unreachable!("there are no directories")
+        }
+        async fn keys(
+            &self,
+            _: &str,
+            token: Option<&str>,
+            after: Option<&str>,
+            _: usize,
+            begun: UnboundedSender<Begun>,
+        ) -> Result<Keys> {
+            let piece = |names: &[&str]| -> Piece {
+                let entry = |name: &&str| Entry {
+                    key: (*name).into(),
+                    size: 1,
+                    last_modified: None,
+                    etag: None,
+                    storage_class: None,
+                };
+                names.iter().map(entry).collect::<Block>().into()
+            };
+            let tell = |names: &[&str]| {
+                let (objects, more) = (piece(names), false);
+                begun.send(Begun { objects, more }).unwrap();
+            };
+            let (mut next, mut told) = (None, 0);
+            let objects = match (after, token) {
+                (None, None) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    piece(&["p/k01", "p/k50", "p/k60", "p/k70", "p/k80", "p/k90"])
+                }
+                (Some(_), _) => {
+                    tell(&["p/k60"]);
+                    // The connection breaks off.
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    next = Some("rest".to_owned());
+                    piece(&[])
+                }
+                _ if self.0 => {
+                    tell(&["p/k80"]);
+                    told = 1;
+                    piece(&["p/k90"])
+                }
+                _ => piece(&["p/k80", "p/k90"]),
+            };
+            let complete = next.is_none();
+            Ok(Keys {
+                objects,
+                told,
+                next,
+                complete,
+            })
+        }
+    }
+    for pieces in [false, true] {
+        let store = Skipping(pieces);
+        let listed = enumerate(&store, "p/", Order::Bytes, 8, &mut |_| Ok(())).await;
+        assert!(listed.unwrap_err().is::<Misfit>());
+    }
+}
+
 /// Such as where a database compares names without case to sort them, but not to find
 /// where a listing starts.
 #[tokio::test(start_paused = true)]
