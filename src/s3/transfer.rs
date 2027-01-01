@@ -647,9 +647,9 @@ fn lookups() -> usize {
 }
 
 /// With fewer threads for requests than this, they do not wait for a network
-/// filesystem while a file is created either. With as many or more, that makes no copy
-/// faster, and some slower.
-const FEW_THREADS: usize = LOOKUPS / 2;
+/// filesystem while a file is created or compared either. With 6 threads, NFS still
+/// gains from that. From 7 on, some copies to SSHFS take longer.
+const FEW_THREADS: usize = 7;
 
 /// A turn to look at a network filesystem. None elsewhere, where nobody waits.
 type Turn = Option<tokio::sync::SemaphorePermit<'static>>;
