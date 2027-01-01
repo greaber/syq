@@ -5683,7 +5683,8 @@ fn run_transfer(
             && sources.clone().all(|root| {
                 root.filesystem.as_ref().is_some_and(|fs| {
                     fs.kind != "zfs"
-                        || (fresh_destination && opts.numbered_destination.get() == Some(&fs.device))
+                        || (fresh_destination
+                            && opts.numbered_destination.get() == Some(&fs.device))
                 })
             })
         {
