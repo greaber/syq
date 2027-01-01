@@ -584,6 +584,84 @@ async fn lookups_run_ahead_of_the_next_result_as_the_request_limit_allows() {
     assert_eq!(started.load(SeqCst), 3);
 }
 
+#[tokio::test(start_paused = true)]
+async fn finished_files_make_room_behind_a_slow_lookup() {
+    let requests = Arc::new(Budget::new(Some(4), None));
+    let progress = Progress::default();
+    let started = Arc::new(AtomicUsize::new(0));
+    let lookups = (0..12).map(|n| {
+        let (progress, started) = (progress.clone(), started.clone());
+        async move {
+            started.fetch_add(1, SeqCst);
+            progress.start();
+            tokio::time::sleep(Duration::from_millis(if n == 0 { 100 } else { 1 })).await;
+            progress.finish();
+            Ok(n)
+        }
+    });
+    let mut results = std::pin::pin!(source_lookups(lookups, requests, 3, |_| true));
+    assert_eq!(results.next().await.unwrap().unwrap(), 0);
+    // One slow file and five finished ones. Only three may ask at once.
+    assert_eq!(started.load(SeqCst), 6);
+    assert_eq!(progress.peak(), 3);
+    for n in 1..12 {
+        assert_eq!(results.next().await.unwrap().unwrap(), n);
+    }
+    assert!(results.next().await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn directories_and_failures_keep_their_places_until_their_turn() {
+    let requests = Arc::new(Budget::new(Some(4), None));
+    let started = Arc::new(AtomicUsize::new(0));
+    let lookups = (0..8).map(|n| {
+        let started = started.clone();
+        async move {
+            started.fetch_add(1, SeqCst);
+            if n == 0 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            anyhow::ensure!(n != 3, "missing source");
+            Ok(n)
+        }
+    });
+    // The second name is a file. Its place goes to the fourth lookup,
+    // which fails. The other two places belong to directories.
+    let mut results = std::pin::pin!(source_lookups(lookups, requests, 3, |&n| n == 1));
+    assert_eq!(results.next().await.unwrap().unwrap(), 0);
+    assert_eq!(started.load(SeqCst), 4);
+    assert_eq!(results.next().await.unwrap().unwrap(), 1);
+    assert_eq!(results.next().await.unwrap().unwrap(), 2);
+    let error = results.next().await.unwrap().unwrap_err();
+    assert_eq!(error.to_string(), "missing source");
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_a_source_scan_stops_later_lookups() {
+    let requests = Arc::new(Budget::new(Some(1), None));
+    let (active, mut started) = mpsc::unbounded_channel();
+    let lookups = (0..20).map(move |n| {
+        let active = active.clone();
+        async move {
+            if n == 0 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                anyhow::bail!("no such source");
+            }
+            active.send(n).unwrap();
+            std::future::pending::<Result<()>>().await
+        }
+    });
+    let mut results = Box::pin(source_lookups(lookups, requests, 8, |_| true));
+    let error = results.next().await.unwrap().unwrap_err();
+    assert_eq!(error.to_string(), "no such source");
+    // The limit allows at most two lookups even though there are places
+    // for eight directories.
+    assert_eq!(started.try_recv().unwrap(), 1);
+    drop(results);
+    let closed = tokio::time::timeout(Duration::from_secs(1), started.recv());
+    assert_eq!(closed.await.expect("a lookup is still running"), None);
+}
+
 /// The caller may send requests of its own between two results. Lookups that
 /// run ahead must not keep the slots these need.
 #[tokio::test(start_paused = true)]

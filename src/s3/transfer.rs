@@ -3913,8 +3913,21 @@ impl Engine {
             stream::iter(lookups).then(Box::pin).left_stream()
         } else {
             let requests = self.source_requests().clone();
-            let lookups = stream::iter(lookups.map(Either::Right));
-            super::admission::in_order(lookups, requests, most).right_stream()
+            let named = download
+                && !mapped
+                && several
+                && locations.len() > most
+                && locations.iter().any(|l| !directory(l.selection));
+            let ordered = if named {
+                super::admission::source_lookups(lookups, requests, most, |(_, exact, ..)| {
+                    exact.is_some()
+                })
+                .left_stream()
+            } else {
+                let lookups = stream::iter(lookups.map(Either::Right));
+                super::admission::in_order(lookups, requests, most).right_stream()
+            };
+            ordered.right_stream()
         };
         tokio::pin!(selectors);
         while let Some(selector) = selectors.next().await {

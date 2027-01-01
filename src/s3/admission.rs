@@ -307,6 +307,37 @@ where
     })
 }
 
+/// A slow lookup at the front can leave nearly all the places occupied
+/// by finished files. Give them another round of places to wait in.
+/// Keep at most `most` lookups that could still use a connection or
+/// hold a directory's first page.
+pub(super) fn source_lookups<T, F>(
+    lookups: impl Iterator<Item = F>,
+    requests: Arc<super::tuning::Budget>,
+    most: usize,
+    is_file: fn(&T) -> bool,
+) -> impl Stream<Item = Result<T>>
+where
+    F: Future<Output = Result<T>> + Send + 'static,
+    T: Send + 'static,
+{
+    let places = Arc::new(tokio::sync::Semaphore::new(most));
+    let lookups = stream::iter(lookups).then(move |lookup| {
+        // Reserve in source order. Otherwise a directory later in the
+        // queue could keep the first lookup from ever getting a place.
+        let place = places.clone().acquire_owned();
+        async move {
+            let place = place.await.expect("the places stay open");
+            Either::Right(async move {
+                let result = lookup.await;
+                let hold = (!result.as_ref().is_ok_and(is_file)).then_some(place);
+                Ok((result, hold))
+            })
+        }
+    });
+    in_order(lookups, requests, most * OBJECTS_PER_REQUEST).map(|result| result?.0)
+}
+
 /// Completes when the request limit changes.
 async fn changed(limits: &mut Option<watch::Receiver<usize>>) {
     let followed = match limits {
