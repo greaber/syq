@@ -15,7 +15,7 @@ async fn limit(
     budget.configure(INITIAL_REQUESTS, 256, false);
     let moved = Arc::new(AtomicU64::new(7 << 30));
     let counter = moved.clone();
-    budget.widen_if(moves_fast(move || counter.load(Relaxed)), 150);
+    budget.widen_if(moves_fast(ENOUGH, move || counter.load(Relaxed)), 150, true);
     with(&budget);
     for ms in 0..from + 1000 {
         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -59,4 +59,25 @@ async fn refusals_count_more_than_a_fast_path() {
         answer(&permit, 503);
     };
     assert!(limit(5000, 0, (None, None), refuses).await <= INITIAL_REQUESTS);
+}
+
+/// A download that grows slowly goes on with more if the path is faster than its start was
+/// for. That is looked for only for a while.
+#[tokio::test(start_paused = true)]
+async fn a_download_goes_on_with_more_on_a_faster_path() {
+    for (gigabits, from, expected) in [(25, 30, 256), (10, 30, 70), (25, 6000, 70)] {
+        let budget = Arc::new(Budget::new(None, None));
+        budget.configure(70, 256, true);
+        let moved = Arc::new(AtomicU64::new(0));
+        let counter = moved.clone();
+        let fast = moves_fast(PLENTY, move || counter.load(Relaxed));
+        budget.widen_if(fast, 256, false);
+        for ms in 0..7000 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            if ms >= from {
+                moved.fetch_add(gigabits * 125_000, Relaxed);
+            }
+        }
+        assert_eq!(budget.limit(), expected, "{gigabits} Gbit/s from {from} ms");
+    }
 }

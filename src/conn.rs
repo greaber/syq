@@ -2171,12 +2171,15 @@ impl Conn for RemoteConn {
         self.w.hold();
     }
     fn release_requests(&mut self) -> Result<()> {
-        let now = std::time::Instant::now();
-        match self.w.release() {
-            Ok(false) => return Ok(()),
-            Ok(true) => {}
-            Err(error) => return Err(self.io_err(error.into())),
+        // A later write may have failed. We can still read replies to
+        // requests already sent, including the answer to the Hello.
+        if !self.w.holds() {
+            return Ok(());
         }
+        let now = std::time::Instant::now();
+        self.w
+            .release()
+            .map_err(|error| self.io_err(error.into()))?;
         for deferred in &mut self.deferred.pending {
             if let Deferred::Ok { timed, .. } = deferred {
                 *timed = timed.map(|_| now);

@@ -383,6 +383,39 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_write_after_hello_still_hears_the_answer() {
+        struct Failed;
+        impl Write for Failed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("cannot write configuration"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                panic!("nothing to flush")
+            }
+        }
+
+        for serves in [Serves::Refuses, Serves::Well] {
+            let (port, _, server) = server(vec![serves]);
+            let mut conn = begun(&found(port));
+            // The Hello has already gone out. Fail only the next request.
+            conn.w = FrameWriter::with_preamble_written(Box::new(Failed), false);
+            let error = configure(&mut conn).unwrap_err();
+            let refused = serves == Serves::Refuses;
+            assert!(conn.is_dead());
+            assert_eq!(conn.unopened().is_some(), refused);
+            assert_eq!(is_worker_initialization_error(&error), refused);
+            let reason = if refused {
+                "no room"
+            } else {
+                "cannot write configuration"
+            };
+            assert!(format!("{error:#}").contains(reason), "{error:#}");
+            drop(conn);
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
     fn a_connection_that_is_open_has_no_time_limit() {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let mut conn = begun(&found(listener.local_addr().unwrap().port()));
