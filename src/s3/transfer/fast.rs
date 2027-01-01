@@ -13,7 +13,7 @@ use crate::s3::{
 const SMALL_UPLOAD: u64 = 1 << 20;
 /// From this average size on, sending an upload takes long enough to count
 /// ([`in_flight`]).
-const LARGER_UPLOAD: u64 = 64 << 10;
+const LARGER_UPLOAD: u64 = 256 << 10;
 /// The objects in progress when each of them has many parts, which already
 /// keep the request limit busy.
 pub(super) const MULTIPART_OBJECTS: usize = 32;
@@ -45,22 +45,24 @@ const FIRST_FILES: u64 = 1000;
 /// Bytes per second that a fast path is taken to have, and one of its connections.
 const PATH: f64 = 1.25e9;
 const CONNECTION: f64 = 25e6;
-/// How many files of `size` bytes in flight keep a fast path busy, if the service answers
-/// the first request without contents after `answer`. With fewer the path is idle in part.
-/// More lose packets, or wait for each other. Different services were fastest with about
-/// this many, though their own numbers were far apart.
-fn in_flight(route: &Route, size: u64, answer: Duration) -> usize {
-    // An upload waits about as long if it is small, and up to twice as long from a megabyte
-    // on. A download waits half as long, as its connection is mostly there already. And both
-    // take what that needs to move the file.
-    let answers = match route {
-        Route::Upload => 1.0 + (size as f64 / (1 << 20) as f64).min(1.0),
-        _ => 0.5,
-    };
+/// How many files of `size` bytes in flight keep a fast path busy, if each waits `answers`
+/// times as long as the service took for its first `answer`, which had no contents. With
+/// fewer the path is idle in part. More lose packets, or wait for each other. Different
+/// services were fastest with about this many, though their own numbers were far apart.
+fn in_flight(size: u64, answers: f64, answer: Duration) -> usize {
     let size = size.max(1) as f64;
     let takes = answers * answer.as_secs_f64() + size / CONNECTION;
     (PATH * takes / size) as usize
 }
+/// That share of the first answer for an upload to a service nearby. Small files cost their
+/// connections much more than they cost the path, so they pay for fewer at once.
+fn upload_waits(size: u64) -> f64 {
+    (0.25 + 1.5 * size as f64 / (1 << 20) as f64).min(2.0)
+}
+/// The same over a longer round trip.
+const UPLOAD_WAITS: f64 = 2.0;
+/// The same for a download, whose connection is mostly there already.
+const DOWNLOAD_WAITS: f64 = 0.5;
 
 /// About how many files of `average` size are sent at once at first if the service is
 /// some way off.
@@ -915,10 +917,14 @@ impl Engine {
     /// known for files of this size, and the service and this machine allow it. Each may
     /// take memory to hash, beside what is set aside for uploads.
     fn first_uploads(&self, average: u64) -> Option<usize> {
-        let applies = (LARGER_UPLOAD..=tuning::WHOLE_UPLOAD).contains(&average)
+        let (least, waits) = match self.short_round() {
+            true => (FIRST_TRIP + 1, upload_waits(average)),
+            false => (LARGER_UPLOAD, UPLOAD_WAITS),
+        };
+        let applies = (least..=tuning::WHOLE_UPLOAD).contains(&average)
             && !self.tuning.tigris()
             && !self.short_of_memory();
-        self.suits(average).filter(|_| applies)
+        self.suits(average, waits).filter(|_| applies)
     }
     /// The same for a download of small files, if most of it is in files that take one
     /// request each. Larger ones start with fewer anyway, and tiny ones hardly fill a path.
@@ -926,21 +932,24 @@ impl Engine {
     /// make up for that.
     fn first_downloads(&self, mix: &Mix) -> Option<usize> {
         let average = mix.bytes / mix.count;
-        let round = self.tuning.ahead().round();
         let applies = (SMALL_DOWNLOAD..1 << 20).contains(&average)
             && mix.divided.1 <= mix.bytes / 2
             && self.options.gateway.is_none()
             && self.tuning.far()
-            && round.is_some_and(|round| round <= SHORT_ROUND)
+            && self.short_round()
             && self.tuning.first_answer() <= Some(SHORT_ANSWER);
-        self.suits(average).filter(|_| applies)
+        self.suits(average, DOWNLOAD_WAITS).filter(|_| applies)
     }
-    fn suits(&self, average: u64) -> Option<usize> {
+    fn short_round(&self) -> bool {
+        let round = self.tuning.ahead().round();
+        round.is_some_and(|round| round <= SHORT_ROUND)
+    }
+    fn suits(&self, average: u64, waits: f64) -> Option<usize> {
         if self.args.dry_run || self.bandwidth.is_some() || self.paced_link() {
             return None;
         }
         let answer = self.tuning.first_answer()?;
-        (answer >= tuning::HIGH_LATENCY).then(|| in_flight(&self.options.route, average, answer))
+        (answer >= tuning::HIGH_LATENCY).then(|| in_flight(average, waits, answer))
     }
 
     fn short_of_memory(&self) -> bool {

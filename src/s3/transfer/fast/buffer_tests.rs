@@ -973,11 +973,10 @@ async fn uploads_start_by_how_long_each_takes() {
     let (example, tigris) = ("https://storage.example", "https://t3.storage.dev");
     for (endpoint, ms, kib, extra, start) in [
         // Files that are mostly sent in the first round trips.
-        (example, 25, 63, "", (2048, false, None)),
-        (example, 25, 64, "", (556, true, None)),
-        (example, 25, 256, "", (199, true, None)),
-        (example, 25, 512, "", (139, true, None)),
-        (example, 100, 512, "", (407, true, None)),
+        (example, 25, 255, "", (1028, false, None)),
+        (example, 25, 256, "", (288, true, None)),
+        (example, 25, 512, "", (169, true, None)),
+        (example, 100, 512, "", (512, true, None)),
         // As many would be too much for some paths.
         (example, 100, 2 << 10, "", (usual, false, Some(169))),
         (example, 100, 24 << 10, "", (usual, false, Some(59))),
@@ -996,7 +995,7 @@ async fn uploads_start_by_how_long_each_takes() {
             (usual, false, None),
         ),
         (example, 100, 5 << 10, "s3-requests=40", (40, false, None)),
-        (tigris, 100, 63, "", (64, false, None)),
+        (tigris, 100, 255, "", (64, false, None)),
         (tigris, 100, 512, "", (64, false, None)),
         (tigris, 100, 4 << 10, "", (usual, false, None)),
     ] {
@@ -1033,7 +1032,7 @@ async fn uploads_start_by_how_long_each_takes() {
         assert_eq!(found, start, "{kib} KiB");
     }
     // If most of the files are there already, hardly any are sent.
-    for (there, start) in [(500, 139), (501, 512)] {
+    for (there, start) in [(500, 169), (501, 512)] {
         let files = std::iter::repeat_n(512 << 10, 1200);
         let listed = |i| match i < there {
             true => Some(Listed::Present(512 << 10)),
@@ -1041,6 +1040,36 @@ async fn uploads_start_by_how_long_each_takes() {
         };
         engine.batch_workers(files, listed).unwrap();
         assert_eq!(engine.tuning.request_limit(), start, "{there}");
+    }
+}
+
+/// Small files to a service nearby start with no more than they pay for.
+#[tokio::test]
+async fn small_uploads_nearby_start_with_fewer() {
+    crate::raise_nofile();
+    let usual = tuning::INITIAL_REQUESTS;
+    for (ms, round, kib, start) in [
+        (36, 6, 32, (457, true)),
+        (36, 6, 100, (224, true)),
+        (36, 6, 200, (169, true)),
+        (36, 6, 512, (135, true)),
+        (36, 6, 1023, (125, true)),
+        (90, 6, 32, (1069, true)),
+        (90, 8, 100, (485, true)),
+        // Over a longer round trip, and for larger files, as before.
+        (36, 9, 512, (221, true)),
+        (36, 9, 255, (1028, false)),
+        (36, 6, 2 << 10, (usual, false)),
+    ] {
+        let (engine, _temp) = route_engine("upload", &[]);
+        engine.tuning.observe_control(Duration::from_millis(ms));
+        let round = Duration::from_millis(round);
+        engine.tuning.ahead().set_round(round);
+        let files = std::iter::repeat_n(kib << 10, 4000);
+        engine.object_workers(files).unwrap();
+        let requests = &engine.tuning.requests;
+        let found = (requests.limit(), requests.gradual());
+        assert_eq!(found, start, "{ms} and {round:?}, {kib} KiB");
     }
 }
 
