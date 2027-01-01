@@ -98,17 +98,18 @@ release manifest; see [Downloaded executables](security.md#downloaded-executable
 
 ## If syq crashes
 
-A crash is always a bug in syq. syq then prints where in its code it happened,
-and a link to a form at `report.syq.christmas`, which the maintainer runs. Please
-use it: you need no account, and reports aren't public. syq sends nothing by
-itself, and the form sends nothing until you press **Send report**.
+A crash is a bug in syq, unless the system had no more threads to give. syq then
+prints where in its code it happened, and a link to a form at
+`report.syq.christmas`, which the maintainer runs. Please use it: you need no
+account, and reports aren't public. syq sends nothing by itself, and the form
+sends nothing until you press **Send report**.
 
 The link holds syq's version, your platform, where syq crashed and how it got
 there, the command with its options, and the error text. In the command, `_`,
-`ssh`, `s3`, and `url` stand for your files, servers, and buckets. The link also
-names the environment variables that change what syq does and are set, without
-their values. The error text can contain file names. The form lets you leave out
-the error text, and your platform and variables.
+`ssh`, `s3`, and `url` stand for your files, servers, buckets, and patterns. The
+link also names environment variables that are set and can change what syq does,
+without their values. The error text can contain names of yours, such as that of a
+file. The form lets you leave out the error text, and your platform and variables.
 
 ## Shell completion
 

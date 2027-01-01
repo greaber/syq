@@ -8,7 +8,6 @@ use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 use std::any::TypeId;
 use std::ffi::{c_int, c_void, OsStr, OsString};
 use std::fmt::Write as _;
-use std::os::unix::ffi::OsStrExt as _;
 use std::panic::PanicHookInfo;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
@@ -16,9 +15,11 @@ const FORM: &str = "https://report.syq.christmas/";
 
 /// The longest link. A longer one is hard to copy from a terminal.
 const MOST: usize = 600;
-/// The most of it that the command and the call stack take.
-const COMMAND: usize = 200;
-const FRAMES: usize = 32;
+/// What its parts can take of that, so that some room stays for the error text.
+const PLACE: usize = 80;
+const COMMAND: usize = 120;
+const NAMES: usize = 90;
+const FRAMES: usize = 24;
 
 /// What a query cannot hold, and what ends an address in a terminal or a chat.
 const ENCODED: &AsciiSet = &CONTROLS
@@ -43,32 +44,54 @@ const ENCODED: &AsciiSet = &CONTROLS
     .add(b'|')
     .add(b'}');
 
-/// The variables that change what syq does. A link names those that are set, and
-/// never holds a value: some are keys.
-const VARIABLES: [&str; 23] = [
-    "AWS_CONFIG_FILE",
-    "AWS_ENDPOINT_URL",
-    "AWS_ENDPOINT_URL_S3",
-    "AWS_PROFILE",
-    "AWS_REGION",
-    "SSL_CERT_DIR",
-    "SSL_CERT_FILE",
-    "SYQ_AUTH_FROM",
-    "SYQ_DEBUG",
-    "SYQ_S3_ACCESS_KEY_ID",
-    "SYQ_S3_ENDPOINT",
-    "SYQ_S3_HEADER",
-    "SYQ_S3_PROFILE",
-    "SYQ_S3_REGION",
-    "SYQ_S3_RETRIES",
-    "SYQ_S3_WRITE_HEADER",
+/// The variables that change what syq does, those that say most first. A link names
+/// the ones that are set, and never holds a value: some are keys.
+const VARIABLES: [&str; 33] = [
     "SYQ_TUNING_CACHE",
     "SYQ_TUNING_HISTORY",
+    "SYQ_S3_ENDPOINT",
+    "SYQ_S3_REGION",
+    "SYQ_S3_PROFILE",
+    "SYQ_S3_HEADER",
+    "SYQ_S3_WRITE_HEADER",
+    "SYQ_S3_RETRIES",
+    "SYQ_S3_ACCESS_KEY_ID",
+    "SYQ_AUTH_FROM",
+    "AWS_ENDPOINT_URL_S3",
+    "AWS_ENDPOINT_URL",
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
+    "AWS_PROFILE",
+    "AWS_CONFIG_FILE",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "SYQ_DEBUG",
     "TMPDIR",
     "TMUX",
     "XDG_CACHE_HOME",
     "XDG_CONFIG_HOME",
     "XDG_RUNTIME_DIR",
+    "SYQ_TUNING_HISTORY_SIZE",
+];
+
+/// How syq starts itself for a part of its work. These take no command line of the
+/// user's, so they stand for it.
+const HELPERS: [&str; 7] = [
+    "--server",
+    "--restricted-receiver",
+    "--restricted-install",
+    "--restricted-revoke",
+    "--session-pool",
+    "--ssh-connect",
+    "--job",
 ];
 
 /// Options whose values are settings of syq's own, and name nothing.
@@ -92,20 +115,27 @@ impl Link {
         self
     }
 
-    /// Add the start of `text` if it is too long, so that `after` still fits.
+    /// Add `text`, or its start if it is too long, so that `after` still fits.
     fn with_start(self, name: &str, text: &str, after: usize) -> Self {
-        let taken = self.0.len() + name.len() + "&=...".len() + after;
+        let taken = self.0.len() + "&=".len() + name.len() + after;
         let room = MOST.saturating_sub(taken);
-        let mut used = 0;
-        let end = text.char_indices().find_map(|(at, ch)| {
+        // How much of it fits beside "...", and whether all of it does.
+        let (mut used, mut end) = (0, 0);
+        for (at, ch) in text.char_indices() {
+            if used + "...".len() <= room {
+                end = at;
+            }
             let encoded = utf8_percent_encode(ch.encode_utf8(&mut [0; 4]), ENCODED).to_string();
             used += if ch == ' ' { 1 } else { encoded.len() };
-            (used > room).then_some(at)
-        });
-        match end {
-            None => self.with(name, text),
-            Some(end) => self.with(name, &format!("{}...", &text[..end])),
+            if used > room {
+                let start = &text[..end];
+                return match start {
+                    "" => self,
+                    start => self.with(name, &format!("{start}...")),
+                };
+            }
         }
+        self.with(name, text)
     }
 }
 
@@ -118,11 +148,14 @@ struct Facts {
 }
 impl Facts {
     fn gather() -> Self {
-        let argv = crate::destination::handoff::command_line().unwrap_or_default();
+        let command = match crate::destination::handoff::command_line() {
+            Ok(argv) => outline(argv),
+            Err(_) => helper(std::env::args_os().nth(1)),
+        };
         Self {
             version: crate::identity::version().into(),
             system: crate::identity::platform(),
-            command: outline(argv),
+            command,
             variables: variables(),
         }
     }
@@ -148,7 +181,8 @@ pub(crate) fn report_crashes() {
     let usual = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |crash| {
         // Development builds have the names in the call stack.
-        if std::env::var_os("RUST_BACKTRACE").is_some() {
+        let backtrace = std::env::var_os("RUST_BACKTRACE");
+        if backtrace.is_some_and(|wanted| !wanted.is_empty() && wanted != "0") {
             usual(crash);
         }
         tell(crash);
@@ -157,30 +191,36 @@ pub(crate) fn report_crashes() {
 
 fn tell(crash: &PanicHookInfo<'_>) {
     static TOLD: AtomicBool = AtomicBool::new(false);
-    let text = crash.payload_as_str().unwrap_or_default();
+    let text = crash.payload_as_str().unwrap_or("no text");
     let at = crash.location().map_or_else(String::new, |location| {
         format!("{}:{}", place(location.file()), location.line())
     });
-    let mut message = format!("syq: unexpected: syq crashed. It panicked at {at}: {text}");
     // Later crashes mostly follow from the first, such as at a lock it held.
-    if !out_of_threads(text) && !TOLD.swap(true, Relaxed) {
-        let link = link("crash", &at, &Facts::gather(), text, &syq_crash_stack());
-        let _ = write!(
-            message,
-            "\nThis should never happen. Please tell us by opening this link. Nothing is sent until you press Send:\n  {link}"
-        );
+    let first = !TOLD.swap(true, Relaxed);
+    if out_of_threads(text) {
+        let line = format!("syq: the system refused to start a thread ({at}): {text}");
+        return crate::output::emit_from_panic(&line, "");
     }
-    crate::output::emit_from_panic(format_args!("{message}"));
+    let line = format!("syq: unexpected: syq crashed. It panicked at {at}: {text}");
+    let asking = match first {
+        true => {
+            let link = link("crash", &at, &Facts::gather(), text, &syq_crash_stack());
+            format!("This should never happen. Please tell us by opening this link. Nothing is sent until you press Send report:\n  {link}")
+        }
+        false => String::new(),
+    };
+    crate::output::emit_from_panic(&line, &asking);
 }
 
 /// Whether the system refused a thread, which it does at the limit of processes of
-/// the machine or the account. These are the words of Rust's library and tokio's.
+/// the machine or the account. That is no surprise, so nobody need tell us of it.
+/// These are the words of Rust's library, which others here use too, and of tokio's.
 fn out_of_threads(text: &str) -> bool {
     text.starts_with("failed to spawn thread") || text.starts_with("OS can't spawn worker thread")
 }
 
 /// A source file without the directories of the machine that built syq, which can
-/// be the user's: `tokio-1.48.0/src/lib.rs`.
+/// be the user's: `tokio-1.48.0/src/lib.rs`. A very long one loses its start.
 fn place(file: &str) -> String {
     let start = match file.starts_with('/') {
         false => 0,
@@ -192,13 +232,28 @@ fn place(file: &str) -> String {
     };
     let plain = |ch: char| ch.is_ascii_alphanumeric() || "._/@+-".contains(ch);
     let known = |ch| if plain(ch) { ch } else { '_' };
-    file[start..].chars().map(known).collect()
+    let told: String = file[start..].chars().map(known).collect();
+    // Each of its characters is one byte now.
+    told[told.len().saturating_sub(PLACE)..].into()
 }
 
 fn variables() -> String {
     let set = VARIABLES.into_iter();
-    let set = set.filter(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
-    set.collect::<Vec<_>>().join(",")
+    // An empty one can matter too: it turns off the tuning history.
+    let set = set.filter(|name| std::env::var_os(name).is_some());
+    set.fold(String::new(), |told, name| match told.len() {
+        0 => name.into(),
+        used if used + 1 + name.len() <= NAMES => told + "," + name,
+        _ => told,
+    })
+}
+
+/// What a process that syq started for itself does.
+fn helper(first: Option<OsString>) -> String {
+    let helper = HELPERS
+        .iter()
+        .find(|name| first.as_deref() == Some(OsStr::new(name)));
+    helper.copied().unwrap_or_default().into()
 }
 
 /// The command line with its options, and without anything that names a file, a
@@ -214,7 +269,8 @@ fn outline(argv: &[OsString]) -> String {
     let mut words = vec![name.to_owned()];
     let mut given = argv[2..].iter();
     while let Some(word) = given.next() {
-        let text = word.to_str().unwrap_or_default();
+        // A name can be any bytes, and is left out whatever becomes of them here.
+        let text = &*word.to_string_lossy();
         if text == "--" {
             words.push(text.into());
             words.extend(given.by_ref().map(|word| kind(word).to_owned()));
@@ -284,7 +340,9 @@ fn setting(option: &Arg, value: &OsStr) -> String {
     ];
     let word = |ch: char| ch.is_ascii_alphanumeric() || ".,:=-".contains(ch);
     let one_of = option.get_possible_values();
-    if numbers.iter().any(|number| parsed == *number) && text.bytes().all(|b| b.is_ascii_digit())
+    if numbers.iter().any(|number| parsed == *number)
+        && !text.is_empty()
+        && text.bytes().all(|b| b.is_ascii_digit())
         || one_of.iter().any(|known| known.get_name() == text)
         || option
             .get_long()
@@ -298,12 +356,13 @@ fn setting(option: &Arg, value: &OsStr) -> String {
 
 /// What kind of thing a word names, which tells how syq reaches it.
 fn kind(word: &OsStr) -> &'static str {
-    let bytes = word.as_bytes();
-    let colon = bytes.iter().position(|&b| b == b':');
-    match colon.map(|colon| bytes.split_at(colon)) {
-        Some((b"s3", rest)) if rest.starts_with(b"://") => "s3",
-        Some((b"http" | b"https", rest)) if rest.starts_with(b"://") => "url",
-        Some((host, _)) if !host.contains(&b'/') => "ssh",
+    let text = &*word.to_string_lossy();
+    if crate::s3::prefix::is_storage(text) {
+        return "s3";
+    }
+    match text.split_once(':') {
+        Some(("http" | "https", rest)) if rest.starts_with("//") => "url",
+        Some((host, _)) if !host.contains('/') => "ssh",
         _ => "_",
     }
 }
@@ -359,18 +418,18 @@ fn syq_crash_stack() -> String {
 
     const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut text = String::new();
-    let mut last = syq_crash_stack as *const () as usize as i64;
+    let mut last = syq_crash_stack as *const () as usize;
     for address in found {
-        let distance = address as i64 - last;
+        let distance = address.wrapping_sub(last) as isize;
         // The system's libraries lie elsewhere, at addresses that tell nothing.
         if distance.unsigned_abs() > 1 << 30 {
             continue;
         }
-        last = address as i64;
-        let mut left = distance.unsigned_abs() << 1 | u64::from(distance < 0);
+        last = address;
+        let mut left = distance.unsigned_abs() << 1 | usize::from(distance < 0);
         loop {
             let goes_on = left > 31;
-            text.push(DIGITS[(left & 31) as usize + 32 * usize::from(goes_on)] as char);
+            text.push(DIGITS[(left & 31) + 32 * usize::from(goes_on)] as char);
             left >>= 5;
             if !goes_on {
                 break;

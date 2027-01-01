@@ -330,6 +330,7 @@ impl<T: Work> Executor<T> {
                             let _ = pool.events.send(Err(()));
                         }
                     })
+                    // The words by which a crash is known to be the system's refusal.
                     .expect("failed to spawn thread"),
             );
         }

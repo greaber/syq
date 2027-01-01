@@ -68,6 +68,6 @@ no symbols. Build that release again with them, on the system of the report
     nix --extra-experimental-features 'nix-command flakes' build --impure \
       -f nix/symbols.nix -o target/symbols \
       --argstr flake "git+file://$PWD?rev=$(git rev-parse "$tag^{commit}")"
-    scripts/crash-stack.py target/symbols/bin/syq STACK
+    scripts/crash-stack.py target/symbols/bin/syq -- STACK
 
 After `strip`, the executable has to be the same file as the published one.
