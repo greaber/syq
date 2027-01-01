@@ -95,8 +95,8 @@ pub(super) fn without_sdk_retries() -> aws_sdk_s3::config::Builder {
         .interceptor(OwnRetries)
 }
 
-/// Marks a request retried by syq's own loop, which reports its outcome to
-/// the outage stop itself.
+/// A request whose result the SDK should not report to the outage stop.
+/// Usually syq's own retry loop does that.
 #[derive(Debug)]
 struct OwnRetries;
 impl aws_smithy_types::config_bag::Storable for OwnRetries {
@@ -114,6 +114,13 @@ impl Intercept for OwnRetries {
         cfg.interceptor_state().store_put(OwnRetries);
         Ok(())
     }
+}
+
+/// The service's answer still counts towards request limits, including a
+/// refusal. A discarded page has no more attempts and no result to report.
+pub(super) fn last_listing_attempt(cfg: &mut ConfigBag) {
+    cfg.interceptor_state().store_put(RetryConfig::disabled());
+    cfg.interceptor_state().store_put(OwnRetries);
 }
 
 /// Establishing a TCP/TLS connection must complete within this limit.
@@ -1886,6 +1893,9 @@ pub(super) struct ListOptions<'a> {
     pub slots: Option<&'a tokio::sync::Semaphore>,
     /// The request limit its pages count against, if any.
     pub requests: Option<&'a std::sync::Arc<super::tuning::Budget>>,
+    /// With an explicit limit the next listing or copy can only reuse a
+    /// request slot once the service has answered, even for an unused page.
+    pub pending: Option<&'a super::listing::Pending>,
     /// The first recursive page of this prefix, read ahead of its turn.
     pub first: Option<super::listing::engine::Page>,
     /// Told of each listed object, and tells where a listing found them.
@@ -1912,9 +1922,6 @@ pub(super) struct ListOptions<'a> {
     /// nothing from a directory bucket, which lists in any order. Once a page is out
     /// of order, it is only told of other markers.
     pub each: Option<&'a mut Each<'a>>,
-    /// The request limit that all pages but the first count against, as copies
-    /// can run beside them.
-    pub beside_copies: Option<&'a std::sync::Arc<super::tuning::Budget>>,
 }
 /// What takes the objects of a listing as they arrive. It is only told of the marker of a
 /// directory that comes too `late` to have it copied, as the listing returns that.
@@ -2027,6 +2034,7 @@ pub(super) async fn list_limited(
         retain_times,
         slots,
         requests,
+        pending,
         first,
         seen,
         again,
@@ -2035,7 +2043,6 @@ pub(super) async fn list_limited(
         without_ranges,
         checked_again,
         each,
-        beside_copies,
     } = options;
     use super::listing::{
         self,
@@ -2071,7 +2078,7 @@ pub(super) async fn list_limited(
         /// Shared with listings that run at the same time.
         slots: Option<&'a tokio::sync::Semaphore>,
         requests: Option<&'a std::sync::Arc<super::tuning::Budget>>,
-        beside_copies: Option<&'a std::sync::Arc<super::tuning::Budget>>,
+        pending: Option<&'a super::listing::Pending>,
         decided: bool,
         /// Whether a page has shown that more follow, or has come in pieces, and whether
         /// one was out of order. For that, the last key before each token, if anything
@@ -2124,10 +2131,6 @@ pub(super) async fn list_limited(
         }
         fn divides(&self) -> bool {
             self.inner.divides()
-        }
-        fn waits(&self) -> bool {
-            // The user limits the requests.
-            self.beside_copies.is_some()
         }
         fn order(&self) -> Option<engine::Order> {
             let told = || listing::order(Some(self.told_at?), &self.inner.bucket);
@@ -2185,46 +2188,25 @@ pub(super) async fn list_limited(
                 let (tell, mut told) = unbounded_channel();
                 let keys = self.inner.keys(prefix, token, start_after, most, tell);
                 tokio::pin!(keys);
-                let first = tokio::select! {
-                    biased;
-                    Some(first) = told.recv() => first,
-                    keys = &mut keys => {
-                        // All of it came at once.
-                        while let Ok(some) = told.try_recv() {
-                            let _ = begun.send(some);
+                loop {
+                    tokio::select! {
+                        biased;
+                        Some(more) = told.recv() => {
+                            // Copies can begin with these before the request
+                            // finishes. A limited listing already has its slot.
+                            self.goes_on.store(true, Relaxed);
+                            let _ = begun.send(more);
                         }
-                        return keys;
-                    }
-                };
-                // Copies can begin with these. From now on, the rest of the page counts
-                // with them.
-                self.goes_on.store(true, Relaxed);
-                let slot = match self.beside_copies {
-                    Some(requests) => Some(requests.acquire().await),
-                    None => None,
-                };
-                // The listing may have ended.
-                let _ = begun.send(first);
-                let rest = async {
-                    loop {
-                        tokio::select! {
-                            biased;
-                            Some(more) = told.recv() => drop(begun.send(more)),
-                            keys = &mut keys => {
-                                while let Ok(more) = told.try_recv() {
-                                    let _ = begun.send(more);
-                                }
-                                return keys;
+                        keys = &mut keys => {
+                            while let Ok(more) = told.try_recv() {
+                                let _ = begun.send(more);
                             }
+                            return keys;
                         }
                     }
-                };
-                match slot {
-                    Some(slot) => slot.run(rest).await,
-                    None => rest.await,
                 }
             };
-            let keys = self.send(alone, prefix != self.root, keys).await?;
+            let keys = self.send(prefix != self.root, keys).await?;
             self.ensure_noted_order()?;
             if self.decided {
                 keys.ensure_decided()?;
@@ -2253,8 +2235,7 @@ pub(super) async fn list_limited(
                     return Ok(page);
                 }
             }
-            let alone = prefix == self.root && first && !self.began.load(Relaxed);
-            let page = self.send(alone, delimiter || prefix != self.root, page);
+            let page = self.send(delimiter || prefix != self.root, page);
             let page = page.await?;
             if self.decided && !delimiter {
                 page.ensure_decided()?;
@@ -2276,11 +2257,10 @@ pub(super) async fn list_limited(
             }
         }
 
-        /// Send a request within the limits. The first page is `alone`, as no copy can
-        /// have begun. A policy can refuse one that only helps `discovery`.
+        /// Send a request within the limits. A policy can refuse one
+        /// that only helps `discovery`.
         async fn send<T>(
             &self,
-            alone: bool,
             discovery: bool,
             page: impl std::future::Future<Output = Result<T>>,
         ) -> Result<T> {
@@ -2295,9 +2275,12 @@ pub(super) async fn list_limited(
                     false => page.await,
                 }
             };
-            let page = match self.requests.or(self.beside_copies.filter(|_| !alone)) {
-                Some(requests) => requests.acquire().await.run(page).await,
-                None => page.await,
+            let page = match (self.pending, self.requests) {
+                (Some(pending), Some(requests)) => {
+                    pending.run(requests.acquire().await, Box::pin(page)).await
+                }
+                (_, Some(requests)) => requests.acquire().await.run(page).await,
+                (_, None) => page.await,
             };
             page.inspect_err(|error| {
                 if discovery && denied(error) {
@@ -2330,7 +2313,7 @@ pub(super) async fn list_limited(
         first: std::sync::Mutex::new(first),
         slots,
         requests,
-        beside_copies,
+        pending,
         decided,
         goes_on: AtomicBool::new(false),
         disordered: AtomicBool::new(false),
