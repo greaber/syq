@@ -65,11 +65,16 @@ fn run_beside_tcp(t: &Tmp, pull: bool, dst: &str, add: impl Fn(&mut Command)) ->
         assert_same_tree(&t.path("src"), &t.path(dst));
         assert!(std::time::Instant::now() < deadline, "no TCP: {log}");
         fs::remove_dir_all(t.path(dst)).unwrap();
+        // The next one must not hear that only UDP gets through.
+        for (file, mut memory) in connection_memories(t) {
+            memory.as_object_mut().unwrap().remove("udp_route");
+            write(&file, &serde_json::to_vec(&memory).unwrap());
+        }
     }
 }
 
-/// Repeat a `copy` to `dst` until it finds out whether UDP or another way is faster. On a
-/// busy machine, it may have copied everything before.
+/// Repeat a `copy` to `dst` until it finds out whether UDP or another way is faster, which it
+/// says with `SYQ_DEBUG`. On a busy machine, it may have copied everything before.
 fn until_compared(t: &Tmp, dst: &str, copy: impl Fn() -> Output) -> Output {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
@@ -78,6 +83,8 @@ fn until_compared(t: &Tmp, dst: &str, copy: impl Fn() -> Output) -> Output {
         if log.contains("UDP reached") {
             return out;
         }
+        // It has to be right all the same.
+        assert_same_tree(&t.path("src"), &t.path(dst));
         assert!(std::time::Instant::now() < deadline, "no comparison: {log}");
         fs::remove_dir_all(t.path(dst)).unwrap();
     }
@@ -708,14 +715,18 @@ fn a_copy_tries_tcp_when_udp_seems_held_back() {
                 .env("SYQ_TEST_UDP_HELD_BACK", faster)
                 .env("SYQ_DEBUG", "1");
         };
-        let out = until_compared(&t, "dst", || run_beside_tcp(&t, pull, "dst", add));
+        let out = until_compared(&t, "dst", || {
+            let out = run_beside_tcp(&t, pull, "dst", add);
+            let log = stderr_of(&out);
+            for trouble in ["dropped", "UDP failed", "setup failed", "retrying"] {
+                assert!(!log.contains(trouble), "{log}");
+            }
+            out
+        });
         assert_copied(&t);
         let log = stderr_of(&out);
         assert!(log.contains("127.0.0.1: data connection via tcp"), "{log}");
         assert_eq!(changed_to_tcp(&log), faster == "tcp", "{log}");
-        for trouble in ["dropped", "UDP failed", "setup failed", "retrying"] {
-            assert!(!log.contains(trouble), "{log}");
-        }
     }
 }
 
@@ -892,6 +903,7 @@ fn a_copy_remembers_that_tcp_was_faster() {
                 .args(["--no-compress", "--resource-limits", "bandwidth=8M"])
                 .args(["--performance-tuning", "request-size=256K"])
                 .env("SYQ_TEST_UDP_HELD_BACK", "tcp")
+                .env("SYQ_DEBUG", "1")
                 .env("FAKE_SSH_CONNECTION", from);
         });
         assert!(read(&t.path(&format!("{to}/file"))) == data);
@@ -942,6 +954,7 @@ fn a_copy_remembers_that_ssh_was_faster() {
             .args(["--performance-tuning", "request-size=256K"])
             .env_remove("SYQ_TEST_REQUIRE_TCP")
             .env("SYQ_TEST_UDP_HELD_BACK", "tcp")
+            .env("SYQ_DEBUG", "1")
             .args(args)
             .run()
             .unwrap();
@@ -972,7 +985,8 @@ fn a_worker_hands_back_the_rest_of_a_large_file_to_try_tcp() {
             command
                 .args(["--no-compress", "--resource-limits", "bandwidth=16M"])
                 .args(["--performance-tuning", "workers=2"])
-                .env("SYQ_TEST_UDP_HELD_BACK", "tcp");
+                .env("SYQ_TEST_UDP_HELD_BACK", "tcp")
+                .env("SYQ_DEBUG", "1");
         };
         let out = until_compared(&t, "dst", || run_beside_tcp(&t, pull, "dst", add));
         assert!(read(&t.path("dst/file")) == data);

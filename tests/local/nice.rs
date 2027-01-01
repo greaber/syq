@@ -321,9 +321,10 @@ fn a_nice_copy_does_not_wait_for_another_login() {
         assert_output_ok(&out);
         assert!(read(&t.path("dst/file")) == data);
         let log = format!("{pull} {took:?}: {}", stderr_of(&out));
-        if log.contains("could not start the remote syq on") {
-            // On a busy machine, the first session for the time can take more than the second
-            // and a half that this copy gives it.
+        // On a busy machine, the first session for the time can take more than the second and a
+        // half that this copy gives it.
+        let too_late = |line: &str| line.contains(CANNOT_TELL) && line.contains(": timed out;");
+        if log.lines().any(too_late) {
             return false;
         }
         assert!(!log.contains(CANNOT_TELL), "{log}");
