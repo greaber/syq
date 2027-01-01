@@ -6,7 +6,7 @@
 //! that is not aware of this lets one file replace another, and deletes what it has just
 //! copied as an object that has no source. Other services tell such names apart.
 use anyhow::{bail, Result};
-use icu_normalizer::ComposingNormalizerBorrowed;
+use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
 use std::{borrow::Cow, collections::HashMap};
 
 /// How a service tells names apart.
@@ -24,25 +24,23 @@ impl Spelling {
     /// It is a new one only if the service encodes `name` in another way.
     pub fn of(self, name: &str) -> Cow<'_, str> {
         match self {
-            Self::Composed if !name.is_ascii() => {
-                ComposingNormalizerBorrowed::new_nfc().normalize(name)
-            }
-            _ => name.into(),
+            Self::Exact => name.into(),
+            Self::Composed => composed(name),
         }
     }
 
     pub fn of_path(self, path: &[u8]) -> Cow<'_, [u8]> {
-        if self == Self::Composed && !path.is_ascii() {
-            if let Ok(Cow::Owned(path)) = std::str::from_utf8(path).map(|path| self.of(path)) {
-                return path.into_bytes().into();
-            }
+        match self {
+            Self::Exact => path.into(),
+            Self::Composed => path_in(composed, path),
         }
-        path.into()
     }
 
-    /// Whether an object can be there although a listing does not show its `name`.
-    pub fn hides(self, name: &str) -> bool {
-        self == Self::Composed && !name.is_ascii()
+    /// Whether an object can be there although a listing does not show its `name`. The
+    /// service makes the last three of signs that are not ASCII.
+    pub fn hides(self, name: &[u8]) -> bool {
+        let other = |byte: &u8| !byte.is_ascii() || b"K;`".contains(byte);
+        self == Self::Composed && name.iter().any(other)
     }
 
     /// Refuse to write two objects of which one would replace the other. No two of
@@ -72,6 +70,29 @@ impl Spelling {
             }
         }
         Ok(())
+    }
+}
+
+/// A way to encode all letters of a name.
+pub(super) type Form = fn(&str) -> Cow<'_, str>;
+
+/// With as few characters as possible, as Cloudflare does.
+pub(super) fn composed(name: &str) -> Cow<'_, str> {
+    match name.is_ascii() {
+        true => name.into(),
+        false => ComposingNormalizerBorrowed::new_nfc().normalize(name),
+    }
+}
+
+/// With each accent on its own.
+pub(super) fn decomposed(name: &str) -> Cow<'_, str> {
+    DecomposingNormalizerBorrowed::new_nfd().normalize(name)
+}
+
+pub(super) fn path_in(form: Form, path: &[u8]) -> Cow<'_, [u8]> {
+    match std::str::from_utf8(path).map(form) {
+        Ok(Cow::Owned(path)) => path.into_bytes().into(),
+        _ => path.into(),
     }
 }
 

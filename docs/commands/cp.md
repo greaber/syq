@@ -247,10 +247,11 @@ destination that can tell them apart.
 
 Cloudflare R2 takes two Unicode spellings of a name for one object, such as `é`
 written as one character or as `e` and an accent. Syq refuses to copy two files
-with such names there. Copies from AWS S3, and copies between buckets with
-`--mapping`, don't notice this, so one file replaces the other. `syq mv` always
-does. Name a folder there in the spelling that `syq ls` shows, or commands that
-list it stop with an error.
+with such names there. A copy between buckets that
+[starts before it knows all names](../object-storage.md#large-prefixes), or that
+reads them from a `--mapping`, doesn't notice this, and one file replaces the
+other. `syq mv` always does. Name a folder there in the spelling that `syq ls`
+shows, or commands that list it stop with an error.
 
 Syq never replaces a directory with a non-directory or the reverse, even an
 empty one; move or remove the conflicting entry first.

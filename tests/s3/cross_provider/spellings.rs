@@ -4,8 +4,13 @@ use super::provider_copies::{store_at, CLOUDFLARE};
 use super::*;
 
 /// The way that Cloudflare itself encodes them, and another one. In byte order, which is
-/// that of listings, the other one comes first in the first pair and last in the second.
-const NAMES: [[&str; 2]; 2] = [["caf\u{e9}", "cafe\u{301}"], ["\u{c5}", "\u{212b}"]];
+/// that of listings, the other one comes first in the first pair and last in the others.
+/// The third is the sign for Kelvin, and a name in ASCII.
+const NAMES: [[&str; 2]; 3] = [
+    ["caf\u{e9}", "cafe\u{301}"],
+    ["\u{c5}", "\u{212b}"],
+    ["300K", "300\u{212a}"],
+];
 
 fn both_ways() -> impl Iterator<Item = [&'static str; 2]> {
     NAMES.into_iter().flat_map(|[a, b]| [[a, b], [b, a]])

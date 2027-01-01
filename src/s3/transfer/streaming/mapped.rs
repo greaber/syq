@@ -477,7 +477,7 @@ impl Engine {
                 || self
                     .mapping_roots()
                     .is_ok_and(|(base, target)| {
-                        let spelling = self.options.spelling();
+                        let spelling = self.spelling;
                         apart(&spelling.of(&base), &spelling.of(&target))
                     }))
     }

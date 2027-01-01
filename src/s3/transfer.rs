@@ -293,6 +293,8 @@ fn directory_key(path: &RelativePath) -> Vec<u8> {
 pub(super) struct Engine {
     args: Arc<Args>,
     options: Options,
+    /// How the service that the copy writes to tells names apart.
+    spelling: super::spelling::Spelling,
     client: Client,
     discovered_region: Option<client::DiscoveredRegion>,
     progress: Arc<Progress>,
@@ -799,6 +801,7 @@ impl Engine {
             bandwidth: (args.transfer.bwlimit_bytes != 0)
                 .then(|| crate::bwlimit::BandwidthLimit::new(args.transfer.bwlimit_bytes)),
             args,
+            spelling: options.spelling(),
             options,
             client,
             discovered_region,
@@ -972,7 +975,7 @@ impl Engine {
                 excluded,
                 single_object,
             } = tokio::task::spawn_blocking(move || local::upload_plan(&args)).await??;
-            let spelling = self.options.spelling();
+            let spelling = self.spelling;
             let files = plan.iter().filter(|s| s.kind() != ObjectKind::Dir);
             spelling.tell_apart(files.map(|source| source.key.as_str()))?;
             prune.spell(spelling);
@@ -2119,7 +2122,7 @@ impl Engine {
     /// Whether an object can be at `key` that listings show under another name, and
     /// the copy's policy is about what is there. Then it has to ask.
     fn hides(&self, key: &str) -> bool {
-        self.options.spelling().hides(key)
+        self.spelling.hides(key.as_bytes())
             && !discovery::trusts_absence(&self.args)
             && self.empty_destination.get().is_none()
     }
@@ -4187,7 +4190,7 @@ impl Engine {
             }
         }
         let mut overlap = server_copy::check_overlap(&copy_sources, &copy_targets);
-        let spelling = self.options.spelling();
+        let spelling = self.spelling;
         let mut respelled = false;
         for (key, _) in copy_sources.iter_mut().chain(&mut copy_targets) {
             if let Cow::Owned(name) = spelling.of(key) {
@@ -6783,6 +6786,7 @@ mod tests {
         let source_version = SourceVersion::new(&options, false);
         Engine {
             args,
+            spelling: options.spelling(),
             options,
             tuning,
             client: Client::from_conf(config),

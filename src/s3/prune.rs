@@ -1,5 +1,5 @@
 //! Destination claims and directory scopes for local/S3 pruning.
-use super::spelling::Spelling;
+use super::spelling::{composed, decomposed, path_in, Form, Spelling};
 use std::{borrow::Cow, collections::BTreeSet, ffi::OsStr, os::unix::ffi::OsStrExt};
 
 #[derive(Clone, Default)]
@@ -30,6 +30,10 @@ impl Plan {
         }
         self.spelling = spelling;
         for paths in [&mut self.claims, &mut self.protected, &mut self.files] {
+            let as_it_is = |path: &Vec<u8>| matches!(spelling.of_path(path), Cow::Borrowed(_));
+            if paths.iter().all(as_it_is) {
+                continue;
+            }
             let spelled = |path: Vec<u8>| match spelling.of_path(&path) {
                 Cow::Owned(path) => path,
                 Cow::Borrowed(_) => path,
@@ -99,19 +103,24 @@ impl Plan {
         let Some(matcher) = matcher else {
             return false;
         };
-        let ignored = |spelling: Spelling| {
-            let path = spelling.of_path(path);
+        let ignored = |form: Option<Form>| {
+            let in_form = |path| match form {
+                Some(form) => path_in(form, path),
+                None => Cow::Borrowed(path),
+            };
+            let path = in_form(path);
             // Each destination scope corresponds to a selected source root. Nested
             // roots restart anchoring, just as they do during source selection.
-            let scopes = self.scopes.iter().map(|root| spelling.of_path(root));
+            let scopes = self.scopes.iter().map(|root| in_form(root));
             let within = scopes.filter_map(|root| Some((root.len(), beneath(&path, &root)?)));
             let innermost = within.max_by_key(|(len, _)| *len);
             innermost.is_some_and(|(_, relative)| {
                 crate::scan::path_is_ignored(matcher, relative, directory)
             })
         };
-        // The source, or the rule, can have another name for it.
-        ignored(Spelling::Exact) || self.spelling != Spelling::Exact && ignored(self.spelling)
+        // A source can be ignored under another name of the same object.
+        let mut forms = [composed as Form, decomposed].into_iter();
+        ignored(None) || self.spelling.hides(path) && forms.any(|form| ignored(Some(form)))
     }
 }
 
@@ -196,34 +205,43 @@ mod tests {
         assert!(!recovery(b"old/normal.partial"));
     }
 
-    /// Names of Cloudflare can be in the bucket as an accent on its own encodes them.
+    /// Cloudflare can list an object under another name than that of its source.
     #[test]
     fn other_spellings_are_kept_and_ignored_as_well() {
-        let listed = |name: &str| format!("tree/{}/{name}", "cafe\u{301}").into_bytes();
-        let matcher = crate::scan::build_ignore(&["/ignored".into(), "/caf\u{e9}/old".into()]);
-        let matcher = matcher.unwrap();
-        for spelling in [Spelling::Exact, Spelling::Composed] {
-            let one = spelling == Spelling::Composed;
-            let mut plan = Plan::default();
-            plan.scope(b"tree");
-            plan.claim_file("tree/caf\u{e9}/claimed".as_bytes());
-            plan.spell(spelling);
-            plan.protect("tree/caf\u{e9}/protected".as_bytes());
-            assert_eq!(plan.keeps_object(&listed("claimed"), false), one);
-            assert_eq!(plan.keeps_object(&listed("protected"), false), one);
-            assert_eq!(plan.shields(&listed("protected/x")), one);
-            assert!(!plan.keeps_object(&listed("other"), false));
-            assert_eq!(plan.ignores(&listed("old"), false, matcher.as_ref()), one);
-            // Beneath a root of its own.
-            assert!(!plan.ignores(&listed("ignored"), false, matcher.as_ref()));
-            plan.scope("tree/caf\u{e9}".as_bytes());
-            assert_eq!(
-                plan.ignores(&listed("ignored"), false, matcher.as_ref()),
-                one
-            );
-            // As it was before.
-            plan.scope(&listed("x")[..listed("x").len() - 2]);
-            assert!(plan.ignores(&listed("ignored"), false, matcher.as_ref()));
+        const NAMES: [&str; 2] = ["caf\u{e9}", "cafe\u{301}"];
+        for (ours, listed) in [(NAMES[0], NAMES[1]), (NAMES[1], NAMES[0])] {
+            let ours = |name: &str| format!("tree/{ours}{name}").into_bytes();
+            let listed = |name: &str| format!("tree/{listed}{name}").into_bytes();
+            let rules = [
+                "/ignored".into(),
+                format!("/{}/old", &NAMES[0]),
+                "/cafe*/*.tmp".into(),
+            ];
+            let matcher = crate::scan::build_ignore(&rules).unwrap();
+            let matcher = matcher.as_ref();
+            for spelling in [Spelling::Exact, Spelling::Composed] {
+                let one = spelling == Spelling::Composed;
+                let mut plan = Plan::default();
+                plan.scope(b"tree");
+                plan.claim_file(&ours("/claimed"));
+                plan.spell(spelling);
+                plan.protect(&ours("/protected"));
+                assert_eq!(plan.keeps_object(&listed("/claimed"), false), one);
+                assert_eq!(plan.keeps_object(&listed("/protected"), false), one);
+                assert_eq!(plan.shields(&listed("/protected/x")), one);
+                assert!(!plan.keeps_object(&listed("/other"), false));
+                for name in ["/old", "/x.tmp"] {
+                    // One of the two is as the rule has it.
+                    let both = [ours(name), listed(name)];
+                    let ignored = both.map(|path| plan.ignores(&path, false, matcher));
+                    assert!(ignored.contains(&true) && ignored.contains(&false) != one);
+                }
+                // The rule is for what is right beneath a root.
+                assert!(!plan.ignores(&listed("/ignored"), false, matcher));
+                plan.scope(&ours(""));
+                assert_eq!(plan.ignores(&listed("/ignored"), false, matcher), one);
+                assert!(plan.ignores(&ours("/ignored"), false, matcher));
+            }
         }
     }
 

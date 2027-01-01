@@ -62,7 +62,7 @@ impl Engine {
             return Ok(());
         };
         // The sources are spelled so, too.
-        let spelling = self.options.spelling();
+        let spelling = self.spelling;
         let in_source = |key: &&str| {
             let key = spelling.of(key);
             sources.iter().any(|(source, prefix)| match prefix {
