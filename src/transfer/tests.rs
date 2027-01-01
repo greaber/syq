@@ -3990,6 +3990,85 @@ fn no_worker_stays_counted_when_files_change_during_the_copy() {
 }
 
 #[test]
+fn a_short_read_in_a_mixed_group_returns_only_the_unanswered_suffix() {
+    let sched = Arc::new(Sched::new(1 << 20, 1 << 20));
+    for (n, size) in [16384, 512, 16384, 512, 16384].into_iter().enumerate() {
+        sched.push_file(pipeline_job(&[b'a' + n as u8], size));
+    }
+    sched.scan_done();
+    sched.read_in_portions(true);
+    let Item::File(first) = sched.next() else {
+        panic!("no file")
+    };
+    assert_eq!(sched.begin_fast_batch(1, 5), 5);
+    let mut batch = vec![first];
+    batch.extend(sched.take_small(16384, 4, u64::MAX));
+    batch.sort_unstable();
+    assert_eq!(batch, [0, 1, 2, 3, 4]);
+    sched.mark_fast(4);
+    let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+    worker.gate = Gate::new(4);
+    worker.batch_budget.fast_reads = true;
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.same_host = true;
+    opts.dst_remote = false;
+    assert!(opts
+        .small_file_copies
+        .set(SmallFileCopies {
+            read_from: Some(1),
+            checked_from: None,
+            clone_all: false
+        })
+        .is_ok());
+    // The sender returns only b. The receiver can also take a and c.
+    // A second worker may have taken the last two before the next request.
+    worker.src = Box::new(AnsweringConn {
+        answer: |request| {
+            let Request::ReadSmallBatch(reads) = request else {
+                panic!("unexpected request")
+            };
+            assert_eq!(reads.len(), 2);
+            assert_eq!(reads[0].path, b"b");
+            assert_eq!(reads[1].path, b"d");
+            let data = vec![0; 512];
+            Response::SmallBlocks(vec![Ok(SmallBlock {
+                source: Some(pipeline_job(b"b", 512).entry.to_entry()),
+                hash: content_digest(&data),
+                data,
+            })])
+        },
+        replies: Default::default(),
+    });
+    worker.dst = Box::new(AnsweringConn {
+        answer: {
+            let sched = sched.clone();
+            move |request| {
+                let Request::PutSmallBatch(puts) = request else {
+                    panic!("unexpected request")
+                };
+                assert_eq!(puts.len(), 3);
+                assert_eq!(puts[0].path, b"a-dst");
+                assert_eq!(puts[0].clone_of.as_ref().unwrap().method, SmallCopy::Read);
+                assert_eq!(puts[1].data.len(), 512);
+                assert_eq!(puts[2].path, b"c-dst");
+                assert_eq!(puts[2].clone_of.as_ref().unwrap().method, SmallCopy::Read);
+                let mut taken = Vec::new();
+                while let Some(Item::File(file)) = sched.take(false, None) {
+                    taken.push(file);
+                }
+                taken.sort_unstable();
+                assert_eq!(taken, [3, 4]);
+                Response::Applied(vec![Ok(Applied::Done); 3])
+            }
+        },
+        replies: Default::default(),
+    });
+    worker.fast_batch(&mut batch).unwrap();
+    assert_eq!(batch, [0, 1, 2]);
+    assert_eq!(worker.progress.files_done.load(Relaxed), 3);
+}
+
+#[test]
 fn files_that_a_slow_read_leaves_are_copied_once_by_whoever_takes_them() {
     for (peer, lost) in [(false, false), (true, false), (false, true)] {
         let sched = Arc::new(Sched::new(512, 8192));

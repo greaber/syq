@@ -337,6 +337,7 @@ fn ordinary_local_batches_let_the_receiver_read_the_larger_files() {
     }
     for (dst, args) in [
         ("parallel", &["--performance-tuning=workers=4"][..]),
+        ("automatic", &[]),
         ("one", &["--performance-tuning=workers=1"]),
         ("two", &["--performance-tuning=workers=2"]),
         ("cap", &["--resource-limits=workers=2"]),
@@ -357,6 +358,9 @@ fn ordinary_local_batches_let_the_receiver_read_the_larger_files() {
             ])
             .args(args)
             .env("SYQ_TEST_SMALL_CLONES", t.path("clones"));
+        if dst == "parallel" {
+            command.args(["--stats", "--results", &t.s("results")]);
+        }
         if dst == "sync" {
             command.env("SYQ_TEST_COPY_LOCAL_NFS_SYNC", "1");
         }
@@ -372,6 +376,27 @@ fn ordinary_local_batches_let_the_receiver_read_the_larger_files() {
         sizes.sort_unstable();
         if dst == "parallel" && buffered {
             assert_eq!(sizes, [16384, 32768, 65536]);
+            let records = fs::read_to_string(t.path("results")).unwrap();
+            let activity = records
+                .lines()
+                .rev()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .find_map(|record| record.get("activity").cloned())
+                .expect("activity with --stats");
+            let read: u64 = activity["endpoints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| {
+                    row["label"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("destination worker")
+                })
+                .flat_map(|row| row["cumulative_actors"].as_array().unwrap())
+                .map(|actor| actor["bytes"]["source_read"].as_u64().unwrap_or(0))
+                .sum();
+            assert_eq!(read, (16 + 32 + 64) << 10, "{activity}");
         } else if dst != "parallel" {
             assert!(sizes.is_empty(), "{dst}: {sizes:?}");
         }

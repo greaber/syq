@@ -2842,10 +2842,19 @@ impl FsOps {
             .context(NotCloned::ThisFile)?;
         let size = metadata.len();
         let buffered = || {
+            #[cfg(debug_assertions)]
+            Self::delay_small_read();
             let mut data = vec![0; size as usize];
+            let reading = unobserved.is_none().then(|| {
+                self.operation
+                    .span(crate::transfer_observations::Stage::SourceRead)
+            });
             source
                 .read_exact_at(&mut data, 0)
                 .context(NotCloned::ThisFile)?;
+            if let Some(reading) = reading {
+                reading.bytes(size);
+            }
             self.write_small_contents(stage, &data, unobserved)
         };
         if clone.method == SmallCopy::Read {

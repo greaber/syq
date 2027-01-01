@@ -5713,6 +5713,9 @@ fn run_transfer(
     let read_from = local_source
         .filter(|_| {
             maximum_workers > 2
+                && initial_destination_filesystem
+                    .as_ref()
+                    .is_some_and(|fs| !fs.synchronous)
                 && opts.copy_policy(bwlimit.is_some()).prefer_whole_files()
                 && !clones_small
                 && !opts.sparse
@@ -5720,8 +5723,6 @@ fn run_transfer(
                 && !opts.removes_sources()
         })
         .map(|source| source.device);
-    #[cfg(debug_assertions)]
-    let read_from = read_from.filter(|_| std::env::var_os("SYQ_TEST_CLONE_SMALL_FILES").is_none());
     if clones_small || checked_from.is_some() || read_from.is_some() {
         let _ = opts.small_file_copies.set(SmallFileCopies {
             clone_all: clones_small,

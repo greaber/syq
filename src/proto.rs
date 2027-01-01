@@ -2662,6 +2662,9 @@ pub(crate) struct DestinationFilesystemInfo {
     /// None rather than a misleading zero.
     pub available_inodes: Option<u64>,
     pub empty: Option<bool>,
+    /// Linux writes on this mount, even ordinary ones, wait for
+    /// storage. The sender can overlap them with its reads.
+    pub synchronous: bool,
     /// The directory lies on a network filesystem (Linux NFS, SMB, Ceph or
     /// FUSE), where each file operation can cost a round trip. Senders and
     /// receivers share an exact build, so the field needs no fallback.

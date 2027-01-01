@@ -1444,6 +1444,16 @@ impl Worker {
             }
         }
         let valid = Self::record_small_batch_reply(&sent, response, results);
+        // A slow group may have waited for its source. Let the sender
+        // time the next read. Never report time spent writing as reading.
+        if self.batch_budget.fast_reads
+            && self
+                .sched
+                .read_portion()
+                .is_some_and(|limit| completed.saturating_duration_since(started) >= limit)
+        {
+            self.batch_budget.fast_reads = false;
+        }
         // A valid reply can still report a full destination. Stop local
         // workers before refilling the window. Already issued writes drain
         // and their individual results are reported as usual.
@@ -1544,7 +1554,7 @@ impl Worker {
             std::time::Instant,
             Option<Portion>,
             // By file, what came with the listing (`early_contents`), and
-            // whether the receiver clones it.
+            // how the receiver takes its contents.
             (
                 Vec<Option<std::result::Result<SmallBlock, WireError>>>,
                 Vec<Option<SmallCopy>>,
@@ -1630,9 +1640,12 @@ impl Worker {
                     let count = requests.len();
                     let mut portion = None;
                     if count > 0 {
-                        // The reply to one ends after some of the files, which
-                        // have to be the first of the group.
-                        if self.opts.same_host && self.sharing.is_some() && count == group.len() {
+                        // Mixed local reads can stop early too. The receiver
+                        // reads its files only after this reply.
+                        if self.opts.same_host
+                            && self.sharing.is_some()
+                            && (count == group.len() || copies.contains(&Some(SmallCopy::Read)))
+                        {
                             portion = self.sched.read_portion().map(|limit| Portion {
                                 limit,
                                 since: std::time::Instant::now(),
@@ -1668,7 +1681,7 @@ impl Worker {
                     match small_blocks(response, least..=count) {
                         Ok(blocks) => {
                             if let Some(portion) = portion {
-                                self.end_portion(portion, &mut group, blocks.len());
+                                self.end_portion(portion, &mut group, blocks.len(), &copies);
                             }
                             (blocks, waited)
                         }
@@ -1705,6 +1718,11 @@ impl Worker {
                 }
                 let mut blocks = blocks.into_iter();
                 let mut listed = listed.into_iter();
+                // While measuring storage, leave the next reads available
+                // to idle workers until this receiver is ready for more.
+                let receiver_reads = count < group.len()
+                    && self.sched.read_portion().is_some()
+                    && copies.contains(&Some(SmallCopy::Read));
                 let mut puts = Vec::new();
                 let mut sent = Vec::new();
                 for (idx, method) in group.zip(copies) {
@@ -1788,15 +1806,15 @@ impl Worker {
                         self.close_behind_files(files_sent);
                     }
                 }
-                if writes.len() >= write_window
-                    && !self.receive_small_batch(
+                while writes.len() >= write_window || (receiver_reads && !writes.is_empty()) {
+                    if !self.receive_small_batch(
                         writes.pop_front().expect("pending batch"),
                         jobs,
                         results,
                         early.as_ref(),
-                    )?
-                {
-                    break;
+                    )? {
+                        break 'issuing;
+                    }
                 }
             }
             Ok(())
@@ -1889,12 +1907,6 @@ impl Worker {
             .is_some_and(|capacity| capacity.compact(self.gate.active(), self.id));
     }
 
-    /// The resource ceiling may have fallen since the scan started.
-    fn small_read_device(&self) -> Option<u64> {
-        let device = self.opts.small_file_copies.get()?.read_from?;
-        (self.gate.resource_limit() > 2).then_some(device)
-    }
-
     fn reads_small(device: Option<u64>, job: &WorkerJob) -> bool {
         // On smaller files, checking the source again costs more
         // than sending its contents with the request.
@@ -1922,7 +1934,16 @@ impl Worker {
         if !policy.allows_receiver_copy() {
             return vec![None; jobs.len()];
         }
-        let device = self.small_read_device();
+        // Let the sender measure storage latency before moving reads,
+        // and keep its read-ahead when few workers are running. Even
+        // a fixed worker count may have run into a resource limit.
+        let device = which.read_from.filter(|_| {
+            if self.sched.read_portion().is_some() {
+                self.gate.active() > 2 && self.batch_budget.fast_reads
+            } else {
+                self.gate.resource_limit() > 2
+            }
+        });
         let unclonable = which
             .clone_all
             .then(|| self.opts.unclonable_devices.lock().unwrap());
@@ -1938,7 +1959,7 @@ impl Worker {
                 || (which.checked_from == Some(job.entry.dev) && self.opts.has_expected_for(job))
             {
                 Some(SmallCopy::TryClone)
-            } else if Self::reads_small(device, job) {
+            } else if Self::reads_small(device, job) && !self.opts.has_expected_for(job) {
                 Some(SmallCopy::Read)
             } else {
                 None
@@ -1968,17 +1989,34 @@ impl Worker {
 
     /// A read of `group` ended after so many files. Let any worker read the
     /// rest, and tell the tuner about slow ones.
-    fn end_portion(&mut self, portion: Portion, group: &mut std::ops::Range<usize>, files: usize) {
+    fn end_portion(
+        &mut self,
+        portion: Portion,
+        group: &mut std::ops::Range<usize>,
+        files: usize,
+        copies: &[Option<SmallCopy>],
+    ) {
         let took = portion.since.elapsed();
         self.batch_budget.note_read(files, took, portion.limit);
         if took >= portion.limit {
             self.sched
                 .note_slow_read(portion.since, portion.delivered, files);
         }
-        let read = group.start + files;
-        if let Some(batch) = self.sharing.as_ref().filter(|_| read < group.end) {
-            self.sched.return_unread(batch, read..group.end);
-            group.end = read;
+        // Only the files the sender read have a block in the reply.
+        // Split just before its first unanswered request, keeping the
+        // receiver's intervening files with the answered requests.
+        if files == group.len() {
+            return;
+        }
+        let next = copies
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.is_none())
+            .nth(files);
+        if let (Some(batch), Some((next, _))) = (&self.sharing, next) {
+            let unread = group.start + next;
+            self.sched.return_unread(batch, unread..group.end);
+            group.end = unread;
         }
     }
 
@@ -2032,8 +2070,13 @@ impl Worker {
         let local_checks = self.opts.same_host && !self.opts.mapping_expected_hashes.is_empty();
         let mut checks = 0;
         // A slow read by the receiver keeps this group busy. Leave
-        // the next few files available to other workers.
-        let device = self.small_read_device();
+        // the next few files available to other workers. Allow for
+        // workers joining after the groups have been formed.
+        let device = self
+            .opts
+            .small_file_copies
+            .get()
+            .and_then(|it| it.read_from);
         let mut reads = 0;
         let mut groups = Vec::new();
         let mut start = 0;
@@ -2066,7 +2109,7 @@ impl Worker {
                     || path_bytes.saturating_add(source_bytes) > SOURCE_BATCH_PATH_BYTES
                     || i - start >= group_files.min(first_limit.files)
                     || (check && checks >= 4)
-                    || (read && reads >= 8)
+                    || (read && reads >= crate::sched::SLOW_PORTION_FILES)
                     || !replies.fits(
                         job.paths.dst_len(),
                         || jobs[start..i].iter().map(reply_hint).sum(),
