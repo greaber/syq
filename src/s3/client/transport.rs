@@ -50,7 +50,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::{net::TcpStream, time::Instant};
+use tokio::{net::TcpStream, sync::Semaphore, time::Instant};
 use tower_service::Service;
 
 mod ahead;
@@ -499,8 +499,7 @@ fn with_http1(mut tls: rustls::ClientConfig) -> Arc<rustls::ClientConfig> {
     tls.alpn_protocols = vec![b"http/1.1".to_vec()];
     Arc::new(tls)
 }
-/// Let the usual HTTPS connector finish a TCP connection after the group
-/// has decided whether to go on to TLS without a waiting request.
+/// Lets the usual HTTPS connector go on with a TCP connection that is there.
 struct Connected(Option<TokioIo<tcp::Listed>>);
 impl Service<http::Uri> for Connected {
     type Response = TokioIo<tcp::Listed>;
@@ -542,32 +541,49 @@ async fn connect_to(
         }
         None => return Err(std::io::Error::other("missing scheme").into()),
     }
-    let tls = certificates(&https).await?;
-    let negotiated = |http2: &Config| {
-        http2
-            .get_or_init(|| {
-                let mut config = (*tls).clone();
-                config.alpn_protocols.insert(0, b"h2".to_vec());
-                Arc::new(config)
-            })
-            .clone()
-    };
-    if let Some(http2) = http2 {
-        if let Some(turn) = tcp.turn.clone() {
-            let connected = Connected(Some(tcp.call(uri.clone()).await?));
-            let tls = if turn.offers_http2() {
-                negotiated(&http2)
-            } else {
-                tls
-            };
-            return HttpsConnector::from((connected, tls)).call(uri).await;
-        }
-        return HttpsConnector::from((tcp, negotiated(&http2)))
-            .call(uri)
-            .await;
+    let mut tls = certificates(&https).await?;
+    let connected = tcp.call(uri.clone()).await?;
+    let offers_http2 = || tcp.turn.as_ref().is_none_or(Turn::offers_http2);
+    if let Some(http2) = http2.filter(|_| offers_http2()) {
+        let negotiated = || {
+            let mut config = (*tls).clone();
+            config.alpn_protocols.insert(0, b"h2".to_vec());
+            Arc::new(config)
+        };
+        tls = http2.get_or_init(negotiated).clone();
     }
-    HttpsConnector::from((tcp, tls)).call(uri).await
+    let secure = |connected| {
+        let connected = Connected(Some(connected));
+        HttpsConnector::from((connected, tls.clone())).call(uri.clone())
+    };
+    let first = secure(connected);
+    let another = async {
+        tokio::time::sleep(LATE).await;
+        let _one_at_a_time = ANOTHER.acquire().await?;
+        let mut tcp = Tcp {
+            patience: None,
+            turn: None,
+            ..tcp.clone()
+        };
+        secure(tcp.call(uri.clone()).await?).await
+    };
+    tokio::select! {
+        result = first => result,
+        Ok(stream) = another => {
+            if let Some(turn) = &tcp.turn {
+                turn.is_replaced();
+            }
+            Ok(stream)
+        }
+    }
 }
+/// A TLS handshake that takes longer than this gets another connection beside it. The copy
+/// uses the one that is ready first. On about one new connection in 10,000, AWS doesn't
+/// answer at all, and on the next one at once.
+const LATE: Duration = Duration::from_secs(1);
+/// Over a slow path, hundreds can take that long, and more of them would only add to that.
+/// So all that wait get one at a time.
+static ANOTHER: Semaphore = Semaphore::const_new(1);
 
 async fn certificates(
     https: &OnceLock<Arc<rustls::ClientConfig>>,

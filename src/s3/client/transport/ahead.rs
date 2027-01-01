@@ -158,6 +158,8 @@ struct Seen {
     /// ready to be used.
     went_on: Vec<usize>,
     ready: Vec<Option<Instant>>,
+    /// Those that another connection took the place of. How long that took tells nothing.
+    replaced: Vec<usize>,
     /// An unused opening owns its socket until claimed or expired.
     /// Let the pool claim it synchronously without extending its life.
     shared: Vec<Option<(Weak<Socket>, Duration)>>,
@@ -176,6 +178,7 @@ impl Together {
             spaced: false,
             went_on: Vec::with_capacity(connections),
             ready: vec![None; connections],
+            replaced: Vec::new(),
             shared: vec![None; connections],
         };
         let seen = Mutex::new(seen);
@@ -264,6 +267,10 @@ impl Turn {
         together.comes(place);
         together.go[place].notified().await;
         together.seen.lock().unwrap().went_on.push(place);
+    }
+    /// Another connection is ready in its place.
+    pub fn is_replaced(&self) {
+        self.0.seen.lock().unwrap().replaced.push(self.1);
     }
 }
 /// How much later each of these was than the one before, if most have a time. Whatever
@@ -595,7 +602,9 @@ impl Ahead {
                 .await??;
                 let now = Instant::now();
                 let mut seen = together.seen.lock().unwrap();
-                seen.ready[place] = Some(now);
+                if !seen.replaced.contains(&place) {
+                    seen.ready[place] = Some(now);
+                }
                 if let Ready::Shared(socket) = &ready {
                     seen.shared[place] = Some((Arc::downgrade(socket), now.duration_since(since)));
                 }

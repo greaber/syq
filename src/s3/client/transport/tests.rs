@@ -1,5 +1,6 @@
 use super::*;
 use aws_smithy_runtime_api::client::runtime_components::RuntimeComponentsBuilder;
+use futures_util::StreamExt as _;
 use rustls::{pki_types::PrivatePkcs8KeyDer, ServerConfig, ServerConnection, StreamOwned};
 use std::{
     io::{Read, Write},
@@ -58,6 +59,45 @@ pub(in crate::s3) fn certified() -> (ServerConfig, rustls::ClientConfig) {
         .with_root_certificates(roots)
         .with_no_client_auth();
     (config, trust)
+}
+
+/// A service can accept a connection and then not answer its handshake. Another one beside it
+/// takes its place, but all that wait get only one at a time.
+#[tokio::test]
+async fn a_handshake_without_an_answer_gets_another_connection() {
+    const WAITING: usize = 3;
+    let (config, trust) = certified();
+    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let to = format!("https://{}/", listener.local_addr().unwrap());
+    let to: http::Uri = to.parse().unwrap();
+    let accept = || async { listener.accept().await.unwrap().0 };
+    let connect = Connect::new(Arc::default(), Some(trust), false);
+    let began = Instant::now();
+    let mut connected: futures_util::stream::FuturesUnordered<_> = (0..WAITING)
+        .map(|_| tokio::spawn(connect.clone().call(to.clone())))
+        .collect();
+    let mut silent = Vec::new();
+    for _ in 0..WAITING {
+        silent.push(accept().await);
+    }
+    assert!(began.elapsed() < LATE);
+    for _ in 1..WAITING {
+        let another = accept().await;
+        assert!(began.elapsed() >= LATE);
+        let more = tokio::time::timeout(Duration::from_millis(100), listener.accept());
+        assert!(more.await.is_err());
+        let (served, stream) = tokio::join!(tls.accept(another), connected.next());
+        served.unwrap();
+        stream.unwrap().unwrap().unwrap();
+    }
+    // The last one gets another, too, but its own is ready first.
+    let _another = accept().await;
+    let served = silent.into_iter().map(|silent| tls.accept(silent));
+    let served = futures_util::future::join_all(served).await;
+    assert_eq!(served.iter().filter(|served| served.is_ok()).count(), 1);
+    connected.next().await.unwrap().unwrap().unwrap();
+    assert!(began.elapsed() < CONNECT_TIMEOUT);
 }
 
 /// A service cannot have stored an upload before all of it was sent.
