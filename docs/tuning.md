@@ -114,17 +114,41 @@ while the current one is still arriving. This requires two slots for the
 [listing](object-storage.md#listing-large-prefixes) and a single,
 undivided scan of the prefix.
 
-On a direct download the service must support HTTP/2. Syq can also share
-the connection to a storage helper even when the service uses HTTP/1.1,
-unless a link on either side has a bandwidth limit. If the listing stops,
-one request may go unused. Syq waits until it needs the page before retrying.
+For a direct download, syq can use a spare stream on the same HTTP/2
+connection. With HTTP/1.1, syq can use an idle connection when it first
+checks a directory that already has files. This requires a parallel
+check for subdirectories that returned hundreds of object names.
+Syq skips that check if it has file records from an earlier copy.
+Syq won't open a connection just to ask early.
+
+With a storage helper, syq can share the connection to the helper even
+when the service uses HTTP/1.1, unless a link on either side has a bandwidth
+limit. On either route, one request may go unused if the listing stops.
+Syq waits until it needs the page before retrying.
+
+When you name each source, syq checks the objects individually. On a
+direct download from a distant service, it can reuse the connections
+from those checks for the reads. With up to 2,560 small objects, syq
+keeps using HTTP/1.1. With more, it can try HTTP/2 after reusing up
+to 64 connections for the first reads. The number of simultaneous
+attempts grows with the work left, up to 64. When replacing an existing
+file, a range request starting at the first byte can use a free stream
+on one of those connections. If syq runs out of local ports, it can also
+use a stream that becomes free while the request waits for a port.
+
+This choice requires a complete plan with no object over 14,600 bytes,
+room for at least 512 objects and requests at once, automatic request
+tuning, retries enabled and no bandwidth limit. An HTTP/1.1 service
+may still see extra connections. More reads in flight can increase
+peak memory.
 
 In a batch of [stream callbacks](stream-mappings.md), syq can also share
 connections for small buffered uploads and the first read of each object
 (up to 16 KiB), even if the object is larger. This works both directly and
 through a storage helper. Syq can reuse connections opened for metadata
-checks before opening more. Other ranged reads, retries of these callback
-requests, large or empty uploads and uploads streamed from disk use HTTP/1.1.
+checks before opening more. Other callback ranges, retries of these
+callback requests, large or empty uploads and uploads streamed from disk
+use HTTP/1.1.
 
 If syq finishes listing before it starts a download and all objects
 are small, it can double the number of requests in flight to a distant
@@ -145,10 +169,16 @@ So uploading thousands of small files can open thousands of connections at
 once. That takes CPU time and memory, and if the server can't accept them that
 fast, some of them wait for a second. Files of up to about 14 KB on average
 start with fewer connections where that is enough, such as over a slow link.
+With files of 256 KiB or more on average, up to 24 MiB each, syq goes by how many
+uploads keep a path of 10 Gbit/s busy, given their size and how soon the service
+answers. Smaller ones start with no more than that. Files of 1 MiB or more start
+with 32 uploads, and go on with that many as soon as the first ones show that the
+path is fast, which takes more than 1 Gbit/s. This needs Linux.
 Each connection needs a local port, and a closed one can hold its port for a
-minute. If several such uploads in a row use up the ports, syq says so and waits
-for a free one. If an upload is slow, try a lower limit, such as
-`--resource-limits s3-requests=512`.
+minute. On Linux 6.3 or later, connections to S3 services leave about a quarter
+of the ports to other programs. If several such uploads in a row use up the
+ports that syq can take, it says so and waits for one. If an upload is slow, try
+a lower limit, such as `--resource-limits s3-requests=512`.
 
 With two services, `--performance-tuning s3-requests=N` sets a count for
 each service. Use `--resource-limits s3-requests=N` for a single ceiling

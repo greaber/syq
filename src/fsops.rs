@@ -474,7 +474,15 @@ pub(crate) fn test_race_barrier(ready_env: &str, continue_env: &str, label: &str
         let mut next_progress = started + std::time::Duration::from_secs(5);
         loop {
             match File::open(&continuation) {
-                Ok(_) => return Ok(()),
+                Ok(mut file) => {
+                    // It can be a directory as well.
+                    let mut how = Vec::new();
+                    if file.read_to_end(&mut how).is_ok() && how == b"once" {
+                        // The next one waits again.
+                        let _ = fs::remove_file(&continuation);
+                    }
+                    return Ok(());
+                }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => {
                     return Err(error).with_context(|| {

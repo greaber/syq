@@ -7,8 +7,7 @@
 //! It bounds how long a connection takes, by `CONNECT_TIMEOUT` whatever a
 //! request asks for, since all share one pool. `cancel::client` wraps it, and
 //! bounds how long a response takes, except for that to an upload.
-use super::{super::dns::CoalescingDns, CONNECT_TIMEOUT};
-use crate::conn::{ASKS, ASKS_EVERY};
+use super::{super::dns::CoalescingDns, continuations, CONNECT_TIMEOUT};
 use aws_smithy_runtime_api::{
     box_error::BoxError,
     client::{
@@ -29,22 +28,18 @@ use hyper_rustls::{HttpsConnector, MaybeHttpsStream};
 use hyper_util::{
     client::legacy::{
         self,
-        connect::{
-            capture_connection, dns::Name, CaptureConnection, HttpConnector as TcpConnector,
-        },
+        connect::{capture_connection, CaptureConnection},
     },
     rt::{TokioExecutor, TokioIo, TokioTimer},
 };
 use std::{
     error::Error,
     future::Future,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     pin::Pin,
-    sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
-        Arc, Mutex, OnceLock, Weak,
-    },
+    sync::{atomic::Ordering::Relaxed, Arc, OnceLock, Weak},
     task::{Context, Poll},
+    time::Duration,
 };
 use tokio::{net::TcpStream, time::Instant};
 use tower_service::Service;
@@ -53,6 +48,7 @@ mod ahead;
 mod multiplex;
 mod pool;
 mod ports;
+mod tcp;
 use ahead::Turn;
 pub(in crate::s3) use ahead::{Ahead, Cost};
 pub(in crate::s3) use multiplex::{callback_request, whole_object};
@@ -254,12 +250,16 @@ impl Transport {
             Pool::Fresh | Pool::Apart => None,
             _ => self.small.choose(&request),
         };
-        // The walk gives a preview one poll and drops it if no stream
-        // was ready. Don't start a handshake or send over HTTP/1.
-        if !turn.as_ref().is_some_and(multiplex::Turn::has_stream)
-            && super::continuations::previewing()
-        {
-            return HttpConnectorFuture::new(std::future::pending());
+        // The walk can share an existing stream or use a spare HTTP/1
+        // connection. Do not start a handshake to get the next page early.
+        if continuations::previewing() {
+            let ready = match &turn {
+                Some(turn) => turn.has_stream(),
+                None => pool == Pool::Usual && on_spare(&request),
+            };
+            if !ready {
+                return HttpConnectorFuture::new(std::future::pending());
+            }
         }
         match turn {
             Some(turn) => HttpConnectorFuture::new(turn.send(request, self.usual.clone(), reuse)),
@@ -269,6 +269,17 @@ impl Transport {
             None => http1(&self.usual, request, reuse, true),
         }
     }
+}
+
+tokio::task_local! {
+    /// This listing is likely to benefit from an idle HTTP/1.1 connection.
+    pub(super) static USE_SPARE: bool;
+}
+
+fn on_spare(request: &http::Request<SdkBody>) -> bool {
+    // Both dispatch and response handling must agree on which requests
+    // can use the idle pool while the earlier page is still in flight.
+    USE_SPARE.try_with(|use_spare| *use_spare).unwrap_or(false) && continuations::listing(request)
 }
 
 /// Give a request that could have a body, but has none, a length of zero, as
@@ -292,19 +303,53 @@ fn http1(
     patience: bool,
 ) -> HttpConnectorFuture {
     let connection = capture_connection(&mut request);
+    ask(pool, request, connection, reuse, patience.then_some(None))
+}
+/// `connection` tells which one the request gets. With `patience` it waits for a port, and
+/// that tells while it does if somebody wants to know.
+fn ask(
+    pool: &legacy::Client<Connect, SdkBody>,
+    request: http::Request<SdkBody>,
+    connection: CaptureConnection,
+    reuse: Option<pool::Wait>,
+    patience: Option<Option<ports::Waits>>,
+) -> HttpConnectorFuture {
     if let Some(capture) = request.extensions().get::<CaptureSmithyConnection>() {
         let connection = connection.clone();
         capture.set_connection_retriever(move || metadata(&connection));
     }
     let Waited(held) = request.extensions().get().cloned().unwrap_or_default();
-    let response = pool.request(request);
+    let listing = continuations::interested() && on_spare(&request);
+    let mut response = pool.request(request);
     HttpConnectorFuture::new(async move {
+        let follow = listing.then(Instant::now);
+        let preview = (listing && continuations::previewing()).then(|| connection.clone());
         let asks = pool::Asks {
             wait: reuse,
             capture: connection,
-            held: patience.then(|| held.clone()),
+            patience: patience.map(|waits| (held.clone(), waits)),
         };
-        let mut response = asks.request(response).await.map_err(classify)?;
+        let mut response = asks
+            .request(async {
+                if let Some(connection) = preview {
+                    // Hyper checks the idle pool before asking Connect for a new
+                    // socket. A failed checkout, even a retry on a stale socket,
+                    // leaves this page for the ordinary request.
+                    let first = futures_util::poll!(&mut response);
+                    if connection.connection_metadata().is_none()
+                        || matches!(&first, Poll::Ready(Err(e)) if e.is_connect())
+                    {
+                        return std::future::pending().await;
+                    }
+                    continuations::submitted().await;
+                    if let Poll::Ready(result) = first {
+                        return result;
+                    }
+                }
+                response.await
+            })
+            .await
+            .map_err(classify)?;
         if held.load(Relaxed) {
             response.extensions_mut().insert(Held);
         }
@@ -313,8 +358,15 @@ fn http1(
         if response.body().is_end_stream() {
             tokio::task::yield_now().await;
         }
-        HttpResponse::try_from(response.map(SdkBody::from_body_1_x))
-            .map_err(|error| ConnectorError::other(error.into(), None))
+        let follow = continuations::can_watch(follow, &response);
+        HttpResponse::try_from(response.map(|body| {
+            if follow {
+                SdkBody::from_body_1_x(continuations::watch(body))
+            } else {
+                SdkBody::from_body_1_x(body)
+            }
+        }))
+        .map_err(|error| ConnectorError::other(error.into(), None))
     })
 }
 
@@ -376,7 +428,7 @@ impl std::fmt::Display for ConnectTimedOut {
 }
 impl Error for ConnectTimedOut {}
 
-type Stream = MaybeHttpsStream<TokioIo<TcpStream>>;
+type Stream = MaybeHttpsStream<TokioIo<tcp::Listed>>;
 type Config = Arc<OnceLock<Arc<rustls::ClientConfig>>>;
 type Connecting<T> = Pin<Box<dyn Future<Output = Result<T, BoxError>> + Send>>;
 
@@ -394,7 +446,7 @@ impl Connect {
             names: CoalescingDns::default(),
             short_of_memory,
             ahead: Arc::downgrade(&ahead),
-            ports: Arc::default(),
+            ports: Arc::new(ports::Ports::of_syq()),
             patience: None,
             turn: None,
         };
@@ -409,9 +461,9 @@ fn with_http1(mut tls: rustls::ClientConfig) -> Arc<rustls::ClientConfig> {
 }
 /// Let the usual HTTPS connector finish a TCP connection after the group
 /// has decided whether to go on to TLS without a waiting request.
-struct Connected(Option<TokioIo<TcpStream>>);
+struct Connected(Option<TokioIo<tcp::Listed>>);
 impl Service<http::Uri> for Connected {
-    type Response = TokioIo<TcpStream>;
+    type Response = TokioIo<tcp::Listed>;
     type Error = BoxError;
     type Future = std::future::Ready<Result<Self::Response, BoxError>>;
 
@@ -496,6 +548,10 @@ impl Service<http::Uri> for Connect {
         self.tcp.poll_ready(cx)
     }
     fn call(&mut self, uri: http::Uri) -> Self::Future {
+        if continuations::previewing() {
+            // The one poll in http1 discards this error before the SDK sees it.
+            return Box::pin(async { Err("no idle listing connection".into()) });
+        }
         if let Some(stream) = multiplex::negotiated(&uri) {
             return Box::pin(async move { Ok(stream) });
         }
@@ -552,117 +608,53 @@ struct Tcp {
     patience: Option<ports::Patience>,
     turn: Option<Turn>,
 }
-/// When the name of the service was last known.
-type LookedUp = Arc<Mutex<Option<Instant>>>;
+impl Tcp {
+    /// Also returns how long this took once the address of the service was known.
+    async fn connect(&self, uri: &http::Uri) -> Result<(TcpStream, Duration), BoxError> {
+        let host = uri.host().ok_or("missing host")?.trim_matches(['[', ']']);
+        let https = uri.scheme() == Some(&http::uri::Scheme::HTTPS);
+        let port = uri.port_u16().unwrap_or(if https { 443 } else { 80 });
+        let found = match host.parse() {
+            Ok(address) => vec![address],
+            Err(_) => self.names.resolve_dns(host).await?,
+        };
+        let addresses = found.into_iter().map(|ip| SocketAddr::new(ip, port));
+        let began = Instant::now();
+        let stream = tcp::connect(addresses.collect(), self.ports.lowest).await?;
+        Ok((stream, began.elapsed()))
+    }
+}
 impl Service<http::Uri> for Tcp {
-    type Response = TokioIo<TcpStream>;
+    type Response = TokioIo<tcp::Listed>;
     type Error = BoxError;
-    type Future = Connecting<TokioIo<TcpStream>>;
+    type Future = Connecting<TokioIo<tcp::Listed>>;
     fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
         Poll::Ready(Ok(()))
     }
     fn call(&mut self, uri: http::Uri) -> Self::Future {
-        // When the last attempt began, without any wait for a port before it.
-        let began = Arc::new(Mutex::new(Instant::now()));
-        let looked_up = LookedUp::default();
-        // The connector tries the addresses of one family after those of the other, and reports
-        // only what came of the last. If that is an error of this machine, another may be the
-        // reason. Then only those count that this machine can reach.
-        let bare = uri.host().unwrap_or_default().trim_matches(['[', ']']);
-        let one = bare.parse::<IpAddr>().is_ok();
-        let reachable = Arc::new(AtomicBool::new(one));
-        let names = Names {
-            dns: self.names.clone(),
-            looked_up: looked_up.clone(),
-            reachable: reachable.clone(),
-        };
-        let dns = self.names.clone();
-        let mut connector = TcpConnector::new_with_resolver(names);
-        connector.set_nodelay(true);
-        // `connect_to` handles both kinds of addresses.
-        connector.enforce_http(false);
-        connector.set_keepalive(Some(ASKS_EVERY));
-        connector.set_keepalive_interval(Some(ASKS_EVERY));
-        connector.set_keepalive_retries(Some(ASKS));
-        let ahead = self.ahead.clone();
-        let (short_of_memory, turn) = (self.short_of_memory, self.turn.clone());
-        let (ports, patience) = (self.ports.clone(), self.patience.clone());
+        let tcp = self.clone();
         Box::pin(async move {
-            if let Some(turn) = &turn {
+            if let Some(turn) = &tcp.turn {
                 turn.starts();
             }
-            let reaches = || {
-                let (dns, host) = (dns.clone(), uri.host().unwrap_or_default().to_owned());
-                async move {
-                    match host.trim_matches(['[', ']']).parse() {
-                        Ok(address) => ports::has_route(address),
-                        Err(_) => (dns.resolve_dns(&host).await)
-                            .is_ok_and(|found| found.into_iter().any(ports::has_route)),
-                    }
-                }
-            };
-            let connect = || {
-                *began.lock().unwrap() = Instant::now();
-                let (first, mut connector) = (connector.call(uri.clone()), connector.clone());
-                let (uri, reachable) = (uri.clone(), reachable.clone());
-                async move {
-                    match first.await {
-                        Err(error) if ports::is_ours(&error) && !reachable.swap(true, Relaxed) => {
-                            connector.call(uri).await
-                        }
-                        connected => connected,
-                    }
-                }
-            };
             // Those that are opened ahead of requests may never be needed.
-            let asked = turn.is_none();
-            let stream = ports
-                .connect(&uri, asked, patience.as_ref(), reaches, connect)
+            let asked = tcp.turn.is_none();
+            let connect = || tcp.connect(&uri);
+            let (stream, took) = tcp
+                .ports
+                .connect(&uri, asked, tcp.patience.as_ref(), connect)
                 .await?;
-            if short_of_memory {
-                keep_little_unsent(stream.inner());
+            if tcp.short_of_memory {
+                keep_little_unsent(&stream);
             }
-            if let Some(turn) = turn {
+            if let Some(turn) = tcp.turn {
                 turn.comes().await;
-                return Ok(stream);
+            } else if let Some(ahead) = tcp.ahead.upgrade() {
+                ahead.connected(&uri, took);
             }
-            if let Some(ahead) = ahead.upgrade() {
-                let began = *began.lock().unwrap();
-                let looked_up = *looked_up.lock().unwrap();
-                ahead.connected(&uri, looked_up.map_or(began, |at| at.max(began)).elapsed());
-            }
-            Ok(stream)
-        })
-    }
-}
-
-/// Looks up the names of services.
-#[derive(Clone, Debug)]
-struct Names {
-    dns: CoalescingDns,
-    looked_up: LookedUp,
-    /// Leave out the addresses that this machine cannot reach, unless it can reach none.
-    reachable: Arc<AtomicBool>,
-}
-impl Service<Name> for Names {
-    type Response = std::vec::IntoIter<SocketAddr>;
-    type Error = BoxError;
-    type Future = Connecting<Self::Response>;
-    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
-        Poll::Ready(Ok(()))
-    }
-    fn call(&mut self, name: Name) -> Self::Future {
-        let (dns, looked_up) = (self.dns.clone(), self.looked_up.clone());
-        let reachable = self.reachable.load(Relaxed);
-        Box::pin(async move {
-            let mut found = dns.resolve_dns(name.as_str()).await?;
-            if reachable {
-                found = ports::reachable(found, ports::has_route);
-            }
-            *looked_up.lock().unwrap() = Some(Instant::now());
-            // The connector sets the port.
-            let addresses = found.into_iter().map(|ip| SocketAddr::new(ip, 0));
-            Ok(addresses.collect::<Vec<_>>().into_iter())
+            let sockets = tcp.ahead.upgrade().map(|ahead| ahead.sockets.clone());
+            let stream = tcp::Listed::new(stream, sockets.unwrap_or_default());
+            Ok(TokioIo::new(stream))
         })
     }
 }

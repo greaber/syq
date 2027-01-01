@@ -613,7 +613,8 @@ async fn a_response_tells_whether_its_request_had_to_wait_for_a_port() {
     let client = SharedHttpClient::new(over(connect));
     let more = async {
         tokio::time::sleep(Duration::from_millis(400)).await;
-        ports.set_room(1);
+        // The next request may come before the connection of this one is free again.
+        ports.set_room(2);
     };
     let (response, ()) = tokio::join!(get(&client, &url), more);
     assert!(response.unwrap().extension::<Held>().is_some());
@@ -664,14 +665,14 @@ async fn each_shortage_has_a_wait_of_its_own() {
     let ports = ports::Ports::default();
     let connect = async |patience: bool, after: Duration, port: bool| {
         let capture = capture_connection(&mut http::Request::new(()));
-        let patience = patience.then(|| ports::Patience::new(capture, Arc::default()));
+        let patience = patience.then(|| ports::Patience::new(capture, Arc::default(), None));
         let connect = || async {
             tokio::time::sleep(after).await;
             let error = std::io::Error::from(std::io::ErrorKind::AddrNotAvailable);
-            port.then_some(()).ok_or(error)
+            port.then_some(()).ok_or(BoxError::from(error))
         };
         let began = Instant::now();
-        let connected = ports.connect(&to, true, patience.as_ref(), || async { true }, connect);
+        let connected = ports.connect(&to, true, patience.as_ref(), connect);
         (connected.await.is_ok(), began.elapsed())
     };
     const NOW: Duration = Duration::ZERO;
@@ -701,20 +702,6 @@ async fn each_shortage_has_a_wait_of_its_own() {
     assert!(first.0 && second.0);
 }
 
-/// A machine without IPv6 gets to know why it cannot connect over IPv4.
-#[test]
-fn only_addresses_with_a_route_count_if_there_are_any() {
-    use std::net::IpAddr;
-    let all: Vec<IpAddr> = ["2001:db8::1", "192.0.2.1", "2001:db8::2", "192.0.2.2"]
-        .map(|ip| ip.parse().unwrap())
-        .into();
-    let some = |has_route: fn(IpAddr) -> bool| ports::reachable(all.clone(), has_route);
-    assert_eq!(some(|ip| ip.is_ipv4()), [all[1], all[3]]);
-    assert_eq!(some(|_| true), all);
-    assert_eq!(some(|_| false), all);
-    assert!(ports::has_route("127.0.0.1".parse().unwrap()));
-}
-
 /// If the name of the service cannot be looked up for a moment, that says nothing about ports,
 /// so the wait for one goes on to the same end.
 #[tokio::test(start_paused = true)]
@@ -734,11 +721,8 @@ async fn a_failed_lookup_does_not_begin_another_wait_for_a_port() {
     };
     let capture = || capture_connection(&mut http::Request::new(()));
     loop {
-        let patience = ports::Patience::new(capture(), Arc::default());
-        let reaches = async || true;
-        let error = ports
-            .connect(&to, true, Some(&patience), &reaches, connect)
-            .await;
+        let patience = ports::Patience::new(capture(), Arc::default(), None);
+        let error = ports.connect(&to, true, Some(&patience), connect).await;
         if source::<ResolveDnsError>(&*error.unwrap_err()).is_none() {
             break;
         }
@@ -793,4 +777,341 @@ async fn a_connection_that_has_got_a_port_is_finished() {
     };
     let limit = Duration::from_secs(20);
     tokio::time::timeout(limit, requests).await.unwrap();
+}
+
+/// The listing can use an idle metadata connection. It must not open
+/// another one for a preview, even if the idle connection goes away.
+#[tokio::test]
+async fn an_http1_listing_can_start_the_next_page_on_an_idle_connection() {
+    use crate::s3::{client::continuations, listing::engine::Page};
+    use aws_smithy_types::byte_stream::ByteStream;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+        sync::Notify,
+    };
+
+    async fn read(wire: &mut TcpStream, path: &str) {
+        let mut line = Vec::new();
+        while !line.ends_with(b"\r\n\r\n") {
+            line.push(wire.read_u8().await.unwrap());
+        }
+        assert!(String::from_utf8(line)
+            .unwrap()
+            .starts_with(&format!("GET /{path} ")));
+    }
+
+    const START: &str = "<ListBucketResult><IsTruncated>true</IsTruncated>\
+        <NextContinuationToken>B</NextContinuationToken><Contents>";
+    const END: &str = "<Key>item</Key></Contents></ListBucketResult>";
+    const EMPTY: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    #[derive(PartialEq, Eq)]
+    enum Spare {
+        None,
+        Cold,
+        Ready,
+        ClosesAfterRequest,
+    }
+    for spare in [
+        Spare::None,
+        Spare::Cold,
+        Spare::Ready,
+        Spare::ClosesAfterRequest,
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let client = http_client_for(Default::default(), None, false);
+        let prepared = Mutex::new(Vec::new());
+        let read_header = Notify::new();
+        let wire = async {
+            let (mut current, _) = listener.accept().await.unwrap();
+            read(&mut current, "?list-type=2&continuation-token=A").await;
+            // Delay the reply to qualify for overlap. Keep the real clock
+            // while using TCP so it cannot jump to the connection deadline.
+            tokio::time::sleep(crate::s3::tuning::HIGH_LATENCY).await;
+            current
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{START}",
+                        START.len() + END.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let (mut idle, _) = listener.accept().await.unwrap();
+            read(&mut idle, "metadata").await;
+            let answer: &[u8] = if spare == Spare::None {
+                b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+            } else {
+                EMPTY
+            };
+            idle.write_all(answer).await.unwrap();
+            read_header.notified().await;
+            if spare == Spare::Cold {
+                // A short directory reply left the second connection idle,
+                // but it has not yet carried a full page.
+                assert!(prepared.lock().unwrap().is_empty());
+                current.write_all(END.as_bytes()).await.unwrap();
+                read(&mut idle, "?list-type=2&continuation-token=B").await;
+                idle.write_all(EMPTY).await.unwrap();
+                return;
+            }
+            assert_eq!(*prepared.lock().unwrap(), [true]);
+            if spare != Spare::None {
+                // Do not finish A until the service actually receives B.
+                read(&mut idle, "?list-type=2&continuation-token=B").await;
+                if spare == Spare::ClosesAfterRequest {
+                    drop(idle);
+                } else {
+                    idle.write_all(EMPTY).await.unwrap();
+                }
+                current.write_all(END.as_bytes()).await.unwrap();
+            } else {
+                assert!(futures_util::poll!(Box::pin(listener.accept())).is_pending());
+                // Both connections close. Only the ordinary request opens one.
+                current.write_all(END.as_bytes()).await.unwrap();
+                let (mut next, _) = listener.accept().await.unwrap();
+                read(&mut next, "?list-type=2&continuation-token=B").await;
+                next.write_all(EMPTY).await.unwrap();
+            }
+        };
+        let walk = async {
+            let pages = continuations::Continuations::default();
+            let send = |token: String| {
+                let (client, base, read_header, prepared) =
+                    (&client, &base, &read_header, &prepared);
+                async move {
+                    let url = format!("{base}/?list-type=2&continuation-token={token}");
+                    if token == "B" {
+                        prepared.lock().unwrap().push(continuations::previewing());
+                    }
+                    let response = get(client, &url).await?;
+                    if token == "B" {
+                        assert!(response.status().is_success());
+                        return Ok(Page::default());
+                    }
+                    get(client, &format!("{base}/metadata")).await.unwrap();
+                    let mut stream = ByteStream::new(response.into_body());
+                    let mut data = Vec::new();
+                    while let Some(bytes) = stream.next().await {
+                        data.extend_from_slice(&bytes.unwrap());
+                        if data.len() == START.len() {
+                            read_header.notify_one();
+                        }
+                    }
+                    assert_eq!(data, format!("{START}{END}").as_bytes());
+                    Ok(Page {
+                        next: Some("B".to_owned()),
+                        ..Default::default()
+                    })
+                }
+            };
+            assert_eq!(
+                pages.page("A", send).await.unwrap().next.as_deref(),
+                Some("B")
+            );
+            // A broken connection belongs to B. The caller still gets A.
+            let next = pages.page("B", send).await;
+            if spare == Spare::ClosesAfterRequest {
+                assert!(matches!(next, Err(e) if e.is::<ConnectorError>()));
+            } else {
+                next.unwrap();
+            }
+        };
+        let walk = super::USE_SPARE.scope(spare != Spare::Cold, walk);
+        tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(wire, walk) })
+            .await
+            .expect("listing did not finish");
+        let expected: &[bool] = if spare == Spare::Cold {
+            &[false]
+        } else if spare == Spare::None {
+            &[true, false]
+        } else {
+            &[true]
+        };
+        assert_eq!(*prepared.lock().unwrap(), expected);
+    }
+}
+
+#[tokio::test]
+async fn only_a_substantial_parallel_probe_allows_http1_page_overlap() {
+    use crate::s3::{
+        client::{list_limited, throttling_tests::client, ListOptions, Object},
+        listing::{engine::split::Expected, S3},
+        seen::Seen,
+    };
+
+    #[derive(Debug, Clone)]
+    struct Directory {
+        files: usize,
+        probe: usize,
+        split: bool,
+        children: Arc<Mutex<usize>>,
+        used: Arc<Mutex<Vec<bool>>>,
+    }
+    impl HttpConnector for Directory {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            let query = request.uri().split_once('?').unwrap().1;
+            let fields = url::form_urlencoded::parse(query.as_bytes())
+                .collect::<std::collections::HashMap<_, _>>();
+            let probe = fields.contains_key("delimiter");
+            let (start, end, truncated) = if fields["prefix"] != "dir/" {
+                *self.children.lock().unwrap() += 1;
+                (0, 0, false)
+            } else if probe {
+                (0, self.probe, !self.split)
+            } else {
+                let start = fields.get("continuation-token").map_or(0, |token| {
+                    self.used.lock().unwrap().push(
+                        super::USE_SPARE
+                            .try_with(|use_spare| *use_spare)
+                            .unwrap_or(false),
+                    );
+                    token.parse::<usize>().unwrap()
+                });
+                let end = (start + 1000).min(self.files);
+                (start, end, end < self.files)
+            };
+            let mut xml = format!("<ListBucketResult><IsTruncated>{truncated}</IsTruncated>");
+            if truncated {
+                xml.push_str(&format!(
+                    "<NextContinuationToken>{end}</NextContinuationToken>"
+                ));
+            }
+            for i in start..end {
+                xml.push_str(&format!(
+                    "<Contents><Key>dir/{i:04}</Key><Size>1</Size></Contents>"
+                ));
+            }
+            if probe && self.split {
+                for child in ["a", "b"] {
+                    xml.push_str(&format!(
+                        "<CommonPrefixes><Prefix>dir/{child}/</Prefix></CommonPrefixes>"
+                    ));
+                }
+            }
+            xml.push_str("</ListBucketResult>");
+            HttpConnectorFuture::ready(Ok(HttpResponse::new(
+                200.try_into().unwrap(),
+                SdkBody::from(xml),
+            )))
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Start {
+        Ordinary,
+        SavedPlan,
+        Split,
+        Streaming,
+    }
+
+    async fn walk(seen: &Seen, files: usize, probe: usize, start: Start, allowed: bool) {
+        let used = Arc::new(Mutex::new(Vec::new()));
+        let children = Arc::new(Mutex::new(0));
+        let service = client(Directory {
+            files,
+            probe,
+            split: start == Start::Split,
+            children: children.clone(),
+            used: used.clone(),
+        });
+        if start == Start::SavedPlan {
+            let store = S3 {
+                client: service.clone(),
+                bucket: "bucket".into(),
+                divides: false,
+            };
+            let keys: Vec<_> = (0..600)
+                .map(|i| format!("dir/{}/{i:04}", i / 300))
+                .collect();
+            seen.expect(Expected::new(&store, "dir/", keys.len(), |i| &keys[i]).unwrap());
+        }
+        let mut delivered = 0;
+        let mut accept = |_: &crate::s3::listing::engine::Entry| {
+            delivered += 1;
+            Ok(())
+        };
+        let listing = list_limited(
+            &service,
+            Some("https://store.invalid"),
+            "bucket",
+            "dir/",
+            8,
+            ListOptions {
+                overlap_pages: true,
+                each: if start == Start::Streaming {
+                    Some(&mut accept)
+                } else {
+                    None
+                },
+                seen: Some(seen),
+                again: seen.is_empty(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(listing.into_objects().len() + delivered, files);
+        if start == Start::Streaming {
+            assert!(delivered > 1000);
+            assert!(used.lock().unwrap().iter().all(|&early| !early));
+            return;
+        }
+        if start == Start::Split {
+            assert_ne!(*children.lock().unwrap(), 0);
+        }
+        assert_eq!(
+            *used.lock().unwrap(),
+            vec![allowed; (files - 1) / 1000],
+            "files {files}, probe {probe}, start {start:?}"
+        );
+    }
+
+    for (probe, start, allowed) in [
+        (1000, Start::Ordinary, true),
+        (500, Start::Ordinary, true),
+        (499, Start::Ordinary, false),
+        (1000, Start::SavedPlan, false),
+        // The delimiter page names two children, but doesn't agree with
+        // the first ordinary page. Newer idle connections can be cold.
+        (500, Start::Split, false),
+    ] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let seen = Seen::open_in(temp.path(), "dir/");
+        walk(&seen, 1500, probe, start, allowed).await;
+    }
+
+    // On a repeat, the spare may have carried only a metadata check.
+    // Even a long listing doesn't guarantee it has warmed up.
+    let temp = crate::test_support::tempdir().unwrap();
+    let open = || Seen::open_in(temp.path(), "dir/");
+    let seen = open();
+    for i in 0..8000 {
+        seen.learn(
+            &Object {
+                key: format!("dir/{i:04}"),
+                size: 1,
+                etag: "\"a\"".into(),
+                version: None,
+                metadata: None,
+                checksums: Default::default(),
+                mtime: 1,
+            },
+            100,
+        );
+    }
+    seen.save();
+    for (files, start, allowed) in [
+        (7999, Start::Ordinary, false),
+        (8000, Start::Streaming, false),
+        (8000, Start::Ordinary, false),
+        (3000, Start::Ordinary, false),
+    ] {
+        let seen = open();
+        assert!(!seen.is_empty());
+        walk(&seen, files, 0, start, allowed).await;
+        seen.save();
+    }
 }

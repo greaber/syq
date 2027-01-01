@@ -1,4 +1,5 @@
 use super::Route;
+mod at_once;
 mod authorization;
 mod checkpoint;
 pub(in crate::s3) mod comparison;
@@ -475,6 +476,8 @@ struct PreparedUpload {
     payload: Option<Payload>,
     metadata: Metadata,
     must_be_new: bool,
+    /// Try only once, as others will follow.
+    once: bool,
     multipart: Option<PreparedMultipart>,
     metadata_update: Option<super::metadata_copy::Prepared>,
 }
@@ -722,6 +725,8 @@ impl Engine {
             Some(outage.clone()),
         )
         .await?;
+        options
+            .ensure_replaces_nothing(args.copy_policy.if_exists, args.native.target_existence)?;
         anyhow::ensure!(
             authorization.is_none()
                 || args.storage.signing.is_some()
@@ -898,6 +903,26 @@ impl Engine {
         }
     }
 
+    fn prepare_downloads(&self, whole: bool, plan: &[Download], workers: usize) {
+        let small = self
+            .tuning
+            .requests
+            .planned_downloads(whole, plan.iter().map(|job| job.size));
+        // Named files have no initial listing on which to negotiate HTTP/2.
+        // Leave the lookup connections alone until we know no large download
+        // will need them for its ranges. With only a few workers we
+        // might never get past the first 64 reads to try HTTP/2.
+        if small
+            && self.options.gateway.is_none()
+            && self.authorization.is_none()
+            && self.tuning.far()
+            && self.tuning.request_capacity().min(workers) >= 2 * super::tuning::FAR_SMALL_REQUESTS
+            && plan.iter().all(|job| job.source_object.is_some())
+        {
+            self.tuning.ahead().named_downloads(plan.len());
+        }
+    }
+
     async fn copy(self: Arc<Self>) -> Result<()> {
         if self.options.route.between_buckets() {
             return self.server_copy().await;
@@ -932,6 +957,22 @@ impl Engine {
             if !self.args.delete {
                 unchanged = self.take_unchanged(&mut plan);
             }
+            let regular = |sources: &[Source]| -> u64 {
+                let files = sources.iter().filter(|s| s.kind() == ObjectKind::File);
+                files.map(|source| source.meta.len).sum()
+            };
+            let several = plan.len() > 1;
+            let (mut files, mut bytes) = (0, 0);
+            if !listed && self.sends_at_once(&plan) {
+                (files, bytes) = (plan.len(), regular(&plan));
+                let all = (files + unchanged.len(), bytes + regular(&unchanged));
+                self.progress.files_total.store(all.0 as u64, Relaxed);
+                self.progress.bytes_total.store(all.1, Relaxed);
+                // What is left is copied as if there had been nothing else.
+                plan = self.send_new(plan).await?;
+                files -= plan.len();
+                bytes -= regular(&plan);
+            }
             // The listing that follows the plan first makes sure that there is
             // something to list. After the one above, a few files are sooner
             // asked about at once.
@@ -940,7 +981,7 @@ impl Engine {
                 .filter(|source| self.remembered_upload(source).is_none())
                 .filter(|source| !recall::Compared::shown(*source, &self));
             let many = discovery::BACKGROUND_KEYS;
-            if !listed || unknown.take(many).count() == many {
+            if several && !plan.is_empty() && (!listed || unknown.take(many).count() == many) {
                 self.discover_destination(&mut plan, &prune.scopes, |source| {
                     source.key.as_str().into()
                 })
@@ -962,16 +1003,12 @@ impl Engine {
             };
             self.progress
                 .files_total
-                .store((plan.len() + unchanged.len()) as u64, Relaxed);
+                .store((files + plan.len() + unchanged.len()) as u64, Relaxed);
             // Only multipart sources can retain a file. Count them while
             // totaling bytes so small neighbors need no reserved slots.
             let mut largest = 0;
             let mut multipart_files = 0;
-            let mut bytes = unchanged
-                .iter()
-                .filter(|source| source.kind() == ObjectKind::File)
-                .map(|source| source.meta.len)
-                .sum();
+            bytes += regular(&unchanged);
             for source in &plan {
                 largest = largest.max(source.meta.len);
                 if source.kind() == ObjectKind::File {
@@ -1146,9 +1183,7 @@ impl Engine {
                 ..
             } = plan;
             let workers = self.object_workers(plan.iter().map(|s| s.size))?;
-            self.tuning
-                .requests
-                .planned_downloads(whole, plan.iter().map(|job| job.size));
+            self.prepare_downloads(whole, &plan, workers.limit());
             self.progress.files_total.store(plan.len() as u64, Relaxed);
             self.progress
                 .bytes_total
@@ -1771,7 +1806,7 @@ impl Engine {
         key: impl for<'a> Fn(&'a T) -> std::borrow::Cow<'a, str>,
     ) -> Result<()> {
         // A copy between buckets may have listed all of it beside the source.
-        if plan.len() < 2 || (!self.args.delete && self.upload_keys.get().is_some()) {
+        if !self.args.delete && self.upload_keys.get().is_some() {
             return Ok(());
         }
         if self.args.existing || self.args.ignore_existing {
@@ -2000,6 +2035,9 @@ impl Engine {
     /// What `listed` will say about `key`, if the listings have already
     /// decided it.
     fn known(&self, position: usize, key: &str) -> Option<Listed> {
+        if self.target_is_new() {
+            return Some(Listed::Absent);
+        }
         discovery::known(
             &self.args,
             self.upload_keys.get(),
@@ -2178,6 +2216,7 @@ impl Engine {
             payload: None,
             metadata,
             must_be_new: false,
+            once: false,
             multipart: None,
             metadata_update: Some(update),
         })))
@@ -2246,6 +2285,7 @@ impl Engine {
         multipart_files: usize,
         position: Option<usize>,
     ) -> Result<UploadPreparation> {
+        let listed = self.or_absent(listed);
         if (self.args.ignore_existing && matches!(listed, Listed::Present(_) | Listed::Copied(_)))
             || (self.args.existing && listed == Listed::Absent)
         {
@@ -2327,10 +2367,12 @@ impl Engine {
             )));
         }
 
+        // The key of a directory's marker can also hold an object with contents.
+        let conflicts = existing.as_ref().is_some_and(|object| {
+            source.kind() != ObjectKind::Dir || object.kind() != ObjectKind::Dir
+        });
         anyhow::ensure!(
-            source.kind() == ObjectKind::Dir
-                || existing.is_none()
-                || self.args.copy_policy.if_exists != Some(crate::cli::IfExists::Error),
+            !conflicts || self.args.copy_policy.if_exists != Some(crate::cli::IfExists::Error),
             CopyProblem::Conflict(format!(
                 "destination already exists: {} (--if-exists=error)",
                 source.key
@@ -2351,9 +2393,7 @@ impl Engine {
             )));
         }
         let size = source.object_size();
-        let protected_existing = self.args.protects_existing_contents()
-            && existing.is_some()
-            && source.kind() != ObjectKind::Dir;
+        let protected_existing = self.args.protects_existing_contents() && conflicts;
         anyhow::ensure!(
             !protected_existing
                 || existing
@@ -2425,7 +2465,9 @@ impl Engine {
             self.progress.add_bytes(size);
             return Ok(UploadPreparation::Finished(Outcome::Copied(size)));
         }
-        if size > part_size && source.kind() == ObjectKind::File && !self.args.dry_run {
+        // Other versions and settings send smaller files in parts, too.
+        let parts = size > part_size.min(super::tuning::MIN_UPLOAD_PART);
+        if parts && source.kind() == ObjectKind::File && !self.args.dry_run {
             part_size = self.resumable_part(&source.key, size, part_size);
         }
         let algorithm = Algorithm::for_upload(
@@ -2481,18 +2523,16 @@ impl Engine {
             _ => None,
         };
         unread &= comparison_algorithm.is_none() || compared.is_some();
+        let is_file = source.kind() == ObjectKind::File;
+        let small = size <= part_size && size <= HELD_UPLOAD_LIMIT;
         // Storage-authorized uploads prepare all files before sending
         // any, so they must never reserve or wait for these buffers.
-        let reservation = if self.authorization.is_none()
-            && source.kind() == ObjectKind::File
-            && size <= part_size
-            && size <= HELD_UPLOAD_LIMIT
-        {
+        let reservation = if self.authorization.is_none() && is_file && small {
             self.reserve_upload_buffer(size).await?
         } else {
             None
         };
-        let turn = if size > part_size && source.kind() == ObjectKind::File && !unread {
+        let turn = if is_file && !small && !unread {
             self.turn_to_read_first().await?
         } else {
             None
@@ -2706,6 +2746,7 @@ impl Engine {
             payload,
             metadata,
             must_be_new,
+            once: false,
             multipart,
             metadata_update: None,
         };
@@ -2760,18 +2801,23 @@ impl Engine {
             payload,
             metadata,
             must_be_new,
+            once,
             multipart,
             metadata_update: _,
         } = prepared;
         let _interval = self.progress.copying_interval();
         // The service's time just before the request that stores the object.
         let sending;
+        let started = std::time::Instant::now();
         let etag = if size <= part_size || source.kind() != ObjectKind::File {
             let checksum = checksums.first().map(String::as_str);
             let mut slot = self.tuning.requests.acquire().await;
             sending = self.tuning.service_clock();
-            let sent = self
-                .upload_request(&source.key, None, algorithm, checksum, &slot)
+            let mut request = self.upload_request(&source.key, None, algorithm, checksum, &slot);
+            if once {
+                (request.retries, request.outage) = (0, None);
+            }
+            let sent = request
                 .send(
                     async {
                         let body = request_payload(payload.as_ref(), &source).await?;
@@ -3124,7 +3170,12 @@ impl Engine {
             source.open()?;
         }
         if let Some(seen) = self.seen.get() {
-            let sent = sending..=self.tuning.service_clock();
+            let now = self.tuning.service_clock();
+            // Without a response before this one, the upload tells the time itself.
+            let sent = match sending {
+                i64::MIN => now.saturating_sub(started.elapsed().as_secs() as i64 + 1)..=now,
+                sending => sending..=now,
+            };
             seen.uploaded(&source.key, size, etag.as_deref(), &metadata, sent);
         }
         Ok(Outcome::Copied(size))
@@ -3222,9 +3273,8 @@ impl Engine {
             }
         }
     }
-    /// The part size to upload `key` with: that of an interrupted upload to
-    /// go on with, or else `planned`. The automatic size depends on the rest
-    /// of the batch, which may have changed since.
+    /// The part size to upload `key` with, after an interrupted upload that is recorded.
+    /// The automatic size depends on the rest of the batch, which may have changed since.
     fn resumable_part(&self, key: &str, size: u64, planned: u64) -> u64 {
         #[derive(Deserialize)]
         struct Recorded {
@@ -3233,10 +3283,11 @@ impl Engine {
         if !self.options.automatic_part_size {
             return planned;
         }
-        State::peek(&self.identity(key, "upload"))
-            .map(|old: Recorded| old.part_size)
-            .filter(|&part| super::tuning::automatic_upload_part(part, size))
-            .unwrap_or(planned)
+        let old = State::peek(&self.identity(key, "upload"));
+        old.map_or(planned, |old: Recorded| {
+            let parts = (planned, self.usual_upload_part());
+            super::tuning::resumable_upload_part(old.part_size, size, parts)
+        })
     }
     async fn prepare_multipart(
         &self,
@@ -4341,7 +4392,7 @@ impl Engine {
         let clock = self.tuning.service_clock();
         let known_version = job.source_object.as_deref();
         let known_version = known_version.and_then(|object| object.version.as_deref());
-        let initial = if get_first {
+        let (object, initial) = if get_first {
             let slot = initial_slot.insert(self.tuning.requests.acquire().await);
             let get = self.source_version.request(known_version, |version| {
                 self.client
@@ -4355,17 +4406,13 @@ impl Engine {
                     .send()
             });
             let get = client::whole_object(job.size, get);
-            Some(slot.run(get).await.map_err(client::get_error)?)
-        } else {
-            None
-        };
-        let object = if let Some(output) = &initial {
+            let output = slot.run(get).await.map_err(client::get_error)?;
             let chosen = self.options.source_version.as_deref();
             let received = output.version_id();
             client::check_planned_version(&job.key, chosen, known_version, received)?;
             let expected_version = chosen.or(known_version);
             let object =
-                client::from_get(&job.key, job.size, range_size, expected_version, output)?;
+                client::from_get(&job.key, job.size, range_size, expected_version, &output)?;
             if let Some(known) = job.source_object.as_deref() {
                 anyhow::ensure!(
                     object.etag == known.etag && object.size == known.size,
@@ -4373,26 +4420,31 @@ impl Engine {
                 );
             }
             self.learn(&object, clock);
-            object
+            (object, Some(output))
         } else if let Some(object) = job.source_object.as_deref() {
-            object.clone()
+            (object.clone(), None)
         } else if let Some(marker) = marker {
-            marker
+            (marker, None)
         } else {
             // The check is a request like any other, within the same limit;
             // its slot is free again before a transfer takes one.
             let ask_checksums = self.uses_provider_checksums()
                 && existing.is_some_and(|m| m.is_file() && m.len == job.size);
-            client::whole_object(job.size, self.source_head(&job.key, ask_checksums))
-                .await?
-                .map(|(object, _)| object)
-                .inspect(|object| self.learn(object, clock))
-                .ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        "S3 source disappeared after listing",
-                    )
-                })?
+            // Only allocate space for a separate HEAD when we need one.
+            let object = Box::pin(client::whole_object(
+                job.size,
+                self.source_head(&job.key, ask_checksums),
+            ))
+            .await?
+            .map(|(object, _)| object)
+            .inspect(|object| self.learn(object, clock))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "S3 source disappeared after listing",
+                )
+            })?;
+            (object, None)
         };
         // A HEAD can supersede a stale listing. Balance the actual size
         // then, but keep the original layout for a latency-only change.
@@ -5310,6 +5362,7 @@ impl Engine {
         // Writer task and skips creating a partial if a GET or digest fails.
         if object.size <= INLINE_DOWNLOAD {
             let mut chunks = Vec::new();
+            let compared = matches!(body, SingleBody::Compared(..));
             let hash = match body {
                 SingleBody::Compared(body, slot) => {
                     // Hold the GET's request slot through bandwidth pacing,
@@ -5357,6 +5410,10 @@ impl Engine {
                 expected.verify(&hasher.finalize())?;
             }
             self.check_cancelled()?;
+            // One kept from a comparison holds space that others need until it is
+            // written. Without that, their contents are fetched twice.
+            let arrived = (!compared).then(|| self.tuning.requests.arrived());
+            let _arrived = arrived.flatten();
             let size = object.size;
             let file = new_files::NewFile {
                 engine: self.clone(),
@@ -6633,6 +6690,75 @@ mod tests {
             cancel_wake: Default::default(),
             uploads: Default::default(),
         }
+    }
+
+    #[test]
+    fn only_a_complete_plan_of_tiny_named_files_can_change_reuse() {
+        let object = Object {
+            key: "key".into(),
+            size: 4096,
+            etag: "etag".into(),
+            version: None,
+            metadata: None,
+            checksums: Default::default(),
+            mtime: 10,
+        };
+        let job = Download {
+            kind: ObjectKind::File,
+            expression_path: String::new(),
+            expression_destination_path: String::new(),
+            key: object.key.clone(),
+            path: "path".into(),
+            size: object.size,
+            source_object: Some(Box::new(object)),
+            copy_source: None,
+            mapping: None,
+        };
+        let initial = super::super::tuning::FAR_SMALL_REQUESTS;
+        let room = 2 * initial;
+        let check = |jobs: &[Download], whole, ms, workers, extra: &[&str]| {
+            let args = ["cp", "--from", "s3://bucket", "key", "--as", "path"];
+            let copy = engine(&[&args[..], extra].concat());
+            if copy.options.retries > 0 {
+                copy.tuning.follow_requests(|| (0, 0));
+            }
+            copy.tuning.observe_control(Duration::from_millis(ms));
+            // Give the plan room independent of this host's descriptor limit.
+            copy.tuning.configure(initial, room, true);
+            copy.prepare_downloads(whole, jobs, workers);
+            copy.tuning.ahead().named_files().is_some()
+        };
+        let mut jobs = vec![job; room];
+        assert!(check(&jobs[..1], true, 150, room, &[]));
+        assert!(!check(&jobs, false, 150, room, &[]));
+        assert!(!check(&jobs, true, 2, room, &[]));
+        assert!(!check(&jobs, true, 150, 64, &[]));
+        assert!(!check(&jobs, true, 150, initial, &[]));
+        assert!(!check(&jobs, true, 150, room, &["--s3-retries=0"]));
+        assert!(!check(
+            &jobs,
+            true,
+            150,
+            room,
+            &["--performance-tuning=s3-requests=512"]
+        ));
+        assert!(!check(
+            &jobs,
+            true,
+            150,
+            room,
+            &["--resource-limits=s3-requests=256"]
+        ));
+        assert!(check(&jobs, true, 150, room, &[]));
+        let next = super::super::tuning::FIRST_TRIP + 1;
+        let last = jobs.last_mut().unwrap();
+        last.size = next;
+        last.source_object.as_mut().unwrap().size = next;
+        assert!(!check(&jobs, true, 150, room, &[]));
+        let last = jobs.last_mut().unwrap();
+        last.size = 4096;
+        last.source_object = None;
+        assert!(!check(&jobs, true, 150, room, &[]));
     }
 
     #[test]

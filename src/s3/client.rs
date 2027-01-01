@@ -1825,8 +1825,8 @@ pub(super) struct ListOptions<'a> {
     /// The listing then returns only the others.
     ///
     /// A directory's marker comes before anything in the directory. So this gets
-    /// nothing from a store whose listings are divided otherwise than by
-    /// directory. Once a page is out of order, it only gets more markers.
+    /// nothing from a directory bucket, which lists in any order. Once a page is out
+    /// of order, it only gets more markers.
     pub each: Option<&'a mut Each<'a>>,
     /// The request limit that all pages but the first count against, as copies
     /// can run beside them.
@@ -1849,6 +1849,8 @@ struct Given<'a, 'b> {
     /// How many are directly under the prefix, and whether `keys` leaves any out.
     direct: usize,
     forgotten: bool,
+    /// Whether the listing divides even a prefix with many of them.
+    divides: bool,
 }
 impl Given<'_, '_> {
     /// Give `entry` to `each` if the listing `offers` it, or return it. What was
@@ -1876,7 +1878,7 @@ impl Given<'_, '_> {
         // listed by directory, now or later. So it will not start over, and
         // where these are is of no use.
         self.direct += usize::from(!entry.key[prefix.len()..].contains('/'));
-        self.forgotten |= self.direct > super::listing::engine::split::PAGE;
+        self.forgotten |= !self.divides && self.direct > super::listing::engine::split::PAGE;
         if self.forgotten {
             self.keys = Vec::new();
         } else {
@@ -1948,6 +1950,8 @@ pub(super) async fn list_limited(
     /// Notes refusals of requests that an exact-prefix IAM policy may deny.
     struct Checked<'a> {
         continuations: Option<continuations::Continuations<'a>>,
+        /// The parallel directory check returned a substantial page.
+        use_spare: AtomicBool,
         inner: &'a listing::S3,
         root: &'a str,
         discovery_denied: AtomicBool,
@@ -2033,10 +2037,11 @@ pub(super) async fn list_limited(
                 if let Some((stream, token)) = self.continuations.as_ref().zip(token) {
                     if prefix == self.root && !delimiter && start_after.is_none() {
                         let (source, root) = (self.inner, self.root);
-                        return stream
-                            .page(token, |next| async move {
-                                source.page(root, false, Some(&next), None).await
-                            })
+                        let page = stream.page(token, |next| async move {
+                            source.page(root, false, Some(&next), None).await
+                        });
+                        return transport::USE_SPARE
+                            .scope(self.use_spare.load(Relaxed), page)
                             .await;
                     }
                 }
@@ -2062,6 +2067,14 @@ pub(super) async fn list_limited(
                 }
                 if !delimiter {
                     self.note(&page, prefix, first);
+                } else if self.continuations.is_none()
+                    && prefix == self.root
+                    && page.entries.len() >= engine::split::PAGE / 2
+                {
+                    // A short reply naming only directories can leave the
+                    // idle connection several round trips behind the one
+                    // already sending full pages.
+                    self.use_spare.store(true, Relaxed);
                 }
                 Ok(page)
             })
@@ -2076,9 +2089,9 @@ pub(super) async fn list_limited(
         bucket: bucket.into(),
         divides: listing::lists_in_byte_order(endpoint, bucket),
     };
-    // A listing in parts, and any of a directory bucket, can reach what is in a
-    // directory before its marker.
-    let each = each.filter(|_| !inner.divides && !inner.slash_only());
+    // A listing of a directory bucket can reach what is in a directory before its
+    // marker.
+    let each = each.filter(|_| !inner.slash_only());
     let overlap_pages = overlap_pages
         && concurrency > 1
         && !inner.divides
@@ -2091,6 +2104,7 @@ pub(super) async fn list_limited(
         && !beside;
     let mut store = Checked {
         continuations: None,
+        use_spare: AtomicBool::new(false),
         inner: &inner,
         root: prefix,
         discovery_denied: AtomicBool::new(false),
@@ -2113,6 +2127,7 @@ pub(super) async fn list_limited(
         before: Vec::new(),
         direct: 0,
         forgotten: false,
+        divides: inner.divides,
     };
     let subtree = |key: &str, directory: bool| match exclusion(
         matcher,
@@ -2168,6 +2183,9 @@ pub(super) async fn list_limited(
                 None => {
                     ahead = false;
                     let told = |place| {
+                        // If this split is abandoned, an idle connection
+                        // may be from one of the child requests.
+                        store.use_spare.store(false, Relaxed);
                         if let Some(seen) = seen {
                             seen.expect(place);
                         }
@@ -2196,6 +2214,9 @@ pub(super) async fn list_limited(
                 // The ordinary listing can still find out what is there. A
                 // service may refuse only what it does not need.
                 Err(_) => {
+                    // A discarded split can leave a cold metadata socket
+                    // idle, even if it got a full page on a different one.
+                    store.use_spare.store(false, Relaxed);
                     fallback = store.discovery_denied.load(Relaxed);
                     places = None;
                     forget();
@@ -2800,6 +2821,45 @@ mod tests {
         );
     }
 
+    /// A listing in parts can start over after more objects than a page shows. It shows
+    /// them all again, and none is given twice.
+    #[test]
+    fn a_listing_in_parts_that_starts_over_gives_nothing_twice() {
+        use super::{super::listing::engine::Entry, Given};
+        let mut got = Vec::new();
+        let mut each = |entry: &Entry| {
+            got.push(entry.key.clone());
+            Ok(())
+        };
+        let mut given = Given {
+            each: Some(&mut each),
+            any: false,
+            failed: false,
+            kept: false,
+            keys: Vec::new(),
+            before: Vec::new(),
+            direct: 0,
+            forgotten: false,
+            divides: true,
+        };
+        let keys: Vec<_> = (0..1500).map(|key| format!("p/{key:04}")).collect();
+        for listed in [&keys[..1200], &keys[..1300], &keys[..]] {
+            for key in listed {
+                let entry = Entry {
+                    key: key.clone(),
+                    size: 1,
+                    last_modified: None,
+                    etag: None,
+                    storage_class: None,
+                };
+                assert!(given.offer(entry, "p/", true).unwrap().is_none());
+            }
+            assert!(!given.forgotten);
+            given.start_over();
+        }
+        assert!(got == keys);
+    }
+
     /// Whoever gets a file early has got every marker that was listed by then. So
     /// nothing overtakes what a listing has kept back, unless it is a marker that
     /// can be of use.
@@ -2821,6 +2881,7 @@ mod tests {
             before: Vec::new(),
             direct: 0,
             forgotten: false,
+            divides: false,
         };
         let offer = |given: &mut Given, key: &str, offers| {
             let entry = Entry {

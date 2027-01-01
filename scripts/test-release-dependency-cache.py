@@ -80,4 +80,26 @@ with tempfile.TemporaryDirectory(prefix="syq-release-cache-") as tmp:
     shutil.copyfile(ROOT / "Cargo.lock", tree / "Cargo.lock")
     manifest.write_text(manifest.read_text().replace('opt-level = 3', 'opt-level = 2'))
     assert output(tree, "release-deps") != deps, "optimization edit reused dependencies"
+
+    # Only the Linux x86-64 build uses the recorded execution counts.
+    # This fixture evaluates derivations without building the synthetic file.
+    shutil.copyfile(ROOT / "Cargo.toml", manifest)
+    caches = """systems: builtins.mapAttrs (_: p: {
+      deps = p.release-deps.outPath;
+      wrapper = toString p.release.RUSTC_WRAPPER;
+      counts = p.release.SYQ_LIBRARY_PROFILE or null;
+      training = p.release-deps.trainer.outPath or null;
+    }) systems"""
+    before = output(tree, "packages", caches)
+    (tree / "nix/linux-x86_64.txt.zst").write_bytes(b"changed profile")
+    after = output(tree, "packages", caches)
+    changed = {system for system in before if before[system]["deps"] != after[system]["deps"]}
+    assert changed == {"x86_64-linux"}, changed
+    for system, inputs in before.items():
+        assert inputs["wrapper"] == after[system]["wrapper"], system
+        for state in (inputs, after[system]):
+            expected = state["deps"] + "/libraries.profdata" if system == "x86_64-linux" else None
+            assert state["counts"] == expected, system
+        assert inputs["training"] == after[system]["training"], system
+        assert bool(inputs["training"]) == (system == "x86_64-linux"), system
     print("Release cache preserves source/version reuse and invalidates dependency/profile changes.")

@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 use std::os::fd::AsRawFd as _;
 use std::sync::{atomic::AtomicI64, Mutex};
 
+#[path = "rechecks/at_once.rs"]
+mod at_once;
 #[path = "rechecks/early_start.rs"]
 mod early_start;
 
@@ -53,6 +55,10 @@ struct State {
     undivided: AtomicUsize,
     /// An object that may be listed, but not read.
     unreadable: Mutex<Option<&'static str>>,
+    /// An object that cannot be written, as if the service had a problem.
+    unwritable: Mutex<Option<&'static str>>,
+    /// Refuse all requests with this status and code.
+    refuses: Mutex<Option<(u16, &'static str)>>,
     /// The marker of the directory that is listed has expired.
     expired: AtomicBool,
     /// Leave out that a page is the last.
@@ -92,6 +98,8 @@ struct Store {
     divides: &'static str,
     /// Whether it takes files to be in memory.
     in_memory: &'static str,
+    /// The service that some tests have syq take it for.
+    known_as: &'static str,
     /// Whether syq takes any later change to a file to show in its times, as it
     /// can on some filesystems, in debug builds.
     changes_show: bool,
@@ -221,10 +229,18 @@ fn respond(
     }
     let mut objects = state.objects.lock().unwrap();
     state.log.lock().unwrap().push(request);
+    if let Some((status, code)) = *state.refuses.lock().unwrap() {
+        let text = format!("<Error><Code>{code}</Code></Error>");
+        return reply_and_stay(socket, status, &[date], text.as_bytes(), method == "HEAD");
+    }
     let metadata = || {
         let given = headers.iter();
         given
-            .filter_map(|(name, value)| Some((name.strip_prefix("x-amz-meta-")?, value)))
+            .filter_map(|(name, value)| {
+                let google = || name.strip_prefix("x-goog-meta-");
+                let name = name.strip_prefix("x-amz-meta-").or_else(google)?;
+                Some((name, value))
+            })
             .map(|(name, value)| (name.to_owned(), value.clone()))
             .collect::<BTreeMap<_, _>>()
     };
@@ -358,6 +374,16 @@ fn respond(
             reply_and_stay(socket, 200, &[date], text.as_bytes(), false);
         }
         "PUT" => {
+            if *state.unwritable.lock().unwrap() == Some(&key[..]) {
+                let text = b"<Error><Code>RequestTimeout</Code></Error>";
+                return reply_and_stay(socket, 400, &[date], text, false);
+            }
+            let new = ["if-none-match", "x-goog-if-generation-match"];
+            let new = new.iter().any(|condition| headers.contains_key(*condition));
+            if new && objects.contains_key(&key) {
+                let text = b"<Error><Code>PreconditionFailed</Code></Error>";
+                return reply_and_stay(socket, 412, &[date], text, false);
+            }
             let object = Stored {
                 bytes: body,
                 modified: now,
@@ -431,6 +457,8 @@ impl Store {
             unlisted: AtomicBool::new(false),
             undivided: AtomicUsize::new(0),
             unreadable: Mutex::default(),
+            unwritable: Mutex::default(),
+            refuses: Mutex::default(),
             expired: AtomicBool::new(false),
             undecided: AtomicBool::new(false),
             empty_token: AtomicBool::new(false),
@@ -476,6 +504,7 @@ impl Store {
             temp: test_support::tempdir().unwrap(),
             divides: "0",
             in_memory: "1",
+            known_as: "",
             changes_show: true,
             said: Mutex::default(),
         }
@@ -503,9 +532,12 @@ impl Store {
         self.command(args).capture_output().unwrap()
     }
     fn command(&self, args: &[&str]) -> Command {
+        self.command_of("cp", args)
+    }
+    fn command_of(&self, name: &str, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
         command
-            .args(["cp", "--no-progress", "--s3-region", "us-east-1"])
+            .args([name, "--no-progress", "--s3-region", "us-east-1"])
             .args(["--s3-endpoint", &self.address])
             .args(args)
             .env("AWS_ACCESS_KEY_ID", "test-access")
@@ -742,6 +774,41 @@ fn a_rerun_of_an_upload_needs_only_the_listing() {
         let again = store.upload(&[]);
         assert_eq!(asked(&again, "PUT"), 100, "{again:?}");
         assert!(divides == "0" || asked(&again, "HEAD") == 0, "{again:?}");
+    }
+}
+
+/// What syq remembers of a target from before it was gone says nothing about who has
+/// made it anew, right after syq has found none.
+#[test]
+fn a_new_target_is_not_what_an_earlier_copy_has_left() {
+    const AWAY: &str = "away/";
+    for prune in [&[][..], &["--prune"]] {
+        for late in [false, true] {
+            let store = uploaded(20);
+            let mut objects = store.state.objects.lock().unwrap();
+            let moved = std::mem::take(&mut *objects).into_iter();
+            *objects = moved.map(|(key, o)| (format!("{AWAY}{key}"), o)).collect();
+            drop(objects);
+            if late {
+                *store.state.then.lock().unwrap() = Some(|_, objects| {
+                    for (key, object) in std::mem::take(objects) {
+                        let key = key.strip_prefix(AWAY).unwrap_or(&key);
+                        objects.insert(key.to_owned(), object);
+                    }
+                });
+            }
+            store.state.log.lock().unwrap().clear();
+            let new = ["tree", "--to", "s3://bucket", "--into-new", "backup"];
+            let markers = ["--s3-directory-markers", "none"];
+            let output = store.run(&[&new[..], &markers, prune].concat());
+            let log = store.state.log.lock().unwrap().clone();
+            let case = format!("{prune:?} {late}\n{}\n{log:?}", output_text(&output));
+            assert_eq!(output.status.success(), !late, "{case}");
+            assert!(!case.contains("matched"), "{case}");
+            let count = |kind| log.iter().filter(|r| r.starts_with(kind)).count();
+            assert_eq!(count("PUT backup/tree/"), 20, "{case}");
+            assert_eq!(count("HEAD backup/tree/"), 0, "{case}");
+        }
     }
 }
 

@@ -347,6 +347,40 @@ fn a_comparison_reads_a_large_object_in_ranges() {
     }
 }
 
+/// An upload in parts that a rerun cannot go on with is ended, though the file could go in
+/// one request now.
+#[test]
+fn a_rerun_ends_an_upload_with_parts_of_another_size() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let data = vec![7; 20 << 20];
+    std::fs::write(temp.path().join("large"), &data).unwrap();
+    let store = Store::start("key", &[]);
+    let copy = |options: &[&str]| {
+        syq(temp.path())
+            .env("AWS_ACCESS_KEY_ID", "key")
+            .env("AWS_SECRET_ACCESS_KEY", "secret")
+            .args(["cp", "--no-progress", "--s3-region", "us-east-1"])
+            .args(["--s3-endpoint", &store.address, "--s3-retries", "0"])
+            .args(options)
+            .args(["large", "--to", "s3://bucket"])
+            .capture_output()
+            .unwrap()
+    };
+    store.faults.lock().unwrap().fail_part = Some(2);
+    fails(copy(&["--performance-tuning", "s3-part-size=18M"]));
+    store.faults.lock().unwrap().fail_part = None;
+    succeeds(copy(&[]));
+    assert_eq!(abandoned(&store), ["large"]);
+    assert_stored(&store, "large", &data);
+    // The next one has nothing to go on with.
+    store.clear_log();
+    let data = vec![8; 20 << 20];
+    std::fs::write(temp.path().join("large"), &data).unwrap();
+    succeeds(copy(&[]));
+    assert!(parts_sent(&store).is_empty());
+    assert_stored(&store, "large", &data);
+}
+
 /// Parts from slow storage are read ahead of their requests, a few at a time.
 /// All of them get their turn, even with a single slot for requests.
 #[test]
@@ -373,9 +407,6 @@ fn parts_from_slow_storage_are_read_ahead_of_their_requests() {
         let output = upload_from(true, temp.path(), &store, &args);
         let text = output_text(&output);
         succeeds(output);
-        // Each arrived whole once, and the refused one twice.
-        let parts = 2 * files.len() + 1;
-        assert_eq!(parts_sent(&store).len(), parts, "{requests}");
         let report = text
             .lines()
             .find_map(|line| line.strip_prefix("S3_DIAGNOSTICS "))
@@ -387,14 +418,23 @@ fn parts_from_slow_storage_are_read_ahead_of_their_requests() {
                 .filter(|event| event["phase"] == phase && event["bytes"] == bytes)
                 .count()
         };
-        // The refused one is a short one.
-        assert_eq!(count("part_read_ahead", 1000), files.len() + 1, "{text}");
-        // On a slow machine, a long one can take so long that syq begins it anew,
-        // and reads it ahead again for that.
-        let again = count("request_overdue", PART) + count("request_late", PART);
-        let expected = files.len()..=files.len() + again;
-        let long = count("part_read_ahead", PART);
-        assert!(expected.contains(&long), "{long} {expected:?} {text}");
+        // Each arrived whole once, and the refused one twice. On a slow machine, one
+        // can take so long that syq sends it a second time beside the first, or
+        // begins it anew.
+        let again = |bytes| count("request_overdue", bytes) + count("request_late", bytes);
+        let parts = 2 * files.len() + 1;
+        let expected = parts..=parts + again(PART) + again(1000);
+        let sent = parts_sent(&store).len();
+        assert!(
+            expected.contains(&sent),
+            "{requests} {sent} {expected:?} {text}"
+        );
+        // They are read ahead again for that. The refused one is a short one.
+        for (bytes, parts) in [(1000, files.len() + 1), (PART, files.len())] {
+            let expected = parts..=parts + again(bytes);
+            let read = count("part_read_ahead", bytes);
+            assert!(expected.contains(&read), "{read} {expected:?} {text}");
+        }
         for (name, data) in &files {
             assert_stored(&store, name, data);
         }

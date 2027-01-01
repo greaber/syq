@@ -388,6 +388,11 @@ pub(super) fn block(inside: &str, name: &str) -> String {
 /// When a directory has no children left to hand over, the listing asks for
 /// those of the child it is inside.
 ///
+/// A download can begin meanwhile, and a directory's marker can make it private. So
+/// the marker must be reported before anything that is in the directory. A part starts
+/// with the markers of the directories it covers, and the listing that it was handed
+/// over from has passed those above.
+///
 /// A listing relies on keys arriving in order to know where to stop, as
 /// general purpose buckets list them. Each page is checked against the one
 /// before. The parts rely on the children listing naming every directory.
@@ -671,7 +676,8 @@ impl Walk {
     /// The next extra request for a part, if one is worth making.
     fn step(&mut self, id: usize, at: usize, entries: &mut Vec<Entry>) -> Option<Job> {
         let part = &mut self.parts[at];
-        if part.done {
+        // Without a key, the listing may not have come to its directory yet.
+        if part.done || part.last.is_empty() {
             return None;
         }
         let children = |part: &mut Part, token| {
