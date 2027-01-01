@@ -360,6 +360,10 @@ impl Ahead {
     pub fn round(&self) -> Option<Duration> {
         self.state.lock().unwrap().round
     }
+    #[cfg(test)]
+    pub fn set_round(&self, round: Duration) {
+        self.state.lock().unwrap().round = Some(round);
+    }
     /// A copy may negotiate HTTP/2 on its first listing, before any
     /// small objects are ready. Standalone listings keep the ordinary pool.
     pub fn copying(&self) {

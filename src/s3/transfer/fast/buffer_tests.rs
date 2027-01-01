@@ -879,49 +879,56 @@ fn transfers_start_by_route_endpoint_and_explicit_limits() {
 }
 
 /// Downloads of small files start with no more requests than suit their size and how soon
-/// the service answers. Others keep their start.
+/// the service answers, if that is not far away. Others keep their start.
 #[test]
 fn small_downloads_start_by_how_long_each_takes() {
     crate::raise_nofile();
     const KIB: u64 = 1 << 10;
     const MIB: u64 = 1 << 20;
+    let usual = (256, true);
+    let answers = |engine: &Engine, ms, round| {
+        engine.tuning.observe_control(Duration::from_millis(ms));
+        let round = Duration::from_millis(round);
+        engine.tuning.ahead().set_round(round);
+    };
     let start = |engine: &Engine| {
         let requests = &engine.tuning.requests;
+        assert_eq!(requests.widens_to(), None);
         (requests.limit(), requests.gradual())
     };
-    for (ms, count, size, other, expected) in [
-        (70, 3000, 4 * KIB, 4 * KIB, (256, true)),
-        (70, 3000, 200 * KIB, 200 * KIB, (256, true)),
-        (70, 3000, 250 * KIB, 250 * KIB, (220, true)),
-        (70, 30, 900 * KIB, 900 * KIB, (97, true)),
-        (30, 3000, 900 * KIB, 900 * KIB, (70, true)),
-        (30, 3000, 250 * KIB, 250 * KIB, (123, true)),
-        // A long round trip needs more.
-        (400, 3000, 900 * KIB, 900 * KIB, (256, true)),
-        (70, 3000, 900 * KIB, 9 * MIB, (35, true)),
-        // From nearby nothing changes.
-        (10, 3000, 900 * KIB, 900 * KIB, (64, false)),
+    for (ms, round, count, size, other, expected) in [
+        (70, 5, 3000, 4 * KIB, 4 * KIB, usual),
+        (70, 5, 3000, 200 * KIB, 200 * KIB, usual),
+        (70, 5, 3000, 250 * KIB, 250 * KIB, (220, true)),
+        (70, 5, 30, 900 * KIB, 900 * KIB, (97, true)),
+        (30, 5, 3000, 900 * KIB, 900 * KIB, (70, true)),
+        (30, 5, 3000, 250 * KIB, 250 * KIB, (123, true)),
+        (70, 5, 3000, 900 * KIB, 9 * MIB, (97, true)),
+        // Over a longer way, and for larger files, nothing changes.
+        (70, 16, 3000, 900 * KIB, 900 * KIB, usual),
+        (70, 5, 900, 2 * MIB, 2 * MIB, from_afar(32)),
+        // Nor from nearby.
+        (10, 3, 3000, 900 * KIB, 900 * KIB, (64, false)),
     ] {
         let engine = planning_engine(&[]);
-        engine.tuning.observe_control(Duration::from_millis(ms));
+        answers(&engine, ms, round);
         let sizes = std::iter::repeat_n(size, count).chain([other]);
         engine.object_workers(sizes).unwrap();
-        let case = format!("{count} × {size} and {other}, {ms} ms");
+        let case = format!("{count} × {size} and {other}, {ms} and {round} ms");
         assert_eq!(start(&engine), expected, "{case}");
-        assert_eq!(engine.tuning.requests.widens_to(), None, "{case}");
     }
     let sizes = || std::iter::repeat_n(900 * KIB, 3000);
     let preview = planning_engine(&["--dry-run"]);
     let fixed = planning_engine(&["--performance-tuning", "s3-requests=200"]);
     for (engine, expected) in [(preview, 256), (fixed, 200)] {
-        engine.tuning.observe_control(Duration::from_millis(70));
+        answers(&engine, 70, 5);
         engine.object_workers(sizes()).unwrap();
         assert_eq!(engine.tuning.request_limit(), expected);
     }
     let engine = planning_engine(&[]);
-    engine.tuning.observe_control(Duration::from_millis(70));
+    answers(&engine, 70, 5);
     engine.comparison_workers(sizes()).unwrap();
-    assert_eq!(start(&engine), (256, true));
+    assert_eq!(start(&engine), usual);
 }
 
 /// Uploads of files that take a while to send start with fewer requests where the service

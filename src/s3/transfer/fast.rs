@@ -32,6 +32,8 @@ pub(super) const SMALL_PAYLOAD: u64 = 64 << 10;
 /// client memory per added request. This is an estimate, not a bound.
 const REQUEST_MEMORY: u64 = 256 << 10;
 
+/// The longest round trip over which too many small downloads at once were slower.
+const SHORT_ROUND: Duration = Duration::from_millis(15);
 /// How many files of a plan to look at for whether most are there already.
 const FIRST_FILES: u64 = 1000;
 
@@ -883,10 +885,14 @@ impl Engine {
     }
     /// The same for a download of small files, if most of it is in files that take one
     /// request each. Larger ones start with fewer anyway, and a storage helper sends all
-    /// over one connection.
+    /// over one connection. On a long round trip, connections take long to come up to speed,
+    /// and more of them make up for that.
     fn first_downloads(&self, mix: &Mix) -> Option<usize> {
-        let applies =
-            mix.tiny() && mix.divided.1 <= mix.bytes / 2 && self.options.gateway.is_none();
+        let round = self.tuning.ahead().round();
+        let applies = mix.tiny()
+            && mix.divided.1 <= mix.bytes / 2
+            && self.options.gateway.is_none()
+            && round.is_some_and(|round| round <= SHORT_ROUND);
         self.suits(mix.bytes / mix.count).filter(|_| applies)
     }
     fn suits(&self, average: u64) -> Option<usize> {
