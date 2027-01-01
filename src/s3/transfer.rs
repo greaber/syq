@@ -317,6 +317,7 @@ pub(super) struct Engine {
     /// Told once a copy between buckets lists its source.
     listing: tokio::sync::Notify,
     listed_source: std::sync::atomic::AtomicBool,
+    pending_listings: super::listing::Pending,
     /// The first few keys of the destination, under this prefix.
     sampled: std::sync::Mutex<Option<(String, super::listing::engine::Page)>>,
     checksum_unsupported: std::sync::atomic::AtomicBool,
@@ -628,8 +629,74 @@ impl DestinationListing {
 /// Each may then hold the first page of a listing, up to 1,000 keys.
 const DIRECTORIES_AHEAD: usize = 256;
 
+fn explicit_directory(selection: SourceSelection) -> bool {
+    matches!(
+        selection,
+        SourceSelection::Contents | SourceSelection::Directory
+    )
+}
+
+/// The lookup iterator and the planner share this hint. Each lookup
+/// takes its own copy when admitted, before it moves to another task.
+struct SourceChecks {
+    names: std::sync::atomic::AtomicUsize,
+    matching: Option<std::sync::atomic::AtomicUsize>,
+    dry_run: bool,
+}
+
+impl SourceChecks {
+    fn new(names: usize, dry_run: bool, filtered: bool) -> Self {
+        Self {
+            names: names.into(),
+            // A filter can leave a short plan even for thousands of
+            // checks. Count only named objects that entered the plan.
+            matching: (filtered && names != 0).then(Default::default),
+            dry_run,
+        }
+    }
+
+    fn sharing(&self) -> usize {
+        let names = self.names.load(Relaxed);
+        self.matching
+            .as_ref()
+            .map_or(names, |n| names.min(n.load(Relaxed)))
+    }
+
+    /// Keep the first measurements on ordinary connections. On a
+    /// distant service an early switch to shared connections can
+    /// make the next round much slower and end growth too soon.
+    fn for_lookups<'a>(
+        &'a self,
+        requests: &'a super::tuning::Budget,
+        most: usize,
+    ) -> impl FnMut() -> usize + 'a {
+        let full = most.min(requests.capacity());
+        let mut growing = true;
+        move || {
+            let names = self.sharing();
+            if names != 0 && growing {
+                if requests.limit() < full {
+                    return 0;
+                }
+                growing = false;
+            }
+            names
+        }
+    }
+
+    fn planned(&self, size: u64) {
+        // Large reads use HTTP/1.1. Use the remaining checks to
+        // establish connections that the reads can reuse.
+        if !self.dry_run && size > super::tuning::FIRST_TRIP {
+            self.names.store(0, Relaxed);
+        } else if let Some(matching) = &self.matching {
+            matching.fetch_add(1, Relaxed);
+        }
+    }
+}
+
 /// The most sources that the open files leave room to look up at once. Each
-/// lookup takes a connection.
+/// lookup may need its own connection.
 fn lookup_room() -> usize {
     super::tuning::small_object_capacity(1).unwrap_or(super::tuning::INITIAL_REQUESTS)
 }
@@ -825,6 +892,7 @@ impl Engine {
             sources: OnceLock::new(),
             listing: Default::default(),
             listed_source: Default::default(),
+            pending_listings: Default::default(),
             sampled: Default::default(),
             checksum_unsupported: Default::default(),
             first_upload_checksum_head: Default::default(),
@@ -961,10 +1029,9 @@ impl Engine {
             .tuning
             .requests
             .planned_downloads(whole, plan.iter().map(|job| job.size));
-        // Named files have no initial listing on which to negotiate HTTP/2.
-        // Leave the lookup connections alone until we know no large download
-        // will need them for its ranges. With only a few workers we
-        // might never get past the first 64 reads to try HTTP/2.
+        // Named files have no initial listing. If the lookups have not
+        // established a shared pool, offer HTTP/2 on several reads at once
+        // only when there is enough work and no large download needs ranges.
         if small
             && self.options.gateway.is_none()
             && self.authorization.is_none()
@@ -1254,10 +1321,6 @@ impl Engine {
                 mut service_times,
                 ..
             } = plan;
-            // A copy that has begun already did so because nothing was there.
-            let new = || !self.args.existing && (!whole || self.fetches_most(&destination, &plan));
-            let workers = self.download_workers(plan.iter().map(|s| s.size), new)?;
-            self.prepare_downloads(whole, &plan, workers.limit());
             self.progress.files_total.store(plan.len() as u64, Relaxed);
             self.progress
                 .bytes_total
@@ -1282,6 +1345,12 @@ impl Engine {
                     plan.push(job);
                 }
             }
+            // Start the downloads with their own request count, after any
+            // lookups that shared their budget. A copy that has begun
+            // already did so because nothing was there.
+            let new = || !self.args.existing && (!whole || self.fetches_most(&destination, &plan));
+            let workers = self.download_workers(plan.iter().map(|s| s.size), new)?;
+            self.prepare_downloads(whole, &plan, workers.limit());
             // --if-exists=keep widens like any other policy; it only leaves
             // existing directory metadata alone. `rsync` widens the
             // destination itself only when a contents source fills it.
@@ -2071,7 +2140,11 @@ impl Engine {
     /// nothing, record that every planned key beneath it is absent, where
     /// the copy may rely on that ([`Self::trusts_empty`]).
     async fn probe_destination(&self, prefix: &str) -> Result<()> {
-        let page = client::list_first(&self.client, &self.options.bucket, prefix).await?;
+        let page = client::list_first(&self.client, &self.options.bucket, prefix);
+        let page = match self.request_limits() {
+            (None, None) => page.await?,
+            _ => self.tuning.requests.acquire().await.run(page).await?,
+        };
         if discovery::shows_empty(&page) && self.trusts_empty() {
             let _ = self.empty_destination.set(prefix.to_owned());
         }
@@ -2726,6 +2799,7 @@ impl Engine {
             let _turn = turn;
             if source_clone.kind() != ObjectKind::File {
                 let held = super::file_body::Held::from_vec(source_clone.bytes()?);
+                anyhow::ensure!(held.size() == size, "symlink changed during S3 copy");
                 return Ok((
                     Some(upload_hashes::bytes(
                         held.chunks(),
@@ -3643,13 +3717,12 @@ impl Engine {
             self.compare(seen);
         }
         let bucket = self.options.route.source_bucket();
-        // The names after this one are looked up meanwhile, or the destination
-        // is listed.
+        // Share slots with lookups of other names and the destination.
+        // With a limit, even the first page of a single source shares a
+        // slot with a check of the name and any copies that start early.
         let both = self.lists_both();
-        let requests = (sources.len() > 1 || both).then(|| self.source_requests());
-        // Copies that begin meanwhile need not make room, unless the user limits
-        // the requests.
-        let limited = each.is_some() && self.request_limits() != (None, None);
+        let limited = self.request_limits() != (None, None);
+        let requests = (sources.len() > 1 || both || limited).then(|| self.source_requests());
         if each.is_some() {
             self.expect_downloads();
         }
@@ -3688,10 +3761,27 @@ impl Engine {
                     && self.source_order_is_tested(),
                 checked_again: self.args.delete && self.source_order_is_tested(),
                 each: each.map(|each| each as _),
-                beside_copies: limited.then(|| self.source_requests()),
+                pending: limited.then_some(&self.pending_listings),
             },
         )
         .await
+    }
+
+    /// Only direct downloads can negotiate HTTP/2 during source checks.
+    /// Explicit directories go straight to a listing, and mappings have
+    /// their own selectors and leave the slice empty.
+    fn direct_source_checks(&self, locations: &[Location]) -> usize {
+        if self.options.route != Route::Download
+            || self.options.source_version.is_some()
+            || self.options.gateway.is_some()
+            || self.authorization.is_some()
+        {
+            return 0;
+        }
+        locations
+            .iter()
+            .filter(|l| !explicit_directory(l.selection))
+            .count()
     }
 
     /// Plan a copy from the objects it names. A download gives its
@@ -3818,12 +3908,6 @@ impl Engine {
         let compares_keys = same_bucket || self.may_be_one_bucket();
         let mut copy_sources = Vec::new();
         let mut copy_targets = Vec::new();
-        let directory = |selection| {
-            matches!(
-                selection,
-                SourceSelection::Contents | SourceSelection::Directory
-            )
-        };
         let prefix_for = |key: &str| {
             if key.is_empty() {
                 String::new()
@@ -3846,9 +3930,15 @@ impl Engine {
         let mapped = self.args.mapping.input.is_some();
         let several = locations.len() > 1 && self.options.source_version.is_none();
         let download = self.options.route == Route::Download;
+        let checks = SourceChecks::new(
+            self.direct_source_checks(locations),
+            self.args.dry_run,
+            matcher.is_some() || self.args.selection.expressions.active(),
+        );
+        let named = download && locations.iter().any(|l| !explicit_directory(l.selection));
         let most = if mapped {
             lookup_room()
-        } else if download && locations.iter().all(|l| directory(l.selection)) {
+        } else if download && !named {
             // Keep at least two rounds so the tuner can measure a response on
             // a warm connection. Counting only new TLS handshakes can turn a
             // local download into many more, smaller range requests.
@@ -3861,8 +3951,10 @@ impl Engine {
         let mut early = start;
         let mut start = None;
         let target: Arc<str> = destination_prefix.into();
+        let mut sharing = checks.for_lookups(self.source_requests(), most);
         let lookups = selectors.map(|selector| {
             let (engine, base, matcher) = (self.clone(), base.clone(), matcher.clone());
+            let direct_names = sharing();
             let (destination, target) = (destination.cloned(), target.clone());
             let start = early.take();
             async move {
@@ -3882,7 +3974,7 @@ impl Engine {
                         matcher.is_some() || !engine.notes_pages(&path)
                     }
                 };
-                if !mapped && directory(selection) {
+                if !mapped && explicit_directory(selection) {
                     let mut early = None;
                     if ahead() {
                         let checked = engine.check_prefix(bucket, key);
@@ -3899,7 +3991,10 @@ impl Engine {
                     // file; a server copy reads its checksums later if needed.
                     let ask_checksums =
                         !engine.options.route.between_buckets() && engine.uses_provider_checksums();
-                    let head = engine.source_head(key, ask_checksums);
+                    let head = client::source_metadata(
+                        direct_names,
+                        engine.source_head(key, ask_checksums),
+                    );
                     // We only list a prefix alongside its own HEAD for a
                     // single source. Avoid opening a directory for each name.
                     let try_directory = maybe && sources.len() == 1;
@@ -3977,8 +4072,7 @@ impl Engine {
             stream::iter(lookups).then(Box::pin).left_stream()
         } else {
             let requests = self.source_requests().clone();
-            let named = download && several && locations.iter().any(|l| !directory(l.selection));
-            let ordered = if named {
+            let ordered = if several && named {
                 super::admission::source_lookups(lookups, requests, most, |(_, exact, ..)| {
                     exact.is_some()
                 })
@@ -4025,7 +4119,7 @@ impl Engine {
                 move |entry: &_, late| start.plan(self, listing, names, (entry, late))
             });
             let mut each = each.as_mut().map(|each| each as &mut client::Each<'_>);
-            let listed = if directory(selection) && self.args.mapping.input.is_none() {
+            let listed = if explicit_directory(selection) && self.args.mapping.input.is_none() {
                 if let Some(first) = first.take() {
                     Some(list(&prefix, &path, Some(first), None).await?)
                 } else {
@@ -4219,6 +4313,9 @@ impl Engine {
                 }
                 if track_empty_markers {
                     undecided_where.push(judged.selected.is_none());
+                }
+                if !from_listing {
+                    checks.planned(size);
                 }
                 out.push(Download {
                     expression_path: judged.expression_path,
@@ -6488,7 +6585,7 @@ async fn request_payload(payload: Option<&Payload>, source: &Source) -> Result<P
 fn upload_body(payload: &Payload, offset: u64, length: u64, hash: Option<SentSum>) -> ByteStream {
     ByteStream::new(match payload {
         Payload::Held(held) => {
-            debug_assert_eq!((offset, length), (0, held.size()));
+            assert_eq!((offset, length), (0, held.size()));
             held.body()
         }
         Payload::File(opened) => super::file_body::body(opened, offset, length, hash),
@@ -6547,7 +6644,7 @@ async fn content_md5(
 ) -> Result<String> {
     let opened = match payload {
         Payload::Held(held) => {
-            debug_assert_eq!((offset, length), (0, held.size()));
+            assert_eq!((offset, length), (0, held.size()));
             let mut hash = Algorithm::Md5.hasher().unwrap();
             held.chunks().for_each(|chunk| hash.update(chunk));
             return Ok(hash.finish());
@@ -6933,6 +7030,7 @@ mod tests {
             sources: OnceLock::new(),
             listing: Default::default(),
             listed_source: Default::default(),
+            pending_listings: Default::default(),
             sampled: Default::default(),
             authorization: None,
             checksum_unsupported: Default::default(),
@@ -7058,6 +7156,99 @@ mod tests {
             "--into",
             "d",
         ])
+    }
+
+    #[test]
+    fn only_direct_named_downloads_count_toward_sharing_source_checks() {
+        use crate::s3::authorization;
+
+        let mut copy = download_engine();
+        let file = Location::parse("one").unwrap();
+        let mut sources = vec![file; 2560];
+        assert_eq!(copy.direct_source_checks(&[]), 0);
+        assert_eq!(copy.direct_source_checks(&sources[..1]), 1);
+        for selection in [SourceSelection::Directory, SourceSelection::Contents] {
+            sources.push(Location {
+                selection,
+                ..Location::parse("prefix").unwrap()
+            });
+        }
+        assert_eq!(copy.direct_source_checks(&sources), 2560);
+        sources.push(Location {
+            selection: SourceSelection::File,
+            ..Location::parse("another").unwrap()
+        });
+        assert_eq!(copy.direct_source_checks(&sources), 2561);
+        copy.options.source_version = Some("version".into());
+        assert_eq!(copy.direct_source_checks(&sources), 0);
+        copy.options.source_version = None;
+        let request = authorization::request_for(&copy.args, &copy.options).unwrap();
+        let configuration = authorization::Signer::fixture(request).configuration;
+        let (local, _remote) = std::os::unix::net::UnixStream::pair().unwrap();
+        let signer = authorization::Authorization::new("fixture".into(), configuration, local);
+        copy.authorization = Some(Arc::new(signer));
+        assert_eq!(copy.direct_source_checks(&sources), 0);
+        copy.authorization = None;
+        copy.options.route = Route::ServerCopy {
+            source_bucket: "other".into(),
+        };
+        assert_eq!(copy.direct_source_checks(&sources), 0);
+    }
+
+    #[test]
+    fn source_checks_keep_the_first_rounds_on_ordinary_connections() {
+        use super::super::tuning::Budget;
+        let checks = SourceChecks::new(8192, false, false);
+        let requests = Budget::new(None, None);
+        let mut sharing = checks.for_lookups(&requests, 256);
+        assert_eq!(sharing(), 0);
+        requests.set_limit(128);
+        assert_eq!(sharing(), 0);
+        requests.set_limit(256);
+        assert_eq!(sharing(), 8192);
+        // A later reduction should not discard an established pool.
+        requests.set_limit(128);
+        assert_eq!(sharing(), 8192);
+        checks.planned(1 << 20);
+        assert_eq!(sharing(), 0);
+    }
+
+    #[test]
+    fn source_checks_can_reach_a_lower_ceiling_and_count_only_matches() {
+        use super::super::tuning::Budget;
+        let checks = SourceChecks::new(8192, false, true);
+        let requests = Budget::new(None, Some(64));
+        let mut sharing = checks.for_lookups(&requests, 256);
+        requests.set_limit(64);
+        assert_eq!(sharing(), 0);
+        for expected in 1..=2561 {
+            checks.planned(4096);
+            assert_eq!(sharing(), expected);
+        }
+        checks.planned(1 << 20);
+        checks.planned(4096);
+        assert_eq!(sharing(), 0);
+        let fixed = Budget::new(Some(96), None);
+        let direct = SourceChecks::new(8192, false, false);
+        assert_eq!(direct.for_lookups(&fixed, 256)(), 8192);
+        let excluded = SourceChecks::new(0, false, true);
+        excluded.planned(4096);
+        assert_eq!(excluded.for_lookups(&fixed, 256)(), 0);
+    }
+
+    #[test]
+    fn only_a_planned_large_read_ends_sharing_for_later_checks() {
+        let last = super::super::tuning::FIRST_TRIP;
+        for dry_run in [false, true] {
+            let checks = SourceChecks::new(8192, dry_run, false);
+            checks.planned(last);
+            assert_eq!(checks.sharing(), 8192);
+            checks.planned(last + 1);
+            let later = if dry_run { 8192 } else { 0 };
+            assert_eq!(checks.sharing(), later);
+            checks.planned(1);
+            assert_eq!(checks.sharing(), later);
+        }
     }
 
     /// A listing shows an object that the `file` could be a copy of.

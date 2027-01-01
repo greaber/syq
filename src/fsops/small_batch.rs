@@ -923,7 +923,13 @@ impl FsOps {
         block: u64,
         expected: &[Option<ContentDigest>],
     ) -> Result<bool> {
-        debug_assert_eq!(bytes.len().div_ceil(block as usize), expected.len());
+        // Otherwise some would not be compared. The file is then copied as one that has
+        // changed.
+        let complete = bytes.len().div_ceil(block as usize) == expected.len();
+        crate::unexpected::check(complete);
+        if !complete {
+            return Ok(false);
+        }
         let len = bytes.len() as u64;
         let held = if ends_short(len, block) {
             let known = file.metadata()?;

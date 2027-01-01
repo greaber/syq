@@ -3305,8 +3305,8 @@ impl FsOps {
             );
             // Scatter before collecting so the first error, as well as each
             // successful entry, follows request order rather than lookup order.
-            debug_assert_eq!(targets.len(), sources.len());
-            debug_assert_eq!(results.len(), targets.len());
+            assert_eq!(targets.len(), sources.len());
+            assert_eq!(results.len(), targets.len());
             let mut ordered: Vec<_> = (0..sources.len()).map(|_| Ok(None)).collect();
             for ((_, index, ..), result) in targets.into_iter().zip(results) {
                 ordered[index] = result;

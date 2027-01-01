@@ -9,11 +9,13 @@ pub(super) mod pattern;
 mod tests;
 
 use anyhow::{Context, Result};
+pub(super) use arriving::{sent, Pending};
 use arriving::{Listed, Reader};
 use block::Block;
 use engine::{Begun, Entry, Keys, Order, Page, Store};
 #[cfg(test)]
 use pattern::Pattern;
+use std::collections::BTreeSet;
 use tokio::sync::mpsc::UnboundedSender;
 
 /// ListObjectsV2 pages for every S3 listing: `find` and `ls`, `map`, and
@@ -58,9 +60,65 @@ pub(super) fn lists_in_byte_order(endpoint: Option<&str>, bucket: &str) -> bool 
         || general_purpose_bucket(bucket) && endpoint.is_some_and(test_divides_at)
 }
 
+/// The buckets that Ceph has listed, as the URLs that were asked ([`listed_at`]).
+static CEPH: std::sync::RwLock<BTreeSet<String>> = std::sync::RwLock::new(BTreeSet::new());
+
+/// Note that a listing at `uri` came from Ceph, if it has such `headers`. Many storage
+/// providers run that.
+fn note_service(uri: &str, headers: &aws_smithy_runtime_api::http::Headers) {
+    let header = |name| headers.get(name).unwrap_or_default();
+    let ceph = header("server").starts_with("Ceph Object Gateway")
+        || is_ceph_request(header("x-amz-request-id"));
+    let Some(bucket) = listed_at(uri, "").filter(|_| ceph) else {
+        return;
+    };
+    if !CEPH.read().unwrap().contains(&bucket) {
+        CEPH.write().unwrap().insert(bucket);
+    }
+}
+/// Whether Ceph makes such request IDs: tx00000c10b4c2d9542a427-006b37d306-9b2a60e3-zone.
+/// The first number has 64 bits. Those of OpenStack Swift look the same, but are random
+/// all through.
+fn is_ceph_request(id: &str) -> bool {
+    let mut parts = id
+        .strip_prefix("tx00000")
+        .unwrap_or_default()
+        .splitn(4, '-');
+    let mut hex = |length: Option<usize>| {
+        let part = parts.next().unwrap_or_default();
+        length.is_none_or(|length| part.len() == length)
+            && !part.is_empty()
+            && part.bytes().all(|byte| byte.is_ascii_hexdigit())
+    };
+    let (number, time, instance) = (hex(Some(16)), hex(Some(10)), hex(None));
+    number && time && instance && parts.next().is_some_and(|zone| !zone.is_empty())
+}
+/// The URL at which `bucket` is listed at `endpoint`, without what is asked for. A bucket is
+/// in the path at any endpoint that the user names.
+fn listed_at(endpoint: &str, bucket: &str) -> Option<String> {
+    let mut url = url::Url::parse(endpoint).ok()?;
+    url.set_query(None);
+    let url = format!("{}/{bucket}", url.as_str().trim_end_matches('/'));
+    Some(url.trim_end_matches('/').to_owned())
+}
+fn runs_ceph(endpoint: &str, bucket: &str) -> bool {
+    let known = CEPH.read().unwrap();
+    !known.is_empty() && listed_at(endpoint, bucket).is_some_and(|at| known.contains(&at))
+}
+
+/// Whether the first page of a listing can still tell the order of others
+/// ([`note_service`]).
+pub(super) fn may_tell_order(endpoint: Option<&str>, bucket: &str) -> bool {
+    endpoint.is_some() && general_purpose_bucket(bucket) && order(endpoint, bucket).is_none()
+}
+
 /// The order of listings of `bucket` at `endpoint`, if it is known well enough to list
 /// in ranges ([`engine::Store::order`]). AWS documents it. I have seen the others
 /// keep to it, and start after any string, with thousands of names of all kinds.
+///
+/// Left out on purpose: MinIO and its relatives. They keep to the order of bytes, but
+/// read the whole directory for each listing that starts after a key, so that many of
+/// them take longer than one.
 pub(super) fn order(endpoint: Option<&str>, bucket: &str) -> Option<Order> {
     if lists_in_byte_order(endpoint, bucket) {
         return Some(Order::Documented);
@@ -79,7 +137,8 @@ pub(super) fn order(endpoint: Option<&str>, bucket: &str) -> Option<Order> {
         "t3.storage.dev",
         "backblazeb2.com",
     ];
-    (bytes.into_iter().any(of) || test_is_ordered(endpoint?)).then_some(Order::Bytes)
+    let known = bytes.into_iter().any(of) || test_is_ordered(endpoint?);
+    (known || runs_ceph(endpoint?, bucket)).then_some(Order::Bytes)
 }
 
 /// Whether `bucket` is a general purpose bucket of AWS. `None` is the AWS endpoint
@@ -389,8 +448,8 @@ impl S3 {
     ) -> Result<Shown> {
         // Tigris returns nothing for a delimiter listing that starts after a
         // key ending in '/'; syq never sends StartAfter with a delimiter.
-        debug_assert!(!(delimiter && start_after.is_some()));
-        let response = self
+        assert!(!(delimiter && start_after.is_some()));
+        let request = self
             .client
             .list_objects_v2()
             .bucket(&*self.bucket)
@@ -402,7 +461,12 @@ impl S3 {
             .set_start_after(start_after.map(str::to_owned))
             .customize()
             .interceptor(reader.clone())
-            .send()
+            .send();
+        // Keep a listing future from holding another copy of the large SDK
+        // call for every way a page can run.
+        let request = Box::pin(request);
+        let response = reader
+            .request(request)
             .await
             .map_err(super::client::listing_failure)?;
         let mut listed = match reader.listed() {

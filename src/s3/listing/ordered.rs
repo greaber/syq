@@ -211,7 +211,7 @@ async fn run(store: &impl Store, prefix: &str, request: Request) -> Result<Done>
         } => {
             // A page continues from the one before or starts a range,
             // never both.
-            debug_assert!(token.is_none() || after.is_none());
+            assert!(token.is_none() || after.is_none());
             let page = engine::read_after(store, prefix, false, token.as_deref(), after.as_deref())
                 .await?;
             Ok(Done::Keys { range, page })

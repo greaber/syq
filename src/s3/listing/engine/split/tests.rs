@@ -1197,6 +1197,7 @@ fn place(keys: &[String], root: &str) -> Expected {
         levels: vec![root.to_owned()],
         children: Vec::new(),
         keys: 0,
+        order: None,
         starts: Starts::default(),
     });
     expected.keys = expected.keys.max(PAGE);

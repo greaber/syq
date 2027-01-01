@@ -16,7 +16,13 @@ use anyhow::{Context as _, Result};
 use aws_smithy_runtime_api::{
     box_error::BoxError,
     client::{
-        interceptors::{context::BeforeDeserializationInterceptorContextMut, Intercept},
+        interceptors::{
+            context::{
+                BeforeDeserializationInterceptorContextMut, BeforeTransmitInterceptorContextMut,
+                BeforeTransmitInterceptorContextRef, FinalizerInterceptorContextRef,
+            },
+            Intercept,
+        },
         runtime_components::RuntimeComponents,
     },
 };
@@ -31,6 +37,76 @@ use std::{
     task::{ready, Context, Poll},
 };
 use tokio::sync::mpsc::UnboundedSender;
+
+/// A copy can start on the next source while a request for the previous one
+/// still holds a slot. Dropping the copy aborts any that are left.
+#[derive(Default, Clone)]
+pub(in crate::s3) struct Pending(Arc<Mutex<tokio::task::JoinSet<()>>>);
+
+tokio::task_local! {
+    /// The slot lent to the next SDK call by a limited copy.
+    static SLOT: (Pending, Arc<super::super::tuning::Permit>);
+}
+
+impl Pending {
+    pub fn run<F: std::future::Future>(
+        &self,
+        slot: super::super::tuning::Permit,
+        page: F,
+    ) -> impl std::future::Future<Output = F::Output> + use<F> {
+        SLOT.scope((self.clone(), Arc::new(slot)), page)
+    }
+}
+
+/// A page can wait for admission or a retry without a request outstanding.
+/// If it is discarded during an attempt, that attempt is the last.
+#[derive(Debug, Default)]
+enum Attempt {
+    #[default]
+    Idle,
+    Sent,
+    Last,
+}
+
+impl Reader {
+    pub async fn request<T: Send + 'static>(
+        &self,
+        page: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> T {
+        let Ok((pending, slot)) = SLOT.try_with(Clone::clone) else {
+            return page.await;
+        };
+        // The SDK future owns its arguments, unlike the rest of the listing.
+        struct Asking<'a, T: Send + 'static> {
+            reader: &'a Reader,
+            pending: Pending,
+            page: Option<futures_util::future::BoxFuture<'static, T>>,
+        }
+        impl<T: Send + 'static> Drop for Asking<'_, T> {
+            fn drop(&mut self) {
+                let Some(page) = self.page.take() else { return };
+                let mut shared = self.reader.0.lock().unwrap();
+                if !matches!(shared.attempt, Attempt::Sent) {
+                    return;
+                }
+                shared.attempt = Attempt::Last;
+                drop(shared);
+                let mut tasks = self.pending.0.lock().unwrap();
+                while tasks.try_join_next().is_some() {}
+                tasks.spawn(async move { drop(page.await) });
+            }
+        }
+
+        let mut asking = Asking {
+            reader: self,
+            pending,
+            page: Some(Box::pin(async move { slot.run(page).await })),
+        };
+        let answer = asking.page.as_mut().unwrap().await;
+        asking.page = None;
+        answer
+    }
+}
 
 /// What a response to ListObjectsV2 holds.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -410,11 +486,14 @@ const ENOUGH: usize = 16;
 
 #[derive(Debug, Default)]
 struct Shared {
+    attempt: Attempt,
     listed: Option<Listed>,
     /// Told of the objects of the first response as they come.
     begun: Option<UnboundedSender<Begun>>,
     /// Only if other pages follow.
     only_more: bool,
+    /// What was asked for.
+    uri: String,
 }
 
 /// Takes the place of the SDK in reading the response to ListObjectsV2.
@@ -424,9 +503,11 @@ pub(super) struct Reader(Arc<Mutex<Shared>>);
 impl Reader {
     pub fn new(begun: Option<UnboundedSender<Begun>>, only_more: bool) -> Self {
         Self(Arc::new(Mutex::new(Shared {
+            attempt: Attempt::Idle,
             listed: None,
             begun,
             only_more,
+            uri: String::new(),
         })))
     }
     /// What the response held, unless it was left to the SDK.
@@ -435,9 +516,56 @@ impl Reader {
     }
 }
 
+/// The request is going to storage. Before this point a listing can still
+/// give up on it, for instance while another machine signs it.
+pub(in crate::s3) fn sent(request: &aws_smithy_runtime_api::client::orchestrator::HttpRequest) {
+    if let Some(reader) = request.extension::<Reader>() {
+        reader.0.lock().unwrap().attempt = Attempt::Sent;
+    }
+}
+
 impl Intercept for Reader {
     fn name(&self) -> &'static str {
         "SyqS3ListingReader"
+    }
+    fn modify_before_transmit(
+        &self,
+        context: &mut BeforeTransmitInterceptorContextMut<'_>,
+        _: &RuntimeComponents,
+        _: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        if SLOT.try_with(|_| ()).is_ok() {
+            context.request_mut().add_extension(self.clone());
+        }
+        Ok(())
+    }
+    fn read_after_attempt(
+        &self,
+        _: &FinalizerInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        cfg: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        let mut shared = self.0.lock().unwrap();
+        if matches!(shared.attempt, Attempt::Last) {
+            // This runs before the SDK decides whether to retry. It can
+            // otherwise start the next attempt in the very same poll.
+            crate::s3::client::last_listing_attempt(cfg);
+        } else {
+            shared.attempt = Attempt::Idle;
+        }
+        Ok(())
+    }
+    fn read_before_transmit(
+        &self,
+        context: &BeforeTransmitInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        _: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        context
+            .request()
+            .uri()
+            .clone_into(&mut self.0.lock().unwrap().uri);
+        Ok(())
     }
     fn modify_before_deserialization(
         &self,
@@ -449,6 +577,9 @@ impl Intercept for Reader {
         let mut shared = self.0.lock().unwrap();
         shared.listed = None;
         let response = context.response_mut();
+        if response.status().as_u16() == 200 {
+            super::note_service(&shared.uri, response.headers());
+        }
         if response.status().as_u16() == 200 && !response.headers().contains_key("content-encoding")
         {
             let length = response.headers().get("content-length");

@@ -1876,6 +1876,38 @@ async fn far_small_downloads_start_at_256_requests_within_their_ceiling() {
     assert_eq!(fixed.tuning.request_limit(), 128);
 }
 
+/// As many objects are in progress as a fixed number of requests needs, if each takes one. They
+/// can be more than fit in memory at once. Otherwise, the usual number stays.
+#[test]
+fn a_fixed_number_of_requests_gets_as_many_objects() {
+    crate::raise_nofile();
+    const MIB: u64 = 1 << 20;
+    let inside = Route::ServerCopy {
+        source_bucket: "source".into(),
+    };
+    let files = tuning::small_object_capacity(0).unwrap();
+    for route in [Route::Upload, Route::Download, inside] {
+        for size in [300 << 10, MIB, 4 * MIB] {
+            let objects = |fixed: &[&str]| {
+                let mut engine = planning_engine(fixed);
+                engine.options.route = route.clone();
+                let sizes = std::iter::repeat_n(size, 5000);
+                engine.object_workers(sizes).unwrap().objects
+            };
+            let usual = objects(&[]);
+            let case = format!("{route:?}, {size} bytes");
+            for (fixed, requests) in [("s3-requests=20", 20), ("s3-requests=900", 900)] {
+                let most = usual.max(requests.min(files));
+                let fixed = objects(&["--performance-tuning", fixed]);
+                assert_eq!(fixed, most, "{case}, {requests}");
+            }
+            // A number that the user has fixed for them, too, stays.
+            let both = "s3-requests=900,s3-objects=40";
+            assert_eq!(objects(&["--performance-tuning", both]), 40, "{case}");
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_few_larger_entries_do_not_set_the_size_of_every_small_upload() {
     crate::raise_nofile();

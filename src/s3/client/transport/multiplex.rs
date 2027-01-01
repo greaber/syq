@@ -36,6 +36,10 @@ use tokio::{sync::Notify, time::Instant};
 
 // Don't pay for a separate pool when a handful of warm connections suffice.
 const INDEPENDENT: usize = 8;
+// Lookup connections can carry two rounds of reads while new ones establish
+// TCP and TLS. Below this many names, too little work would remain for the
+// read window to grow from sharing.
+pub(super) const KEEP_LOOKUP_CONNECTIONS: usize = (SHARED_ROUNDS + 2) * FAR_SMALL_REQUESTS;
 // The pool size for 4,096 requests once the protocol is known.
 const MAX_PROBES: usize = 64;
 // As in the usual pool, free connections that have been idle for 90 s.
@@ -45,6 +49,7 @@ const SPARE: Duration = Duration::from_secs(1);
 
 tokio::task_local! {
     static OBJECT_SIZE: u64;
+    static NAMED_LOOKUP: bool;
     static CALLBACK: bool;
     // If the service chose HTTP/1.1, give the connection to hyper's usual
     // pool for this request. A connection already idle there may win.
@@ -62,6 +67,19 @@ pub(in crate::s3) fn whole_object<F: Future>(
 
 pub(super) fn small_object() -> bool {
     OBJECT_SIZE.try_with(|&size| size <= SMALL).unwrap_or(false)
+}
+
+/// A long list of names can share connections for the source checks alone,
+/// even before the sizes of the objects are known.
+pub(in crate::s3) fn source_metadata<F: Future>(
+    names: usize,
+    check: F,
+) -> impl Future<Output = F::Output> {
+    NAMED_LOOKUP.scope(names > KEEP_LOOKUP_CONNECTIONS, check)
+}
+
+fn named_lookup() -> bool {
+    NAMED_LOOKUP.try_with(|&many| many).unwrap_or(false)
 }
 
 /// A batch can share connections for a buffered PUT or a bounded first
@@ -139,7 +157,11 @@ fn put_size<B>(request: &Request<B>) -> Option<usize> {
 
 fn can_share(request: &Request<SdkBody>, replacement: bool) -> bool {
     request.uri().scheme_str() == Some("https")
-        && (short_object(request, small_object(), callback() || replacement) || listing(request))
+        && (short_object(
+            request,
+            small_object() || request.method() == Method::HEAD && named_lookup(),
+            callback() || replacement,
+        ) || listing(request))
         && shareable(request.headers())
 }
 
@@ -217,6 +239,17 @@ impl Available {
     }
 }
 
+/// Whether source checks tried to start a shared pool on this origin.
+#[derive(Default, Debug, PartialEq, Eq)]
+enum SourceOffers {
+    #[default]
+    None,
+    Tried,
+    /// Keep the working streams, but don't try a new handshake on each
+    /// check or when the copy moves on to reading the files.
+    Failed,
+}
+
 #[derive(Default, Debug)]
 struct Origin {
     active: usize,
@@ -224,6 +257,7 @@ struct Origin {
     /// Check again for ready sockets at this many active requests.
     look_again: usize,
     http1: bool,
+    source_offers: SourceOffers,
     sweeping: bool,
     available: Arc<Available>,
     setup: Duration,
@@ -238,6 +272,13 @@ enum Choice {
 }
 
 impl Origin {
+    fn use_http1(&mut self) {
+        self.http1 = true;
+        self.ready.clear();
+        self.available.reads.notify_waiters();
+        self.available.uploads.notify_waiters();
+    }
+
     fn release(&self, socket: &Socket) {
         socket.busy.fetch_sub(1, Relaxed);
         socket.idle.store(false, Relaxed);
@@ -361,6 +402,8 @@ pub(super) struct Turn {
     opening: Option<Arc<Pools>>,
     wait: Option<(Arc<Available>, Duration)>,
     replacement: bool,
+    /// A source check or a read using the pool started by those checks.
+    by_name: bool,
     /// Once the request has been submitted, abandoning it can mean the
     /// connection has stalled. A retry must get a different one.
     pending: bool,
@@ -378,14 +421,7 @@ impl Pools {
     pub(super) fn choose(self: &Arc<Self>, request: &Request<SdkBody>) -> Option<Turn> {
         let extra_reads = match self.connect.ahead.named_files() {
             Some(files) if request.method() == Method::GET && !callback() && !listing(request) => {
-                // The lookup connections can carry two rounds of reads
-                // while a new one establishes TCP and TLS. Keep using them
-                // if too little work would remain to grow by sharing.
-                let threshold = (SHARED_ROUNDS + 2) * FAR_SMALL_REQUESTS;
-                if files <= threshold {
-                    return None;
-                }
-                Some(files - threshold)
+                Some(files.saturating_sub(KEEP_LOOKUP_CONNECTIONS))
             }
             _ => None,
         };
@@ -417,16 +453,24 @@ impl Pools {
             state.spread_uploads(|| self.prepared(request.uri()));
         }
         let best = state.best(request.method() == Method::PUT);
-        // A copy may switch from fetching missing files to checking many
-        // existing ones. Neither metadata nor replacements should probe
-        // a new destination for protocol support.
-        if (replacement || request.method() == Method::HEAD) && state.ready.is_empty() {
+        // A filter can leave just a few reads after many source checks.
+        // Like comparison HEADs and replacements, these can use an existing
+        // pool but do not probe for HTTP/2 themselves.
+        let lookup = request.method() == Method::HEAD && named_lookup();
+        let short_plan = extra_reads == Some(0);
+        let needs_pool = replacement || short_plan || request.method() == Method::HEAD && !lookup;
+        if needs_pool && state.ready.is_empty() {
             return None;
         }
         if list && matches!(best, Choice::Full) && !self.connect.ahead.first_of_copy(request.uri())
         {
             return None;
         }
+        let by_name = lookup
+            || (state.source_offers != SourceOffers::None
+                && request.method() != Method::PUT
+                && !list
+                && !callback());
         state.active += 1;
         let mut turn = Turn {
             origin: origin.clone(),
@@ -434,12 +478,30 @@ impl Pools {
             opening: None,
             wait: None,
             replacement,
+            by_name,
             pending: false,
         };
-        // Don't open a connection or queue a replacement for a stream.
-        // Try the usual pool now. If no port is free, first_free can
-        // still give it a stream as soon as one is available.
-        if replacement && !matches!(best, Choice::Ready(_)) {
+        // After the first lookup connection, don't wait for busy
+        // streams or open a new connection just because they are full.
+        // The usual pool can reuse connections from earlier checks.
+        // With no free port, first_free can still take a spare stream.
+        let reuse_only = if by_name && state.source_offers == SourceOffers::Failed {
+            true
+        } else if lookup {
+            // A second connection is worth a handshake only if it can
+            // do more than the ordinary connections we started with.
+            match &best {
+                Choice::Ready(socket) => socket.sender.current_max_send_streams() <= INDEPENDENT,
+                _ => !state.ready.is_empty(),
+            }
+        } else {
+            // Without a prepared count (for example with retries off),
+            // retain the usual threshold for the first few reads.
+            replacement
+                || short_plan
+                || (by_name && extra_reads.is_none() && state.active <= INDEPENDENT)
+        };
+        if reuse_only && !matches!(best, Choice::Ready(_)) {
             return Some(turn);
         }
         // A square pool gives 16 paths for 256 requests and 64 for 4096.
@@ -481,7 +543,7 @@ impl Pools {
             } else {
                 (list || state.active > INDEPENDENT) && state.opening == 0
             }
-        } else if spread && !replacement {
+        } else if spread && !reuse_only {
             true
         } else if let Some(limit) = limit {
             limit > 0 && (!opening || paths.saturating_mul(limit) < state.active)
@@ -489,6 +551,9 @@ impl Pools {
             false
         };
         if grow {
+            if lookup {
+                state.source_offers = SourceOffers::Tried;
+            }
             state.opening += 1;
             turn.opening = Some(self.clone());
         } else if let Choice::Ready(socket) = best {
@@ -719,19 +784,34 @@ impl Turn {
         let opened = match &self.opening {
             Some(pools) => {
                 let open = Box::pin(pools.open(request.uri().clone()));
-                let opened = tokio::time::timeout(CONNECT_TIMEOUT, open).await;
-                Some(opened.map_err(|_| ConnectorError::timeout(ConnectTimedOut.into()))?)
+                let opened = tokio::time::timeout(CONNECT_TIMEOUT, open)
+                    .await
+                    .unwrap_or_else(|_| Err(ConnectorError::timeout(ConnectTimedOut.into())));
+                Some(opened)
             }
             None => None,
         };
-        let mut held = opened.as_ref().is_some_and(|opened| {
-            let error = opened.as_ref().err();
-            error.is_some_and(|error| ports::is_shortage(error))
-        });
-        if held {
+        let error = opened.as_ref().and_then(|result| result.as_ref().err());
+        let mut held = error.is_some_and(|error| ports::is_shortage(error));
+        if held || (error.is_some() && self.by_name) {
             // Go on without another connection.
-            self.opening = None;
-            self.origin.lock().unwrap().opening -= 1;
+            let pools = self.opening.take().unwrap();
+            let mut state = self.origin.lock().unwrap();
+            state.opening -= 1;
+            if !held {
+                // Offering HTTP/2 is optional. No request has been sent yet.
+                // Use a spare stream or the usual pool. If there is no
+                // shared connection, stop probing this origin.
+                state.source_offers = SourceOffers::Failed;
+                if let Choice::Ready(socket) = state.best(false) {
+                    socket.busy.fetch_add(1, Relaxed);
+                    self.socket = Some(socket);
+                } else if state.ready.is_empty() && state.opening == 0 {
+                    state.use_http1();
+                    drop(state);
+                    pools.connect.ahead.http1(request.uri());
+                }
+            }
         } else if let (Some(opened), Some(pools)) = (opened, &self.opening) {
             let (ready, setup) = opened?;
             let socket = match ready {
@@ -742,13 +822,7 @@ impl Turn {
                 }
                 Ready::Single(stream) => {
                     pools.connect.ahead.http1(request.uri());
-                    {
-                        let mut state = self.origin.lock().unwrap();
-                        state.http1 = true;
-                        state.ready.clear();
-                        state.available.reads.notify_waiters();
-                        state.available.uploads.notify_waiters();
-                    }
+                    self.origin.lock().unwrap().use_http1();
                     let handoff = (
                         request.uri().authority().unwrap().clone(),
                         Mutex::new(Some(stream)),
@@ -859,7 +933,7 @@ impl Turn {
             crate::s3::tuning::shared_read();
         }
         socket.responded.store(true, Relaxed);
-        // For HEAD, Content-Length describes the object to compare.
+        // For HEAD, Content-Length describes the object.
         // Preserve the header but report an empty body to the SDK.
         let remaining = if metadata {
             Some(0)

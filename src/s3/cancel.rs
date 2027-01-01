@@ -164,6 +164,9 @@ impl Cancellation {
             && (super::tuning::is_sent_again() || sdk_sends_again(&request));
         let again = again.then(super::stall::again);
         let in_flight = super::stall::in_flight(&mut request, super::tuning::tries());
+        if get {
+            super::listing::sent(&request);
+        }
         let request = send(request);
         let under_way = self.state.lock().unwrap().cancelled.is_none();
         let mut stop: Stop = Box::pin(self.clone().stopped(grace(under_way)));

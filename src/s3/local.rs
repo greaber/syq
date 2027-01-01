@@ -56,7 +56,7 @@ impl Source {
     pub fn expression_file(&self) -> Result<crate::expression::File<'static>> {
         let mut file = crate::expression::file_from_root(self.meta);
         if self.meta.is_symlink() {
-            file.link_target = Some(self.root.read_link(&RelativePath::new(&self.path)?)?.into());
+            file.link_target = Some(self.link_target()?.into());
         }
         Ok(file)
     }
@@ -73,8 +73,15 @@ impl Source {
     pub fn object_size(&self) -> u64 {
         match self.kind() {
             ObjectKind::Dir => 0,
+            // No target is empty, but links in /proc and /sys say that theirs is.
+            ObjectKind::Symlink if self.meta.len == 0 => {
+                self.link_target().map_or(0, |target| target.len() as u64)
+            }
             _ => self.meta.len,
         }
+    }
+    fn link_target(&self) -> Result<Vec<u8>> {
+        self.root.read_link(&RelativePath::new(&self.path)?)
     }
     pub fn open(&self) -> Result<File> {
         let file = self
@@ -171,6 +178,10 @@ impl Source {
         let target = self.root.read_link(&path)?;
         if !unchanged()? {
             bail!("symlink changed during S3 copy");
+        }
+        // With such a size, a changed target could pass for the one that was copied.
+        if self.meta.len != 0 && self.meta.len != target.len() as u64 {
+            bail!("the filesystem reports a wrong size for this symlink");
         }
         Ok(target)
     }
