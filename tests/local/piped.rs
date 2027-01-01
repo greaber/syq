@@ -472,6 +472,9 @@ fn a_copy_does_not_wait_for_a_login_it_does_not_need() {
     assert_eq!(log, ["login", "session", "login"]);
     assert!(!t.path("finished").exists());
     assert_eq!(private_temporary_leftovers(&t.runtime()), [""; 0]);
+    // The login logs its start before it records the arguments and terminal.
+    fs::remove_file(t.path("hangs")).unwrap();
+    wait_until("the end of the login", || t.path("finished").exists());
     // It can neither ask anything nor wait for long, and forwards nothing.
     let login = fs::read_to_string(t.path("arguments")).unwrap();
     for option in [
@@ -483,8 +486,6 @@ fn a_copy_does_not_wait_for_a_login_it_does_not_need() {
         assert!(login.contains(option), "{login}");
     }
     assert!(!t.path("terminal").exists());
-    fs::remove_file(t.path("hangs")).unwrap();
-    wait_until("the end of the login", || t.path("finished").exists());
 }
 
 #[test]
