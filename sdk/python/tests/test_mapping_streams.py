@@ -917,6 +917,24 @@ for i in range(12):
                 server.shutdown()
                 worker.join(timeout=5)
 
+    def test_backblaze_is_refused_before_a_callback_when_it_cannot_protect(self):
+        # It has no way to create an object only if there is none. Nothing is sent, so
+        # this needs no network.
+        env = {k: v for k, v in self.env.items() if not k.startswith("AWS_")}
+        env.update(AWS_ACCESS_KEY_ID="fixture", AWS_SECRET_ACCESS_KEY="fixture",
+                   AWS_EC2_METADATA_DISABLED="true", AWS_CONFIG_FILE=os.devnull,
+                   AWS_SHARED_CREDENTIALS_FILE=os.devnull)
+        client = syq.Client(executable=self.binary, env=env, timeout=15)
+        asked = []
+        entries = [syq.MappingEntry(syq.StreamSource(asked.append), name) for name in ("first", "second")]
+        for options in ({"into_new": "new"}, {"into": "new", "if_exists": "keep"}):
+            with self.subTest(options=options):
+                with self.assertRaises(syq.SyqOperationError) as refused:
+                    client.cp(mapping=entries, to="s3://bucket", s3_region="us-west-004",
+                              s3_endpoint="https://s3.us-west-004.backblazeb2.com", s3_retries=0, **options)
+                self.assertIn(b"with Backblaze B2", refused.exception.stderr)
+                self.assertEqual(asked, [])
+
     def test_a_mixed_mapping_tells_once_for_how_long_storage_stalled(self):
         import http.server
         import shlex
@@ -972,6 +990,88 @@ for i in range(12):
         self.assertGreaterEqual(result.timings.stalled_ms, 10_000)
         lines = [line for line in output.read_text().splitlines() if line.startswith("stalled: ")]
         self.assertEqual(lines, [f"stalled: {int(result.timings.stalled_ms / 1000 + 0.5)} s"])
+
+    def test_s3_into_new_replaces_nothing_that_appears(self):
+        import http.server
+        import threading
+        import urllib.parse
+        objects = {}
+        late = set()
+        early = threading.Event()
+        class Storage(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def answer(self, status, body=b""):
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("ETag", '"stored"')
+                self.end_headers()
+                self.wfile.write(body)
+
+            def key(self):
+                return urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
+
+            def do_HEAD(self):
+                self.answer(200 if self.key() in objects else 404)
+
+            def do_GET(self):
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                prefix = self.key().rstrip("/") + "/" + query["prefix"][0]
+                found = sum(key.startswith(prefix) for key in objects)
+                # Right after syq has found the directory empty.
+                if early.is_set():
+                    objects.update({key: b"theirs" for key in late})
+                self.answer(200, f"<ListBucketResult><KeyCount>{found}</KeyCount><IsTruncated>false"
+                                 f"</IsTruncated></ListBucketResult>".encode())
+
+            def do_PUT(self):
+                data = self.rfile.read(int(self.headers["Content-Length"]))
+                if self.key() in late:
+                    objects[self.key()] = b"theirs"
+                if self.headers["If-None-Match"] == "*" and self.key() in objects:
+                    return self.answer(412, b"<Error><Code>PreconditionFailed</Code></Error>")
+                objects[self.key()] = data
+                self.answer(200)
+
+        source = self.root / "input"
+        source.mkdir()
+        (source / "file").write_bytes(b"ours")
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Storage) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                env = {k: v for k, v in self.env.items() if not k.startswith("AWS_")}
+                env.update(AWS_ACCESS_KEY_ID="fixture", AWS_SECRET_ACCESS_KEY="fixture",
+                           AWS_EC2_METADATA_DISABLED="true", AWS_CONFIG_FILE=os.devnull,
+                           AWS_SHARED_CREDENTIALS_FILE=os.devnull)
+                client = syq.Client(executable=self.binary, env=env, timeout=15)
+                callbacks = [syq.MappingEntry(syq.StreamSource(lambda out: out.write(b"ours")), name)
+                             for name in ("first", "second")]
+                mixed = [syq.MappingEntry("file", "ordinary"), *callbacks]
+                # The paths of a mixed mapping look at the directory again, and refuse
+                # all of it then.
+                cases = [(entries, moment, policy)
+                         for entries, moment in ((callbacks, "early"), (callbacks, "late"), (mixed, "late"))
+                         for policy in (None, "keep", "error", "error-if-different")]
+                for entries, moment, policy in cases:
+                    names = {f"/bucket/new/{entry.dst}" for entry in entries}
+                    (early.set if moment == "early" else early.clear)()
+                    for appears in (set(), names, {"/bucket/new/first"}):
+                        with self.subTest(entries=len(entries), moment=moment, policy=policy, appears=appears):
+                            objects.clear()
+                            late.clear()
+                            late.update(appears)
+                            result = client.cp(mapping=entries, cwd=source, to="s3://bucket", into_new="new",
+                                               s3_endpoint=f"http://127.0.0.1:{server.server_port}",
+                                               s3_region="fixture", s3_retries=0, check=False, if_exists=policy)
+                            self.assertEqual((result.errors, result.files_transferred),
+                                             (len(appears), len(names) - len(appears)))
+                            self.assertEqual(objects, {name: b"theirs" if name in appears else b"ours"
+                                                       for name in names})
+            finally:
+                server.shutdown()
+                worker.join(timeout=5)
 
     def test_async_mapping_preserves_callback_timeout(self):
         import asyncio

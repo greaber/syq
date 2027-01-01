@@ -715,6 +715,8 @@ impl Engine {
             Some(outage.clone()),
         )
         .await?;
+        options
+            .ensure_replaces_nothing(args.copy_policy.if_exists, args.native.target_existence)?;
         anyhow::ensure!(
             authorization.is_none()
                 || args.storage.signing.is_some()
@@ -1991,6 +1993,9 @@ impl Engine {
     /// What `listed` will say about `key`, if the listings have already
     /// decided it.
     fn known(&self, position: usize, key: &str) -> Option<Listed> {
+        if self.target_is_new() {
+            return Some(Listed::Absent);
+        }
         discovery::known(
             &self.args,
             self.upload_keys.get(),
@@ -2238,6 +2243,7 @@ impl Engine {
         multipart_files: usize,
         position: Option<usize>,
     ) -> Result<UploadPreparation> {
+        let listed = self.or_absent(listed);
         if (self.args.ignore_existing && matches!(listed, Listed::Present(_) | Listed::Copied(_)))
             || (self.args.existing && listed == Listed::Absent)
         {
@@ -2319,10 +2325,12 @@ impl Engine {
             )));
         }
 
+        // The key of a directory's marker can also hold an object with contents.
+        let conflicts = existing.as_ref().is_some_and(|object| {
+            source.kind() != ObjectKind::Dir || object.kind() != ObjectKind::Dir
+        });
         anyhow::ensure!(
-            source.kind() == ObjectKind::Dir
-                || existing.is_none()
-                || self.args.copy_policy.if_exists != Some(crate::cli::IfExists::Error),
+            !conflicts || self.args.copy_policy.if_exists != Some(crate::cli::IfExists::Error),
             CopyProblem::Conflict(format!(
                 "destination already exists: {} (--if-exists=error)",
                 source.key
@@ -2343,9 +2351,7 @@ impl Engine {
             )));
         }
         let size = source.object_size();
-        let protected_existing = self.args.protects_existing_contents()
-            && existing.is_some()
-            && source.kind() != ObjectKind::Dir;
+        let protected_existing = self.args.protects_existing_contents() && conflicts;
         anyhow::ensure!(
             !protected_existing
                 || existing
