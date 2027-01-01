@@ -14,6 +14,7 @@ use std::{
 
 pub(in crate::s3) mod levels;
 mod parts;
+mod ranges;
 pub(in crate::s3) mod split;
 
 const MAX_CHILDREN: usize = 256;
@@ -192,6 +193,14 @@ fn refused(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<crate::s3::client::RequestFailure>()
         .is_some_and(crate::s3::client::RequestFailure::denied)
+}
+
+/// Whether the service understood a request and turned it down for good, as one
+/// that does not know a parameter can.
+fn turned_down(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<crate::s3::client::RequestFailure>()
+        .is_some_and(crate::s3::client::RequestFailure::turned_down)
 }
 
 /// Whether the store's listings may rely on UTF-8 byte order.
@@ -787,6 +796,10 @@ pub(in crate::s3) async fn enumerate_prefix(
         (1..=256).contains(&concurrency),
         "concurrency must be between 1 and 256"
     );
+    if concurrency > 1 && prune.is_none() && !store.slash_only() {
+        ranges::enumerate(store, prefix, concurrency, &mut emit).await?;
+        return Ok(Vec::new());
+    }
     if in_parts(store, concurrency) {
         return parts::enumerate_prefix(store, prefix, concurrency, prune, &mut emit).await;
     }

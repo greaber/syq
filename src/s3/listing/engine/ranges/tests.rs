@@ -1,0 +1,469 @@
+//! Listings in ranges, from services that list in several orders, and from some
+//! that make mistakes.
+use super::*;
+use crate::s3::listing::engine;
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashSet,
+    time::Duration,
+};
+
+/// A service's order, as what it compares for a string.
+type Rank = fn(&str) -> Vec<u8>;
+fn bytes(key: &str) -> Vec<u8> {
+    key.into()
+}
+/// As measured on Cloudflare R2: as if every key ended in a byte just above `9`.
+fn r2(key: &str) -> Vec<u8> {
+    key.bytes().chain([b'9', 0xff]).collect()
+}
+fn reversed(key: &str) -> Vec<u8> {
+    key.bytes().map(|byte| !byte).chain([0xff]).collect()
+}
+fn ignoring_case(key: &str) -> Vec<u8> {
+    let folded = key.to_lowercase().into_bytes().into_iter();
+    folded.chain([0]).chain(key.bytes()).collect()
+}
+fn scrambled(key: &str) -> Vec<u8> {
+    let mut random = Random(
+        key.bytes()
+            .fold(7, |hash, byte| hash.wrapping_mul(31) + u64::from(byte)),
+    );
+    random
+        .next()
+        .to_be_bytes()
+        .into_iter()
+        .chain(key.bytes())
+        .collect()
+}
+
+struct Random(u64);
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut it = self.0;
+        it = (it ^ (it >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        it = (it ^ (it >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        it ^ (it >> 31)
+    }
+    fn below(&mut self, most: usize) -> usize {
+        (self.next() % most as u64) as usize
+    }
+}
+
+/// What a service gets wrong with `StartAfter`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mistake {
+    Ignores,
+    Refuses,
+    /// Starts so many keys late.
+    Late(usize),
+    /// Starts so many keys early.
+    Early(usize),
+    /// Returns nothing for every other string.
+    Nothing,
+}
+
+struct Service {
+    rank: Rank,
+    /// In the service's order.
+    keys: RefCell<Vec<String>>,
+    mistake: Option<Mistake>,
+    /// Refuse listings with a delimiter or of another prefix, as a policy can.
+    only: Option<&'static str>,
+    /// Answers without keys although more follow.
+    blanks: bool,
+    /// Keys to remove and to add, one of each for every page.
+    changes: RefCell<(Vec<String>, Vec<String>)>,
+    random: RefCell<Random>,
+    /// Whether the time of an answer varies.
+    uneven: bool,
+    calls: RefCell<Vec<(bool, Option<String>)>>,
+    active: Cell<usize>,
+    peak: Cell<usize>,
+}
+
+impl Service {
+    fn new(keys: impl IntoIterator<Item = String>, rank: Rank) -> Self {
+        let keys: BTreeSet<String> = keys.into_iter().collect();
+        let mut keys: Vec<String> = keys.into_iter().collect();
+        keys.sort_by_cached_key(|key| rank(key));
+        Self {
+            rank,
+            keys: RefCell::new(keys),
+            mistake: None,
+            only: None,
+            blanks: false,
+            changes: RefCell::default(),
+            random: RefCell::new(Random(1)),
+            uneven: false,
+            calls: RefCell::default(),
+            active: Cell::new(0),
+            peak: Cell::new(0),
+        }
+    }
+    fn change(&self) {
+        let (removed, added) = &mut *self.changes.borrow_mut();
+        let mut keys = self.keys.borrow_mut();
+        if let Some(key) = removed.pop() {
+            keys.retain(|other| *other != key);
+        }
+        if let Some(key) = added.pop() {
+            let at = keys.partition_point(|other| (self.rank)(other) < (self.rank)(&key));
+            keys.insert(at, key);
+        }
+    }
+    fn answer(
+        &self,
+        prefix: &str,
+        delimiter: bool,
+        token: Option<&str>,
+        after: Option<&str>,
+    ) -> Page {
+        let keys = self.keys.borrow();
+        let past = |string: &str| {
+            let rank = (self.rank)(string);
+            keys.partition_point(|key| (self.rank)(key) <= rank)
+        };
+        // A token holds the last key of its page.
+        let mut at = match (token, after, self.mistake) {
+            (Some(token), _, _) => past(token.trim_start_matches('~')),
+            (_, None, _) | (_, _, Some(Mistake::Ignores)) => 0,
+            (_, Some(after), Some(Mistake::Late(by))) => past(after) + by,
+            (_, Some(after), Some(Mistake::Early(by))) => past(after).saturating_sub(by),
+            (_, Some(after), Some(Mistake::Nothing)) if after.len() % 2 == 0 => keys.len(),
+            (_, Some(after), _) => past(after),
+        };
+        let mut page = Page::default();
+        if self.blanks && !delimiter && self.random.borrow_mut().below(3) == 0 {
+            let start = token.or(after).unwrap_or_default();
+            page.next = Some(format!("~{start}"));
+            return page;
+        }
+        let mut last = None;
+        while let Some(key) = keys.get(at) {
+            at += 1;
+            if !key.starts_with(prefix) {
+                continue;
+            }
+            if page.entries.len() + page.prefixes.len() == PAGE {
+                page.next = last;
+                break;
+            }
+            let slash = key[prefix.len()..].find('/').filter(|_| delimiter);
+            match slash.map(|slash| &key[..prefix.len() + slash + 1]) {
+                Some(child) if page.prefixes.last().is_some_and(|last| last == child) => {}
+                Some(child) => page.prefixes.push(child.to_owned()),
+                None => page.entries.push(Entry {
+                    key: key.clone(),
+                    size: 1,
+                    last_modified: None,
+                    etag: None,
+                    storage_class: None,
+                }),
+            }
+            last = Some(key.clone());
+        }
+        page.complete = page.next.is_none();
+        page
+    }
+}
+
+impl Store for Service {
+    async fn page(
+        &self,
+        prefix: &str,
+        delimiter: bool,
+        token: Option<&str>,
+        after: Option<&str>,
+    ) -> Result<Page> {
+        self.calls
+            .borrow_mut()
+            .push((delimiter, after.map(str::to_owned)));
+        struct Active<'a>(&'a Cell<usize>);
+        impl Drop for Active<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() - 1);
+            }
+        }
+        self.active.set(self.active.get() + 1);
+        self.peak.set(self.peak.get().max(self.active.get()));
+        let _active = Active(&self.active);
+        let time = match self.uneven {
+            true => 50 + self.random.borrow_mut().below(200),
+            false => 100,
+        };
+        tokio::time::sleep(Duration::from_millis(time as u64)).await;
+        let refused = self.only.is_some_and(|only| delimiter || prefix != only)
+            || (after.is_some() && self.mistake == Some(Mistake::Refuses));
+        if refused {
+            let failure = crate::s3::client::RequestFailure::refused_for_test("S3 listing");
+            return Err(anyhow::Error::msg("AccessDenied").context(failure));
+        }
+        self.change();
+        Ok(self.answer(prefix, delimiter, token, after))
+    }
+}
+
+async fn list(service: &Service, prefix: &str, most: usize) -> Result<Vec<String>> {
+    let mut keys = Vec::new();
+    let emit = |entry: Entry| {
+        keys.push(entry.key);
+        Ok(())
+    };
+    let pruned = engine::enumerate_prefix(service, prefix, most, None, emit).await?;
+    assert!(pruned.is_empty());
+    assert!(service.peak.get() <= most, "{} at once", service.peak.get());
+    Ok(keys)
+}
+
+/// Whether `listed` holds each of the service's keys once.
+#[track_caller]
+fn exact(service: &Service, prefix: &str, mut listed: Vec<String>, case: &str) {
+    let mut keys = service.keys.borrow().clone();
+    keys.retain(|key| key.starts_with(prefix));
+    keys.sort();
+    listed.sort();
+    let different = keys.iter().zip(&listed).find(|(a, b)| a != b);
+    assert!(
+        keys == listed,
+        "{case}: {} of {} keys, first difference {different:?}",
+        listed.len(),
+        keys.len()
+    );
+}
+
+/// Names as people and programs make them, all under `p/`.
+fn names(kind: &str, count: usize) -> Vec<String> {
+    let mut random = Random(42);
+    let word = |random: &mut Random| {
+        let words = [
+            "alpha", "beta", "config", "data", "index", "model", "report", "zone",
+        ];
+        words[random.below(words.len())]
+    };
+    let name = |i: usize| match kind {
+        "hexadecimal" => format!("p/{:016x}.jpg", random.next()),
+        "numbers" => format!("p/file-{i:08}.dat"),
+        "short numbers" => format!("p/img_{i}.png"),
+        "words" => format!("p/{}-{}-{i}", word(&mut random), word(&mut random)),
+        "dates" => format!(
+            "p/year={}/month={:02}/part-{i:05}",
+            2020 + i * 4 / count,
+            1 + i * 48 / count % 12
+        ),
+        "small directories" => format!("p/user-{}/{}", i / 4, ["a", "b", "c", "d"][i % 4]),
+        "pairs" => format!("p/{:06}{}", i / 2, ["", ".txt"][i % 2]),
+        "one large directory" if i % 10 == 0 => format!("p/{:x}/x", random.next()),
+        "one large directory" => format!("p/batch/{i:07}"),
+        "letters" => {
+            ["A", "b", "É", "😀", "\u{e000}", "-"][random.below(6)].to_owned()
+                + &format!("{:x}", random.next())
+        }
+        _ => unreachable!(),
+    };
+    let mut name = name;
+    let names = (0..count).map(|i| match name(i) {
+        name if name.starts_with("p/") => name,
+        name => format!("p/{name}"),
+    });
+    names.collect()
+}
+const KINDS: [&str; 9] = [
+    "hexadecimal",
+    "numbers",
+    "short numbers",
+    "words",
+    "dates",
+    "small directories",
+    "pairs",
+    "one large directory",
+    "letters",
+];
+
+#[tokio::test(start_paused = true)]
+async fn lists_every_key_once() {
+    for kind in KINDS {
+        for count in [0, 1, 999, 1000, 1001, 2500, 30_000] {
+            for (rank, order) in [(bytes as Rank, "bytes"), (r2, "R2")] {
+                for most in [2, 32] {
+                    let mut service = Service::new(names(kind, count.max(1)), rank);
+                    if count == 0 {
+                        service.keys.borrow_mut().clear();
+                    }
+                    service.uneven = true;
+                    let case = format!("{count} {kind}, {order}, {most} at once");
+                    let listed = list(&service, "p/", most).await.expect(&case);
+                    exact(&service, "p/", listed, &case);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn lists_every_key_once_or_fails_in_any_order() {
+    let orders = [
+        (reversed as Rank, "reversed"),
+        (ignoring_case, "ignoring case"),
+        (scrambled, "scrambled"),
+    ];
+    let mut listed_all = 0;
+    for (rank, order) in orders {
+        for kind in KINDS {
+            let mut service = Service::new(names(kind, 12_000), rank);
+            service.uneven = true;
+            match list(&service, "p/", 8).await {
+                Ok(listed) => {
+                    exact(&service, "p/", listed, &format!("{kind}, {order}"));
+                    listed_all += 1;
+                }
+                Err(error) => assert!(error.is::<Unordered>(), "{kind}, {order}: {error:#}"),
+            }
+        }
+    }
+    assert!(listed_all > 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_service_that_starts_at_the_wrong_key_is_found_out() {
+    let mistakes = [
+        Mistake::Ignores,
+        Mistake::Refuses,
+        Mistake::Late(1),
+        Mistake::Late(700),
+        Mistake::Early(1),
+        Mistake::Early(300),
+        Mistake::Nothing,
+    ];
+    for mistake in mistakes {
+        for kind in KINDS {
+            let mut service = Service::new(names(kind, 20_000), bytes);
+            service.mistake = Some(mistake);
+            service.uneven = true;
+            let case = format!("{kind}, {mistake:?}");
+            match list(&service, "p/", 16).await {
+                // A range goes on until the next one's first key. So it makes up for
+                // one that starts late, or not at all.
+                Ok(listed) => {
+                    assert!(
+                        !matches!(mistake, Mistake::Ignores | Mistake::Refuses),
+                        "{case}"
+                    );
+                    exact(&service, "p/", listed, &case);
+                }
+                Err(error) => assert!(error.is::<Unordered>(), "{case}: {error:#}"),
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn keys_that_stay_are_listed_once_while_others_come_and_go() {
+    for kind in KINDS {
+        for seed in 0..4 {
+            let mut random = Random(seed);
+            let all: BTreeSet<String> = names(kind, 20_000).into_iter().collect();
+            let (mut stay, mut go, mut come) = (Vec::new(), Vec::new(), Vec::new());
+            for key in all {
+                match random.below(100) {
+                    0 => go.push(key),
+                    1 => come.push(key),
+                    _ => stay.push(key),
+                }
+            }
+            let mut service = Service::new(stay.iter().chain(&go).cloned(), bytes);
+            service.uneven = true;
+            let other: HashSet<String> = go.iter().chain(&come).cloned().collect();
+            for keys in [&mut go, &mut come] {
+                keys.sort_by_cached_key(|_| random.next());
+            }
+            *service.changes.borrow_mut() = (go, come);
+            let mut listed = list(&service, "p/", 16).await.unwrap();
+            let count = listed.len();
+            listed.sort();
+            listed.dedup();
+            assert_eq!(listed.len(), count, "{kind}: listed twice");
+            listed.retain(|key| !other.contains(key));
+            assert!(listed == stay, "{kind}: {} of {}", listed.len(), stay.len());
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pages_without_keys_do_not_end_a_range() {
+    for kind in KINDS {
+        let mut service = Service::new(names(kind, 15_000), bytes);
+        (service.blanks, service.uneven) = (true, true);
+        let listed = list(&service, "p/", 16).await.unwrap();
+        exact(&service, "p/", listed, kind);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_marker_of_a_directory_comes_before_what_is_in_it() {
+    let mut keys = names("dates", 40_000);
+    keys.extend(names("small directories", 10_000));
+    keys.extend(names("one large directory", 20_000));
+    let parents = |key: &str| -> Vec<String> {
+        let slashes = key.match_indices('/');
+        slashes.map(|(slash, _)| key[..=slash].to_owned()).collect()
+    };
+    let markers: HashSet<String> = keys.iter().flat_map(|key| parents(key)).collect();
+    keys.extend(markers.iter().cloned());
+    for seed in 0..5 {
+        let mut service = Service::new(keys.iter().cloned(), bytes);
+        (service.uneven, service.random) = (true, RefCell::new(Random(seed)));
+        let listed = list(&service, "p/", 32).await.unwrap();
+        let mut seen = HashSet::new();
+        for key in &listed {
+            for marker in parents(key) {
+                assert!(
+                    marker == *key || seen.contains(&marker),
+                    "{key} before {marker}"
+                );
+            }
+            seen.insert(key.clone());
+        }
+        exact(&service, "p/", listed, "markers");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_policy_can_allow_only_the_prefix() {
+    for (prefix, kind) in [
+        ("p/", "dates"),
+        ("p/", "hexadecimal"),
+        ("p/img_1", "short numbers"),
+    ] {
+        let mut service = Service::new(names(kind, 30_000), bytes);
+        service.only = Some(prefix);
+        let listed = list(&service, prefix, 16).await.unwrap();
+        exact(&service, prefix, listed, kind);
+        assert!(service.calls.borrow().len() > 10);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn short_listings_take_few_requests_and_long_ones_few_rounds() {
+    for kind in KINDS {
+        // The pages needed, the most requests, and the most rounds of 100 ms.
+        for (count, requests, rounds) in [
+            (900, 1, 1),
+            (1900, 12, 2),
+            (8000, 35, 8),
+            (200_000, 420, 30),
+        ] {
+            let service = Service::new(names(kind, count), bytes);
+            let start = tokio::time::Instant::now();
+            let listed = list(&service, "p/", 32).await.unwrap();
+            exact(&service, "p/", listed, kind);
+            let took = start.elapsed().as_millis() / 100;
+            let calls = service.calls.borrow().len();
+            assert!(
+                calls <= requests && took <= rounds,
+                "{count} {kind}: {calls} requests, {took} rounds"
+            );
+        }
+    }
+}

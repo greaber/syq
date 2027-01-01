@@ -574,6 +574,11 @@ impl RequestFailure {
     pub(super) fn denied(&self) -> bool {
         self.status == Some(403)
     }
+    /// Whether the same request would be refused again.
+    pub(super) fn turned_down(&self) -> bool {
+        self.status
+            .is_some_and(|status| matches!(status, 400..=499 | 501) && !matches!(status, 408 | 429))
+    }
     #[cfg(test)]
     pub(super) fn refused_for_test(operation: &str) -> Self {
         Self {
