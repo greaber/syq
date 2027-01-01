@@ -1152,7 +1152,7 @@ impl Root {
         name: &[u8],
         expected: RootMetadata,
     ) -> Result<File> {
-        let directory = open_directory_named(parent, &PathBuffer::new().entry(name)?)
+        let directory = open_directory_at(parent, &PathBuffer::new().entry(name)?)
             .context("open confined child directory")?;
         require_metadata_identity(
             expected,
@@ -1696,7 +1696,7 @@ impl Root {
             // empty directory when umask cleared any. If umask also removed
             // search access, opening can fail; cleanup below still removes it
             // before byte copying begins.
-            let directory = open_directory_named(&parent.directory, temporary.as_ref().unwrap())
+            let directory = open_directory_at(&parent.directory, temporary.as_ref().unwrap())
                 .context("open private clone directory")?;
             let metadata = directory.metadata()?;
             if metadata.uid() != euid {
@@ -1940,7 +1940,7 @@ impl Root {
         let parent = self.resolve_parent_creating_with(path, &mut |_| mode, true)?;
         let create = || -> Result<File> {
             parent.create_directory(mode)?;
-            let directory = open_directory_named(parent.directory(), &parent.leaf)?;
+            let directory = open_directory_at(parent.directory(), &parent.leaf)?;
             check_created_directory(parent.directory(), &directory)?;
             Ok(directory)
         };
@@ -2146,8 +2146,8 @@ impl Root {
         visit: impl FnMut(&[u8]),
     ) -> Result<()> {
         let directory = self.open_directory(path)?;
-        let readable = open_readable_directory_at(&directory, b".")
-            .context("open readable confined directory")?;
+        let readable =
+            reopen_readable_directory(&directory).context("open readable confined directory")?;
         crate::sys::visit_directory_names(readable, visit)
             .with_context(|| format!("read confined directory {}", path.label()))
     }
@@ -2160,8 +2160,8 @@ impl Root {
         // offset. Reopen `.` so concurrent scans and retries each start with
         // an independent readable stream, including when the authority is an
         // O_PATH/O_SEARCH descriptor.
-        let readable = open_readable_directory_at(directory, b".")
-            .context("open readable confined directory")?;
+        let readable =
+            reopen_readable_directory(directory).context("open readable confined directory")?;
         directory_names(readable).context("read confined directory")
     }
 
@@ -2171,8 +2171,8 @@ impl Root {
     /// to a fresh readable descriptor with `readdir(3)` when bulk attributes
     /// are unsupported or incomplete.
     pub fn read_open_directory_entries(&self, directory: &File) -> Result<Vec<RootDirectoryEntry>> {
-        let readable = open_readable_directory_at(directory, b".")
-            .context("open readable confined directory")?;
+        let readable =
+            reopen_readable_directory(directory).context("open readable confined directory")?;
         #[cfg(target_os = "macos")]
         {
             if let Some(entries) =
@@ -2185,8 +2185,8 @@ impl Root {
             }
             // Never mix getattrlistbulk(2) and readdir(3) on one open directory fd.
             drop(readable);
-            let readable = open_readable_directory_at(directory, b".")
-                .context("open readable confined directory")?;
+            let readable =
+                reopen_readable_directory(directory).context("open readable confined directory")?;
             Ok(directory_entries(readable)
                 .context("read confined directory")?
                 .into_iter()
@@ -2205,8 +2205,8 @@ impl Root {
     /// `most` entries, for `finish_listing` to read the rest.
     pub fn start_listing(&self, directory: &File, most: usize) -> Result<Listing> {
         let mut entries = Vec::new();
-        let readable = open_readable_directory_at(directory, b".")
-            .context("open readable confined directory")?;
+        let readable =
+            reopen_readable_directory(directory).context("open readable confined directory")?;
         let more = add_directory_entries(&readable, most, &mut entries)
             .context("read confined directory")?;
         let rest = match more {
@@ -2215,7 +2215,7 @@ impl Root {
             None => {
                 // Never mix two ways to read on one open directory.
                 drop(readable);
-                let readable = open_readable_directory_at(directory, b".")
+                let readable = reopen_readable_directory(directory)
                     .context("open readable confined directory")?;
                 let whole =
                     directory_entries_up_to(readable, most).context("read confined directory")?;
@@ -2257,8 +2257,8 @@ impl Root {
         };
         // Start over with what reads any directory.
         drop(entries);
-        let readable = open_readable_directory_at(&directory, b".")
-            .context("open readable confined directory")?;
+        let readable =
+            reopen_readable_directory(&directory).context("open readable confined directory")?;
         drop(directory);
         let entries = directory_entries(readable).context("read confined directory")?;
         let entries = entries.into_iter().map(RootDirectoryEntry::from_sys);
@@ -2268,8 +2268,8 @@ impl Root {
     /// Whether a retained directory has no entries, reading only as far as
     /// the first.
     pub fn open_directory_is_empty(&self, directory: &File) -> Result<bool> {
-        let readable = open_readable_directory_at(directory, b".")
-            .context("open readable confined directory")?;
+        let readable =
+            reopen_readable_directory(directory).context("open readable confined directory")?;
         directory_is_empty(readable).context("read confined directory")
     }
 
@@ -2277,8 +2277,8 @@ impl Root {
     /// nothing. Return whether the read reached the end of the directory.
     #[cfg(target_os = "linux")]
     pub fn walk_open_directory(&self, directory: &File, limit: usize) -> Result<bool> {
-        let readable = open_readable_directory_at(directory, b".")
-            .context("open readable confined directory")?;
+        let readable =
+            reopen_readable_directory(directory).context("open readable confined directory")?;
         crate::sys::walk_directory_entries(readable, limit).context("read confined directory")
     }
 
@@ -4503,11 +4503,7 @@ impl PathBuffer {
     }
 }
 
-fn open_directory_at(parent: &File, component: &[u8]) -> io::Result<File> {
-    open_directory_named(parent, &PathBuffer::new().relative(component))
-}
-
-fn open_directory_named(parent: &File, name: &CStr) -> io::Result<File> {
+fn open_directory_at(parent: &File, name: &CStr) -> io::Result<File> {
     #[cfg(target_os = "linux")]
     let access = libc::O_PATH;
     #[cfg(target_os = "macos")]
@@ -4598,12 +4594,12 @@ fn create_components(
     let mut directory = start.try_clone().context("duplicate directory fd")?;
     let mut end = path.len() - rest.len();
     let mut created = false;
+    let mut buffer = PathBuffer::new();
     for component in rest.split(|&b| b == b'/').filter(|name| !name.is_empty()) {
         end += component.len() + usize::from(end != 0 && path[end - 1] != b'/');
         created = false;
-        let mut buffer = PathBuffer::new();
         let name = buffer.relative(component);
-        match open_directory_named(&directory, &name) {
+        match open_directory_at(&directory, &name) {
             Ok(child) => {
                 directory = child;
                 continue;
@@ -4628,7 +4624,7 @@ fn create_components(
         if created {
             crate::hold_created_directory_for_test(&path[..end])?;
         }
-        let child = open_directory_named(&directory, &name).context("open a new directory")?;
+        let child = open_directory_at(&directory, &name).context("open a new directory")?;
         if created && check {
             check_created_directory(&directory, &child)?;
         }
@@ -4642,9 +4638,10 @@ fn open_directory_components_one_at_a_time(parent: &File, path: &[u8]) -> io::Re
         return parent.try_clone();
     }
     let mut remaining = path.split(|&b| b == b'/');
-    let mut directory = open_directory_at(parent, remaining.next().unwrap())?;
+    let mut buffer = PathBuffer::new();
+    let mut directory = open_directory_at(parent, &buffer.relative(remaining.next().unwrap()))?;
     for component in remaining {
-        directory = open_directory_at(&directory, component)?;
+        directory = open_directory_at(&directory, &buffer.relative(component))?;
     }
     Ok(directory)
 }
@@ -4719,10 +4716,10 @@ fn open_components_openat2(
     }
 }
 
-fn open_readable_directory_at(parent: &File, component: &[u8]) -> io::Result<File> {
+fn reopen_readable_directory(directory: &File) -> io::Result<File> {
     open_at(
-        parent.as_raw_fd(),
-        &PathBuffer::new().relative(component),
+        directory.as_raw_fd(),
+        c".",
         libc::O_RDONLY
             | libc::O_DIRECTORY
             | libc::O_NOFOLLOW
