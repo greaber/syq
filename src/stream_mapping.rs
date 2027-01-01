@@ -286,11 +286,6 @@ fn run_pathname_phase(
         code == 0 || code == 23,
         "pathname phase failed with exit status {code}"
     );
-    // One that came while the copy only waited for its connections to close.
-    ensure!(
-        !crate::process::signals::operation_is_cancelled(),
-        "interrupted before the callbacks; rerun the command to continue"
-    );
     Ok(directory.and_then(|slot| slot.get().copied()))
 }
 

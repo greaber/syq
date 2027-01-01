@@ -837,17 +837,22 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 }
 
 /// What ran on `runtime` has gone through and has let go of its connections. If there are
-/// many, let services close most of them first, which frees their ports. A signal only ends
-/// this wait.
-pub(crate) fn let_close(runtime: &tokio::runtime::Runtime) {
-    use crate::process::signals::{hang_up, interrupt_and_terminate};
+/// many, let services close most of them first, which frees their ports. Returns whether a
+/// signal has come. During the wait it ends that, and nothing else.
+pub(crate) fn let_close(runtime: &tokio::runtime::Runtime) -> bool {
+    use crate::process::signals::{self, operation_is_cancelled};
     let Some(closed) = client::let_close() else {
-        return;
+        return operation_is_cancelled();
     };
     runtime.block_on(async {
-        let (Ok(mut signals), Ok(mut hang_up)) = (interrupt_and_terminate(), hang_up()) else {
-            return;
+        let listeners = (signals::interrupt_and_terminate(), signals::hang_up());
+        let (Ok(mut signals), Ok(mut hang_up)) = listeners else {
+            return operation_is_cancelled();
         };
+        // It came just before this.
+        if operation_is_cancelled() {
+            return true;
+        }
         let (interrupt, terminate) = &mut *signals;
         tokio::select! {
             () = closed => {}
@@ -855,7 +860,12 @@ pub(crate) fn let_close(runtime: &tokio::runtime::Runtime) {
             _ = terminate.recv() => {}
             _ = hang_up.recv() => {}
         }
-    });
+        let interrupted = operation_is_cancelled();
+        if interrupted {
+            signals::operation_was_not_cancelled();
+        }
+        interrupted
+    })
 }
 
 pub(crate) fn run(mut args: Args) -> Result<i32> {
@@ -910,7 +920,12 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
             }
             anyhow::Ok(())
         })?;
-        let_close(&runtime);
+        let interrupted = let_close(&runtime);
+        let callbacks_follow = args.output.results_override.is_some();
+        anyhow::ensure!(
+            !(interrupted && callbacks_follow),
+            "interrupted before the callbacks; rerun the command to continue"
+        );
         anyhow::Ok(())
     })();
     diagnostics::finish();
@@ -1034,23 +1049,44 @@ mod let_close_tests {
     use super::*;
     use std::time::{Duration, Instant};
 
+    /// Shells can have SIGINT ignored in the background.
+    const SIGNAL: i32 = libc::SIGTERM;
+
     #[test]
     fn a_signal_only_ends_the_wait() {
-        // The signal can come as soon as somebody listens for it.
+        // It can come as soon as somebody listens for it.
         let signal = std::thread::spawn(|| loop {
             let mut now: libc::sigaction = unsafe { std::mem::zeroed() };
-            unsafe { libc::sigaction(libc::SIGINT, std::ptr::null(), &mut now) };
+            unsafe { libc::sigaction(SIGNAL, std::ptr::null(), &mut now) };
             std::thread::sleep(Duration::from_millis(20));
             if now.sa_sigaction != libc::SIG_DFL {
-                return unsafe { libc::raise(libc::SIGINT) };
+                return unsafe { libc::raise(SIGNAL) };
             }
         });
-        let _open: Vec<_> = (0..400).map(|_| client::Counted::new()).collect();
+        let _left = client::left(400);
         let runtime = runtime().unwrap();
         let began = Instant::now();
-        let_close(&runtime);
+        assert!(let_close(&runtime));
         assert!(began.elapsed() < Duration::from_millis(450));
         assert_eq!(signal.join().unwrap(), 0);
+        // What follows is as if it had not come. So the result still waits for its reader.
+        assert!(!crate::process::signals::operation_is_cancelled());
+    }
+
+    #[test]
+    fn nobody_waits_after_a_signal() {
+        let runtime = runtime().unwrap();
+        runtime.block_on(async {
+            let mut signals = crate::process::signals::interrupt_and_terminate().unwrap();
+            assert_eq!(unsafe { libc::raise(SIGNAL) }, 0);
+            signals.1.recv().await;
+        });
+        assert!(let_close(&runtime));
+        let _left = client::left(400);
+        let began = Instant::now();
+        assert!(let_close(&runtime));
+        assert!(began.elapsed() < Duration::from_millis(450));
+        assert!(crate::process::signals::operation_is_cancelled());
     }
 }
 

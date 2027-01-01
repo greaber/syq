@@ -45,6 +45,12 @@ pub(crate) fn operation_is_cancelled() -> bool {
     OPERATION_CANCELLED.load(Ordering::SeqCst)
 }
 
+/// The signals so far came when there was nothing left to cancel.
+pub(crate) fn operation_was_not_cancelled() {
+    OPERATION_CANCELLED.store(false, Ordering::SeqCst);
+    OPERATION_HUNG_UP.store(false, Ordering::SeqCst);
+}
+
 /// Whether one of them was that its terminal closed.
 pub(crate) fn operation_was_hung_up() -> bool {
     OPERATION_HUNG_UP.load(Ordering::SeqCst)

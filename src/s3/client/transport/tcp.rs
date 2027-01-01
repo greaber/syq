@@ -20,7 +20,7 @@ use std::{
     os::fd::{AsRawFd, RawFd},
     pin::{pin, Pin},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicUsize, Ordering::SeqCst},
         Arc, Mutex,
     },
     task::{Context, Poll},
@@ -47,37 +47,23 @@ const FEW: usize = 300;
 /// And nobody waits for the last few if most have to close.
 const STRAGGLERS: usize = FEW / 10;
 
-/// How many connections over TLS this process has open, and when only stragglers are left.
-static OPEN: AtomicUsize = AtomicUsize::new(0);
+/// How many connections over TLS are open whose client has ended, and when only stragglers
+/// are left of them. Others do not close now.
+static LEFT: AtomicUsize = AtomicUsize::new(0);
 static MOST_CLOSED: Notify = Notify::const_new();
-#[derive(Debug)]
-pub(in crate::s3) struct Counted(());
-impl Counted {
-    pub fn new() -> Self {
-        OPEN.fetch_add(1, SeqCst);
-        Self(())
-    }
-}
-impl Drop for Counted {
-    fn drop(&mut self) {
-        if OPEN.fetch_sub(1, SeqCst) == STRAGGLERS + 1 {
-            MOST_CLOSED.notify_waiters();
-        }
-    }
-}
 
-/// If many connections are open, returns how to wait until services have closed most of them.
+/// If many connections are left, returns how to wait until services have closed most of them.
 pub(in crate::s3) fn let_close() -> Option<impl Future<Output = ()>> {
     let most_closed = async {
         loop {
             let closed = MOST_CLOSED.notified();
-            if OPEN.load(SeqCst) <= STRAGGLERS {
+            if LEFT.load(SeqCst) <= STRAGGLERS {
                 return;
             }
             closed.await;
         }
     };
-    (OPEN.load(SeqCst) > FEW).then_some(async {
+    (LEFT.load(SeqCst) > FEW).then_some(async {
         let _ = timeout(LONGEST, most_closed).await;
     })
 }
@@ -85,13 +71,22 @@ pub(in crate::s3) fn let_close() -> Option<impl Future<Output = ()>> {
 /// The end of a client, when nothing needs its connections any more.
 #[derive(Debug, Default)]
 pub(super) struct End {
-    has_come: AtomicBool,
+    state: Mutex<State>,
     comes: Notify,
 }
+#[derive(Debug, Default)]
+struct State {
+    ended: bool,
+    /// How many connections over TLS the client has open.
+    open: usize,
+}
 impl End {
+    fn has_come(&self) -> bool {
+        self.state.lock().unwrap().ended
+    }
     pub async fn comes(&self) {
         let comes = self.comes.notified();
-        if !self.has_come.load(SeqCst) {
+        if !self.has_come() {
             comes.await;
         }
     }
@@ -102,9 +97,43 @@ impl End {
 pub(super) struct Ends(pub Arc<End>);
 impl Drop for Ends {
     fn drop(&mut self) {
-        self.0.has_come.store(true, SeqCst);
+        let mut state = self.0.state.lock().unwrap();
+        state.ended = true;
+        LEFT.fetch_add(state.open, SeqCst);
+        drop(state);
         self.0.comes.notify_waiters();
     }
+}
+
+/// One of the open connections of a client.
+#[derive(Debug)]
+pub(in crate::s3) struct Counted(Arc<End>);
+impl Counted {
+    fn new(end: Arc<End>) -> Self {
+        let mut state = end.state.lock().unwrap();
+        state.open += 1;
+        if state.ended {
+            LEFT.fetch_add(1, SeqCst);
+        }
+        drop(state);
+        Self(end)
+    }
+}
+impl Drop for Counted {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap();
+        state.open -= 1;
+        if state.ended && LEFT.fetch_sub(1, SeqCst) == STRAGGLERS + 1 {
+            MOST_CLOSED.notify_waiters();
+        }
+    }
+}
+/// As if a client had ended with so many connections.
+#[cfg(test)]
+pub(in crate::s3) fn left(connections: usize) -> Vec<Counted> {
+    let ends = Ends(Arc::default());
+    let counted = || Counted::new(ends.0.clone());
+    std::iter::repeat_with(counted).take(connections).collect()
 }
 
 /// The open connections of a client.
@@ -145,11 +174,10 @@ impl Listed {
     /// It took a `round` trip to open.
     pub fn with_tls(mut self, end: Arc<End>, round: Duration) -> Self {
         self.tls = Some(Goodbye {
-            end,
+            open: Counted::new(end),
             patience: (2 * round).clamp(SHORTEST, LONGEST),
             until: None,
             timer: None,
-            _open: Counted::new(),
         });
         self
     }
@@ -158,21 +186,18 @@ impl Listed {
 /// How a connection over TLS ends.
 #[derive(Debug)]
 struct Goodbye {
-    end: Arc<End>,
+    open: Counted,
     /// How long the service has to close it first, and until when that is.
     patience: Duration,
     until: Option<Instant>,
     timer: Option<Pin<Box<Sleep>>>,
-    _open: Counted,
 }
 impl Goodbye {
     /// It has been sent. Ready once the service has closed the connection, or if syq has to.
     fn poll_closed(&mut self, stream: &mut TcpStream, cx: &mut Context<'_>) -> Poll<bool> {
         let until = match self.until {
             Some(until) => until,
-            None if self.end.has_come.load(SeqCst) => {
-                *self.until.insert(Instant::now() + self.patience)
-            }
+            None if self.open.0.has_come() => *self.until.insert(Instant::now() + self.patience),
             None => return Poll::Ready(false),
         };
         // The time may be up because this task was late. So first read what is there. That ends,
@@ -429,15 +454,34 @@ mod tests {
 
     #[tokio::test]
     async fn nobody_waits_for_a_few_connections() {
-        let mut open: Vec<_> = (0..FEW).map(|_| Counted::new()).collect();
+        let few = left(FEW);
         assert!(let_close().is_none());
-        open.push(Counted::new());
+        drop(few);
+        let mut open = left(FEW + 1);
         let mut closed = Box::pin(let_close().unwrap());
         assert!(futures_util::poll!(&mut closed).is_pending());
         open.truncate(STRAGGLERS + 1);
         assert!(futures_util::poll!(&mut closed).is_pending());
         open.truncate(STRAGGLERS);
         assert!(futures_util::poll!(&mut closed).is_ready());
+    }
+
+    /// A mapping prepares uploads for callbacks before it copies its files.
+    #[tokio::test]
+    async fn nobody_waits_for_the_connections_of_another_client() {
+        let ends = Ends(Arc::default());
+        let counted = || Counted::new(ends.0.clone());
+        let others: Vec<_> = std::iter::repeat_with(counted).take(2 * FEW).collect();
+        assert!(let_close().is_none());
+        let open = left(FEW + 1);
+        let mut closed = Box::pin(let_close().unwrap());
+        assert!(futures_util::poll!(&mut closed).is_pending());
+        drop(open);
+        assert!(futures_util::poll!(&mut closed).is_ready());
+        drop(ends);
+        assert!(let_close().is_some());
+        drop(others);
+        assert!(let_close().is_none());
     }
 
     /// A machine without IPv6 gets to know why it cannot connect over IPv4, in whatever
