@@ -1,5 +1,6 @@
 use super::*;
 use crate::s3::authorization::{Authorization, Unsigned};
+use crate::s3::multipart::{New, Place};
 use aws_sdk_s3::operation::head_object::HeadObjectOutput;
 use std::collections::HashMap;
 
@@ -151,8 +152,13 @@ impl Session {
             }
             return Err(error);
         }
-        if unmeasured {
-            self.authorization.as_ref().unwrap().await_stream_length();
+        if unmeasured || is_temporary(&id) {
+            let signer = self.authorization.as_ref().unwrap();
+            signer.stay_open();
+            // A stream of unknown length can still turn out to be small.
+            if size.is_some() && !unmeasured {
+                signer.ask_to_stay();
+            }
         }
         Ok(Some(Prepared::Upload {
             unmeasured,
@@ -171,38 +177,40 @@ impl Session {
         upload_id: &mut Option<String>,
         requests: &mut Vec<Unsigned>,
     ) -> Result<()> {
+        let new = New::of(&self.options, &plan.key, must_be_new(plan))?;
         let create = self
             .client
             .create_multipart_upload()
             .bucket(&self.options.bucket)
-            .key(&plan.key)
+            .key(&new.key)
             .set_metadata(metadata.clone())
             .send();
         let created = (self.window.request(create).await)
             .map_err(|e| e.into_service_error())
             .context("prepare multipart stream upload")?;
-        let id = created
-            .upload_id()
-            .context("S3 omitted upload ID")?
-            .to_owned();
+        let id = new.id(created.upload_id().context("S3 omitted upload ID")?);
         *upload_id = Some(id.clone());
+        let place = Place::of(&plan.key, &id);
+        let (key, id) = (&*place.key, place.id);
         // Authorize cleanup before the potentially large part batch.
-        self.authorize(vec![
-            Unsigned::new("DELETE", &plan.key).query("uploadId", &id)
-        ])
-        .await?;
+        self.authorize(vec![Unsigned::new("DELETE", key).query("uploadId", id)])
+            .await?;
         for number in 1..=count {
             requests.push(
-                Unsigned::new("PUT", &plan.key)
-                    .query("uploadId", &id)
+                Unsigned::new("PUT", key)
+                    .query("uploadId", id)
                     .query("partNumber", &number.to_string()),
             );
         }
-        let mut complete = Unsigned::new("POST", &plan.key).query("uploadId", &id);
-        if must_be_new(plan) {
-            complete = complete.header("if-none-match", "*");
+        // One with a temporary name needs more signatures after this. If it cannot get
+        // any, it had better not be complete either.
+        if !place.is_temporary() {
+            let complete = Unsigned::new("POST", key).query("uploadId", id);
+            requests.push(match must_be_new(plan) {
+                true => complete.header("if-none-match", "*"),
+                false => complete,
+            });
         }
-        requests.push(complete);
         Ok(())
     }
 
@@ -225,6 +233,7 @@ impl Session {
             key,
             id,
             metadata_update,
+            unmeasured,
             ..
         } = prepared
         {
@@ -233,6 +242,11 @@ impl Session {
             }
             if let Some(update) = metadata_update {
                 update.abort(&self.client, &self.options.bucket).await;
+            }
+            if *unmeasured || is_temporary(id) {
+                if let Some(signer) = &self.authorization {
+                    signer.let_go().await;
+                }
             }
         }
     }
@@ -267,6 +281,12 @@ impl Session {
         (self.window.request(abort).await).map_err(|e| e.into_service_error())?;
         Ok(())
     }
+}
+
+/// Whether an upload has a temporary name until it is complete.
+pub(super) fn is_temporary(upload: &Option<String>) -> bool {
+    let upload = upload.as_deref();
+    upload.is_some_and(|id| Place::of("", id).is_temporary())
 }
 
 pub(super) async fn connect(

@@ -22,13 +22,45 @@ enum From {
     Stream,
     OtherService,
     SameService,
+    /// A file on an SSH server. The machine where the command was typed signs all
+    /// requests of the copy, which runs there.
+    Server,
+    /// Another service, by way of such a server.
+    Helper,
 }
-const ALL: [From; 4] = [
+const ALL: [From; 6] = [
     From::File,
     From::Stream,
     From::OtherService,
     From::SameService,
+    From::Server,
+    From::Helper,
 ];
+/// Those that upload a large object in parts.
+const IN_PARTS: [From; 5] = [
+    From::File,
+    From::Stream,
+    From::OtherService,
+    From::Server,
+    From::Helper,
+];
+
+/// Runs the command of an SSH client here, as an account without storage keys.
+const SSH: &[u8] = br#"#!/bin/sh
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -O) exit 1 ;;
+        -o|-l|-p|-S) shift 2 ;;
+        --) shift; break ;;
+        -*) shift ;;
+        *) break ;;
+    esac
+done
+shift
+unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY SYQ_S3_ACCESS_KEY_ID SYQ_S3_SECRET_ACCESS_KEY
+cd "$(dirname "$0")" || exit 1
+exec /bin/sh -c "$1"
+"#;
 
 struct Google {
     temp: tempfile::TempDir,
@@ -40,6 +72,7 @@ impl Google {
     fn holding(contents: &[u8]) -> Self {
         let temp = crate::test_support::tempdir().unwrap();
         std::fs::write(temp.path().join("file"), contents).unwrap();
+        crate::executable::write_executable(&temp.path().join("ssh"), SSH, 0o755);
         let objects: [Seed<'_>; 1] = [("data", "file", contents, &[("x-amz-meta-a", "b")])];
         let (store, known_as) = store_at(GOOGLE, &objects, &[]);
         let other = Store::start("destination-key", &objects);
@@ -57,9 +90,17 @@ impl Google {
         let source: &[&str] = match from {
             From::File => &["file"],
             From::Stream => &["--src-fd", "0"],
-            From::OtherService => &["--from", "dst://data", "file"],
+            From::OtherService | From::Helper => &["--from", "dst://data", "file"],
             From::SameService => &["--from", "src://data", "file"],
+            From::Server => &["--from", "server", "file"],
         };
+        let ssh = self.temp.path().join("ssh");
+        let reached = [
+            "--rsh",
+            ssh.to_str().unwrap(),
+            "--syq-path",
+            env!("CARGO_BIN_EXE_syq"),
+        ];
         let input = std::fs::File::open(self.temp.path().join("file")).unwrap();
         command
             .env("SYQ_TEST_S3_KNOWN_AS", &self.known_as)
@@ -69,9 +110,31 @@ impl Google {
                 "--performance-tuning",
                 "s3-part-size=5M",
             ])
-            .args(source)
-            .args(["--to", "src://backup"])
-            .args(policy)
+            .args(source);
+        if from == From::Server {
+            // Such a copy knows only one service, by its usual name.
+            let variables = ["ENDPOINT", "REGION", "PROFILE", "RETRIES"];
+            let keys = ["ACCESS_KEY_ID", "SECRET_ACCESS_KEY"];
+            for name in variables.iter().chain(&keys) {
+                command.env_remove(format!("SYQ_S3_{name}"));
+            }
+            command
+                .env("AWS_ACCESS_KEY_ID", "source-key")
+                .env("AWS_SECRET_ACCESS_KEY", SOURCE_SECRET)
+                .env("SYQ_S3_RETRIES", "0")
+                .args(reached)
+                .args(["--s3-endpoint", &self.store.address])
+                .args(["--s3-region", "us-east-1", "--to", "s3://backup"])
+                .args(policy.iter().map(|o| o.strip_prefix("src=").unwrap_or(o)));
+        } else {
+            if from == From::Helper {
+                command
+                    .args(reached)
+                    .args(["--data-via", "nearby", "--no-tcp"]);
+            }
+            command.args(["--to", "src://backup"]).args(policy);
+        }
+        command
             .arg(TARGET)
             .stdin(input)
             .stdout(std::process::Stdio::piped())
@@ -128,14 +191,14 @@ fn is_temporary(key: &str) -> bool {
 fn a_new_object_is_created_whatever_its_size() {
     for size in [0, 10, BIG] {
         let ours = contents(size);
-        for (from, policy) in ALL.into_iter().zip(POLICIES) {
+        for (from, policy) in ALL.into_iter().zip(POLICIES.into_iter().cycle()) {
             let google = Google::holding(&ours);
             let output = google.copy(from, policy);
             let case = format!("{size} {from:?} {policy:?}\n{}", output_text(&output));
             assert!(output.status.success(), "{case}");
             assert!(google.target().body == ours, "{case}");
             google.assert_only_target(&case);
-            if from == From::SameService || from == From::OtherService {
+            if !matches!(from, From::File | From::Stream | From::Server) {
                 assert_eq!(google.target().headers["x-amz-meta-a"], "b", "{case}");
             }
             let log = google.store.log();
@@ -144,6 +207,9 @@ fn a_new_object_is_created_whatever_its_size() {
             let creates: Vec<_> = creates.collect();
             assert_eq!(creates.len(), 1, "{case}{written:?}");
             assert_eq!(creates[0].headers["x-goog-if-generation-match"], "0");
+            let linked = creates[0].headers["authorization"].contains(LINK);
+            let signed_elsewhere = matches!(from, From::Server | From::Helper);
+            assert_eq!(linked, signed_elsewhere, "{case}{written:?}");
             if size < BIG || from == From::SameService {
                 assert_eq!(written.len(), 1, "{case}{written:?}");
                 continue;
@@ -283,7 +349,7 @@ fn google_is_known_however_it_is_named() {
 #[test]
 fn a_lost_answer_leaves_nothing_behind() {
     let ours = contents(BIG);
-    for from in [From::File, From::Stream, From::OtherService] {
+    for from in IN_PARTS {
         for copy in [false, true] {
             let google = Google::holding(&ours);
             {
@@ -304,7 +370,7 @@ fn a_lost_answer_leaves_nothing_behind() {
 /// one is not what syq is to copy.
 #[test]
 fn only_the_object_that_syq_has_made_gets_the_name() {
-    for from in [From::File, From::Stream, From::OtherService] {
+    for from in IN_PARTS {
         let google = Google::holding(&contents(BIG));
         google.store.faults.lock().unwrap().before_rename = Some(|state| {
             let mut all = state.objects.iter_mut();
@@ -316,7 +382,7 @@ fn only_the_object_that_syq_has_made_gets_the_name() {
         assert!(!output.status.success(), "{case}");
         assert!(google.store.object("backup", TARGET).is_none(), "{case}");
         assert!(case.contains("the temporary object"), "{case}");
-        if from == From::File {
+        if matches!(from, From::File | From::Server) {
             // A rerun could go on with what is there.
             let output = google.copy(from, POLICIES[3]);
             assert!(output.status.success(), "{}", output_text(&output));
@@ -330,7 +396,7 @@ fn only_the_object_that_syq_has_made_gets_the_name() {
 /// Without its version, any object could be there by now.
 #[test]
 fn an_object_without_a_version_gets_no_name() {
-    for from in [From::File, From::Stream, From::OtherService] {
+    for from in IN_PARTS {
         let google = Google::holding(&contents(BIG));
         google.store.faults.lock().unwrap().omits_generation = true;
         let output = google.copy(from, POLICIES[3]);
@@ -398,6 +464,8 @@ fn a_rerun_goes_on_with_an_upload_that_must_be_new() {
         (From::File, POLICIES[0], true),
         (From::File, &["--as"], false),
         (From::OtherService, POLICIES[0], true),
+        (From::Server, POLICIES[0], true),
+        (From::Server, &["--as"], false),
     ] {
         let google = Google::holding(&ours);
         google.store.faults.lock().unwrap().throttle_part = Some(2);
@@ -436,7 +504,7 @@ fn a_rerun_goes_on_with_an_upload_that_must_be_new() {
 #[test]
 fn a_rerun_sends_no_parts_again_after_a_refused_completion() {
     let ours = contents(BIG);
-    for from in [From::File, From::OtherService] {
+    for from in [From::File, From::OtherService, From::Server, From::Helper] {
         let google = Google::holding(&ours);
         google.store.faults.lock().unwrap().throttle_completion = true;
         // Nothing may wait for a second request beside another.
@@ -468,8 +536,12 @@ fn copying(google: &Google) -> bool {
 #[test]
 fn a_temporary_object_does_not_stay() {
     let ours = contents(BIG);
-    for from in [From::File, From::OtherService] {
+    for from in [From::File, From::OtherService, From::Server, From::Helper] {
         for killed in [false, true] {
+            // That ends only the command, and then the copy on the server cleans up.
+            if killed && matches!(from, From::Server | From::Helper) {
+                continue;
+            }
             let google = Google::holding(&ours);
             let released = Arc::new(AtomicBool::new(false));
             google.store.faults.lock().unwrap().hold_copy = Some(released.clone());
@@ -520,7 +592,7 @@ fn a_temporary_object_does_not_stay() {
 #[test]
 fn a_large_object_gets_its_class_from_the_start() {
     let ours = contents(BIG);
-    for from in [From::File, From::Stream, From::OtherService] {
+    for from in IN_PARTS {
         for (default, option, expected) in [
             (None, None, "STANDARD"),
             (Some("NEARLINE"), None, "NEARLINE"),
@@ -559,4 +631,63 @@ fn a_temporary_object_that_must_stay_is_named() {
     let keys = google.store.keys("backup");
     let left = keys.iter().find(|key| is_temporary(key)).unwrap();
     assert!(case.contains(left.as_str()), "{case}");
+}
+
+/// An update of the metadata is a copy of the object onto itself. A bucket that keeps old
+/// versions could bring one back with that, if another machine could not sign for the
+/// condition that prevents it.
+#[test]
+fn a_server_updates_only_the_metadata_of_what_is_there() {
+    for replaced in [false, true] {
+        let google = Google::holding(&contents(BIG));
+        let hashed = ["--integrity-checking", "transfer=blake3", "--as"];
+        let output = google.copy(From::Server, &hashed);
+        assert!(output.status.success(), "{}", output_text(&output));
+        assert!(google.target().etag.contains("-2"));
+        let file = std::fs::File::options();
+        let file = file
+            .clone()
+            .write(true)
+            .open(google.temp.path().join("file"));
+        let time = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        file.unwrap().set_modified(time).unwrap();
+        {
+            let mut faults = google.store.faults.lock().unwrap();
+            faults.keeps_versions = true;
+            faults.before_copy = replaced.then_some(someone_writes);
+        }
+        let update = ["--copy-metadata=mtime", "--compare=hash", "--as"];
+        let output = google.copy(From::Server, &update);
+        let case = format!("{replaced}\n{}", output_text(&output));
+        assert_eq!(output.status.success(), !replaced, "{case}");
+        let object = google.target();
+        if replaced {
+            assert_eq!(object.body, THEIRS, "{case}");
+        } else {
+            assert_eq!(syq_metadata(&object)["mtime"], "1600000000", "{case}");
+        }
+        let log = google.store.log();
+        let updates: Vec<_> = log.iter().filter(|r| r.copy_source().is_some()).collect();
+        assert_eq!(updates.len(), 1, "{case}{updates:?}");
+        assert!(updates[0].names_version(), "{case}{updates:?}");
+    }
+}
+
+/// Google refuses headers of its own that a signature does not cover.
+#[test]
+fn a_header_of_google_goes_with_a_protected_copy() {
+    for from in [From::File, From::Server] {
+        let google = Google::holding(b"ours");
+        let header = [
+            "--s3-write-header",
+            "src=x-goog-custom-time: 2027-01-01T00:00:00Z",
+        ];
+        let output = google.copy(from, &[&header, POLICIES[3]].concat());
+        let case = format!("{from:?}\n{}", output_text(&output));
+        assert!(output.status.success(), "{case}");
+        let log = google.store.log();
+        let sent = log.iter().find(|request| request.writes()).unwrap();
+        let time = &sent.headers["x-goog-custom-time"];
+        assert_eq!(time, "2027-01-01T00:00:00Z", "{case}");
+    }
 }

@@ -829,9 +829,9 @@ async fn pipelined_unknown_uploads_sign_one_put_each_and_disconnect_after_classi
     // The pathname phase of a mixed mapping may finish first.
     authorization.finish().await.unwrap();
     assert_eq!(prepared(&authorization), 2);
-    authorization.stream_measured().await;
+    authorization.let_go().await;
     assert!(authorization.state.lock().unwrap().connection.is_some());
-    authorization.stream_measured().await;
+    authorization.let_go().await;
     served.join().unwrap().unwrap();
     assert!(authorization.state.lock().unwrap().connection.is_none());
     let requests = authorization.signed_so_far();
@@ -845,7 +845,7 @@ async fn pipelined_unknown_uploads_sign_one_put_each_and_disconnect_after_classi
 async fn already_signed_upload_survives_a_lost_finish_connection() {
     let (authorization, served) = session(None);
     let authorization = Arc::new(authorization);
-    authorization.await_stream_length();
+    authorization.stay_open();
     let signed = authorization.signed(upload(1)).unwrap();
     authorization
         .state
@@ -857,7 +857,7 @@ async fn already_signed_upload_survives_a_lost_finish_connection() {
         .shutdown(std::net::Shutdown::Both)
         .unwrap();
     let _ = served.join().unwrap();
-    authorization.stream_measured().await;
+    authorization.let_go().await;
     assert_eq!(authorization.signed(upload(1)).unwrap(), signed);
     assert!(authorization.authorize(vec![upload(2)]).is_err());
 }
@@ -1496,39 +1496,141 @@ fn a_create_only_copy_on_cloudflare_is_signed_with_its_own_header() {
     assert!(format!("{OWN}: tag").parse::<crate::s3::Header>().is_err());
 }
 
-/// Google Cloud Storage keeps no condition that is signed like this. An upload would only
-/// fail once all of it is sent.
+/// A signer for a copy to `endpoint`.
+async fn signer_for(endpoint: &str, request: Request) -> Signer {
+    let request = Request {
+        endpoint: Some(endpoint.into()),
+        region: Some("auto".into()),
+        ..request
+    };
+    let credentials = crate::s3::prefix::Credentials {
+        access_key_id: "key".into(),
+        secret_access_key: "secret".into(),
+        session_token: None,
+    };
+    let signer = Signer::with_credentials(request, Some(credentials)).await;
+    signer.unwrap()
+}
+
+/// Google Cloud Storage keeps a condition only in its own form, and none when an upload in
+/// parts is complete. So such an upload has a temporary name, and the copy to its own is
+/// what must create an object. Nothing else may be read, replaced or deleted for that.
 #[tokio::test]
-async fn nothing_is_signed_for_a_copy_to_google_that_protects_objects() {
+async fn a_copy_to_google_that_protects_objects_is_signed_as_google_needs_it() {
     const GOOGLE: &str = "https://storage.googleapis.com";
-    for (endpoint, create_only, conditional, upload, signs) in [
-        (GOOGLE, true, true, true, false),
-        // As with --if-exists=error.
-        (GOOGLE, false, true, true, false),
-        (GOOGLE, true, false, true, false),
-        (GOOGLE, false, false, true, true),
-        // A download that must not replace files.
-        (GOOGLE, true, true, false, true),
-        ("https://t3.storage.dev", true, true, true, true),
-    ] {
+    const TEMPORARY: &str = "allowed/.file.syq-tmp.abcdefghijklmnop";
+    const BESIDE: &str = ".allowed.syq-tmp.abcdefghijklmnop";
+    let new = |request: Unsigned| request.header("if-none-match", "*");
+    let put = |key: &str| Unsigned::new("PUT", key);
+    let copy = |from: &str, to: &str| {
+        let source = format!("fixture/{from}?versionId=7");
+        new(put(to).header("x-amz-copy-source", &source))
+    };
+    let version = |method: &str, key: &str| Unsigned::new(method, key).query("versionId", "7");
+    let upload = |method: &str, key: &str| Unsigned::new(method, key).query("uploadId", "id");
+    let own_form = [
+        new(put("allowed")),
+        new(put("allowed/file")),
+        copy(TEMPORARY, "allowed/file"),
+        copy(BESIDE, "allowed"),
+    ];
+    let steps = |key: &str| {
+        [
+            Unsigned::new("POST", key).query("uploads", ""),
+            upload("PUT", key).query("partNumber", "1"),
+            upload("GET", key),
+            upload("DELETE", key),
+            upload("POST", key),
+            Unsigned::new("HEAD", key),
+            version("HEAD", key),
+            version("DELETE", key),
+        ]
+    };
+    for (create_only, conditional) in [(true, true), (false, true)] {
         let request = Request {
-            endpoint: Some(endpoint.into()),
-            region: Some("auto".into()),
             create_only,
             conditional,
-            upload,
+            // What the copy has made itself is not what this limits.
+            max_delete: Some(0),
             ..approval()
         };
-        let credentials = crate::s3::prefix::Credentials {
-            access_key_id: "key".into(),
-            secret_access_key: "secret".into(),
-            session_token: None,
-        };
-        let signer = Signer::with_credentials(request, Some(credentials)).await;
-        assert_eq!(
-            signer.is_ok(),
-            signs,
-            "{endpoint} {create_only} {conditional} {upload}"
-        );
+        let signer = signer_for(GOOGLE, request.clone()).await;
+        for request in &own_form {
+            let link = signer.sign(request).unwrap();
+            assert!(link.contains("X-Goog-Signature="), "{link}");
+            assert!(link.contains("x-goog-if-generation-match"), "{link}");
+        }
+        for request in steps(TEMPORARY).iter().chain(&steps(BESIDE)) {
+            let link = signer.sign(request).unwrap();
+            assert!(link.contains("X-Amz-Signature="), "{link}");
+        }
+        for request in [
+            version("DELETE", "allowed/file"),
+            Unsigned::new("DELETE", TEMPORARY),
+            version("DELETE", "other/.file.syq-tmp.abcdefghijklmnop"),
+            version("DELETE", ".other.syq-tmp.abcdefghijklmnop"),
+            version("DELETE", "allowed/.file.syq-tmp.abc"),
+            version("HEAD", ".allowed.syq-tmp.abc"),
+            // It is not that of the other file.
+            copy(TEMPORARY, "allowed/other"),
+            copy("other/.file.syq-tmp.abcdefghijklmnop", "allowed/file"),
+            put("allowed/file").header("if-none-match", "\"tag\""),
+            // One of these would take the place of the other.
+            new(put("allowed/file").header("x-goog-if-generation-match", "7")),
+            new(put("allowed/file").header(
+                "x-amz-copy-source",
+                &format!("fixture/{TEMPORARY}?versionI%64=7"),
+            )),
+        ] {
+            assert!(signer.sign(&request).is_err(), "{request:?}");
+        }
+        for request in [
+            put("allowed/file"),
+            put("allowed/file").header("x-goog-if-generation-match", "7"),
+            // Google would replace what is there.
+            upload("POST", "allowed/file"),
+            new(upload("POST", "allowed/file")),
+        ] {
+            let signed = signer.sign(&request);
+            assert_eq!(signed.is_err(), create_only, "{request:?}");
+        }
+        // Others need none of this.
+        let signer = signer_for("https://t3.storage.dev", request).await;
+        let link = signer.sign(&own_form[1]).unwrap();
+        assert!(link.contains("X-Amz-Signature="), "{link}");
+        for request in [
+            version("DELETE", TEMPORARY),
+            version("HEAD", BESIDE),
+            copy(TEMPORARY, "allowed/file"),
+        ] {
+            assert!(signer.sign(&request).is_err(), "{request:?}");
+        }
     }
+    // Another copy may have left something that this one replaces.
+    let plain = Request {
+        create_only: false,
+        ..approval()
+    };
+    let signer = signer_for(GOOGLE, plain).await;
+    assert!(signer.sign(&put("allowed/file")).is_ok());
+    for request in steps(BESIDE) {
+        let removes = matches!(request.method.as_str(), "HEAD" | "DELETE");
+        assert_eq!(signer.sign(&request).is_ok(), removes, "{request:?}");
+    }
+    assert!(signer.sign(&version("DELETE", TEMPORARY)).is_ok());
+    for request in [
+        version("DELETE", "allowed/file"),
+        copy(TEMPORARY, "allowed/file"),
+        copy(BESIDE, "allowed"),
+    ] {
+        assert!(signer.sign(&request).is_err(), "{request:?}");
+    }
+    let download = Request {
+        upload: false,
+        conditional: true,
+        ..approval()
+    };
+    let signer = signer_for(GOOGLE, download).await;
+    assert!(signer.sign(&Unsigned::new("GET", "allowed/file")).is_ok());
+    assert!(signer.sign(&version("DELETE", TEMPORARY)).is_err());
 }

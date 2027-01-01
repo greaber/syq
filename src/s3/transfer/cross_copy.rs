@@ -1418,7 +1418,8 @@ impl Engine {
         let (id, _) = upload.as_ref().context("a completed upload has begun")?;
         let complete = multipart::complete(
             &self.client,
-            &self.options.bucket,
+            &self.options,
+            self.args.storage.authorization.as_ref(),
             &relay.key,
             id,
             completed,

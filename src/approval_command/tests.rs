@@ -667,6 +667,8 @@ fn displayed_commands_hide_customer_encryption_keys() {
         "--s3-write-header=X-Amz-Copy-Source-Server-Side-Encryption-Customer-Key:c2VjcmV0",
         "--s3-header",
         "x-amz-server-side-encryption-customer-key-MD5: bWQ1",
+        "--s3-header",
+        "X-Goog-Encryption-Key: c2VjcmV0",
         "--s3-write-header",
         "x-amz-storage-class: STANDARD",
     ]));

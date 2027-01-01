@@ -17,7 +17,10 @@ use std::{
     sync::Arc,
     task::{ready, Context, Poll},
 };
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
+
+mod spreading;
+use spreading::Spreading;
 
 /// Objects in progress for each request the limit allows. The objects
 /// beyond the limit get ready meanwhile (read, hash or check local files)
@@ -60,58 +63,131 @@ impl Concurrency {
     }
 }
 
+/// The jobs of a batch that have yet to begin.
+pub(super) enum Waiting<T> {
+    InOrder(VecDeque<T>),
+    /// Each has the path of the file it is for in the destination, or none if
+    /// it goes before all that have one.
+    Spread(Box<Spreading<T>>, Spread<T>),
+}
+
+/// How jobs are spread.
+pub(super) struct Spread<T> {
+    path: fn(&T) -> Option<&str>,
+    /// How many may be in progress now, if more would only wait for the
+    /// destination.
+    most: Box<dyn Fn() -> Option<usize> + Send>,
+}
+
+impl<T> Spread<T> {
+    pub(super) fn new(
+        path: fn(&T) -> Option<&str>,
+        most: impl Fn() -> Option<usize> + Send + 'static,
+    ) -> Self {
+        let most = Box::new(most);
+        Self { path, most }
+    }
+}
+
+impl<T> From<Vec<T>> for Waiting<T> {
+    fn from(jobs: Vec<T>) -> Self {
+        Self::InOrder(jobs.into())
+    }
+}
+
+impl<T> Waiting<T> {
+    /// `jobs`, spread over the directories of a destination where every change
+    /// of a directory waits a round trip for the one before.
+    pub(super) fn spread(jobs: Vec<T>, how: Spread<T>) -> Self {
+        let jobs = Spreading::new(jobs, how.path);
+        Self::Spread(Box::new(jobs), how)
+    }
+    /// How many jobs may be in progress now. A count the user fixed holds.
+    fn limit(&self, concurrency: &Concurrency) -> usize {
+        let limit = concurrency.limit();
+        match self {
+            Self::Spread(_, how) if concurrency.requests.is_some() => {
+                (how.most)().map_or(limit, |most| limit.min(most))
+            }
+            _ => limit,
+        }
+    }
+    fn push(&mut self, job: T) {
+        match self {
+            Self::InOrder(jobs) => jobs.push_back(job),
+            Self::Spread(jobs, how) => jobs.push(job, how.path),
+        }
+    }
+    /// The next job, with a directory if this is to be told when it is `done`.
+    fn next(&mut self) -> Option<(Option<spreading::Path>, T)> {
+        match self {
+            Self::InOrder(jobs) => jobs.pop_front().map(|job| (None, job)),
+            Self::Spread(jobs, _) => jobs.next(),
+        }
+    }
+    fn done(&mut self, directory: Option<spreading::Path>) {
+        if let (Self::Spread(jobs, _), Some(directory)) = (self, directory) {
+            jobs.done(&directory);
+        }
+    }
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::InOrder(jobs) => jobs.is_empty(),
+            Self::Spread(jobs, _) => jobs.is_empty(),
+        }
+    }
+    /// Take jobs that have arrived: all, if they are to be spread, or else one
+    /// if there is no other. False once no more can come.
+    fn take(&mut self, jobs: &mut mpsc::Receiver<T>) -> bool {
+        while self.is_empty() || matches!(self, Self::Spread(..)) {
+            match jobs.try_recv() {
+                Ok(job) => self.push(job),
+                Err(error) => return error == mpsc::error::TryRecvError::Empty,
+            }
+        }
+        true
+    }
+}
+
 // Each object gets a runtime task so hashing and filesystem work can use more
 // than one executor thread. JoinSet bounds live tasks and aborts them together
 // when the copy is cancelled; detached uploads must never outlive the command.
 pub(super) async fn parallel<T, F, Fut>(
     jobs: Vec<T>,
     concurrency: Concurrency,
-    mut work: F,
+    work: F,
 ) -> Result<()>
 where
     F: FnMut(T) -> Fut,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
-    let mut limits = concurrency
-        .requests
-        .as_ref()
-        .map(|requests| requests.subscribe());
-    let mut tasks = tokio::task::JoinSet::new();
-    let mut jobs = jobs.into_iter();
-    let mut error = None;
-    loop {
-        // A lower limit lets the objects in progress finish; it only
-        // delays the next ones.
-        let limit = concurrency.limit();
-        while error.is_none() && tasks.len() < limit {
-            let Some(job) = jobs.next() else { break };
-            // A job's future can be tens of kilobytes. Box it once here
-            // rather than move it into the task and again into its allocation.
-            tasks.spawn(Box::pin(work(job)));
-        }
-        if tasks.is_empty() {
-            break;
-        }
-        tokio::select! {
-            result = tasks.join_next() => {
-                if let Err(e) = result.unwrap().map_err(anyhow::Error::from).and_then(|r| r) {
-                    error.get_or_insert(e);
-                }
-            }
-            () = changed(&mut limits), if error.is_none() && jobs.len() > 0 => {}
-        }
-    }
-    error.map_or(Ok(()), Err)
+    parallel_waiting(jobs.into(), concurrency, work).await
+}
+
+/// As [`parallel`], for jobs in the order that `jobs` gives them.
+pub(super) async fn parallel_waiting<T, F, Fut>(
+    jobs: Waiting<T>,
+    concurrency: Concurrency,
+    work: F,
+) -> Result<()>
+where
+    F: FnMut(T) -> Fut,
+    Fut: Future<Output = Result<()>> + Send + 'static,
+{
+    // Nothing else arrives.
+    let (_, none) = mpsc::channel(1);
+    parallel_stream(none, jobs, concurrency, work).await
 }
 
 /// As [`parallel`], for jobs that arrive while earlier ones run: first
 /// those of `first`, then those `jobs` delivers. A job is taken only when
 /// there is room to run it, so whatever sends them stays no further ahead
-/// than the channel holds. After the first error no more are taken, and
+/// than the channel holds. Only jobs that are to be spread are all taken as
+/// they arrive. After the first error no more are taken, and
 /// returning drops `jobs`, which tells the sender to stop.
 pub(super) async fn parallel_stream<T, F, Fut>(
-    mut jobs: tokio::sync::mpsc::Receiver<T>,
-    first: Vec<T>,
+    mut jobs: mpsc::Receiver<T>,
+    first: impl Into<Waiting<T>>,
     concurrency: Concurrency,
     mut work: F,
 ) -> Result<()>
@@ -119,52 +195,52 @@ where
     F: FnMut(T) -> Fut,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
-    use tokio::sync::mpsc::error::TryRecvError;
     let mut limits = concurrency
         .requests
         .as_ref()
         .map(|requests| requests.subscribe());
     let mut tasks = tokio::task::JoinSet::new();
-    let mut first = first.into_iter();
+    let mut first = first.into();
     let mut open = true;
     let mut error = None;
     loop {
         // A newly listed object may itself lower the limit for those
-        // that follow it, even with a full queue ready to run.
-        while error.is_none() && tasks.len() < concurrency.limit() {
-            let job = match first.next() {
-                Some(job) => job,
-                None if open => match jobs.try_recv() {
-                    Ok(job) => job,
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        open = false;
-                        break;
-                    }
-                },
-                None => break,
+        // that follow it, even with a full queue ready to run. A lower limit
+        // lets the objects in progress finish; it only delays the next ones.
+        while error.is_none() && tasks.len() < first.limit(&concurrency) {
+            open = open && first.take(&mut jobs);
+            let Some((directory, job)) = first.next() else {
+                break;
             };
-            tasks.spawn(Box::pin(work(job)));
+            // A job's future can be tens of kilobytes. Box it once here
+            // rather than move it into the task and again into its allocation.
+            let work = Box::pin(work(job));
+            tasks.spawn(async move { (directory, work.await) });
         }
         // With room left, the next job is awaited along with those running.
         let waiting =
-            error.is_none() && open && first.len() == 0 && tasks.len() < concurrency.limit();
+            error.is_none() && open && first.is_empty() && tasks.len() < first.limit(&concurrency);
         if tasks.is_empty() && !waiting {
             break;
         }
         tokio::select! {
             result = tasks.join_next(), if !tasks.is_empty() => {
-                if let Err(e) = result.unwrap().map_err(anyhow::Error::from).and_then(|r| r) {
+                let result = match result.unwrap() {
+                    Ok((directory, result)) => {
+                        first.done(directory);
+                        result
+                    }
+                    Err(e) => Err(e.into()),
+                };
+                if let Err(e) = result {
                     error.get_or_insert(e);
                 }
             }
             job = jobs.recv(), if waiting => match job {
-                Some(job) => {
-                    tasks.spawn(Box::pin(work(job)));
-                }
+                Some(job) => first.push(job),
                 None => open = false,
             },
-            () = changed(&mut limits), if error.is_none() && (open || first.len() > 0) => {}
+            () = changed(&mut limits), if error.is_none() && (open || !first.is_empty()) => {}
         }
     }
     error.map_or(Ok(()), Err)

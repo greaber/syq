@@ -201,7 +201,7 @@ impl Prepared {
             let version = prepared.name_version(client, (bucket, key)).await?;
             // A bucket that keeps old versions would copy this one also after another
             // client has replaced it, and bring it back.
-            if let Some(version) = version.filter(|_| !options.signed_elsewhere) {
+            if let Some(version) = version {
                 let headers = &mut prepared.request.headers;
                 headers.insert(IF_GENERATION.into(), version);
             }

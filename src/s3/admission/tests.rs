@@ -1,5 +1,6 @@
 use super::*;
 use crate::s3::tuning::Budget;
+use futures_util::FutureExt;
 use std::{
     sync::atomic::{AtomicUsize, Ordering::SeqCst},
     time::Duration,
@@ -435,6 +436,104 @@ async fn streamed_jobs_stop_arriving_after_an_error() {
     let started = started.load(SeqCst);
     assert!((6..=7).contains(&started), "{started} jobs started");
     assert!(feed.await.unwrap() <= started + 2);
+}
+
+/// The order in which jobs begin, one after another, if `first` are there and
+/// `later` arrive.
+async fn begun(first: Waiting<&'static str>, later: &[&'static str]) -> Vec<&'static str> {
+    let (sender, receiver) = tokio::sync::mpsc::channel(8);
+    for job in later {
+        sender.try_send(*job).unwrap();
+    }
+    drop(sender);
+    let one = Concurrency {
+        objects: 1,
+        ready: usize::MAX,
+        requests: None,
+    };
+    let mut order = Vec::new();
+    parallel_stream(receiver, first, one, |job| {
+        order.push(job);
+        std::future::ready(Ok(()))
+    })
+    .await
+    .unwrap();
+    order
+}
+
+/// The first `count` jobs that begin if none ends.
+async fn under_way(
+    first: Waiting<&'static str>,
+    later: &[&'static str],
+    count: usize,
+) -> Vec<&'static str> {
+    let (sender, receiver) = tokio::sync::mpsc::channel(8);
+    for job in later {
+        sender.try_send(*job).unwrap();
+    }
+    let room = Concurrency {
+        objects: count,
+        ready: usize::MAX,
+        requests: None,
+    };
+    let mut order = Vec::new();
+    let begun = parallel_stream(receiver, first, room, |job| {
+        order.push(job);
+        std::future::pending()
+    });
+    assert!(begun.now_or_never().is_none());
+    order
+}
+
+#[tokio::test]
+async fn jobs_can_be_spread_over_directories() {
+    let first = vec!["a/1", "a/2", "b/1"];
+    let later = ["b/2", "b/3", "c/1"];
+    let in_order = begun(first.clone().into(), &later).await;
+    assert_eq!(in_order, ["a/1", "a/2", "b/1", "b/2", "b/3", "c/1"]);
+    // One after another they go to the first directories, as none is full.
+    let spread = begun(
+        Waiting::spread(first, Spread::new(|job| Some(job), || None)),
+        &later,
+    )
+    .await;
+    assert_eq!(spread, in_order);
+    // Those that wait for others are passed. All that have arrived count.
+    let many: Vec<_> = std::iter::repeat_n("a/", 1).chain(["a/1"; 5]).collect();
+    let file = |job: &&'static str| job.strip_suffix('/').is_none().then_some(*job);
+    let spread = Waiting::spread(many, Spread::new(file, || None));
+    let order = under_way(spread, &["b/", "b/1"], 5).await;
+    assert_eq!(order, [&["a/"][..], &["a/1"; 2], &["b/", "b/1"]].concat());
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_more_jobs_begin_than_the_destination_has_a_use_for() {
+    // Unless the user has fixed their number.
+    for (requests, most, peak) in [
+        (Some(20), Some(5), 5),
+        (Some(20), None, 40),
+        (None, Some(5), 40),
+    ] {
+        let limits = Concurrency {
+            objects: 40,
+            ready: usize::MAX,
+            requests: requests.map(|count| Arc::new(Budget::new(Some(count), None))),
+        };
+        let progress = Progress::default();
+        let how = Spread::new(|_: &usize| None, move || most);
+        parallel_waiting(Waiting::spread((0..200).collect(), how), limits, |_| {
+            let progress = progress.clone();
+            progress.start();
+            async move {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                progress.finish();
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(progress.peak(), peak);
+    }
 }
 
 fn asked<T, F>(lookups: impl Iterator<Item = F>) -> impl Stream<Item = Either<Result<T>, F>> {

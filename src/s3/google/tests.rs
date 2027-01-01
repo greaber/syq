@@ -35,6 +35,42 @@ fn a_signature_is_what_google_expects() {
     );
 }
 
+/// The link was made by a separate program as well, whose links Google accepts.
+#[test]
+fn a_link_is_what_google_expects() {
+    let address = "https://storage.googleapis.com:443/bucket/a%20b/../c%2Bd";
+    let request = Unsigned::new("PUT", "a b/../c+d")
+        .header("if-none-match", "*")
+        .header("x-amz-copy-source", "bucket/a%20b/.c?versionId=7")
+        .header("x-amz-meta-note", "two words")
+        .header("x-amz-checksum-crc32", "dropped")
+        .header("content-md5", "abc==");
+    let lasts = (1_798_761_599, 604_800);
+    let link = |request: &Unsigned| link(address, request, lasts, "auto", &credentials());
+    assert!(has_condition(&request));
+    assert_eq!(
+        link(&request).unwrap(),
+        "https://storage.googleapis.com:443/bucket/a%20b/../c%2Bd\
+         ?X-Goog-Algorithm=GOOG4-HMAC-SHA256\
+         &X-Goog-Credential=fixture-key%2F20261231%2Fauto%2Fstorage%2Fgoog4_request\
+         &X-Goog-Date=20261231T235959Z&X-Goog-Expires=604800\
+         &X-Goog-SignedHeaders=content-md5%3Bhost%3Bx-goog-copy-source%3B\
+         x-goog-copy-source-generation%3Bx-goog-if-generation-match%3Bx-goog-meta-note\
+         &X-Goog-Signature=fb3adf2a5ab8520c813a644997837a1189a882297f02c33cd5832a7d6c176b42"
+    );
+    for (name, value) in [
+        ("if-none-match", "\"tag\""),
+        // These would take the place of others.
+        (IF_GENERATION, "7"),
+        ("x-goog-meta-note", "other"),
+    ] {
+        assert!(
+            link(&request.clone().header(name, value)).is_err(),
+            "{name}"
+        );
+    }
+}
+
 /// Keeps the last request.
 #[derive(Clone, Debug, Default)]
 struct Keep(Arc<Mutex<Option<http::Request<()>>>>);

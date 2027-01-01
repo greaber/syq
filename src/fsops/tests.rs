@@ -380,6 +380,56 @@ fn differing_reads_keep_only_differing_blocks() {
     assert_eq!(results[1].data.len(), limit);
 }
 
+#[test]
+fn whole_file_hash_reuses_the_read_buffer_without_hashing_its_tail() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let path = dir.path().join("source");
+    let mut ops = FsOps::new();
+    // A previous range can be longer than a whole-file read.
+    let range = vec![37; 2 << 20];
+    let address = range.as_ptr();
+    ops.reuse_read_buffer(range);
+    for (len, byte) in [((1 << 20) + 1, 71), (17, 83), (0, 0), (4096, 5)] {
+        let contents = vec![byte; len];
+        fs::write(&path, &contents).unwrap();
+        let mut last = 0;
+        let result = ops
+            .whole_file_hash(path.as_os_str().as_bytes(), None, &mut |_, size| {
+                assert!(size - last <= 1 << 20);
+                last = size;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(last, len as u64);
+        assert_eq!(result, (last, ops.hash_policy.algorithm.hash(&contents)));
+        let buffer = ops.read_buffer.as_ref().unwrap();
+        assert_eq!(buffer.as_ptr(), address);
+        if len != 0 {
+            assert_eq!(buffer[0], byte);
+        }
+        assert!(buffer[1 << 20..].iter().all(|&b| b == 37));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn whole_file_hash_limits_the_reader_thread_even_with_a_larger_range_buffer() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let path = dir.path().join("source");
+    File::create(&path).unwrap().set_len(11 << 20).unwrap();
+    let mut ops = FsOps::new();
+    ops.reuse_read_buffer(vec![37; 2 << 20]);
+    crate::hashing::OVERLAP_CACHED_READS.set(true);
+    let mut last = 0;
+    ops.whole_file_hash(path.as_os_str().as_bytes(), None, &mut |_, size| {
+        assert!(size - last <= 1 << 20);
+        last = size;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(last, 11 << 20);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn whole_file_hash_sees_a_resize_under_its_reader_thread() {
@@ -3129,7 +3179,7 @@ fn staged_file_mode_withholds_bits_that_could_widen_access_before_publication() 
 
 /// A Linux POSIX ACL as the kernel stores it: (tag, permissions, id) entries.
 #[cfg(target_os = "linux")]
-pub(super) fn posix_acl(entries: &[(u16, u16, u32)]) -> Vec<u8> {
+pub(crate) fn posix_acl(entries: &[(u16, u16, u32)]) -> Vec<u8> {
     let mut acl = 2u32.to_le_bytes().to_vec();
     for (tag, permissions, id) in entries {
         acl.extend(tag.to_le_bytes());
@@ -3165,7 +3215,7 @@ fn access_acl(file: &File) -> Option<Vec<u8>> {
 /// Set a POSIX ACL xattr on `path`, or say why the test is skipped when the
 /// test filesystem has no POSIX ACLs.
 #[cfg(target_os = "linux")]
-pub(super) fn set_acl_or_skip(path: &Path, name: &std::ffi::CStr, acl: &[u8]) -> bool {
+pub(crate) fn set_acl_or_skip(path: &Path, name: &std::ffi::CStr, acl: &[u8]) -> bool {
     let path = CString::new(path.as_os_str().as_bytes()).unwrap();
     if unsafe {
         libc::setxattr(
