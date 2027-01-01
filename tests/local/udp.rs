@@ -156,6 +156,7 @@ fn a_new_udp_upload_starts_with_four_even_ranges() {
         let dst = t.path("dst");
         let history = t.path("history.sqlite");
         let events = t.path("events");
+        let results = t.path("results.ndjson");
         File::create(&src).unwrap().set_len(4 * RANGE).unwrap();
         if create {
             fs::create_dir(&dst).unwrap();
@@ -180,6 +181,8 @@ fn a_new_udp_upload_starts_with_four_even_ranges() {
             .arg(&src)
             .args(["--to", "127.0.0.1", placement])
             .arg(&dst)
+            .arg("--results")
+            .arg(&results)
             .env("SYQ_TUNING_HISTORY", &history)
             // Both missing targets exercise the path with a known size.
             .env("SYQ_TEST_SCAN_AHEAD_WAIT", "1")
@@ -210,10 +213,16 @@ fn a_new_udp_upload_starts_with_four_even_ranges() {
             .filter(|line| line.starts_with("range "))
             .map(|line| line.rsplit_once(' ').unwrap().1.parse::<u64>().unwrap())
             .collect();
-        // A slow worker can hand back part of its share. The scheduler
-        // test checks the four exact spans before any worker can do so.
-        assert_eq!(sizes.iter().sum::<u64>(), 4 * RANGE, "{events}");
-        assert!(sizes.iter().all(|&n| n <= RANGE), "{events}");
+        // A worker can refill its pipeline with part of another share.
+        // Only the terminal total includes those bytes in every case.
+        assert!(
+            !sizes.is_empty() && sizes.iter().all(|&n| n <= RANGE),
+            "{events}"
+        );
+        let records = fs::read_to_string(results).unwrap();
+        let summary: serde_json::Value =
+            serde_json::from_str(records.lines().last().unwrap()).unwrap();
+        assert_eq!(summary["bytes_transferred"], 4 * RANGE, "{summary}");
     }
 }
 
