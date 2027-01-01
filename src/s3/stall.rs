@@ -10,10 +10,10 @@
 //!   first four backoffs of a request take three seconds at most, so a hiccup is over by
 //!   then.
 //! - If nothing fails, only uploads can wait for long, as they have no time limit. Once
-//!   every request in flight is an upload that a connection has taken whole, and the
-//!   service has confirmed all bytes, it is the service that keeps the copy waiting. After
-//!   [`FAILING`], that is a stall too. Only Linux tells what was confirmed, and only of
-//!   connections to the service, not of those to a helper.
+//!   every request in flight is an upload that its connection has taken whole, and the other
+//!   end has confirmed all of it, the copy can only wait for an answer. After [`FAILING`],
+//!   that is a stall too. Only Linux tells what was confirmed, and only of connections to the
+//!   service, not of those to a helper.
 //! - Otherwise, a slow connection may still be sending them. The requests that
 //!   `tuning::overdue` follows know when a connection last took a piece of theirs, and the
 //!   user hears of it after [`UNANSWERED`].
@@ -21,15 +21,18 @@
 //! While all is well, requests only count themselves here and read a few flags. A copy is a
 //! process of its own, so all its requests share this, whichever service they are for.
 use super::{
-    client::{all_confirmed, is_shortage, HEADER_TIMEOUT},
+    client::{is_shortage, query_names, Socket, HEADER_TIMEOUT},
     file_body::ReadFailure,
     outage::transient_status,
+    tuning::Try,
 };
 use aws_smithy_runtime_api::client::{
     dns::ResolveDnsError, orchestrator::HttpRequest, result::ConnectorError,
 };
 use aws_smithy_types::config_bag::{Storable, StoreReplace};
+use hyper_util::client::legacy::connect::CaptureConnection;
 use std::{
+    collections::BTreeMap,
     error::Error,
     io,
     sync::{
@@ -50,16 +53,14 @@ const PAUSED: Duration = Duration::from_secs(5);
 const MOST_NOTICES: u32 = 5;
 
 static PROGRESS: AtomicBool = AtomicBool::new(false);
+static OTHER_TRY: AtomicBool = AtomicBool::new(false);
 static ANY_FAILED: AtomicBool = AtomicBool::new(false);
 static LAST: Mutex<Option<Failure>> = Mutex::new(None);
 static AGAIN: AtomicUsize = AtomicUsize::new(0);
 static UPLOADS: AtomicUsize = AtomicUsize::new(0);
 static PORTS: AtomicUsize = AtomicUsize::new(0);
-/// The requests in flight: uploads that a connection has taken whole, and others.
-static WHOLE: AtomicUsize = AtomicUsize::new(0);
+/// The requests in flight that are no uploads, and answers that still arrive.
 static OTHERS: AtomicUsize = AtomicUsize::new(0);
-/// Whether a connection has taken anything of an upload since the last look.
-static TAKEN: AtomicBool = AtomicBool::new(false);
 /// Whether a request has waited for a port since the last look.
 static NO_PORT: AtomicBool = AtomicBool::new(false);
 static STALLED_MS: AtomicU64 = AtomicU64::new(0);
@@ -72,6 +73,13 @@ pub(super) fn progress() {
         PROGRESS.store(true, Relaxed);
     }
 }
+/// A connection has taken more of an upload of which another try is still under way. That does
+/// not end a stall, but the upload may have its answer soon.
+pub(super) fn other_try_moves() {
+    if !OTHER_TRY.load(Relaxed) {
+        OTHER_TRY.store(true, Relaxed);
+    }
+}
 /// An attempt at a request failed.
 pub(super) fn failed(failure: Failure) {
     *LAST.lock().unwrap() = Some(failure);
@@ -81,8 +89,8 @@ pub(super) fn any_failed() -> bool {
     ANY_FAILED.load(Relaxed)
 }
 /// For how long in all requests kept failing or had no local port, and none succeeded, or
-/// the service only had uploads to answer. Where a slow connection may still be sending them,
-/// that is not in it.
+/// there was nothing but uploads without an answer. Where a slow connection may still be
+/// sending them, that is not in it.
 pub(super) fn stalled() -> Duration {
     Duration::from_millis(STALLED_MS.load(Relaxed))
 }
@@ -131,56 +139,128 @@ pub(super) fn waits_for_port() -> Counts {
     Counts::on(&PORTS)
 }
 
-/// A request in flight, as what sends it knows it.
+/// An upload in flight. What sends it says on which connection, and when that has taken all
+/// of it.
 #[derive(Clone, Debug)]
-pub(super) struct Flight(Arc<Mutex<Stage>>);
+pub(super) struct UploadInFlight(Arc<Flying>);
 #[derive(Debug)]
-enum Stage {
-    Begun { _counts: Option<Counts> },
-    Whole { _counts: Counts },
-    Over,
+struct Flying {
+    began: Instant,
+    /// If it has two tries, which of them this is.
+    which: Option<Try>,
+    state: Mutex<Sending>,
 }
-impl Flight {
-    /// A connection has taken more of the upload, or all that was left.
-    pub fn taken(&self, all: bool) {
-        if !TAKEN.load(Relaxed) {
-            TAKEN.store(true, Relaxed);
-        }
-        if !all {
-            return;
-        }
-        let mut stage = self.0.lock().unwrap();
-        if matches!(*stage, Stage::Begun { .. }) {
-            let _counts = Counts::on(&WHOLE);
-            *stage = Stage::Whole { _counts };
-        }
+#[derive(Debug, Default)]
+struct Sending {
+    line: Option<Line>,
+    /// Since when a connection has had all of it.
+    whole: Option<Instant>,
+}
+/// How to find the connection of a request.
+#[derive(Debug)]
+pub(super) enum Line {
+    /// It may still be looked for, and can change if it breaks before it was used.
+    Captured(CaptureConnection),
+    Known(Socket),
+}
+impl UploadInFlight {
+    /// It goes by this connection. `at_once` if that takes all of it with the request, which
+    /// it does if that is little.
+    pub fn goes_by(&self, line: Line, at_once: bool) {
+        let whole = at_once.then_some(self.0.began);
+        *self.0.state.lock().unwrap() = Sending {
+            line: Some(line),
+            whole,
+        };
+    }
+    /// The connection has taken all of it.
+    pub fn is_whole(&self) {
+        let whole = &mut self.0.state.lock().unwrap().whole;
+        whole.get_or_insert_with(Instant::now);
+    }
+    /// Since when it can only have waited for the service, which has confirmed all of it.
+    pub fn is_there(&self) -> Option<Instant> {
+        let state = self.0.state.lock().unwrap();
+        let there = match state.line.as_ref()? {
+            Line::Known(socket) => socket.is_confirmed(),
+            Line::Captured(connection) => {
+                let connected = connection.connection_metadata();
+                Socket::of(connected.as_ref()?)?.is_confirmed()
+            }
+        };
+        state.whole.filter(|_| there)
     }
 }
-#[cfg(test)]
-impl Flight {
-    pub fn is_whole(&self) -> bool {
-        matches!(*self.0.lock().unwrap(), Stage::Whole { .. })
+static UPLOADS_IN_FLIGHT: Mutex<BTreeMap<usize, UploadInFlight>> = Mutex::new(BTreeMap::new());
+
+/// Counts a request as in flight until its answer begins.
+pub(super) enum InFlight {
+    Upload(UploadInFlight),
+    Other { _counts: Counts },
+}
+impl InFlight {
+    fn number(upload: &UploadInFlight) -> usize {
+        Arc::as_ptr(&upload.0).addr()
+    }
+    /// What there is of an answer that `goes_on` is another request in flight.
+    pub fn answered(self, goes_on: bool) -> Option<Counts> {
+        drop(self);
+        goes_on.then(|| Counts::on(&OTHERS))
     }
 }
-/// Counts a request as in flight until its answer begins, or ends if it brings data.
-pub(super) struct InFlight(Flight);
 impl Drop for InFlight {
     fn drop(&mut self) {
-        *self.0 .0.lock().unwrap() = Stage::Over;
+        if let Self::Upload(upload) = self {
+            let mut uploads = UPLOADS_IN_FLIGHT.lock().unwrap();
+            uploads.remove(&Self::number(upload));
+        }
     }
 }
-/// Count `request` as in flight where that can show a stall. While a `second_try` is under
-/// way, the first one waits as before, so it only counts once it is whole.
-pub(super) fn in_flight(request: &mut HttpRequest, second_try: bool) -> Option<InFlight> {
+/// Count `request` as in flight where syq can know whether the service has an upload. `which`
+/// is for one that has two tries.
+pub(super) fn in_flight(request: &mut HttpRequest, which: Option<Try>) -> Option<InFlight> {
     if !cfg!(target_os = "linux") {
         return None;
     }
-    let _counts = (!second_try).then(|| Counts::on(&OTHERS));
-    let flight = Flight(Arc::new(Mutex::new(Stage::Begun { _counts })));
-    if request.method() == "PUT" {
-        request.add_extension(flight.clone());
+    if !is_upload(request) {
+        let _counts = Counts::on(&OTHERS);
+        return Some(InFlight::Other { _counts });
     }
-    Some(InFlight(flight))
+    let upload = UploadInFlight(Arc::new(Flying {
+        began: Instant::now(),
+        which,
+        state: Mutex::default(),
+    }));
+    request.add_extension(upload.clone());
+    let mut uploads = UPLOADS_IN_FLIGHT.lock().unwrap();
+    uploads.insert(InFlight::number(&upload), upload.clone());
+    Some(InFlight::Upload(upload))
+}
+/// Whether it brings the contents of an object or of a part, and not a copy inside the service
+/// or settings.
+fn is_upload(request: &HttpRequest) -> bool {
+    // Those of a signature in a link begin like this as well.
+    let extra = |name: &str| name.get(..2).is_some_and(|x| x.eq_ignore_ascii_case("x-"));
+    let mut names = query_names(request.uri());
+    let whole = names.all(|name| extra(&name) || matches!(&*name, "partNumber" | "uploadId"));
+    let mut headers = request.headers().iter();
+    request.method() == "PUT" && whole && !headers.any(|(name, _)| name.ends_with("-copy-source"))
+}
+/// How many uploads the copy only waits for, and since when at most, if nothing else is in
+/// flight and the service has confirmed all of them. Of two tries, only one counts.
+fn only_unanswered() -> Option<(usize, Instant)> {
+    if OTHERS.load(Relaxed) > 0 {
+        return None;
+    }
+    let uploads = UPLOADS_IN_FLIGHT.lock().unwrap();
+    let counts = |upload: &&UploadInFlight| upload.0.which.as_ref().is_none_or(Try::counts);
+    let mut waiting = None;
+    for upload in uploads.values().filter(counts) {
+        let since = upload.is_there()?;
+        let (number, latest) = waiting.unwrap_or((0, since));
+        waiting = Some((number + 1, since.max(latest)));
+    }
+    waiting
 }
 
 /// Syq itself ended an attempt, to send the request again or because another one will do.
@@ -212,14 +292,12 @@ async fn look(tell: impl Fn(String)) {
         tokio::time::sleep(OFTEN).await;
         let progress = PROGRESS.swap(false, Relaxed);
         let one = usize::from(NO_PORT.swap(false, Relaxed));
-        let moved = TAKEN.swap(false, Relaxed) || progress;
-        let whole = WHOLE.load(Relaxed);
-        let only = whole > 0 && !moved && OTHERS.load(Relaxed) == 0;
         let waiting = Waiting {
             again: AGAIN.load(Relaxed),
             ports: PORTS.load(Relaxed).max(one),
-            unanswered: if only && all_confirmed() { whole } else { 0 },
+            unanswered: if progress { None } else { only_unanswered() },
             uploads: UPLOADS.load(Relaxed),
+            moves: OTHER_TRY.swap(false, Relaxed),
         };
         if let Some(message) = look.at(Instant::now(), progress, waiting) {
             super::diagnostics::stall(waiting);
@@ -228,19 +306,21 @@ async fn look(tell: impl Fn(String)) {
     }
 }
 
-/// How many requests are sent again, how many wait for a local port, how many uploads the
-/// service has if it has nothing else to do, and how many have had no answer for long.
+/// How many requests are sent again, how many wait for a local port, how many uploads the copy
+/// only waits for and since when, how many have had no answer for long, and whether another try
+/// at one moves.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Waiting {
     pub again: usize,
     pub ports: usize,
-    pub unanswered: usize,
+    pub unanswered: Option<(usize, Instant)>,
     pub uploads: usize,
+    pub moves: bool,
 }
 struct Look {
     last: Instant,
     /// When the copy last made progress, since when requests have been failing or had no
-    /// port, and since when the service only has uploads to answer.
+    /// port, and since when there were only uploads without an answer.
     progress: Instant,
     failing: Instant,
     unanswered: Instant,
@@ -269,6 +349,7 @@ impl Look {
             ports,
             unanswered,
             uploads,
+            moves,
         } = waiting;
         let since = now - std::mem::replace(&mut self.last, now);
         if progress {
@@ -277,12 +358,14 @@ impl Look {
         if progress || since > PAUSED {
             (self.progress, self.failing, self.unanswered) = (now, now, now);
         }
+        if moves {
+            self.progress = now;
+        }
         if again + ports == 0 {
             self.failing = now;
         }
-        if unanswered == 0 {
-            self.unanswered = now;
-        }
+        // One that was sent since then is progress as well.
+        self.unanswered = unanswered.map_or(now, |(_, last)| last.max(self.unanswered));
         let since = self.failing.min(self.unanswered);
         if now - since >= FAILING {
             let more = now - since.max(self.counted);
@@ -306,8 +389,9 @@ impl Look {
                 failing.as_secs()
             )
         } else if ignored >= FAILING {
-            let (seconds, s) = (ignored.as_secs(), if unanswered == 1 { "" } else { "s" });
-            format!("no S3 request has succeeded for {seconds} s: the service has received all of {unanswered} upload{s}, but hasn't answered")
+            let uploads = unanswered.map_or(0, |(uploads, _)| uploads);
+            let (seconds, s) = (ignored.as_secs(), if uploads == 1 { "" } else { "s" });
+            format!("no S3 request has succeeded for {seconds} s: all data of {uploads} upload{s} was sent and confirmed, but there is no answer yet")
         } else if uploads > 0 && silent >= UNANSWERED {
             let (seconds, s) = (silent.as_secs(), if uploads == 1 { "" } else { "s" });
             format!("still waiting for the service to answer {uploads} upload{s} after {seconds} s")

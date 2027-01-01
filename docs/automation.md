@@ -386,7 +386,7 @@ object without `stalled_ms`, advancing as the work runs:
 | `transfer_ms` | From the first file operation to the last, including reads, hashing, writes, per-file metadata, waits, and retries |
 | `finalization_ms` | Work after file workers finish: remaining hardlinks, pruning, and directory metadata |
 | `helper_install_ms` | Installing matching helpers and remote syq commands |
-| `stalled_ms` | Time in which an S3 copy stood still: no request succeeded, while some kept failing or waited for a local port, or the service had received everything and didn't answer. Shorter stalls than about 10 seconds don't count |
+| `stalled_ms` | Time in which an S3 copy stood still: no request succeeded, while some kept failing or waited for a local port, or there was no answer although all data was sent and confirmed. Shorter stalls than about 10 seconds don't count |
 
 The measurements overlap, so don't add them up: copying can start while
 planning continues, for example. Filesystem copies report all of them but
@@ -395,9 +395,9 @@ Copies to or from object storage report `stalled_ms` once they have begun, with
 zero if there was no stall, and `transfer_ms` once file work starts, except for
 streams. Moves, removal and other copies report `total_ms` and omit the rest.
 
-The time in which uploads only wait for an answer counts if the service has
-confirmed that it received all of them, and no other request is under way. Until
-then, the connection may just be slow. syq can't see that on macOS, or if an
+The time in which uploads only wait for an answer counts if the other end of
+the connection has confirmed all their data, and no other request is under way.
+Until then, the connection may just be slow. syq can't see that on macOS, or if an
 [SSH helper](object-storage.md#use-an-ssh-helper-close-to-storage) sends the
 requests, so `stalled_ms` leaves out such waits there. It also leaves out the
 helper's waits for a local port.

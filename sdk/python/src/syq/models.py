@@ -359,7 +359,7 @@ class Timings:
     while zero means no work or less than a millisecond. Only the final result
     of a copy to or from object storage has ``stalled_ms``, the time in which it
     stood still because requests kept failing, waited for a local port, or had
-    no answer from a service that had received everything.
+    no answer although all data was sent and confirmed.
     """
 
     total_ms: int

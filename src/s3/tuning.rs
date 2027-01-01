@@ -70,8 +70,10 @@ use super::{admission::OBJECTS_PER_REQUEST, Options, Route};
 use apart::Apart;
 use early::Early;
 use opening::Opening;
+#[cfg(all(test, target_os = "linux"))]
+pub(super) use overdue::two_tries;
 use overdue::Overdue;
-pub(super) use overdue::{is_second_try, Part};
+pub(super) use overdue::{is_second_try, this_try, Part, Try};
 pub(super) use peers::Peers;
 use pressure::{Change, Next, Pressure};
 use relief::Relief;

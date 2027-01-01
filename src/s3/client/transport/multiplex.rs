@@ -12,13 +12,16 @@ use super::{
 };
 use crate::s3::{
     client::BODY_IDLE_TIMEOUT,
-    stall::Flight,
+    stall::{Line, UploadInFlight},
     tuning::{FAR_SMALL_REQUESTS, FIRST_TRIP as SMALL, SHARED_ROUNDS},
 };
 use bytes::Bytes;
 use http::{uri::Authority, Method, Request, Uri};
 use http_body::Body;
-use hyper_util::client::legacy::{self, connect::capture_connection};
+use hyper_util::client::legacy::{
+    self,
+    connect::{capture_connection, Connection as _},
+};
 use std::{
     collections::HashMap,
     future::{poll_fn, Future},
@@ -334,6 +337,7 @@ pub(super) struct Socket {
     busy: AtomicUsize,
     retired: AtomicBool,
     idle: AtomicBool,
+    tcp: Option<super::Socket>,
 }
 
 pub(super) struct Turn {
@@ -823,7 +827,10 @@ impl Turn {
         signed_authority(&mut request)?;
         self.pending = true;
         *request.version_mut() = http::Version::HTTP_2;
-        let flight = request.extensions().get::<Flight>().cloned();
+        let in_flight = request.extensions().get::<UploadInFlight>().cloned();
+        if let (Some(in_flight), Some(tcp)) = (&in_flight, &socket.tcp) {
+            in_flight.goes_by(Line::Known(tcp.clone()), upload.is_none());
+        }
         let (head, body) = request.into_parts();
         let failure = |error: h2::Error| ConnectorError::io(error.into());
         let (response, mut stream) = sender
@@ -833,7 +840,7 @@ impl Turn {
             continuations::submitted().await;
         }
         let response = if let Some(size) = upload {
-            put(&mut stream, body, response, (size, flight)).await?
+            put(&mut stream, body, response, (size, in_flight)).await?
         } else {
             response.await.map_err(failure)?
         };
@@ -890,7 +897,7 @@ struct UploadData(Bytes, Arc<Taken>);
 struct Taken {
     bytes: AtomicUsize,
     size: usize,
-    flight: Option<Flight>,
+    in_flight: Option<UploadInFlight>,
 }
 impl bytes::Buf for UploadData {
     fn remaining(&self) -> usize {
@@ -902,8 +909,8 @@ impl bytes::Buf for UploadData {
     fn advance(&mut self, n: usize) {
         self.0.advance(n);
         let taken = self.1.bytes.fetch_add(n, Relaxed) + n;
-        if let Some(flight) = &self.1.flight {
-            flight.taken(taken == self.1.size);
+        if let Some(upload) = self.1.in_flight.as_ref().filter(|_| taken == self.1.size) {
+            upload.is_whole();
         }
     }
 }
@@ -914,14 +921,14 @@ async fn put(
     stream: &mut h2::SendStream<UploadData>,
     mut body: SdkBody,
     mut response: h2::client::ResponseFuture,
-    (size, flight): (usize, Option<Flight>),
+    (size, in_flight): (usize, Option<UploadInFlight>),
 ) -> Result<http::Response<h2::RecvStream>, ConnectorError> {
     use futures_util::FutureExt;
     let failure = |error: h2::Error| ConnectorError::io(error.into());
     let sent = Arc::new(Taken {
         bytes: AtomicUsize::new(0),
         size,
-        flight,
+        in_flight,
     });
     let send = async {
         // These bodies are already buffered and at most SMALL bytes.
@@ -981,6 +988,7 @@ async fn put(
 
 impl Socket {
     pub(super) async fn start(stream: Stream) -> Result<Arc<Self>, ConnectorError> {
+        let tcp = super::Socket::of(&stream.connected());
         let (sender, mut driver) = h2::client::Builder::new()
             .enable_push(false)
             .initial_max_send_streams(1)
@@ -996,6 +1004,7 @@ impl Socket {
             busy: AtomicUsize::new(1),
             retired: AtomicBool::new(false),
             idle: AtomicBool::new(false),
+            tcp,
         });
         let weak = Arc::downgrade(&socket);
         let mut limit = 1;

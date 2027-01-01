@@ -13,7 +13,7 @@ use std::{
     net::SocketAddr,
     os::fd::{AsRawFd, RawFd},
     pin::{pin, Pin},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex},
     task::{Context, Poll},
     time::Duration,
 };
@@ -45,25 +45,29 @@ impl Sockets {
     }
 }
 
-/// Those of all clients of this copy.
-static CLIENTS: Mutex<Vec<Weak<Sockets>>> = Mutex::new(Vec::new());
-pub(super) fn add(sockets: &Arc<Sockets>) {
-    let mut clients = CLIENTS.lock().unwrap();
-    clients.retain(|client| client.strong_count() > 0);
-    clients.push(Arc::downgrade(sockets));
-}
-/// Whether the other ends have confirmed all that was written to any open connection, as
-/// far as the system tells.
-pub(in crate::s3) fn all_confirmed() -> bool {
-    let confirmed = |socket: &RawFd| {
-        // What it has not sent yet is in there as well.
+/// A connection as the requests that go by it know it, until it is closed.
+#[derive(Clone, Debug)]
+pub(in crate::s3) struct Socket(Arc<Mutex<Option<RawFd>>>);
+impl Socket {
+    #[cfg(all(test, target_os = "linux"))]
+    pub fn on(stream: &impl AsRawFd) -> Self {
+        Self(Arc::new(Mutex::new(Some(stream.as_raw_fd()))))
+    }
+    pub fn of(connected: &Connected) -> Option<Self> {
+        let mut extras = http::Extensions::new();
+        connected.get_extras(&mut extras);
+        extras.remove()
+    }
+    /// Whether the other end has confirmed all that was written to it, as far as the system
+    /// tells.
+    pub fn is_confirmed(&self) -> bool {
+        // Another connection can only get its number once this lets go of it.
+        let socket = self.0.lock().unwrap();
+        // What the system has not sent yet is in there as well.
         let mut left: libc::c_int = 0;
-        unsafe { libc::ioctl(*socket, libc::TIOCOUTQ, &raw mut left) == 0 && left == 0 }
-    };
-    let clients = CLIENTS.lock().unwrap();
-    let mut clients = clients.iter().filter_map(Weak::upgrade);
-    cfg!(target_os = "linux")
-        && clients.all(|client| client.0.lock().unwrap().iter().all(confirmed))
+        let told = |socket| unsafe { libc::ioctl(socket, libc::TIOCOUTQ, &raw mut left) == 0 };
+        cfg!(target_os = "linux") && socket.is_some_and(told) && left == 0
+    }
 }
 
 /// A connection that is among the open ones until it is closed.
@@ -71,11 +75,18 @@ pub(in crate::s3) fn all_confirmed() -> bool {
 pub(super) struct Listed {
     stream: TcpStream,
     sockets: Arc<Sockets>,
+    socket: Socket,
 }
 impl Listed {
     pub fn new(stream: TcpStream, sockets: Arc<Sockets>) -> Self {
-        sockets.0.lock().unwrap().insert(stream.as_raw_fd());
-        Self { stream, sockets }
+        let socket = stream.as_raw_fd();
+        sockets.0.lock().unwrap().insert(socket);
+        let socket = Socket(Arc::new(Mutex::new(Some(socket))));
+        Self {
+            stream,
+            sockets,
+            socket,
+        }
     }
 }
 impl AsRawFd for Listed {
@@ -88,6 +99,7 @@ impl Drop for Listed {
         // The next connection can get this number as soon as the stream is closed.
         let socket = self.stream.as_raw_fd();
         self.sockets.0.lock().unwrap().remove(&socket);
+        *self.socket.0.lock().unwrap() = None;
     }
 }
 impl AsyncRead for Listed {
@@ -126,7 +138,7 @@ impl AsyncWrite for Listed {
 }
 impl Connection for Listed {
     fn connected(&self) -> Connected {
-        self.stream.connected()
+        self.stream.connected().extra(self.socket.clone())
     }
 }
 
@@ -261,37 +273,39 @@ mod tests {
         assert_eq!(sockets.sent(), 0);
     }
 
-    /// Of all clients, and it does not matter whether the system has sent it already.
+    /// Of this connection, and it does not matter whether the system has sent it already.
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn all_is_confirmed_once_the_other_ends_have_it() {
+    async fn all_is_confirmed_once_the_other_end_has_it() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let clients = [Arc::new(Sockets::default()), Arc::default()];
         let mut ends = Vec::new();
-        for sockets in &clients {
-            add(sockets);
+        for _ in 0..2 {
             let stream = open(listener.local_addr().unwrap(), None).await.unwrap();
-            let stream = Listed::new(stream, sockets.clone());
-            ends.push((stream, listener.accept().await.unwrap().0));
+            let stream = Listed::new(stream, Arc::default());
+            let socket = Socket::of(&stream.connected()).unwrap();
+            ends.push((stream, listener.accept().await.unwrap().0, socket));
         }
-        let confirmed = || async {
-            while !all_confirmed() {
+        let confirmed = async |socket: &Socket| {
+            while !socket.is_confirmed() {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         };
-        ends[0].0.write_all(&[1; 1000]).await.unwrap();
-        // Nobody has read it yet, but it has arrived.
-        confirmed().await;
-        let (stream, peer) = &mut ends[1];
+        // Nobody reads it, but some of it has arrived.
+        let (stuck, full) = (&mut ends[0], Duration::from_millis(300));
         let (piece, mut taken) = (vec![2; 1 << 20], 0);
-        let full = Duration::from_millis(300);
-        while let Ok(more) = tokio::time::timeout(full, stream.write(&piece)).await {
+        while let Ok(more) = tokio::time::timeout(full, stuck.0.write(&piece)).await {
             taken += more.unwrap();
         }
-        assert!(!all_confirmed());
+        ends[1].0.write_all(&[1; 1000]).await.unwrap();
+        confirmed(&ends[1].2).await;
+        assert!(!ends[0].2.is_confirmed());
+        let (stream, mut peer, socket) = ends.remove(0);
         peer.read_exact(&mut vec![0; taken]).await.unwrap();
-        confirmed().await;
+        confirmed(&socket).await;
+        // Another one may have its number now.
+        drop(stream);
+        assert!(!socket.is_confirmed());
     }
 
     /// A machine without IPv6 gets to know why it cannot connect over IPv4, in whatever

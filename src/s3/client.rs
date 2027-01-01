@@ -44,7 +44,7 @@ use std::{collections::HashMap, sync::atomic::AtomicBool, time::Duration};
 pub(super) use transport::http_client;
 use transport::http_client_for;
 pub(super) use transport::{
-    all_confirmed, callback_request, is_shortage, whole_object, Ahead, Cost, Waited,
+    callback_request, is_shortage, whole_object, Ahead, Cost, Socket, Waited,
 };
 
 // The SDK retries throttling only by known error codes in an XML body. HEAD
@@ -514,7 +514,7 @@ impl Intercept for Headers {
     }
 }
 
-fn query_names(uri: &str) -> impl Iterator<Item = std::borrow::Cow<'_, str>> {
+pub(super) fn query_names(uri: &str) -> impl Iterator<Item = std::borrow::Cow<'_, str>> {
     let query = uri.split_once('?').map_or("", |(_, query)| query);
     url::form_urlencoded::parse(query.as_bytes()).map(|(key, _)| key)
 }

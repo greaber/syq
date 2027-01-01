@@ -8,7 +8,10 @@
 //! request asks for, since all share one pool. `cancel::client` wraps it, and
 //! bounds how long a response takes, except for that to an upload.
 use super::{
-    super::{dns::CoalescingDns, stall::Flight},
+    super::{
+        dns::CoalescingDns,
+        stall::{Line, UploadInFlight},
+    },
     continuations, CONNECT_TIMEOUT,
 };
 use aws_smithy_runtime_api::{
@@ -60,9 +63,9 @@ pub(in crate::s3) use ahead::{Ahead, Cost};
 pub(in crate::s3) use multiplex::{callback_request, whole_object};
 pub(super) use multiplex::{shareable, short_object};
 pub(in crate::s3) use ports::{is_shortage, Held, Waited};
-pub(in crate::s3) use tcp::all_confirmed;
 #[cfg(test)]
 pub(super) use tcp::closed_port;
+pub(in crate::s3) use tcp::Socket;
 
 /// Keep this distinct through the helper, where only a private error
 /// code crosses the data path. Repeating the PUT can turn a premature
@@ -122,7 +125,6 @@ pub(super) fn transport(
 
 fn over(connect: Connect) -> Transport {
     let ahead = connect.ahead.clone();
-    tcp::add(&ahead.sockets);
     let (tcp, https) = (connect.tcp.clone(), connect.https.clone());
     let small = Arc::new(multiplex::Pools::new(connect.clone()));
     let http2 = small.tls.clone();
@@ -312,7 +314,7 @@ struct Upload(AtomicU64, AtomicBool);
 struct Uploading {
     body: SdkBody,
     upload: Arc<Upload>,
-    flight: Option<Flight>,
+    in_flight: Option<UploadInFlight>,
 }
 impl Body for Uploading {
     type Data = bytes::Bytes;
@@ -330,8 +332,8 @@ impl Body for Uploading {
             let left = self.upload.0.load(Relaxed);
             let left = left.saturating_sub(data.len() as u64);
             self.upload.0.store(left, Relaxed);
-            if let Some(flight) = &self.flight {
-                flight.taken(left == 0);
+            if let Some(upload) = self.in_flight.as_ref().filter(|_| left == 0) {
+                upload.is_whole();
             }
         }
         Poll::Ready(frame)
@@ -373,15 +375,17 @@ fn ask(
     let (parts, body) = request.into_parts();
     // A body whose rate is limited does not know its length. The connection takes a small
     // one at once, before there can be an answer.
-    let length = super::path::content_length(&parts.headers);
-    let flight = parts.extensions.get::<Flight>().cloned();
-    let length = length.filter(|length| *length > CHUNK || *length > 0 && flight.is_some());
+    let length = super::path::content_length(&parts.headers).filter(|length| *length > CHUNK);
+    let in_flight = parts.extensions.get::<UploadInFlight>().cloned();
+    if let Some(upload) = &in_flight {
+        upload.goes_by(Line::Captured(connection.clone()), length.is_none());
+    }
     let upload = length.map(|length| Arc::new(Upload(length.into(), false.into())));
     let body = match upload.clone() {
         Some(upload) => SdkBody::from_body_1_x(Uploading {
             body,
             upload,
-            flight,
+            in_flight,
         }),
         None => body,
     };

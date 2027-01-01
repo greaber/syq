@@ -192,6 +192,8 @@ struct Moving {
     /// Whether the request failed before. What it sends may be in vain again.
     failed: bool,
     progress: Mutex<Moved>,
+    /// Whether its second try stands for it by now.
+    takes_over: Arc<AtomicBool>,
     /// Wakes the request when it is to go again, or to have a second try.
     overdue: Notify,
     late: Notify,
@@ -692,6 +694,7 @@ impl Permit {
             sent,
             failed,
             progress: Default::default(),
+            takes_over: Arc::default(),
             overdue: Notify::new(),
             late: Notify::new(),
         });
@@ -764,7 +767,7 @@ impl Permit {
         let budget = &self.turn.budget;
         let sent = budget.sends(false);
         let first = async {
-            let result = send(attempt.report()).await;
+            let result = TRY.scope(attempt.this(false), send(attempt.report())).await;
             attempt.over(0);
             budget.answers(sent, matches!(result, Ok(Ok(_))));
             result
@@ -784,7 +787,7 @@ impl Permit {
             has_slot.store(true, Relaxed);
             // The first one counts as the request.
             slot.unused = true;
-            let sending = SECOND_TRY.scope((), send(attempt.report_second()));
+            let sending = TRY.scope(attempt.this(true), send(attempt.report_second()));
             let result = slot.run(sending).await;
             attempt.over(1);
             result
@@ -792,7 +795,10 @@ impl Permit {
         Some(tokio::select! {
             biased;
             // The second one has sent all.
-            () = attempt.overdue() => second.await,
+            () = attempt.overdue() => {
+                attempt.takes_over();
+                second.await
+            }
             result = &mut first => {
                 // Without a slot, the second one might wait for the one that this one has.
                 let failed = attempt.is_part() && !matches!(result, Ok(Ok(_)));
@@ -857,14 +863,46 @@ pub(in crate::s3) struct Part<'a> {
     pub helper: Option<&'a Arc<Semaphore>>,
 }
 
+/// One of the two tries that an upload may have.
+#[derive(Clone, Debug)]
+pub(in crate::s3) struct Try {
+    second: bool,
+    /// Whether the second one stands for the upload by now.
+    takes_over: Arc<AtomicBool>,
+}
+impl Try {
+    /// Whether this one stands for the upload. The other one does not show whether that moves.
+    pub fn counts(&self) -> bool {
+        self.second == self.takes_over.load(Relaxed)
+    }
+}
+#[cfg(all(test, target_os = "linux"))]
+pub(in crate::s3) fn two_tries() -> [Try; 2] {
+    let takes_over = Arc::<AtomicBool>::default();
+    [false, true].map(|second| Try {
+        second,
+        takes_over: takes_over.clone(),
+    })
+}
+#[cfg(all(test, target_os = "linux"))]
+impl Try {
+    /// The first one has failed.
+    pub fn is_over(&self) {
+        self.takes_over.store(true, Relaxed);
+    }
+}
 tokio::task_local! {
-    /// The current task makes the second try of an upload.
-    static SECOND_TRY: ();
+    /// What the current task does for an upload that may have a second try.
+    static TRY: Option<Try>;
+}
+pub(in crate::s3) fn this_try() -> Option<Try> {
+    TRY.try_with(Clone::clone).ok().flatten()
 }
 /// Whether the current task makes the second try of an upload. That takes a new
 /// connection.
 pub(in crate::s3) fn is_second_try() -> bool {
-    SECOND_TRY.try_with(|()| ()).is_ok()
+    TRY.try_with(|this| this.as_ref().is_some_and(|this| this.second))
+        .unwrap_or(false)
 }
 
 /// One attempt at a request, which reports what it moves if it is a long one.
@@ -906,8 +944,21 @@ impl Attempt {
             ..self.report()
         }
     }
+    fn this(&self, second: bool) -> Option<Try> {
+        let takes_over = self.0.as_ref()?.moving.takes_over.clone();
+        Some(Try { second, takes_over })
+    }
+    /// The second try stands for the upload from now on.
+    fn takes_over(&self) {
+        if let Some(followed) = &self.0 {
+            followed.moving.takes_over.store(true, Relaxed);
+        }
+    }
     /// This one of its tries has an answer, or has failed.
     fn over(&self, which: usize) {
+        if which == 0 {
+            self.takes_over();
+        }
         if let Some(followed) = &self.0 {
             let mut progress = followed.moving.progress();
             progress.with_service[which] = false;
@@ -1035,8 +1086,12 @@ impl http_body::Body for Reporting {
         progress.with_service[usize::from(sent.is_some())] = !frame.is_pending();
         if taken > 0 {
             progress.last = Some(Instant::now());
-            if !moving.failed {
-                stall::progress();
+            // The first try waits as before while the second one is under way.
+            let counts = sent.is_some() == moving.takes_over.load(Relaxed);
+            match counts {
+                _ if moving.failed => {}
+                true => stall::progress(),
+                false => stall::other_try_moves(),
             }
         }
         match (sent, &frame) {

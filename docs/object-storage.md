@@ -139,11 +139,12 @@ the same if they wait for a [local port](tuning.md#s3-copies).
 syq: no S3 request has succeeded for 10 s: 32 failed and are being tried again. Last error: a connection was refused
 ```
 
-It also says so if the service has received everything that the copy has sent,
-and doesn't answer:
+It also says so if the other end of the connection has confirmed all data of the
+uploads, and only the answers are missing. Then the service is slow, or a proxy
+on the way to it:
 
 ```text
-syq: no S3 request has succeeded for 10 s: the service has received all of 1 upload, but hasn't answered
+syq: no S3 request has succeeded for 10 s: all data of 1 upload was sent and confirmed, but there is no answer yet
 ```
 
 syq can't be sure of that on macOS, through an SSH helper, or while a slow

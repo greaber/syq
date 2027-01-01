@@ -163,8 +163,7 @@ impl Cancellation {
         let again = super::stall::any_failed()
             && (super::tuning::is_sent_again() || sdk_sends_again(&request));
         let again = again.then(super::stall::again);
-        let second_try = super::tuning::is_second_try();
-        let in_flight = super::stall::in_flight(&mut request, second_try);
+        let in_flight = super::stall::in_flight(&mut request, super::tuning::this_try());
         let request = send(request);
         let under_way = self.state.lock().unwrap().cancelled.is_none();
         let mut stop: Stop = Box::pin(self.clone().stopped(grace(under_way)));
@@ -190,6 +189,7 @@ impl Cancellation {
                     let mut response = result?;
                     let brings_data = get && response.status().is_success();
                     let body = std::mem::replace(response.body_mut(), aws_smithy_types::body::SdkBody::empty());
+                    let goes_on = !http_body::Body::is_end_stream(&body);
                     *response.body_mut() = aws_smithy_types::body::SdkBody::from_body_1_x(ResponseBody {
                         body,
                         stop: Some(stop),
@@ -198,7 +198,7 @@ impl Cancellation {
                         armed: false,
                         brings_data,
                         _again: again.filter(|_| brings_data),
-                        _in_flight: in_flight.filter(|_| brings_data),
+                        _in_flight: in_flight.and_then(|request| request.answered(goes_on)),
                     });
                     Ok(response)
                 },
@@ -300,7 +300,8 @@ struct ResponseBody {
     brings_data: bool,
     /// Until then, one that failed before.
     _again: Option<super::stall::Again>,
-    _in_flight: Option<super::stall::InFlight>,
+    /// While more of it can come.
+    _in_flight: Option<super::stall::Counts>,
 }
 impl ResponseBody {
     fn progresses(&mut self) {
