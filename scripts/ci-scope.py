@@ -363,7 +363,7 @@ def classify(paths, preparation_only):
         elif path == "scripts/setup.lock":
             # Pinned tools run the Rust, SDK, conformance, and tooling tests.
             native = python_sdk = path_tooling = shellcheck = mapping_docs = conformance = True
-        elif matches(path, "scripts/*", "tests/tooling/*", "deny.toml"):
+        elif matches(path, "scripts/*", "tests/tooling/*", "deny.toml", "infra/syq-report/*"):
             path_tooling = True
         elif matches(path, "*.md", "docs/*", ".github/ISSUE_TEMPLATE/*", ".github/dependabot.yml",
                      "LICENSE", ".gitignore", ".claude/*"):
@@ -433,7 +433,9 @@ def classify(paths, preparation_only):
             path_tooling_checks += ALL_TOOLING.split()
         # Workflows, the release skill, and release docs name scripts by path;
         # check those references whenever a script is added, renamed, or removed.
-        if matches(path, "scripts/*", "tests/tooling/*") and "workflows" not in path_tooling_checks:
+        # The report form's own test is among them. It reads the links of syq's test.
+        if (matches(path, "scripts/*", "tests/tooling/*", "infra/syq-report/*", "src/unexpected/*.txt")
+                and "workflows" not in path_tooling_checks):
             path_tooling_checks.append("workflows")
         # Apply fallback to this path before combining it with other selections.
         if path_tooling and not path_tooling_checks:

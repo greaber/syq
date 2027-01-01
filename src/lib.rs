@@ -124,6 +124,7 @@ mod transfer;
 mod transfer_observations;
 mod transfer_tuning;
 pub mod tune;
+mod unexpected;
 mod update;
 mod use_version;
 mod user_dirs;
@@ -299,6 +300,7 @@ fn reaches_ssh(args: &cli::Args) -> bool {
 #[doc(hidden)]
 pub unsafe fn cli_main(build_info: BuildInfo) {
     identity::init(build_info);
+    unexpected::report_crashes();
     run();
     // A command that returned normally succeeds, unless its output could
     // not all be written (crate::output::exit).

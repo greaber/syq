@@ -1,5 +1,6 @@
 //! Whether contents are those that the service has a checksum of.
 use super::http1::headers;
+use crate::s3::surprises::confirmed_other_contents;
 use aws_smithy_checksums::ChecksumAlgorithm::{self, Crc32, Crc32c, Crc64Nvme, Sha1, Sha256};
 use base64::Engine as _;
 use bytes::Bytes;
@@ -157,6 +158,9 @@ impl Receipts {
         });
         if let Some((rank, fits)) = told {
             self.only(rank);
+            if !fits {
+                confirmed_other_contents(CHECKSUMS[rank].0);
+            }
             return fits;
         }
         let etag = headers(head).find(|(name, _)| name.eq_ignore_ascii_case(b"etag"));
@@ -167,6 +171,7 @@ impl Receipts {
                 return true;
             }
             if self.wanted.load(Relaxed) == 1 << MD5 {
+                confirmed_other_contents("etag");
                 return false;
             }
             // If the service encrypts, its ETags can be hashes of something else. Then all are.

@@ -898,6 +898,31 @@ fn openat2_directory_walk_matches_component_walk() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn openat2_and_component_walk_open_the_same_long_path() {
+    let tree = TestDir::new("openat2-long-path");
+    let base = File::open(tree.path()).unwrap();
+    // Leave three bytes in the stack buffer before its terminator.
+    let prefix = format!("{}/{}/", "a".repeat(150), "b".repeat(100));
+    assert_eq!(prefix.len() + 3, COMMON_NAME_MAX);
+    for leaf in ["abc", "abcd"] {
+        let path = format!("{prefix}{leaf}");
+        let full = tree.path().join(&path);
+        fs::create_dir_all(&full).unwrap();
+        let identity = |metadata: std::fs::Metadata| (metadata.dev(), metadata.ino());
+        let expected = identity(fs::metadata(&full).unwrap());
+        let path = relative(path.as_bytes());
+        let walked = open_directory_components_one_at_a_time(&base, &path.bytes).unwrap();
+        assert_eq!(identity(walked.metadata().unwrap()), expected);
+        if let Some(fast) =
+            require_test_openat2(open_directory_components_openat2(&base, &path.bytes))
+        {
+            assert_eq!(identity(fast.metadata().unwrap()), expected);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn openat2_directory_walk_refuses_intermediate_symlink() {
     let tree = TestDir::new("openat2-directory-symlink");
     fs::create_dir_all(tree.path().join("real/child")).unwrap();
@@ -1798,6 +1823,51 @@ fn validates_raw_relative_components() {
 }
 
 #[test]
+fn temporary_paths_keep_every_byte_and_reject_nul_at_any_length() {
+    let mut buffer = PathBuffer::new();
+    for len in [COMMON_NAME_MAX, 1, 0, COMMON_NAME_MAX + 1, 4096] {
+        let mut path = vec![0xff; len];
+        let name = buffer.cstring(&path).unwrap();
+        assert_eq!(name.to_bytes(), path);
+        assert_eq!(matches!(name, Cow::Borrowed(_)), len <= COMMON_NAME_MAX);
+        drop(name);
+
+        if len != 0 {
+            for position in [len - 1, len / 2, 0] {
+                path[position] = 0;
+                let error = buffer.entry(&path).unwrap_err();
+                let nul = error.downcast_ref::<NulError>().unwrap();
+                assert_eq!(nul.nul_position(), position);
+                path[position] = 0xff;
+            }
+        }
+    }
+}
+
+#[test]
+fn short_and_full_symlink_buffers_return_the_whole_target() {
+    let tree = TestDir::new("symlink-sizes");
+    let root = Root::open(tree.path()).unwrap();
+    let directory = root.open_directory(&relative(b"")).unwrap();
+    for len in [1, 24, 255, 256, 257, 511, 512, 513] {
+        let name = format!("link-{len}");
+        let mut target = vec![b'x'; len];
+        for separator in target.iter_mut().skip(63).step_by(64) {
+            *separator = b'/';
+        }
+        target[len - 1] = b'z';
+        symlink(OsStr::from_bytes(&target), tree.path().join(&name)).unwrap();
+        let found = root
+            .read_link_in_directory(&directory, name.as_bytes())
+            .unwrap();
+        assert_eq!(found, target);
+        if len == 24 {
+            assert!(found.capacity() < 256);
+        }
+    }
+}
+
+#[test]
 fn opened_directory_apis_reject_non_component_names() {
     let tree = TestDir::new("opened-directory-name");
     let root = Root::open(tree.path()).unwrap();
@@ -2061,7 +2131,7 @@ fn regular_opens_walk_paths_longer_than_one_syscall_accepts() {
             unsafe { libc::mkdirat(directory.as_raw_fd(), c_name.as_ptr(), 0o700) },
             0
         );
-        directory = open_directory_at(&directory, &name).unwrap();
+        directory = open_directory_at(&directory, &c_name).unwrap();
         components.push(name);
     }
     components.push(b"file".to_vec());

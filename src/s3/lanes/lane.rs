@@ -22,6 +22,7 @@ use crate::s3::{
     client::{connect_directly, is_shortage, CONNECT_TIMEOUT, HEADER_TIMEOUT},
     dns::CoalescingDns,
     stall::{on_a_lane, unanswered, InFlight, Unanswered},
+    surprises::{accepted_early, names_what_is_stored},
 };
 use rustls::{pki_types::ServerName, ClientConfig};
 use std::{
@@ -921,6 +922,13 @@ impl<W: Work> Link<W> {
             let has_left = self.connection.has_left(sent.place);
             if good && !has_left {
                 // So this cannot be meant for all of the request, which may not get there.
+                let value = |name: &[u8]| {
+                    let mut headers = http1::headers(&input[..head.length]);
+                    let found = headers.find(|header| header.0.eq_ignore_ascii_case(name));
+                    found.map(|(_, value)| value)
+                };
+                let has_etag = value(b"etag").is_some();
+                accepted_early(names_what_is_stored(has_etag, value(b"content-type")));
                 let early = http1::Malformed("it came before all of the request had gone out");
                 return Err(malformed(early));
             }

@@ -41,6 +41,7 @@ mod seen;
 mod source_version;
 mod spelling;
 mod stall;
+mod surprises;
 pub(crate) use diagnostics::finish as finish_diagnostics;
 pub(crate) use stall::{stalled_line, stalled_ms};
 pub(crate) mod state;
@@ -832,10 +833,18 @@ pub(crate) fn validate_endpoint(endpoint: &str) -> Result<()> {
     Ok(())
 }
 
-/// How many threads make a command's requests and hash what they return.
+/// How many threads make a command's requests and hash what they return. Asking the
+/// system takes long, as it reads the limits of a container.
 fn threads() -> usize {
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-    threads.min(32)
+    static THREADS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        #[cfg(any(test, debug_assertions))]
+        if let Ok(threads) = std::env::var("SYQ_TEST_S3_THREADS") {
+            return threads.parse().expect("SYQ_TEST_S3_THREADS");
+        }
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        threads.min(32)
+    });
+    *THREADS
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime> {

@@ -62,7 +62,7 @@ pub(crate) struct UdpListener {
     /// The coordinator can run in a different process than the probes.
     #[cfg(debug_assertions)]
     forced_by_coordinator: bool,
-    way: Option<Way>,
+    pub(super) way: Option<Way>,
     /// Whether something else was faster than UDP lately.
     memory: UdpMemory,
     /// `-q`: do not say why data goes over TCP after all.

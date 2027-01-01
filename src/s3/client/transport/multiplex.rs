@@ -118,6 +118,11 @@ fn signed_authority(request: &mut Request<SdkBody>) -> Result<(), ConnectorError
     Ok(())
 }
 
+/// Whether an upload of a whole file of `size` bytes can share a connection with others.
+pub(in crate::s3) fn shares_upload(size: u64) -> bool {
+    (1..=SMALL).contains(&size)
+}
+
 fn put_size<B>(request: &Request<B>) -> Option<usize> {
     if request.method() != Method::PUT {
         return None;
@@ -129,7 +134,7 @@ fn put_size<B>(request: &Request<B>) -> Option<usize> {
         .ok()?
         .parse::<usize>()
         .ok()
-        .filter(|&size| (1..=SMALL as usize).contains(&size))
+        .filter(|&size| shares_upload(size as u64))
 }
 
 fn can_share(request: &Request<SdkBody>, replacement: bool) -> bool {
@@ -174,17 +179,20 @@ pub(in crate::s3::client) fn short_object<B>(
 }
 
 // Never let HTTP/2 silently strip a signed header.
+const ALONE: [&str; 6] = [
+    "connection",
+    "transfer-encoding",
+    "keep-alive",
+    "proxy-connection",
+    "upgrade",
+    "te",
+];
 pub(in crate::s3::client) fn shareable(headers: &http::HeaderMap) -> bool {
-    ![
-        "connection",
-        "transfer-encoding",
-        "keep-alive",
-        "proxy-connection",
-        "upgrade",
-        "te",
-    ]
-    .iter()
-    .any(|name| headers.contains_key(*name))
+    !ALONE.iter().any(|name| headers.contains_key(*name))
+}
+/// Whether a request with the header `name` can share a connection with others.
+pub(in crate::s3) fn shares_header(name: &str) -> bool {
+    !ALONE.iter().any(|alone| alone.eq_ignore_ascii_case(name))
 }
 
 #[derive(Debug)]
@@ -727,7 +735,11 @@ impl Turn {
         } else if let (Some(opened), Some(pools)) = (opened, &self.opening) {
             let (ready, setup) = opened?;
             let socket = match ready {
-                Ready::Shared(socket) => socket,
+                Ready::Shared(socket) => {
+                    let ahead = &pools.connect.ahead;
+                    ahead.http2(request.uri(), Socket::streams(&socket));
+                    socket
+                }
                 Ready::Single(stream) => {
                     pools.connect.ahead.http1(request.uri());
                     {
@@ -965,12 +977,21 @@ async fn put(
     // when it has read the entire request from the body. The driver
     // counts only bytes that made it past flow control.
     if response.status().is_success() && sent.bytes.load(Relaxed) < size {
-        return Err(super::AcceptedEarly::error());
+        return Err(super::AcceptedEarly::error(response.headers()));
     }
     Ok(response)
 }
 
 impl Socket {
+    /// Tells how many requests the peer allows at once now, as long as this is open.
+    fn streams(this: &Arc<Self>) -> impl Fn() -> usize + Send + use<> {
+        let socket = Arc::downgrade(this);
+        move || {
+            let open = socket.upgrade();
+            let open = open.filter(|socket| !socket.retired.load(Relaxed));
+            open.map_or(0, |socket| socket.sender.current_max_send_streams())
+        }
+    }
     pub(super) async fn start(stream: Stream) -> Result<Arc<Self>, ConnectorError> {
         let tcp = super::Socket::of(&stream.connected());
         let (sender, mut driver) = h2::client::Builder::new()

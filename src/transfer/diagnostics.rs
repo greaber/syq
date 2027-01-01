@@ -136,6 +136,12 @@ pub(super) fn print_remote_diagnostics(spec: &RemoteSpec, args: &Args) {
     if spec.file_path.is_some() {
         crate::output::diagnostic!("  transport: explicit data path");
     } else {
+        // Who asked for it may not read this account's files.
+        if !args.route.for_restricted_requester {
+            for found in spec.descriptions_of_memory().iter().flatten() {
+                crate::output::diagnostic!("  from earlier copies: {found}");
+            }
+        }
         print_direct_transport(spec, args);
     }
     if args.hashing.transfer_integrity {

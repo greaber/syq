@@ -1154,6 +1154,24 @@ fn a_panicking_worker_fails_the_copy() {
         ),
         "{stderr}"
     );
+    // It asks for a report, once, with a link that names none of the files.
+    let links: Vec<&str> = stderr
+        .split_whitespace()
+        .filter(|word| word.starts_with("https://"))
+        .collect();
+    let [link] = links[..] else {
+        panic!("{stderr}");
+    };
+    let start = "https://report.syq.christmas/#event=crash&at=src/transfer/worker.rs:";
+    assert!(link.starts_with(start), "{link}");
+    let run =
+        "&run=cp+--srcs-in+_+--into+_+--performance-tuning+workers=4+--no-progress+--results+_&";
+    assert!(link.contains(run), "{link}");
+    assert!(
+        link.contains("&said=injected+worker+panic&stack="),
+        "{link}"
+    );
+    assert!(!link.contains("dst") && link.len() <= 600, "{link}");
     let records: Vec<serde_json::Value> = String::from_utf8(read(&t.path("run.ndjson")))
         .unwrap()
         .lines()

@@ -559,6 +559,56 @@ impl Memory {
         });
     }
 
+    /// For `-vv`: what still counts, and the file that says so. Of UDP only if data could go
+    /// over it, this `way`.
+    fn describe(&self, way: Option<Way>) -> Option<String> {
+        let path = self.place.as_ref()?.path();
+        let mut found = Vec::new();
+        let mut add = |at: Option<Moment>, counts_for, what: &str| {
+            if let Some(at) = at.filter(|at| at.is_within(counts_for)) {
+                let ago = Moment::now().0.saturating_sub(at.0);
+                found.push(format!("{what} {} ago", crate::progress::ago(ago)));
+            }
+        };
+        let facts = &self.facts;
+        add(facts.port_answered, ANSWERED, "its data port answered");
+        let what = "its data port did not answer in time";
+        add(facts.port_silent, DAY, what);
+        let what = "a copy ended before its data port answered,";
+        add(facts.port_late, DAY, what);
+        let silent = facts.silent.values().filter(|at| at.is_within(SILENT));
+        let count = silent.clone().count();
+        let latest = if count == 1 { "" } else { ", the latest" };
+        let what = format!("{count} of its addresses did not answer{latest}");
+        add(silent.max_by_key(|at| at.0).copied(), SILENT, &what);
+        if let Some(way) = way {
+            let is_thin = facts.afar.is_some_and(|it| it.thin);
+            let line = if is_thin {
+                " on a line that holds little data"
+            } else {
+                ""
+            };
+            let what = format!("a round trip took 8 ms or more, and UDP got through{line},");
+            add(facts.afar.map(|it| it.at), DAY, &what);
+
+            let udp = self.going(way);
+            let (facts, one_way) = (&udp.memory.facts, udp.facts());
+            let route = facts.udp_route.as_ref();
+            add(route.map(|it| it.at), GETS_THROUGH_FOR, "UDP got through");
+            add(facts.udp_silent, DAY, "UDP did not get through");
+            let what = "UDP was slower than another way";
+            add(one_way.udp_was_slower, DAY, what);
+            let what = "UDP was faster than another way";
+            add(one_way.udp_was_faster, DAY, what);
+            if let Some(speed) = one_way.udp_speed {
+                let rate = crate::progress::human(speed.bytes_per_second);
+                let what = format!("data could begin to go at {rate}/s over UDP");
+                add(Some(speed.at), FAST_FOR, &what);
+            }
+        }
+        (!found.is_empty()).then(|| format!("{} ({path:?})", found.join("; ")))
+    }
+
     /// What it tells of data that goes this `way`.
     pub(super) fn going(&self, way: Way) -> UdpMemory {
         let memory = self.tells_networks.then(|| self.clone());
@@ -571,6 +621,24 @@ impl Memory {
     /// The same for an explicit path, whose links have one direction each.
     pub(crate) fn along(self) -> UdpMemory {
         self.going(Way::ToServer)
+    }
+}
+
+/// What a copy knew of a server as it began, for `-vv`.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Known {
+    /// The way of its data if that could go over UDP.
+    pub(super) server: (Memory, Option<Way>),
+    /// From `Memory::of_name`, if the copy looked. It is for data from the server.
+    pub(super) name: Option<Memory>,
+}
+
+impl Known {
+    pub(super) fn describe(&self) -> [Option<String>; 2] {
+        let (server, way) = &self.server;
+        let name = self.name.as_ref();
+        let name = name.and_then(|it| it.describe(Some(Way::FromServer)));
+        [server.describe(*way), name]
     }
 }
 
@@ -591,6 +659,11 @@ impl Default for UdpMemory {
 }
 
 impl UdpMemory {
+    /// For `Known::server`.
+    pub(super) fn known(&self) -> (Memory, Option<Way>) {
+        (self.memory.clone(), Some(self.way))
+    }
+
     /// What is remembered of the server's addresses, for TCP too.
     pub(super) fn of_addresses(&self) -> &Memory {
         &self.memory
@@ -890,6 +963,44 @@ mod tests {
 
     const fn seconds(time: Duration) -> i64 {
         time.as_secs() as i64
+    }
+
+    #[test]
+    fn what_still_counts_is_told_with_its_age_and_file() {
+        let cache = crate::test_support::tempdir().unwrap();
+        let look_up = |of| Memory::for_test(cache.path(), of);
+        let describe = |of, way| look_up(of).describe(way).unwrap_or_default();
+        let (to, from) = (Some(Way::ToServer), Some(Way::FromServer));
+        assert_eq!(describe("box", to), "");
+        look_up("box").port_answered();
+        look_up("box").going(Way::ToServer).note_slower();
+        shift(&look_up("box"), -3 * 60 * 60);
+        look_up("box").going(Way::FromServer).note_faster();
+        let path = look_up("box").place.unwrap().path();
+        let answered = "its data port answered 3 h ago";
+        let both = format!("{answered}; UDP was slower than another way 3 h ago ({path:?})");
+        assert_eq!(describe("box", to), both);
+        // Not for a copy that does without UDP.
+        assert_eq!(describe("box", None), format!("{answered} ({path:?})"));
+        let it = describe("box", from);
+        assert!(
+            !it.contains("slower") && it.contains("; UDP was faster"),
+            "{it}"
+        );
+        shift(&look_up("box"), -seconds(DAY));
+        let answered = format!("its data port answered 27 h ago ({path:?})");
+        assert_eq!(describe("box", to), answered);
+
+        let addresses = ["10.0.0.5", "10.0.0.6"].map(|it| it.parse().unwrap());
+        look_up("two").note_answers(&[], &addresses);
+        let it = describe("two", to);
+        let two = "2 of its addresses did not answer, the latest ";
+        assert!(it.starts_with(two), "{it}");
+        look_up("far").note_udp_from_afar(true, Some(true));
+        let it = describe("far", from);
+        assert!(it.contains(" on a line that holds little data, "), "{it}");
+        shift(&look_up("far"), -seconds(DAY));
+        assert_eq!(describe("far", from), "");
     }
 
     #[test]

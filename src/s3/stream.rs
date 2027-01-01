@@ -1800,6 +1800,9 @@ async fn read_part(
             || response.content_range() != Some(expected.as_str())
             || response.e_tag() != head.e_tag()
         {
+            if response.e_tag() == head.e_tag() {
+                super::surprises::check_bytes(response.content_range(), part.start, part.end);
+            }
             bail!("S3 object changed or returned an unexpected range");
         }
         buffer.clear();
