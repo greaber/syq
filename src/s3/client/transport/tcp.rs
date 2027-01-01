@@ -62,6 +62,8 @@ pub(in crate::s3) fn open_to() -> BTreeMap<SocketAddr, usize> {
 pub(in crate::s3) async fn let_close(clients: impl Sized) {
     LETS_CLOSE.store(true, SeqCst);
     drop(clients);
+    // A signal can end the wait, and clients that end after that close at once.
+    LETS_CLOSE.store(false, SeqCst);
     let most_closed = async {
         loop {
             let closed = MOST_CLOSED.notified();
@@ -72,7 +74,6 @@ pub(in crate::s3) async fn let_close(clients: impl Sized) {
         }
     };
     let _ = timeout(LONGEST, most_closed).await;
-    LETS_CLOSE.store(false, SeqCst);
 }
 
 /// The end of a client, when nothing needs its connections any more.
@@ -145,6 +146,10 @@ impl Drop for Counted {
             MOST_CLOSED.notify_waiters();
         }
     }
+}
+#[cfg(test)]
+pub(in crate::s3) fn left() -> usize {
+    LEFT.load(SeqCst)
 }
 /// A client with so many open connections to each of two addresses.
 #[cfg(test)]

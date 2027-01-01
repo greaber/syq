@@ -1108,6 +1108,10 @@ mod let_close_tests {
             (Duration::from_millis(50)..WAIT).contains(&took),
             "{took:?}"
         );
+        // Nobody waits for the connections of another client that ends after that.
+        let (client, _open) = client::client_with(200);
+        drop(client);
+        assert_eq!(client::left(), 0);
     }
 
     /// It does not end syq either.

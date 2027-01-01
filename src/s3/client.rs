@@ -48,7 +48,7 @@ pub(super) use transport::{
     whole_object, Ahead, Cost, Socket, Waited,
 };
 #[cfg(test)]
-pub(super) use transport::{client_with, http_client};
+pub(super) use transport::{client_with, http_client, left};
 
 // The SDK retries throttling only by known error codes in an XML body. HEAD
 // responses have no body, and some providers send HTTP 429 with other codes,

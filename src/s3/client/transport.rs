@@ -64,7 +64,7 @@ pub(in crate::s3) use multiplex::{callback_request, shares_header, shares_upload
 pub(super) use multiplex::{shareable, short_object};
 pub(in crate::s3) use ports::{is_shortage, pile_up, used, Held, Waited};
 #[cfg(test)]
-pub(in crate::s3) use tcp::{client_with, closed_port};
+pub(in crate::s3) use tcp::{client_with, closed_port, left};
 pub(in crate::s3) use tcp::{let_close, open_to, Socket};
 
 /// Keep this distinct through the helper, where only a private error
