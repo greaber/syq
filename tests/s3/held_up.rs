@@ -126,8 +126,8 @@ pub(super) fn serve(
             }
             reply(socket, 200, &[("ETag".into(), "\"put\"".into())], b"", false);
         }
-        // The service has one object or part for 13 seconds before it answers, or takes as long
-        // to read it. Each other one takes a moment.
+        // The service has one object or part for 15 seconds before it answers, or takes almost
+        // as long to read it. Each other one takes a moment.
         "PUT" if matches!(fault, "held-up-silent" | "held-up-slow-line") => {
             if target.contains("/big?") && target.contains("partNumber=5&") {
                 let first = came.fetch_add(1, Ordering::SeqCst) == 0;
@@ -150,7 +150,7 @@ pub(super) fn serve(
             }
             let moment = Duration::from_millis(300);
             let silent = slow && fault == "held-up-silent";
-            thread::sleep(if silent { Duration::from_secs(13) } else { moment });
+            thread::sleep(if silent { Duration::from_secs(15) } else { moment });
             reply(socket, 200, &[("ETag".into(), "\"put\"".into())], b"", false);
         }
         // The first request for one part arrives whole, and is not answered. The second one is,
@@ -521,7 +521,7 @@ fn stalls(fault: &'static str, prepare: impl Fn(&Path, &mut Command)) -> (Vec<St
 #[cfg(target_os = "linux")]
 fn is_told(said: &[String], stalled_ms: u64) {
     assert!(
-        (11_000..15_000).contains(&stalled_ms),
+        (11_000..17_000).contains(&stalled_ms),
         "{stalled_ms} {said:?}"
     );
     assert_eq!(said.len(), 2, "{said:?}");
@@ -576,7 +576,7 @@ fn a_connection_that_was_given_up_does_not_hide_a_stall() {
         command.args(["--srcs-in", "tree", "--to", "s3://bucket", "--into", "tree"]);
     });
     assert!(
-        (10_000..14_000).contains(&stalled_ms),
+        (10_000..16_000).contains(&stalled_ms),
         "{stalled_ms} {said:?}"
     );
     assert_eq!(said.len(), 2, "{said:?}");
