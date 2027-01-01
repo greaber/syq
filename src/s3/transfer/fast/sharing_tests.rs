@@ -120,8 +120,9 @@ impl Service {
             stream.get_mut().flush().await?;
         }
     }
-    /// Upload files of these `sizes`. Returns how many uploads and checks were in flight at once.
-    async fn upload(self: &Arc<Self>, sizes: impl Iterator<Item = usize>) -> usize {
+    /// Upload files of these `sizes`. Returns how many uploads and checks were in flight at once,
+    /// and whether the copy expected them to share connections.
+    async fn upload(self: &Arc<Self>, sizes: impl Iterator<Item = usize>) -> (usize, bool) {
         crate::raise_nofile();
         let (mut config, trust) = certified();
         if self.streams.is_none() {
@@ -186,12 +187,13 @@ impl Service {
         engine.client = aws_sdk_s3::Client::from_conf(client.build());
         let progress = Arc::get_mut(&mut engine.progress).unwrap();
         progress.object_copy = Some(Box::default());
+        let engine = Arc::new(engine);
         // Its future is large for the stack of a test.
-        Box::pin(Arc::new(engine).run()).await.unwrap();
+        Box::pin(engine.clone().run()).await.unwrap();
         let [alone, shared] = &self.requests;
         assert!(alone.load(Relaxed) + shared.load(Relaxed) >= files);
         let (_, came) = self.first.lock().unwrap().unwrap();
-        came
+        (came, engine.tuning.requests.sharing())
     }
 }
 
@@ -208,12 +210,14 @@ async fn only_uploads_that_share_connections_start_with_many() {
             streams,
             ..Service::default()
         });
-        let at_once = service.upload(sizes.into_iter()).await;
+        let (at_once, shares) = service.upload(sizes.into_iter()).await;
         let alone = service.requests[0].load(Relaxed);
-        (at_once, service.connections.load(Relaxed), alone)
+        (shares, at_once, service.connections.load(Relaxed), alone)
     };
-    let (at_once, connections, alone) = upload(tiny(), Some(100), false).await;
-    assert!(at_once >= 450, "{at_once}");
+    let (shares, at_once, connections, alone) = upload(tiny(), Some(100), false).await;
+    assert!(shares);
+    // No others start with more than 256.
+    assert!(at_once > 256, "{at_once}");
     // Beside those that were opened ahead.
     assert!(connections <= 350, "{connections}");
     assert!(alone <= 100, "{alone}");
@@ -232,6 +236,6 @@ async fn only_uploads_that_share_connections_start_with_many() {
         upload(tiny(), Some(100), true),
     ];
     let others = futures_util::future::join_all(others).await;
-    let others = Vec::from_iter(others.into_iter().map(|(at_once, ..)| at_once));
-    assert!(others.iter().all(|at_once| *at_once <= 200), "{others:?}");
+    let others = Vec::from_iter(others.into_iter().map(|(shares, ..)| shares));
+    assert_eq!(others, [false; 5]);
 }

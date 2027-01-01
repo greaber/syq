@@ -506,6 +506,13 @@ impl Budget {
         }
         Some(wait)
     }
+    /// Whether the last batch was one of tiny files that share connections.
+    #[cfg(test)]
+    pub fn sharing(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        let opening = state.control.as_ref().and_then(|c| c.opening.as_ref());
+        opening.is_some_and(|opening| opening.shares)
+    }
     /// A request is sent now that `checks` a file, or else uploads one.
     pub(super) fn sends(&self, checks: bool) -> Option<Sent> {
         let mut state = self.state.lock().unwrap();
