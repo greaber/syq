@@ -386,7 +386,8 @@ async fn a_replaced_connection_is_used_and_does_not_count() {
         answers.add_permits(2);
     };
     let ((one, other), ()) = tokio::join!(both, answer);
-    (one.unwrap(), other.unwrap());
+    one.unwrap();
+    other.unwrap();
     assert_eq!(accepted.load(Relaxed), 3);
     let seen = together.seen.lock().unwrap();
     assert!(seen.there[0].is_some() && seen.ready[0].is_none());
