@@ -370,6 +370,13 @@ that goes to another network starts afresh there. Through a jump host, all your
 networks look the same. Where your address changes often, each new one starts
 afresh, except IPv6 addresses of the same `/64` network.
 
+If a copy takes another route than you expect, run it with `-vv`. Lines that begin
+with `from earlier copies` say what syq remembered of the server as the copy
+began, how long ago that was, and in which file it is. Add `--dry-run` to see that
+without copying anything. To forget only what one file says, delete it on the
+machine that coordinates the copy, which is usually the source in a copy between
+two servers.
+
 The files hold no names or addresses, only digits that syq computes from them. `syq tuning-cache clear` deletes them along
 with the history, and an empty `SYQ_TUNING_CACHE` turns both off. What the
 machines on an explicit path remember of their links stays on those machines.

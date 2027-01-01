@@ -2592,6 +2592,7 @@ mod coordinator_argv_roundtrip {
                     direct_source,
                     direct_destination,
                     requester_stdin,
+                    for_restricted_requester,
                 },
             receiver:
                 state::ReceiverState {
@@ -2958,7 +2959,7 @@ mod coordinator_argv_roundtrip {
             !*implicit_storage_prefix,
             "delegated commands use explicit placement"
         );
-        assert!(requester_stdin.is_none());
+        assert!(requester_stdin.is_none() && !for_restricted_requester);
         assert_eq!(
             storage_signing.as_deref(),
             topology.storage.then_some(TEST_STORAGE_SIGNING),

@@ -270,6 +270,14 @@ def main():
             finish(process, output)
         assert_copied("tcp")
 
+        print("case: the source keeps to itself what it remembers of the destination", flush=True)
+        remote("source", "ls ~/.cache/syq/tuning.memory/syq-*")
+        with running(command("quiet-notes", ("--tcp-ports", f"{port}-{port}", "-vv"))) as (process, output):
+            decide()
+            text = finish(process, output)
+        assert "  transport: " in text and "from earlier copies" not in text, text
+        assert "tuning.memory" not in text, text
+
         print("case: an SSH-only copy between servers uses the destination's entry key", flush=True)
         with running(command("ssh", ("--no-tcp",))) as (process, output):
             decide()

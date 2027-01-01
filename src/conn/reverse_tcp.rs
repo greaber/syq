@@ -157,6 +157,7 @@ impl RemoteSpec {
         let udp = (self.try_reverse_udp(round_trip) && congestion_control.is_none())
             .then(|| ReverseUdp::listen(&grant, self, ports, &mut memory).ok())
             .flatten();
+        self.diagnostics.lock().unwrap().known.server = memory.known();
         let udp_probe = udp.as_ref().map(|(_, port)| (*port, round_trip));
         let slow_udp = memory.was_slower();
         let may_get_through = udp.is_some() && memory.may_get_through();

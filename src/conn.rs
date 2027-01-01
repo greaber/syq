@@ -3442,12 +3442,6 @@ impl Distance {
         self.0.note_near(round_trip < LONG_ROUND_TRIP / 2);
     }
 
-    /// Whether data that the login can't bring at once comes sooner over UDP. Not in a loop
-    /// of downloads, where the login soon brings more at once.
-    pub(crate) fn is_sooner_over_udp(&self) -> bool {
-        self.0.is_sooner_over_udp() && !self.0.was_just_used()
-    }
-
     /// Remember that for the next copy, as this one ends. `thin` is as in
     /// `RemoteSpec::is_line_thin`.
     pub(crate) fn note_udp(
@@ -3547,6 +3541,7 @@ pub struct RemoteDiagnostics {
     pub peer: Option<PeerInfo>,
     pub tcp_probe: Option<TcpProbe>,
     pub tcp_setup_error: Option<String>,
+    known: memory::Known,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3719,6 +3714,19 @@ impl RemoteSpec {
         Distance(Memory::of_name(&self.host, self.port, &self.rsh))
     }
 
+    /// Whether data of a download that the login can't bring at once comes sooner over UDP. Not
+    /// in a loop of downloads, where the login soon brings more at once. `-vv` tells by which
+    /// note the copy went.
+    pub(crate) fn is_download_sooner_over_udp(&self) -> bool {
+        let memory = self.distance().0;
+        let is_sooner = memory.is_sooner_over_udp();
+        if is_sooner && memory.was_just_used() {
+            return false;
+        }
+        self.diagnostics.lock().unwrap().known.name = Some(memory);
+        is_sooner
+    }
+
     /// The copy has moved all its data there or from there.
     pub(crate) fn remember_way(&self, is_limited: bool) {
         let udp = self
@@ -3748,6 +3756,11 @@ impl RemoteSpec {
             Some(udp) if !tcp.failed => udp.got_through(),
             _ => Some(false),
         }
+    }
+
+    /// What the copy knew from earlier ones before it looked for a way for its data.
+    pub(crate) fn descriptions_of_memory(&self) -> [Option<String>; 2] {
+        self.diagnostics.lock().unwrap().known.describe()
     }
 
     /// What became of trying UDP, if it was.
@@ -5293,6 +5306,8 @@ impl RemoteSpec {
             Memory::of_server(&self.host, self.port, ports, addresses, client)
         };
         let udp = udp.map(|udp| udp.remembering(&memory));
+        let way = udp.as_ref().and_then(|udp| udp.way);
+        self.diagnostics.lock().unwrap().known.server = (memory.clone(), way);
         let may_get_through = udp.as_ref().is_some_and(|udp| udp.may_get_through());
         let over_udp = std::sync::Arc::new(AtomicBool::new(may_get_through));
         let found = over_udp.clone();

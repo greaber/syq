@@ -221,6 +221,8 @@ pub(crate) struct CopyRoute {
     /// syq that started it: this many mapping manifest bytes, then a marker,
     /// then end of input when that syq ends.
     pub(crate) requester_stdin: Option<u64>,
+    /// See `remote_to_remote::RESTRICTED_REQUESTER`.
+    pub(crate) for_restricted_requester: bool,
 }
 
 #[derive(Debug, Clone, Default)]

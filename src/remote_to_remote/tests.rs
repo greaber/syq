@@ -2115,6 +2115,7 @@ fn a_coordinating_source_runs_the_signed_command_against_the_destinations_receiv
         Some("host-c ssh-ed25519 AAAA\n")
     );
     assert_eq!(value(REQUESTER_STDIN), Some("0"));
+    assert_eq!(value(RESTRICTED_REQUESTER), Some("1"));
     assert_eq!(
         value(crate::destination_results::relay::TOKEN_ENV),
         Some("a".repeat(32).as_str())
