@@ -161,6 +161,17 @@ fn initial_range_workers(
     limit.min((capacity.min(usize::MAX as u64) as usize).max(1))
 }
 
+/// A fresh UDP upload can finish before the tuner compares worker counts.
+/// Aim for two minimum ranges per sender. Round up so that a file just
+/// below a multiple doesn't leave each sender an extra round of writes.
+/// With fewer than four senders long links lost throughput. Above eight
+/// the senders share a smaller write window and ordinary stealing did as
+/// well. In either case leave the normal start and range ordering alone.
+fn udp_upload_workers(initial: usize, bytes: u64, min_split: u64) -> Option<usize> {
+    let shares = bytes.div_ceil(min_split.saturating_mul(2));
+    ((4..=8).contains(&shares) && shares < initial as u64).then_some(shares as usize)
+}
+
 /// How many workers a copy starts with, from what is known when they start.
 #[derive(Clone, Copy, Debug)]
 struct StartRule {
@@ -3499,11 +3510,7 @@ fn run_transfer(
     // Every link of an explicit path already paces its own sends. The
     // endpoint sessions still share the copy's hard bandwidth limit.
     let session_nice = nice.filter(|_| args.route.file_paths.is_empty());
-    // A private upload control may become a destination worker. Its reader
-    // is created before planning, so allow the full comparison queue in case
-    // Prepare discovers a partial. Planning still bounds its own lookups and
-    // metadata batches. Never enlarge a scan reader (source or --delete).
-    let may_lend_control = autotune
+    let automatic_upload_ranges = autotune
         && opts.dst_remote
         && !opts.src_remote
         && !opts.delete
@@ -3514,8 +3521,12 @@ fn run_transfer(
         && !opts.block_explicit
         && opts.reuses_blocks()
         && args.transfer.tuning_options.is_none()
-        && !is_paced
-        && dst_ep.private_ssh_login().is_some();
+        && !is_paced;
+    // A private upload control may become a destination worker. Its reader
+    // is created before planning, so allow the full comparison queue in case
+    // Prepare discovers a partial. Planning still bounds its own lookups and
+    // metadata batches. Never enlarge a scan reader (source or --delete).
+    let may_lend_control = automatic_upload_ranges && dst_ep.private_ssh_login().is_some();
     if may_lend_control {
         if let Endpoint::Remote(spec) = &mut dst_ep {
             spec.read_ahead = crate::transfer_tuning::COMPARE_REQUESTS;
@@ -7501,6 +7512,25 @@ fn run_transfer(
                     } else {
                         most
                     };
+                    if automatic_upload_ranges
+                        && fresh_destination
+                        && file_jobs == 1
+                        && !multiplex_small_files
+                        && !learned_start.get()
+                        && !opts.restricted_receiver
+                        && !opts.restricted_source
+                        && real_remote_spec(&dst_ep)
+                            .is_some_and(|spec| spec.data_transport() == DataTransport::Udp)
+                    {
+                        if let Some(workers) =
+                            udp_upload_workers(initial, file_bytes, sched.min_split)
+                        {
+                            initial = workers;
+                            // Queue equal shares before the first worker can
+                            // advance. Leave the gate free to add workers.
+                            sched.reserve_initial_ranges(workers);
+                        }
+                    }
                     if autotune
                         && fresh_destination
                         && !multiplex_small_files

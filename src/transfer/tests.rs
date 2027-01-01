@@ -5837,6 +5837,31 @@ fn dry_run_location_labels_include_explicit_ssh_port() {
 }
 
 #[test]
+fn udp_upload_start_reserves_only_useful_even_shares() {
+    const MIB: u64 = 1 << 20;
+    let start = |bytes| udp_upload_workers(16, bytes, 32 * MIB);
+    for (bytes, workers) in [
+        (0, None),
+        (191 * MIB, None),
+        (192 * MIB, None),
+        (192 * MIB + 1, Some(4)),
+        (255 * MIB, Some(4)),
+        (256 * MIB, Some(4)),
+        (256 * MIB + 1, Some(5)),
+        (512 * MIB, Some(8)),
+        (512 * MIB + 1, None),
+        (1024 * MIB, None),
+        (u64::MAX, None),
+    ] {
+        assert_eq!(start(bytes), workers, "{bytes} bytes");
+    }
+    // A smaller starting count keeps its ordinary ordering and limit.
+    for initial in [1, 3, 4] {
+        assert_eq!(udp_upload_workers(initial, 256 * MIB, 32 * MIB), None);
+    }
+}
+
+#[test]
 fn ssh_startup_workers_are_bounded_by_files_and_splittable_ranges() {
     const MIB: u64 = 1 << 20;
     for (bytes, expected) in [(0, 1), (32, 1), (63, 1), (64, 2), (128, 4), (512, 8)] {
