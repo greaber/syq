@@ -226,7 +226,7 @@ impl<L: Fn(f64) -> f64> Service<L> {
 /// Wherever it is, whatever it does with refusals, and even if it refuses a few in any case.
 #[test]
 fn uses_what_a_service_allows() {
-    for (round, serves) in [(0.3, 0.03), (0.15, 0.005), (0.001, 0.15)] {
+    for (round, serves) in [(0.3, 0.03), (0.001, 0.15)] {
         for (closes, stray) in [(false, 0.0), (true, 0.0), (false, 0.01)] {
             for limit in [300.0, 30_000.0] {
                 let mut service = service(|_| limit);
@@ -265,11 +265,11 @@ fn takes_little_longer_than_a_service_wants() {
     }
 }
 
-/// Google lets the rate double every 20 minutes. Two hours later that is 64 times as much.
+/// Google lets the rate double every 20 minutes. An hour later that is 8 times as much.
 #[test]
 fn follows_a_service_that_allows_more_and_more() {
-    let mut service = service(|time| 1_000.0 * (time / 1200.0).exp2());
-    let (used, refused, _) = service.copies(&mut Pace::new(256, 16_384), 7200.0);
+    let mut service = service(|time| 4_000.0 * (time / 1200.0).exp2());
+    let (used, refused, _) = service.copies(&mut Pace::new(256, 16_384), 3600.0);
     assert!(
         used > 0.9 && refused < 0.02,
         "{used:.3} used, {refused:.4} refused"

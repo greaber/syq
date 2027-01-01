@@ -358,7 +358,9 @@ mod tests {
         }
         assert_eq!(chunks(text, 100, &mut out), Ok(Some(end)));
         assert_eq!(out, b"beforehello 0123456789");
+        let endless = "0\r\n".to_owned() + &"x: y\r\n".repeat(20_000);
         for (text, most) in [
+            (endless.as_str(), 100),
             ("x\r\n", 100),
             ("\r\n", 100),
             ("-1\r\n", 100),

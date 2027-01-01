@@ -3,11 +3,12 @@
 use super::*;
 use crate::s3::seen::Learning;
 
-/// What is to know of the last request for a file: the hash of its contents, and when it was
-/// made by the service's clock and by this machine's.
+/// What is to know of the last request for a file: the hash of its contents and what the service
+/// may say of them, and when it was made by the service's clock and by this machine's.
 #[derive(Default)]
 pub(super) struct Sent {
     hash: Option<blake3::Hash>,
+    sums: lanes::Sums,
     sending: i64,
     started: Option<Instant>,
 }
@@ -15,6 +16,7 @@ pub(super) struct Sent {
 struct Uploads {
     engine: Arc<Engine>,
     template: RwLock<Arc<Template>>,
+    receipts: lanes::Receipts,
     jobs: Jobs<Source, Sent>,
 }
 
@@ -134,6 +136,12 @@ impl Work for Uploads {
                 }
             }
         }
+        let contents = |request: &Request<Self::Job>| &writing.text[request.body.clone()];
+        let contents: Vec<_> = requests.each.iter().map(contents).collect();
+        let sums = self.receipts.sums(&contents);
+        for (request, sums) in requests.each.iter_mut().zip(sums) {
+            request.job.sent.sums = sums;
+        }
         requests.bytes = writing.text;
         prepared
     }
@@ -151,6 +159,12 @@ impl Work for Uploads {
                 Ok(reply) if reply.status == 200 => {
                     responded = true;
                     let (job, head) = (&answer.job, &bytes[reply.head.clone()]);
+                    if !self.receipts.fits(head, &job.sent.sums) {
+                        // It is about another file, or this one was damaged on its way. So it goes
+                        // again, and nothing else on the same connection then.
+                        self.jobs.does_not_suit(job);
+                        continue;
+                    }
                     let result = self.stored(&mut held, &mut learning, job, head);
                     self.settle(job.what(), &result);
                     done += 1;
@@ -440,6 +454,7 @@ impl Engine {
         let work = Arc::new(Uploads {
             engine: self.clone(),
             template: RwLock::new(template.clone()),
+            receipts: lanes::Receipts::new(must_be_new),
             jobs: Jobs::new(self.options.retries, &self.outage, files),
         });
         let lanes = Lanes::start(work.clone(), &template, setup).ok()?;

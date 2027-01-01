@@ -478,8 +478,7 @@ impl Engine {
         }
     }
 
-    /// Whether copies of many small files can go by way of the lanes. What a user has fixed
-    /// or what someone else signs for goes the usual way.
+    /// Whether copies of many small files can go by way of the lanes, and are to.
     fn suits_lanes(&self) -> bool {
         let fixed = self.request_limits() != (None, None);
         let asked = match lanes_asked_for() {
@@ -487,6 +486,11 @@ impl Engine {
             Some(Asked::Many) => !fixed && self.options.automatic_concurrency,
             None => false,
         };
+        asked && self.allows_lanes()
+    }
+
+    /// What a user has fixed or what someone else signs for goes the usual way.
+    fn allows_lanes(&self) -> bool {
         // Requests of syq's own say that they are from syq.
         let names_another = || {
             let methods = ["GET", "PUT"];
@@ -498,8 +502,7 @@ impl Engine {
                 is("user-agent") || is("x-amz-user-agent")
             })
         };
-        asked
-            && !names_another()
+        !names_another()
             && self.object_limit().is_none()
             && matches!(self.options.route, Route::Upload | Route::Download)
             && self.authorization.is_none()

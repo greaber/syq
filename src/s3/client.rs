@@ -2736,6 +2736,47 @@ fn merge_metadata_encryption(
 
 #[cfg(test)]
 mod tests {
+    /// Google may give other names to what syq stores with an object. And others can store there
+    /// what they want.
+    #[test]
+    fn metadata_from_headers_is_what_syq_has_put_there() {
+        let ours: [(&str, &[u8]); 7] = [
+            ("syq-format", b"1"),
+            ("syq-kind", b"file"),
+            ("syq-mode", b"416"),
+            ("syq-uid", b"7"),
+            ("syq-gid", b"8"),
+            ("Syq-Mtime", b"1700000001"),
+            ("syq-mtime-nsec", b"5"),
+        ];
+        for start in ["x-amz-meta-", "X-Goog-Meta-"] {
+            let ours = ours.map(|(name, value)| (format!("{start}{name}"), value));
+            let others: [(String, &[u8]); 5] = [
+                ("ETag".into(), b"\"a\""),
+                ("Content-Length".into(), b"3"),
+                ("Last-Modified".into(), b"Sun, 13 Sep 2020 12:26:40 GMT"),
+                (format!("{start}author"), b"J\xf6rg"),
+                (format!("{start}syq"), b"\xff"),
+            ];
+            let headers = || ours.iter().chain(&others);
+            let headers = || headers().map(|(name, value)| (name.as_bytes(), *value));
+            let object = super::from_headers("key", 3, headers()).unwrap();
+            let metadata = object.metadata.unwrap();
+            assert_eq!(
+                (metadata.mode, metadata.uid, metadata.gid),
+                (0o640, 7, 8),
+                "{start}"
+            );
+            assert_eq!((metadata.mtime, metadata.nsec), (1_700_000_001, 5));
+            assert_eq!(
+                (object.etag.as_str(), object.mtime),
+                ("\"a\"", 1_600_000_000)
+            );
+            // The listing had another size.
+            assert!(super::from_headers("key", 4, headers()).is_err());
+        }
+    }
+
     #[test]
     fn resumed_upload_refusals_keep_the_provider_code() {
         use aws_sdk_s3::{

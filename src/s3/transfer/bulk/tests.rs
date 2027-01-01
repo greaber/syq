@@ -1,5 +1,6 @@
 use super::*;
-use crate::s3::transfer::tests::engine;
+use crate::s3::{lanes::Reply, transfer::tests::engine};
+use futures_util::FutureExt as _;
 
 type Names = Jobs<String, ()>;
 
@@ -148,4 +149,204 @@ fn only_a_copy_that_goes_file_by_file_begins_before_it_has_a_plan() {
     ] {
         assert!(!may(&[other]), "{other}");
     }
+}
+
+/// Jobs for which others prepare requests and finish answers.
+struct Fake<const READS: bool>(Names);
+impl<const READS: bool> Work for Fake<READS> {
+    type Job = Job<String, ()>;
+    const READS: bool = READS;
+    fn expects(&self, _: &Self::Job) -> usize {
+        unreachable!()
+    }
+    fn prepare(&self, _: usize, _: &mut Requests<Self::Job>) -> Prepared {
+        unreachable!()
+    }
+    fn finish(&self, _: &mut Answers<Self::Job>) {
+        unreachable!()
+    }
+    fn waiting(&self) -> usize {
+        unreachable!()
+    }
+    fn expected(&self) -> usize {
+        unreachable!()
+    }
+    fn is_over(&self) -> bool {
+        self.0.is_over()
+    }
+    fn unreachable(&self, _: io::Error) {
+        unreachable!()
+    }
+}
+impl<const READS: bool> Bulk for Fake<READS> {
+    type What = String;
+    type Sent = ();
+    fn jobs(&self) -> &Names {
+        &self.0
+    }
+    fn template(&self) -> &RwLock<Arc<Template>> {
+        unreachable!()
+    }
+    fn key(name: &String) -> &str {
+        name
+    }
+    async fn error(&self, _: &String, _: Ending) -> anyhow::Error {
+        unreachable!()
+    }
+    fn failed(&self, _: &String, _: anyhow::Error) {
+        unreachable!()
+    }
+}
+
+/// Where a job is after its request ended like this, and how often it was tried by then. The
+/// request was signed so long ago.
+fn ends<const READS: bool>(result: Result<Reply, Lost>, bytes: &[u8], age: u64) -> (&str, u32) {
+    let work = Fake::<READS>(jobs(1, 0));
+    work.0.add(names(0..1));
+    let (mut taken, _) = work.0.take(1);
+    let mut job = taken.pop().unwrap();
+    job.signed = Instant::now().checked_sub(Duration::from_secs(age));
+    work.went_wrong(Answer { job, result }, bytes);
+    let waiting = work.0.waiting.lock().unwrap();
+    let first = |ended: &Mutex<Vec<(Job<String, ()>, Ending)>>| {
+        let ended = ended.lock().unwrap();
+        ended.first().map(|(job, _)| job.tries)
+    };
+    let found = [
+        ("at once", waiting.again.first().map(|job| job.tries)),
+        ("later", waiting.later.first().map(|(_, job)| job.tries)),
+        ("failed", first(&work.0.failed)),
+        ("disputed", first(&work.0.disputed)),
+        (
+            "the usual way",
+            work.0.left.lock().unwrap().first().map(|_| 0),
+        ),
+    ];
+    let mut found = found
+        .iter()
+        .filter_map(|(what, tries)| Some((*what, (*tries)?)));
+    let only = found.next().unwrap();
+    assert_eq!(found.next(), None);
+    only
+}
+
+/// Nobody has looked at some, and then nothing was tried. And an upload may have been stored before
+/// its connection ended, while reading twice does no harm.
+#[test]
+fn a_request_goes_again_if_that_can_help() {
+    let lost = || Arc::new(io::Error::from(io::ErrorKind::ConnectionReset));
+    assert_eq!(ends::<true>(Err(Lost::Unread), b"", 0), ("at once", 0));
+    assert_eq!(ends::<false>(Err(Lost::Unread), b"", 0), ("at once", 0));
+    let behind = || Err(Lost::Behind(lost()));
+    assert_eq!(ends::<true>(behind(), b"", 0), ("at once", 0));
+    assert_eq!(ends::<false>(behind(), b"", 0), ("later", 1));
+    let unknown = || Err(Lost::Unknown(lost()));
+    assert_eq!(ends::<true>(unknown(), b"", 0), ("later", 1));
+    assert_eq!(ends::<false>(unknown(), b"", 0), ("later", 1));
+    let reply = |status: u16, code: &str| {
+        let head = format!("HTTP/1.1 {status} X\r\nContent-Length: 1\r\n\r\n");
+        let all = format!("{head}<Error><Code>{code}</Code></Error>");
+        let reply = Reply {
+            status,
+            head: 0..head.len(),
+            body: head.len()..all.len(),
+        };
+        (reply, all.into_bytes())
+    };
+    let (cut, bytes) = reply(200, "");
+    assert_eq!(ends::<true>(Err(Lost::Cut(cut)), &bytes, 0), ("later", 1));
+    for (status, code, age, expected) in [
+        (503, "SlowDown", 0, ("later", 1)),
+        (403, "AccessDenied", 0, ("failed", 0)),
+        (301, "PermanentRedirect", 0, ("the usual way", 0)),
+        // The clocks differ, or it is only that this one had to wait here for so long.
+        (403, "RequestTimeTooSkewed", 0, ("disputed", 0)),
+        (403, "RequestTimeTooSkewed", 400, ("later", 1)),
+    ] {
+        let (answer, bytes) = reply(status, code);
+        assert_eq!(
+            ends::<false>(Ok(answer), &bytes, age),
+            expected,
+            "{status} {code} after {age} s"
+        );
+    }
+}
+
+/// If one connection ends again and again, others can still get through.
+#[test]
+fn requests_that_were_lost_together_are_no_outage() {
+    for together in [false, true] {
+        let work = Fake::<false>(jobs(0, 0));
+        work.0.add(names(0..20));
+        for job in work.0.take(20).0 {
+            let error = Arc::new(io::ErrorKind::ConnectionReset.into());
+            let lost = match together {
+                true => Lost::Behind(error),
+                false => Lost::Unknown(error),
+            };
+            let result = Err(lost);
+            work.went_wrong(Answer { job, result }, b"");
+        }
+        assert_eq!(work.0.failed.lock().unwrap().len(), 20);
+        let stopped = work.0.outage.stopped().now_or_never();
+        assert_eq!(stopped.is_some(), !together);
+    }
+}
+
+#[test]
+fn nothing_waits_for_lanes_that_have_been_given_up() {
+    let jobs = jobs(1, 0);
+    jobs.add(names(0..4));
+    let (mut taken, _) = jobs.take(2);
+    jobs.give_up();
+    assert_eq!(*jobs.left.lock().unwrap(), names(2..4));
+    jobs.add(names(4..6));
+    jobs.put_back(taken.pop().unwrap(), None);
+    jobs.put_back(taken.pop().unwrap(), Some(Duration::from_secs(9)));
+    let mut left = std::mem::take(&mut *jobs.left.lock().unwrap());
+    left.sort();
+    assert_eq!(left, names(0..6));
+    jobs.complete();
+    assert!(jobs.is_over() && jobs.count.load(Relaxed) == 0);
+}
+
+/// Lanes only know how to copy files to places where nothing is.
+#[test]
+fn whoever_wants_more_than_a_plain_copy_gets_the_usual_way() {
+    let allowed = |args: &[&str], extra: &[&str]| {
+        let engine = engine(&[args, extra].concat());
+        let copies = match engine.options.route {
+            Route::Upload => engine.allows_bulk_uploads(),
+            _ => engine.allows_bulk_downloads(),
+        };
+        copies && engine.allows_lanes()
+    };
+    let up = ["cp", "--srcs-in", "a", "--to", "s3://bucket", "--into", "b"];
+    let down = [
+        "cp",
+        "--from",
+        "s3://bucket",
+        "--srcs-in",
+        "a",
+        "--into",
+        "b",
+    ];
+    for args in [&up[..], &down[..]] {
+        assert!(allowed(args, &[]));
+        assert!(allowed(
+            args,
+            &["--s3-header", "x-amz-request-payer: requester"]
+        ));
+        for extra in [
+            &["--copy-if", "src.size > 2B"][..],
+            &["--copy-if", "not dst.exists"],
+            &["--dry-run"],
+            &["--s3-header", "User-Agent: other"],
+            &["--link", "src->dst,bwlimit=1M"],
+            &["--performance-tuning", "s3-objects=3"],
+        ] {
+            assert!(!allowed(args, extra), "{args:?} {extra:?}");
+        }
+    }
+    assert!(!allowed(&down, &["--widen-dirs", "all"]));
 }
