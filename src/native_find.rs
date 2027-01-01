@@ -236,17 +236,20 @@ impl Printer {
                 self.write_path(out, record.path)?;
             }
             Format::Long | Format::TerminalLong => {
-                let size = match record.size {
-                    Some(size) if record.kind != Kind::Dir => crate::progress::human(size),
-                    _ => "-".into(),
-                };
+                write!(out, "{:<7} ", kind_name(record.kind))?;
+                match record.size {
+                    Some(size) if record.kind != Kind::Dir => {
+                        write!(out, "{:>9} ", crate::progress::HumanSize(size))?
+                    }
+                    _ => write!(out, "{:>9} ", "-")?,
+                }
                 let time = if self.s3 {
                     record.s3_last_modified
                 } else {
                     record.mtime
                 };
-                let time = utc(time, self.format == Format::TerminalLong);
-                write!(out, "{:<7} {size:>9} {time}  ", kind_name(record.kind))?;
+                write_utc(out, time, self.format == Format::TerminalLong)?;
+                out.write_all(b"  ")?;
                 self.write_name(out, record.path)?;
                 if let Some(target) = record.link_target {
                     out.write_all(b" -> ")?;
@@ -319,24 +322,35 @@ fn utf8<'a>(bytes: &'a [u8], what: &str) -> Result<&'a str> {
 }
 
 /// Label UTC on terminals, keeping the original column widths in pipes.
-fn utc(seconds: Option<i64>, terminal: bool) -> String {
-    seconds
-        .and_then(|seconds| time::OffsetDateTime::from_unix_timestamp(seconds).ok())
-        .map_or_else(
-            || format!("{:<width$}", "-", width = if terminal { 23 } else { 19 }),
-            |time| {
-                format!(
-                    "{:04}-{:02}-{:02} {:02}:{:02}:{:02}{}",
-                    time.year(),
-                    u8::from(time.month()),
-                    time.day(),
-                    time.hour(),
-                    time.minute(),
-                    time.second(),
-                    if terminal { " UTC" } else { "" }
-                )
-            },
-        )
+fn write_utc(out: &mut impl Write, seconds: Option<i64>, terminal: bool) -> std::io::Result<()> {
+    let Some(time) = seconds.and_then(|s| time::OffsetDateTime::from_unix_timestamp(s).ok()) else {
+        return write!(
+            out,
+            "{:<width$}",
+            "-",
+            width = if terminal { 23 } else { 19 }
+        );
+    };
+    let (year, month, day) = time.to_calendar_date();
+    write!(out, "{year:04}")?;
+    // Each field after the year is one separator followed by two digits.
+    let mut stamp = *b"-00-00 00:00:00";
+    let values = [
+        u8::from(month),
+        day,
+        time.hour(),
+        time.minute(),
+        time.second(),
+    ];
+    for (field, n) in stamp.chunks_exact_mut(3).zip(values) {
+        field[1] = b'0' + n / 10;
+        field[2] = b'0' + n % 10;
+    }
+    out.write_all(&stamp)?;
+    if terminal {
+        out.write_all(b" UTC")?;
+    }
+    Ok(())
 }
 
 /// How output shows a root given as `path`: without trailing slashes,

@@ -508,6 +508,32 @@ fn json_long_and_null_formats() {
 }
 
 #[test]
+fn long_dates_keep_the_year_and_pad_each_two_digit_field() {
+    for (seconds, expected) in [
+        (-62_198_755_200, "-001-01-01 00:00:00"),
+        (-62_135_596_800, "0001-01-01 00:00:00"),
+        (-1, "1969-12-31 23:59:59"),
+        (951_793_445, "2000-02-29 03:04:05"),
+        (253_402_300_799, "9999-12-31 23:59:59"),
+    ] {
+        let mut out = Vec::new();
+        write_utc(&mut out, Some(seconds), false).unwrap();
+        assert_eq!(out, expected.as_bytes());
+        out.clear();
+        write_utc(&mut out, Some(seconds), true).unwrap();
+        assert_eq!(out, format!("{expected} UTC").as_bytes());
+    }
+    for seconds in [None, Some(i64::MAX), Some(i64::MIN)] {
+        let mut out = Vec::new();
+        write_utc(&mut out, seconds, false).unwrap();
+        assert_eq!(out, b"-                  ");
+        out.clear();
+        write_utc(&mut out, seconds, true).unwrap();
+        assert_eq!(out, b"-                      ");
+    }
+}
+
+#[test]
 fn long_listings_label_real_timestamps_only_on_terminals() {
     let record = Record {
         size: Some(1),
