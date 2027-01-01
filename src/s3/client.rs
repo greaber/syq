@@ -1893,14 +1893,16 @@ pub(super) struct ListOptions<'a> {
     ///
     /// A directory's marker comes before anything in the directory. So this gets
     /// nothing from a directory bucket, which lists in any order. Once a page is out
-    /// of order, it only gets more markers.
+    /// of order, it is only told of other markers.
     pub each: Option<&'a mut Each<'a>>,
     /// The request limit that all pages but the first count against, as copies
     /// can run beside them.
     pub beside_copies: Option<&'a std::sync::Arc<super::tuning::Budget>>,
 }
-/// What takes the objects of a listing as they arrive, and says whether it has one copied.
-pub(super) type Each<'a> = dyn FnMut(&super::listing::engine::Entry) -> Result<bool> + Send + 'a;
+/// What takes the objects of a listing as they arrive. It is only told of the marker of a
+/// directory that comes too `late` to have it copied, as the listing returns that.
+pub(super) type Each<'a> =
+    dyn FnMut(&super::listing::engine::Entry, bool) -> Result<()> + Send + 'a;
 
 /// What a listing gives to `each`, and the keys that it has given.
 struct Given<'a, 'b> {
@@ -1911,11 +1913,6 @@ struct Given<'a, 'b> {
     /// Whether the listing has kept anything back since it started.
     kept: bool,
     keys: Vec<String>,
-    /// The markers of directories among them. A listing that is out of order can
-    /// show one twice before it ends for that.
-    markers: std::collections::HashSet<String>,
-    /// The directories that copies have begun in, without their slash.
-    directories: std::collections::HashSet<String>,
     /// Those from before the listing started over, sorted. It shows them again.
     before: Vec<String>,
     /// How many are directly under the prefix, and whether `keys` leaves any out.
@@ -1926,10 +1923,9 @@ struct Given<'a, 'b> {
 }
 impl Given<'_, '_> {
     /// Give `entry` to `each` if the listing `offers` it, or return it. What was
-    /// returned can include the marker of a directory. So from then on this only
-    /// gives the markers of directories that copies have begun in, which need them
-    /// at once. Another one would first make the directories around it, without
-    /// knowing theirs.
+    /// returned can include the marker of a directory. So from then on this returns
+    /// everything. But it tells `each` of other markers at once, since copies that have
+    /// begun can need them.
     fn offer(
         &mut self,
         entry: super::listing::engine::Entry,
@@ -1939,24 +1935,16 @@ impl Given<'_, '_> {
         if self.before.binary_search(&entry.key).is_ok() {
             return Ok(None);
         }
-        let marker = is_directory_marker(&entry.key, entry.size);
-        if marker && self.markers.contains(&entry.key) {
-            return Ok(None);
+        let offers = offers && !self.kept;
+        let late = self.any && !offers && is_directory_marker(&entry.key, entry.size);
+        self.kept |= !offers;
+        if let Some(each) = self.each.as_mut().filter(|_| offers || late) {
+            self.failed = true;
+            each(&entry, late)?;
+            (self.any, self.failed) = (true, false);
         }
-        let offers = (offers && !self.kept)
-            || (marker && self.directories.contains(entry.key.trim_end_matches('/')));
-        let Some(each) = self.each.as_mut().filter(|_| offers) else {
-            self.kept = true;
+        if !offers || self.each.is_none() {
             return Ok(Some(entry));
-        };
-        self.failed = true;
-        let begins = each(&entry)?;
-        (self.any, self.failed) = (true, false);
-        if begins {
-            self.went_to(&entry.key, marker);
-        }
-        if marker {
-            self.markers.insert(entry.key.clone());
         }
         // A prefix with more objects directly in it than a page shows is not
         // listed by directory, now or later. So where these are is of no use.
@@ -1968,25 +1956,6 @@ impl Given<'_, '_> {
             self.keys.push(entry.key);
         }
         Ok(None)
-    }
-    /// Note the directories that a copy of `key` makes.
-    fn went_to(&mut self, key: &str, marker: bool) {
-        // A marker can end in several slashes.
-        let path = key.trim_end_matches('/');
-        let above = |path: &str| path.rfind('/');
-        let mut end = if marker {
-            Some(path.len())
-        } else {
-            above(path)
-        };
-        // Those above one that is there are there, too.
-        while let Some(directory) = end.map(|end| &path[..end]) {
-            if self.directories.contains(directory) {
-                break;
-            }
-            self.directories.insert(directory.to_owned());
-            end = above(directory);
-        }
     }
     fn start_over(&mut self) {
         self.kept = false;
@@ -2308,8 +2277,6 @@ pub(super) async fn list_limited(
         failed: false,
         kept: false,
         keys: Vec::new(),
-        markers: Default::default(),
-        directories: Default::default(),
         before: Vec::new(),
         direct: 0,
         forgotten: false,
@@ -3016,9 +2983,9 @@ mod tests {
     fn a_listing_in_parts_that_starts_over_gives_nothing_twice() {
         use super::{super::listing::engine::Entry, Given};
         let mut got = Vec::new();
-        let mut each = |entry: &Entry| {
+        let mut each = |entry: &Entry, _| {
             got.push(entry.key.clone());
-            Ok(true)
+            Ok(())
         };
         let mut given = Given {
             each: Some(&mut each),
@@ -3026,8 +2993,6 @@ mod tests {
             failed: false,
             kept: false,
             keys: Vec::new(),
-            markers: Default::default(),
-            directories: Default::default(),
             before: Vec::new(),
             direct: 0,
             forgotten: false,
@@ -3052,16 +3017,16 @@ mod tests {
     }
 
     /// Whoever gets a file early has got every marker that was listed by then. So
-    /// nothing overtakes what a listing has kept back, unless it is the marker of a
-    /// directory that has files by then.
+    /// nothing overtakes what a listing has kept back. Once there is something, it is told
+    /// of the other markers.
     #[test]
     fn a_listing_gives_no_object_before_a_marker_that_it_has_shown() {
         use super::{super::listing::engine::Entry, Given};
         let mut got = Vec::new();
-        let mut each = |entry: &Entry| {
-            got.push(entry.key.clone());
+        let mut each = |entry: &Entry, late| {
+            got.push((entry.key.clone(), late));
             anyhow::ensure!(entry.key != "bad", "refused");
-            Ok(entry.key != "x/left out")
+            Ok(())
         };
         let mut given = Given {
             each: Some(&mut each),
@@ -3069,8 +3034,6 @@ mod tests {
             failed: false,
             kept: false,
             keys: Vec::new(),
-            markers: Default::default(),
-            directories: Default::default(),
             before: Vec::new(),
             direct: 0,
             forgotten: false,
@@ -3097,29 +3060,27 @@ mod tests {
         for (key, offers, taken) in [
             ("p/", true, true),
             ("p/a", true, true),
-            ("r/s/a", true, true),
-            ("x/left out", true, true),
             ("p/b", false, false),
             ("p/c", true, false),
             ("q/", false, false),
             ("q/a", true, false),
-            ("r/", true, true),
-            ("r/t/", true, false),
-            ("r/s//", true, true),
-            ("x/", true, false),
+            ("r/", true, false),
         ] {
             assert_eq!(offer(&mut given, key, offers).unwrap(), taken, "{key}");
         }
         // It shows the same again, and the rest.
         given.start_over();
-        for key in ["p/", "p/a", "p/b", "q/", "r/", "x/"] {
+        for key in ["p/", "p/a", "p/b", "q/"] {
             assert!(offer(&mut given, key, true).unwrap(), "{key}");
         }
         assert!(!given.failed);
         assert!(offer(&mut given, "bad", true).is_err());
         assert!(given.failed);
-        let first = ["p/", "p/a", "r/s/a", "x/left out", "r/", "r/s//"];
-        assert_eq!(got, [&first[..], &["p/b", "q/", "x/", "bad"]].concat());
+        let got: Vec<_> = got.iter().map(|(key, late)| (&**key, *late)).collect();
+        let late = [("q/", true), ("r/", true)];
+        let first = [&[("p/", false), ("p/a", false)][..], &late].concat();
+        let again = [("p/b", false), ("q/", false), ("bad", false)];
+        assert_eq!(got, [first, again.to_vec()].concat());
     }
 
     #[test]

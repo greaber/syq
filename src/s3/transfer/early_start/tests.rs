@@ -293,7 +293,7 @@ async fn connections_are_opened_while_the_source_is_listed() {
         engine.bandwidth = (limit != 0).then(|| crate::bwlimit::BandwidthLimit::new(limit));
         let seen = crate::s3::seen::Seen::open_in(records.path(), "bucket");
         assert!(engine.seen.set(seen.into()).is_ok());
-        let mut each = |_: &Entry| Ok(true);
+        let mut each = |_: &Entry, _| Ok(());
         let each = begins.then_some(&mut each as &mut client::Each<'_>);
         let listing = engine.list_source("", None, "data/", None, false, each);
         // It has begun, whatever comes of it.

@@ -3880,7 +3880,9 @@ impl Engine {
                     let confirmed = confirmed.map(EarlyStart::confirmation);
                     let contents = Contents::new(&engine, selection, &path, &selector.1);
                     let mut each = start.as_mut().map(|start| {
-                        |entry: &_| start.plan(&engine, &contents, (key, &target), entry)
+                        let (engine, contents) = (&engine, &contents);
+                        let names = (&**key, &*target);
+                        move |entry: &_, late| start.plan(engine, contents, names, (entry, late))
                     });
                     let listing = async {
                         match expected {
@@ -3987,7 +3989,9 @@ impl Engine {
                 }
             };
             let mut each = start.as_mut().map(|start| {
-                |entry: &_| start.plan(self, &listing, (&key, destination_prefix), entry)
+                let names = (&*key, destination_prefix);
+                let listing = &listing;
+                move |entry: &_, late| start.plan(self, listing, names, (entry, late))
             });
             let mut each = each.as_mut().map(|each| each as &mut client::Each<'_>);
             let listed = if directory(selection) && self.args.mapping.input.is_none() {
