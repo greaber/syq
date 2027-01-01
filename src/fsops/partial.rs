@@ -4427,6 +4427,7 @@ impl FsOps {
         source: &RegisteredPath,
         size: u64,
         algorithm: crate::hashing::HashAlgorithm,
+        scratch: &mut Option<Vec<u8>>,
         mut check: &mut dyn FnMut(&File, u64) -> Result<()>,
     ) -> Result<ContentDigest> {
         use std::os::unix::fs::MetadataExt;
@@ -4438,7 +4439,14 @@ impl FsOps {
         let (read, hash) = if size < 1 << 20 {
             // One more byte shows that the file ends where the scan said. A
             // file in /proc says that it is empty and is not.
-            let mut contents = vec![0; size as usize + 1];
+            let need = size as usize + 1;
+            let buffer = scratch.get_or_insert_with(|| vec![0; need]);
+            if buffer.len() < need {
+                // Grow geometrically for mixed sizes without exceeding a MiB.
+                buffer.reserve_exact(need.next_power_of_two() - buffer.len());
+                buffer.resize(need, 0);
+            }
+            let contents = &mut buffer[..need];
             let mut read = 0;
             check(&file, 0)?;
             while read < contents.len() {
@@ -4455,15 +4463,16 @@ impl FsOps {
                 }
             }
             check(&file, read as u64)?;
-            contents.truncate(read);
-            (read as u64, algorithm.hash(&contents))
+            (read as u64, algorithm.hash(&contents[..read]))
         } else if size >= 8 << 20 && blake3 {
+            // The parallel reader has its own larger, possibly aligned buffer.
+            *scratch = None;
             let hash = crate::hashing::parallel_file_hash(&file, size, &mut check)?;
             (size, hash)
         } else {
             let mut hasher = algorithm.hasher();
             let read =
-                crate::hashing::sequential_file_hash(&file, &mut hasher, &mut None, &mut check)?;
+                crate::hashing::sequential_file_hash(&file, &mut hasher, scratch, &mut check)?;
             (read, hasher.finalize())
         };
         let after = file.metadata()?;

@@ -221,11 +221,13 @@ pub(crate) fn read(
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(THREADS));
     let queue = Queue::default();
     let hash = || {
+        // Keep at most one MiB per hashing thread, across batches on this walk.
+        let mut scratch = None;
         while let Some((batch, files)) = queue.next() {
             let unwanted = || queue.closed.load(Relaxed) || abandoned();
             batch.record(files, unwanted, |entry, check| {
                 let path = tree.source.join(&entry.path)?;
-                ops.scanned_file_hash(&path, entry.size, algorithm, check)
+                ops.scanned_file_hash(&path, entry.size, algorithm, &mut scratch, check)
             });
         }
     };
@@ -663,7 +665,7 @@ impl Batch {
         &self,
         files: Vec<usize>,
         unwanted: impl Fn() -> bool,
-        hash: impl Fn(
+        mut hash: impl FnMut(
             &Entry,
             &mut dyn FnMut(&std::fs::File, u64) -> Result<()>,
         ) -> Result<ContentDigest>,
