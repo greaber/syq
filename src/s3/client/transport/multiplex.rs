@@ -246,6 +246,9 @@ struct Origin {
     /// Check again for ready sockets at this many active requests.
     look_again: usize,
     http1: bool,
+    /// An extra handshake failed during source checks. Keep using
+    /// the streams we have without asking again for each name.
+    check_open_failed: bool,
     sweeping: bool,
     available: Arc<Available>,
     setup: Duration,
@@ -455,9 +458,12 @@ impl Pools {
             pending: false,
         };
         // Don't open a connection or queue a replacement for a stream.
+        // Do the same for checks after an optional handshake failed.
         // Try the usual pool now. If no port is free, first_free can
         // still give it a stream as soon as one is available.
-        if replacement && !matches!(best, Choice::Ready(_)) {
+        let reuse_only = replacement
+            || state.check_open_failed && request.method() == Method::HEAD && named_lookup();
+        if reuse_only && !matches!(best, Choice::Ready(_)) {
             return Some(turn);
         }
         // A square pool gives 16 paths for 256 requests and 64 for 4096.
@@ -499,7 +505,7 @@ impl Pools {
             } else {
                 (list || state.active > INDEPENDENT) && state.opening == 0
             }
-        } else if spread && !replacement && extra_reads != Some(0) {
+        } else if spread && !reuse_only && extra_reads != Some(0) {
             // On a short filtered plan an available stream can finish
             // the copy before another connection would be ready.
             true
@@ -757,6 +763,7 @@ impl Turn {
                 // Offering HTTP/2 is optional. No HEAD has been sent yet.
                 // Use a spare stream or the usual pool. If there is no
                 // shared connection, stop probing this origin.
+                state.check_open_failed = true;
                 if let Choice::Ready(socket) = state.best(false) {
                     socket.busy.fetch_add(1, Relaxed);
                     self.socket = Some(socket);

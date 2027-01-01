@@ -1288,6 +1288,12 @@ async fn a_source_check_can_use_an_open_stream_if_another_connection_fails() {
             .await
             .unwrap();
         assert_eq!(response.headers().get("socket"), Some("0"));
+        // The rejected connection was optional. Keep the spare streams
+        // without trying a new handshake on every subsequent check.
+        let next = Request::head(&peer.url).body(SdkBody::empty()).unwrap();
+        let turn = peer.pools.choose(&next).unwrap();
+        assert!(turn.opening.is_none());
+        assert!(turn.socket.is_some());
     })
     .await;
 }
