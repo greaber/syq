@@ -1113,6 +1113,25 @@ fn held_at_metadata_check(
     (child, continuation)
 }
 
+/// The copy replaces a name at the destination that is a link of the source itself. That
+/// changes the source's change time, which does not mean that anybody has written to it.
+#[test]
+fn a_destination_may_hold_a_link_of_the_source() {
+    for more in [&[][..], &["--checksum"], &["--inplace"]] {
+        let t = Tmp::new();
+        write(&t.path("src/a"), b"linked");
+        fs::hard_link(t.path("src/a"), t.path("src/b")).unwrap();
+        write(&t.path("src/other"), b"another file");
+        fs::create_dir(t.path("dst")).unwrap();
+        fs::hard_link(t.path("src/a"), t.path("dst/other")).unwrap();
+        run_ok(&[&["-aH"][..], more, &[&t.s("src/"), &t.s("dst/")]].concat());
+        assert_same_tree(&t.path("src"), &t.path("dst"));
+        let [a, b] = ["a", "b"].map(|name| fs::metadata(t.path("dst").join(name)).unwrap());
+        assert_eq!((a.ino(), a.nlink()), (b.ino(), 2), "{more:?}");
+        assert_ne!(a.ino(), fs::metadata(t.path("src/a")).unwrap().ino());
+    }
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn a_kept_representative_rewritten_in_its_time_still_fails_its_links() {
@@ -1120,25 +1139,73 @@ fn a_kept_representative_rewritten_in_its_time_still_fails_its_links() {
     // and time, so the source's change is found only before linking, which
     // refuses the group's other names, as it did before the planner kept
     // representatives.
-    let t = Tmp::new();
-    write(&t.path("src/a"), b"first");
-    fs::hard_link(t.path("src/a"), t.path("src/b")).unwrap();
-    set_mtime(&t.path("src/a"), 1_600_000_000);
-    run_ok(&["-aH", &t.s("src/"), &t.s("dst/")]);
-    fs::remove_file(t.path("dst/b")).unwrap();
-    let (child, continuation) =
-        held_at_metadata_check(&t, copy_recording_hardlinks(&t, &[], false));
-    write(&t.path("src/a"), b"other");
-    set_mtime(&t.path("src/a"), 1_600_000_000);
-    release_confinement_barrier(&continuation);
-    let output = child.wait_with_output().unwrap();
-    assert!(!output.status.success());
-    assert!(
-        stderr_of(&output).contains("source hardlink group changed during the copy"),
-        "{}",
-        stderr_of(&output)
-    );
-    assert!(!t.path("dst/b").exists());
+    // That is so as well if it lost another name in the same moment, which explains its new
+    // change time. That alone is no change.
+    for (rewritten, unlinked) in [(true, false), (true, true), (false, true)] {
+        let t = Tmp::new();
+        write(&t.path("src/a"), b"first");
+        fs::hard_link(t.path("src/a"), t.path("src/b")).unwrap();
+        fs::hard_link(t.path("src/a"), t.path("elsewhere")).unwrap();
+        set_mtime(&t.path("src/a"), 1_600_000_000);
+        run_ok(&["-aH", &t.s("src/"), &t.s("dst/")]);
+        fs::remove_file(t.path("dst/b")).unwrap();
+        let (child, continuation) =
+            held_at_metadata_check(&t, copy_recording_hardlinks(&t, &[], false));
+        if rewritten {
+            write(&t.path("src/a"), b"other");
+            set_mtime(&t.path("src/a"), 1_600_000_000);
+        }
+        if unlinked {
+            fs::remove_file(t.path("elsewhere")).unwrap();
+        }
+        release_confinement_barrier(&continuation);
+        let output = child.wait_with_output().unwrap();
+        let said = stderr_of(&output);
+        assert_eq!(output.status.success(), !rewritten, "{said}");
+        let changed = said.contains("source hardlink group changed during the copy");
+        assert_eq!(changed, rewritten, "{said}");
+        assert_eq!(t.path("dst/b").exists(), !rewritten);
+    }
+}
+
+/// Nor does a move lose what was written to a source in this way.
+#[cfg(debug_assertions)]
+#[test]
+fn a_move_loses_no_linked_sources_that_are_rewritten_in_their_time() {
+    for unlinked in [false, true] {
+        let t = Tmp::new();
+        write(&t.path("src/tree/a"), b"first");
+        for other in ["src/tree/b", "elsewhere"] {
+            fs::hard_link(t.path("src/tree/a"), t.path(other)).unwrap();
+        }
+        set_mtime(&t.path("src/tree/a"), 1_600_000_000);
+        // So that it is not simply renamed.
+        fs::create_dir_all(t.path("dst/tree")).unwrap();
+        let (ready, resume) = (t.path("ready"), t.path("resume"));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args(["mv", "--no-progress", "--copy-metadata=hardlinks"])
+            .args([&t.s("src/tree"), "--into", &t.s("dst")])
+            .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", &ready)
+            .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", &resume)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "a file is published");
+        write(&t.path("src/tree/a"), b"other");
+        set_mtime(&t.path("src/tree/a"), 1_600_000_000);
+        if unlinked {
+            fs::remove_file(t.path("elsewhere")).unwrap();
+        }
+        release_confinement_barrier(&resume);
+        let output = child.wait_with_output().unwrap();
+        // It copies the file again, or else fails.
+        assert_eq!(output.status.success(), !unlinked, "{output:?}");
+        let stays = if unlinked { "src/tree" } else { "dst/tree" };
+        for name in ["a", "b"] {
+            assert_eq!(read(&t.path(stays).join(name)), b"other", "{output:?}");
+        }
+    }
 }
 
 #[cfg(debug_assertions)]

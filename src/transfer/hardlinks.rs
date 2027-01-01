@@ -161,6 +161,14 @@ impl Linked {
             Self::Kept(kept) => same_source(current, &kept.leaf.e),
         }
     }
+
+    /// Whether `current` can be that file with another number of links (`is_relinked`).
+    fn is_relinked(&self, current: &Entry) -> bool {
+        match self {
+            Self::Job(job) => is_relinked(current, &job.entry),
+            Self::Kept(kept) => is_relinked(current, &kept.leaf.e),
+        }
+    }
 }
 
 struct Follower {
@@ -1136,6 +1144,38 @@ impl Planner<'_> {
         Ok(same)
     }
 
+    /// What `representative`'s source is, `now`, if that is still the file that was copied.
+    ///
+    /// A file that got another link or lost one has another change time, as if somebody had
+    /// written to it. This copy itself can cause that, by replacing a link of the source at the
+    /// destination. Then the contents have to tell.
+    fn unchanged_source(
+        &mut self,
+        source: &mut dyn Conn,
+        representative: &Linked,
+        now: Option<Entry>,
+    ) -> Result<Option<Entry>> {
+        let Some(now) = now else { return Ok(None) };
+        if representative.same_source(Some(&now)) {
+            return Ok(Some(now));
+        }
+        if !representative.is_relinked(&now) {
+            return Ok(None);
+        }
+        let here = source.call(Request::FileHash {
+            path: representative.src(),
+            source: Some(representative.source()),
+        })?;
+        let there = self.dst.call(Request::FileHash {
+            path: representative.dst(),
+            source: None,
+        })?;
+        let same = matches!((here, there),
+            (Response::FileHash { size, hash }, Response::FileHash { size: copied, hash: copy })
+            if (size, hash) == (copied, copy));
+        Ok(same.then_some(now))
+    }
+
     /// The requests for `links`, each with the links it makes, after checking
     /// that each follower's source is still the representative's: `found` is
     /// what `ask_about_links` asked for.
@@ -1154,13 +1194,13 @@ impl Planner<'_> {
         };
         let mut operations = Vec::new();
         let mut pending = Vec::new();
-        let (mut last, mut unchanged) = (None, false);
+        let (mut last, mut unchanged) = (None, None);
         for &(group, follower) in links {
             if is_next_group(&mut last, group) {
-                unchanged = group.representative.same_source(next()?.as_ref());
+                unchanged = self.unchanged_source(source, &group.representative, next()?)?;
             }
             let current = next()?;
-            let same = unchanged && group.representative.same_source(current.as_ref());
+            let same = (unchanged.as_ref()).is_some_and(|it| same_source(current.as_ref(), it));
             if !self.check_hardlink_contents(source, follower)? {
                 continue;
             }
@@ -1422,6 +1462,18 @@ fn same_source(current: Option<&Entry>, expected: &impl ScannedFile) -> bool {
             && e.size == expected.size()
             && (e.mtime, e.mtime_nsec) == expected.mtime()
     })
+}
+
+/// Whether `current` is that file but for its number of links, and so its change time. It can
+/// have other contents all the same, if somebody has written to it in its time.
+fn is_relinked(current: &Entry, expected: &impl ScannedFile) -> bool {
+    let (dev, ino, ..) = expected.identity();
+    current.kind == Kind::File
+        && (current.dev, current.ino, current.size) == (dev, ino, expected.size())
+        && (current.mtime, current.mtime_nsec) == expected.mtime()
+        && (current.mode, current.uid, current.gid)
+            == (expected.mode(), expected.uid(), expected.gid())
+        && current.nlink != expected.nlink()
 }
 
 impl Worker {
