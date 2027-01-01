@@ -67,7 +67,10 @@ def check_signature(method, target, headers, credentials):
     # Unlike form encoding, spaces in the canonical query are always %20.
     pairs = parse_qsl(target.query, keep_blank_values=True, strict_parsing=True)
     encoded_pairs = sorted((quote(k, safe=''), quote(v, safe='')) for k, v in pairs)
-    query = '&'.join(f'{k}={v}' for k, v in encoded_pairs)
+    encoded = [f'{k}={v}' for k, v in encoded_pairs]
+    if target.query:
+        assert sorted(target.query.split('&')) == sorted(encoded), 'unexpected query encoding'
+    query = '&'.join(encoded)
     canonical = '\n'.join([method, target.path, query, fields, names, headers['x-amz-content-sha256']])
     message = '\n'.join(['AWS4-HMAC-SHA256', stamp, scope, digest(canonical.encode())])
     key = ('AWS4' + secret).encode()
@@ -114,8 +117,8 @@ class Service:
         self.credentials = identity()
         if case.event != 'session':
             self.credentials = (*self.credentials[:2], None)
-        self.issued = []
-        self.used = set()
+        self.issued = {}
+        self.first_get_expiry = None
         self.errors = []
         self.overlap = set()
         self.closed_at_limit = False
@@ -136,21 +139,20 @@ class Service:
         target = urlsplit(url)
         assert headers['host'] == self.host
         if case.event == 'refresh' and url == '/credentials':
-            # Issue a short-lived identity inside the SDK's refresh window,
-            # then a longer-lived one. Planning can overlap a credential refresh.
-            self.issued.append(identity())
-            access, secret, token = self.issued[-1]
-            lifetime = 3 if len(self.issued) == 1 else 3600
-            expiry = datetime.fromtimestamp(time.time() + lifetime, timezone.utc)
+            # Planning can refresh credentials too. Keep issuing short-lived
+            # identities until the first object GET, then let that one expire.
+            access, secret, token = credentials = identity()
+            lifetime = 2 if self.first_get_expiry is None else 3600
+            expires = int(time.time()) + lifetime
+            self.issued[token] = credentials, expires
+            expiry = datetime.fromtimestamp(expires, timezone.utc)
             response = json.dumps(dict(AccessKeyId=access, SecretAccessKey=secret, Token=token,
                                        Expiration=expiry.strftime('%Y-%m-%dT%H:%M:%SZ')))
             return 200, {'Content-Type': 'application/json'}, response.encode(), ''
         credentials = self.credentials
         if case.event == 'refresh':
-            index = next(i for i, (_, _, token) in enumerate(self.issued)
-                         if token == headers['x-amz-security-token'])
-            self.used.add(index)
-            credentials = self.issued[index]
+            assert headers.get('x-amz-security-token') in self.issued
+            credentials, expires = self.issued[headers['x-amz-security-token']]
         query = check_signature(method, target, headers, credentials)
         base = f'/{BUCKET}/'
         assert target.path.startswith(base)
@@ -165,7 +167,11 @@ class Service:
             assert query.pop('versionId') == VERSION
         assert not query
         if case.event == 'refresh' and method == 'GET':
-            assert index > 0, 'expected the SDK refresh window to apply to file requests'
+            if self.first_get_expiry is None:
+                self.first_get_expiry = expires
+            else:
+                assert self.first_get_expiry < time.time(), 'object GETs did not run serially'
+                assert expires > time.time(), 'object GET used expired credentials'
         if case.event == 'headers':
             assert headers['x-amz-request-payer'] == 'requester'
             assert headers.get('x-amz-server-side-encryption') == ('AES256' if method == 'PUT' else None)
@@ -175,6 +181,8 @@ class Service:
         # Compare each object's requests in order across runs. Ignore volatile
         # signing inputs, SDK telemetry and scheduling across different keys.
         fields = {k: v for k, v in headers.items() if k not in OMIT_FROM_TRACE}
+        if fields.get('connection', '').lower() == 'keep-alive':
+            del fields['connection']  # Already the HTTP/1.1 default.
         history = self.trace[method, name]
         event = case.event if method == case.method and name == 'data/000' and not history else ''
         status, reply, data, action = self.answer(method, name, headers, body, event)
@@ -249,14 +257,19 @@ class Service:
                 parsed = http.client.parse_headers(io.BytesIO(rest))
                 headers = {k.lower(): v for k, v in parsed.items()}
                 assert len(headers) == len(parsed), 'duplicate header in a fixture request'
+                assert 'transfer-encoding' not in headers
                 body = await reader.readexactly(int(headers.get('content-length', 0)))
+                before = self.first_get_expiry
                 status, fields, data, event = self.request(method, url, headers, body)
+                if before is None and self.first_get_expiry is not None:
+                    # Only one data request is allowed at a time in this case.
+                    await asyncio.sleep(self.first_get_expiry - time.time() + .05)
                 if (self.case.count > 1 and self.case.event != 'limit'
                         and method == self.case.method and 'list-type=' not in url):
                     # In the pipeline check, hold the interrupted reply long
                     # enough for another object to queue even on a busy host.
                     # A timeout leaves any partial header in the stream buffer.
-                    fault = event in ('lost', 'cut', 'cut-header')
+                    fault = event in ('lost', 'cut', 'cut-header', 'close')
                     wait = 1 if self.require_pipeline and fault else .003
                     try:
                         pending = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), wait)
@@ -374,7 +387,7 @@ async def run(binary, case, root, require_pipeline=False):
         raise service.errors[0]
     # Never echo raw stderr or requests from either client.
     events = [json.loads(line) for line in stdout.splitlines()]
-    errors = [r.get('class') for r in events if r['type'] == 'error']
+    errors = [(r.get('class'), r.get('os_kind')) for r in events if r['type'] == 'error']
     assert (child.returncode == 0) == case.success, (case, child.returncode, errors)
     result = events[-1]
     assert result['type'] == 'result' and (result['status'] == 'success') == case.success
@@ -383,7 +396,7 @@ async def run(binary, case, root, require_pipeline=False):
     expected = {name: data for name, (data, _) in service.files.items()}
     outcomes = [r for r in events if r['type'] == 'operation_result' and r['kind'] == 'file']
     # Match observable results even if both copies returned an error.
-    service.result = (result['status'], child.returncode, result['errors'],
+    service.result = (result['status'], child.returncode, result['errors'], errors,
                       {r['dst']['value']: (r['disposition'], r.get('class'), r.get('retryable'),
                                            r.get('os_kind'), r.get('bytes')) for r in outcomes})
     copied = [r['dst']['value'] for r in outcomes if r['disposition'] == 'succeeded']
@@ -404,7 +417,7 @@ async def run(binary, case, root, require_pipeline=False):
         # separate 'close' case forces retirement regardless of pool size.
         print('Connection reached 100 replies', service.closed_at_limit, flush=True)
     if case.event == 'refresh':
-        assert len(service.used) >= 2, 'expected a refreshed signing identity'
+        assert service.first_get_expiry is not None and service.first_get_expiry < time.time()
     attempts = 2 if case.event in ('create', 'require-md5', 'skew') else 1
     if case.event in ('busy', 'cut', 'cut-header', 'lost', 'bad-digest'):
         attempts += case.retries
@@ -426,7 +439,7 @@ async def main():
     pipelined = defaultdict(set)
     for case in [
         Case('PUT', 'batch', 32), Case('GET', 'batch', 32),
-        Case('GET', 'limit', 220), Case('GET', 'close', 16, retries=1),
+        Case('GET', 'limit', 220), Case('GET', 'close', 16),
         Case('GET', 'information', 16),
         Case('GET', 'session', 8), Case('GET', 'refresh', 3), Case('PUT', 'session', 8),
         Case('PUT', 'http'), Case('PUT', 'headers'), Case('PUT', 'require-md5'),
