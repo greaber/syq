@@ -6,6 +6,9 @@
 //! move in the first round trips then tells these paths apart, long before a window of
 //! answers does. Where the files themselves take long to read, more requests would not
 //! help either.
+//!
+//! Downloads of small files start with what suits a path of 10 Gbit/s, and go on with the
+//! usual number in the same way if the path is faster than that.
 use super::{Budget, Growth};
 use std::{
     collections::VecDeque,
@@ -16,16 +19,19 @@ use tokio::time::Instant;
 
 /// What has to arrive in some moment, which takes somewhat more than a gigabit per second. No
 /// path delivers faster than it is, so a short time tells.
-const ENOUGH: u64 = 800_000;
+pub(super) const ENOUGH: u64 = 800_000;
+/// The same for somewhat more than ten gigabits.
+pub(super) const PLENTY: u64 = 6_600_000;
 const MOMENT: Duration = Duration::from_millis(5);
 const LOOK: Duration = Duration::from_millis(3);
 /// If it takes this long, as when other files are removed first, there is less of a hurry.
 const SOON: Duration = Duration::from_secs(5);
 const LOOK_LATER: Duration = Duration::from_millis(10);
 
-/// Tells whether the path is fast, going by what all connections have `moved` so far.
-pub(super) fn moves_fast(moved: impl Fn() -> u64) -> impl FnMut() -> bool {
-    let needs = ENOUGH as f64 / MOMENT.as_secs_f64();
+/// Tells whether the path is fast, going by what all connections have `moved` so far, if
+/// `enough` arrives in some moment.
+pub(super) fn moves_fast(enough: u64, moved: impl Fn() -> u64) -> impl FnMut() -> bool {
+    let needs = enough as f64 / MOMENT.as_secs_f64();
     let mut seen = VecDeque::new();
     move || {
         let (now, moved) = (Instant::now(), moved());
@@ -45,23 +51,31 @@ pub(super) fn moves_fast(moved: impl Fn() -> u64) -> impl FnMut() -> bool {
 pub(super) struct Widening {
     batch: u64,
     most: usize,
+    /// How it grows unless something has told more.
+    growth: Growth,
 }
 
 impl Budget {
     /// Have `most` requests in flight, and grow slowly from there, once `fast` tells that the
-    /// path of the batch that has just started is.
+    /// path of the batch that has just started is. Look for that for a while, or as long as
+    /// the batch goes on if `patient`.
     pub(super) fn widen_if(
         self: &Arc<Self>,
         mut fast: impl FnMut() -> bool + Send + 'static,
         most: usize,
+        patient: bool,
     ) {
         let batch = {
             let state = &mut *self.state.lock().unwrap();
             let Some(control) = &mut state.control else {
                 return;
             };
-            let batch = state.generation;
-            control.widens = Some(Widening { batch, most });
+            let (batch, growth) = (state.generation, control.policy.growth);
+            control.widens = Some(Widening {
+                batch,
+                most,
+                growth,
+            });
             batch
         };
         let (budget, began) = (Arc::downgrade(self), Instant::now());
@@ -73,6 +87,9 @@ impl Budget {
                     break;
                 }
                 let soon = began.elapsed() <= SOON;
+                if !soon && !patient {
+                    break;
+                }
                 tokio::time::sleep(if soon { LOOK } else { LOOK_LATER }).await;
             }
         });
@@ -89,7 +106,7 @@ impl Budget {
         };
         let after = widening.most.min(control.max);
         // Refusals, and a step that did not pay, tell more.
-        if refuses || control.policy.growth != Growth::Double || after <= before {
+        if refuses || control.policy.growth != widening.growth || after <= before {
             return false;
         }
         if !fast {
@@ -101,6 +118,17 @@ impl Budget {
         state.changed(after, now);
         self.publish(&mut state, before, now);
         false
+    }
+    /// Go on with more requests at once, as what a batch has started for is not all of it.
+    pub(super) fn widen_now(&self) {
+        let batch = {
+            let state = self.state.lock().unwrap();
+            let widens = state.control.as_ref().and_then(|c| c.widens.as_ref());
+            widens.map(|widens| widens.batch)
+        };
+        if let Some(batch) = batch {
+            self.widens(batch, true);
+        }
     }
     /// How many requests the batch may go on with.
     #[cfg(test)]

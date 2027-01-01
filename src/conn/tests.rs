@@ -4832,6 +4832,22 @@ fn deferred_replies_are_checked_before_the_next_and_a_failure_sticks() {
 }
 
 #[test]
+fn a_failed_write_leaves_earlier_replies_to_be_taken() {
+    let configure = || Request::ConfigureHashing(Default::default());
+    let mut conn = connection_replaying(&[Response::Ok, Response::Err("second".into())]);
+    let pending = conn.send_pending(configure()).unwrap();
+    conn.send(configure()).unwrap();
+
+    // The third request runs out of room on the first write.
+    conn.w = FrameWriter::with_preamble_written(Box::new(std::io::Cursor::new([0u8; 1])), false);
+    assert!(conn.send(configure()).is_err());
+    assert!(conn.is_dead());
+    assert!(matches!(conn.take_reply(pending).unwrap(), Response::Ok));
+    assert!(matches!(conn.recv().unwrap(), Response::Err(error) if error == "second"));
+    assert!(conn.send(configure()).is_err());
+}
+
+#[test]
 fn pending_replies_are_kept_while_later_replies_are_returned() {
     let configure = || Request::ConfigureHashing(crate::hashing::HashPolicy::default());
     let stat = |count| Request::StatMany {

@@ -441,8 +441,18 @@ impl Tuning {
     /// Go on with `most` requests as soon as the first ones show that the path is fast.
     pub fn widen_if_fast(&self, most: usize) {
         let sockets = self.control.ahead.sockets.clone();
-        let moves_fast = widening::moves_fast(move || sockets.sent());
-        self.requests.widen_if(moves_fast, most);
+        let sends_fast = widening::moves_fast(widening::ENOUGH, move || sockets.sent());
+        self.requests.widen_if(sends_fast, most, true);
+    }
+    /// The same for a download whose start was for a path of 10 Gbit/s, if the path is faster.
+    pub fn widen_if_faster(&self, most: usize) {
+        let sockets = self.control.ahead.sockets.clone();
+        let receives_fast = widening::moves_fast(widening::PLENTY, move || sockets.received());
+        self.requests.widen_if(receives_fast, most, false);
+    }
+    /// Do that now, as later files are others than the start was for.
+    pub fn widen_now(&self) {
+        self.requests.widen_now();
     }
     /// Open connections for so many requests, which will be sent at once when the
     /// first ones are answered.

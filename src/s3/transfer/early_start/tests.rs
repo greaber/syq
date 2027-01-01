@@ -315,3 +315,36 @@ async fn connections_are_opened_while_the_source_is_listed() {
     }
     assert_eq!(opened(true, &["--resource-limits=bandwidth=1M"]), 0);
 }
+
+/// A few files of the plan tell whether most of them are there already, with their size.
+#[test]
+fn a_few_files_tell_whether_a_download_fetches_most() {
+    let directory = crate::test_support::tempdir().unwrap();
+    let destination = Destination {
+        root: Arc::new(Root::open(directory.path()).unwrap()),
+        prefix: String::new(),
+    };
+    let plan: Vec<_> = (0..1000)
+        .map(|i| {
+            let (job, _) = job(3);
+            let path = format!("file {i}");
+            Download { path, ..job }
+        })
+        .collect();
+    let write = |files: std::ops::Range<usize>, contents: &str| {
+        for job in &plan[files] {
+            std::fs::write(directory.path().join(&job.path), contents).unwrap();
+        }
+    };
+    let (usual, keeps) = (download(&[]), download(&["--if-exists=keep"]));
+    let fetches =
+        |plan: &[Download]| [&usual, &keeps].map(|engine| engine.fetches_most(&destination, plan));
+    assert_eq!(fetches(&plan), [true, true]);
+    write(0..300, "one");
+    assert_eq!(fetches(&plan), [true, true]);
+    write(300..600, "other");
+    assert_eq!(fetches(&plan), [true, false]);
+    write(300..600, "two");
+    assert_eq!(fetches(&plan), [false, false]);
+    assert_eq!(fetches(&plan[..1]), [false, false]);
+}
