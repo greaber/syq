@@ -221,7 +221,7 @@ mod tests {
                 format!("/{}/old", &NAMES[0]),
                 "/cafe*/*.tmp".into(),
                 // With the sign for Kelvin, which Cloudflare makes an ordinary letter.
-                "300\u{212a}".into(),
+                "/300\u{212a}".into(),
             ];
             let matcher = crate::scan::build_ignore(&rules).unwrap();
             let matcher = matcher.as_ref();
@@ -247,7 +247,7 @@ mod tests {
                 plan.scope(&ours(""));
                 assert_eq!(plan.ignores(&listed("/ignored"), false, matcher), one);
                 assert!(plan.ignores(&ours("/ignored"), false, matcher));
-                assert!(plan.ignores(&listed("/300\u{212a}"), false, matcher));
+                assert_eq!(plan.ignores(&listed("/300\u{212a}"), false, matcher), one);
             }
         }
     }
