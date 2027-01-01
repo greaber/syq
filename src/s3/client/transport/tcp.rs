@@ -181,14 +181,15 @@ async fn open(address: SocketAddr, lowest: Option<u16>) -> io::Result<TcpStream>
     Ok(stream)
 }
 
-/// An address where nobody listens. Others cannot do that either while the socket is
-/// there, as they could if it had only been free a moment ago.
+/// An address that refuses connections, as long as the connection that it is one end of is
+/// there. If the port had only been free a moment ago, others could listen on it now. And
+/// macOS does not answer for a socket that is bound, but neither connected nor listening.
 #[cfg(test)]
-pub(in crate::s3) fn closed_port() -> (TcpSocket, SocketAddr) {
-    let socket = TcpSocket::new_v4().unwrap();
-    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let address = socket.local_addr().unwrap();
-    (socket, address)
+pub(in crate::s3) fn closed_port() -> ([std::net::TcpStream; 2], SocketAddr) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let here = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (there, address) = listener.accept().unwrap();
+    ([here, there], address)
 }
 
 #[cfg(test)]
