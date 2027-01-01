@@ -93,7 +93,8 @@ syq cp data --to s3://backups --into archive \
 
 The request count includes checks for whether an object needs copying. It also
 limits how many of the sources you name, on the command line or in a mapping,
-syq looks up at once. Listing a directory takes at most 32 requests at a time.
+syq looks up at once. Listing a directory takes at most 32 requests at a time, or
+64 if syq lists several ranges of its keys and you haven't set a limit.
 Where syq lists the sources before it copies, a lower count lowers that too.
 Other metadata requests count only for individual objects in copies between
 buckets. When `syq mv` moves objects out of S3, its removal step also keeps to

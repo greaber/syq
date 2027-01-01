@@ -443,6 +443,12 @@ impl Engine {
             .map_or(&self.tuning.requests, |source| &source.tuning.requests)
     }
 
+    /// What knows how far away the source's service is.
+    pub(super) fn source_ahead(&self) -> &crate::s3::client::Ahead {
+        let source = self.source.as_ref().map(|source| &source.tuning);
+        source.unwrap_or(&self.tuning).ahead()
+    }
+
     /// Whether the source's service has shown that it does not report
     /// checksums.
     pub(super) fn source_checksum_unsupported(&self) -> &std::sync::atomic::AtomicBool {

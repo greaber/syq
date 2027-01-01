@@ -1079,3 +1079,80 @@ async fn short_listings_take_few_requests_and_long_ones_few_rounds() {
         }
     }
 }
+
+/// A listing in ranges can send more requests at a time than others, if the store says so.
+/// With one at a time, there are no ranges.
+#[tokio::test(start_paused = true)]
+async fn a_large_listing_can_be_wider_than_others() {
+    struct Wide(Service, Option<usize>);
+    impl Store for Wide {
+        fn order(&self) -> Option<Order> {
+            Some(Order::Bytes)
+        }
+        fn most_ranges(&self) -> Option<usize> {
+            self.1
+        }
+        async fn page(
+            &self,
+            prefix: &str,
+            delimiter: bool,
+            token: Option<&str>,
+            after: Option<&str>,
+        ) -> Result<Page> {
+            self.0.page(prefix, delimiter, token, after).await
+        }
+        async fn keys(
+            &self,
+            prefix: &str,
+            token: Option<&str>,
+            after: Option<&str>,
+            most: usize,
+            begun: UnboundedSender<Begun>,
+        ) -> Result<Keys> {
+            self.0.keys(prefix, token, after, most, begun).await
+        }
+    }
+    for kind in KINDS {
+        for (wide, concurrency, least, most) in [
+            (Some(64), 32, 33, 64),
+            (None, 32, 17, 32),
+            (Some(64), 1, 1, 1),
+        ] {
+            let mut service = Service::new(names(kind, 120_000), bytes);
+            (service.begins, service.uneven) = (true, true);
+            let store = Wide(service, wide);
+            let mut listed = Vec::new();
+            let all = engine::enumerate_prefix(&store, "p/", concurrency, None, |entry| {
+                listed.push(entry.key);
+                Ok(())
+            });
+            all.await.unwrap();
+            exact(&store.0, "p/", listed, kind);
+            let peak = store.0.peak.get();
+            assert!((least..=most).contains(&peak), "{kind} {wide:?}: {peak}");
+        }
+    }
+}
+
+/// New connections pay if the service takes long for a page, and less if it is far away.
+#[test]
+fn new_connections_are_weighed_by_what_was_measured() {
+    let ms = Duration::from_millis;
+    for (round, took, cold, part) in [
+        (None, 200, 500, 500),
+        // Whether or not a connection was opened for the page.
+        (Some(160), 220, 4000, 1500),
+        (Some(160), 700, 4000, 1500),
+        (Some(33), 260, 1127, 500),
+        (Some(55), 950, 500, 500),
+        (Some(1), 30, 500, 500),
+    ] {
+        let mut ranges = Ranges::new("", Order::Bytes, 64, Starts::default());
+        ranges.weigh(round.map(ms), ms(took));
+        let found = [ranges.cold, ranges.part].map(|keys| keys.round() as i64);
+        assert_eq!(found, [cold, part], "{round:?} {took}");
+        // A slower page does not change that.
+        ranges.weigh(round.map(ms), ms(took * 3));
+        assert_eq!(ranges.cold.round() as i64, cold);
+    }
+}

@@ -43,8 +43,12 @@ use std::{
     ops::Bound::{Excluded, Unbounded},
     ops::RangeInclusive,
     pin::Pin,
+    time::Duration,
 };
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+use tokio::{
+    sync::mpsc::{unbounded_channel, UnboundedReceiver},
+    time::Instant,
+};
 
 /// Keys in a full page.
 const PAGE: usize = 1000;
@@ -63,11 +67,16 @@ const WASTED: usize = 32;
 const PROBES: usize = 16;
 /// Keys that a guess should find, if the listing can send enough requests. Names are not
 /// spread evenly, so with fewer to each, fewer ranges have to go on for another page.
-const PART: f64 = 0.5 * PAGE as f64;
+/// That pays if new connections do, and otherwise not: the last page of a range is rarely
+/// full.
+const PART: RangeInclusive<f64> = 0.5..=1.5;
 /// Keys that arrive over a connection in use while a new one is opened, and brought
 /// up to speed for its first page. From a far and fast service it is several pages, and
 /// less than one from a service that takes its time for each page. That costs more.
-const COLD: f64 = 0.5 * PAGE as f64;
+const COLD: RangeInclusive<f64> = 0.5..=4.0;
+/// Round trips to open a connection, and about how many more until it has brought a page.
+const OPENS: u32 = 3;
+const SPEEDS_UP: f64 = 2.5;
 /// Keys to a directory, on average, that make a request for its neighbours
 /// worthwhile.
 const DENSE: u32 = 50;
@@ -580,6 +589,11 @@ struct Ranges {
     /// Keys that guesses should have brought lately, and those that came.
     hoped: f64,
     came: f64,
+    /// See [`PART`] and [`COLD`], in keys.
+    part: f64,
+    cold: f64,
+    /// The shortest time it took until a page began to arrive.
+    begins: Duration,
 }
 
 impl Ranges {
@@ -629,7 +643,26 @@ impl Ranges {
             places: Vec::new(),
             hoped: 0.0,
             came: 0.0,
+            part: PART.start() * PAGE as f64,
+            cold: COLD.start() * PAGE as f64,
+            begins: Duration::MAX,
         }
+    }
+
+    /// Weigh new connections by how long a round trip takes, and how long the service took
+    /// to begin a page, whether or not a connection was opened for that.
+    fn weigh(&mut self, round: Option<Duration>, mut took: Duration) {
+        let Some(round) = round else { return };
+        if took > (OPENS + 1) * round {
+            took -= OPENS * round;
+        }
+        self.begins = self.begins.min(took);
+        let opens = round.mul_f64(f64::from(OPENS) + SPEEDS_UP);
+        let pages = opens.as_secs_f64() / self.begins.as_secs_f64().max(1e-3);
+        let cold = pages.clamp(*COLD.start(), *COLD.end());
+        self.cold = cold * PAGE as f64;
+        self.part =
+            PAGE as f64 * (cold * PART.end() / COLD.end()).clamp(*PART.start(), *PART.end());
     }
 
     fn id(&mut self) -> usize {
@@ -1454,11 +1487,11 @@ impl Ranges {
         open.sort_by(|a, b| b.1.total_cmp(&a.1));
         let left: f64 = open.iter().map(|(_, left)| left).sum();
         // What is left can come as soon over the connections that are open.
-        let mut known = match left >= COLD * self.connections as f64 {
+        let mut known = match left >= self.cold * self.connections as f64 {
             true => room,
             false => room.min(self.connections.saturating_sub(self.active)),
         };
-        let part = (left / (known + open.len()) as f64).max(PART);
+        let part = (left / (known + open.len()) as f64).max(self.part);
         let (mut levels, mut feelers) = (Vec::new(), Vec::new());
         for (at, left) in open {
             if !self.soon_known(&self.ranges[at]) {
@@ -1561,6 +1594,8 @@ struct Arriving<F> {
     request: Request,
     told: UnboundedReceiver<Begun>,
     page: Pin<Box<F>>,
+    /// When, until some of it has come.
+    asked: Option<Instant>,
     /// What came of it, if objects that were told before have yet to be taken.
     done: Option<Result<Keys>>,
 }
@@ -1605,11 +1640,16 @@ pub(super) async fn enumerate(
         let keys = store.keys(prefix, token, after, most, begun).await?;
         check_keys(keys, prefix, token)
     };
-    // Every piece of a page would be far too often to look for more requests to send.
+    // Every piece of a page would be far too often to look for more requests to send. But
+    // those that are sent change what is left for others.
     let mut changed = true;
     while !ranges.done() {
-        let requests = changed.then(|| ranges.requests());
-        for request in requests.into_iter().flatten() {
+        let requests = match changed {
+            true => ranges.requests(),
+            false => Vec::new(),
+        };
+        changed = !requests.is_empty();
+        for request in requests {
             active.push(match &request.directory {
                 Some(_) => Either::Left(async move {
                     let directory = request.directory.as_deref().unwrap_or_default();
@@ -1624,6 +1664,7 @@ pub(super) async fn enumerate(
                         request,
                         told,
                         page: Box::pin(page),
+                        asked: Some(Instant::now()),
                         done: None,
                     };
                     Either::Right(Box::new(arriving).next())
@@ -1633,12 +1674,15 @@ pub(super) async fn enumerate(
         let Some(answer) = active.next().await else {
             break;
         };
-        changed = true;
+        changed |= !matches!(answer, Answer::Begun(..));
         match answer {
-            Answer::Begun(begun, arriving) => {
+            Answer::Begun(begun, mut arriving) => {
                 let turn = (arriving.request.id, arriving.request.turn);
+                if let Some(asked) = arriving.asked.take() {
+                    ranges.weigh(store.round_trip(), asked.elapsed());
+                }
                 active.push(Either::Right(arriving.next()));
-                changed = ranges.begun(turn, begun, &mut found)?;
+                changed |= ranges.begun(turn, begun, &mut found)?;
             }
             // A policy can refuse these, and nothing depends on them.
             Answer::Directories(request, page) => ranges.named(request.id, page.ok()),

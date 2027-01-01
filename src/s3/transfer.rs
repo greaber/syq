@@ -3740,6 +3740,8 @@ impl Engine {
             prefix,
             self.source_listing_concurrency().min(most).max(1),
             client::ListOptions {
+                wide: requests.is_none(),
+                ahead: Some(self.source_ahead()),
                 matcher,
                 retain_times: self.args.selection.expressions.uses_source_s3_time(),
                 slots: None,

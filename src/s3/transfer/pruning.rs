@@ -525,7 +525,9 @@ impl Engine {
                         self.options.endpoint.as_deref(),
                         &self.options.bucket,
                         &prefix,
-                        self.destination_listing_concurrency(),
+                        self.destination_listing_concurrency()
+                            .min(self.tuning.request_limit())
+                            .max(1),
                     )
                     .await?
                     .into_objects(),

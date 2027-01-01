@@ -343,11 +343,6 @@ impl<W: Write> Finder<'_, W> {
         loop {
             let state = State::new(self, prefix.clone(), display.clone());
             let paced = state.paced(&prefix, ordered);
-            let in_ranges = !self.fixed && self.ignore.is_none() && paced.order().is_some();
-            let requests = match in_ranges {
-                true => client::range_requests(),
-                false => concurrency,
-            };
             let result = match &pattern {
                 Some(pattern) => {
                     state
@@ -375,7 +370,7 @@ impl<W: Write> Finder<'_, W> {
                             let pruned = engine::enumerate_prefix(
                                 &paced,
                                 &prefix,
-                                requests,
+                                concurrency,
                                 prune.as_ref(),
                                 |entry| {
                                     state.key(entry, true);
@@ -1025,6 +1020,14 @@ impl<W: Write> Store for Paced<'_, '_, '_, W> {
         let (finder, settled) = (self.state.finder, engine::Order::is_settled);
         let order = listing::order(finder.endpoint.as_deref(), &finder.store.bucket);
         order.filter(|order| finder.unlimited && settled(*order) && self.ordered)
+    }
+
+    fn most_ranges(&self) -> Option<usize> {
+        (!self.state.finder.fixed).then(client::range_requests)
+    }
+
+    fn round_trip(&self) -> Option<std::time::Duration> {
+        self.state.finder.requests.round_trip()
     }
 
     fn may_tell_order(&self) -> bool {
