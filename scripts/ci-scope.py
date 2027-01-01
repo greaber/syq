@@ -393,7 +393,8 @@ def classify(paths, preparation_only):
                      "scripts/check-perf-budgets.py", "tests/tooling/test-perf-budgets.py",
                      "scripts/wind-tunnel.py", "scripts/wind_tunnel/*", "tests/wind-tunnel/*",
                      "tests/tooling/test-wind-tunnel*.py",
-                     "scripts/s3-order-probe.py", "tests/tooling/test-s3-order-probe.py"):
+                     "scripts/s3-order-probe.py", "tests/tooling/test-s3-order-probe.py",
+                     "scripts/s3_test_service.py", "tests/tooling/test-s3-test-service.py"):
             path_tooling_checks.append("benchmark")
         elif matches(path, "scripts/run-focused-check.py", "tests/tooling/test-run-focused-check.py"):
             path_tooling_checks.append("focused")
