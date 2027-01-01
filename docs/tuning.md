@@ -191,6 +191,13 @@ With two services, `--performance-tuning s3-requests=N` sets a count for
 each service. Use `--resource-limits s3-requests=N` for a single ceiling
 across both.
 
+If you fix `s3-requests` but not `s3-objects`, syq has as many objects in
+progress as these requests need, if each takes one. That can be up to 4,096, or
+fewer if the limit on open files is low. More at once take more memory: an
+upload keeps up to 256 MiB of its files there, and reads the others while it
+sends them, which can take about 2 MiB each. A download can need more space for
+unfinished files.
+
 Fixed counts can leave slots idle. Automatic counts can drop when memory
 or open files are scarce, when a service throttles requests (HTTP 429 or
 503), or when uploads [get stuck](object-storage.md#retries). On Linux,
@@ -211,10 +218,10 @@ all the larger files' extra bytes, even if they come together. If just
 one file needs a multipart upload, syq can count its full size against
 available memory separately, leaving that budget for the other files.
 
-When copying within one service, syq can also try more than 256 requests
-for small objects. Objects over 64 KiB can total up to 16 MiB if each
-takes a single copy request. If a later page exceeds either limit, syq
-goes back to 256. Copies from a mapping keep their usual limits.
+When copying within one service, syq by itself can also try more than 256
+requests for small objects. Objects over 64 KiB can total up to 16 MiB if each
+takes a single copy request. If a later page exceeds either limit, syq goes back
+to 256. Copies from a mapping keep their usual limits.
 
 In both cases, syq adds requests gradually and cuts back if they do
 little. For small uploads it can also use the time it took to open
