@@ -306,6 +306,8 @@ another program creates at the same name during the copy, except that:
   such as NFS, SSHFS and rclone mounts, and FAT and exFAT on macOS.
 - The others can replace one created just before syq moves its copy into
   place on rclone mounts and on FAT and exFAT on macOS.
+- All four can replace one between buckets of one service, if the service
+  [doesn't check for it](object-storage.md#filesystem-differences).
 
 `update-if-older` compares times only before it copies a file, so it can
 replace a newer one that another program creates or changes during the copy.

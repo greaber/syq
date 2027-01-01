@@ -437,13 +437,14 @@ with one HEAD request for the bucket itself.
   An upload replaces it if your file changed. What syq remembers is in
   `~/.cache/syq/s3-seen/`, which holds 112 bytes per object and the names of
   some directories, and which you can delete.
-- **Updates:** `--if-exists=keep`, `--into-new`, and `--as-new` protect
-  individual objects against concurrent creation, as far as your storage
-  service's consistency allows, but not a whole prefix. See
+- **Updates:** `--if-exists=keep`, `error` and `error-if-different`, `--as-new`,
+  and `--into-new` also keep an object that another program creates during the
+  copy, but don't protect a whole prefix. Syq asks your storage service to write
+  each object only if nothing is there. Some services ignore that for copies
+  between their own buckets, which can then replace the object. See
   [New objects on Google Cloud Storage](#new-objects-on-google-cloud-storage)
   for what is different there. Backblaze B2 has no way to create a file only if
-  nothing is there yet, so syq refuses these options there, as well as
-  `--if-exists=error` and `error-if-different`.
+  nothing is there yet, so syq refuses these options there.
   `--if-exists=update-if-older` compares stored file times, falling back to S3
   Last-Modified, which is the upload time rather than the file's age.
   `--in-place` is unsupported.
