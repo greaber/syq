@@ -28,7 +28,7 @@ from ._callback_runtime import Callbacks, _TIMEOUT_ERRORS, _run_callback
 from ._stream_endpoints import StreamSource, StreamDestination
 from ._streams import AsyncStreamReader, AsyncStreamWriter
 from ._defaults import CLIENT_DEFAULT, Timeout, resolve_timeout
-from ._report import StderrTail, find_report_url, tell_of_run, with_report_url
+from ._report import StderrTail, find_report_url, leave_alone, tell_of_run, with_report_url
 from ._mapping import (
     _Connection, _connection_options, AsyncMapping, _ContextMapping, _source_options,
 )
@@ -881,9 +881,13 @@ class AsyncClient:
                             asyncio.create_task(asyncio.to_thread(writer.drain))
                         )
                 if event is not None and on_event is not None:
-                    callback_result = on_event(event)
-                    if inspect.isawaitable(callback_result):
-                        await process.callback(callback_result)
+                    try:
+                        callback_result = on_event(event)
+                        if inspect.isawaitable(callback_result):
+                            await process.callback(callback_result)
+                    except BaseException as error:
+                        leave_alone(error)
+                        raise
             returncode = await process.finish()
             result = with_report_url(decoder.finish(returncode), process.report_url)
             assert terminal_line is not None

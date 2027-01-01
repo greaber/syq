@@ -6,7 +6,7 @@ import re
 from dataclasses import replace
 from typing import TYPE_CHECKING, Protocol, SupportsBytes, TypeVar
 
-from .errors import SyqOutputError, SyqProtocolError
+from .errors import SyqError, SyqOutputError, SyqProtocolError
 
 if TYPE_CHECKING:
     from .models import OperationSummary
@@ -14,8 +14,12 @@ if TYPE_CHECKING:
 _Summary = TypeVar("_Summary", bound="OperationSummary")
 
 # syq prints it on a line of its own. Anywhere else, it is part of something that syq
-# quotes, such as the name of a file.
-_LINK = re.compile(rb"^[ \t]*(https://report\.syq\.christmas/#event=[!-~]+)[ \t]*\r?$", re.MULTILINE)
+# quotes, such as the name of a file. Only `syq job` puts something before what it was
+# told by a server.
+_START = b"https://report.syq.christmas/#event="
+_LINK = re.compile(
+    rb"^(?:syq job: (?:\S+: )?)?[ \t]*(" + re.escape(_START) + rb"[!-~]+)[ \t]*\r?$", re.MULTILINE
+)
 # They are about 600 bytes long at most.
 _LONGEST = 4096
 
@@ -34,6 +38,8 @@ class Run(Protocol):
 def find_report_url(text: bytes) -> str | None:
     """The first link in what syq printed."""
 
+    if _START not in text:
+        return None
     found = _LINK.search(text)
     return None if found is None else found.group(1).decode("ascii")
 
@@ -57,6 +63,13 @@ def tell_of_run(error: BaseException, run: Run) -> None:
     if isinstance(error, SyqProtocolError):
         error.returncode = run.returncode
         error.stderr = bytes(run.stderr)
+
+
+def leave_alone(error: BaseException) -> None:
+    """Keep an error as it is that the program's own function has raised."""
+
+    if isinstance(error, SyqError):
+        error._tells_of_run = True
 
 
 class StderrTail:

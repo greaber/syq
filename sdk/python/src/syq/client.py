@@ -26,7 +26,7 @@ from ._mapping import (
     _Connection, _connection_options, Mapping as FileMapping, _source_options,
 )
 from ._paths import PathArgument, _map_stream_cwd
-from ._report import StderrTail, find_report_url, tell_of_run, with_report_url
+from ._report import StderrTail, find_report_url, leave_alone, tell_of_run, with_report_url
 from .managed import managed_executable
 from .bundled import bundled_executable
 from .errors import (
@@ -1668,7 +1668,11 @@ class Client:
                 else:
                     writer.add(line)
                 if event is not None and on_event is not None:
-                    on_event(event)
+                    try:
+                        on_event(event)
+                    except BaseException as error:
+                        leave_alone(error)
+                        raise
             returncode = process.finish()
             if callbacks is not None:
                 callbacks.close(abort=False)

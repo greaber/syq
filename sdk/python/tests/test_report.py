@@ -128,7 +128,8 @@ class ReportTests(unittest.TestCase):
             ("stream", syq.SyqProcessError, writer, {}),
             ("wrong stream", syq.SyqProtocolError, writer,
              {"results": '{"type": "run"}\n', "exit_code": 0}),
-            ("no stream", syq.SyqProtocolError, writer, {"results": ready, "exit_code": 0}),
+            ("no result", syq.SyqProtocolError, writer, {"results": ready, "exit_code": 0}),
+            ("no stream", syq.SyqProtocolError, writer, {"results": records(0), "exit_code": 0}),
             ("sink", syq.SyqOutputError, lambda client: client.cp("a", into="b", results=Full()),
              {"results": records(0), "exit_code": 0}),
         ]:
@@ -184,6 +185,23 @@ class ReportTests(unittest.TestCase):
                     error = self.fails(syq.SyqProtocolError, run, inner)
                     self.assertEqual(error.returncode, 1)
 
+    def test_an_error_that_a_program_raises_itself_stays_as_it_is(self) -> None:
+        executable = self.syq(results=records(0), exit_code=0)
+        for own in [syq.SyqOutputError("mine"), syq.SyqProtocolError("mine")]:
+            def look(event: object) -> None:
+                raise own
+
+            async def later(event: object) -> None:
+                raise own
+
+            copy = lambda client: client.cp("a", into="b", on_event=look)
+            runs = [*self.both(executable, copy)]
+            slow = lambda client: client.cp("a", into="b", on_event=later)
+            runs.append([*self.both(executable, slow)][1])
+            for run in runs:
+                self.assertIs(self.fails(type(own), run, None), own)
+                self.assertIsNone(getattr(own, "returncode", None))
+
     def test_a_result_has_the_link_though_the_copy_succeeded(self) -> None:
         for stderr, link in [(NOISY, LINK), ("", None)]:
             executable = self.syq(exit_code=0, stderr=stderr, results=records(0))
@@ -208,6 +226,9 @@ class ReportTests(unittest.TestCase):
                 tail.extend(chunk)
             self.assertEqual(tail.report_url, LINK, size)
             self.assertEqual(bytes(tail), text[-8192:], size)
+        # `syq job` says which server it is from, and a terminal ends lines in its own way.
+        for line in [f"syq job: {LINK}", f"syq job: me@host: {LINK}", f"  {LINK}\r"]:
+            self.assertEqual(find_report_url(f"{line}\n".encode()), LINK)
         # Nothing that follows in a very long line is at the start of one.
         tail = StderrTail(8192)
         for chunk in [b"x" * 5000, b"  " + LINK.encode() + b"\n"]:
