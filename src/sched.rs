@@ -1644,7 +1644,7 @@ impl SlowReadWindow {
 const READ_PORTION: Duration = Duration::from_millis(25);
 /// Reads are slow if they get through no more files than this in that time.
 /// Faster ones leave too little to gain from more workers.
-const SLOW_PORTION_FILES: usize = 8;
+pub(crate) const SLOW_PORTION_FILES: usize = 8;
 
 /// A worker currently sending file data to this copy's receiver.
 pub(crate) struct Upload(Arc<Sched>);

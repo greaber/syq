@@ -2604,6 +2604,10 @@ impl FsOps {
             available_bytes,
             available_inodes,
             empty,
+            #[cfg(target_os = "linux")]
+            synchronous: stats.f_flag & libc::ST_SYNCHRONOUS != 0,
+            #[cfg(target_os = "macos")]
+            synchronous: false,
             network: on_network_file_system(&directory, metadata.dev()),
             link_counts_trusted: profile.link_counts_trusted,
             // FAT has no hard links.

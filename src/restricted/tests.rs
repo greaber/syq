@@ -6057,6 +6057,7 @@ fn mapping_receiver_confines_entries_and_protects_existing_parents() {
         unreachable!()
     };
     puts[0].clone_of = Some(Box::new(proto::CloneOf {
+        method: proto::SmallCopy::TryClone,
         source: postcard::from_bytes(&postcard::to_stdvec(&(1u64, &b"secret"[..])).unwrap())
             .unwrap(),
         scanned: proto::FileFingerprint {
