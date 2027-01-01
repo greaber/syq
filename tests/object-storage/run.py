@@ -2,8 +2,8 @@
 """Run independent S3 integration check groups in parallel.
 
 Every script against the shared S3 server owns a fresh random key prefix (or,
-for remove.py, its own versioned bucket), and fast.py runs its own local HTTP
-server. Grouping keeps the slowest scripts overlapping from the start without
+for remove.py, its own versioned bucket). The fast and small-objects checks
+run their own HTTP servers. Grouping keeps slow scripts overlapping without
 oversubscribing the local S3 container on small CI hosts.
 """
 import math

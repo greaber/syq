@@ -30,6 +30,12 @@ from urllib.parse import parse_qsl, quote, unquote, urlsplit
 REGION = 'central-1'
 BUCKET = 'fixture'
 VERSION = 'v+1/2= ?'
+# Check the authority, signing identity and signature directly. These values
+# and SDK telemetry can differ from one run to the next.
+OMIT_FROM_TRACE = {
+    'host', 'authorization', 'user-agent', 'x-amz-user-agent', 'x-amz-date',
+    'x-amz-security-token', 'amz-sdk-invocation-id', 'amz-sdk-request',
+}
 
 
 def identity():
@@ -58,14 +64,18 @@ def check_signature(method, target, headers, credentials):
                 or method == 'PUT' and name in ('content-length', 'content-type')):
             assert name in signed, name
     fields = ''.join(f"{n}:{' '.join(headers[n].split())}\n" for n in signed)
-    # The fixture has no duplicate query parameters. Paths are already S3 encoded.
-    query = '&'.join(sorted(target.query.split('&')))
+    # Unlike form encoding, spaces in the canonical query are always %20.
+    pairs = parse_qsl(target.query, keep_blank_values=True, strict_parsing=True)
+    encoded_pairs = sorted((quote(k, safe=''), quote(v, safe='')) for k, v in pairs)
+    query = '&'.join(f'{k}={v}' for k, v in encoded_pairs)
     canonical = '\n'.join([method, target.path, query, fields, names, headers['x-amz-content-sha256']])
     message = '\n'.join(['AWS4-HMAC-SHA256', stamp, scope, digest(canonical.encode())])
     key = ('AWS4' + secret).encode()
     for part in scope.split('/'):
         key = hmac.digest(key, part.encode(), 'sha256')
     assert hmac.compare_digest(signature, hmac.new(key, message.encode(), 'sha256').hexdigest())
+    assert len(dict(pairs)) == len(pairs), 'duplicate query parameter'
+    return dict(pairs)
 
 
 @dataclass(frozen=True)
@@ -95,8 +105,9 @@ def encoded(data):
 
 
 class Service:
-    def __init__(self, case):
+    def __init__(self, case, require_pipeline=False):
         self.case = case
+        self.require_pipeline = require_pipeline
         self.files = dict(files(case.count))
         self.stored = {}
         self.trace = defaultdict(list)
@@ -140,12 +151,11 @@ class Service:
                          if token == headers['x-amz-security-token'])
             self.used.add(index)
             credentials = self.issued[index]
-        check_signature(method, target, headers, credentials)
+        query = check_signature(method, target, headers, credentials)
         base = f'/{BUCKET}/'
         assert target.path.startswith(base)
         name = unquote(target.path[len(base):])
         assert target.path == base + quote(name), target.path
-        query = dict(parse_qsl(target.query, keep_blank_values=True))
         if 'list-type' in query:
             assert method == 'GET' and not name and query['list-type'] == '2'
             return 200, {}, self.listing(query.get('prefix', '')), ''
@@ -155,7 +165,7 @@ class Service:
             assert query.pop('versionId') == VERSION
         assert not query
         if case.event == 'refresh' and method == 'GET':
-            assert index > 0, 'file signed with the original identity after refresh'
+            assert index > 0, 'expected the SDK refresh window to apply to file requests'
         if case.event == 'headers':
             assert headers['x-amz-request-payer'] == 'requester'
             assert headers.get('x-amz-server-side-encryption') == ('AES256' if method == 'PUT' else None)
@@ -164,10 +174,7 @@ class Service:
             assert headers.get('x-amz-checksum-mode') == ('ENABLED' if case.event != 'unchecked' else None)
         # Compare each object's requests in order across runs. Ignore volatile
         # signing inputs, SDK telemetry and scheduling across different keys.
-        fields = {k: v for k, v in headers.items()
-                  if k.startswith('x-amz-meta-') or k in (
-                      'content-length', 'content-type', 'content-md5', 'range',
-                      'if-none-match', 'if-match', 'x-amz-checksum-mode')}
+        fields = {k: v for k, v in headers.items() if k not in OMIT_FROM_TRACE}
         history = self.trace[method, name]
         event = case.event if method == case.method and name == 'data/000' and not history else ''
         status, reply, data, action = self.answer(method, name, headers, body, event)
@@ -200,7 +207,8 @@ class Service:
             self.stored[name] = body
             return 200, reply, b'', event
         assert method in ('GET', 'HEAD') and not body
-        reply.update({'Last-Modified': formatdate(mtime, usegmt=True),
+        # Storage time differs from the original file's modification time.
+        reply.update({'Last-Modified': 'Thu, 02 Jan 2020 03:04:05 GMT',
                       'x-amz-meta-syq-format': '1', 'x-amz-meta-syq-kind': 'file',
                       'x-amz-meta-syq-mode': '420', 'x-amz-meta-syq-uid': '0',
                       'x-amz-meta-syq-gid': '0', 'x-amz-meta-syq-mtime': str(mtime),
@@ -238,18 +246,27 @@ class Service:
                 line, rest = head.split(b'\r\n', 1)
                 method, url, version = line.decode('ascii').split()
                 assert version == 'HTTP/1.1'
-                headers = {k.lower(): v for k, v in http.client.parse_headers(io.BytesIO(rest)).items()}
+                parsed = http.client.parse_headers(io.BytesIO(rest))
+                headers = {k.lower(): v for k, v in parsed.items()}
+                assert len(headers) == len(parsed), 'duplicate header in a fixture request'
                 body = await reader.readexactly(int(headers.get('content-length', 0)))
                 status, fields, data, event = self.request(method, url, headers, body)
                 if (self.case.count > 1 and self.case.event != 'limit'
                         and method == self.case.method and 'list-type=' not in url):
-                    # Wait briefly for a second request header before answering
-                    # the first. A timeout leaves the stream's buffer intact.
+                    # In the pipeline check, hold the interrupted reply long
+                    # enough for another object to queue even on a busy host.
+                    # A timeout leaves any partial header in the stream buffer.
+                    fault = event in ('lost', 'cut', 'cut-header')
+                    wait = 1 if self.require_pipeline and fault else .003
                     try:
-                        pending = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), .003)
-                        if pending.startswith(method.encode() + b' ') and b'list-type=' not in pending:
+                        pending = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), wait)
+                        next_method, next_url, _ = pending.split(b'\r\n', 1)[0].decode('ascii').split()
+                        other = unquote(urlsplit(next_url).path)
+                        if (next_method == method and other != unquote(urlsplit(url).path)
+                                and other.removeprefix(f'/{BUCKET}/') in self.files):
                             self.overlap.add(event or 'ordinary')
-                    except TimeoutError:
+                    except (TimeoutError, asyncio.IncompleteReadError):
+                        # A client can finish sending before it finishes reading.
                         pass
                 if event in ('create', 'lost'):
                     return  # The object was stored, but the client never got its reply.
@@ -287,12 +304,13 @@ class Service:
             pass
         except Exception as error:
             self.errors.append(error)
+            self.interrupt.set()
         finally:
             writer.close()
 
 
-async def run(binary, case, root):
-    service = Service(case)
+async def run(binary, case, root, require_pipeline=False):
+    service = Service(case, require_pipeline)
     server = await asyncio.start_server(service.serve, '127.0.0.1', 0)
     service.host = f'127.0.0.1:{server.sockets[0].getsockname()[1]}'
     endpoint = 'http://' + service.host
@@ -342,7 +360,11 @@ async def run(binary, case, root):
         try:
             if case.event == 'interrupt':
                 await asyncio.wait_for(service.interrupt.wait(), 10)
-                child.send_signal(signal.SIGINT)
+                if service.errors:
+                    raise service.errors[0]
+                # Background jobs can inherit SIG_IGN, which syq preserves.
+                ignored = signal.getsignal(signal.SIGINT) is signal.SIG_IGN
+                child.send_signal(signal.SIGTERM if ignored else signal.SIGINT)
             stdout, _ = await asyncio.wait_for(child.communicate(), 30)
         finally:
             if child.returncode is None:
@@ -350,14 +372,20 @@ async def run(binary, case, root):
                 await child.wait()
     if service.errors:
         raise service.errors[0]
-    assert (child.returncode == 0) == case.success, (case, child.returncode)
+    # Never echo raw stderr or requests from either client.
     events = [json.loads(line) for line in stdout.splitlines()]
+    errors = [r.get('class') for r in events if r['type'] == 'error']
+    assert (child.returncode == 0) == case.success, (case, child.returncode, errors)
     result = events[-1]
     assert result['type'] == 'result' and (result['status'] == 'success') == case.success
     assert result['exit_code'] == child.returncode
     assert result['files_transferred'] == (case.count if case.success else 0)
     expected = {name: data for name, (data, _) in service.files.items()}
     outcomes = [r for r in events if r['type'] == 'operation_result' and r['kind'] == 'file']
+    # Match observable results even if both copies returned an error.
+    service.result = (result['status'], child.returncode, result['errors'],
+                      {r['dst']['value']: (r['disposition'], r.get('class'), r.get('retryable'),
+                                           r.get('os_kind'), r.get('bytes')) for r in outcomes})
     copied = [r['dst']['value'] for r in outcomes if r['disposition'] == 'succeeded']
     assert sorted(copied) == (sorted(expected) if case.success else []), copied
     if case.event in ('create', 'denied'):
@@ -414,13 +442,16 @@ async def main():
     ]:
         print(case, flush=True)
         reference = None
-        for binary in binaries:
+        for i, binary in enumerate(binaries):
             with tempfile.TemporaryDirectory() as work:
-                service = await asyncio.wait_for(run(binary.resolve(strict=True), case, Path(work)), 45)
+                require = args.require_pipeline and i == len(binaries) - 1
+                copy = run(binary.resolve(strict=True), case, Path(work), require)
+                service = await asyncio.wait_for(copy, 45)
             if reference is not None:
-                for key in service.trace.keys() | reference.keys():
-                    assert service.trace.get(key) == reference.get(key), (case, key, 'exchange differs')
-            reference = service.trace
+                assert service.result == reference.result, (case, 'copy result differs')
+                for key in service.trace.keys() | reference.trace.keys():
+                    assert service.trace.get(key) == reference.trace.get(key), (case, key, 'exchange differs')
+            reference = service
         if service.overlap:
             pipelined[case.method].update(service.overlap)
     print('Observed pipelining', dict(pipelined))
