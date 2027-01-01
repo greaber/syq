@@ -4476,6 +4476,7 @@ fn a_listing_brings_only_the_contents_that_were_asked_for() {
         let asked = asked.map(|bytes| {
             let wanted = crate::proto::ContentsAhead {
                 bytes,
+                after_pause: 0,
                 since: None,
                 largest: u64::MAX,
                 only_sources: false,
@@ -4609,6 +4610,7 @@ fn contents_of_several_sources_come_with_the_last_listing() {
         let store = ListedContents::default();
         let wanted = crate::proto::ContentsAhead {
             bytes: 10,
+            after_pause: 0,
             since: None,
             largest: u64::MAX,
             only_sources: false,

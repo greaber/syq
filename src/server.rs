@@ -1194,6 +1194,20 @@ struct ContentsAlong {
     linked: std::collections::HashSet<(u64, u64)>,
 }
 
+/// Whether TCP sends as much at once after a pause as before. It usually begins anew, but
+/// BBR does not, and Linux can be told not to. The SSH server uses what is set for all.
+fn sends_on_after_pauses() -> bool {
+    let setting = |name: &str| std::fs::read_to_string(format!("/proc/sys/net/ipv4/{name}"));
+    let is = |name, says: fn(&str) -> bool| setting(name).is_ok_and(|it| says(it.trim()));
+    #[cfg(debug_assertions)]
+    if let Some(answer) = std::env::var_os("SYQ_TEST_SENDS_ON_AFTER_PAUSES") {
+        return answer == "1";
+    }
+    cfg!(target_os = "linux")
+        && (is("tcp_congestion_control", |it| it.starts_with("bbr"))
+            || is("tcp_slow_start_after_idle", |it| it == "0"))
+}
+
 impl ContentsAlong {
     fn new(wanted: crate::proto::ContentsAhead) -> Self {
         Self {
@@ -1241,6 +1255,19 @@ impl ContentsAlong {
             Some((*source, entry.path.clone(), block?))
         });
         read.collect()
+    }
+
+    /// How much they may take on the way, with all that they come with.
+    fn most(
+        wanted: &crate::proto::ContentsAhead,
+        files: &[(u32, crate::proto::PathBytes, crate::proto::SmallBlock)],
+    ) -> usize {
+        let bytes = files.iter().map(|(.., it)| it.bytes_with_attributes());
+        let after_pause = u64::from(wanted.after_pause);
+        match bytes.sum::<u64>() <= after_pause || sends_on_after_pauses() {
+            true => usize::MAX,
+            false => after_pause as usize,
+        }
     }
 }
 
@@ -2441,9 +2468,19 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                             _ if !all => {}
                             Some(scans) if !scans.roots.is_empty() => scans.contents = Some(along),
                             _ => {
+                                let wanted = along.wanted.clone();
                                 let files = along.read(&mut ops);
                                 if !files.is_empty() {
-                                    w.write_owned(Response::ScanContents(files))?;
+                                    #[cfg(debug_assertions)]
+                                    let count = files.len();
+                                    let most = ContentsAlong::most(&wanted, &files);
+                                    let files = Response::ScanContents(files);
+                                    let _sent = w.write_owned_within(files, most)?;
+                                    #[cfg(debug_assertions)]
+                                    crate::fsops::record_test_event(
+                                        "SYQ_TEST_LISTED_CONTENTS",
+                                        format_args!("sent {}", if _sent { count } else { 0 }),
+                                    )?;
                                 }
                             }
                         }
@@ -3254,6 +3291,15 @@ impl<W: Write> ObservedWriter<W> {
             .actor
             .span(crate::transfer_observations::Stage::ResponseSend);
         self.inner.write_owned(response)
+    }
+
+    /// See `FrameWriter::write_owned_within`.
+    fn write_owned_within(&mut self, response: Response, most: usize) -> io::Result<bool> {
+        self.prepare_write(&response)?;
+        let _send = self
+            .actor
+            .span(crate::transfer_observations::Stage::ResponseSend);
+        self.inner.write_owned_within(response, most)
     }
 
     fn write_reply(&mut self, response: Response) -> io::Result<()> {

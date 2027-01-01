@@ -2892,11 +2892,6 @@ impl FsOps {
                 left.is_some()
             })
             .collect();
-        #[cfg(debug_assertions)]
-        record_test_event(
-            "SYQ_TEST_LISTED_CONTENTS",
-            format_args!("sent {}", files.iter().flat_map(|(_, it)| it).count()),
-        )?;
         Ok(files)
     }
 

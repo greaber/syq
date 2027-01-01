@@ -3393,23 +3393,25 @@ impl PendingTcpSetup {
     }
 
     /// The copy has gone over SSH without waiting for an answer. Remember what is
-    /// known by now for the next one.
-    pub(crate) fn remember(self) {
+    /// known by now for the next one. Returns whether UDP gets through, if that is known.
+    pub(crate) fn remember(self) -> Option<bool> {
         if !self.is_settled() {
+            let is_late = std::time::Instant::now() > self.answers_by;
             // That is all that a short copy can find out.
-            if std::time::Instant::now() > self.answers_by && !self.memory.may_port_answer() {
+            if is_late && !self.memory.may_port_answer() {
                 self.memory.port_was_late();
             }
-            return;
+            return is_late.then_some(false);
         }
         let Ok(Ok(routes)) = self.probe.join() else {
-            return;
+            return Some(false);
         };
+        let mut gets_through = Some(false);
         if let Some(udp) = &routes.udp {
             if udp.is_untested() {
-                return;
+                return None;
             }
-            udp.remember_answer();
+            gets_through = udp.remember_answer();
         }
         if routes.udp.is_some()
             || routes
@@ -3421,6 +3423,7 @@ impl PendingTcpSetup {
         } else if routes.unanswered_after.is_some() && !self.memory.is_port_blocked() {
             self.memory.port_did_not_answer();
         }
+        gets_through
     }
 }
 
@@ -3436,6 +3439,29 @@ impl Distance {
 
     pub(crate) fn note(&self, round_trip: std::time::Duration) {
         self.0.note_near(round_trip < LONG_ROUND_TRIP / 2);
+    }
+
+    /// Whether data that the login can't bring at once comes sooner over UDP. Not in a loop
+    /// of downloads, where the login soon brings more at once.
+    pub(crate) fn is_sooner_over_udp(&self) -> bool {
+        self.0.is_sooner_over_udp() && !self.0.was_just_used()
+    }
+
+    /// Remember that for the next copy, as this one ends. `thin` is as in
+    /// `RemoteSpec::is_line_thin`.
+    pub(crate) fn note_udp(
+        &self,
+        round_trip: std::time::Duration,
+        gets_through: bool,
+        thin: Option<bool>,
+    ) {
+        let it_can = gets_through && round_trip >= LONG_ROUND_TRIP;
+        self.0.note_udp_from_afar(it_can, thin);
+    }
+
+    /// A download from there ends.
+    pub(crate) fn note_download(&self) {
+        self.0.note_use();
     }
 }
 
@@ -3703,6 +3729,20 @@ impl RemoteSpec {
         if let Some(udp) = udp {
             udp.remember_way(is_limited);
         }
+    }
+
+    /// Whether no more data from the server is on the way at once than a login brings in its
+    /// first few round trips, if a download told.
+    pub(crate) fn is_line_thin(&self) -> Option<bool> {
+        let tcp = self.tcp.lock().unwrap();
+        tcp.as_ref()?.udp.as_ref()?.is_line_thin()
+    }
+
+    /// Whether data went over UDP to the end, if the copy got as far as to choose a way for it.
+    pub(crate) fn stayed_with_udp(&self) -> Option<bool> {
+        let tcp = self.tcp.lock().unwrap();
+        tcp.as_ref()
+            .map(|tcp| transport_of(Some(tcp)) == DataTransport::Udp)
     }
 
     /// What became of trying UDP, if it was.

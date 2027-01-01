@@ -638,30 +638,35 @@ impl UdpRoute {
         };
     }
 
-    /// The copy went another way. Remember what the probes have found for the next one.
-    pub(super) fn remember_answer(&self) {
+    /// The copy went another way. Remember what the probes have found for the next one, and
+    /// return whether UDP gets through from far away, if that is known.
+    pub(super) fn remember_answer(&self) -> Option<bool> {
         self.choose(Instant::now(), false);
         let memory = &self.listener.memory;
         match &*self.choice.lock().unwrap() {
             Choice::Udp(route, ..) => {
                 memory.note_route(route, matches!(self.instead, Instead::Tcp(_)));
+                return Some(true);
             }
+            Choice::Reverse(_) => return Some(true),
             Choice::Near(_) => memory.answered(),
             Choice::Open(probes) => {
                 let (since, round_trip) = self.probed;
                 let is_late = since.elapsed() > self.listener.answer_time_after(round_trip);
                 let Instead::Tcp(addresses) = &self.instead else {
-                    return;
+                    return None;
                 };
                 // One can have come that does not show yet whether data gets through.
                 let addresses = self.listener.at(addresses.iter().copied());
                 let is_silent = probes.validation_time(&addresses, Duration::ZERO).is_zero();
-                if is_late && is_silent {
-                    memory.did_not_answer();
+                if !(is_late && is_silent) {
+                    return None;
                 }
+                memory.did_not_answer();
             }
-            _ => {}
+            Choice::Slow | Choice::Tcp => {}
         }
+        Some(false)
     }
 
     /// What the probes found so far.
@@ -982,6 +987,20 @@ impl UdpRoute {
             let tcp = matches!(self.instead, Instead::Tcp(_));
             self.listener.memory.note_route(route, tcp);
         }
+    }
+
+    /// See `RemoteSpec::is_line_thin`.
+    pub(super) fn is_line_thin(&self) -> Option<bool> {
+        let Choice::Udp(route, _, Some(client)) = &*self.choice.lock().unwrap() else {
+            return None;
+        };
+        // What comes back during an upload says nothing.
+        let _ = self.listener.way.filter(|way| *way == Way::FromServer)?;
+        let speed = client.speeds().from_server?;
+        let is_enough = |speed: f64| speed * route.round_trip.as_secs_f64() >= (128 << 10) as f64;
+        // Less than it begins with, there was too little data to find out more.
+        let is_known = is_enough(speed.proven) || speed.proven >= speed.rate;
+        is_known.then(|| !is_enough(speed.proven))
     }
 
     /// Whether an earlier copy's way turned out to be closed. Data then goes `over_tcp`, or

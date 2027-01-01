@@ -159,6 +159,7 @@ impl Offer<'_> {
             files: chosen,
             wanted: ContentsAhead {
                 bytes: bytes.min(u64::from(u32::MAX)) as u32,
+                after_pause: 0,
                 since: None,
                 largest: u64::MAX,
                 only_sources: false,

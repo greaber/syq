@@ -195,6 +195,9 @@ struct Facts {
     /// When the server was near, whatever network it was reached from (`Memory::of_name`).
     #[serde(skip_serializing_if = "Option::is_none")]
     near: Option<Moment>,
+    /// The same of one that is far away, if its data comes over UDP.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    afar: Option<Afar>,
     to_server: OneWay,
     from_server: OneWay,
 }
@@ -207,6 +210,14 @@ impl Facts {
         }
         (self.port_silent, self.port_late) = (None, None);
     }
+}
+
+/// When data from a server far away came over UDP, or could have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Afar {
+    at: Moment,
+    /// Not much of it is on the way at once, so that it comes as soon over the login.
+    thin: bool,
 }
 
 /// `syq_proto::udp::Route`, and when it was the one that data took.
@@ -406,6 +417,44 @@ impl Memory {
         // Not with every copy.
         if self.was_near() != is_near {
             self.note(|facts| facts.near = is_near.then(Moment::now));
+        }
+    }
+
+    /// Whether data comes sooner over UDP than over the login, which starts slowly.
+    pub(super) fn is_sooner_over_udp(&self) -> bool {
+        let known = self.facts.afar.filter(|it| it.at.is_within(DAY));
+        known.is_some_and(|it| !it.thin)
+    }
+
+    /// The server is far away and data can come over UDP if `it_can`, and on a line that is
+    /// `thin` or not if this copy could tell.
+    pub(super) fn note_udp_from_afar(&self, it_can: bool, thin: Option<bool>) {
+        let known = self.facts.afar.filter(|it| it.at.is_within(DAY));
+        let now = it_can.then(|| Afar {
+            at: Moment::now(),
+            thin: thin.or(known.map(|it| it.thin)).unwrap_or(false),
+        });
+        // Not with every copy.
+        if known.map(|it| it.thin) != now.map(|it| it.thin) {
+            self.note(|facts| facts.afar = now);
+        }
+    }
+
+    /// Whether a download ended so lately that the login still sends as much at once as it did
+    /// then. TCP usually begins anew after a pause, which on Linux has to be longer than a
+    /// fifth of a second and a round trip.
+    pub(super) fn was_just_used(&self) -> bool {
+        let used = self.place.as_ref().map(|place| place.path().metadata());
+        let used = used.and_then(|file| file.ok()?.modified().ok()?.elapsed().ok());
+        used.is_some_and(|ago| ago < Duration::from_millis(200))
+    }
+
+    /// Remember that, if anything is remembered of this server.
+    pub(super) fn note_use(&self) {
+        if let Some(place) = &self.place {
+            // There is nothing to write.
+            let file = File::open(place.path());
+            let _ = file.and_then(|file| file.set_modified(SystemTime::now()));
         }
     }
 
@@ -819,7 +868,8 @@ mod tests {
         let speeds = speeds.into_iter().flatten().map(|speed| &mut speed.at);
         let route = facts.udp_route.iter_mut().map(|route| &mut route.at);
         let silent = facts.silent.values_mut();
-        let moments = moments.into_iter().flatten().chain(silent);
+        let afar = facts.afar.iter_mut().map(|afar| &mut afar.at);
+        let moments = moments.into_iter().flatten().chain(silent).chain(afar);
         for moment in moments.chain(speeds).chain(route) {
             moment.0 = moment.0.checked_add_signed(seconds).unwrap();
         }
@@ -975,6 +1025,46 @@ mod tests {
         look_up().note_near(true);
         look_up().note_near(false);
         assert!(!look_up().was_near() && look_up().place.unwrap().read().is_none());
+    }
+
+    #[test]
+    fn a_far_server_is_remembered_for_a_day_or_until_udp_has_no_head_start() {
+        let cache = crate::test_support::tempdir().unwrap();
+        let look_up = || Memory::for_test(cache.path(), "box");
+        look_up().note_udp_from_afar(false, None);
+        assert!(!look_up().is_sooner_over_udp());
+        assert!(look_up().place.unwrap().read().is_none());
+        look_up().note_udp_from_afar(true, None);
+        assert!(look_up().is_sooner_over_udp());
+        // A small copy can't tell what a larger one found out.
+        look_up().note_udp_from_afar(true, Some(true));
+        look_up().note_udp_from_afar(true, None);
+        assert!(!look_up().is_sooner_over_udp());
+        look_up().note_udp_from_afar(true, Some(false));
+        assert!(look_up().is_sooner_over_udp());
+        shift(&look_up(), -seconds(DAY));
+        assert!(!look_up().is_sooner_over_udp());
+        look_up().note_udp_from_afar(true, None);
+        look_up().note_udp_from_afar(false, None);
+        assert!(!look_up().is_sooner_over_udp());
+        assert!(look_up().place.unwrap().read().is_none());
+    }
+
+    #[test]
+    fn a_server_was_just_used_for_a_fifth_of_a_second() {
+        let cache = crate::test_support::tempdir().unwrap();
+        let look_up = || Memory::for_test(cache.path(), "box");
+        // Nothing is remembered of this one.
+        look_up().note_use();
+        assert!(!look_up().was_just_used());
+        look_up().note_udp_from_afar(true, None);
+        // A busy machine can pause in between.
+        assert!((0..50).any(|_| {
+            look_up().note_use();
+            look_up().was_just_used()
+        }));
+        std::thread::sleep(Duration::from_millis(210));
+        assert!(!look_up().was_just_used() && look_up().is_sooner_over_udp());
     }
 
     #[test]

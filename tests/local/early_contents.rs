@@ -657,3 +657,80 @@ fn a_file_that_did_not_come_whole_with_its_listing_is_requested() {
         assert_same(&t, &format!("src/{name}"), &format!("dst/{name}"));
     }
 }
+
+/// One round trip over UDP brings as much from a server far away as several over the login.
+/// Once it is known that UDP gets through, only smaller files come with the listing, or such
+/// that get as small by compression. Not in a loop, and not if the server's TCP sends as much
+/// after a pause as before. Then the login brings more, too.
+#[cfg(debug_assertions)]
+#[test]
+fn a_far_server_sends_more_over_udp_from_the_second_copy_on() {
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(250));
+    let copies = |(round_trip, sends_on, udp): (&str, &str, &str),
+                  several: &[(&str, &[&str], usize)]| {
+        let t = Tmp::new();
+        write(&t.path("large/file"), &prng(150_000, 1));
+        write(&t.path("small/file"), &prng(80_000, 2));
+        write(&t.path("text/file"), &b"These are words. ".repeat(9000));
+        for (n, (src, options, sent)) in several.iter().enumerate() {
+            let (from, to) = (
+                format!("127.0.0.1:{}/", t.s(src)),
+                format!("{}/", t.s(&n.to_string())),
+            );
+            let ports = [
+                "rsync",
+                "-rt",
+                "--stats",
+                "--syq-tcp-ports",
+                EPHEMERAL_TCP_PORTS,
+            ];
+            let args = [&ports[..], options, &[&from, &to]].concat();
+            let env = [
+                ("SYQ_TEST_UDP", "1"),
+                (udp, "1"),
+                ("SYQ_TEST_TCP_LOOPBACK_ONLY", "1"),
+                ("SYQ_TEST_NO_INTERFACE_ADDRESSES", "1"),
+                ("SYQ_TEST_SSH_SETUP_MS", round_trip),
+                ("SYQ_TEST_SENDS_ON_AFTER_PAUSES", sends_on),
+                // A copy that ends before that does not learn it.
+                ("SYQ_TEST_ROUTE_ANSWERS_EARLY", "1"),
+            ];
+            pause();
+            let out = pull(&t, &args, &env);
+            assert_output_ok(&out);
+            assert_same(&t, src, &n.to_string());
+            let case = format!("{round_trip} ms {sends_on} {src} {options:?} {n}: {out:?}");
+            assert_eq!(counts(&t).0, Some(*sent), "{case}");
+            // What came needs no worker.
+            let alone = "connections: none (small files sent on the control connection)";
+            let is_alone = String::from_utf8_lossy(&out.stdout).contains(alone);
+            assert_eq!(is_alone, *sent == 1, "{case}");
+        }
+    };
+    let no_udp = &["--syq-no-udp"][..];
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let several = [
+                ("large", &[][..], 1),
+                ("large", &[], 0),
+                ("small", &[], 1),
+                ("text", &[], 1),
+                ("text", &["--no-compress"], 0),
+                // That tells nothing about UDP, and has no use for what is known of it.
+                ("large", no_udp, 1),
+                ("large", &[], 0),
+            ];
+            copies(("90", "0", "SYQ_TEST_UDP"), &several);
+        });
+        let twice = [("large", &[][..], 1), ("large", &[], 1)];
+        scope.spawn(move || copies(("90", "1", "SYQ_TEST_UDP"), &twice));
+        scope.spawn(move || copies(("1", "0", "SYQ_TEST_UDP"), &twice));
+        scope.spawn(move || copies(("90", "0", "SYQ_TEST_UDP_BLOCKED"), &twice));
+        scope.spawn(|| {
+            copies(
+                ("90", "0", "SYQ_TEST_UDP"),
+                &[("large", no_udp, 1), ("large", no_udp, 1)],
+            )
+        });
+    });
+}
