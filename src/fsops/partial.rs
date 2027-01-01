@@ -4425,19 +4425,19 @@ impl FsOps {
         check: &mut impl FnMut(&File, u64) -> Result<()>,
     ) -> Result<(u64, ContentDigest)> {
         self.stop.check()?;
-        let f = if source.is_some()
+        let (f, metadata) = if source.is_some()
             || (self.destination_root.is_none() && !self.source_roots.is_empty())
         {
             if let Some((_, target)) = self.source_content_target(source)? {
-                open_registered_source(&target, self.inode_preservation.open_noatime)?
+                open_registered_source_known(&target, self.inode_preservation.open_noatime)?
             } else {
                 // Explicit rsync --insecure-links compatibility path.
-                open_existing_regular(&resolve(path), false)?
+                open_existing_regular_with_metadata(&resolve(path), false)?
             }
         } else if let Some(root) = &self.destination_root {
-            root.open_regular_read(&RelativePath::new(path)?)?
+            root.open_regular_read_known(&RelativePath::new(path)?)?
         } else {
-            open_existing_regular(&resolve(path), false)?
+            open_existing_regular_with_metadata(&resolve(path), false)?
         };
         check(&f, 0)?;
         crate::inode_metadata::prepare_read(&f, self.inode_preservation.open_noatime);
@@ -4446,8 +4446,13 @@ impl FsOps {
             self.stop.check()?;
             check(file, size)
         };
-        let size =
-            crate::hashing::sequential_file_hash(&f, &mut h, &mut self.read_buffer, &mut check)?;
+        let size = crate::hashing::sequential_file_hash(
+            &f,
+            metadata.len(),
+            &mut h,
+            &mut self.read_buffer,
+            &mut check,
+        )?;
         Ok((size, h.finalize()))
     }
 
@@ -4508,8 +4513,13 @@ impl FsOps {
             (size, hash)
         } else {
             let mut hasher = algorithm.hasher();
-            let read =
-                crate::hashing::sequential_file_hash(&file, &mut hasher, scratch, &mut check)?;
+            let read = crate::hashing::sequential_file_hash(
+                &file,
+                size,
+                &mut hasher,
+                scratch,
+                &mut check,
+            )?;
             (read, hasher.finalize())
         };
         let after = file.metadata()?;
@@ -6122,6 +6132,16 @@ fn preallocate(f: &File, size: u64, traits: FileSystemTraits, keep_size: bool) -
             .set_len(size)
             .context("set compressed destination file length");
     }
+    if traits.file_system_type == libc::TMPFS_MAGIC as u32
+        && size >= RESERVED_ON_TMPFS
+        && test_fallocate_errno().is_none()
+        && free_room(f).is_some_and(|room| has_ample_room(size, room))
+    {
+        if !keep_size {
+            f.set_len(size).context("set destination file length")?;
+        }
+        return Ok(());
+    }
     let length = libc::off_t::try_from(size).context("file is too large to preallocate")?;
     let mode = if keep_size {
         libc::FALLOC_FL_KEEP_SIZE
@@ -6138,6 +6158,21 @@ fn preallocate(f: &File, size: u64, traits: FileSystemTraits, keep_size: bool) -
         }
         Err(error) => Err(error).context("preallocate destination file"),
     }
+}
+
+/// Smaller files always get their room on tmpfs, as that takes well under a millisecond.
+#[cfg(target_os = "linux")]
+const RESERVED_ON_TMPFS: u64 = 1 << 20;
+
+/// Whether a file of this size leaves at least half of the free room on a tmpfs.
+///
+/// Reserving room there takes about a third of a second per GiB, since the kernel gets and clears
+/// the memory in one thread, and no byte can arrive before. So that is only done where room could be
+/// short. Other files of the same copy may need room, too, so the file alone may not take it all.
+/// Without a limit, the free room is 0, and the kernel decides.
+#[cfg(target_os = "linux")]
+pub(super) fn has_ample_room(size: u64, room: u64) -> bool {
+    size <= room / 2
 }
 
 #[cfg(target_os = "linux")]
@@ -6162,6 +6197,12 @@ pub(crate) fn tmpfs_room(file: &File) -> Option<u64> {
     if traits.file_system_type != libc::TMPFS_MAGIC as u32 {
         return None;
     }
+    free_room(file)
+}
+
+/// The bytes that still fit on the filesystem that holds `file`, as far as it says.
+#[cfg(target_os = "linux")]
+fn free_room(file: &File) -> Option<u64> {
     let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
     // SAFETY: the descriptor is live, and `stats` is read only once the call has filled it.
     let stats = unsafe {
