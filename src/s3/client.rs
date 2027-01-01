@@ -131,8 +131,10 @@ pub(super) const HEADER_TIMEOUT: Duration = Duration::from_secs(60);
 /// The least for the answer to a part of an upload, from when the service has all of it. Most
 /// answer within seconds, and if one does not, it may take minutes, or never answer.
 pub(super) const PART_TIMEOUT: Duration = Duration::from_secs(30);
-/// The most for that, and how long nothing at all may move for a part. One that shares a slow line
-/// with many others can wait long for its turn.
+/// The most for that. A proxy can have many parts whole, and still be sending them on.
+pub(super) const LONGEST_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+/// How long nothing at all may move for a part. One that shares a slow line with many others can
+/// wait long for its turn.
 pub(super) const STUCK_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// Maximum silence while actively awaiting response-body bytes.
 pub(super) const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);

@@ -296,7 +296,7 @@ async fn put(
     let upload = HttpRequest::try_from(upload.body(body).unwrap()).unwrap();
     let client = transport(Default::default(), Some(trust), false);
     if let Some(usual) = usual {
-        client.answers.add(Duration::from_secs(usual));
+        client.answers.add(size as u64, Duration::from_secs(usual));
     }
     let client = SharedHttpClient::new(client);
     let began = Instant::now();
@@ -345,7 +345,7 @@ async fn a_part_ends_once_nothing_moves_for_it() {
             (1000, silent, Some(1), 0, 30),
             (1000, silent, Some(1), 2, 120),
             (1000, silent, Some(20), 0, 80),
-            (1000, silent, None, 0, 300),
+            (1000, silent, None, 0, 1200),
             (4 << 20, Serves::Stuck, Some(1), 0, 300),
         ] {
             let case = format!("{tls} {size} {service:?} {usual:?} {doubled}");
@@ -372,26 +372,33 @@ async fn a_part_ends_once_nothing_moves_for_it() {
 
 #[test]
 fn a_part_has_as_long_as_is_usual_there_and_longer_each_time() {
+    const MIB: u64 = 1 << 20;
     let answers = Answers::default();
-    let limits = || {
-        let limits = [0, 1, 2, 3, 4, 40, u32::MAX].map(|doubled| answers.limit(Doubled(doubled)));
-        limits.map(|limit| limit.as_secs())
+    let add = |times, length, took| {
+        for _ in 0..times {
+            answers.add(length, Duration::from_secs(took));
+        }
     };
-    // Nobody knows yet what is usual.
-    assert_eq!(limits(), [300; 7]);
-    for _ in 0..3 {
-        answers.add(Duration::from_secs(1));
-    }
-    assert_eq!(limits(), [30, 60, 120, 240, 300, 300, 300]);
+    let limits = |length| {
+        let tries = [0, 1, 2, 3, 4, 40, u32::MAX].map(Doubled);
+        tries.map(|doubled| answers.limit(length, doubled).as_secs())
+    };
+    // Nobody knows yet what is usual. Much shorter ones do not tell.
+    assert_eq!(limits(8 * MIB), [1200; 7]);
+    add(3, 3 * MIB, 1);
+    assert_eq!(limits(8 * MIB), [1200; 7]);
+    assert_eq!(limits(6 * MIB), [30, 60, 120, 240, 300, 300, 1200]);
+    add(1, 8 * MIB, 1);
+    assert_eq!(limits(8 * MIB), [30, 60, 120, 240, 300, 300, 1200]);
     // A few slow ones are not usual.
-    for _ in 0..2 {
-        answers.add(Duration::from_secs(50));
-    }
-    assert_eq!(limits()[0], 30);
-    for _ in 0..30 {
-        answers.add(Duration::from_secs(20));
-    }
-    assert_eq!(limits(), [80, 160, 300, 300, 300, 300, 300]);
+    add(2, 8 * MIB, 50);
+    assert_eq!(limits(MIB)[0], 30);
+    add(30, 8 * MIB, 20);
+    assert_eq!(limits(8 * MIB), [80, 160, 300, 300, 300, 300, 1200]);
+    add(32, 8 * MIB, 100);
+    assert_eq!(limits(8 * MIB), [400, 400, 400, 400, 400, 400, 1200]);
+    add(32, 8 * MIB, 500);
+    assert_eq!(limits(8 * MIB), [1200; 7]);
     // The last try has as long as any.
     let doubled = |failed, last| {
         let part = part_try(Some((failed, last)), async { Doubled::current() });
@@ -401,15 +408,25 @@ fn a_part_has_as_long_as_is_usual_there_and_longer_each_time() {
     assert_eq!(doubled(0, true), Some(Doubled(u32::MAX)));
 }
 
-/// A proxy can take parts at once and send them on slowly. Then they all wait for each other, and
-/// another try would have to start over.
+/// Parts that a proxy takes at once and sends on slowly, so that they all wait for each other.
+struct Sent {
+    parts: usize,
+    length: usize,
+    /// How often each of them has failed before.
+    failed: u32,
+    /// The answers come after so many seconds, except for the last ones, which get none.
+    answered_after: u64,
+    unanswered: usize,
+    /// So many of them end after so many seconds.
+    end: (usize, u64),
+}
+/// Another try has to start over, so a part has the time that it needs as far as anybody knows.
 #[tokio::test]
 async fn parts_behind_a_slow_proxy_have_the_time_they_need() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    const PARTS: usize = 8;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/b/k{PART}", listener.local_addr().unwrap());
-    let (all, requests) = tokio::sync::mpsc::unbounded_channel();
+    let (all, mut requests) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
         loop {
             let (mut connection, _) = listener.accept().await.unwrap();
@@ -421,62 +438,113 @@ async fn parts_behind_a_slow_proxy_have_the_time_they_need() {
                     if !head.ends_with(b"\r\n\r\n") {
                         continue;
                     }
+                    let length = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                    let length = length.split("content-length: ").nth(1).unwrap();
+                    let length = length.lines().next().unwrap().parse().unwrap();
                     head.clear();
-                    connection.read_exact(&mut [0; 1000]).await.unwrap();
+                    connection.read_exact(&mut vec![0; length]).await.unwrap();
                     let (answer, when) = tokio::sync::oneshot::channel::<()>();
                     all.send(answer).unwrap();
                     if when.await.is_ok() {
                         let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
-                        connection.write_all(answer).await.unwrap();
+                        let _ = connection.write_all(answer).await;
                     }
                 }
             });
         }
     });
-    let mut requests = requests;
-    let client = http_client();
-    let send = || {
-        let upload = http::Request::put(&url).header("content-length", 1000);
-        let upload = upload.body(SdkBody::from(vec![0; 1000])).unwrap();
+    let send = |client: SharedHttpClient, length, failed| {
+        let upload = http::Request::put(&url).header("content-length", length);
+        let upload = upload.body(SdkBody::from(vec![0; length])).unwrap();
         let upload = HttpRequest::try_from(upload).unwrap();
-        let (part, client) = (Some((0, false)), &client);
-        part_try(part, async move { connector(client).call(upload).await })
+        part_try(Some((failed, false)), async move {
+            connector(&client).call(upload).await
+        })
     };
-    // The answers come after so many seconds. One of the last parts gets none.
-    for (seconds, lost) in [(200, 0), (50, 0), (50, 0), (50, 0), (50, 0), (50, 1)] {
-        let began = Instant::now();
-        let parts = futures_util::future::join_all(
-            (0..PARTS).map(|_| async { (send().await, began.elapsed().as_secs()) }),
-        );
-        let proxy = async {
-            let mut answers = Vec::new();
-            while answers.len() < PARTS {
-                answers.push(requests.recv().await.unwrap());
+    let usual = |answered_after, unanswered, end| Sent {
+        parts: 8,
+        length: 1000,
+        failed: 0,
+        answered_after,
+        unanswered,
+        end,
+    };
+    for rounds in [
+        // Nobody knows at first how long it takes, and then it takes long, and one is lost.
+        vec![
+            usual(1000, 0, (0, 0)),
+            usual(50, 0, (0, 0)),
+            usual(50, 0, (0, 0)),
+            usual(50, 0, (0, 0)),
+            usual(50, 0, (0, 0)),
+            usual(50, 1, (1, 200)),
+        ],
+        // A short one is answered first.
+        vec![
+            Sent {
+                parts: 1,
+                length: 499,
+                ..usual(1, 0, (0, 0))
+            },
+            usual(200, 0, (0, 0)),
+        ],
+        // The proxy is quick at first. After the ones that end too early, it is clear that it is
+        // not any more.
+        vec![
+            usual(1, 0, (0, 0)),
+            usual(110, 0, (8, 30)),
+            usual(110, 0, (0, 0)),
+            Sent {
+                failed: 1,
+                ..usual(230, 0, (0, 0))
+            },
+        ],
+    ] {
+        let client = http_client();
+        for Sent {
+            parts,
+            length,
+            failed,
+            answered_after,
+            unanswered,
+            end: (ends, after),
+        } in rounds
+        {
+            let began = Instant::now();
+            let sent = futures_util::future::join_all((0..parts).map(|_| async {
+                let sent = send(client.clone(), length, failed).await;
+                (sent, began.elapsed().as_secs())
+            }));
+            let proxy = async {
+                let mut answers = Vec::new();
+                while answers.len() < parts {
+                    answers.push(requests.recv().await.unwrap());
+                }
+                // The system can take a moment to confirm the last of them.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::time::pause();
+                tokio::time::sleep(Duration::from_secs(answered_after)).await;
+                let unanswered = answers.split_off(parts - unanswered);
+                answers
+                    .into_iter()
+                    .for_each(|answer| answer.send(()).unwrap());
+                unanswered
+            };
+            let (went, unanswered) = tokio::join!(sent, proxy);
+            tokio::time::resume();
+            drop(unanswered);
+            let ended: Vec<_> = went.iter().filter(|(sent, _)| sent.is_err()).collect();
+            assert_eq!(ended.len(), ends, "{answered_after} {ended:?}");
+            for (_, took) in ended {
+                assert!((after..after + 30).contains(took), "{after} {took}");
             }
-            // The system can take a moment to confirm the last of them.
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            tokio::time::pause();
-            tokio::time::sleep(Duration::from_secs(seconds)).await;
-            let lost = answers.split_off(PARTS - lost);
-            answers
-                .into_iter()
-                .for_each(|answer| answer.send(()).unwrap());
-            lost
-        };
-        let (went, unanswered) = tokio::join!(parts, proxy);
-        tokio::time::resume();
-        drop(unanswered);
-        let failed: Vec<_> = went.iter().filter(|(sent, _)| sent.is_err()).collect();
-        assert_eq!(failed.len(), lost, "{seconds} {failed:?}");
-        for (_, took) in failed {
-            assert!((200..230).contains(took), "{took}");
         }
+        // The client still works after that.
+        let (sent, ()) = tokio::join!(send(client, 1000, 0), async {
+            requests.recv().await.unwrap().send(()).unwrap();
+        });
+        sent.unwrap();
     }
-    // The client still works after that.
-    let (sent, ()) = tokio::join!(send(), async {
-        requests.recv().await.unwrap().send(()).unwrap();
-    });
-    sent.unwrap();
 }
 
 /// Also if syq itself has nothing more to send for now.

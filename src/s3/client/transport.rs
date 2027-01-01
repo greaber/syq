@@ -13,7 +13,7 @@ use super::{
         dns::CoalescingDns,
         stall::{Line, UploadInFlight},
     },
-    CONNECT_TIMEOUT, PART_TIMEOUT, STUCK_TIMEOUT,
+    CONNECT_TIMEOUT, LONGEST_TIMEOUT, PART_TIMEOUT, STUCK_TIMEOUT,
 };
 use aws_smithy_runtime_api::{
     box_error::BoxError,
@@ -274,9 +274,11 @@ impl Transport {
         say_empty(&mut request);
         if is_part(&request) {
             let doubled = request.extensions().get().copied();
+            let length = super::path::content_length(request.headers());
             request.extensions_mut().insert(Patience {
                 // Without that, nothing sends it again.
                 doubled: doubled.unwrap_or(Doubled(u32::MAX)),
+                length: length.unwrap_or_default(),
                 answers: self.answers.clone(),
             });
         }
@@ -403,29 +405,35 @@ impl Doubled {
     }
 }
 
-/// How long the service has taken to answer parts, once a connection had taken all of them.
+/// How many bytes the last parts had, and how long the service has taken to answer them, once a
+/// connection had taken all of them. One without an answer counts like one that took as long.
 #[derive(Debug, Default)]
-struct Answers(Mutex<VecDeque<Duration>>);
+struct Answers(Mutex<VecDeque<(u64, Duration)>>);
 /// A part has so many times as long as is usual, if that is more than [`PART_TIMEOUT`].
 const WAITS: u32 = 4;
 impl Answers {
-    fn add(&self, took: Duration) {
+    fn add(&self, length: u64, took: Duration) {
         let mut last = self.0.lock().unwrap();
         if last.len() == 32 {
             last.pop_front();
         }
-        last.push_back(took);
+        last.push_back((length, took));
     }
-    /// How long the next one may take. As long as there was none, the service may take as long
-    /// for all of them. A proxy can have them, and still be sending them on.
-    fn limit(&self, Doubled(doubled): Doubled) -> Duration {
-        let mut last: Vec<_> = self.0.lock().unwrap().iter().copied().collect();
-        last.sort_unstable();
-        let usual = last.get(last.len() / 2).map(|usual| *usual * WAITS);
-        let limit = usual.map_or(STUCK_TIMEOUT, |usual| usual.max(PART_TIMEOUT));
-        limit
-            .saturating_mul(2_u32.saturating_pow(doubled))
-            .min(STUCK_TIMEOUT)
+    /// How long one of `length` bytes may take. A proxy can have many, and still be sending them
+    /// on. It is done with a much shorter one long before, so that tells nothing. As long as
+    /// nothing does, the service may take as long as any for all of them.
+    fn limit(&self, length: u64, Doubled(doubled): Doubled) -> Duration {
+        let last = self.0.lock().unwrap();
+        let alike = last.iter().filter(|(other, _)| *other >= length / 2);
+        let mut took: Vec<_> = alike.map(|(_, took)| *took).collect();
+        took.sort_unstable();
+        let usual = took.get(took.len() / 2).filter(|_| doubled < u32::MAX);
+        let Some(usual) = usual else {
+            return LONGEST_TIMEOUT;
+        };
+        let first = (*usual * WAITS).clamp(PART_TIMEOUT, LONGEST_TIMEOUT);
+        let doubled = first.saturating_mul(2_u32.saturating_pow(doubled));
+        doubled.min(first.max(STUCK_TIMEOUT))
     }
 }
 
@@ -433,6 +441,7 @@ impl Answers {
 #[derive(Clone, Debug)]
 struct Patience {
     doubled: Doubled,
+    length: u64,
     answers: Arc<Answers>,
 }
 /// How often syq looks whether a part moves.
@@ -464,7 +473,7 @@ impl Patience {
             looks += 1;
             let there = part.whole.get().is_some() && confirmed == written;
             let error = if there {
-                NoAnswer::After(self.answers.limit(self.doubled))
+                NoAnswer::After(self.answers.limit(self.length, self.doubled))
             } else {
                 NoAnswer::Stuck
             };
@@ -473,6 +482,9 @@ impl Patience {
                 break error;
             }
         };
+        if let NoAnswer::After(limit) = error {
+            self.answers.add(self.length, limit);
+        }
         // The pool must not give it to another request, whatever comes now.
         if let Some(connection) = connection.connection_metadata().as_ref() {
             connection.poison();
@@ -559,16 +571,15 @@ fn ask(
             error = ends => return Err(error),
         };
         let mut response = response.map_err(classify)?;
-        if let Some((patience, part)) = part.filter(|_| response.status().is_success()) {
-            let whole = part.whole.get();
-            patience
-                .answers
-                .add(whole.map_or(Duration::ZERO, Instant::elapsed));
-        }
         if let Some(upload) = upload.as_deref().filter(|_| is_long) {
             if response.status().is_success() && upload.left.load(Relaxed) > 0 {
                 upload.refused.store(true, Relaxed);
                 return Err(AcceptedEarly::error(response.headers()));
+            }
+        }
+        if let Some((patience, part)) = part.filter(|_| response.status().is_success()) {
+            if let Some(whole) = part.whole.get() {
+                patience.answers.add(patience.length, whole.elapsed());
             }
         }
         if held.load(Relaxed) {
