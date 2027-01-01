@@ -833,7 +833,8 @@ impl Engine {
         let mut larger_bytes = 0u64;
         // The user may want as many requests, whatever the objects hold.
         let (inside, fixed) = (self.options.route.is_server_copy(), self.request_limits().0);
-        let mut small = (inside || fixed.is_some())
+        // Between services, only that takes more objects than usual.
+        let mut small = (inside || fixed > Some(fast::PARTS_IN_PROGRESS))
             && workers.requests.is_some()
             && workers.objects > fast::PARTS_IN_PROGRESS;
         super::super::admission::parallel_stream(receiver, first, workers, |work: Work| {

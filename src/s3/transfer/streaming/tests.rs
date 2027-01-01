@@ -74,6 +74,10 @@ async fn copies_keep_to_a_fixed_number_of_requests() {
             assert_eq!(engine.tuning.request_limit(), 900, "{between}");
         }
     }
+    // No more than usual changes nothing between services.
+    let sizes = std::iter::repeat_n(4096, SAMPLE).chain([64 * MIB]);
+    let engine = admit(true, sizes, Some("s3-requests=128")).await;
+    assert_eq!(engine.tuning.requests.objects(), None);
 }
 
 #[tokio::test]
