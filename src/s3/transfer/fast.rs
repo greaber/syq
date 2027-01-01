@@ -638,6 +638,13 @@ impl Engine {
         } else {
             room().streamed(&self.args)
         };
+        // Where each object takes one request, a fixed number of these needs as many objects.
+        // Files to upload that find no room in memory are read as they are sent.
+        let one_each = copying && single_request && fixed_workers.is_none();
+        if let Some(asked) = self.request_limits().0.filter(|_| one_each) {
+            let most = tuning::small_object_capacity_reserving(0, reserve).unwrap_or(0);
+            capacity = capacity.max(asked.min(most));
+        }
         if let Some(requested) = fixed_workers.filter(|&n| small_upload && n > capacity) {
             // Before refusing a fixed count, check what the objects really
             // need. A directory's length on disk can set both the largest
