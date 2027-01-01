@@ -636,25 +636,8 @@ fn lookups() -> usize {
     super::threads().max(LOOKUPS)
 }
 
-/// Look at a destination with `call`. On a network filesystem that waits for a
-/// round trip or more, and must not keep the threads that read the answers of S3
-/// waiting too. Elsewhere, changing threads would take longer than the call.
-async fn look<T: Send + 'static>(
-    root: &Arc<Root>,
-    call: impl FnOnce(&Root) -> Result<T> + Send + 'static,
-) -> Result<T> {
-    if !root.on_network_file_system() {
-        return call(root);
-    }
-    let turn = LOOKING.acquire().await?;
-    let root = root.clone();
-    let looked = tokio::task::spawn_blocking(move || {
-        // Also if nobody waits for it any more.
-        let _turn = turn;
-        call(&root)
-    });
-    looked.await?
-}
+/// A turn to look at a network filesystem. None elsewhere, where nobody waits.
+type Turn = Option<tokio::sync::SemaphorePermit<'static>>;
 
 impl Engine {
     fn display(&self) -> &super::CopyDisplay {
@@ -1769,6 +1752,32 @@ impl Engine {
         };
         self.check_cancelled()?;
         Ok(done)
+    }
+    async fn turn_to_look(&self, root: &Root) -> Result<Turn> {
+        if !root.on_network_file_system() {
+            return Ok(None);
+        }
+        Ok(Some(self.unless_cancelled(LOOKING.acquire()).await??))
+    }
+    /// Look at a destination with `call`, and return the `turn` as well. On a
+    /// network filesystem that waits for a round trip or more, and must not keep
+    /// the threads that read the answers of S3 waiting too. Elsewhere, changing
+    /// threads would take longer than the call. An error says that the copy is
+    /// cancelled, and nothing of what was found.
+    async fn look<T: Send + 'static>(
+        &self,
+        turn: Turn,
+        root: &Arc<Root>,
+        path: &RelativePath,
+        call: impl FnOnce(&Root, &RelativePath) -> T + Send + 'static,
+    ) -> Result<(T, Turn)> {
+        if turn.is_none() {
+            return Ok((call(root, path), turn));
+        }
+        let (root, path) = (root.clone(), path.clone());
+        // This keeps its turn until it ends, also if nobody waits for it any more.
+        let looks = tokio::task::spawn_blocking(move || (call(&root, &path), turn));
+        Ok(self.unless_cancelled(looks).await??)
     }
     /// As [`Self::unless_cancelled`], for a part of an upload that may have
     /// `failed`.
@@ -4315,8 +4324,9 @@ impl Engine {
         let expected_hash = expected_hash.filter(|_| !self.args.dry_run);
         let root = &destination.root;
         let path = RelativePath::new(job.path.as_bytes())?;
-        let looked_up = path.clone();
-        let found = look(root, move |root| root.metadata_optional(&looked_up)).await;
+        let turn = self.turn_to_look(root).await?;
+        let found = self.look(turn, root, &path, Root::metadata_optional);
+        let (found, _) = found.await?;
         let existing = match found {
             Ok(m) => m,
             Err(e)
@@ -4439,7 +4449,7 @@ impl Engine {
         }
         if marker.is_none() && wanted {
             let listed = self.listed_download(job, root, &path, existing);
-            if let Some(outcome) = listed.await {
+            if let Some(outcome) = listed.await? {
                 return Ok(outcome);
             }
         }
@@ -6840,54 +6850,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn lookups_on_a_network_mount_leave_the_thread_to_others() {
-        let (destination, directory) = network_destination();
-        let (tell, told) = std::sync::mpsc::channel();
-        let wait = move |_: &Root| Ok(told.recv_timeout(Duration::from_secs(20))?);
-        // Only the other one, on the same thread, ends the lookup.
-        let other = async { tell.send(()).unwrap() };
-        let (looked, ()) = tokio::join!(look(&destination.root, wait), other);
-        looked.unwrap();
-        // Nothing has to change threads elsewhere.
-        let here = std::thread::current().id();
-        let local = Arc::new(Root::open(directory.path()).unwrap());
-        let thread = look(&local, |_| Ok(std::thread::current().id()));
-        assert_eq!(thread.await.unwrap(), here);
-    }
-
-    #[tokio::test]
-    async fn lookups_on_a_network_mount_keep_to_their_number_and_their_errors() {
-        let (destination, _directory) = network_destination();
-        let root = &destination.root;
-        let counts = Arc::new(<[std::sync::atomic::AtomicUsize; 2]>::default());
-        let looks = (0..4 * lookups()).map(|_| {
-            let counts = counts.clone();
-            look(root, move |_| {
-                let [now, most] = &*counts;
-                most.fetch_max(now.fetch_add(1, Relaxed) + 1, Relaxed);
-                std::thread::sleep(Duration::from_millis(5));
-                now.fetch_sub(1, Relaxed);
-                Ok(())
-            })
-        });
-        futures_util::future::try_join_all(looks).await.unwrap();
-        let most = counts[1].load(Relaxed);
-        assert!((2..=lookups()).contains(&most), "{most}");
-        let path = RelativePath::new(b"none").unwrap();
-        let error = look(root, move |root| root.metadata(&path)).await;
-        let error = error.unwrap_err();
-        let error = error.downcast_ref::<std::io::Error>();
-        assert_eq!(error.unwrap().kind(), std::io::ErrorKind::NotFound);
-    }
-
-    /// Both wait here while others have every turn. So they do not look on their
-    /// own thread, as they would without turns.
-    #[tokio::test]
-    async fn downloads_take_turns_to_look_at_a_network_mount() {
-        let (destination, directory) = network_destination();
-        let root = &destination.root;
-        let argv = [
+    fn download_engine() -> Engine {
+        engine(&[
             "cp",
             "--from",
             "s3://bucket",
@@ -6895,8 +6859,12 @@ mod tests {
             "p",
             "--into",
             "d",
-        ];
-        let mut engine = engine(&argv);
+        ])
+    }
+
+    /// A listing shows an object that the `file` could be a copy of.
+    fn listing() -> (Arc<Seen>, tempfile::TempDir) {
+        let directory = crate::test_support::tempdir().unwrap();
         let seen = Seen::open_in(directory.path(), "p/");
         seen.compare_all();
         seen.listed(&crate::s3::listing::engine::Entry {
@@ -6907,25 +6875,107 @@ mod tests {
             storage_class: None,
         });
         assert!(seen.unknown("p/file").is_some());
-        engine.seen = OnceLock::from(Arc::new(seen));
+        (Arc::new(seen), directory)
+    }
+
+    async fn look_at<T: Send + 'static>(
+        engine: &Engine,
+        root: &Arc<Root>,
+        call: impl FnOnce(&Root, &RelativePath) -> T + Send + 'static,
+    ) -> Result<T> {
+        let turn = engine.turn_to_look(root).await?;
+        let path = RelativePath::new(b"none").unwrap();
+        Ok(engine.look(turn, root, &path, call).await?.0)
+    }
+
+    async fn all_turns() -> tokio::sync::SemaphorePermit<'static> {
+        LOOKING.acquire_many(lookups() as u32).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn lookups_on_a_network_mount_leave_the_thread_to_others() {
+        let (destination, directory) = network_destination();
+        let engine = download_engine();
+        let (tell, told) = std::sync::mpsc::channel();
+        let wait = move |_: &Root, _: &RelativePath| told.recv_timeout(Duration::from_secs(20));
+        // Only the other one, on the same thread, ends the lookup.
+        let other = async { tell.send(()).unwrap() };
+        let (looked, ()) = tokio::join!(look_at(&engine, &destination.root, wait), other);
+        looked.unwrap().unwrap();
+        // Nothing has to change threads elsewhere.
+        let here = std::thread::current().id();
+        let local = Arc::new(Root::open(directory.path()).unwrap());
+        let thread = look_at(&engine, &local, |_, _| std::thread::current().id());
+        assert_eq!(thread.await.unwrap(), here);
+    }
+
+    #[tokio::test]
+    async fn lookups_on_a_network_mount_keep_to_their_number_and_their_errors() {
+        let (destination, _directory) = network_destination();
+        let (engine, root) = (download_engine(), &destination.root);
+        let counts = Arc::new(<[std::sync::atomic::AtomicUsize; 2]>::default());
+        let looks = (0..4 * lookups()).map(|_| {
+            let counts = counts.clone();
+            look_at(&engine, root, move |_, _| {
+                let [now, most] = &*counts;
+                most.fetch_max(now.fetch_add(1, Relaxed) + 1, Relaxed);
+                std::thread::sleep(Duration::from_millis(5));
+                now.fetch_sub(1, Relaxed);
+            })
+        });
+        futures_util::future::try_join_all(looks).await.unwrap();
+        let most = counts[1].load(Relaxed);
+        assert!((2..=lookups()).contains(&most), "{most}");
+        // What the call says is not what became of it.
+        let error = look_at(&engine, root, Root::metadata).await.unwrap();
+        let error = error.unwrap_err();
+        let error = error.downcast_ref::<std::io::Error>();
+        assert_eq!(error.unwrap().kind(), std::io::ErrorKind::NotFound);
+        let panics = |_: &Root, _: &RelativePath| -> () { panic!("a mistake in a lookup") };
+        assert!(look_at(&engine, root, panics).await.is_err());
+    }
+
+    /// Both wait here while others have every turn. So they do not look on their
+    /// own thread, as they would without turns.
+    #[tokio::test]
+    async fn downloads_take_turns_to_look_at_a_network_mount() {
+        let (destination, _directory) = network_destination();
+        let root = &destination.root;
+        let (seen, _seen) = listing();
+        let mut engine = download_engine();
+        engine.seen = OnceLock::from(seen.clone());
         let engine = Arc::new(engine);
         let mut job = file_job();
-
-        // Whether the existing file is what the listing shows.
         let path = RelativePath::new(b"file").unwrap();
         let existing = root.metadata_optional(&path).unwrap();
-        let others = LOOKING.acquire_many(lookups() as u32).await.unwrap();
+
+        // Whether the existing file is what the listing shows.
+        let others = all_turns().await;
         {
             let listed = engine.listed_download(&job, root, &path, existing);
             tokio::pin!(listed);
             assert!(futures_util::poll!(&mut listed).is_pending());
             drop(others);
-            assert!(listed.await.is_none(), "its contents differ");
+            assert!(listed.await.unwrap().is_none(), "its contents differ");
+        }
+
+        // Others can show meanwhile that comparing does not help.
+        let others = all_turns().await;
+        {
+            let listed = engine.listed_download(&job, root, &path, existing);
+            tokio::pin!(listed);
+            assert!(futures_util::poll!(&mut listed).is_pending());
+            (0..100).for_each(|_| seen.compared(false));
+            drop(others);
+            let std::task::Poll::Ready(listed) = futures_util::poll!(&mut listed) else {
+                panic!("the file is still opened");
+            };
+            assert!(listed.unwrap().is_none());
         }
 
         // What is there at all. Without a listing, nothing else can wait.
-        let engine = Arc::new(super::tests::engine(&argv));
-        let others = LOOKING.acquire_many(lookups() as u32).await.unwrap();
+        let engine = Arc::new(download_engine());
+        let others = all_turns().await;
         let directories = Arc::new(Directories::new(&engine.args, false, true));
         let download = engine.download(&mut job, &destination, directories, None, None);
         tokio::pin!(download);
@@ -6937,6 +6987,48 @@ mod tests {
             assert!(futures_util::poll!(&mut download).is_pending());
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_copy_neither_waits_to_look_nor_uses_what_it_finds() {
+        let (destination, _directory) = network_destination();
+        let root = &destination.root;
+        let (seen, _seen) = listing();
+        let mut engine = download_engine();
+        engine.seen = OnceLock::from(seen);
+        let engine = Arc::new(engine);
+        let mut job = file_job();
+        let listed_job = file_job();
+        let path = RelativePath::new(b"file").unwrap();
+        let existing = root.metadata_optional(&path).unwrap();
+        let directories = Arc::new(Directories::new(&engine.args, false, true));
+        let cancelled = |error: anyhow::Error| error.to_string().contains("cancelled");
+
+        // These wait for a turn, and never get one.
+        let others = all_turns().await;
+        let listed = engine.listed_download(&listed_job, root, &path, existing);
+        let download = engine.download(&mut job, &destination, directories, None, None);
+        tokio::pin!(listed, download);
+        assert!(futures_util::poll!(&mut listed).is_pending());
+        assert!(futures_util::poll!(&mut download).is_pending());
+        engine.cancel();
+        assert!(listed.await.is_err_and(cancelled));
+        assert!(download.await.is_err_and(cancelled));
+        assert_eq!(engine.tuning.requests.in_flight(), 0);
+        drop(others);
+
+        // This one is looking already.
+        let engine = download_engine();
+        let (tell, told) = std::sync::mpsc::channel::<()>();
+        let wait = move |_: &Root, _: &RelativePath| told.recv_timeout(Duration::from_secs(20));
+        let looks = look_at(&engine, root, wait);
+        tokio::pin!(looks);
+        assert!(futures_util::poll!(&mut looks).is_pending());
+        engine.cancel();
+        assert!(looks.await.is_err_and(cancelled));
+        // It still has its turn until it ends.
+        assert_eq!(LOOKING.available_permits(), lookups() - 1);
+        tell.send(()).unwrap();
     }
 
     #[test]
