@@ -312,6 +312,96 @@ fn taken_and_read(t: &Tmp) -> [usize; 2] {
 
 #[cfg(all(debug_assertions, target_os = "linux"))]
 #[test]
+fn the_receiver_checks_its_copies_of_small_mapped_files_before_publication() {
+    let t = Tmp::new();
+    let mount = syq_rooted::fs_caps::file_system_of(&fs::File::open(&t.0).unwrap()).unwrap();
+    let local = mount.fsid().iter().any(|b| *b != 0)
+        && matches!(
+            mount.facts().kind,
+            "ext" | "xfs" | "btrfs" | "tmpfs" | "zfs"
+        );
+    let mut mapping = String::new();
+    for (name, data) in [("good", b"abc"), ("bad", b"xyz")] {
+        write(&t.path(&format!("src/{name}")), data);
+        let file =
+            hashing::expected_mapping(&t, name, name, Some("md5:900150983cd24fb0d6963f7d28e17f72"));
+        mapping.push_str(&fs::read_to_string(file).unwrap());
+        mapping.push('\n');
+    }
+    write(&t.path("mapping"), mapping.as_bytes());
+    for (dst, args) in [
+        ("new", &[][..]),
+        ("refused", &[][..]),
+        ("sparse", &["--sparse"][..]),
+        ("ranges", &["--performance-tuning=copy-path=ranges"][..]),
+        ("limited", &["--resource-limits=bandwidth=1G"][..]),
+    ] {
+        let mut copy = Command::new(env!("CARGO_BIN_EXE_syq"));
+        if dst == "refused" {
+            copy.env("SYQ_TEST_DESTINATION_ZFS", "unsynced")
+                .env("SYQ_TEST_SETTLED_SOURCES", t.path("settled"));
+        }
+        let out = copy
+            .args([
+                "cp",
+                "--no-progress",
+                "--open-noatime",
+                "--mapping",
+                &t.s("mapping"),
+            ])
+            .args(["-C", &t.s("src"), "--into", &t.s(dst)])
+            .args(args)
+            .env("SYQ_TEST_SMALL_CLONES", t.path("clones"))
+            .run()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(23), "{dst}: {out:?}");
+        assert_eq!(read(&t.path(dst).join("good")), b"abc");
+        assert!(!t.path(dst).join("bad").exists());
+        let taken = taken_and_read(&t)[0];
+        if local && args.is_empty() {
+            assert_eq!(taken, 2, "{dst}");
+            if dst == "refused" {
+                let attempts = fs::read_to_string(t.path("settled")).unwrap();
+                assert!(attempts.lines().count() >= 2 && attempts.lines().all(|l| l == "refused"));
+            }
+        } else if !args.is_empty() {
+            assert_eq!(taken, 0, "{dst}");
+        }
+    }
+}
+
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_checked_small_copy_rechecks_its_source_name_before_publication() {
+    let t = Tmp::new();
+    write(&t.path("src/file"), b"abc");
+    let mapping = hashing::expected_mapping(
+        &t,
+        "file",
+        "file",
+        Some("md5:900150983cd24fb0d6963f7d28e17f72"),
+    );
+    let (ready, go_on) = (t.path("ready"), t.path("go-on"));
+    let mut copy = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .args(["cp", "--no-progress", "--mapping", &mapping])
+        .args(["-C", &t.s("src"), "--into", &t.s("out")])
+        .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", &ready)
+        .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", &go_on)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_confinement_marker(&mut copy, &ready, "the checked file's source recheck");
+    fs::rename(t.path("src/file"), t.path("old")).unwrap();
+    write(&t.path("src/file"), b"xyz");
+    release_confinement_barrier(&go_on);
+    let out = copy.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(23), "{out:?}");
+    assert!(!t.path("out/file").exists());
+}
+
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
 fn the_receiver_takes_small_files_from_the_source() {
     let t = Tmp::new();
     for i in 0..300 {

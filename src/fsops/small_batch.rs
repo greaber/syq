@@ -2215,12 +2215,16 @@ impl FsOps {
     }
 
     /// With transfer integrity, check the contents a put carries. One that
-    /// carries none is refused if an earlier file from its device could not be
-    /// cloned.
+    /// carries none can still use copy_file_range if it has an expected
+    /// hash. Other files are sent with data after a cross-device refusal.
     pub(super) fn check_put(&self, put: &SmallPut) -> Result<()> {
         if let Some(clone) = &put.clone_of {
-            let refused = unclonable_devices().lock().unwrap();
-            if refused.contains(&clone.scanned.dev) {
+            if put.expected_hash.is_none()
+                && unclonable_devices()
+                    .lock()
+                    .unwrap()
+                    .contains(&clone.scanned.dev)
+            {
                 return Err(NotCloned::ItsDevice.into());
             }
             return Ok(());
@@ -2720,7 +2724,7 @@ impl FsOps {
         if let Some(source) = source {
             self.write_patch_stage(source, stage, unobserved)?;
         } else if let Some(clone) = &put.clone_of {
-            self.clone_small_contents(stage, clone, unobserved)
+            self.clone_small_contents(stage, clone, put.expected_hash.is_some(), unobserved)
                 .inspect_err(|_| stream::discard_stage(stage))?;
         } else {
             self.write_small_contents(stage, &put.data, unobserved)?;
@@ -2762,17 +2766,30 @@ impl FsOps {
         &self,
         stage: &SmallStage,
         clone: &CloneOf,
+        checked: bool,
         unobserved: Option<&AtomicU64>,
     ) -> Result<()> {
-        let source = self
+        // The new file's parent may be on a different mount from the
+        // destination root. Leave other filesystems to CopyLocal.
+        #[cfg(target_os = "linux")]
+        if checked {
+            let key = file_system_key(&stage.file, stage.created.dev());
+            let fs = file_system_traits(&stage.file, key);
+            let kind = fs_caps::type_facts(fs.file_system_type).kind;
+            if fs.network || fs.synchronous || kind == "overlay" || !kind_numbers_files(kind) {
+                return Err(NotCloned::ThisFile.into());
+            }
+        }
+        let (source, possible_holes) = self
             .registered_source_target(&clone.source)
             .and_then(|target| {
                 open_registered_source(&target, self.inode_preservation.open_noatime)
             })
             .and_then(|file| {
-                let now = fingerprint(&file.metadata()?);
+                let metadata = file.metadata()?;
+                let now = fingerprint(&metadata);
                 anyhow::ensure!(now == clone.scanned, "the source changed");
-                Ok(file)
+                Ok((file, metadata.blocks().saturating_mul(512) < now.len))
             })
             .context(NotCloned::ThisFile)?;
         let size = clone.scanned.len;
@@ -2781,7 +2798,7 @@ impl FsOps {
                 .span(crate::transfer_observations::Stage::FilesystemCopy)
         });
         #[cfg(target_os = "linux")]
-        let cloned = crate::local_copy::clone_whole(&source, &stage.file, size);
+        let mut cloned = crate::local_copy::clone_whole(&source, &stage.file, size);
         #[cfg(not(target_os = "linux"))]
         let cloned: io::Result<()> = Err(io::ErrorKind::Unsupported.into());
         #[cfg(debug_assertions)]
@@ -2789,6 +2806,29 @@ impl FsOps {
             "SYQ_TEST_SMALL_CLONES",
             format_args!("{} {size}", if cloned.is_ok() { "clone" } else { "copy" }),
         )?;
+        // A new local file with an expected hash would take CopyLocal if
+        // sent alone. Keep the kernel copy on a filesystem without clones.
+        // Leave possible holes to CopyLocal, which looks for data extents.
+        if checked
+            && cloned.is_err()
+            && possible_holes
+            && !crate::sparse::seek_extent(&source, 0, libc::SEEK_HOLE).is_ok_and(|off| off >= size)
+        {
+            return Err(NotCloned::ThisFile.into());
+        }
+        #[cfg(target_os = "linux")]
+        if checked && cloned.is_err() {
+            let length = self.stage_length(stage)?;
+            let taking = length.as_ref().map(|length| length.alone());
+            let mut copy = basis_copy::DonorCopy::new(&source, &stage.file);
+            copy.pace(self.writeback_target(stage));
+            let copied = copy.kernel(0, size)?;
+            drop(taking);
+            copy.finish()?;
+            if copied == size {
+                cloned = Ok(());
+            }
+        }
         let Err(refusal) = cloned else {
             if let Some(copying) = copying {
                 copying.bytes(size);
@@ -2798,13 +2838,15 @@ impl FsOps {
             return Ok(());
         };
         drop(copying);
-        if refusal.raw_os_error() == Some(libc::EXDEV) {
+        if !checked && refusal.raw_os_error() == Some(libc::EXDEV) {
             // They are on different filesystems. Later files from there are
             // refused before they are staged (`check_put`), so that the sender
             // reads them and sees how long that takes.
             let mut refused = unclonable_devices().lock().unwrap();
             refused.insert(clone.scanned.dev);
         }
+        // Even after a short copy followed by a refusal, replace the
+        // whole range. A short source read must fail before publication.
         let mut data = vec![0; size as usize];
         source
             .read_exact_at(&mut data, 0)

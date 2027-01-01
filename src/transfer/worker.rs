@@ -1342,9 +1342,36 @@ impl Worker {
     /// the receiver checks it there, and it does not first decide whether the
     /// existing file is kept.
     fn batches_expected(&self, job: &FileJobData, existing: Option<&Destination>) -> bool {
-        !self.opts.has_expected_for(job)
-            || (self.verifies_in_batch(job)
-                && !existing.is_some_and(|existing| self.digest_decides(job, existing)))
+        if !self.opts.has_expected_for(job) {
+            return true;
+        }
+        if !self.verifies_in_batch(job) {
+            return false;
+        }
+        if self.opts.same_host {
+            #[cfg(debug_assertions)]
+            if std::env::var("SYQ_TEST_CLONE_SMALL_FILES").as_deref() == Ok("0") {
+                return false;
+            }
+            // A new local file can take the same clone as CopyLocal.
+            // Keep repairs and block comparisons on their per-file path.
+            return existing.is_none()
+                && !self.opts.sparse
+                && !job.not_cloned
+                && self.opts.local_devices.get().is_some_and(|devices| {
+                    devices.contains(&job.entry.dev)
+                        && self
+                            .opts
+                            .numbered_destination
+                            .get()
+                            .is_some_and(|dev| devices.contains(dev))
+                })
+                && self
+                    .opts
+                    .copy_policy(self.bwlimit.is_some())
+                    .prefer_whole_files();
+        }
+        !existing.is_some_and(|existing| self.digest_decides(job, existing))
     }
 
     pub(super) fn fail_small_batch(
@@ -1870,7 +1897,9 @@ impl Worker {
     /// cloned by `CopyLocal`.
     fn clones_small(&self, jobs: &[WorkerJob]) -> Vec<bool> {
         // A clone keeps zeros that are allocated.
-        if !self.opts.clones_small_files.load(Relaxed) || self.opts.sparse {
+        let all = self.opts.clones_small_files.load(Relaxed);
+        let checked = self.opts.same_host && !self.opts.mapping_expected_hashes.is_empty();
+        if !(all || checked) || self.opts.sparse {
             return vec![false; jobs.len()];
         }
         let policy = self.opts.copy_policy(self.bwlimit.is_some());
@@ -1879,7 +1908,10 @@ impl Worker {
             policy.file_operation(job.entry.size) == crate::copy_policy::FileOperation::ReceiverCopy
                 && !job.inplace
                 && !job.not_cloned
-                && !unclonable.contains(&job.entry.dev)
+                // A checked file can still use copy_file_range when an
+                // ordinary one has failed to clone from the same device.
+                && ((all && !unclonable.contains(&job.entry.dev))
+                    || (checked && self.opts.has_expected_for(job)))
         };
         jobs.iter().map(clones).collect()
     }
@@ -2061,7 +2093,8 @@ impl Worker {
             };
             if let Err(e) = res {
                 if let Some(refusal) = crate::fsops::not_cloned(&e) {
-                    // The next batch with this file reads it.
+                    // Send the contents on retry, or take the per-file
+                    // path for a file with an expected hash.
                     match refusal {
                         NotCloned::ThisFile => {
                             self.sched.jobs.lock().unwrap()[*idx].not_cloned = true;
