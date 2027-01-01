@@ -2155,26 +2155,22 @@ impl Worker {
             return batch;
         }
         let asked: Vec<WorkerJob> = ended.iter().map(|&i| jobs[i].clone()).collect();
-        let reply = batch.and_then(|()| {
-            let request = super::publication::source_recheck_request(&asked);
-            super::publication::source_recheck_reply(self.src.call(request)?, asked.len())
-        });
-        match reply {
-            Ok(entries) => {
-                for (i, now) in ended.into_iter().zip(entries) {
+        match batch.and_then(|()| self.recheck_each(&asked)) {
+            Ok(found) => {
+                for (i, now) in ended.into_iter().zip(found) {
+                    // One that can't be looked at fails for the first reason.
+                    let Ok(now) = now else { continue };
                     if self.opts.source_changed(&jobs[i].entry, now.as_ref()) {
                         results[i] = Some(Ok(SmallPutResult::SourceChanged(Box::new(now))));
                     }
                 }
+                Ok(())
             }
-            Err(error) if self.transport_dead() => {
+            Err(error) => {
                 ended.into_iter().for_each(|i| results[i] = None);
-                return Err(error);
+                Err(error)
             }
-            // They fail for the first reason.
-            Err(_) => {}
         }
-        Ok(())
     }
 
     /// Update the next attempt while the caller still owns the file.

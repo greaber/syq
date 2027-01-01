@@ -15882,83 +15882,121 @@ fn ended_early_and_lost_the_connection(read: u64) {
     assert_eq!(sched.jobs.lock().unwrap()[0].entry.size, 100);
 }
 
-/// Small files whose sources ended early are asked about together. If the connection is lost
-/// then, or was before, the next worker has them, rather than that they fail.
+/// The answer of a source with the contents of `job`, all zeros.
+fn small_block(job: &WorkerJob) -> std::result::Result<SmallBlock, WireError> {
+    let data = vec![0; job.entry.size as usize];
+    Ok(SmallBlock {
+        source: Some(job.entry.to_entry()),
+        hash: content_digest(&data),
+        data,
+    })
+}
+
+/// The answer of one that ended before that.
+fn ended_block() -> std::result::Result<SmallBlock, WireError> {
+    Err(WireError {
+        message: "failed to fill whole buffer".into(),
+        io_kind: Some(WireIoKind::UnexpectedEof),
+        raw_os_error: None,
+        condition_not_met: false,
+    })
+}
+
+/// Claim `count` files of `size` bytes as one batch.
+fn small_file_batch(sched: &Sched, count: usize, size: u64) -> (Vec<usize>, Vec<WorkerJob>) {
+    for n in 0..count {
+        sched.push_file(pipeline_job(format!("file{n}").as_bytes(), size));
+    }
+    sched.scan_done();
+    assert!(matches!(sched.next(), Item::File(0)));
+    assert_eq!(sched.begin_fast_batch(1, count), count);
+    let mut batch = vec![0];
+    batch.extend(sched.take_small(size, count - 1, u64::MAX));
+    sched.mark_fast(count - 1);
+    let jobs = sched.jobs.lock().unwrap();
+    let jobs = batch.iter().map(|&idx| jobs.snapshot(idx)).collect();
+    (batch, jobs)
+}
+
+/// Small files whose sources ended early are asked about. One that can't be looked at, or has
+/// not changed, fails alone. If the connection is lost then, the next worker has them all.
 #[test]
-fn small_files_that_ended_early_wait_for_another_connection() {
-    for lost in ["never", "then", "before"] {
+fn small_files_that_ended_early_are_looked_at_again() {
+    for lost in [false, true] {
         let sched = Arc::new(Sched::new(512, 8192));
-        for name in ["a", "b", "c", "d"] {
-            sched.push_file(pipeline_job(name.as_bytes(), 300));
-        }
-        sched.scan_done();
-        assert!(matches!(sched.next(), Item::File(0)));
-        assert_eq!(sched.begin_fast_batch(1, 4), 4);
-        let mut batch = vec![0];
-        batch.extend(sched.take_small(1000, 3, u64::MAX));
-        sched.mark_fast(3);
+        let (mut batch, jobs) = small_file_batch(&sched, 5, 300);
+        let mut changed = jobs[3].entry.to_entry();
+        changed.size = 7;
         let src = Arc::new(Mutex::new(PipelineState {
-            fail_receive: match lost {
-                "never" => None,
-                "then" => Some(2),
-                _ => Some(1),
-            },
+            fail_receive: lost.then_some(3),
+            replies: [
+                Response::SmallBlocks(vec![
+                    small_block(&jobs[0]),
+                    ended_block(),
+                    ended_block(),
+                    ended_block(),
+                    small_block(&jobs[4]),
+                ]),
+                Response::Err("no such directory".into()),
+                Response::Stats(vec![Some(jobs[2].entry.to_entry())]),
+                Response::Stats(vec![Some(changed)]),
+            ]
+            .into(),
             ..Default::default()
         }));
-        let jobs: Vec<_> = batch
-            .iter()
-            .map(|&idx| sched.jobs.lock().unwrap().snapshot(idx))
-            .collect();
-        let ended = || {
-            Err(WireError {
-                message: "failed to fill whole buffer".into(),
-                io_kind: Some(WireIoKind::UnexpectedEof),
-                raw_os_error: None,
-                condition_not_met: false,
-            })
-        };
-        // The second and the third ended early, and the third has not changed.
-        let block = |job: &WorkerJob| {
-            let data = vec![0; job.entry.size as usize];
-            Ok(SmallBlock {
-                source: Some(job.entry.to_entry()),
-                hash: content_digest(&data),
-                data,
-            })
-        };
-        let mut changed = jobs[1].entry.to_entry();
-        changed.size = 7;
-        src.lock().unwrap().replies.extend([
-            Response::SmallBlocks(vec![block(&jobs[0]), ended(), ended(), block(&jobs[3])]),
-            Response::Stats(vec![Some(changed), Some(jobs[2].entry.to_entry())]),
-        ]);
-        let dst = Arc::new(Mutex::new(PipelineState::default()));
-        let published = Response::Applied(vec![Ok(Applied::Done); 2]);
-        dst.lock().unwrap().replies.push_back(published);
+        let dst = Arc::new(Mutex::new(PipelineState {
+            replies: [Response::Applied(vec![Ok(Applied::Done); 2])].into(),
+            ..Default::default()
+        }));
         let mut worker = pipeline_worker(&sched, &src, &dst, false);
         let result = worker.fast_batch(&mut batch);
-        assert_eq!(result.is_ok(), lost == "never", "{lost}: {result:?}");
-        assert_eq!(worker.transport_dead(), lost != "never");
-        let failed: Vec<_> = (0..4).filter(|&idx| sched.is_failed(idx)).collect();
-        assert_eq!(
-            failed,
-            if lost == "never" {
-                vec![batch[2]]
-            } else {
-                vec![]
-            },
-            "{lost}"
-        );
-        let size = sched.jobs.lock().unwrap()[batch[1]].entry.size;
-        assert_eq!(
-            size,
-            if lost == "never" {
-                7
-            } else {
-                jobs[1].entry.size
-            },
-            "{lost}"
-        );
+        assert_eq!(result.is_ok(), !lost, "{result:?}");
+        let failed: Vec<_> = batch.iter().map(|&idx| sched.is_failed(idx)).collect();
+        assert_eq!(failed, [false, !lost, !lost, false, false], "lost={lost}");
+        let size = sched.jobs.lock().unwrap()[batch[3]].entry.size;
+        assert_eq!(size, if lost { 300 } else { 7 });
         sched.complete_fast_batch(batch.len());
     }
+}
+
+/// The connection to the source is lost later in a batch, whose files are written on this
+/// machine. Those that arrived stay, and the one that ended early is tried again.
+#[test]
+fn a_small_file_that_ended_early_waits_for_another_connection() {
+    let sched = Arc::new(Sched::new(512, 8192));
+    let (mut batch, jobs) = small_file_batch(&sched, 8, 256 << 10);
+    let blocks = vec![
+        small_block(&jobs[0]),
+        ended_block(),
+        small_block(&jobs[2]),
+        small_block(&jobs[3]),
+    ];
+    let src = Arc::new(Mutex::new(PipelineState {
+        synchronous: true,
+        fail_receive: Some(2),
+        replies: [Response::SmallBlocks(blocks)].into(),
+        ..Default::default()
+    }));
+    let dst = Arc::new(Mutex::new(PipelineState {
+        replies: [Response::Applied(vec![Ok(Applied::Done); 3])].into(),
+        ..Default::default()
+    }));
+    let mut worker = pipeline_worker(&sched, &src, &dst, false);
+    Arc::get_mut(&mut worker.opts).unwrap().dst_remote = false;
+    assert!(worker.fast_batch(&mut batch).is_err());
+    assert_eq!(worker.progress.files_done.load(Relaxed), 3);
+    sched.complete_fast_batch(batch.len());
+    let mut again = Vec::new();
+    while !sched.finished() {
+        let Item::File(idx) = sched.next() else {
+            panic!("expected a file")
+        };
+        sched.ranges_ready(idx, vec![]);
+        again.push(idx);
+    }
+    again.sort_unstable();
+    let mut expected = [&batch[1..2], &batch[4..]].concat();
+    expected.sort_unstable();
+    assert_eq!(again, expected);
+    assert!(batch.iter().all(|&idx| !sched.is_failed(idx)));
 }

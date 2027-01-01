@@ -588,7 +588,11 @@ impl Worker {
         Ok(())
     }
 
-    fn recheck_each(&mut self, jobs: &[WorkerJob]) -> Result<Vec<Result<Option<Entry>>>> {
+    /// What is now at each source, or why that can't be told.
+    pub(super) fn recheck_each(
+        &mut self,
+        jobs: &[WorkerJob],
+    ) -> Result<Vec<Result<Option<Entry>>>> {
         let mut found = Vec::with_capacity(jobs.len());
         let window = self.src.reply_queue().unwrap_or(jobs.len()).max(3) - 2;
         for jobs in jobs.chunks(window) {
