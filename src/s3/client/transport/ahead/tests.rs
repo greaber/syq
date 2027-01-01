@@ -1,6 +1,6 @@
 use super::super::{
     super::super::dns::CoalescingDns,
-    http_client_for,
+    http_client_for, tcp,
     tests::{certified, get, request},
     Tcp,
 };
@@ -257,6 +257,12 @@ async fn connections_that_are_of_no_use_are_not_taken() {
     assert_eq!(unused(&ahead), 0);
 }
 
+async fn connected(to: &http::Uri) -> std::io::Result<hyper_util::rt::TokioIo<tcp::Counted>> {
+    let stream = TcpStream::connect(to.authority().unwrap().as_str()).await?;
+    let sent = Arc::default();
+    Ok(hyper_util::rt::TokioIo::new(tcp::Counted { stream, sent }))
+}
+
 /// A service may refuse more than so many connections, or leave them waiting. Requests go over
 /// those that it has accepted.
 #[tokio::test]
@@ -267,10 +273,7 @@ async fn a_request_takes_a_connection_that_is_ready() {
             match place {
                 0 => std::future::pending().await,
                 1 => Err("refused".into()),
-                _ => {
-                    let stream = TcpStream::connect(to.authority().unwrap().as_str()).await?;
-                    Ok(Stream::Http(hyper_util::rt::TokioIo::new(stream)))
-                }
+                _ => Ok(Stream::Http(connected(&to).await?)),
             }
         })
     });
@@ -316,10 +319,8 @@ async fn a_request_takes_the_next_connection_if_one_has_failed() {
         let mut opened = vec![(stuck, false), (refused(), true), (refused(), true)];
         if one_is_accepted {
             let accepted = tokio::spawn(async move {
-                let stream = TcpStream::connect(to.authority().unwrap().as_str()).await?;
-                Ok(Ready::Single(Box::new(Stream::Http(
-                    hyper_util::rt::TokioIo::new(stream),
-                ))))
+                let stream = Stream::Http(connected(&to).await?);
+                Ok(Ready::Single(Box::new(stream)))
             });
             opened.push((accepted, true));
         }

@@ -632,7 +632,13 @@ impl Engine {
             // Doubling so many would be too much at once for some paths.
             (tuning::FAR_REQUESTS, true)
         } else {
-            self.initial_requests(tiny, small_upload, single_request, average, capacity)
+            self.initial_requests(tiny, small_upload, single_request, capacity)
+        };
+        let suits = self.first_uploads(average).filter(|_| single_request);
+        let suits = suits.map(|suits| suits.min(capacity));
+        let (initial, gradual) = match suits {
+            Some(suits) if suits <= initial => (suits, true),
+            _ => (initial, gradual),
         };
         let initial = if more_objects && !medium {
             // Objects of one request fill a path with fewer. There can be one
@@ -671,6 +677,9 @@ impl Engine {
         } else {
             self.tuning.configure(initial, capacity, gradual);
             self.configure_source(initial, capacity, gradual);
+            if let Some(suits) = suits.filter(|&suits| suits > initial) {
+                self.tuning.widen_if_fast(suits);
+            }
         }
         self.tuning.ahead().wait_for_pool(wait_for_pool);
         self.divide(&mix, objects);
@@ -826,8 +835,8 @@ impl Engine {
             && tuning::part_room() >= tuning::FAR_REQUESTS
     }
 
-    /// How many files of this average size to upload at once at first, if that is known
-    /// to suit files of this size, and the service and this machine allow it. Each may
+    /// How many files of this average size to upload at once on a fast path, if that is
+    /// known for files of this size, and the service and this machine allow it. Each may
     /// take memory to hash, beside what is set aside for uploads.
     fn first_uploads(&self, average: u64) -> Option<usize> {
         let applies = self.options.route == Route::Upload
@@ -852,12 +861,8 @@ impl Engine {
         tiny: bool,
         small_upload: bool,
         single_request: bool,
-        average: u64,
         capacity: usize,
     ) -> (usize, bool) {
-        if let Some(first) = self.first_uploads(average).filter(|_| single_request) {
-            return (first.max(tuning::INITIAL_REQUESTS).min(capacity), true);
-        }
         if tiny && self.tuning.far() {
             // Small objects' requests mostly wait for the round trip. Small
             // files to upload start with all their memory and descriptors

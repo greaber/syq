@@ -383,7 +383,7 @@ impl std::fmt::Display for ConnectTimedOut {
 }
 impl Error for ConnectTimedOut {}
 
-type Stream = MaybeHttpsStream<TokioIo<TcpStream>>;
+type Stream = MaybeHttpsStream<TokioIo<tcp::Counted>>;
 type Config = Arc<OnceLock<Arc<rustls::ClientConfig>>>;
 type Connecting<T> = Pin<Box<dyn Future<Output = Result<T, BoxError>> + Send>>;
 
@@ -416,9 +416,9 @@ fn with_http1(mut tls: rustls::ClientConfig) -> Arc<rustls::ClientConfig> {
 }
 /// Let the usual HTTPS connector finish a TCP connection after the group
 /// has decided whether to go on to TLS without a waiting request.
-struct Connected(Option<TokioIo<TcpStream>>);
+struct Connected(Option<TokioIo<tcp::Counted>>);
 impl Service<http::Uri> for Connected {
-    type Response = TokioIo<TcpStream>;
+    type Response = TokioIo<tcp::Counted>;
     type Error = BoxError;
     type Future = std::future::Ready<Result<Self::Response, BoxError>>;
 
@@ -576,9 +576,9 @@ impl Tcp {
     }
 }
 impl Service<http::Uri> for Tcp {
-    type Response = TokioIo<TcpStream>;
+    type Response = TokioIo<tcp::Counted>;
     type Error = BoxError;
-    type Future = Connecting<TokioIo<TcpStream>>;
+    type Future = Connecting<TokioIo<tcp::Counted>>;
     fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
         Poll::Ready(Ok(()))
     }
@@ -603,7 +603,9 @@ impl Service<http::Uri> for Tcp {
             } else if let Some(ahead) = tcp.ahead.upgrade() {
                 ahead.connected(&uri, took);
             }
-            Ok(TokioIo::new(stream))
+            let sent = tcp.ahead.upgrade().map(|ahead| ahead.sent.clone());
+            let sent = sent.unwrap_or_default();
+            Ok(TokioIo::new(tcp::Counted { stream, sent }))
         })
     }
 }

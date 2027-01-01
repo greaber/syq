@@ -25,7 +25,7 @@ use std::{
     fmt,
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{atomic::AtomicU64, Arc, Mutex, OnceLock, Weak},
     task::{Context, Poll},
     time::Duration,
 };
@@ -64,6 +64,8 @@ pub(in crate::s3) struct Ahead {
     pub(super) kept: Duration,
     open: OnceLock<Open>,
     state: Mutex<State>,
+    /// What all connections have sent, over TCP.
+    pub(in crate::s3) sent: Arc<AtomicU64>,
 }
 /// Opens a connection to an address, in its turn.
 type Open = Box<dyn Fn(http::Uri, Turn) -> Connecting<Stream> + Send + Sync>;
@@ -74,6 +76,7 @@ impl Default for Ahead {
             kept: KEPT,
             open: OnceLock::new(),
             state: Mutex::default(),
+            sent: Arc::default(),
         }
     }
 }

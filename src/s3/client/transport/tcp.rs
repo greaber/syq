@@ -6,12 +6,83 @@
 use super::ports;
 use crate::conn::{ASKS, ASKS_EVERY};
 use futures_util::future::{select, Either};
-use std::{io, net::SocketAddr, pin::pin, time::Duration};
-use tokio::net::{TcpSocket, TcpStream};
+use hyper_util::client::legacy::connect::{Connected, Connection};
+use std::{
+    io,
+    net::SocketAddr,
+    pin::{pin, Pin},
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        Arc,
+    },
+    task::{Context, Poll},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::{TcpSocket, TcpStream},
+};
 
 /// How long a service has to answer at its addresses of one family, IPv4 or IPv6, before
 /// those of the other are tried as well ("Happy Eyeballs").
 const HEAD_START: Duration = Duration::from_millis(300);
+
+/// A connection that adds what the system takes of it to send to what others have `sent`.
+/// The system takes little more than it can send until there is an answer.
+#[derive(Debug)]
+pub(super) struct Counted {
+    pub stream: TcpStream,
+    pub sent: Arc<AtomicU64>,
+}
+impl Counted {
+    fn count(&self, taken: Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
+        if let Poll::Ready(Ok(bytes)) = &taken {
+            self.sent.fetch_add(*bytes as u64, Relaxed);
+        }
+        taken
+    }
+}
+impl AsyncRead for Counted {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+impl AsyncWrite for Counted {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let taken = Pin::new(&mut self.stream).poll_write(cx, buf);
+        self.count(taken)
+    }
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let taken = Pin::new(&mut self.stream).poll_write_vectored(cx, bufs);
+        self.count(taken)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+impl Connection for Counted {
+    fn connected(&self) -> Connected {
+        self.stream.connected()
+    }
+}
 
 /// Connect to the first of these `addresses` that answers. The local port is the `lowest`
 /// or one above it. If none answers, the error is the one that tells most.

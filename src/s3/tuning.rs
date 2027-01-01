@@ -97,6 +97,7 @@ mod overdue;
 mod peers;
 mod pressure;
 mod relief;
+mod widening;
 
 /// The bytes that a new connection usually sends in its first round trip.
 pub(super) const FIRST_TRIP: u64 = 14_600;
@@ -425,6 +426,19 @@ impl Tuning {
     /// of an eighth.
     pub fn configure(&self, initial: usize, ceiling: usize, gradual: bool) {
         self.requests.configure(initial, ceiling, gradual);
+    }
+    /// Go on with `most` requests as soon as the first ones show that the path is fast.
+    pub fn widen_if_fast(&self, most: usize) {
+        if let Some(round) = self.control.round_trip() {
+            let round = self
+                .control
+                .ahead
+                .round()
+                .map_or(round, |exact| exact.min(round));
+            let sent = self.control.ahead.sent.clone();
+            let sent = move || sent.load(Relaxed);
+            self.requests.widen_if_fast(most, round, sent);
+        }
     }
     /// Open connections for so many requests, which will be sent at once when the
     /// first ones are answered.
@@ -914,6 +928,7 @@ struct Control {
     window: Window,
     /// Sets the limit for a batch of tiny files, until a request is refused.
     opening: Option<Opening>,
+    widens: Option<widening::Widening>,
 }
 impl Control {
     fn new(max: usize, ceiling: Option<usize>, now: Instant) -> Self {
@@ -925,6 +940,7 @@ impl Control {
             policy: Policy::default(),
             window: Window::new(now),
             opening: None,
+            widens: None,
         }
     }
 }

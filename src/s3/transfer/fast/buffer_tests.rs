@@ -237,8 +237,8 @@ async fn whole_files_are_read_in_turn() {
 
 /// Where memory or open files are scarce, objects of few parts are in progress
 /// in the same number as those of many.
-#[test]
-fn few_objects_in_parts_are_in_progress_where_resources_are_scarce() {
+#[tokio::test]
+async fn few_objects_in_parts_are_in_progress_where_resources_are_scarce() {
     if !in_own_process("few_objects_in_parts_are_in_progress_where_resources_are_scarce") {
         return;
     }
@@ -254,7 +254,7 @@ fn few_objects_in_parts_are_in_progress_where_resources_are_scarce() {
     upload.tuning.observe_control(Duration::from_millis(100));
     assert_eq!(of(&upload, 17), 256);
     of(&upload, 12);
-    assert_eq!(upload.tuning.request_limit(), 69);
+    assert_eq!(upload.tuning.requests.widens_to(), Some(69));
     let tight = || (512 << 20) - 1;
     upload.tuning =
         tuning::Tuning::with_memory(&upload.options, &upload.args, Arc::default(), tight);
@@ -263,7 +263,7 @@ fn few_objects_in_parts_are_in_progress_where_resources_are_scarce() {
         assert_eq!(of(&upload, mib), MULTIPART_OBJECTS, "{mib}");
     }
     of(&upload, 12);
-    assert_eq!(upload.tuning.request_limit(), tuning::INITIAL_REQUESTS);
+    assert_eq!(upload.tuning.requests.widens_to(), None);
 
     for (memory, expected) in [(4 << 30, 85), ((4 << 30) - 1, MULTIPART_OBJECTS)] {
         assert_eq!(objects(&relay_engine(memory, &[])), expected);
@@ -844,25 +844,40 @@ fn transfers_start_by_route_endpoint_and_explicit_limits() {
 }
 
 /// Uploads of files that take a while to send start with fewer requests where the service
-/// answers soon. Tigris keeps the usual start here, too, and so do fixed numbers.
-#[test]
-fn uploads_start_by_how_long_each_takes() {
+/// answers soon, and may go on with more where it does not. Tigris keeps the usual start
+/// here, too, and so do fixed numbers.
+#[tokio::test]
+async fn uploads_start_by_how_long_each_takes() {
     crate::raise_nofile();
     let usual = tuning::INITIAL_REQUESTS;
     let (example, tigris) = ("https://storage.example", "https://t3.storage.dev");
     for (endpoint, ms, kib, extra, start) in [
         // Files that are mostly sent in the first round trips.
-        (example, 25, 255, "", (1028, false)),
-        (example, 25, 256, "", (288, true)),
-        (example, 25, 512, "", (169, true)),
-        (example, 100, 512, "", (512, true)),
-        (example, 100, 24 << 10, "", (59, true)),
-        (example, 100, 24 << 10, "s3-part-size=16M", (64, false)),
-        (example, 100, 100 << 10, "s3-part-size=200M", (usual, false)),
-        (example, 100, 5 << 10, "s3-requests=40", (40, false)),
-        (tigris, 100, 255, "", (64, false)),
-        (tigris, 100, 512, "", (64, false)),
-        (tigris, 100, 4 << 10, "", (usual, false)),
+        (example, 25, 255, "", (1028, false, None)),
+        (example, 25, 256, "", (288, true, None)),
+        (example, 25, 512, "", (169, true, None)),
+        (example, 100, 512, "", (512, true, None)),
+        // As many would be too much for some paths.
+        (example, 100, 2 << 10, "", (usual, false, Some(169))),
+        (example, 100, 24 << 10, "", (usual, false, Some(59))),
+        (
+            example,
+            100,
+            24 << 10,
+            "s3-part-size=16M",
+            (64, false, None),
+        ),
+        (
+            example,
+            100,
+            100 << 10,
+            "s3-part-size=200M",
+            (usual, false, None),
+        ),
+        (example, 100, 5 << 10, "s3-requests=40", (40, false, None)),
+        (tigris, 100, 255, "", (64, false, None)),
+        (tigris, 100, 512, "", (64, false, None)),
+        (tigris, 100, 4 << 10, "", (usual, false, None)),
     ] {
         let mut flags = vec!["--s3-endpoint", endpoint];
         if !extra.is_empty() {
@@ -873,7 +888,7 @@ fn uploads_start_by_how_long_each_takes() {
         let files = std::iter::repeat_n(kib << 10, 1200);
         engine.object_workers(files).unwrap();
         let requests = &engine.tuning.requests;
-        let found = (requests.limit(), requests.gradual());
+        let found = (requests.limit(), requests.gradual(), requests.widens_to());
         assert_eq!(found, start, "{endpoint} {ms} ms {kib} KiB {extra}");
     }
 }
@@ -1819,14 +1834,7 @@ async fn whole_object_batches_start_by_distance_and_can_tune_higher() {
         ("download", 100, &[1, 2, 4], more),
         ("download", 100, &[5, 8], initial),
         ("upload", 10, &[1, 2, 4, 8, 17], initial),
-        // The longer an upload takes, the more of them keep the path busy.
-        ("upload", 25, &[1], 109),
-        ("upload", 25, &[4], 64),
-        ("upload", 100, &[1], 256),
-        ("upload", 100, &[2], 169),
-        ("upload", 100, &[4], 109),
-        ("upload", 100, &[8], 79),
-        ("upload", 100, &[24], 59),
+        ("upload", 100, &[1, 2, 4, 8, 17, 24], initial),
         ("copy", 100, &[1, 2, 4, 8], initial),
     ] {
         for &size_mib in sizes {
