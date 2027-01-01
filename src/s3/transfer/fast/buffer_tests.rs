@@ -1639,6 +1639,47 @@ async fn tiny_uploads_start_by_what_their_connections_cost() {
     assert_eq!(first, most);
 }
 
+/// Tiny files start with many requests right beside a service that takes its time over each.
+#[tokio::test]
+async fn tiny_files_start_with_many_beside_a_slow_service() {
+    crate::raise_nofile();
+    assert_eq!([1, 4, 8, 16].map(tiny_beside), [64, 256, 512, 512]);
+    let (example, tigris) = ("https://storage.example", "https://t3.storage.dev");
+    let plain = "http://storage.example";
+    let usual = |route: &str, size, endpoint, ms| {
+        let (engine, _temp) = route_engine(route, &["--s3-endpoint", endpoint]);
+        engine.tuning.observe_control(Duration::from_millis(ms));
+        engine
+            .batch_workers(std::iter::repeat_n(size, 4000), new)
+            .unwrap();
+        engine.tuning.request_limit()
+    };
+    for (route, size, endpoint, ms, round, many) in [
+        ("upload", 4096, example, 10, 1, true),
+        ("upload", 4096, example, 25, 1, true),
+        ("download", 4096, example, 10, 1, true),
+        ("download", 4096, tigris, 10, 1, true),
+        ("upload", 4096, tigris, 10, 1, false),
+        ("upload", 4096, example, 10, 3, false),
+        ("upload", 4096, example, 7, 1, false),
+        ("upload", 4096, plain, 10, 1, false),
+        ("download", 20_000, example, 10, 1, false),
+    ] {
+        let (engine, _temp) = route_engine(route, &["--s3-endpoint", endpoint]);
+        engine.tuning.observe_control(Duration::from_millis(ms));
+        let round = Duration::from_millis(round);
+        engine.tuning.ahead().set_round(round);
+        let files = std::iter::repeat_n(size, 4000);
+        engine.batch_workers(files, new).unwrap();
+        let start = match many {
+            true => tiny_beside(crate::s3::threads()),
+            false => usual(route, size, endpoint, ms),
+        };
+        let case = format!("{route} {size} {endpoint} {ms} ms, {round:?}");
+        assert_eq!(engine.tuning.request_limit(), start, "{case}");
+    }
+}
+
 /// A service can take far longer for a connection than for an upload. That does not hold back
 /// uploads that share connections.
 #[tokio::test(start_paused = true)]

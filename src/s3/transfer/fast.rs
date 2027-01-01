@@ -48,6 +48,14 @@ const SLOW_ANSWER: Duration = Duration::from_millis(8);
 const FASTER_REQUESTS: usize = 256;
 const BESIDE: Duration = Duration::from_millis(2);
 const FASTER_AVERAGE: u64 = 2 << 20;
+/// Tiny files at once at first [right beside a service that takes its time](
+/// Engine::beside_but_slow), for each processor and at most. Opening a connection takes a
+/// processor about as long as all else that there is to do for such a file.
+const TINY_BESIDE: (usize, usize) = (64, 512);
+fn tiny_beside(processors: usize) -> usize {
+    let (each, most) = TINY_BESIDE;
+    (each * processors).min(most)
+}
 /// How many files of a plan to look at for whether most are there already.
 const FIRST_FILES: u64 = 1000;
 
@@ -736,6 +744,8 @@ impl Engine {
         } else if medium {
             // Doubling so many would be too much at once for some paths.
             (tuning::FAR_REQUESTS, true)
+        } else if average <= FIRST_TRIP && copying && self.beside_but_slow() {
+            (tiny_beside(crate::s3::threads()).min(capacity), true)
         } else {
             self.initial_requests(tiny, small_upload, single_request, capacity)
         };
@@ -1044,6 +1054,17 @@ impl Engine {
             && self.within(SHORT_ROUND)
             && self.tuning.first_answer() <= Some(SHORT_ANSWER);
         self.suits(average, DOWNLOAD_WAITS).filter(|_| applies)
+    }
+    /// Whether the service takes its time over each request, although this machine is in its own
+    /// data center or next to it. Uploads to Tigris keep their usual start, which measured
+    /// faster there. A server of one's own may be slow because it is small. In the same network,
+    /// it mostly goes without TLS.
+    fn beside_but_slow(&self) -> bool {
+        let route = &self.options.route;
+        (*route == Route::Upload && !self.tuning.tigris() || *route == Route::Download)
+            && self.within(BESIDE)
+            && self.tuning.control_latency() >= Some(SLOW_ANSWER)
+            && !crate::s3::checksum::plain_http(self.options.endpoint.as_deref())
     }
     /// Whether a round trip to the service is known to take no longer than this.
     fn within(&self, most: Duration) -> bool {
