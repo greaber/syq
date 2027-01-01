@@ -975,6 +975,9 @@ pub struct Opts {
     pub source_removals: Option<source_removal::SourceRemovals>,
     /// Small files are cloned as well (`Worker::clones_small`).
     pub clones_small_files: AtomicBool,
+    /// Both ends of a local mapping with expected hashes are on known
+    /// local filesystems. Otherwise a group can serialize slow reads.
+    pub batch_local_digests: AtomicBool,
     /// The devices of sources that cannot be cloned (`NotCloned::ItsDevice`).
     pub unclonable_devices: Mutex<std::collections::HashSet<u64>>,
     /// This copy belongs to a `syq mv`, which then removes what it copied.
@@ -3474,6 +3477,7 @@ fn run_transfer(
         itemize_root_name: srcs.first().map(Location::basename).unwrap_or_default(),
         source_removals: (args.remove_source_files && !args.dry_run).then(Default::default),
         clones_small_files: Default::default(),
+        batch_local_digests: Default::default(),
         unclonable_devices: Default::default(),
         moving: args.copy_policy.moving,
         numbered_devices: Default::default(),
@@ -5655,6 +5659,17 @@ fn run_transfer(
     };
     if clones_small {
         opts.clones_small_files.store(true, Relaxed);
+    }
+    if opts.same_host
+        && !opts.mapping_expected_hashes.is_empty()
+        && !may_be_network(destination_filesystem.as_ref())
+        && source_roots.get().is_some_and(|roots| {
+            roots
+                .iter()
+                .all(|root| !may_be_network(root.filesystem.as_ref()))
+        })
+    {
+        opts.batch_local_digests.store(true, Relaxed);
     }
     if opts.moving && opts.same_host {
         let sources = source_roots.get().into_iter().flatten();

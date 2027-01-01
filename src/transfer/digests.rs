@@ -22,6 +22,10 @@ use crate::transfer_tuning::COMPARE_WINDOW;
 const GROUP_FILES: usize = 256;
 const GROUP_BYTES: u64 = 4 << 20;
 
+/// A batch on this host saves requests even with four files. Each group
+/// reads one file at a time, so leave nearby slow reads for other workers.
+const LOCAL_FILES: usize = 4;
+
 /// What a group in flight waits for from the destination.
 enum Step {
     Validated(Vec<usize>),
@@ -68,13 +72,21 @@ impl Worker {
                 .metadata_matches(job.rel_bytes(), &job.entry, existing)
     }
 
-    // Even on the same host, group the checks and metadata changes. Only
-    // do this for a whole-file copy here, so a failed check can go straight
-    // to replacement without losing block reuse or repeating the check.
+    fn digest_file_limit(&self) -> u64 {
+        if self.opts.same_host {
+            GROUP_BYTES / LOCAL_FILES as u64
+        } else {
+            GROUP_BYTES
+        }
+    }
+
+    // On the same host, do this only for whole-file copies. A failed
+    // check can then go straight to replacement without losing block reuse.
     pub(super) fn digest_candidate(&self, idx: usize) -> bool {
         if self.opts.mapping_expected_hashes.is_empty()
             || self.opts.dry_run
-            || (self.opts.same_host && self.opts.reuses_blocks())
+            || (self.opts.same_host
+                && (self.opts.reuses_blocks() || !self.opts.batch_local_digests.load(Relaxed)))
             || self.opts.restricted_receiver
             || self.opts.snapshots.enabled()
             || self.opts.tuning.force_ranges()
@@ -86,7 +98,7 @@ impl Worker {
         job.attempt == 0
             && !job.compare_per_file
             && !(self.opts.hardlinks && job.entry.nlink > 1)
-            && job.entry.size <= GROUP_BYTES
+            && job.entry.size <= self.digest_file_limit()
             && jobs
                 .destination(idx)
                 .is_some_and(|existing| self.digest_decides(job, existing))
@@ -96,11 +108,16 @@ impl Worker {
     /// those that pass.
     pub(super) fn keep_by_digest(&mut self, idx: usize) -> Result<()> {
         let size = self.job(idx).entry.size;
+        let count = if self.opts.same_host {
+            self.fast_batch_files.min(LOCAL_FILES)
+        } else {
+            self.fast_batch_files
+        };
         let peers = self.sched.take_comparison_peers(
             (idx, size),
             self.gate.active(),
-            self.fast_batch_files,
-            GROUP_BYTES,
+            count,
+            self.digest_file_limit(),
             2 * COMPARE_WINDOW as u64 * GROUP_BYTES,
             // A few large files can hold most of the bytes to hash.
             true,

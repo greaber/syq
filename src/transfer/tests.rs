@@ -781,6 +781,7 @@ fn pipeline_worker(
         itemize_root_name: Vec::new(),
         source_removals: None,
         clones_small_files: Default::default(),
+        batch_local_digests: Default::default(),
         unclonable_devices: Default::default(),
         moving: false,
         numbered_devices: Default::default(),
@@ -6861,6 +6862,7 @@ fn local_digest_worker() -> Worker {
     opts.same_host = true;
     opts.same_machine = true;
     opts.dst_remote = false;
+    opts.batch_local_digests.store(true, Relaxed);
     opts.flags = flags::TIMES;
     opts.matching_flags = flags::TIMES;
     opts.mapping_expected_hashes = expectations;
@@ -6891,9 +6893,12 @@ fn local_expected_hashes_recheck_each_file_after_a_group_refusal() {
 }
 
 #[test]
-fn local_expected_hashes_leave_block_reuse_to_the_per_file_path() {
+fn local_expected_hashes_leave_slow_reads_and_block_reuse_on_the_per_file_path() {
     let mut worker = local_digest_worker();
     assert!(worker.digest_candidate(0));
+    worker.opts.batch_local_digests.store(false, Relaxed);
+    assert!(!worker.digest_candidate(0));
+    worker.opts.batch_local_digests.store(true, Relaxed);
     Arc::get_mut(&mut worker.opts).unwrap().transfer_strategy =
         crate::cli::TransferStrategy::AlignedBlock;
     assert!(!worker.digest_candidate(0));
