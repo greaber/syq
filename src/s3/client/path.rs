@@ -748,7 +748,8 @@ pub(crate) fn serve(
 ) -> Result<()> {
     let target = target.map(Target::origin).transpose()?;
     let limit = (bwlimit != 0).then(|| Arc::new(BandwidthLimit::new(bwlimit)));
-    crate::s3::runtime()?.block_on(async {
+    let runtime = crate::s3::runtime()?;
+    runtime.block_on(async {
         // Send the socket budget with the greeting, before the HTTP/2
         // preface. Short bodies can still queue here over the long link.
         let capacity = tuning::small_object_capacity(1).unwrap_or(4);
@@ -782,8 +783,10 @@ pub(crate) fn serve(
                 }
             });
         }
-        Ok(())
-    })
+        anyhow::Ok(())
+    })?;
+    runtime.block_on(transport::let_close());
+    Ok(())
 }
 
 pub(crate) fn request_limit(rate: u64) -> usize {

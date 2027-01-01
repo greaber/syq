@@ -175,7 +175,9 @@ answers. Smaller ones start with no more than that. Files of 1 MiB or more start
 with 32 uploads, and go on with that many as soon as the first ones show that the
 path is fast, which takes more than 1 Gbit/s. This needs Linux.
 Each connection needs a local port, and a closed one can hold its port for a
-minute. On Linux 6.3 or later, connections to S3 services leave about a quarter
+minute. After a copy with more than 256 connections over HTTPS, syq lets the
+service close them first, which takes about one round trip and usually frees
+the ports at once. It waits for no more than half a second. On Linux 6.3 or later, connections to S3 services leave about a quarter
 of the ports to other programs. If several such uploads in a row use up the
 ports that syq can take, it says so and waits for one. If an upload is slow, try
 a lower limit, such as `--resource-limits s3-requests=512`.

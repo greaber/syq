@@ -54,6 +54,7 @@ pub(in crate::s3) use ahead::{Ahead, Cost};
 pub(in crate::s3) use multiplex::{callback_request, whole_object};
 pub(super) use multiplex::{shareable, short_object};
 pub(in crate::s3) use ports::{is_shortage, Held, Waited};
+pub(in crate::s3) use tcp::let_close;
 
 /// Keep this distinct through the helper, where only a private error
 /// code crosses the data path. Repeating the PUT can turn a premature
@@ -653,7 +654,10 @@ impl Service<http::Uri> for Tcp {
                 ahead.connected(&uri, took);
             }
             let sockets = tcp.ahead.upgrade().map(|ahead| ahead.sockets.clone());
-            let stream = tcp::Listed::new(stream, sockets.unwrap_or_default());
+            let mut stream = tcp::Listed::new(stream, sockets.unwrap_or_default());
+            if uri.scheme() == Some(&http::uri::Scheme::HTTPS) {
+                stream = stream.with_tls(took);
+            }
             Ok(TokioIo::new(stream))
         })
     }

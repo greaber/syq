@@ -840,7 +840,8 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
     let result = (|| {
         args.read_copy_inputs()?;
         crate::data_path::prepare(&mut args)?;
-        runtime()?.block_on(async {
+        let runtime = runtime()?;
+        runtime.block_on(async {
             // A copy another machine started here takes its storage signatures
             // from that machine.
             authorization::started::attach(&mut args)?;
@@ -857,7 +858,10 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
                     .await?;
             }
             anyhow::Ok(())
-        })
+        })?;
+        // The copy has let go of its connections by now.
+        runtime.block_on(client::let_close());
+        anyhow::Ok(())
     })();
     diagnostics::finish();
     let unreachable = args

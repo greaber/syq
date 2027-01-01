@@ -267,6 +267,59 @@ async fn connections_ask_for_signs_of_life() {
     assert_eq!(options, [30, 30, 30]);
 }
 
+/// Linux holds the port of a connection for a minute if this end closes it first.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_service_closes_a_connection_first() {
+    let held = |port: u16| {
+        let all = std::fs::read_to_string("/proc/net/tcp").unwrap();
+        let here = format!("0100007F:{port:04X} ");
+        all.lines().any(|line| {
+            let mut fields = line.split_whitespace().skip(1);
+            let this = fields.next().is_some_and(|from| here.trim() == from);
+            this && fields.nth(1) == Some("06")
+        })
+    };
+    for http2 in [false, true] {
+        let closed_first = async || {
+            let (config, trust) = certified();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("https://{}/", listener.local_addr().unwrap());
+            let service = tokio::task::spawn_blocking(move || {
+                let (socket, client) = listener.accept().unwrap();
+                let session = ServerConnection::new(Arc::new(config)).unwrap();
+                let mut connection = StreamOwned::new(session, socket);
+                if !http2 {
+                    request(&mut connection).unwrap();
+                    let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                    connection.write_all(answer).unwrap();
+                }
+                // This fails if the connection ends without a goodbye.
+                std::io::copy(&mut connection, &mut std::io::sink()).unwrap();
+                client.port()
+            });
+            if http2 {
+                let Connect { tcp, https, .. } = Connect::new(Arc::default(), Some(trust), false);
+                let stream = connect_to(url.parse().unwrap(), tcp, https, Some(Config::default()));
+                let stream = stream.await.unwrap();
+                assert!(uses_http2(&stream));
+                drop(multiplex::Socket::start(stream).await.unwrap());
+            } else {
+                get(&with_trust(trust), &url).await.unwrap();
+            }
+            let port = service.await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            !held(port)
+        };
+        let mut attempts = 0;
+        // On a busy machine, the service may take longer than syq waits for it.
+        while !closed_first().await {
+            attempts += 1;
+            assert!(attempts < 10, "HTTP/2: {http2}");
+        }
+    }
+}
+
 /// Google Cloud Storage refuses a request that starts an upload in parts or
 /// copies an object if it leaves its length out.
 #[tokio::test(flavor = "multi_thread")]

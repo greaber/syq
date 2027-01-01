@@ -1,10 +1,10 @@
 //! Which local ports connections take, and what requests do while there is none for another.
 //!
 //! Each connection to a service takes a local port, and Linux keeps that of a closed one
-//! for a minute. So a few large batches of small files soon after each other can use up
-//! all that syq may take. It leaves some to other programs where it can, as those fail
-//! without one. A request then waits until a connection that is open has nothing else to
-//! do, or until there is a port again.
+//! for a minute, unless the service closes it first (see `tcp`). So a few large batches of
+//! small files soon after each other can use up all that syq may take. It leaves some to
+//! other programs where it can, as those fail without one. A request then waits until a
+//! connection that is open has nothing else to do, or until there is a port again.
 //!
 //! It must not fail and try again later instead. Before a connection fails for this
 //! reason, the kernel has looked at every port, which takes long enough for another
