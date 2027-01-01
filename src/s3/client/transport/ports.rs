@@ -249,37 +249,13 @@ fn shares_of(range: &str, reserved: &str) -> Option<(usize, u16)> {
     let quarter = ports().count() / 4;
     Some((quarter, ports().nth(quarter)?))
 }
-/// Here syq cannot choose which ports it takes.
 #[cfg(not(target_os = "linux"))]
 fn shares() -> (Option<usize>, Option<u16>) {
-    let port = |name| system(name).filter(|port| *port <= u16::MAX.into());
-    let (low, high) = (
-        port(c"net.inet.ip.portrange.first"),
-        port(c"net.inet.ip.portrange.last"),
-    );
-    let ports = low.zip(high).map(|(low, high)| low.abs_diff(high) + 1);
-    (ports.map(|ports| ports / 4), None)
-}
-#[cfg(not(target_os = "linux"))]
-fn system(name: &std::ffi::CStr) -> Option<usize> {
-    let mut value: libc::c_int = 0;
-    let mut length = size_of_val(&value);
-    // SAFETY: this writes at most `length` bytes into `value` and sets nothing.
-    let result = unsafe {
-        let value = (&raw mut value).cast();
-        libc::sysctlbyname(
-            name.as_ptr(),
-            value,
-            &raw mut length,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    let known = result == 0 && length == size_of_val(&value);
-    known.then(|| usize::try_from(value).ok()).flatten()
+    (None, None)
 }
 
 /// How many connections take a port towards an address.
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Taken {
     /// Those that this end closed first, and the service too by now.
@@ -295,17 +271,28 @@ fn held() -> Option<usize> {
     words.find(|word| *word == "tw")?;
     words.next()?.parse().ok()
 }
-/// What is taken towards each of these addresses in the same namespace.
+/// Whether closed connections hold ports towards one of these addresses, and more than a
+/// `quarter` of all are taken.
 #[cfg(target_os = "linux")]
-fn taken<'a>(towards: impl Iterator<Item = &'a SocketAddr>) -> Vec<Taken> {
-    let mut all = towards.map(|to| (in_table(to), Taken::default())).collect();
+fn is_short(towards: &[&SocketAddr], quarter: usize) -> bool {
+    // The number for all addresses takes no time, and is often low enough.
+    if held().is_none_or(|held| held <= FEW) {
+        return false;
+    }
+    let all = towards.iter().map(|to| (in_table(to), Taken::default()));
+    let mut all = all.collect();
     for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
         // What it says so far counts if the rest cannot be read.
         if let Ok(table) = std::fs::File::open(table) {
             let _ = count(std::io::BufReader::new(table), &mut all);
         }
     }
-    all.into_values().collect()
+    all.values()
+        .any(|taken| taken.held > FEW && taken.all > quarter)
+}
+#[cfg(not(target_os = "linux"))]
+fn is_short(_: &[&SocketAddr], _: usize) -> bool {
+    false
 }
 /// Add what a table of the system has to what is taken `towards` each of these addresses.
 #[cfg(target_os = "linux")]
@@ -325,19 +312,6 @@ fn count(
         line.clear();
     }
     Ok(())
-}
-#[cfg(not(target_os = "linux"))]
-fn held() -> Option<usize> {
-    system(c"net.inet.tcp.tw_pcbcount")
-}
-/// This system only tells the numbers for all addresses. They can be too high, and then a copy
-/// takes a round trip longer than it had to.
-#[cfg(not(target_os = "linux"))]
-fn taken<'a>(_: impl Iterator<Item = &'a SocketAddr>) -> Vec<Taken> {
-    let all = held().zip(system(c"net.inet.tcp.pcbcount"));
-    all.map(|(held, all)| Taken { held, all })
-        .into_iter()
-        .collect()
 }
 /// The address as the kernel's table has it: words of the network's bytes, each as a number of
 /// this machine.
@@ -398,21 +372,16 @@ impl Ports {
     /// nothing more, and each connection holds its port for a minute.
     ///
     /// Linux takes the same port again for a connection to another address, so each address
-    /// counts by itself.
+    /// counts by itself. Other systems do not tell how many ports are held.
     pub fn pile_up(&self, open: &HashMap<SocketAddr, usize>) -> bool {
         #[cfg(test)]
         if self.piled_up {
             return true;
         }
-        let many = || open.iter().filter(|(_, open)| **open > FEW);
-        let Some(quarter) = self.quarter.filter(|_| many().next().is_some()) else {
-            return false;
-        };
-        // The number for all addresses takes no time, and is often low enough.
-        held().is_some_and(|held| held > FEW)
-            && taken(many().map(|(to, _)| to))
-                .iter()
-                .any(|taken| taken.held > FEW && taken.all > quarter)
+        let many = open.iter().filter(|(_, open)| **open > FEW);
+        let many: Vec<_> = many.map(|(to, _)| to).collect();
+        self.quarter
+            .is_some_and(|quarter| !many.is_empty() && is_short(&many, quarter))
     }
 
     /// Make a TCP connection to `to` with `connect`, and with `patience` wait for a port if
@@ -652,11 +621,14 @@ mod tests {
 
     /// Syq looks at the addresses that it has many connections to. Connections that the service
     /// has closed first hold no port, so they don't show that others will.
+    #[cfg(target_os = "linux")]
     #[test]
     fn ports_pile_up_towards_an_address() {
         use std::net::{TcpListener, TcpStream};
-        // Linux can take a few of the ports again within this machine.
-        const MANY: usize = FEW + 50;
+        // Linux can take a few of the ports again within this machine, and if both ends close
+        // at almost the same time, both hold their ports.
+        const MORE: usize = 50;
+        const MANY: usize = FEW + MORE;
         for host in ["127.0.0.1:0", "[::1]:0"] {
             let Ok(listener) = TcpListener::bind(host) else {
                 eprintln!("skipped: this system has no IPv6");
@@ -679,26 +651,23 @@ mod tests {
                 drop(there);
                 drop(here);
             }
-            // Elsewhere, syq only knows the numbers for all addresses.
-            let linux = cfg!(target_os = "linux");
-            let one = connect();
-            assert!(!linux || !pile_up(FEW + 1, 0));
-            drop(one);
+            let mut open = vec![connect()];
+            assert!(!pile_up(MANY, 0));
             for _ in 0..MANY {
                 let (here, there) = connect();
                 drop(here);
                 drop(there);
             }
             let began = std::time::Instant::now();
-            while !pile_up(FEW + 1, FEW) {
+            while !pile_up(MANY, FEW) {
                 assert!(began.elapsed() < Duration::from_secs(20), "{host}");
                 std::thread::sleep(Duration::from_millis(10));
             }
             assert!(!pile_up(FEW, FEW));
-            assert!(!linux || !pile_up(FEW + 1, MANY));
-            let _open: Vec<_> = (0..100).map(|_| connect()).collect();
-            assert!(pile_up(FEW + 1, MANY));
-            assert!(!pile_up(FEW + 1, shares().0.unwrap()));
+            let quarter = MANY + MORE;
+            assert!(!pile_up(MANY, quarter));
+            open.extend((0..2 * MORE).map(|_| connect()));
+            assert!(pile_up(MANY, quarter));
         }
     }
 
