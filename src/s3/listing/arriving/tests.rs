@@ -1,0 +1,271 @@
+//! The reader against the SDK's own, on responses in pieces of any size.
+use super::*;
+use crate::s3::listing::{engine::Store, read_by_sdk, S3};
+use aws_smithy_runtime_api::{
+    client::{
+        http::{HttpConnector, HttpConnectorFuture},
+        orchestrator::{HttpRequest, HttpResponse},
+        result::ConnectorError,
+    },
+    http::StatusCode,
+};
+use std::{collections::VecDeque, future::Future, time::Duration};
+
+/// A body that comes in pieces, each after a while. It can break off.
+struct Pieces {
+    pieces: VecDeque<Bytes>,
+    breaks: bool,
+    ended: bool,
+    wait: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+impl Body for Pieces {
+    type Data = Bytes;
+    type Error = BoxError;
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        if self.ended {
+            return Poll::Ready(None);
+        }
+        let sleep = || Box::pin(tokio::time::sleep(Duration::from_millis(1)));
+        ready!(self.wait.get_or_insert_with(sleep).as_mut().poll(cx));
+        self.wait = None;
+        self.ended = self.pieces.is_empty();
+        Poll::Ready(match self.pieces.pop_front() {
+            Some(piece) => Some(Ok(Frame::data(piece))),
+            None if self.breaks => Some(Err("the connection was lost".into())),
+            None => None,
+        })
+    }
+}
+
+/// Answers every request with the next of these documents, in pieces of so many
+/// bytes. One that is not whole breaks off.
+#[derive(Debug, Clone)]
+struct Answers(Arc<Mutex<VecDeque<(String, bool)>>>, usize);
+impl HttpConnector for Answers {
+    fn call(&self, _: HttpRequest) -> HttpConnectorFuture {
+        let Some((document, whole)) = self.0.lock().unwrap().pop_front() else {
+            return HttpConnectorFuture::ready(Err(ConnectorError::user("no more".into())));
+        };
+        let pieces = document.as_bytes().chunks(self.1);
+        let body = Pieces {
+            pieces: pieces.map(Bytes::copy_from_slice).collect(),
+            breaks: !whole,
+            ended: false,
+            wait: None,
+        };
+        let body = SdkBody::from_body_1_x(body);
+        HttpConnectorFuture::ready(Ok(HttpResponse::new(
+            StatusCode::try_from(200).unwrap(),
+            body,
+        )))
+    }
+}
+
+fn store(documents: impl IntoIterator<Item = (String, bool)>, piece: usize) -> S3 {
+    let answers = Answers(Arc::new(Mutex::new(documents.into_iter().collect())), piece);
+    let client = crate::s3::client::throttling_tests::client(answers);
+    S3 {
+        client,
+        bucket: "bucket".into(),
+        divides: false,
+    }
+}
+
+/// What the SDK makes of a document.
+async fn by_sdk(document: &str) -> Option<Listed> {
+    let store = store([(document.to_owned(), true)], 1 << 20);
+    let response = store.client.list_objects_v2().bucket("bucket");
+    let mut listed = read_by_sdk(&response.send().await.ok()?).ok()?;
+    listed.decode().ok()?;
+    Some(listed)
+}
+
+/// What the reader makes of it, if it does not leave it to the SDK.
+fn by_reader(document: &str, piece: usize) -> Option<Listed> {
+    let (mut parser, mut arrived) = (Parser::default(), Vec::new());
+    for piece in document.as_bytes().chunks(piece) {
+        arrived.extend_from_slice(piece);
+        parser.read(&arrived);
+    }
+    let whole = parser.ended && arrived[parser.used..].trim_ascii().is_empty();
+    let mut listed = whole.then_some(parser.listed)?;
+    listed.decode().ok()?;
+    Some(listed)
+}
+
+fn page(head: &str, objects: &str, tail: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">{head}{objects}{tail}</ListBucketResult>"
+    )
+}
+const MORE: &str = "<Name>bucket</Name><Prefix>p/</Prefix><NextContinuationToken>1ueGcxLPRx1Tr/XYExHnhbYLgveDs2J/wm36Hy4vbOwM=</NextContinuationToken><KeyCount>2</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>true</IsTruncated>";
+const LAST: &str = "<IsTruncated>false</IsTruncated>";
+const OBJECT: &str = "<Contents><Key>p/a</Key><LastModified>2018-07-09T20:39:21.000Z</LastModified><ETag>&quot;0123456789abcdef0123456789abcdef&quot;</ETag><ChecksumAlgorithm>CRC32</ChecksumAlgorithm><ChecksumType>FULL_OBJECT</ChecksumType><Size>42</Size><StorageClass>STANDARD</StorageClass></Contents>";
+
+#[tokio::test]
+async fn reads_what_the_sdk_reads() {
+    let read = [
+        page(MORE, OBJECT, ""),
+        page("", "", LAST),
+        // Backblaze B2 indents, Cloudflare R2 says at the end how it encodes.
+        page("\n  <Name>b</Name>\n", "  <Contents>\n    <ETag>\"x\"</ETag>\n    <Key>p/a b</Key>\n    <LastModified>2027-01-01T06:53:56.700Z</LastModified>\n    <Size>1</Size>\n  </Contents>\n", "<IsTruncated>false</IsTruncated>\n"),
+        page("<Name>b</Name>", "<Contents><Key>p%2Fa%20b%25</Key><Size>1</Size></Contents><Contents><Key>p%2Fc+d%2B</Key><Size>2</Size></Contents>", "<IsTruncated>false</IsTruncated><EncodingType>url</EncodingType>"),
+        // Names as they are, which look encoded.
+        page("", "<Contents><Key>p/100%25+1</Key><Size>1</Size></Contents>", LAST),
+        page("<EncodingType>url</EncodingType>", "<Contents><Key>p/%C3%A9%F0%9F%98%80</Key><Size>1</Size></Contents>", LAST),
+        page("", "<Contents><Key>p/é&amp;&lt;&gt;&apos;&#x1F600;&#233;</Key><Size>1</Size></Contents>", LAST),
+        page(MORE, "<CommonPrefixes><Prefix>p/a/</Prefix></CommonPrefixes><CommonPrefixes><Prefix>p/b/</Prefix></CommonPrefixes>", ""),
+        page("<Prefix/><Delimiter/>", "<Contents><Owner><ID>1</ID><DisplayName>me</DisplayName></Owner><Key>k</Key><Size>18446744073709551</Size><StorageClass>GLACIER</StorageClass></Contents>", LAST),
+        // Neither truncated nor not.
+        page("", OBJECT, ""),
+        page("", "<Contents><Key>k</Key><Size>1</Size><LastModified>1999-12-31T23:59:59Z</LastModified></Contents><Contents><Key>l</Key><Size>1</Size><LastModified>2024-02-29T00:00:00.123456789Z</LastModified></Contents>", LAST),
+        page("<IsTruncated>true</IsTruncated><NextContinuationToken></NextContinuationToken>", OBJECT, ""),
+        page("", &OBJECT.replace("STANDARD", "A&amp;B"), LAST),
+        page("", OBJECT, LAST).replace("<ListBucketResult ", "<ListBucketResult xmlns:x=\"b\" "),
+        page("", OBJECT, LAST) + "\n",
+        page("", OBJECT, LAST).replace("\"?>", "\" standalone=\"yes\"?>"),
+        // Google Cloud Storage.
+        "<?xml version='1.0' encoding='UTF-8'?><ListBucketResult xmlns='http://doc.s3.amazonaws.com/2006-03-01'><Name>b</Name><Prefix>p%2F</Prefix><MaxKeys>1000</MaxKeys><EncodingType>url</EncodingType><IsTruncated>false</IsTruncated><Contents><Key>p%2Fa</Key><Generation>1767225600000000</Generation><MetaGeneration>1</MetaGeneration><LastModified>2027-01-01T08:00:00.123Z</LastModified><ETag>\"0123456789abcdef0123456789abcdef\"</ETag><Size>4</Size></Contents><KeyCount>1</KeyCount></ListBucketResult>".to_owned(),
+    ];
+    for document in &read {
+        let expected = by_sdk(document).await;
+        assert!(expected.is_some(), "{document}");
+        for piece in [1, 7, 100, 1 << 20] {
+            assert_eq!(by_reader(document, piece), expected, "{piece}: {document}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn leaves_to_the_sdk_what_it_does_not_know() {
+    let left = [
+        page("<!-- > -->", OBJECT, LAST),
+        page("", "<Contents><Key><![CDATA[a<b]]></Key><Size>1</Size></Contents>", LAST),
+        page("", "<Contents><Key>k</Key><Size>-1</Size></Contents>", LAST),
+        page("", "<Contents><Key>k</Key></Contents>", LAST),
+        page("", "<Contents><Size>1</Size></Contents>", LAST),
+        page("", "<Contents><Key/><Size>1</Size></Contents>", LAST),
+        page("", "<Contents><Key>k</Key><Size>1</Size><LastModified>2018-07-09T20:39:21+02:00</LastModified></Contents>", LAST),
+        page("", "<Contents><Key>k</Key><Size>1</Size><LastModified>yesterday</LastModified></Contents>", LAST),
+        page("<IsTruncated>maybe</IsTruncated>", OBJECT, ""),
+        page("<IsTruncated>false</IsTruncated><NextContinuationToken/>", OBJECT, ""),
+        page("", "<Contents><Key>a&nbsp;b</Key><Size>1</Size></Contents>", LAST),
+        "<Error><Code>InternalError</Code></Error>".to_owned(),
+        page("", OBJECT, LAST).replace("ListBucketResult", "s3:ListBucketResult"),
+        page("", OBJECT, LAST).replace("</ListBucketResult>", ""),
+        page("", OBJECT, LAST) + "<Error/>",
+        page("", OBJECT, LAST).replace("<ListBucketResult ", "<ListBucketResult xmlns:x=\"a>b\" "),
+        // A name with a prefix can stand for the same.
+        page("", &OBJECT.replace("Contents", "s3:Contents"), LAST),
+        page("", &OBJECT.replace("<Key>", "<Key info=\"a>b\">"), LAST),
+        page("<EncodingType>&#117;rl</EncodingType>", &OBJECT.replace("p/a", "p/a%20b"), LAST),
+        page("", &OBJECT.replace("<Size>", "<A><B></A></B><Size>"), LAST),
+        page("", &OBJECT.replace("2018-07-09", "2018-02-29"), LAST),
+        page("", OBJECT, LAST).replace("<ListBucketResult ", "<ListBucketResult broken "),
+        page("", OBJECT, LAST).replace("<ListBucketResult ", "<ListBucketResult a='b\" "),
+        page("", OBJECT, LAST).replace("<ListBucketResult ", "<ListBucketResult a=\"&b;\" "),
+        page("", OBJECT, LAST).replace("<ListBucketResult ", "<ListBucketResult 1=\"b\" "),
+        page("", OBJECT, LAST).replace("<ListBucketResult ", "<ListBucketResult a=\"<\" "),
+        page("<MaxKeys>many</MaxKeys>", OBJECT, LAST),
+        page(&format!("<Prefix>{OBJECT}</Prefix>"), "", LAST),
+        page("", &OBJECT.replace("<Size>", "<RestoreStatus><IsRestoreInProgress>so</IsRestoreInProgress></RestoreStatus><Size>"), LAST),
+        String::new(),
+    ];
+    for document in &left {
+        for piece in [1, 50, 1 << 20] {
+            assert_eq!(by_reader(document, piece), None, "{document}");
+        }
+        // Nothing is lost on the way to the SDK.
+        let retries = std::iter::repeat_n((document.clone(), true), 3);
+        let listed = store(retries, 10)
+            .request("", false, None, None, 1000)
+            .await;
+        let expected = by_sdk(document).await;
+        let keys = |entries: Vec<Entry>| entries.into_iter().map(|entry| entry.key);
+        assert_eq!(
+            listed
+                .ok()
+                .map(|page| keys(page.entries).collect::<Vec<_>>()),
+            expected
+                .filter(|listed| listed.truncated.is_some())
+                .map(|listed| keys(listed.entries).collect()),
+            "{document}"
+        );
+    }
+}
+
+/// What it cannot read is not looked at again with each piece that arrives.
+#[test]
+fn gives_up_once() {
+    let document = many(1000).replace("<Name>", "<!-- --><Name>");
+    let (mut parser, mut looked) = (Parser::default(), 0);
+    for end in (0..document.len()).step_by(1000) {
+        looked += usize::from(!parser.unknown);
+        parser.read(&document.as_bytes()[..end]);
+    }
+    assert!(parser.unknown && looked < 50, "{looked}");
+}
+
+fn many(count: usize) -> String {
+    let object = |i| OBJECT.replace("p/a", &format!("p/{i:04}"));
+    page(MORE, &(0..count).map(object).collect::<String>(), "")
+}
+
+/// From far away, the rest of a page takes much longer than its start.
+#[tokio::test(start_paused = true)]
+async fn tells_what_a_page_begins_with_before_the_rest() {
+    let store = store([(many(1000), true)], 8192);
+    let (begun, told) = oneshot::channel();
+    let started = tokio::time::Instant::now();
+    let page = async {
+        let page = store.page_begun("p/", None, None, begun).await.unwrap();
+        (page, started.elapsed())
+    };
+    let told = async { (told.await.unwrap(), started.elapsed()) };
+    let ((page, whole), (begun, first)) = tokio::join!(page, told);
+    assert_eq!(page.entries.len(), 1000);
+    assert!((16..40).contains(&begun.len()), "{}", begun.len());
+    assert_eq!(page.entries[..begun.len()], begun);
+    assert!(first * 10 < whole, "{first:?} {whole:?}");
+}
+
+/// It is only told once it is certain that others follow and what the names are.
+#[tokio::test]
+async fn what_is_uncertain_is_not_told() {
+    const MORE: &str =
+        "<IsTruncated>true</IsTruncated><NextContinuationToken>t</NextContinuationToken>";
+    const URL: &str = "<EncodingType>url</EncodingType>";
+    for (head, name, tail, certain) in [
+        (MORE, "p/", "", true),
+        ("", "p/", MORE, false),
+        (LAST, "p/", "", false),
+        (MORE, "p%2F", URL, false),
+        (&format!("{URL}{MORE}"), "p%2F", "", true),
+    ] {
+        let object = |i| OBJECT.replace("p/a", &format!("{name}{i:04}"));
+        let document = page(head, &(0..50).map(object).collect::<String>(), tail);
+        let store = store([(document.clone(), true)], 4096);
+        let (begun, told) = oneshot::channel();
+        let (page, told) = tokio::join!(store.page_begun("", None, None, begun), told);
+        assert_eq!(page.unwrap().entries.len(), 50);
+        assert_eq!(told.is_ok(), certain, "{document}");
+        assert!(told.is_err() || told.unwrap()[1].key == "p/0001");
+    }
+}
+
+/// A response that breaks off is asked for again, and only the next one counts.
+#[tokio::test]
+async fn a_page_that_breaks_off_is_read_anew() {
+    let half = many(700);
+    let store = store(
+        [(half[..half.len() / 2].to_owned(), false), (many(3), true)],
+        5000,
+    );
+    let (begun, told) = oneshot::channel();
+    let (page, told) = tokio::join!(store.page_begun("p/", None, None, begun), told);
+    assert_eq!(page.unwrap().entries.len(), 3);
+    assert!(told.unwrap().len() >= ENOUGH);
+}

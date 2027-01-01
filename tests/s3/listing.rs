@@ -1893,13 +1893,14 @@ fn explicit_download_directories_share_the_first_listing_round() {
             .collect::<Vec<_>>();
         // The third directory gets a chance to reuse a connection, even
         // with room to start all three together.
-        assert_eq!(pages.last(), Some(&"LIST third/"), "{requests:?}");
-        pages.sort_unstable();
-        assert_eq!(
-            pages,
-            ["LIST left/", "LIST left/", "LIST right/", "LIST third/"],
-            "{requests:?}"
-        );
+        let first = |of: &str| pages.iter().position(|page| *page == of);
+        let others = first("LIST left/").max(first("LIST right/"));
+        assert!(others < first("LIST third/"), "{requests:?}");
+        // The first goes on, which can take requests further ahead.
+        let left = pages.iter().filter(|page| **page == "LIST left/").count();
+        assert!((2..=6).contains(&left), "{requests:?}");
+        pages.retain(|page| *page != "LIST left/");
+        assert_eq!(pages, ["LIST right/", "LIST third/"], "{requests:?}");
     }
 }
 

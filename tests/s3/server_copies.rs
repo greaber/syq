@@ -86,6 +86,11 @@ pub(super) fn serve(
             fields.push(("Content-Length".into(), OBJECT.len().to_string()));
             reply(socket, 200, &fields, b"", true)
         }
+        "HEAD" if case == "from-server-many" && path.ends_with(|last: char| last.is_ascii_digit()) => {
+            let mut fields = fields;
+            fields.push(("Content-Length".into(), "1".into()));
+            reply(socket, 200, &fields, b"", true)
+        }
         "HEAD" => reply(socket, 404, &[], b"", true),
         "GET" if case == "from-server-report" && query.contains("list-type=2") => reply(
             socket, 200, &[],
@@ -110,6 +115,20 @@ pub(super) fn serve(
         "DELETE" if case.starts_with("from-server-prune") => {
             assert!(path.starts_with("/bucket/backup/extra"));
             reply(socket, 204, &[], b"", false);
+        }
+        "GET" if case == "from-server-many" && query.contains("list-type=2") => {
+            // Two pages, and no request for a range of them.
+            assert!(field("start-after").is_none());
+            let (next, objects) = match field("continuation-token") {
+                None => ("<NextContinuationToken>1</NextContinuationToken>", 0..1000),
+                Some(_) => ("", 1000..1500),
+            };
+            let more = !next.is_empty();
+            let objects: String = objects
+                .map(|n| format!("<Contents><Key>stored/{n:04}</Key><Size>1</Size></Contents>"))
+                .collect();
+            let list = format!("<ListBucketResult><IsTruncated>{more}</IsTruncated>{next}{objects}</ListBucketResult>");
+            reply(socket, 200, &[], list.as_bytes(), false);
         }
         "GET" if query.contains("list-type=2") => reply(
             socket,
@@ -314,6 +333,28 @@ fn upload_with_limited_descriptors(
     ]);
     nofile::set_child_nofile_limit(&mut command, limit);
     command.args(options).capture_output().unwrap()
+}
+
+/// Before pruning, a copy can have to look at its source once more, if that was listed in
+/// ranges. Nothing is signed any more by then, so a signed copy that prunes lists it in
+/// another way.
+#[test]
+fn a_signed_download_that_prunes_does_not_list_in_ranges() {
+    let lab = Lab::start("many");
+    std::fs::create_dir(lab.path("server-home/restored")).unwrap();
+    std::fs::write(lab.path("server-home/restored/extra"), "x").unwrap();
+    let mut command = lab.command(Path::new(env!("CARGO_BIN_EXE_syq")));
+    let output = command
+        .env("SYQ_TEST_S3_ORDERED_LISTINGS", "1")
+        .args(["--from", "s3://bucket", "--srcs-in", "stored"])
+        .args(["--to", "server", "--into", "restored"])
+        .args(["--prune", "--dry-run"])
+        .capture_output()
+        .unwrap();
+    let text = output_text(&output);
+    assert!(output.status.success(), "{text}\n{}", lab.requests());
+    assert!(text.contains("1 deletion planned"), "{text}");
+    assert!(!lab.requests().contains("stored/extra"));
 }
 
 #[test]
