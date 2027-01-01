@@ -3,7 +3,6 @@ use super::http1::headers;
 use aws_smithy_checksums::ChecksumAlgorithm::{self, Crc32, Crc32c, Crc64Nvme, Sha1, Sha256};
 use base64::Engine as _;
 use bytes::Bytes;
-use md5_many::Md5Many;
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
 
 /// In the order in which the SDK prefers them.
@@ -36,6 +35,23 @@ fn told(head: &[u8]) -> Option<(usize, Vec<u8>)> {
     let engine = base64::engine::general_purpose::STANDARD;
     // That of parts has their number at the end.
     Some((rank, engine.decode(value).ok()?))
+}
+
+/// The MD5s of each of these `contents`.
+fn hashes(contents: &[&[u8]]) -> Vec<[u8; 16]> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        // Together, they take a fraction of the time.
+        let mut hashes = vec![[0; 16]; contents.len()];
+        md5_many::Md5Many::new().hash_many(contents, &mut hashes);
+        hashes
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        use md5::Digest as _;
+        let hash = |contents: &&[u8]| md5::Md5::digest(contents).into();
+        contents.iter().map(hash).collect()
+    }
 }
 
 /// The MD5 that an ETag seems to be.
@@ -114,26 +130,22 @@ impl Receipts {
 
     /// The checksums of each of these `contents`.
     pub fn sums(&self, contents: &[&[u8]]) -> Vec<Sums> {
-        // It takes a fraction of the time to hash many together.
-        const TOGETHER: usize = 32;
         let wanted = self.wanted.load(Relaxed);
         let wants = |which: usize| wanted & 1 << which != 0;
-        let mut sums = Vec::with_capacity(contents.len());
-        for some in contents.chunks(TOGETHER) {
-            let mut md5 = [[0; 16]; TOGETHER];
-            if wants(MD5) {
-                Md5Many::new().hash_many(some, &mut md5[..some.len()]);
-            }
-            sums.extend(some.iter().zip(md5).map(|(contents, md5)| {
-                let of = |which| wants(which).then(|| checksum(which, contents));
-                Sums {
-                    crc64nvme: of(CRC64NVME).and_then(|sum| sum[..].try_into().ok()),
-                    crc32c: of(CRC32C).and_then(|sum| sum[..].try_into().ok()),
-                    md5: wants(MD5).then_some(md5),
-                }
-            }));
+        let mut md5 = match wants(MD5) {
+            true => hashes(contents),
+            false => Vec::new(),
         }
-        sums
+        .into_iter();
+        let sums = contents.iter().map(|contents| {
+            let of = |which| wants(which).then(|| checksum(which, contents));
+            Sums {
+                crc64nvme: of(CRC64NVME).and_then(|sum| sum[..].try_into().ok()),
+                crc32c: of(CRC32C).and_then(|sum| sum[..].try_into().ok()),
+                md5: md5.next(),
+            }
+        });
+        sums.collect()
     }
 
     /// Whether this can be the answer to an upload with these `sums`.
@@ -234,10 +246,8 @@ mod tests {
         let engine = base64::engine::general_purpose::STANDARD;
         let base64 = |rank, text: &[u8]| engine.encode(checksum(rank, text));
         let hex = |text: &[u8]| {
-            let md5 = md5_many::md5(text);
-            md5.iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>()
+            let digits = hashes(&[text])[0].map(|byte| format!("{byte:02x}"));
+            digits.concat()
         };
         let files: Vec<Vec<u8>> = (0..70).map(|n| format!("file {n}").into()).collect();
         let files: Vec<&[u8]> = files.iter().map(|file| &file[..]).collect();

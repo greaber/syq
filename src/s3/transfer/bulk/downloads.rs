@@ -22,6 +22,7 @@ fn is_absent(error: &anyhow::Error) -> bool {
 }
 
 /// What came of writing a file.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 enum Put {
     There,
     /// Something else has its name.
