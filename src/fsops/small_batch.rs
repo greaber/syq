@@ -2831,10 +2831,9 @@ impl FsOps {
         let (source, metadata) = self
             .registered_source_target(&clone.source)
             .and_then(|target| {
-                open_registered_source(&target, self.inode_preservation.open_noatime)
+                open_registered_source_known(&target, self.inode_preservation.open_noatime)
             })
-            .and_then(|file| {
-                let metadata = file.metadata()?;
+            .and_then(|(file, metadata)| {
                 let now = fingerprint(&metadata);
                 anyhow::ensure!(now == clone.scanned, "the source changed");
                 Ok((file, metadata))
