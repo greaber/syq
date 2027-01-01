@@ -6,15 +6,18 @@ const MAX_BODY = 16 * 1024;
 const MAX_REPORTS_PER_DAY = 1000;
 const MAX_MAILS_PER_DAY = 20;
 
-const WORDS = /^[\w.,:/@+ -]*$/;
-// What a report can hold, with the most characters and, where syq filled it
-// in, the characters that it uses.
+// What a report can hold, with the most characters and, for what syq knows
+// and people cannot edit, the characters that it uses.
 const FIELDS = {
-  event: [200, /^[a-z][a-z0-9-]*( [\w.:/@+-]+)*$/],
-  details: [1000, WORDS],
-  version: [100, WORDS],
-  command: [40, WORDS],
-  system: [40, WORDS],
+  event: [40, /^[a-z][a-z0-9-]*$/],
+  place: [200, /^[\w./:@+-]*$/],
+  details: [1000, /^[\w.,:/@+ -]*$/],
+  version: [100, /^[\w.+-]*$/],
+  command: [1000, /^[\w.,:/@+= -]*$/],
+  system: [40, /^[\w-]*$/],
+  variables: [1000, /^[\w ,]*$/],
+  message: [2000],
+  stack: [1000, /^[\w-]*$/],
   answer: [300],
   comment: [8000],
   contact: [200],
@@ -39,8 +42,8 @@ export default {
     ).bind(day).first();
     if (today.reports >= MAX_REPORTS_PER_DAY) return say(503, "too many reports today");
     const same = await env.DB.prepare(
-      "SELECT COUNT(*) AS reports FROM reports WHERE event = ?1 AND version IS ?2",
-    ).bind(report.event, report.version).first();
+      "SELECT COUNT(*) AS reports FROM reports WHERE event = ?1 AND version IS ?2 AND place IS ?3",
+    ).bind(report.event, report.version, report.place).first();
     const news = same.reports === 0 || report.comment || report.contact;
     const mail = Boolean(news) && today.mails < MAX_MAILS_PER_DAY;
 
@@ -101,14 +104,14 @@ export function check(text) {
 }
 
 function message(report, number, env) {
-  const version = report.version ? ` in ${report.version}` : "";
+  const where = (report.place ? ` at ${report.place}` : "") + (report.version ? ` in ${report.version}` : "");
   const lines = Object.keys(FIELDS)
     .filter((name) => report[name])
     .map((name) => `${name}: ${report[name]}`);
   return {
     from: { name: "syq reports", email: env.MAIL_FROM },
     to: env.MAIL_TO,
-    subject: `syq: unexpected ${report.event}${version}`,
-    text: `${lines.join("\n")}\n\nReport ${number} of this event${version || " without a version"}.\n`,
+    subject: `syq: ${report.event}${where}`,
+    text: `${lines.join("\n")}\n\nReport ${number} of this.\n`,
   };
 }
