@@ -352,7 +352,7 @@ impl Told {
         (target, takes): (&[u8], &Judge<'_>),
         preview: bool,
     ) -> Result<Compared> {
-        while !self.unanswered.is_empty() && !self.mostly_differs() {
+        while !self.unanswered.is_empty() {
             self.take(dst)?;
         }
         let (mut directories, mut others, mut bytes) = (Vec::new(), Vec::new(), 0);
@@ -386,16 +386,14 @@ impl Told {
             "SYQ_TEST_COMPARED_DIRECTORIES",
             format_args!("same {} of {}", self.groups.0, self.groups.1),
         );
-        let same = std::mem::take(&mut self.same);
-        self.discard(dst);
         let mut looked_up = HashMap::new();
         if !directories.is_empty() || !others.is_empty() {
             // It fails if something can't be inspected, as that can be there. A preview
-            // asks as `planner::batch_lookup` does.
-            let request = match preview {
-                true => Request::plan_batch(&[&directories[..], &others].concat(), &[], true),
-                false => Request::plan_batch(&directories, &others, true),
-            };
+            // asks for all in one way (`planner::batch_lookup`).
+            if preview {
+                directories.append(&mut others);
+            }
+            let request = Request::plan_batch(&directories, &others, true);
             let response = request.map(|request| dst.call(request)).transpose()?;
             // Otherwise the planner asks itself, and reports what fails.
             if let Some(Response::BatchPlan {
@@ -403,16 +401,19 @@ impl Told {
                 others: found_others,
             }) = response
             {
+                let is_all = found_others
+                    .as_ref()
+                    .is_none_or(|it| it.len() == others.len());
                 ensure!(
-                    found.len() >= directories.len(),
-                    "a lookup left out directories"
+                    found.len() == directories.len() && is_all,
+                    "a lookup left out names"
                 );
                 let found = found.into_iter().chain(found_others.into_iter().flatten());
                 looked_up.extend(directories.into_iter().chain(others).zip(found));
             }
         }
         Ok(Compared {
-            same,
+            same: self.same,
             looked_up,
             sent: dst.requests_sent().unwrap_or_default(),
         })
@@ -818,22 +819,7 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_looked_up_or_waited_for_in_vain() {
-        // The first answer shows that most has changed. Nobody waits for the others.
-        let others = Some(vec![None; 6]);
-        let directories = vec![None; 4];
-        let (settled, dst) = settled(vec![
-            compared(&[None]),
-            compared(&[None]),
-            compared(&[None]),
-            Response::BatchPlan {
-                directories,
-                others,
-            },
-        ]);
-        assert_eq!((looked_up(&dst).len(), dst.taken), (10, 2));
-        assert!(settled.unwrap().same.is_empty());
-        // If the receiver can't tell, the planner asks.
+    fn the_planner_asks_what_the_lookup_cannot_tell() {
         let all = || {
             vec![
                 compared(&[Some(false)]),
@@ -844,8 +830,9 @@ mod tests {
         for failed in [
             Response::Err("denied".into()),
             Response::BatchPlanDeferred,
+            // A directory can't be searched.
             Response::BatchPlan {
-                directories: vec![None, None, None],
+                directories: vec![None; 3],
                 others: None,
             },
         ] {
@@ -881,6 +868,22 @@ mod tests {
                 let (settled, _) = settled(answers);
                 assert!(settled.is_err(), "{wrong:?} at {place}");
             }
+        }
+        let short = |directories: usize, others: usize| Response::BatchPlan {
+            directories: vec![None; directories],
+            others: Some(vec![None; others]),
+        };
+        for (answer, is_right) in [
+            (short(2, 2), true),
+            (short(1, 3), false),
+            (short(2, 1), false),
+        ] {
+            let answers = vec![
+                compared(&[Some(false)]),
+                compared(&[Some(false)]),
+                compared(&[None]),
+            ];
+            assert_eq!(settled_with(answers, answer).0.is_ok(), is_right);
         }
     }
 
