@@ -955,6 +955,12 @@ fn a_longer_way_is_not_a_cost() {
         .map(|(there, tls)| (millis(there), millis(there + tls)))
         .collect();
     assert!(cost(&times) < 300.0, "{}", cost(&times));
+    // If it is not known how far away they are, they seem to cost what the later half took longer.
+    let ahead = Ahead::default();
+    let ready = times.iter().map(|(_, ready)| Some(Instant::now() + *ready));
+    ahead.ready(ready.collect(), millis(4), Duration::ZERO, true);
+    let unknown = ahead.cost().unwrap().all.unwrap() * 1e6;
+    assert!((1500.0..2000.0).contains(&unknown), "{unknown}");
     // A slow path or service lets one through after another.
     for each in [500, 1000, 3000, 7000, 20_000] {
         let mut times = times.clone();

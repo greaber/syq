@@ -447,31 +447,40 @@ impl Ahead {
             let few = seen.failed.iter().take(together.go_on.few);
             few.filter(|failed| !**failed).count()
         };
-        let of_all = |time: &dyn Fn(usize) -> Option<Instant>| {
-            let times = seen.went_on.iter().map(|place| time(*place));
-            let times = times.chain(std::iter::repeat(None));
-            times.take(at_once).collect::<Vec<_>>()
+        let mut started = vec![None; seen.ready.len()];
+        for (place, at) in &seen.started {
+            started[*place] = Some(*at);
+        }
+        // When each was ready, and when it would have been without its way.
+        let times = |place: usize| {
+            let ready = seen.ready[place];
+            let way = seen.there[place].zip(started[place]);
+            let without_way = way.zip(ready).and_then(|((there, started), ready)| {
+                // With TLS 1.3, the handshake takes one more round trip after the one to connect.
+                // If the first attempt to connect got lost, it was repeated after whole seconds.
+                let way = there.saturating_duration_since(started).subsec_nanos();
+                ready.checked_sub(2 * Duration::from_nanos(way.into()))
+            });
+            (ready, without_way)
         };
-        let ready = of_all(&|place| seen.ready[place]);
+        let went_on = seen.went_on.iter().map(|place| times(*place));
+        let went_on = went_on.chain(std::iter::repeat((None, None)));
+        let (ready, without_way): (Vec<_>, Vec<_>) = went_on.take(at_once).unzip();
+        let (path, spaced) = (HANDSHAKE * seen.each, seen.spaced);
+        // The connections need it to go on.
+        drop(seen);
         let all = spread(&ready).map(|each| {
             // The network can send connections to the same address to places at different
             // distances. The nearest are ready first, so the later half may only have had a
-            // longer way. TLS takes as long again as connecting did, unless an attempt got
-            // lost, which is repeated after whole seconds.
-            let started: HashMap<_, _> = seen.started.iter().copied().collect();
-            let without_way = of_all(&|place| {
-                let (there, ready) = (seen.there[place]?, seen.ready[place]?);
-                let way = there.saturating_duration_since(*started.get(&place)?);
-                ready.checked_sub(2 * Duration::from_nanos(way.subsec_nanos().into()))
-            });
-            let least = spread(&without_way).unwrap_or_default();
+            // longer way.
+            let least = spread(&without_way).unwrap_or(each);
             // On a slow path, those with a longer way find the nearest still in line, and that hides
             // some of the cost. But then none come closer together than it takes.
             each.min(least.max(closest(&ready)))
         });
         Some(Cost {
-            path: (HANDSHAKE * seen.each).as_secs_f64(),
-            spaced: seen.spaced,
+            path: path.as_secs_f64(),
+            spaced,
             all: all.map(|all| all.as_secs_f64()),
         })
     }
