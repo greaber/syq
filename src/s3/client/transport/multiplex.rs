@@ -239,6 +239,17 @@ impl Available {
     }
 }
 
+/// Whether source checks tried to start a shared pool on this origin.
+#[derive(Default, Debug, PartialEq, Eq)]
+enum SourceOffers {
+    #[default]
+    None,
+    Tried,
+    /// Keep the working streams, but don't try a new handshake on each
+    /// check or when the copy moves on to reading the files.
+    Failed,
+}
+
 #[derive(Default, Debug)]
 struct Origin {
     active: usize,
@@ -246,9 +257,7 @@ struct Origin {
     /// Check again for ready sockets at this many active requests.
     look_again: usize,
     http1: bool,
-    /// An extra handshake failed during source checks. Keep using
-    /// the streams we have without asking again for each name.
-    check_open_failed: bool,
+    source_offers: SourceOffers,
     sweeping: bool,
     available: Arc<Available>,
     setup: Duration,
@@ -263,6 +272,13 @@ enum Choice {
 }
 
 impl Origin {
+    fn use_http1(&mut self) {
+        self.http1 = true;
+        self.ready.clear();
+        self.available.reads.notify_waiters();
+        self.available.uploads.notify_waiters();
+    }
+
     fn release(&self, socket: &Socket) {
         socket.busy.fetch_sub(1, Relaxed);
         socket.idle.store(false, Relaxed);
@@ -386,6 +402,8 @@ pub(super) struct Turn {
     opening: Option<Arc<Pools>>,
     wait: Option<(Arc<Available>, Duration)>,
     replacement: bool,
+    /// A source check or a read using the pool started by those checks.
+    by_name: bool,
     /// Once the request has been submitted, abandoning it can mean the
     /// connection has stalled. A retry must get a different one.
     pending: bool,
@@ -448,6 +466,11 @@ impl Pools {
         {
             return None;
         }
+        let by_name = lookup
+            || (state.source_offers != SourceOffers::None
+                && request.method() != Method::PUT
+                && !list
+                && !callback());
         state.active += 1;
         let mut turn = Turn {
             origin: origin.clone(),
@@ -455,24 +478,28 @@ impl Pools {
             opening: None,
             wait: None,
             replacement,
+            by_name,
             pending: false,
         };
         // After the first lookup connection, don't wait for busy
         // streams or open a new connection just because they are full.
         // The usual pool can reuse connections from earlier checks.
         // With no free port, first_free can still take a spare stream.
-        let reuse_only = if lookup {
+        let reuse_only = if by_name && state.source_offers == SourceOffers::Failed {
+            true
+        } else if lookup {
             // A second connection is worth a handshake only if it can
             // do more than the ordinary connections we started with.
-            state.check_open_failed
-                || match &best {
-                    Choice::Ready(socket) => {
-                        socket.sender.current_max_send_streams() <= INDEPENDENT
-                    }
-                    _ => !state.ready.is_empty(),
-                }
+            match &best {
+                Choice::Ready(socket) => socket.sender.current_max_send_streams() <= INDEPENDENT,
+                _ => !state.ready.is_empty(),
+            }
         } else {
-            replacement || short_plan
+            // Without a prepared count (for example with retries off),
+            // retain the usual threshold for the first few reads.
+            replacement
+                || short_plan
+                || (by_name && extra_reads.is_none() && state.active <= INDEPENDENT)
         };
         if reuse_only && !matches!(best, Choice::Ready(_)) {
             return Some(turn);
@@ -524,6 +551,9 @@ impl Pools {
             false
         };
         if grow {
+            if lookup {
+                state.source_offers = SourceOffers::Tried;
+            }
             state.opening += 1;
             turn.opening = Some(self.clone());
         } else if let Choice::Ready(socket) = best {
@@ -763,21 +793,21 @@ impl Turn {
         };
         let error = opened.as_ref().and_then(|result| result.as_ref().err());
         let mut held = error.is_some_and(|error| ports::is_shortage(error));
-        if held || (error.is_some() && request.method() == Method::HEAD && named_lookup()) {
+        if held || (error.is_some() && self.by_name) {
             // Go on without another connection.
             let pools = self.opening.take().unwrap();
             let mut state = self.origin.lock().unwrap();
             state.opening -= 1;
             if !held {
-                // Offering HTTP/2 is optional. No HEAD has been sent yet.
+                // Offering HTTP/2 is optional. No request has been sent yet.
                 // Use a spare stream or the usual pool. If there is no
                 // shared connection, stop probing this origin.
-                state.check_open_failed = true;
+                state.source_offers = SourceOffers::Failed;
                 if let Choice::Ready(socket) = state.best(false) {
                     socket.busy.fetch_add(1, Relaxed);
                     self.socket = Some(socket);
-                } else if state.ready.is_empty() {
-                    state.http1 = true;
+                } else if state.ready.is_empty() && state.opening == 0 {
+                    state.use_http1();
                     drop(state);
                     pools.connect.ahead.http1(request.uri());
                 }
@@ -792,13 +822,7 @@ impl Turn {
                 }
                 Ready::Single(stream) => {
                     pools.connect.ahead.http1(request.uri());
-                    {
-                        let mut state = self.origin.lock().unwrap();
-                        state.http1 = true;
-                        state.ready.clear();
-                        state.available.reads.notify_waiters();
-                        state.available.uploads.notify_waiters();
-                    }
+                    self.origin.lock().unwrap().use_http1();
                     let handoff = (
                         request.uri().authority().unwrap().clone(),
                         Mutex::new(Some(stream)),

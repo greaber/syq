@@ -115,6 +115,11 @@ than 14,600 bytes to the download plan, it starts new checks over
 HTTP/1.1 so connections are ready for larger reads. Checks already
 scheduled and dry runs can keep sharing.
 
+If a connection offering HTTP/2 for those checks or the reads that
+follow fails to open, syq can use a spare stream or an ordinary HTTPS
+connection. It stops making new offers to that endpoint for the rest
+of the download. A silent endpoint can cost one connection timeout.
+
 Small reads can reuse those connections even if a filter leaves only
 a few files to download. When all the shared connections are busy,
 checks and short lists of small reads can use the HTTP/1.1 connections
