@@ -478,13 +478,14 @@ impl Tuning {
     }
     /// Start a batch of `files` tiny uploads of `size` bytes on average, whose memory
     /// and descriptors allow `ceiling` requests in flight at once. Returns whether
-    /// the connections that were opened ahead tell how many of these pay.
-    pub fn open(&self, files: usize, size: u64, ceiling: usize) -> bool {
+    /// the connections that were opened ahead tell how many of these pay. If the uploads
+    /// `share` connections, their answers tell.
+    pub fn open(&self, files: usize, size: u64, ceiling: usize, share: bool) -> bool {
         let ahead = self.control.ahead.clone();
         let Some(round) = ahead.tells() else {
             return false;
         };
-        let opening = Opening::new(files, size, round);
+        let opening = Opening::new(files, size, round).sharing(share);
         self.requests.open(opening, ceiling, move || ahead.cost());
         true
     }
@@ -596,6 +597,13 @@ impl Default for ControlSamples {
     }
 }
 impl ControlSamples {
+    #[cfg(test)]
+    pub fn with_ahead(ahead: Arc<super::client::Ahead>) -> Arc<Self> {
+        Arc::new(Self {
+            ahead,
+            ..Self::default()
+        })
+    }
     pub fn observe_date(&self, date: &str) {
         use aws_smithy_types::{date_time::Format, DateTime};
         if let Ok(date) = DateTime::from_str(date, Format::HttpDate) {

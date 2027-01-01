@@ -38,7 +38,7 @@ pub(super) async fn get(
 }
 
 /// A service at 127.0.0.1, and a client that trusts it.
-pub(super) fn certified() -> (ServerConfig, rustls::ClientConfig) {
+pub(in crate::s3) fn certified() -> (ServerConfig, rustls::ClientConfig) {
     let certified = rcgen::generate_simple_self_signed(["127.0.0.1".to_owned()]).unwrap();
     let certificate = certified.cert.der().clone();
     let key = PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()).into();

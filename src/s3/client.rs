@@ -38,9 +38,14 @@ use aws_smithy_runtime_api::{
 use aws_smithy_types::config_bag::ConfigBag;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::atomic::AtomicBool, time::Duration};
+#[cfg(test)]
+pub(super) mod for_tests {
+    pub(in crate::s3) use super::transport::{certified, http_client_for};
+}
 use transport::http_client_for;
 pub(super) use transport::{
-    callback_request, is_shortage, let_close, whole_object, Ahead, Cost, Socket, Waited,
+    callback_request, is_shortage, let_close, shares_header, shares_upload, whole_object, Ahead,
+    Cost, Socket, Waited,
 };
 #[cfg(test)]
 pub(super) use transport::{http_client, left};
