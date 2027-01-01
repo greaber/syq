@@ -3232,6 +3232,16 @@ fn a_copy_that_lost_track_ends_after_a_signal_and_after_a_refusal() {
                 let entry = serde_json::json!({"src": path, "dst": path});
                 writeln!(lines, "{entry}").unwrap();
             }
+            let began = std::time::Instant::now();
+            while destination.keys("backup").is_empty() {
+                assert!(child.try_wait().unwrap().is_none(), "it ended");
+                assert!(
+                    began.elapsed() < Duration::from_secs(30),
+                    "it did not begin"
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+            // Time enough to end, if it did not await more lines.
             thread::sleep(Duration::from_millis(1500));
             assert!(child.try_wait().unwrap().is_none(), "it still awaits lines");
             assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
@@ -3242,7 +3252,6 @@ fn a_copy_that_lost_track_ends_after_a_signal_and_after_a_refusal() {
             }
             drop(lines);
             let output = child.wait_with_output().unwrap();
-            assert!(!destination.keys("backup").is_empty(), "it had not begun");
             let text = output_text(&output);
             assert_eq!(output.status.code(), Some(1), "{text}");
             assert!(text.contains("interrupted"), "{text}");
