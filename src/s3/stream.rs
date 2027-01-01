@@ -4,7 +4,8 @@ mod authorization;
 mod window;
 pub(crate) use super::tuning::connection_room;
 use super::{
-    checksum::Algorithm, client, multipart, source_version::SourceVersion, tuning, Options,
+    checksum::Algorithm, client, file_body, multipart, source_version::SourceVersion, tuning,
+    Options,
 };
 use crate::descriptor_copy::batch::BYTES as SHORT;
 use crate::descriptor_copy::fd::{Descriptor, Source};
@@ -1373,7 +1374,7 @@ async fn upload_part(
                 let part = (!again).then_some(tuning::Part { failed, second_try });
                 held.upload(length, part, move |report| {
                     let content_md5 = content_md5.clone();
-                    let body = report.on(ByteStream::from(data.clone()));
+                    let body = report.on(ByteStream::new(file_body::part(data)));
                     async move {
                         let _socket = match tuning::is_second_try() {
                             true => window.socket(length).await,
