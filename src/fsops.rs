@@ -1111,10 +1111,19 @@ pub(crate) fn require_source_leaf_identity(
 /// decisive check: once it matches, the descriptor itself pins that object for
 /// the whole read even if its name is replaced concurrently.
 fn open_registered_source(target: &RegisteredSourceTarget, noatime: bool) -> Result<File> {
-    let file = target.root.open_regular_read(&target.relative)?;
+    open_registered_source_known(target, noatime).map(|(file, _)| file)
+}
+
+/// Keep the snapshot used to check the file type. A caller that checks for
+/// changes after reading still needs fresh metadata then.
+fn open_registered_source_known(
+    target: &RegisteredSourceTarget,
+    noatime: bool,
+) -> Result<(File, fs::Metadata)> {
+    let (file, metadata) = target.root.open_regular_read_known(&target.relative)?;
     match (&target.expected_leaf, &target.leaf_object) {
         (Some(expected), Some(object)) => {
-            let opened = root_metadata_from_std(&file.metadata()?)?;
+            let opened = root_metadata_from_std(&metadata)?;
             let retained = root_metadata_from_std(&object.metadata()?)?;
             require_source_leaf_identity(expected, retained)?;
             require_source_leaf_identity(expected, opened)?;
@@ -1123,7 +1132,7 @@ fn open_registered_source(target: &RegisteredSourceTarget, noatime: bool) -> Res
         _ => bail!("registered source leaf identity and retained object disagree"),
     }
     crate::inode_metadata::prepare_read(&file, noatime);
-    Ok(file)
+    Ok((file, metadata))
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -2293,21 +2302,37 @@ impl FsOps {
     }
 
     fn registered_source_handle(&self, source: &RegisteredPath) -> Result<&SourceRootHandle> {
+        self.registered_source_handle_at(source.root(), source.relative())
+    }
+
+    fn registered_source_handle_at(
+        &self,
+        root: RegisteredRootId,
+        relative: &[u8],
+    ) -> Result<&SourceRootHandle> {
         let handle = self
             .source_roots
-            .get(&source.root())
-            .with_context(|| format!("unknown registered source root {}", source.root().get()))?;
-        if !handle.selection.is_empty() && source.relative() != handle.selection {
+            .get(&root)
+            .with_context(|| format!("unknown registered source root {}", root.get()))?;
+        if !handle.selection.is_empty() && relative != handle.selection {
             bail!("registered source leaf does not authorize the requested path");
         }
         Ok(handle)
     }
 
     fn registered_source_target(&self, source: &RegisteredPath) -> Result<RegisteredSourceTarget> {
-        let handle = self.registered_source_handle(source)?;
+        self.registered_source_target_at(source.root(), source.relative())
+    }
+
+    fn registered_source_target_at(
+        &self,
+        root: RegisteredRootId,
+        relative: &[u8],
+    ) -> Result<RegisteredSourceTarget> {
+        let handle = self.registered_source_handle_at(root, relative)?;
         Ok(RegisteredSourceTarget {
             root: handle.root.clone(),
-            relative: RelativePath::new(source.relative())?,
+            relative: RelativePath::new(relative)?,
             expected_leaf: handle.expected_leaf.clone(),
             leaf_object: handle._leaf_object.clone(),
         })
@@ -2604,6 +2629,10 @@ impl FsOps {
             available_bytes,
             available_inodes,
             empty,
+            #[cfg(target_os = "linux")]
+            synchronous: stats.f_flag & libc::ST_SYNCHRONOUS != 0,
+            #[cfg(target_os = "macos")]
+            synchronous: false,
             network: on_network_file_system(&directory, metadata.dev()),
             link_counts_trusted: profile.link_counts_trusted,
             // FAT has no hard links.

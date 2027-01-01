@@ -7,7 +7,13 @@
 //! It bounds how long a connection takes, by `CONNECT_TIMEOUT` whatever a
 //! request asks for, since all share one pool. `cancel::client` wraps it, and
 //! bounds how long a response takes, except for that to an upload.
-use super::{super::dns::CoalescingDns, continuations, CONNECT_TIMEOUT};
+use super::{
+    super::{
+        dns::CoalescingDns,
+        stall::{Line, UploadInFlight},
+    },
+    CONNECT_TIMEOUT,
+};
 use aws_smithy_runtime_api::{
     box_error::BoxError,
     client::{
@@ -59,6 +65,7 @@ pub(super) use multiplex::{shareable, short_object};
 pub(in crate::s3) use ports::{is_shortage, Held, Waited};
 #[cfg(test)]
 pub(super) use tcp::closed_port;
+pub(in crate::s3) use tcp::Socket;
 
 /// Keep this distinct through the helper, where only a private error
 /// code crosses the data path. Repeating the PUT can turn a premature
@@ -255,17 +262,6 @@ impl Transport {
             Pool::Fresh | Pool::Apart => None,
             _ => self.small.choose(&request),
         };
-        // The walk can share an existing stream or use a spare HTTP/1
-        // connection. Do not start a handshake to get the next page early.
-        if continuations::previewing() {
-            let ready = match &turn {
-                Some(turn) => turn.has_stream(),
-                None => pool == Pool::Usual && on_spare(&request),
-            };
-            if !ready {
-                return HttpConnectorFuture::new(std::future::pending());
-            }
-        }
         match turn {
             Some(turn) => HttpConnectorFuture::new(turn.send(request, self.usual.clone(), reuse)),
             // A second try would wait for a port of its own, and its first one still goes on.
@@ -274,17 +270,6 @@ impl Transport {
             None => http1(&self.usual, request, reuse, true),
         }
     }
-}
-
-tokio::task_local! {
-    /// This listing is likely to benefit from an idle HTTP/1.1 connection.
-    pub(super) static USE_SPARE: bool;
-}
-
-fn on_spare(request: &http::Request<SdkBody>) -> bool {
-    // Both dispatch and response handling must agree on which requests
-    // can use the idle pool while the earlier page is still in flight.
-    USE_SPARE.try_with(|use_spare| *use_spare).unwrap_or(false) && continuations::listing(request)
 }
 
 /// Give a request that could have a body, but has none, a length of zero, as
@@ -307,6 +292,7 @@ struct Upload(AtomicU64, AtomicBool);
 struct Uploading {
     body: SdkBody,
     upload: Arc<Upload>,
+    in_flight: Option<UploadInFlight>,
 }
 impl Body for Uploading {
     type Data = bytes::Bytes;
@@ -321,11 +307,14 @@ impl Body for Uploading {
         }
         let frame = std::task::ready!(Pin::new(&mut self.body).poll_frame(cx));
         if let Some(data) = frame.iter().flatten().find_map(http_body::Frame::data_ref) {
-            let left = &self.upload.0;
-            left.store(
-                left.load(Relaxed).saturating_sub(data.len() as u64),
-                Relaxed,
-            );
+            let left = self.upload.0.load(Relaxed);
+            let left = left.saturating_sub(data.len() as u64);
+            self.upload.0.store(left, Relaxed);
+        }
+        // The last piece can say so itself if nobody knows the length.
+        let all = self.upload.0.load(Relaxed) == 0 || frame.is_none() || self.body.is_end_stream();
+        if let Some(upload) = self.in_flight.as_ref().filter(|_| all) {
+            upload.is_whole();
         }
         Poll::Ready(frame)
     }
@@ -362,47 +351,37 @@ fn ask(
         capture.set_connection_retriever(move || metadata(&connection));
     }
     let Waited(held) = request.extensions().get().cloned().unwrap_or_default();
-    let listing = continuations::interested() && on_spare(&request);
     let (parts, body) = request.into_parts();
-    // A body whose rate is limited does not know its length. The connection takes a small
-    // one at once, before there can be an answer.
-    let length = super::path::content_length(&parts.headers).filter(|length| *length > CHUNK);
-    let upload = length.map(|length| Arc::new(Upload(length.into(), false.into())));
+    // A body whose rate is limited does not know its length.
+    let length = super::path::content_length(&parts.headers);
+    // The answer to a small one cannot come much too early.
+    let is_long = length.is_some_and(|length| length > CHUNK);
+    let in_flight = parts.extensions.get::<UploadInFlight>().cloned();
+    // The connection takes a small one that is in memory at once. Others can come in pieces,
+    // also if they come from there, as where the rate is limited.
+    let at_once = !is_long && (!body.is_streaming() || body.is_end_stream());
+    if let Some(upload) = &in_flight {
+        upload.goes_by(Line::Captured(connection.clone()), at_once);
+    }
+    let upload = (is_long || in_flight.is_some() && !at_once)
+        .then(|| Arc::new(Upload(length.unwrap_or(u64::MAX).into(), false.into())));
     let body = match upload.clone() {
-        Some(upload) => SdkBody::from_body_1_x(Uploading { body, upload }),
+        Some(upload) => SdkBody::from_body_1_x(Uploading {
+            body,
+            upload,
+            in_flight,
+        }),
         None => body,
     };
-    let mut response = pool.request(http::Request::from_parts(parts, body));
+    let response = pool.request(http::Request::from_parts(parts, body));
     HttpConnectorFuture::new(async move {
-        let follow = listing.then(Instant::now);
-        let preview = (listing && continuations::previewing()).then(|| connection.clone());
         let asks = pool::Asks {
             wait: reuse,
             capture: connection,
             patience: patience.map(|waits| (held.clone(), waits)),
         };
-        let mut response = asks
-            .request(async {
-                if let Some(connection) = preview {
-                    // Hyper checks the idle pool before asking Connect for a new
-                    // socket. A failed checkout, even a retry on a stale socket,
-                    // leaves this page for the ordinary request.
-                    let first = futures_util::poll!(&mut response);
-                    if connection.connection_metadata().is_none()
-                        || matches!(&first, Poll::Ready(Err(e)) if e.is_connect())
-                    {
-                        return std::future::pending().await;
-                    }
-                    continuations::submitted().await;
-                    if let Poll::Ready(result) = first {
-                        return result;
-                    }
-                }
-                response.await
-            })
-            .await
-            .map_err(classify)?;
-        if let Some(Upload(left, refused)) = upload.as_deref() {
+        let mut response = asks.request(response).await.map_err(classify)?;
+        if let Some(Upload(left, refused)) = upload.as_deref().filter(|_| is_long) {
             if response.status().is_success() && left.load(Relaxed) > 0 {
                 refused.store(true, Relaxed);
                 return Err(AcceptedEarly::error());
@@ -416,15 +395,8 @@ fn ask(
         if response.body().is_end_stream() {
             tokio::task::yield_now().await;
         }
-        let follow = continuations::can_watch(follow, &response);
-        HttpResponse::try_from(response.map(|body| {
-            if follow {
-                SdkBody::from_body_1_x(continuations::watch(body))
-            } else {
-                SdkBody::from_body_1_x(body)
-            }
-        }))
-        .map_err(|error| ConnectorError::other(error.into(), None))
+        HttpResponse::try_from(response.map(SdkBody::from_body_1_x))
+            .map_err(|error| ConnectorError::other(error.into(), None))
     })
 }
 
@@ -606,10 +578,6 @@ impl Service<http::Uri> for Connect {
         self.tcp.poll_ready(cx)
     }
     fn call(&mut self, uri: http::Uri) -> Self::Future {
-        if continuations::previewing() {
-            // The one poll in http1 discards this error before the SDK sees it.
-            return Box::pin(async { Err("no idle listing connection".into()) });
-        }
         if let Some(stream) = multiplex::negotiated(&uri) {
             return Box::pin(async move { Ok(stream) });
         }

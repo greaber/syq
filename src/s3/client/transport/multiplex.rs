@@ -5,19 +5,22 @@
 //! of streams on each one. An opening takes a request slot too. Don't queue
 //! a burst behind a stalled handshake or a peer's stream limit.
 use super::{
-    super::continuations::{self, listing},
-    ahead::Ready,
-    ask, connect_to, http1, pool, ports, CaptureSmithyConnection, Config, Connect, ConnectTimedOut,
-    ConnectionMetadata, ConnectorError, HttpResponse, SdkBody, Stream, TokioIo, CONNECT_TIMEOUT,
+    ahead::Ready, ask, connect_to, http1, pool, ports, CaptureSmithyConnection, Config, Connect,
+    ConnectTimedOut, ConnectionMetadata, ConnectorError, HttpResponse, SdkBody, Stream, TokioIo,
+    CONNECT_TIMEOUT,
 };
 use crate::s3::{
     client::BODY_IDLE_TIMEOUT,
+    stall::{Line, UploadInFlight},
     tuning::{FAR_SMALL_REQUESTS, FIRST_TRIP as SMALL, SHARED_ROUNDS},
 };
 use bytes::Bytes;
 use http::{uri::Authority, Method, Request, Uri};
 use http_body::Body;
-use hyper_util::client::legacy::{self, connect::capture_connection};
+use hyper_util::client::legacy::{
+    self,
+    connect::{capture_connection, Connection as _},
+};
 use std::{
     collections::HashMap,
     future::{poll_fn, Future},
@@ -86,6 +89,14 @@ pub(super) fn negotiated(uri: &Uri) -> Option<Stream> {
         })
         .ok()
         .flatten()
+}
+
+fn listing(request: &Request<SdkBody>) -> bool {
+    request.method() == Method::GET
+        && request
+            .uri()
+            .query()
+            .is_some_and(|query| query.split('&').any(|pair| pair == "list-type=2"))
 }
 
 /// SigV4 uses the host without the default port when the SDK leaves
@@ -341,6 +352,7 @@ pub(super) struct Socket {
     busy: AtomicUsize,
     retired: AtomicBool,
     idle: AtomicBool,
+    tcp: Option<super::Socket>,
 }
 
 pub(super) struct Turn {
@@ -398,10 +410,7 @@ impl Pools {
         // burst of objects it discovers. Never put a later page behind
         // data requests. Listings made apart bypass this pool altogether.
         let list = listing(request);
-        // This walk runs alone. Let its next page share the connection
-        // with the current one. Walks beside data use the apart pool.
-        let following = list && state.active == 1 && continuations::interested();
-        if state.http1 || (list && state.active != 0 && !following) {
+        if state.http1 || (list && state.active != 0) {
             return None;
         }
         if request.method() == Method::PUT {
@@ -472,7 +481,7 @@ impl Pools {
             } else {
                 (list || state.active > INDEPENDENT) && state.opening == 0
             }
-        } else if spread && !following && !replacement {
+        } else if spread && !replacement {
             true
         } else if let Some(limit) = limit {
             limit > 0 && (!opening || paths.saturating_mul(limit) < state.active)
@@ -567,10 +576,6 @@ impl Drop for Turn {
 }
 
 impl Turn {
-    pub(super) fn has_stream(&self) -> bool {
-        self.socket.is_some()
-    }
-
     async fn spare(
         &self,
         available: Arc<Available>,
@@ -782,11 +787,6 @@ impl Turn {
             if drained {
                 socket.retired.store(true, Relaxed);
             }
-            // The peer can withdraw the spare stream after selection.
-            // Discard the preview and let the listing ask again on demand.
-            if (drained || streams == 1) && continuations::previewing() {
-                return std::future::pending().await;
-            }
             if !drained {
                 break (socket, sender, streams);
             }
@@ -828,22 +828,21 @@ impl Turn {
             }
         }
         let upload = put_size(&request);
-        let follow =
-            (streams > 1 && continuations::interested() && listing(&request)).then(Instant::now);
         let metadata = request.method() == Method::HEAD;
         signed_authority(&mut request)?;
         self.pending = true;
         *request.version_mut() = http::Version::HTTP_2;
+        let in_flight = request.extensions().get::<UploadInFlight>().cloned();
+        if let (Some(in_flight), Some(tcp)) = (&in_flight, &socket.tcp) {
+            in_flight.goes_by(Line::Known(tcp.clone()), upload.is_none());
+        }
         let (head, body) = request.into_parts();
         let failure = |error: h2::Error| ConnectorError::io(error.into());
         let (response, mut stream) = sender
             .send_request(Request::from_parts(head, ()), upload.is_none())
             .map_err(failure)?;
-        if follow.is_some() {
-            continuations::submitted().await;
-        }
         let response = if let Some(size) = upload {
-            put(&mut stream, body, response, size).await?
+            put(&mut stream, body, response, (size, in_flight)).await?
         } else {
             response.await.map_err(failure)?
         };
@@ -870,24 +869,18 @@ impl Turn {
                 .get(http::header::CONTENT_LENGTH)
                 .and_then(|v| v.to_str().ok()?.parse().ok())
         };
-        let follow = continuations::can_watch(follow, &response);
         let mut response = response;
         if held {
             response.extensions_mut().insert(ports::Held);
         }
         HttpResponse::try_from(response.map(|body| {
-            let answer = Answer {
+            SdkBody::from_body_1_x(Answer {
                 body,
                 rejected,
                 remaining,
                 data_done: false,
                 turn: self,
-            };
-            if follow {
-                SdkBody::from_body_1_x(continuations::watch(answer))
-            } else {
-                SdkBody::from_body_1_x(answer)
-            }
+            })
         }))
         .map_err(|error| ConnectorError::other(error.into(), None))
     }
@@ -895,7 +888,13 @@ impl Turn {
 
 /// Queuing a DATA frame doesn't mean the stream is making progress.
 /// Use the bytes taken by the driver to time out a stalled upload.
-struct UploadData(Bytes, Arc<AtomicUsize>);
+struct UploadData(Bytes, Arc<Taken>);
+/// What the driver has taken of an upload.
+struct Taken {
+    bytes: AtomicUsize,
+    size: usize,
+    in_flight: Option<UploadInFlight>,
+}
 impl bytes::Buf for UploadData {
     fn remaining(&self) -> usize {
         self.0.len()
@@ -905,7 +904,10 @@ impl bytes::Buf for UploadData {
     }
     fn advance(&mut self, n: usize) {
         self.0.advance(n);
-        self.1.fetch_add(n, Relaxed);
+        let taken = self.1.bytes.fetch_add(n, Relaxed) + n;
+        if let Some(upload) = self.1.in_flight.as_ref().filter(|_| taken == self.1.size) {
+            upload.is_whole();
+        }
     }
 }
 
@@ -915,11 +917,15 @@ async fn put(
     stream: &mut h2::SendStream<UploadData>,
     mut body: SdkBody,
     mut response: h2::client::ResponseFuture,
-    size: usize,
+    (size, in_flight): (usize, Option<UploadInFlight>),
 ) -> Result<http::Response<h2::RecvStream>, ConnectorError> {
     use futures_util::FutureExt;
     let failure = |error: h2::Error| ConnectorError::io(error.into());
-    let sent = Arc::new(AtomicUsize::new(0));
+    let sent = Arc::new(Taken {
+        bytes: AtomicUsize::new(0),
+        size,
+        in_flight,
+    });
     let send = async {
         // These bodies are already buffered and at most SMALL bytes.
         // Leave flow control and splitting frames to h2.
@@ -943,10 +949,10 @@ async fn put(
         // A peer can cut the stream count or stop granting credit at
         // any point. Bound inactivity, never the total upload duration
         // or the service's response time after all bytes have gone.
-        let mut last = sent.load(Relaxed);
+        let mut last = sent.bytes.load(Relaxed);
         while last < size {
             tokio::time::sleep(BODY_IDLE_TIMEOUT).await;
-            let now = sent.load(Relaxed);
+            let now = sent.bytes.load(Relaxed);
             if now == last {
                 return Err(ConnectorError::timeout(
                     "HTTP/2 upload stopped making progress".into(),
@@ -970,7 +976,7 @@ async fn put(
     // h2 can still have DATA queued when the service replies, even
     // when it has read the entire request from the body. The driver
     // counts only bytes that made it past flow control.
-    if response.status().is_success() && sent.load(Relaxed) < size {
+    if response.status().is_success() && sent.bytes.load(Relaxed) < size {
         return Err(super::AcceptedEarly::error());
     }
     Ok(response)
@@ -987,6 +993,7 @@ impl Socket {
         }
     }
     pub(super) async fn start(stream: Stream) -> Result<Arc<Self>, ConnectorError> {
+        let tcp = super::Socket::of(&stream.connected());
         let (sender, mut driver) = h2::client::Builder::new()
             .enable_push(false)
             .initial_max_send_streams(1)
@@ -1002,6 +1009,7 @@ impl Socket {
             busy: AtomicUsize::new(1),
             retired: AtomicBool::new(false),
             idle: AtomicBool::new(false),
+            tcp,
         });
         let weak = Arc::downgrade(&socket);
         let mut limit = 1;

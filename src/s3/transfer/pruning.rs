@@ -1,6 +1,7 @@
 use super::*;
 use crate::proto::NameVerdict;
 use crate::rooted::RootMetadata;
+use crate::s3::listing::engine::Order;
 use crate::s3::prune::{self, Plan};
 use crate::transfer::CopyFailure;
 use std::collections::BTreeSet;
@@ -125,6 +126,89 @@ impl Engine {
         self.delete_objects(&found).await
     }
 
+    /// Whether the order in which the source is listed is known, but not documented.
+    pub(super) fn source_order_is_tested(&self) -> bool {
+        let bucket = self.options.route.source_bucket();
+        let bucket = bucket.unwrap_or(&self.options.bucket);
+        crate::s3::listing::order(self.source_endpoint(), bucket)
+            .is_some_and(|order| order != Order::Documented)
+    }
+
+    /// Whether the requests to the source are signed on another machine.
+    pub(super) fn signs_source(&self) -> bool {
+        self.authorization.is_some() || self.args.storage.source_authorization.is_some()
+    }
+
+    /// Have `plan` keep what comes from a source object.
+    pub(super) fn claim_source(&self, plan: &mut Plan, path: &str, directory: bool) {
+        if directory {
+            plan.claim(path.as_bytes());
+        } else if self.options.route.between_buckets()
+            && !self.args.ignore_existing
+            && !self.args.existing
+            && !self.args.selection.expressions.active()
+        {
+            plan.claim_file(path.as_bytes());
+        } else {
+            plan.protect(path.as_bytes());
+        }
+    }
+
+    /// List the source once more before what `found` names is deleted because it was not
+    /// listed there. A listing in ranges relies on the order of keys, and could leave
+    /// something out if the service has changed that. This one does not. `plan` is as it
+    /// was before anything was found. What it would keep now must stay.
+    async fn look_for_sources(
+        &self,
+        mut plan: Plan,
+        found: &[Candidate],
+        local: Option<(&Destination, &Directories)>,
+        access: Option<&mut directory_permissions::TemporaryAccess>,
+    ) -> Result<()> {
+        let bucket = self.options.route.source_bucket();
+        let known = plan.claimed();
+        for listed in std::mem::take(&mut plan.listed) {
+            let objects = client::list_limited(
+                self.source_client(),
+                self.source_endpoint(),
+                bucket.unwrap_or(&self.options.bucket),
+                &listed.prefix,
+                self.source_listing_concurrency(),
+                client::ListOptions {
+                    requests: Some(self.source_requests()),
+                    decided: true,
+                    without_ranges: true,
+                    ..Default::default()
+                },
+            );
+            let contents =
+                early_start::Contents::new(self, listed.selection, &listed.prefix, &listed.path);
+            for (key, size) in objects.await?.into_objects() {
+                self.check_cancelled()?;
+                if let Some((path, directory)) = contents.place(&key, size)? {
+                    self.claim_source(&mut plan, &path, directory);
+                }
+            }
+        }
+        if plan.claimed() == known {
+            return Ok(());
+        }
+        // This has the plan keep other names of what it keeps. Others can have added or
+        // removed something since, so what it finds does not matter.
+        self.deletion_candidates(&mut plan, local, access).await?;
+        let kept = found.iter().find(|candidate| match candidate.key {
+            Some(_) => plan.keeps_object(&candidate.path, candidate.kind == "dir"),
+            None => plan.keeps(&candidate.path),
+        });
+        let Some(kept) = kept else {
+            return Ok(());
+        };
+        bail!(
+            "nothing was deleted: the source has an object for {:?}, but its first listing left it out. If something has just changed there, run the copy again. Otherwise the listing of this S3 service cannot be relied on. Please report this at https://github.com/greaber/syq/issues",
+            String::from_utf8_lossy(&kept.path)
+        )
+    }
+
     /// Count the planned deletions and hold them to `--max-delete`. Returns
     /// whether to go on and delete: more than the limit are all recorded as
     /// blocked, which fails the copy unless it prunes before copying.
@@ -186,6 +270,7 @@ impl Engine {
         if plan.scopes.is_empty() {
             return Ok(());
         }
+        let relies = (!plan.listed.is_empty()).then(|| plan.clone());
         let (found, unwritable, mut before) = match self
             .deletion_candidates(&mut plan, destination, access.as_deref_mut())
             .await
@@ -203,6 +288,11 @@ impl Engine {
             return Ok(());
         }
         self.refuse_deleting_sources(&found).await?;
+        if let Some(before) = relies.filter(|_| !found.is_empty()) {
+            let access = access.as_deref_mut();
+            self.look_for_sources(before, &found, destination, access)
+                .await?;
+        }
         if destination.is_none() && !self.args.dry_run {
             self.delete_objects(&found).await?;
         } else if self.args.dry_run {

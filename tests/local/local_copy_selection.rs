@@ -327,6 +327,150 @@ fn batches_checked_files(t: &Tmp) -> bool {
 
 #[cfg(all(debug_assertions, target_os = "linux"))]
 #[test]
+fn ordinary_local_batches_let_the_receiver_read_the_larger_files() {
+    let t = Tmp::new();
+    let dir = fs::File::open(&t.0).unwrap();
+    let mount = syq_rooted::fs_caps::file_system_of(&dir).unwrap();
+    let buffered = batches_checked_files(&t) && mount.facts().kind != "btrfs";
+    for (i, kb) in [4, 15, 16, 32, 64].into_iter().enumerate() {
+        write(&t.path(&format!("src/{i}")), &prng(kb << 10, i as u64));
+    }
+    for (dst, args) in [
+        ("parallel", &["--performance-tuning=workers=4"][..]),
+        ("automatic", &[]),
+        ("hash", &["--compare", "hash"]),
+        ("tuned", &["--performance-tuning=batch-files=128"]),
+        ("one", &["--performance-tuning=workers=1"]),
+        ("two", &["--performance-tuning=workers=2"]),
+        ("cap", &["--resource-limits=workers=2"]),
+        ("limited", &["--resource-limits=bandwidth=1G"]),
+        ("sparse", &["--sparse"]),
+        ("inplace", &["--in-place=new"]),
+        ("sync", &["--performance-tuning=workers=4"]),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command
+            .args([
+                "cp",
+                "--no-progress",
+                "--srcs-in",
+                &t.s("src"),
+                "--into",
+                &t.s(dst),
+            ])
+            .args(args)
+            .env("SYQ_TEST_SMALL_CLONES", t.path("clones"));
+        if dst == "parallel" {
+            command.args(["--stats", "--results", &t.s("results")]);
+        }
+        if dst == "sync" {
+            command.env("SYQ_TEST_COPY_LOCAL_NFS_SYNC", "1");
+        }
+        assert_output_ok(&command.run().unwrap());
+        assert_same_files(&t.path("src"), &t.path(dst));
+        let mut sizes: Vec<_> = fs::read_to_string(t.path("clones"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.strip_prefix("read "))
+            .map(|size| size.parse::<usize>().unwrap())
+            .collect();
+        taken_and_read(&t);
+        sizes.sort_unstable();
+        if dst == "parallel" && buffered {
+            assert_eq!(sizes, [16384, 32768, 65536]);
+            let records = fs::read_to_string(t.path("results")).unwrap();
+            let activity = records
+                .lines()
+                .rev()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .find_map(|record| record.get("activity").cloned())
+                .expect("activity with --stats");
+            let read: u64 = activity["endpoints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| {
+                    row["label"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("destination worker")
+                })
+                .flat_map(|row| row["cumulative_actors"].as_array().unwrap())
+                .map(|actor| actor["bytes"]["source_read"].as_u64().unwrap_or(0))
+                .sum();
+            assert_eq!(read, (16 + 32 + 64) << 10, "{activity}");
+        } else if dst != "parallel" {
+            assert!(sizes.is_empty(), "{dst}: {sizes:?}");
+        }
+    }
+}
+
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn ordinary_local_batches_recheck_the_source_before_using_its_permissions() {
+    let t = Tmp::new();
+    let dir = fs::File::open(&t.0).unwrap();
+    let mount = syq_rooted::fs_caps::file_system_of(&dir).unwrap();
+    if !batches_checked_files(&t) || mount.facts().kind == "btrfs" {
+        return;
+    }
+    // Give each worker a file. With only one active worker the sender reads.
+    let files = ["a", "b", "c", "d"];
+    let replacement = prng(32768, 2);
+    for name in files {
+        let file = t.path(&format!("src/{name}"));
+        let next = t.path(name);
+        write(&file, &prng(32768, 1));
+        write(&next, &replacement);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o664)).unwrap();
+        fs::set_permissions(&next, fs::Permissions::from_mode(0o600)).unwrap();
+        set_mtime(&file, 1_600_000_000);
+        set_mtime(&next, 1_600_000_000);
+    }
+    let (ready, go_on) = (t.path("ready"), t.path("go-on"));
+    let mut copy = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .args([
+            "cp",
+            "--no-progress",
+            "--copy-metadata=permissions",
+            "--performance-tuning=workers=4",
+            "--srcs-in",
+            &t.s("src"),
+            "--into",
+            &t.s("out"),
+        ])
+        .env("SYQ_TEST_SMALL_CLONES", t.path("clones"))
+        .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", &ready)
+        .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", &go_on)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_confinement_marker(&mut copy, &ready, "the receiver's source recheck");
+    let modes: Vec<_> = partial_files(&t.path("out"))
+        .iter()
+        .map(|p| fs::metadata(p).unwrap().mode() & 0o077)
+        .collect();
+    // All workers pause before publishing. Replace each file, whichever
+    // of them was the first one staged.
+    for name in files {
+        fs::rename(t.path(name), t.path(&format!("src/{name}"))).unwrap();
+    }
+    release_confinement_barrier(&go_on);
+    let out = copy.wait_with_output().unwrap();
+    assert_output_ok(&out);
+    assert!(!modes.is_empty());
+    assert!(modes.iter().all(|&m| m == 0), "{modes:?}");
+    assert!(taken_and_read(&t)[0] > 0);
+    for name in files {
+        let dst = t.path(&format!("out/{name}"));
+        assert_eq!(read(&dst), replacement);
+        assert_eq!(fs::metadata(dst).unwrap().mode() & 0o777, 0o600);
+    }
+}
+
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
 fn the_receiver_checks_its_copies_of_small_mapped_files_before_publication() {
     let t = Tmp::new();
     let local = batches_checked_files(&t);

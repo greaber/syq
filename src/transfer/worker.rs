@@ -1360,7 +1360,7 @@ impl Worker {
                 && !job.not_cloned
                 && self
                     .opts
-                    .clones_small_files
+                    .small_file_copies
                     .get()
                     .is_some_and(|which| which.checked_from == Some(job.entry.dev))
                 && self
@@ -1444,6 +1444,16 @@ impl Worker {
             }
         }
         let valid = Self::record_small_batch_reply(&sent, response, results);
+        // A slow group may have waited for its source. Let the sender
+        // time the next read. Never report time spent writing as reading.
+        if self.batch_budget.fast_reads
+            && self
+                .sched
+                .read_portion()
+                .is_some_and(|limit| completed.saturating_duration_since(started) >= limit)
+        {
+            self.batch_budget.fast_reads = false;
+        }
         // A valid reply can still report a full destination. Stop local
         // workers before refilling the window. Already issued writes drain
         // and their individual results are reported as usual.
@@ -1544,10 +1554,10 @@ impl Worker {
             std::time::Instant,
             Option<Portion>,
             // By file, what came with the listing (`early_contents`), and
-            // whether the receiver clones it.
+            // how the receiver takes its contents.
             (
                 Vec<Option<std::result::Result<SmallBlock, WireError>>>,
-                Vec<bool>,
+                Vec<Option<SmallCopy>>,
             ),
         )>::new();
         let mut writes = std::collections::VecDeque::<(Vec<usize>, std::time::Instant)>::new();
@@ -1605,13 +1615,14 @@ impl Worker {
                         early_contents::take(&self.opts.listed_contents, &jobs[group.clone()]);
                     // Another worker can find out meanwhile that some cannot be
                     // cloned, so this is settled once for the group.
-                    let mut cloned = self.clones_small(&jobs[group.clone()]);
-                    if !listed.is_empty() {
-                        cloned.fill(false);
-                    }
+                    let copies = if listed.is_empty() {
+                        self.small_copies(&jobs[group.clone()])
+                    } else {
+                        vec![None; group.len()]
+                    };
                     let mut requests = Vec::new();
                     for (i, job) in jobs[group.clone()].iter().enumerate() {
-                        if listed.get(i).is_some_and(Option::is_some) || cloned[i] {
+                        if listed.get(i).is_some_and(Option::is_some) || copies[i].is_some() {
                             continue;
                         }
                         requests.push(SmallRead {
@@ -1629,8 +1640,8 @@ impl Worker {
                     let count = requests.len();
                     let mut portion = None;
                     if count > 0 {
-                        // The reply to one ends after some of the files, which
-                        // have to be the first of the group.
+                        // A timed sender read can return an unread suffix.
+                        // Only time groups it reads in full.
                         if self.opts.same_host && self.sharing.is_some() && count == group.len() {
                             portion = self.sched.read_portion().map(|limit| Portion {
                                 limit,
@@ -1643,10 +1654,10 @@ impl Worker {
                         self.sched
                             .batch_read(|| self.src.send(Request::ReadSmallBatch(requests)))?;
                     }
-                    let contents = (listed, cloned);
+                    let contents = (listed, copies);
                     reads.push_back((group.clone(), count, started, portion, contents));
                 }
-                let Some((mut group, count, mut started, portion, (listed, cloned))) =
+                let Some((mut group, count, mut started, portion, (listed, copies))) =
                     reads.pop_front()
                 else {
                     // Old writes can prevent refill before this window is full.
@@ -1704,16 +1715,22 @@ impl Worker {
                 }
                 let mut blocks = blocks.into_iter();
                 let mut listed = listed.into_iter();
+                // While measuring storage, leave the next reads available
+                // to idle workers until this receiver is ready for more.
+                let receiver_reads = count < copies.len()
+                    && self.sched.read_portion().is_some()
+                    && copies.contains(&Some(SmallCopy::Read));
                 let mut puts = Vec::new();
                 let mut sent = Vec::new();
-                for (idx, cloned) in group.zip(cloned) {
+                for (idx, method) in group.zip(copies) {
                     let job = &jobs[idx];
                     let listed = listed.next().flatten();
-                    let clone_of = cloned.then(|| {
+                    let clone_of = method.map(|method| {
                         Box::new(CloneOf {
                             source: job.source(),
                             scanned: job.entry.fingerprint(),
                             mtime: job.entry.mtime(),
+                            method,
                         })
                     });
                     let (data, hash) = if clone_of.is_some() {
@@ -1722,9 +1739,7 @@ impl Worker {
                         let block = match listed.or_else(|| blocks.next()) {
                             Some(Ok(block))
                                 if block.data.len() as u64 == job.entry.size
-                                    || self
-                                        .opts
-                                        .source_changed(&job.entry, block.source.as_ref()) =>
+                                    || self.changed_since_scan(job, block.source.as_ref()) =>
                             {
                                 Ok(block)
                             }
@@ -1739,7 +1754,7 @@ impl Worker {
                                 continue;
                             }
                         };
-                        if self.opts.source_changed(&job.entry, source.as_ref()) {
+                        if self.changed_since_scan(job, source.as_ref()) {
                             results[idx] =
                                 Some(Ok(SmallPutResult::SourceChanged(Box::new(source))));
                             continue;
@@ -1788,15 +1803,15 @@ impl Worker {
                         self.close_behind_files(files_sent);
                     }
                 }
-                if writes.len() >= write_window
-                    && !self.receive_small_batch(
+                while writes.len() >= write_window || (receiver_reads && !writes.is_empty()) {
+                    if !self.receive_small_batch(
                         writes.pop_front().expect("pending batch"),
                         jobs,
                         results,
                         early.as_ref(),
-                    )?
-                {
-                    break;
+                    )? {
+                        break 'issuing;
+                    }
                 }
             }
             Ok(())
@@ -1889,33 +1904,81 @@ impl Worker {
             .is_some_and(|capacity| capacity.compact(self.gate.active(), self.id));
     }
 
-    /// Which of these small files the receiver clones from their sources,
-    /// instead of being sent their contents. Files too large for a batch are
-    /// cloned by `CopyLocal`.
-    fn clones_small(&self, jobs: &[WorkerJob]) -> Vec<bool> {
+    fn reads_small(device: Option<u64>, job: &WorkerJob) -> bool {
+        // On smaller files, checking the source again costs more
+        // than sending its contents with the request.
+        job.entry.size >= 16 << 10
+            && device == Some(job.entry.dev)
+            && !job.inplace
+            && !job.not_cloned
+            && job.dst_entry.is_none()
+            && matches!(job.target_condition, TargetCondition::Any)
+    }
+
+    fn small_read_device(&self, jobs: &[WorkerJob], timed: bool) -> Option<u64> {
+        let device = self.opts.small_file_copies.get()?.read_from?;
+        // A worker or two benefit from the sender reading ahead.
+        // During tuning, keep mixed groups on the sender so a timed
+        // read can stop anywhere and hand back the unread suffix.
+        (self.gate.active() > 2
+            && (!timed
+                || jobs.iter().all(|job| {
+                    Self::reads_small(Some(device), job) && !self.opts.has_expected_for(job)
+                })))
+        .then_some(device)
+    }
+
+    /// Which small files the receiver takes from their sources instead of
+    /// being sent their contents. Larger files can use `CopyLocal`.
+    fn small_copies(&self, jobs: &[WorkerJob]) -> Vec<Option<SmallCopy>> {
         // A clone keeps zeros that are allocated.
         let Some(which) = self
             .opts
-            .clones_small_files
+            .small_file_copies
             .get()
             .filter(|_| !self.opts.sparse)
         else {
-            return vec![false; jobs.len()];
+            return vec![None; jobs.len()];
         };
         let policy = self.opts.copy_policy(self.bwlimit.is_some());
-        let unclonable = which
-            .all
-            .then(|| self.opts.unclonable_devices.lock().unwrap());
-        let clones = |job: &WorkerJob| {
-            policy.file_operation(job.entry.size) == crate::copy_policy::FileOperation::ReceiverCopy
-                && !job.inplace
-                && !job.not_cloned
-                // A checked file can still use copy_file_range when an
-                // ordinary one has failed to clone from the same device.
-                && (unclonable.as_ref().is_some_and(|devices| !devices.contains(&job.entry.dev))
-                    || (which.checked_from == Some(job.entry.dev) && self.opts.has_expected_for(job)))
+        if !policy.allows_receiver_copy() {
+            return vec![None; jobs.len()];
+        }
+        // Let the sender time its first read before moving a group.
+        let timed = self.sched.read_portion().is_some();
+        let device = if timed
+            && (!self.batch_budget.fast_reads || jobs.len() > crate::sched::SLOW_PORTION_FILES)
+        {
+            None
+        } else {
+            self.small_read_device(jobs, timed)
         };
-        jobs.iter().map(clones).collect()
+        let unclonable = which
+            .clone_all
+            .then(|| self.opts.unclonable_devices.lock().unwrap());
+        // More workers may have joined since we formed the groups.
+        let mut left = crate::sched::SLOW_PORTION_FILES;
+        let source = |job: &WorkerJob| {
+            if job.entry.size == 0 || job.inplace || job.not_cloned {
+                return None;
+            }
+            // A checked file can still use copy_file_range when an
+            // ordinary one has failed to clone from the same device.
+            if unclonable
+                .as_ref()
+                .is_some_and(|devices| !devices.contains(&job.entry.dev))
+                || (which.checked_from == Some(job.entry.dev) && self.opts.has_expected_for(job))
+            {
+                Some(SmallCopy::TryClone)
+            } else if left > 0 && Self::reads_small(device, job) && !self.opts.has_expected_for(job)
+            {
+                left -= 1;
+                Some(SmallCopy::Read)
+            } else {
+                None
+            }
+        };
+        jobs.iter().map(source).collect()
     }
 
     /// How many small files to claim for one request.
@@ -1999,9 +2062,13 @@ impl Worker {
         let initial = self.claim_limit();
         // The receiver reads back each checked stage before publishing.
         // Keep only a few such reads in each group, even when the files
-        // are tiny. Leave ordinary small copies together.
+        // are tiny.
         let local_checks = self.opts.same_host && !self.opts.mapping_expected_hashes.is_empty();
         let mut checks = 0;
+        // Limit how much a slow receiver can hold. Keep the sender's
+        // usual groups intact when it reads a mix of files for the tuner.
+        let device = self.small_read_device(&jobs, self.sched.read_portion().is_some());
+        let mut reads = 0;
         let mut groups = Vec::new();
         let mut start = 0;
         let mut bytes = 0u64;
@@ -2012,6 +2079,7 @@ impl Worker {
         let reply_hint = |job: &WorkerJob| crate::proto::failed_small_file_hint(&job.dst());
         for (i, job) in jobs.iter().enumerate() {
             let check = local_checks && self.opts.has_expected_for(job);
+            let read = Self::reads_small(device, job) && !check;
             let source_bytes = job_source_request_bytes(job);
             let file_bytes = job.entry.size.saturating_add(
                 job.entry
@@ -2032,6 +2100,7 @@ impl Worker {
                     || path_bytes.saturating_add(source_bytes) > SOURCE_BATCH_PATH_BYTES
                     || i - start >= group_files.min(first_limit.files)
                     || (check && checks >= 4)
+                    || (read && reads >= crate::sched::SLOW_PORTION_FILES)
                     || !replies.fits(
                         job.paths.dst_len(),
                         || jobs[start..i].iter().map(reply_hint).sum(),
@@ -2041,11 +2110,13 @@ impl Worker {
                 groups.push(start..i);
                 start = i;
                 checks = 0;
+                reads = 0;
                 bytes = 0;
                 path_bytes = 0;
                 replies.start();
             }
             checks += usize::from(check);
+            reads += usize::from(read);
             bytes += file_bytes;
             path_bytes = path_bytes.saturating_add(source_bytes);
             replies.add(job.paths.dst_len(), || reply_hint(job));
@@ -2204,7 +2275,7 @@ impl Worker {
                 for (i, now) in ended.into_iter().zip(found) {
                     // One that can't be looked at fails for the first reason.
                     let Ok(now) = now else { continue };
-                    if self.opts.source_changed(&jobs[i].entry, now.as_ref()) {
+                    if self.changed_since_scan(&jobs[i], now.as_ref()) {
                         results[i] = Some(Ok(SmallPutResult::SourceChanged(Box::new(now))));
                     }
                 }
@@ -5058,6 +5129,15 @@ impl Worker {
         jobs.set_destination(idx, published);
     }
 
+    /// A receiver copy can have been refused because its source was
+    /// replaced. Keep its identity check when retrying, even in a batch.
+    /// A matching size and mtime don't justify publishing a replacement
+    /// with the old file's permissions.
+    fn changed_since_scan(&self, job: &WorkerJob, now: Option<&Entry>) -> bool {
+        self.opts.source_changed(&job.entry, now)
+            || (job.not_cloned && now.is_some_and(|e| e.identity() != job.entry.identity()))
+    }
+
     /// Whether the source of the file at `idx` is unchanged, now `now`, so
     /// that its copy can be published. A changed file is queued to be
     /// copied again while it is still a regular file and has attempts left;
@@ -5069,17 +5149,7 @@ impl Worker {
         destination: DestinationAtRecheck,
         now: Option<Entry>,
     ) -> Result<bool> {
-        // A checked clone can have been refused because its source was
-        // replaced. Keep the receiver's identity check on the individual
-        // retry, too: matching size and mtime don't justify publishing a
-        // replacement with the old file's permissions.
-        let changed = self.opts.source_changed(&job.entry, now.as_ref())
-            || (job.not_cloned
-                && self.opts.has_expected_for(job)
-                && now
-                    .as_ref()
-                    .is_some_and(|e| e.identity() != job.entry.identity()));
-        if changed {
+        if self.changed_since_scan(job, now.as_ref()) {
             if self.may_retry(job, &destination) {
                 if let Some(e) = now.filter(|now| now.kind == Kind::File) {
                     if !self.opts.quiet {

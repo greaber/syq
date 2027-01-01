@@ -336,7 +336,8 @@ impl Place {
         bytes.truncate(bytes.len() - 32);
         Ok(bytes)
     }
-    fn write(&self, places: &[Expected], records: impl Iterator<Item = Record>) -> Result<()> {
+    /// Write `records`, which are encoded and come in order, many at a time.
+    fn write(&self, places: &[Expected], records: impl Iterator<Item = Vec<u8>>) -> Result<()> {
         let places = serde_json::to_vec(places)?;
         let root = state::private_directory(&self.directory)?;
         // Another copy may be saving at the same time. The last one counts.
@@ -347,23 +348,13 @@ impl Place {
         let file = root.create_file(&temporary, 0o600)?;
         let written = (|| {
             let mut hash = self.hasher();
-            let mut out = std::io::BufWriter::with_capacity(1 << 16, &file);
-            for part in [
-                &MAGIC[..],
-                &u32::try_from(places.len())?.to_le_bytes(),
-                &places,
-            ] {
-                hash.update(part);
-                out.write_all(part)?;
+            let length = u32::try_from(places.len())?.to_le_bytes();
+            let first = [&MAGIC[..], &length, &places].concat();
+            for part in std::iter::once(first).chain(records) {
+                hash.update(&part);
+                (&file).write_all(&part)?;
             }
-            for record in records {
-                let record = record.encode();
-                hash.update(&record);
-                out.write_all(&record)?;
-            }
-            out.write_all(hash.finalize().as_bytes())?;
-            out.flush()?;
-            drop(out);
+            (&file).write_all(hash.finalize().as_bytes())?;
             let m = file.metadata()?;
             root.rename_regular_if_same(&temporary, &self.path()?, (m.dev(), m.ino()))
         })();
@@ -388,6 +379,27 @@ impl Place {
             }
         }
     }
+}
+/// What `work` makes of each of `items`, each on a thread of its own if there is room for it.
+fn at_once<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let work = &work;
+    std::thread::scope(|scope| {
+        let started = items.iter().skip(1).map(|item| {
+            let thread = std::thread::Builder::new();
+            thread
+                .spawn_scoped(scope, move || work(item))
+                .map_err(|_| item)
+        });
+        let started: Vec<_> = started.collect();
+        let first = items.first().map(work);
+        let others = started.into_iter().map(|thread| match thread {
+            Ok(thread) => thread
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            Err(item) => work(item),
+        });
+        first.into_iter().chain(others).collect()
+    })
 }
 /// Days since a file was written.
 fn age(found: &std::fs::Metadata) -> u16 {
@@ -838,7 +850,7 @@ impl Seen {
     }
     /// Save what this copy learned. A failure costs only the next copy's time.
     pub fn save(&self) {
-        let mut learned = std::mem::take(&mut *self.learned.lock().unwrap());
+        let learned = std::mem::take(&mut *self.learned.lock().unwrap());
         let today = today();
         let used = |index: usize| self.current[index].load(Relaxed) == SAME;
         let fading = (0..self.len())
@@ -867,14 +879,52 @@ impl Seen {
         let Some(place) = self.place.as_ref().filter(|_| !nothing) else {
             return;
         };
+        // Keys are hashes, so about as many belong to each of these parts. They can be put in
+        // order at the same time.
+        const PART: usize = 1 << 14;
+        let count = (learned.len() + self.len()).div_ceil(PART);
+        let part_of = |key: &[u8]| {
+            let first = u32::from_be_bytes(key[..4].try_into().unwrap());
+            ((u64::from(first) * count as u64) >> 32) as usize
+        };
+        let old = self.old[self.start..].as_chunks::<RECORD>().0;
+        let mut parts = Vec::with_capacity(count);
+        for part in 0..count {
+            let ends = |of: usize| old.partition_point(|record| part_of(&record[..]) < of);
+            parts.push((ends(part)..ends(part + 1), Vec::new()));
+        }
+        for (index, record) in learned.iter().enumerate() {
+            parts[part_of(&record.key)].1.push((record.key, index));
+        }
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        let merged = parts.chunks(threads.min(16)).flat_map(|parts| {
+            at_once(parts, |(old, new)| {
+                self.merge(old.clone(), new, &learned, today)
+            })
+        });
+        if place.write(&places, merged).is_ok() {
+            place.expire();
+        }
+    }
+
+    /// The `old` records that are to be kept and the `new` ones, which are at these places in
+    /// what this copy has `learned`, encoded and in order.
+    fn merge(
+        &self,
+        old: std::ops::Range<usize>,
+        new: &[(KeyId, usize)],
+        learned: &[Record],
+        today: u16,
+    ) -> Vec<u8> {
         // The last of several about one key: a HEAD, then the upload.
-        learned.reverse();
-        learned.sort_by_key(|record| record.key);
-        learned.dedup_by_key(|record| record.key);
-        let mut old = (0..self.len())
+        let mut new = new.to_vec();
+        new.sort_unstable_by_key(|(key, index)| (*key, std::cmp::Reverse(*index)));
+        new.dedup_by_key(|(key, _)| *key);
+        let mut encoded = Vec::with_capacity((old.len() + new.len()) * RECORD);
+        let mut old = old
             .map(|index| {
                 let record = Record::decode(self.at(index));
-                match used(index) {
+                match self.current[index].load(Relaxed) == SAME {
                     true => Record {
                         day: today,
                         ..record
@@ -884,22 +934,15 @@ impl Seen {
             })
             .filter(|record| record.day.saturating_add(KEEP_DAYS) >= today)
             .peekable();
-        let mut new = learned.into_iter().peekable();
-        let merged = std::iter::from_fn(|| {
-            let next = new.peek().map(|record| record.key);
-            match old.peek() {
-                Some(record) if next.is_none_or(|next| record.key < next) => old.next(),
-                known => {
-                    if known.is_some_and(|record| Some(record.key) == next) {
-                        old.next();
-                    }
-                    new.next()
-                }
+        for (key, index) in new {
+            while let Some(record) = old.next_if(|record| record.key < key) {
+                encoded.extend_from_slice(&record.encode());
             }
-        });
-        if place.write(&places, merged).is_ok() {
-            place.expire();
+            old.next_if(|record| record.key == key);
+            encoded.extend_from_slice(&learned[index].encode());
         }
+        old.for_each(|record| encoded.extend_from_slice(&record.encode()));
+        encoded
     }
 }
 
@@ -1188,6 +1231,39 @@ mod tests {
         seen.found("q/", place("q/", ["c", "d"], 300));
         seen.save();
         assert_eq!(written(), last);
+    }
+
+    /// So many are put in order in several parts.
+    #[test]
+    fn many_records_are_saved_in_order_and_each_once() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let key = |i: usize| format!("key {i}");
+        let learn = |seen: &Seen, keys: std::ops::Range<usize>, etag| {
+            for i in keys {
+                seen.learn(&object(&key(i), etag, NOW), NOW + SETTLED);
+            }
+        };
+        let seen = open(temp.path());
+        learn(&seen, 0..40_000, "1");
+        learn(&seen, 30_000..50_000, "2");
+        seen.save();
+        let seen = open(temp.path());
+        assert_eq!(seen.len(), 50_000);
+        learn(&seen, 45_000..60_000, "3");
+        seen.save();
+        let seen = open(temp.path());
+        assert_eq!(seen.len(), 60_000);
+        assert!((1..seen.len()).all(|i| seen.at(i - 1)[..12] < seen.at(i)[..12]));
+        for (keys, etag) in [
+            (0..30_000, "1"),
+            (30_000..45_000, "2"),
+            (45_000..60_000, "3"),
+        ] {
+            for i in keys.step_by(7) {
+                let last = object(&key(i), etag, NOW);
+                assert!(seen.has_contents_of(&key(i), &last), "{i}");
+            }
+        }
     }
 
     #[test]
