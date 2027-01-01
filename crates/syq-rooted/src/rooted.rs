@@ -2443,25 +2443,35 @@ impl Root {
     pub fn read_link_in_directory(&self, directory: &File, name: &[u8]) -> Result<Vec<u8>> {
         let mut path = PathBuffer::new();
         let name = path.entry(name)?;
-        let mut buffer = vec![0u8; 256];
-        loop {
-            let read = loop {
-                let result = unsafe {
-                    libc::readlinkat(
-                        directory.as_raw_fd(),
-                        name.as_ptr(),
-                        buffer.as_mut_ptr().cast(),
-                        buffer.len(),
-                    )
-                };
-                if result >= 0 {
-                    break result as usize;
-                }
-                let error = io::Error::last_os_error();
-                if error.kind() != io::ErrorKind::Interrupted {
-                    return Err(error).context("read confined directory-entry symlink");
-                }
+        let read_into = |buffer: &mut [u8]| loop {
+            let result = unsafe {
+                libc::readlinkat(
+                    directory.as_raw_fd(),
+                    name.as_ptr(),
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len(),
+                )
             };
+            if result >= 0 {
+                return Ok(result as usize);
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error).context("read confined directory-entry symlink");
+            }
+        };
+
+        // A scan can keep many targets at once. For a short link, keep
+        // just its bytes. A full buffer may mean the target was truncated.
+        let mut short = [0; 256];
+        let read = read_into(&mut short)?;
+        if read < short.len() {
+            return Ok(short[..read].to_vec());
+        }
+
+        let mut buffer = vec![0; short.len() * 2];
+        loop {
+            let read = read_into(&mut buffer)?;
             if read < buffer.len() {
                 buffer.truncate(read);
                 return Ok(buffer);
