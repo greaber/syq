@@ -39,7 +39,7 @@ const INDEPENDENT: usize = 8;
 // Lookup connections can carry two rounds of reads while new ones establish
 // TCP and TLS. Below this many names, too little work would remain for the
 // read window to grow from sharing.
-const KEEP_LOOKUP_CONNECTIONS: usize = (SHARED_ROUNDS + 2) * FAR_SMALL_REQUESTS;
+pub(super) const KEEP_LOOKUP_CONNECTIONS: usize = (SHARED_ROUNDS + 2) * FAR_SMALL_REQUESTS;
 // The pool size for 4,096 requests once the protocol is known.
 const MAX_PROBES: usize = 64;
 // As in the usual pool, free connections that have been idle for 90 s.

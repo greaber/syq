@@ -1268,6 +1268,26 @@ async fn source_heads_can_negotiate_a_connection_for_the_files_to_follow() {
 }
 
 #[tokio::test]
+async fn many_named_reads_can_wait_for_spare_connections_after_choosing_http1() {
+    let uri = "https://objects.example/bucket/name".parse().unwrap();
+    for (http1, files, wait) in [
+        (false, KEEP_LOOKUP_CONNECTIONS + 1, false),
+        (true, KEEP_LOOKUP_CONNECTIONS, false),
+        (true, KEEP_LOOKUP_CONNECTIONS + 1, true),
+    ] {
+        let ahead = Arc::new(Ahead::default());
+        assert!(ahead.asked(&uri).is_none());
+        ahead.connected(&uri, Duration::from_millis(150));
+        if http1 {
+            ahead.http1(&uri);
+        }
+        assert!(ahead.asked(&uri).is_none());
+        ahead.named_downloads(files);
+        assert_eq!(ahead.asked(&uri).is_some(), wait);
+    }
+}
+
+#[tokio::test]
 async fn a_full_lookup_connection_leaves_checks_and_a_short_read_plan_to_the_usual_pool() {
     let peer = Peer::start(1).await;
     peer.bodies.add_permits(1);
@@ -1532,6 +1552,7 @@ async fn check_then_read_http1(offer: Offer) {
         );
         negotiate_on_source_check(&connector, &url).await;
         ahead.named_downloads(8192);
+        assert!(ahead.asked(&url.parse().unwrap()).is_some());
         let read = Request::get(&url).body(SdkBody::empty()).unwrap();
         whole_object(4096, async {
             assert!(pools.choose(&read).is_none());

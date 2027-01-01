@@ -120,13 +120,18 @@ a few files to download. When all the shared connections are busy,
 checks and short lists of small reads can use the HTTP/1.1 connections
 from earlier checks.
 
-On a distant service, if the checks didn't establish a shared connection,
+On a distant service, if the checks left the protocol undecided,
 syq can also try HTTP/2 when it starts reading more than 2,560 small
 objects. It first reuses up to 64 connections from the checks. The number
 of simultaneous attempts grows with the work left, up to 64. This way of
 starting the reads requires a complete plan with no object over 14,600
 bytes, room for at least 512 objects and requests at once, automatic
 request tuning, retries enabled and no bandwidth limit.
+
+If the checks already negotiated HTTP/1.1, a long list of small reads
+can wait up to one round trip (at most one second) for a connection
+that syq has already started opening. This can save opening connections
+that would only become ready after the last few reads.
 
 On the same kind of distant download, even a few replacements can use
 free streams on existing shared connections. This applies to range
