@@ -1658,12 +1658,6 @@ impl Engine {
         let Err(error) = slot.run(abort).await else {
             return true;
         };
-        if error
-            .raw_response()
-            .is_some_and(|response| response.status().as_u16() == 404)
-        {
-            return true;
-        }
         crate::output::diagnostic!(
             "syq: warning: could not abort the unfinished multipart upload of {key:?} ({}); remove it with provider tools or a lifecycle rule",
             aws_smithy_types::error::display::DisplayErrorContext(&error)

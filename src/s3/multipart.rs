@@ -202,6 +202,17 @@ pub(super) async fn complete(
     Ok(Completed::builder().set_e_tag(etag).build())
 }
 
+/// Whether the service could not complete an upload because it does not have one of the
+/// parts. Of a part that came twice, it has the last one, and gives that another ETag if it
+/// encrypts parts with KMS. R2 may have none if the last one failed. So these parts go once
+/// more then.
+pub(super) fn lacks_a_part(
+    completed: &Result<Completed, SdkError<CompleteMultipartUploadError>>,
+) -> bool {
+    let error = completed.as_ref().err().and_then(|e| e.as_service_error());
+    error.is_some_and(|e| e.meta().code() == Some("InvalidPart"))
+}
+
 /// Copy the `version` of the object `temporary` that syq has made to `key`, and remove
 /// it, also if that fails. No other has the right contents: something may rewrite each
 /// new object in the bucket.

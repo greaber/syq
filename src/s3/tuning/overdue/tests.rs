@@ -775,6 +775,8 @@ async fn the_first_answer_counts_for_a_part() {
         let part = Part {
             failed: &failed,
             second_try: &second_try,
+            again: false,
+            helper: None,
         };
         let result = permit.upload(8 * MIB, Some(part), |report| {
             let (seconds, result) = tries.borrow_mut().pop_front().unwrap();
@@ -808,6 +810,8 @@ async fn the_first_answer_counts_for_a_part() {
     let part = Part {
         failed: &watch::Sender::new(false),
         second_try: &AtomicBool::new(false),
+        again: false,
+        helper: None,
     };
     let sending = permit.upload(8 * MIB, Some(part), |report| async move {
         assert!(!is_second_try());
@@ -1125,6 +1129,8 @@ async fn a_part_does_not_wait_to_go_again_once_another_has_failed() {
     let part = Part {
         failed: &failed,
         second_try: &AtomicBool::new(false),
+        again: false,
+        helper: None,
     };
     let upload = permit.upload(8 * MIB, Some(part), |_report| async {
         calls.set(calls.get() + 1);
