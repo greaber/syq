@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check the Linux SSH lab against fixed observations from real copies.
 
-Run on a quiet machine with /dev/shm space for two copies of a GiB.
+Run on a quiet machine with memory for two copies of a GiB in tmpfs.
 Pass a directory containing the Linux x86-64 Nix release builds, named
 by the first 12 characters of each commit. To prepare it from a full clone:
 
@@ -44,7 +44,6 @@ import signal
 from statistics import median
 import subprocess
 import sys
-import tempfile
 import time
 
 NETWORK = Path(__file__).with_name("test_network.py")
@@ -182,11 +181,13 @@ def copy(binary, case, src, dst):
             child.kill()
 
 
-def sample(binary, case, root):
-    if Path.home() != Path("/run/home") or os.getuid() == 0:
+def sample(binary, case):
+    from ssh_network import DATA
+
+    if not Path(DATA).is_mount() or Path.home() != Path("/run/home") or os.getuid() == 0:
         sys.exit("run through test_network.py --ssh")
     # Only ever target our own fresh directory, including for --delete.
-    root = root / "sequence"
+    root = Path(DATA) / "sequence"
     root.mkdir(mode=0o700)
     # The reference commands used no site-specific options or credentials.
     for variable in list(os.environ):
@@ -237,10 +238,9 @@ def trial(directory, name):
     if case.block:
         profile.extend(["--block", case.block])
     binary = directory / case.revision[:12]
-    with tempfile.TemporaryDirectory(dir="/dev/shm") as root:
-        cmd = [sys.executable, NETWORK, "--ssh", "--net-admin", *profile, sys.executable,
-               __file__, "--sample", binary, name, root]
-        return json.loads(subprocess.check_output(cmd, timeout=180))
+    cmd = [sys.executable, NETWORK, "--ssh", "--net-admin", *profile, sys.executable,
+           __file__, "--sample", binary, name]
+    return json.loads(subprocess.check_output(cmd, timeout=180))
 
 
 def compare(results):
@@ -286,7 +286,7 @@ def compare(results):
 
 def main():
     if sys.argv[1:2] == ["--sample"]:
-        sample(Path(sys.argv[2]), CASES[sys.argv[3]], Path(sys.argv[4]))
+        sample(Path(sys.argv[2]), CASES[sys.argv[3]])
         return
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--revisions", action="store_true")
@@ -310,8 +310,7 @@ def main():
         if commit[:12] not in subprocess.check_output([binary, "--version"], text=True):
             parser.error(f"{binary} must be built from {commit}")
 
-    # Unwind check_output and TemporaryDirectory when a job runner
-    # terminates this process alone. A large trial uses 2 GiB of RAM disk.
+    # Unwind check_output to stop the lab if only this process gets SIGTERM.
     def interrupted(signum, _frame):
         sys.exit(128 + signum)
 

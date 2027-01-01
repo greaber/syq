@@ -168,15 +168,18 @@ from pathlib import Path
 import os, pwd, subprocess
 assert os.environ["HOME"] == pwd.getpwuid(os.getuid()).pw_dir == "/run/home"
 assert os.environ["TMPDIR"] == os.environ["XDG_RUNTIME_DIR"] == "/run/home/client"
+assert Path("/run/data").is_mount()
+Path("/run/data/client").write_text("shared")
 assert os.umask(0o077) == 0
 assert Path("/run/home/.ssh/config").stat().st_mode & 0o077 == 0
 assert not subprocess.check_output(["ip", "route", "show", "default"])
 assert "east" in subprocess.check_output(["ip", "route", "get", "10.99.2.2"], text=True)
-remote = subprocess.check_output(["ssh", "far", "readlink /proc/self/ns/net; grep CapEff /proc/self/status; printenv TMPDIR"],
+remote = subprocess.check_output(["ssh", "far", "readlink /proc/self/ns/net; grep CapEff /proc/self/status; "
+                                  "printenv TMPDIR; cat /run/data/client"],
                                  text=True).splitlines()
 assert remote[0] != os.readlink("/proc/self/ns/net")
 assert int(remote[1].split()[1], 16) == 0
-assert remote[2] == "/run/home/server"
+assert remote[2:] == ["/run/home/server", "shared"]
 assert int(Path("/proc/self/status").read_text().split("CapEff:")[1].split()[0], 16) == 0
 raise SystemExit(7)
 """

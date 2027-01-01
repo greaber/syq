@@ -17,10 +17,12 @@ Examples from a checkout with a release build:
     scripts/test_network.py --ssh --rtt 106 --block udp ssh far true
 
 Use absolute paths for remote files. The temporary home holds 256 MiB,
-including TMPDIR on both peers and any installed helper. For larger files
-create a fresh directory in /dev/shm or on disk. Clean it up from
-outside the lab. Stopping the launcher can kill the entire process
-tree before the command runs its cleanup handlers.
+including TMPDIR on both peers and any installed helper. Use /run/data
+for larger fixtures. It is a separate private tmpfs shared by the two
+peers, removed when the lab ends even on interruption. It uses memory
+as you write. For files on disk, clean up from outside the lab. Stopping
+the launcher can kill the entire process tree before the command runs
+its cleanup handlers.
 
 End the command to reset the network, SSH sessions, helper installation
 and default history. Use one invocation to exercise reuse.
@@ -69,6 +71,11 @@ import shutil
 import subprocess
 import sys
 import time
+
+
+# The network launcher mounts this inside its private /run. The lifetime
+# of the mount covers every worker, including during cancellation.
+DATA = "/run/data"
 
 
 def run(*args, **kwargs):

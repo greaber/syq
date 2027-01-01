@@ -13,8 +13,8 @@ Start both syq and its server in COMMAND or use a built-in server.
     syq cp --srcs-in data --to s3://$SYQ_TEST_BUCKET --into copy'
 
 For real OpenSSH between private endpoints, use --ssh. The host filesystem
-is shared. Use disposable paths and trusted commands. Only the network,
-home and processes in the lab are temporary.
+is shared. Use trusted commands and put disposable fixtures in /run/data,
+a private memory filesystem that disappears with the lab.
 
   scripts/test_network.py --ssh --rtt 106 --up-mbit 1000 --down-mbit 2000 ssh far true
 
@@ -192,6 +192,7 @@ def main():
         if sys.platform != "linux" or os.getuid() == 0:
             parser.error("--ssh needs Linux and a non-root user")
         import ssh_network
+        memory = ssh_network.DATA
         ssh = [sys.executable, ssh_network.__file__, str(args.rtt or 0),
                str(args.up_mbit or 0), str(args.down_mbit or 0), str(args.queue_packets or 1024),
                args.block or ""]
