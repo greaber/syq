@@ -75,10 +75,7 @@ impl RemoteConn {
             return Ok(true);
         }
         let answer = if wait {
-            // The Hello was sent before any requests could be held. A later
-            // write may have failed. Trying to flush it here would hide the
-            // server's refusal or the timeout waiting for the Hello.
-            self.wait_for_response()
+            self.receive_next_response()
         } else {
             match self.try_receive_next_response() {
                 Ok(None) => return Ok(false),
