@@ -158,9 +158,9 @@ Files under 1 MiB start with no more than that. Larger ones start with 32
 uploads, and go on with that many as soon as the first ones show that the path
 is fast, which takes more than 1 Gbit/s. This needs Linux.
 
-Uploads of files of up to 2 MiB on average can go on with 256 or more at once as
-soon as the path proves faster than 10 Gbit/s. This needs Linux, too. Where it
-doesn't apply, the number grows step by step.
+Uploads of files of up to 2 MiB on average go on with 256 or more at once as
+soon as the path proves much faster than that, from about 20 Gbit/s on. This
+needs Linux, too. Where it doesn't apply, the number grows step by step.
 
 Downloads of files under 1 MiB on average start with at most 256 requests. With
 new files of 200 KiB or more on average, and a round trip of 8 ms or less, they
@@ -377,6 +377,13 @@ network, which syq tells by the address that the server sees you at. So a laptop
 that goes to another network starts afresh there. Through a jump host, all your
 networks look the same. Where your address changes often, each new one starts
 afresh, except IPv6 addresses of the same `/64` network.
+
+If a copy takes another route than you expect, run it with `-vv`. Lines that begin
+with `from earlier copies` say what syq remembered of the server as the copy
+began, how long ago that was, and in which file it is. Add `--dry-run` to see that
+without copying anything. To forget only what one file says, delete it on the
+machine that coordinates the copy, which is usually the source in a copy between
+two servers.
 
 The files hold no names or addresses, only digits that syq computes from them. `syq tuning-cache clear` deletes them along
 with the history, and an empty `SYQ_TUNING_CACHE` turns both off. What the

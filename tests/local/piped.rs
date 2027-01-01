@@ -1069,6 +1069,89 @@ fn a_download_can_get_fewer_workers() {
     assert!(left > 0, "{all}");
 }
 
+/// Another program can create the file while the stream still arrives.
+#[test]
+fn a_stream_never_replaces_a_file_that_appears_where_it_must_be_new() {
+    for server in [&["--to", "server"][..], &[]] {
+        for policy in [
+            &["--as-new"][..],
+            &["--if-exists=keep", "--as"],
+            &["--if-exists=error", "--as"],
+            &["--if-exists=error-if-different", "--as"],
+        ] {
+            let t = Tmp::new();
+            write(&t.path("go"), b"");
+            fs::create_dir(t.path("into")).unwrap();
+            let target = t.s("into/target");
+            let args = [&["--src-fd", "0"][..], server, policy, &[&target]].concat();
+            let mut child = command(&t, &args).start().unwrap();
+            let mut pipe = child.stdin.take().unwrap();
+            let data = 9 << 20;
+            pipe.write_all(&vec![7; data]).unwrap();
+            wait_for_bytes(&t.path("into"), data as u64);
+            write(&t.path("into/target"), b"theirs");
+            drop(pipe);
+            let output = child.wait_with_output().unwrap();
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+            let told = String::from_utf8_lossy(&output.stderr);
+            assert!(told.contains(" as target: File exists"), "{args:?}: {told}");
+            assert_eq!(read(&t.path("into/target")), b"theirs", "{args:?}");
+            assert_eq!(fs::read_dir(t.path("into")).unwrap().count(), 1);
+        }
+    }
+}
+
+/// The same for a download of a URL.
+#[test]
+fn a_download_never_replaces_a_file_that_appears_where_it_must_be_new() {
+    for policy in [&["--as-new"][..], &["--if-exists=keep", "--as"]] {
+        let t = Tmp::new();
+        fs::create_dir(t.path("into")).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let target = t.s("into/target");
+        let args = [&["cp", "--no-progress", &url][..], policy, &[&target]].concat();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command
+            .args(&args)
+            .env("HOME", t.path(""))
+            .env("XDG_CACHE_HOME", t.path("cache"))
+            .env("NO_PROXY", "*")
+            .env("no_proxy", "*")
+            .stderr(Stdio::piped());
+        let child = command.start().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut accepted = None;
+        wait_until("a connection", || {
+            accepted = listener.accept().ok();
+            accepted.is_some()
+        });
+        let (mut socket, _) = accepted.unwrap();
+        socket.set_nonblocking(false).unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            socket.read_exact(&mut byte).unwrap();
+            request.extend(byte);
+        }
+        let half = vec![7; 1 << 20];
+        let size = 2 * half.len();
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n").unwrap();
+        socket.write_all(&half).unwrap();
+        wait_until("the temporary file", || {
+            fs::read_dir(t.path("into")).unwrap().next().is_some()
+        });
+        write(&t.path("into/target"), b"theirs");
+        socket.write_all(&half).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        let told = String::from_utf8_lossy(&output.stderr);
+        assert!(told.contains(" as target: File exists"), "{told}");
+        assert_eq!(read(&t.path("into/target")), b"theirs", "{args:?}");
+        assert_eq!(fs::read_dir(t.path("into")).unwrap().count(), 1);
+    }
+}
+
 /// Its workers can be waiting for the producer, which does not notice.
 #[test]
 fn an_interrupted_stream_says_only_that_and_leaves_nothing_behind() {

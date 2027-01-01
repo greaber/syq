@@ -19,7 +19,7 @@ async fn limit(
         fast: Some(150),
         faster: 200,
     };
-    budget.widen_if(speed(move || counter.load(Relaxed)), most);
+    budget.widen_if(speed(PLENTY, move || counter.load(Relaxed)), most);
     with(&budget);
     for ms in 0..from + 1000 {
         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -67,7 +67,7 @@ async fn a_second_step_follows_the_first() {
             fast: Some(150),
             faster: 200,
         };
-        budget.widen_if(speed(move || counter.load(Relaxed)), most);
+        budget.widen_if(speed(PLENTY, move || counter.load(Relaxed)), most);
         let moves = async |megabits: u64| {
             for _ in 0..50 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -85,6 +85,29 @@ async fn a_second_step_follows_the_first() {
         let limit = budget.limit();
         assert_eq!(limit == 200, steps, "{limit} after {pause} s");
         assert!(steps || limit <= 150, "{limit} after {pause} s");
+    }
+}
+
+/// An upload needs a much faster path than a download to go on with even more.
+#[tokio::test(start_paused = true)]
+async fn uploads_need_a_faster_path_for_the_second_step() {
+    for (plenty, gigabits, path) in [
+        (PLENTY, 11, Path::Fast),
+        (PLENTY, 14, Path::Faster),
+        (PLENTY_SENT, 14, Path::Fast),
+        (PLENTY_SENT, 24, Path::Fast),
+        (PLENTY_SENT, 27, Path::Faster),
+    ] {
+        let moved = Arc::new(AtomicU64::new(0));
+        let counter = moved.clone();
+        let mut speed = speed(plenty, move || counter.load(Relaxed));
+        let mut found = speed();
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            moved.fetch_add(gigabits * 125_000, Relaxed);
+            found = speed();
+        }
+        assert_eq!(found, path, "{gigabits} Gbit/s");
     }
 }
 
@@ -119,7 +142,7 @@ async fn a_download_goes_on_with_more_on_a_faster_path() {
             fast: None,
             faster: 256,
         };
-        budget.widen_if(speed(move || counter.load(Relaxed)), most);
+        budget.widen_if(speed(PLENTY, move || counter.load(Relaxed)), most);
         for ms in 0..7000 {
             tokio::time::sleep(Duration::from_millis(1)).await;
             if ms >= from {

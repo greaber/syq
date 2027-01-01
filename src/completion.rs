@@ -719,7 +719,7 @@ fn root_candidates(current: &[u8]) -> Vec<Candidate> {
     .collect()
 }
 
-fn public_command(name: &str) -> Option<clap::Command> {
+pub(crate) fn public_command(name: &str) -> Option<clap::Command> {
     match name {
         "completion" => Some(command_for_help()),
         "persist" => Some(crate::persistence::command_for_help()),

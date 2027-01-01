@@ -40,6 +40,7 @@ mod seen;
 mod source_version;
 mod spelling;
 mod stall;
+mod surprises;
 pub(crate) use diagnostics::finish as finish_diagnostics;
 pub(crate) use stall::{stalled_line, stalled_ms};
 pub(crate) mod state;
