@@ -3,11 +3,8 @@
 pub(crate) mod ahead;
 pub(crate) mod ordered;
 
-use self::ahead::{Contents, Directory, Found, Order, Reader, Reading, Selected, Wide};
-use crate::fsops::{
-    join, require_source_leaf_identity, rooted_entry_in_directory, rooted_source_entry,
-    SourceScanRoot,
-};
+use self::ahead::{Contents, Directory, Found, Order, Reader, Reading, Wide};
+use crate::fsops::{join, require_source_leaf_identity, rooted_source_entry, SourceScanRoot};
 #[cfg(test)]
 use crate::process::CommandExt as _;
 use crate::proto::{Entry, PathBytes, RegisteredPath, ScanRoot, ScanWarning, SourceLeafIdentity};
@@ -15,7 +12,6 @@ use crate::rooted::{RelativePath, Root, RootDirectoryEntry, RootMetadata};
 use anyhow::{Context, Result};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::collections::VecDeque;
-use std::fs::File;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
@@ -107,8 +103,6 @@ const fn queued_chunks(ahead: bool) -> usize {
         BATCH / FIRST_BATCH
     }
 }
-const DESCRIPTOR_STAT_THREADS: usize = 8;
-const DESCRIPTOR_STAT_PAR_MIN: usize = 32;
 
 /// Build a gitignore-style matcher from `lines` (the lines of a virtual .gitignore
 /// anchored at the scan root). Returns None when there is nothing to match.
@@ -162,81 +156,6 @@ fn chunk_entries(chunk: &ScanChunk) -> impl Iterator<Item = &Entry> {
     chunk.iter().filter_map(|event| match event {
         ScanEvent::Entry(entry) => Some(entry),
         _ => None,
-    })
-}
-
-/// `Reading::selects` for an entry of a directory that is open.
-type SelectsListed<'a> = dyn Fn(&RootDirectoryEntry, &Entry) -> Selected + Sync + 'a;
-
-/// An entry, its metadata as it was seen, and what `SelectsListed` says of it.
-type Inspected = (Entry, RootMetadata, Selected);
-
-/// Whether `inspect_descriptor_entries` makes system calls for `entry`.
-fn inspection_takes_calls(entry: &RootDirectoryEntry, read_symlink_target: bool) -> bool {
-    entry
-        .metadata()
-        .is_none_or(|metadata| read_symlink_target && metadata.is_symlink())
-}
-
-/// Inspect `entries` in an open directory, in order, each with its path beneath
-/// `parent`. Entries carrying macOS `getattrlistbulk` metadata skip `fstatat`;
-/// symlinks still read and confirm their targets when `read_symlink_target` is
-/// set. Only batches with enough entries requiring syscalls enter the shared
-/// stat pool. What `selects` says of an entry comes with it, except in a
-/// `parallel` batch that does not enter the pool: a walk with a limit may stop
-/// within that, so it asks as it comes to each entry.
-pub(crate) fn inspect_descriptor_entries(
-    root: &Root,
-    directory: &File,
-    parent: &[u8],
-    entries: &[RootDirectoryEntry],
-    parallel: bool,
-    read_symlink_target: bool,
-    selects: Option<&SelectsListed<'_>>,
-) -> Vec<(PathBytes, Result<Inspected>)> {
-    let needs_syscall = parallel
-        && entries
-            .iter()
-            .filter(|entry| selects.is_some() || inspection_takes_calls(entry, read_symlink_target))
-            .take(DESCRIPTOR_STAT_PAR_MIN)
-            .count()
-            >= DESCRIPTOR_STAT_PAR_MIN;
-    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
-    let start = || crate::resources::optional_pool("syq-scan-stat", DESCRIPTOR_STAT_THREADS);
-    let pool = needs_syscall.then(|| POOL.get_or_init(start).as_ref());
-    let pool = pool.flatten();
-    let selects = selects.filter(|_| pool.is_some() || !parallel);
-    let inspect = |listed: &RootDirectoryEntry| {
-        let name = &listed.name;
-        let relative = join(parent, name);
-        let result = (|| {
-            let metadata = match listed.metadata() {
-                Some(metadata) => metadata,
-                None => root.metadata_in_directory(directory, name)?,
-            };
-            let entry = rooted_entry_in_directory(
-                root,
-                directory,
-                name,
-                relative.clone(),
-                metadata,
-                read_symlink_target,
-            )?;
-            let selected = selects.and_then(|selects| selects(listed, &entry));
-            Ok((entry, metadata, selected))
-        })();
-        (relative, result)
-    };
-    let Some(pool) = pool else {
-        return entries.iter().map(inspect).collect();
-    };
-    let chunk = entries.len().div_ceil(DESCRIPTOR_STAT_THREADS).max(1);
-    use rayon::prelude::*;
-    pool.install(|| {
-        entries
-            .par_chunks(chunk)
-            .flat_map_iter(|entries| entries.iter().map(&inspect))
-            .collect()
     })
 }
 
@@ -1226,7 +1145,7 @@ pub(crate) fn scan_descriptor_selected(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::fs;
+    use std::fs::{self, File};
     use std::os::unix::ffi::OsStringExt;
     use std::process::Command;
 
