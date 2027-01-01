@@ -1919,6 +1919,9 @@ struct Given<'a, 'b> {
     /// Whether the listing has kept anything back since it started.
     kept: bool,
     keys: Vec<String>,
+    /// The markers of directories among them. A listing that is out of order can
+    /// show one twice.
+    markers: std::collections::HashSet<String>,
     /// Those from before the listing started over, sorted. It shows them again.
     before: Vec<String>,
     /// How many are directly under the prefix, and whether `keys` leaves any out.
@@ -1942,7 +1945,11 @@ impl Given<'_, '_> {
             return Ok(None);
         }
         let offers = offers && !self.kept;
-        let late = self.any && !offers && is_directory_marker(&entry.key, entry.size);
+        let marker = is_directory_marker(&entry.key, entry.size);
+        if marker && self.markers.contains(&entry.key) {
+            return Ok(None);
+        }
+        let late = self.any && !offers && marker;
         self.kept |= !offers;
         if let Some(each) = self.each.as_mut().filter(|_| offers || late) {
             self.failed = true;
@@ -1951,6 +1958,9 @@ impl Given<'_, '_> {
         }
         if !offers || self.each.is_none() {
             return Ok(Some(entry));
+        }
+        if marker {
+            self.markers.insert(entry.key.clone());
         }
         // A prefix with more objects directly in it than a page shows is not
         // listed by directory, now or later. So where these are is of no use.
@@ -2283,6 +2293,7 @@ pub(super) async fn list_limited(
         failed: false,
         kept: false,
         keys: Vec::new(),
+        markers: Default::default(),
         before: Vec::new(),
         direct: 0,
         forgotten: false,
@@ -2999,6 +3010,7 @@ mod tests {
             failed: false,
             kept: false,
             keys: Vec::new(),
+            markers: Default::default(),
             before: Vec::new(),
             direct: 0,
             forgotten: false,
@@ -3040,6 +3052,7 @@ mod tests {
             failed: false,
             kept: false,
             keys: Vec::new(),
+            markers: Default::default(),
             before: Vec::new(),
             direct: 0,
             forgotten: false,
@@ -3068,6 +3081,7 @@ mod tests {
             ("p/a", true, true),
             ("p/b", false, false),
             ("p/c", true, false),
+            ("p/", false, true),
             ("q/", false, false),
             ("q/a", true, false),
             ("r/", true, false),
