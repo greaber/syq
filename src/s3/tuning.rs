@@ -685,6 +685,9 @@ pub(super) struct Policy {
     growth: Growth,
     /// If later pages lift the ceiling, double only up to the old one.
     double_to: Option<usize>,
+    /// Double if the work is done faster than this: then the path is faster than the start
+    /// took it to be.
+    beyond: Option<f64>,
     /// The service asked for fewer requests during this batch.
     throttled: bool,
     /// Steps lower the limit, after a step up did not pay, until one costs
@@ -785,9 +788,10 @@ impl Policy {
             if limit >= double_to {
                 self.growth = Growth::Gradual;
             }
+            let faster = self.beyond.is_some_and(|rate| here.rate > rate);
             let grown = match self.growth {
                 Growth::Double => (limit * 2).min(double_to),
-                Growth::IfShared if sharing => (limit * 2).min(double_to),
+                Growth::IfShared if sharing || faster => (limit * 2).min(double_to),
                 _ => limit + step,
             };
             grown.min(max).max(limit)
@@ -1735,9 +1739,12 @@ impl Budget {
         let state = self.state.lock().unwrap();
         state.control.as_ref()?.policy.double_to
     }
-    /// Double to no more than `most` requests, and grow slowly from there on.
-    pub fn double_to(&self, most: usize) {
+    /// Double to no more than `most` requests, as long as files of this average `size` move
+    /// faster than `path`, in bytes per second.
+    pub fn double_if_beyond(&self, path: f64, size: u64, most: usize) {
         if let Some(control) = &mut self.state.lock().unwrap().control {
+            let size = size.max(1) as f64;
+            control.policy.beyond = Some(path * (size + REQUEST_CREDIT as f64) / size);
             control.policy.double_to = Some(most);
         }
     }

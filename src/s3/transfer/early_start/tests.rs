@@ -315,3 +315,28 @@ async fn connections_are_opened_while_the_source_is_listed() {
     }
     assert_eq!(opened(true, &["--resource-limits=bandwidth=1M"]), 0);
 }
+
+/// A few files of the plan tell whether most of them are there already.
+#[test]
+fn a_few_files_tell_whether_a_download_is_new() {
+    let directory = crate::test_support::tempdir().unwrap();
+    let destination = Destination {
+        root: Arc::new(Root::open(directory.path()).unwrap()),
+        prefix: String::new(),
+    };
+    let plan: Vec<_> = (0..1000)
+        .map(|i| {
+            let (job, _) = job(MIB);
+            let path = format!("file {i}");
+            Download { path, ..job }
+        })
+        .collect();
+    assert!(Engine::seem_new(&destination, &plan));
+    for (there, new) in [(400, true), (600, false)] {
+        for job in &plan[..there] {
+            std::fs::write(directory.path().join(&job.path), "").unwrap();
+        }
+        assert_eq!(Engine::seem_new(&destination, &plan), new, "{there}");
+    }
+    assert!(!Engine::seem_new(&destination, &plan[..1]));
+}

@@ -878,6 +878,20 @@ impl Engine {
         }
     }
 
+    /// Whether most files of a `plan` are not there yet, going by a few of them.
+    fn seem_new(destination: &Destination, plan: &[Download]) -> bool {
+        const FEW: usize = 16;
+        let there = |job: &&Download| {
+            let path = RelativePath::new(job.path.as_bytes());
+            path.is_ok_and(|path| {
+                let found = pruning::metadata_optional(&destination.root, &path);
+                found.is_ok_and(|found| found.is_some())
+            })
+        };
+        let some = || plan.iter().step_by(plan.len().div_ceil(FEW).max(1));
+        2 * some().filter(there).count() < some().count()
+    }
+
     fn prepare_downloads(&self, whole: bool, plan: &[Download], workers: usize) {
         let small = self
             .tuning
@@ -1157,7 +1171,9 @@ impl Engine {
                 mut service_times,
                 ..
             } = plan;
-            let workers = self.download_workers(plan.iter().map(|s| s.size), early)?;
+            // Files that are there already may only be looked up.
+            let new = || !whole || Self::seem_new(&destination, &plan);
+            let workers = self.download_workers(plan.iter().map(|s| s.size), new)?;
             self.prepare_downloads(whole, &plan, workers.limit());
             self.progress.files_total.store(plan.len() as u64, Relaxed);
             self.progress

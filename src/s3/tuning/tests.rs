@@ -296,6 +296,23 @@ fn a_step_up_that_does_not_pay_is_undone_to_what_the_rate_needs() {
     assert_eq!(policy.observe(41, 4096, saturated(41.0)), 46);
 }
 
+/// A start for a path of some speed grows slowly, unless the path turns out to be faster.
+#[test]
+fn a_start_doubles_if_the_path_is_faster_than_it_was_for() {
+    let start = Policy {
+        growth: Growth::IfShared,
+        beyond: Some(1000.0),
+        double_to: Some(256),
+        ..Policy::default()
+    };
+    // 80 requests of a tenth of a second move 800 units per second, and here twice as much.
+    let (mut slow, mut fast) = (start, start);
+    assert_eq!(slow.observe(80, 4096, sample(80.0, 0.1)), 90);
+    assert_eq!(fast.observe(80, 4096, sample(80.0, 0.05)), 160);
+    assert_eq!(fast.observe(160, 4096, sample(160.0, 0.05)), 256);
+    assert_eq!(fast.observe(256, 4096, sample(256.0, 0.05)), 288);
+}
+
 #[test]
 fn gradual_steps_keep_a_modest_gain_unless_the_service_throttled() {
     let mut policy = Policy::default();

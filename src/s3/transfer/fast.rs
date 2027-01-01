@@ -35,27 +35,21 @@ const REQUEST_MEMORY: u64 = 256 << 10;
 /// The longest round trip over which too many small downloads at once were slower, and the
 /// average size from which on they were.
 const SHORT_ROUND: Duration = Duration::from_millis(8);
+/// The longest first answer for that. A service can accept connections nearby for a bucket
+/// that is far away, and each request then takes longer than the rule expects.
+const SHORT_ANSWER: Duration = Duration::from_millis(100);
 const SMALL_DOWNLOAD: u64 = 200 << 10;
-/// What the requests of a batch are for.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Batch {
-    /// To compare files, before any is copied.
-    Lookups,
-    Files,
-    /// Files to download to where nothing is yet.
-    NewFiles,
-}
 /// How many files of a plan to look at for whether most are there already.
 const FIRST_FILES: u64 = 1000;
 
+/// Bytes per second that a fast path is taken to have, and one of its connections.
+const PATH: f64 = 1.25e9;
+const CONNECTION: f64 = 25e6;
 /// How many files of `size` bytes in flight keep a fast path busy, if the service answers
 /// the first request without contents after `answer`. With fewer the path is idle in part.
 /// More lose packets, or wait for each other. Different services were fastest with about
 /// this many, though their own numbers were far apart.
 fn in_flight(route: &Route, size: u64, answer: Duration) -> usize {
-    /// Bytes per second on the path, and on one of the connections.
-    const PATH: f64 = 1.25e9;
-    const CONNECTION: f64 = 25e6;
     // An upload waits about twice as long, and a download half as long, as its connection
     // is mostly there already. And both take what that needs to move the file.
     let answers = if *route == Route::Upload { 2.0 } else { 0.5 };
@@ -386,25 +380,20 @@ impl Engine {
         self.batch_workers(sizes, |_| Some(Listed::Unknown))
     }
 
-    /// The workers for a download, if there is `nothing` yet that it could replace, or if
-    /// there may be.
+    /// The workers for a download. `new` tells whether most of its files are not there yet.
     pub(super) fn download_workers(
         &self,
         sizes: impl Iterator<Item = u64>,
-        nothing: bool,
+        new: impl Fn() -> bool,
     ) -> Result<Concurrency> {
-        let batch = match nothing {
-            true => Batch::NewFiles,
-            false => Batch::Files,
-        };
-        self.plan_batch(sizes, |_| Some(Listed::Unknown), 0, batch)
+        self.plan_batch(sizes, |_| Some(Listed::Unknown), 0, (true, &new))
     }
 
     pub(super) fn comparison_workers(
         &self,
         sizes: impl Iterator<Item = u64>,
     ) -> Result<Concurrency> {
-        self.plan_batch(sizes, |_| Some(Listed::Unknown), 0, Batch::Lookups)
+        self.plan_batch(sizes, |_| Some(Listed::Unknown), 0, (false, &|| false))
     }
 
     pub(super) fn batch_workers(
@@ -412,7 +401,7 @@ impl Engine {
         sizes: impl Iterator<Item = u64>,
         listed: impl Fn(usize) -> Option<Listed>,
     ) -> Result<Concurrency> {
-        self.plan_batch(sizes, listed, 0, Batch::Files)
+        self.plan_batch(sizes, listed, 0, (true, &|| false))
     }
 
     /// Plan the workers of a small batch with a fixed count before deleting. A
@@ -461,8 +450,13 @@ impl Engine {
         } else {
             deletes.min(limit.maximum).saturating_sub(workers)
         };
-        self.plan_batch(prepared, |_| Some(Listed::Unknown), reserve, Batch::Files)
-            .map(Some)
+        self.plan_batch(
+            prepared,
+            |_| Some(Listed::Unknown),
+            reserve,
+            (true, &|| false),
+        )
+        .map(Some)
     }
 
     fn plan_batch(
@@ -470,9 +464,8 @@ impl Engine {
         sizes: impl Iterator<Item = u64>,
         listed: impl Fn(usize) -> Option<Listed>,
         reserve: usize,
-        batch: Batch,
+        (copying, new): (bool, &dyn Fn() -> bool),
     ) -> Result<Concurrency> {
-        let copying = batch != Batch::Lookups;
         let mut mix = Mix::default();
         let mut empty = 0u64;
         let budget = self.tuning.upload_buffer_bytes;
@@ -678,20 +671,15 @@ impl Engine {
         };
         // For files that are there already, an upload mostly takes a question.
         let are_new = 2 * there <= count.min(FIRST_FILES);
-        let suits = match batch {
-            Batch::Lookups => None,
-            _ if *route == Route::Upload && single_request && are_new => {
-                self.first_uploads(average)
-            }
-            Batch::NewFiles => self.first_downloads(&mix),
-            Batch::Files => None,
+        let suits = match route {
+            _ if !copying => None,
+            Route::Upload if single_request && are_new => self.first_uploads(average),
+            Route::Download => self.first_downloads(&mix).filter(|_| new()),
+            _ => None,
         };
         let suits = suits.map(|suits| suits.min(capacity));
         let usual = initial;
         let (initial, gradual) = match suits {
-            // If more are faster after all, as on a path of 25 Gbit/s, it takes a few steps
-            // to the usual number.
-            Some(suits) if suits < initial && batch == Batch::NewFiles => (suits, false),
             Some(suits) if suits <= initial => (suits, true),
             _ => (initial, gradual),
         };
@@ -732,8 +720,9 @@ impl Engine {
         } else {
             self.tuning.configure(initial, capacity, gradual);
             self.configure_source(initial, capacity, gradual);
-            if batch == Batch::NewFiles && initial < usual {
-                self.tuning.requests.double_to(usual);
+            if *route == Route::Download && suits.is_some() && initial < usual {
+                let requests = &self.tuning.requests;
+                requests.double_if_beyond(PATH, average, usual);
             }
             // If less than another round of files waits, each gets a slot soon anyway. Small
             // files hardly wait for the path.
@@ -918,10 +907,10 @@ impl Engine {
             && !self.short_of_memory();
         self.suits(average).filter(|_| applies)
     }
-    /// The same for a download of small files to where nothing is yet, if most of it is in
-    /// files that take one request each. Otherwise many may only be looked up. Larger ones
-    /// start with fewer anyway, and tiny ones hardly fill a path. Over a long round trip,
-    /// connections take long to come up to speed, and more of them make up for that.
+    /// The same for a download of small files, if most of it is in files that take one
+    /// request each. Larger ones start with fewer anyway, and tiny ones hardly fill a path.
+    /// Over a long round trip, connections take long to come up to speed, and more of them
+    /// make up for that.
     fn first_downloads(&self, mix: &Mix) -> Option<usize> {
         let average = mix.bytes / mix.count;
         let round = self.tuning.ahead().round();
@@ -929,7 +918,8 @@ impl Engine {
             && mix.divided.1 <= mix.bytes / 2
             && self.options.gateway.is_none()
             && self.tuning.far()
-            && round.is_some_and(|round| round <= SHORT_ROUND);
+            && round.is_some_and(|round| round <= SHORT_ROUND)
+            && self.tuning.first_answer() <= Some(SHORT_ANSWER);
         self.suits(average).filter(|_| applies)
     }
     fn suits(&self, average: u64) -> Option<usize> {

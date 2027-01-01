@@ -878,9 +878,10 @@ fn transfers_start_by_route_endpoint_and_explicit_limits() {
     }
 }
 
-/// Downloads of small files to where nothing is yet start with no more requests than suit
+/// Downloads of small files that are new here start with no more requests than suit
 /// their size and how soon the service answers, if that is not far away. From there the number
-/// doubles up to the usual start while that pays. Others keep their start.
+/// doubles up to the usual start if the path is faster than that assumed. Others keep their
+/// start.
 #[test]
 fn small_downloads_start_by_how_long_each_takes() {
     crate::raise_nofile();
@@ -908,16 +909,17 @@ fn small_downloads_start_by_how_long_each_takes() {
         (70, 5, 3000, 4 * KIB, 4 * KIB, None),
         (70, 5, 900, 2 * MIB, 2 * MIB, None),
         (70, 9, 3000, 900 * KIB, 900 * KIB, None),
+        (101, 5, 3000, 900 * KIB, 900 * KIB, None),
         (10, 3, 3000, 900 * KIB, 900 * KIB, None),
     ] {
         let engine = planning_engine(&[]);
         answers(&engine, ms, round);
         let sizes = || std::iter::repeat_n(size, count).chain([other]);
         // Files that are there may only be looked up.
-        engine.download_workers(sizes(), false).unwrap();
+        engine.download_workers(sizes(), || false).unwrap();
         let usual = start(&engine);
-        engine.download_workers(sizes(), true).unwrap();
-        let expected = expected.map_or(usual, |expected| (usual.0.min(expected), false));
+        engine.download_workers(sizes(), || true).unwrap();
+        let expected = expected.map_or(usual, |expected| (usual.0.min(expected), true));
         let case = format!("{count} × {size} and {other}, {ms} and {round} ms");
         assert_eq!(start(&engine), expected, "{case}");
         let doubles_to = (expected != usual).then_some(usual.0);
@@ -929,7 +931,7 @@ fn small_downloads_start_by_how_long_each_takes() {
         .observe_answers(Duration::from_millis(30), Duration::from_millis(9));
     near.tuning.ahead().set_round(Duration::from_millis(5));
     let sizes = || std::iter::repeat_n(900 * KIB, 3000);
-    near.download_workers(sizes(), true).unwrap();
+    near.download_workers(sizes(), || true).unwrap();
     assert_eq!(start(&near), (64, false));
     for flags in [
         ["--dry-run", "--quiet"],
@@ -937,9 +939,9 @@ fn small_downloads_start_by_how_long_each_takes() {
     ] {
         let engine = planning_engine(&flags);
         answers(&engine, 70, 5);
-        engine.download_workers(sizes(), false).unwrap();
+        engine.download_workers(sizes(), || false).unwrap();
         let usual = start(&engine);
-        engine.download_workers(sizes(), true).unwrap();
+        engine.download_workers(sizes(), || true).unwrap();
         assert_eq!(start(&engine), usual, "{flags:?}");
     }
 }
