@@ -272,14 +272,14 @@ fn a_reader_waits_while_the_plan_has_all_it_takes_ahead() {
 #[test]
 fn recent_claims_look_back_over_the_window() {
     // A file with something beneath it, among the entries still held.
-    let mut recent = Recent::new(4);
+    let mut recent = Recent::new(4, Spelling::Exact);
     recent.claim("d/a", false).unwrap();
     assert_eq!(
         recent.claim("d/a/under", false).unwrap_err().to_string(),
         "file/directory collision at \"d/a\""
     );
     // A directory may hold others.
-    let mut recent = Recent::new(4);
+    let mut recent = Recent::new(4, Spelling::Exact);
     recent.claim("d/a", true).unwrap();
     recent.claim("d/a/under", false).unwrap();
     assert_eq!(
@@ -287,7 +287,7 @@ fn recent_claims_look_back_over_the_window() {
         "multiple sources map to \"d/a/under\""
     );
     // Beyond the window the file is forgotten, and no more is held.
-    let mut recent = Recent::new(4);
+    let mut recent = Recent::new(4, Spelling::Exact);
     recent.claim("d/a", false).unwrap();
     for index in 0..1000 {
         recent.claim(&format!("d/{index}"), false).unwrap();

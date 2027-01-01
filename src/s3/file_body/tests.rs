@@ -31,7 +31,7 @@ fn opened(temp: &std::path::Path, contents: &[u8]) -> Arc<Opened> {
         .map(std::ffi::OsString::from),
     )
     .unwrap();
-    let source = crate::s3::local::upload_plan(&args)
+    let source = crate::s3::local::upload_plan(&args, Default::default())
         .unwrap()
         .sources
         .pop()

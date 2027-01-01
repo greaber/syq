@@ -2,7 +2,7 @@
 use super::*;
 
 pub(super) const GOOGLE: &str = "storage.googleapis.com";
-const CLOUDFLARE: &str = "account.r2.cloudflarestorage.com";
+pub(super) const CLOUDFLARE: &str = "account.r2.cloudflarestorage.com";
 const PARTS: &str = "\"5534f1b09fbb75c5390fdccfe0391d5e-2\"";
 const COMPOSED: &str = "\"-CPKMieGe/pgDEAE=\"";
 const TREE: &[&str] = &[

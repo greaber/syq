@@ -1,4 +1,5 @@
 //! Destination claims and directory scopes for local/S3 pruning.
+use super::spelling::Spelling;
 use std::{collections::BTreeSet, ffi::OsStr, os::unix::ffi::OsStrExt};
 
 #[derive(Clone, Default)]
@@ -7,6 +8,8 @@ pub(super) struct Plan {
     pub claims: BTreeSet<Vec<u8>>,
     protected: BTreeSet<Vec<u8>>,
     files: BTreeSet<Vec<u8>>,
+    /// The paths above are as the destination tells them apart.
+    spelling: Spelling,
 }
 
 pub(super) fn beneath<'a>(path: &'a [u8], root: &[u8]) -> Option<&'a [u8]> {
@@ -20,15 +23,21 @@ pub(super) fn beneath<'a>(path: &'a [u8], root: &[u8]) -> Option<&'a [u8]> {
 }
 
 impl Plan {
+    pub fn with(spelling: Spelling) -> Self {
+        Self {
+            spelling,
+            ..Self::default()
+        }
+    }
     pub fn scope(&mut self, destination: &[u8]) {
         self.scopes.push(destination.to_vec());
         self.claim(destination);
     }
     pub fn claim(&mut self, path: &[u8]) {
-        self.claims.insert(path.to_vec());
+        self.claims.insert(self.spelling.of_path(path).into());
     }
     pub fn claim_file(&mut self, path: &[u8]) {
-        self.files.insert(path.to_vec());
+        self.files.insert(self.spelling.of_path(path).into());
     }
     fn ancestor(&self, path: &[u8]) -> bool {
         let mut prefix = path.to_vec();
@@ -42,6 +51,7 @@ impl Plan {
         })
     }
     pub fn keeps_object(&self, path: &[u8], directory: bool) -> bool {
+        let path = &*self.spelling.of_path(path);
         self.shields(path)
             || if directory {
                 self.claims.contains(path) || self.ancestor(path)
@@ -54,15 +64,17 @@ impl Plan {
     }
     pub fn protect(&mut self, path: &[u8]) {
         self.claim(path);
-        self.protected.insert(path.to_vec());
+        self.protected.insert(self.spelling.of_path(path).into());
     }
     pub fn keeps(&self, path: &[u8]) -> bool {
+        let path = &*self.spelling.of_path(path);
         self.claims.contains(path)
             || self.files.contains(path)
             || self.ancestor(path)
             || self.shields(path)
     }
     pub fn shields(&self, path: &[u8]) -> bool {
+        let path = &*self.spelling.of_path(path);
         self.protected.contains(path)
             || self.protected.contains(b"".as_slice())
             || path

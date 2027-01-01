@@ -962,6 +962,7 @@ impl Engine {
         if self.options.route == Route::Upload {
             let scanning = super::diagnostics::start();
             let args = self.args.clone();
+            let spelling = self.options.spelling();
             let local::UploadPlan {
                 sources: mut plan,
                 found,
@@ -969,7 +970,7 @@ impl Engine {
                 ignored,
                 excluded,
                 single_object,
-            } = tokio::task::spawn_blocking(move || local::upload_plan(&args)).await??;
+            } = tokio::task::spawn_blocking(move || local::upload_plan(&args, spelling)).await??;
             self.progress.paths_ignored.fetch_add(ignored, Relaxed);
             self.progress.files_excluded.fetch_add(excluded, Relaxed);
             super::diagnostics::elapsed(scanning, "source_plan", plan.len() as u64);
@@ -3643,7 +3644,8 @@ impl Engine {
         destination: Option<&Arc<Destination>>,
         start: Option<EarlyStart>,
     ) -> Result<DownloadPlan> {
-        let mut prune = super::prune::Plan::default();
+        let spelling = self.options.spelling();
+        let mut prune = super::prune::Plan::with(spelling);
         let count = self.args.native.locations.len() - 1;
         let base: Arc<str> = local::key_path(
             self.args
@@ -4094,7 +4096,7 @@ impl Engine {
                         false,
                     ));
                 }
-                local::claim(&mut claims, &path, directory)?;
+                spelling.claim(&mut claims, &path, directory)?;
                 if self.args.delete {
                     if directory {
                         prune.claim(path.as_bytes());
@@ -4170,7 +4172,7 @@ impl Engine {
                 });
             }
         }
-        let overlap = server_copy::check_overlap(&copy_sources, &copy_targets);
+        let overlap = server_copy::check_overlap(spelling, &copy_sources, &copy_targets);
         if same_bucket {
             overlap?;
         } else if overlap.is_err() {
@@ -7150,7 +7152,7 @@ mod tests {
             "object",
             "--performance-tuning=s3-requests=1",
         ]);
-        let source = local::upload_plan(&engine.args)
+        let source = local::upload_plan(&engine.args, Default::default())
             .unwrap()
             .sources
             .pop()
@@ -7196,7 +7198,9 @@ mod tests {
         }
         let source = temp.path().to_str().unwrap();
         let mut engine = engine(&["cp", "--srcs-in", source, "--to", "s3://bucket"]);
-        let mut plan = local::upload_plan(&engine.args).unwrap().sources;
+        let mut plan = local::upload_plan(&engine.args, Default::default())
+            .unwrap()
+            .sources;
         plan.retain(|source| source.kind() == ObjectKind::File);
         let open = || super::super::seen::Seen::open_in(&temp.path().join("seen"), "bucket");
         let seen = open();
@@ -7248,7 +7252,9 @@ mod tests {
         let expected = |extra: &'static str| async move {
             let to = ["--to", "s3://bucket", "--into", "tree"];
             let engine = engine(&[&["cp", "--srcs-in", source][..], &to, &[extra]].concat());
-            let plan = local::upload_plan(&engine.args).unwrap().sources;
+            let plan = local::upload_plan(&engine.args, Default::default())
+                .unwrap()
+                .sources;
             if records.exists() {
                 let seen = super::super::seen::Seen::open_in(records, "bucket");
                 assert!(engine.seen.set(seen.into()).is_ok());
@@ -7341,7 +7347,7 @@ mod tests {
             "--as",
             "object",
         ]);
-        let source = local::upload_plan(&engine.args)
+        let source = local::upload_plan(&engine.args, Default::default())
             .unwrap()
             .sources
             .pop()

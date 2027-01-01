@@ -1,4 +1,5 @@
 use super::client::{Metadata, ObjectKind};
+use super::spelling::Spelling;
 use crate::{
     cli::{Args, Existence, Placement, SourceSelection},
     native_rm::{source_key, source_lookalike_key},
@@ -303,10 +304,11 @@ pub(super) struct UploadPlan {
     pub single_object: Option<bool>,
 }
 
-pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
+/// `spelling` is that of the service.
+pub(super) fn upload_plan(args: &Args, spelling: Spelling) -> Result<UploadPlan> {
     let mut ignored_count = 0;
     let mut excluded = 0;
-    let mut prune = super::prune::Plan::default();
+    let mut prune = super::prune::Plan::with(spelling);
     let count = args.native.locations.len() - 1;
     let target = key_path(&args.native.locations[count].path)?;
     let base_name = args
@@ -613,11 +615,9 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
                 prune.protect(source.key.as_bytes());
                 continue;
             }
-            claim(
-                &mut claims,
-                source.key.trim_end_matches('/'),
-                source.kind() == ObjectKind::Dir,
-            )?;
+            let path = source.key.trim_end_matches('/');
+            let directory = source.kind() == ObjectKind::Dir;
+            spelling.claim(&mut claims, path, directory)?;
             if source.key.len() > 1024 {
                 bail!(
                     "S3 key exceeds 1024 bytes: {:?} (source {:?})",
@@ -1158,7 +1158,9 @@ mod tests {
         let tree = temp.path().to_str().unwrap();
         let words = ["cp", "--srcs-in", tree, "--to", "s3://b", "--into", "x"];
         let args = Args::parse_args(&words.map(std::ffi::OsString::from));
-        let sources = upload_plan(&args.unwrap()).unwrap().sources;
+        let sources = upload_plan(&args.unwrap(), Spelling::Exact)
+            .unwrap()
+            .sources;
         assert_eq!(sources.len(), 2);
         for source in sources {
             let mut planned = source.clone();
@@ -1221,7 +1223,7 @@ mod tests {
         let words: Vec<_> = words.iter().map(std::ffi::OsString::from).collect();
         let mut args = Args::parse_args(&words)?;
         args.read_copy_inputs()?;
-        upload_plan(&args)
+        upload_plan(&args, Spelling::Exact)
     }
 
     /// Everything comes as it is, after the directory that it is in and by name,
@@ -1411,7 +1413,7 @@ mod tests {
                     .map(std::ffi::OsString::from)
                     .collect::<Vec<_>>(),
             );
-            upload_plan(&args.unwrap()).unwrap().found
+            upload_plan(&args.unwrap(), Spelling::Exact).unwrap().found
         };
         let keys = |relative: &str| {
             let path = Path::new(tree).join(relative);

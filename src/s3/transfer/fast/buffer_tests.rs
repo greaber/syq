@@ -586,7 +586,9 @@ fn connections_are_opened_ahead_only_with_descriptors_to_spare() {
         let to = ["--to", "s3://bucket", "--into", "tree"];
         let argv = [&["cp", "--srcs-in", source][..], &to, extra].concat();
         let engine = super::super::tests::engine(&argv);
-        let plan = local::upload_plan(&engine.args).unwrap().sources;
+        let plan = local::upload_plan(&engine.args, Default::default())
+            .unwrap()
+            .sources;
         assert!(!runtime.block_on(engine.recall_uploads(&plan)).unwrap());
         engine.tuning.ahead().expected()
     };

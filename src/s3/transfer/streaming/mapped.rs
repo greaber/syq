@@ -398,15 +398,17 @@ struct Entry {
 struct Recent {
     /// [`WINDOW`].
     window: usize,
-    /// Each entry's destination path, in order.
+    spelling: Spelling,
+    /// Each entry's destination path, in order, as the service tells them apart.
     order: VecDeque<String>,
     claims: BTreeMap<String, bool>,
 }
 
 impl Recent {
-    fn new(window: usize) -> Self {
+    fn new(window: usize, spelling: Spelling) -> Self {
         Self {
             window,
+            spelling,
             order: VecDeque::new(),
             claims: BTreeMap::new(),
         }
@@ -414,8 +416,8 @@ impl Recent {
 
     /// Claim `path`, as `local::claim` does over a whole plan.
     fn claim(&mut self, path: &str, directory: bool) -> Result<()> {
-        local::claim(&mut self.claims, path, directory)?;
-        self.order.push_back(path.to_owned());
+        self.spelling.claim(&mut self.claims, path, directory)?;
+        self.order.push_back(self.spelling.of(path).into());
         if self.order.len() > self.window {
             let left = self.order.pop_front().unwrap();
             self.claims.remove(&left);
@@ -476,7 +478,10 @@ impl Engine {
                 // A path that cannot be a key is the plan's to report.
                 || self
                     .mapping_roots()
-                    .is_ok_and(|(base, target)| apart(&base, &target)))
+                    .is_ok_and(|(base, target)| {
+                        let spelling = self.options.spelling();
+                        apart(&spelling.of(&base), &spelling.of(&target))
+                    }))
     }
 
     /// Whether the copy reads and writes one bucket of one service. Two
@@ -532,7 +537,7 @@ impl Engine {
             engine: self.clone(),
             base,
             target,
-            recent: Recent::new(window()),
+            recent: Recent::new(window(), self.options.spelling()),
             total: None,
             read: 0,
             placed: false,

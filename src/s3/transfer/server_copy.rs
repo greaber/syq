@@ -2,6 +2,7 @@
 use super::super::{
     authorization::Unsigned,
     metadata_copy::{encode_tags, single_limit, Condition, Desired, Prepared},
+    spelling::Spelling,
 };
 use super::*;
 use crate::cli::CopyCompare;
@@ -135,20 +136,27 @@ pub(super) fn copy_destination_key(job: &Download) -> std::borrow::Cow<'_, str> 
 
 // Prefix ranges include their trailing slash; exact marker objects are exact
 // keys too. Ordered lookups avoid comparing every source with every target.
-pub(super) fn check_overlap(sources: &[(String, bool)], targets: &[(String, bool)]) -> Result<()> {
+pub(super) fn check_overlap(
+    spelling: Spelling,
+    sources: &[(String, bool)],
+    targets: &[(String, bool)],
+) -> Result<()> {
     use std::collections::BTreeSet;
+    let sources = sources.iter();
+    let sources = sources.map(|(key, prefix)| (spelling.of(key), *prefix));
+    let sources: Vec<_> = sources.collect();
     let exact: BTreeSet<&str> = sources
         .iter()
         .filter(|(_, prefix)| !prefix)
-        .map(|(key, _)| key.as_str())
+        .map(|(key, _)| &**key)
         .collect();
     let prefixes: BTreeSet<&str> = sources
         .iter()
         .filter(|(_, prefix)| *prefix)
-        .map(|(key, _)| key.as_str())
+        .map(|(key, _)| &**key)
         .collect();
     for (key, prefix) in targets {
-        let key = key.as_str();
+        let key = &*spelling.of(key);
         let inside_source = prefixes.contains("")
             || key
                 .match_indices('/')
@@ -162,10 +170,11 @@ pub(super) fn check_overlap(sources: &[(String, bool)], targets: &[(String, bool
                     .range(key..)
                     .next()
                     .is_some_and(|source| source.starts_with(key)));
-        anyhow::ensure!(
-            !(exact.contains(key) || inside_source || contains_source),
-            "S3 source and destination paths overlap in the same bucket"
-        );
+        if exact.contains(key) || inside_source || contains_source {
+            let error =
+                anyhow::anyhow!("S3 source and destination paths overlap in the same bucket");
+            return spelling.explain(key, Err(error));
+        }
     }
     Ok(())
 }
@@ -1300,7 +1309,7 @@ mod tests {
             (vec![("", true)], vec![("a", false)], true),
         ] {
             assert_eq!(
-                check_overlap(&keys(&sources), &keys(&targets)).is_err(),
+                check_overlap(Spelling::Exact, &keys(&sources), &keys(&targets)).is_err(),
                 overlap,
                 "{sources:?} {targets:?}"
             );
@@ -1312,7 +1321,7 @@ mod tests {
         let targets: Vec<_> = (0..20_000)
             .map(|i| (format!("target/{i}"), false))
             .collect();
-        check_overlap(&sources, &targets).unwrap();
+        check_overlap(Spelling::Exact, &sources, &targets).unwrap();
     }
 
     #[test]
