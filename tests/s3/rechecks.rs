@@ -1636,6 +1636,44 @@ fn a_changed_size_is_noticed_at_an_unchanged_time() {
     }
 }
 
+/// A directory marker uses the same one byte of buffer allowance as an empty file.
+#[test]
+fn an_upload_budgets_the_marker_instead_of_the_local_directory() {
+    let store = Store::new();
+    store.files(0);
+    let file = |i| std::fs::File::create(store.path(&format!("tree/{i}"))).unwrap();
+    // The marker and 256 sparse files fit the 256 MiB budget exactly.
+    for i in 0..255 {
+        file(i).set_len(1 << 20).unwrap();
+    }
+    let last = file(255);
+    last.set_len((1 << 20) - 1).unwrap();
+    let args = [
+        "tree",
+        "--to",
+        "s3://bucket",
+        "--into",
+        "backup",
+        "--dry-run",
+        "--performance-tuning=s3-objects=257",
+    ];
+    let counts = store.cp(&args);
+    assert_eq!(asked(&counts, "PUT"), 0);
+
+    // With one more byte, the largest file limits the count to 256.
+    last.set_len(1 << 20).unwrap();
+    let output = store.run(&args);
+    assert!(!output.status.success());
+    let text = output_text(&output);
+    assert!(
+        text.contains("exceeds the available small-upload capacity"),
+        "{text}"
+    );
+    // Omit the marker and all 256 MiB are available to the files again.
+    let counts = store.cp(&[&args[..], &["--s3-directory-markers", "none"]].concat());
+    assert_eq!(asked(&counts, "PUT"), 0);
+}
+
 /// A request count or worker count that a copy of these files refuses is
 /// refused before pruning, also when none of them has changed.
 #[test]
