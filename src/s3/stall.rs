@@ -9,11 +9,12 @@
 //!   [`FAILING`], and no request succeeded and no data came, the copy stands still. The
 //!   first four backoffs of a request take three seconds at most, so a hiccup is over by
 //!   then.
-//! - If nothing fails, only uploads can wait for long, as they have no time limit. Once
-//!   every request in flight is an upload that its connection has taken whole, and the other
-//!   end has confirmed all of it, the copy can only wait for an answer. After [`FAILING`],
-//!   that is a stall too. Only Linux tells what was confirmed, and only of connections to the
-//!   service, not of those to a helper.
+//! - If nothing fails, only uploads can wait for long. They may take any time to be sent,
+//!   whole objects any time to be answered, and parts some minutes. Once every request in
+//!   flight is an upload that its connection has taken whole, and the other end has
+//!   confirmed all of it, the copy can only wait for an answer. After [`FAILING`], that is
+//!   a stall too. So far, syq only looks for that on Linux, and only on connections to the
+//!   service, not on those to a helper.
 //! - Otherwise, a slow connection may still be sending them. The requests that
 //!   `tuning::overdue` follows know when a connection last took a piece of theirs, and the
 //!   user hears of it after [`UNANSWERED`].
