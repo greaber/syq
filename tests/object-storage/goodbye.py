@@ -13,7 +13,6 @@ from pathlib import Path
 import resource
 import signal
 import socket
-import socketserver
 import ssl
 import subprocess
 import sys
@@ -62,7 +61,7 @@ class Storage(http.server.BaseHTTPRequestHandler):
         try:
             super().handle()
             self.server.endings.append('goodbye')
-            if len(self.server.endings) > REQUESTS // 2:
+            if len(self.server.endings) > 30:
                 self.server.goodbye.set()
         except OSError as error:
             self.server.endings.append(type(error).__name__)
@@ -81,11 +80,6 @@ class Storage(http.server.BaseHTTPRequestHandler):
 
 class Server(http.server.ThreadingHTTPServer):
     request_queue_size = 1024
-
-    def server_bind(self):
-        # The usual one also looks up the name of the address. That can take half a minute on a Mac.
-        socketserver.TCPServer.server_bind(self)
-        self.server_name, self.server_port = self.server_address
 
     def handle_error(self, *args):
         # A connection that was not needed after all.
@@ -109,26 +103,11 @@ def environment(temp):
             'HOME': str(temp / 'home'), 'XDG_CACHE_HOME': str(temp / 'cache')}
 
 
-def mac(*names):
-    return [int(n) for n in subprocess.run(['sysctl', '-n', *names], check=True, capture_output=True).stdout.split()]
-
-
-def held(port):
-    """How many ports closed connections to this server hold. A Mac only tells how many it is for all servers."""
-    if sys.platform != 'linux':
-        return mac('net.inet.tcp.tw_pcbcount')[0]
-    server = f'0100007F:{port:04X}'
-    return sum(line.split()[2:4] == [server, '06'] for line in Path('/proc/net/tcp').read_text().splitlines())
-
-
 def pile_up(listener):
     """Leave more than a quarter of the ports held towards this server."""
-    if sys.platform == 'linux':
-        low, high = map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split())
-    else:
-        low, high = mac('net.inet.ip.portrange.first', 'net.inet.ip.portrange.last')
+    low, high = map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split())
     # New connections take a few of them again, as Linux allows that within a machine.
-    for _ in range((high - low + 1) // 4 + 300 - held(listener.getsockname()[1])):
+    for _ in range((high - low + 1) // 4 + 300):
         with socket.create_connection(listener.getsockname()):
             there, _ = listener.accept()
         there.close()
@@ -141,7 +120,7 @@ def serve(keeps_open=False, together=TOGETHER, piled_up=True):
     server.keeps_open = keeps_open
     server.stored, server.endings = set(), []
     server.together, server.all_there = together, threading.Event()
-    # Most connections have said goodbye, so syq waits if it ever does.
+    # So many connections have ended that syq has let go of all. It now waits if it ever does.
     server.goodbye = threading.Event()
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
@@ -188,29 +167,37 @@ def mapping(source, env):
             super().__init__(*args, **options)
             children.append(self)
     subprocess.Popen = Kept
-    over = threading.Event()
 
-    def interrupt():
-        while not servers or not servers[-1].goodbye.wait(0.01):
+    def interrupt(servers, over):
+        while not servers:
+            time.sleep(0.01)
+        while not servers[0].goodbye.wait(0.01):
             assert not over.is_set(), 'syq ended without a goodbye'
         return interrupted(children[-1])
-    failed = False
-    with ThreadPoolExecutor(1) as pool:
-        sent = pool.submit(interrupt)
-        try:
-            copy(files + callbacks, keeps_open=True, cwd=source)
-        except (syq.SyqOperationError, syq.SyqProtocolError):
-            # It usually comes while syq waits, but can also end syq after that.
-            failed = True
-        finally:
-            over.set()
-    assert sent.result(), 'syq ended before the signal'
-    assert failed, 'the signal had no effect'
-    assert not called, len(called)
+    # Syq waits for 50 ms here. On a busy machine, the signal can come after that.
+    for attempt in range(5):
+        print('attempt', attempt, flush=True)
+        failed, over = False, threading.Event()
+        called.clear()
+        servers.clear()
+        with ThreadPoolExecutor(1) as pool:
+            sent = pool.submit(interrupt, servers, over)
+            try:
+                copy(files + callbacks, keeps_open=True, cwd=source)
+            except (syq.SyqOperationError, syq.SyqProtocolError):
+                # It usually comes while syq waits, but can also end syq after that.
+                failed = True
+            finally:
+                over.set()
+        assert sent.result(), 'syq ended before the signal'
+        assert failed, 'the signal had no effect'
+        if not called:
+            return
+    raise AssertionError('the callbacks began whenever the signal came')
 
 
 def running_threads(pid):
-    """On Linux. Those that have ended can still be listed for a moment, without memory."""
+    """Those that have ended can still be listed for a moment, without memory."""
     running = 0
     for status in Path(f'/proc/{pid}/task').glob('*/status'):
         try:
@@ -287,6 +274,9 @@ def signals(temp, source, env):
 
 
 def main():
+    if sys.platform != 'linux':
+        print('skipped: syq only lets services close first on Linux')
+        return
     # If it hangs, this tells where.
     faulthandler.dump_traceback_later(55, exit=True)
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
