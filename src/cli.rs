@@ -4351,6 +4351,8 @@ fn apply_internal_native_direct(
                 .map_err(|_| anyhow::anyhow!("invalid internal requester input length"))
         })
         .transpose()?;
+    args.route.for_restricted_requester =
+        utf8(crate::remote_to_remote::RESTRICTED_REQUESTER)?.is_some();
     if let Some(width) = utf8("SYQ_INTERNAL_NATIVE_PROGRESS_WIDTH")? {
         args.output.width = Some(
             width

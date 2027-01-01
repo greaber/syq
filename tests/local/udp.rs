@@ -123,6 +123,31 @@ fn assert_copied(t: &Tmp) {
 }
 
 #[test]
+fn a_copy_tells_what_it_knows_from_earlier_ones_and_where_that_is() {
+    let t = Tmp::new();
+    write(&t.path("src/file"), b"contents");
+    let copy = || {
+        let mut command = command(&t, true);
+        // Only then does it know from which network it reaches the server.
+        command.env("FAKE_SSH_CONNECTION", "127.0.0.1 40000 127.0.0.1 22");
+        let out = command.args(paths(&t, true)).run().unwrap();
+        assert_output_ok(&out);
+        let lines = stderr_of(&out);
+        let told = lines
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("from earlier copies: "));
+        told.map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert_eq!(copy(), [""; 0]);
+    let told = copy();
+    let (file, _) = &connection_memories(&t)[0];
+    let is_it = |it: &String| {
+        it.starts_with("its data port answered ") && it.ends_with(&format!(" ago ({file:?})"))
+    };
+    assert!(told.iter().any(is_it), "{file:?}: {told:?}");
+}
+
+#[test]
 fn files_arrive_over_udp_in_both_directions() {
     for pull in [false, true] {
         let t = Tmp::new();
