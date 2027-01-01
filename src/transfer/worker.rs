@@ -4331,7 +4331,7 @@ impl Worker {
             // The primary share remains owned by our caller until the whole
             // pipeline drains. Acknowledged extras can retire immediately.
             let done = sched.range_done(&flight.handle);
-            debug_assert!(!done);
+            assert!(!done, "nobody would put the file in place");
             flights[slot] = None;
         }
     }
@@ -4668,7 +4668,7 @@ impl Worker {
                 self.sched.retry_range(&flight.handle, written);
             } else {
                 let done = self.sched.range_done(&flight.handle);
-                debug_assert!(!done);
+                assert!(!done, "nobody would put the file in place");
             }
         }
         result
