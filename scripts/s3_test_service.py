@@ -31,9 +31,16 @@ Use "h2" to offer HTTP/2 as well. A list can put the next token "first" or
 "list_ms" includes the time to fetch the page locally. "names_ms" adds a
 wait before the first byte per thousand entries. "page_ms" paces the body
 in blocks of at most 16 KiB per thousand entries. "first_list_ms" and
-"first_page_ms" add time on the first listing per client port. "ordered"
-uses a private alias that makes release builds divide listings as on an
-ordered service.
+"first_page_ms" add time on the first listing per client port.
+
+The default endpoint is a loopback address. In a release build syq won't
+assume its listing order. Use "ordered": true for documented byte order,
+or set "alias" to "google", "tigris", "backblaze" or "cloudflare" for
+services whose order syq checks when it lists in ranges. For example,
+"alias": "google" and "protocol": "h2" exercise that listing over HTTP/2.
+An alias changes only the host name the client sees, which can also affect
+its choice of checksum. The store is still local Silo. It won't reproduce
+a provider's key normalization, delays or limits on its own.
 
 For GET, PUT and HEAD, give the wait in milliseconds as a number or a
 nonempty array. With "head_ms": [30, 30, 30, 400], every fourth HEAD waits
@@ -96,9 +103,15 @@ LOOPBACK = "127.0.0.1"
 HTTPS = 9443
 LIST = 9444
 UPLOAD = 9445
-# Only a general purpose bucket at an AWS endpoint triggers divided listings
-# in release builds. The private network supplies the address and certificate.
+# These suffixes select the listing rules in src/s3/listing.rs. The private
+# network supplies the address and certificate for the chosen name.
 ORDERED = "s3.zz-test-1.amazonaws.com"
+ALIASES = {
+    "google": "zz-test-1.googleapis.com",
+    "tigris": "zz-test-1.tigris.dev",
+    "backblaze": "zz-test-1.backblazeb2.com",
+    "cloudflare": "zz-test-1.r2.cloudflarestorage.com",
+}
 DATA = ("GET", "PUT", "HEAD")
 Wait = float | list[float]
 CHILD = ["setpriv", "--pdeathsig", "KILL", "--inh-caps=-all", "--ambient-caps=-all", "--no-new-privs"]
@@ -124,6 +137,7 @@ class Profile:
     chunked: bool = False
     ordered: bool = False
     offloads: bool = False
+    alias: str = ""
 
     def __post_init__(self):
         if self.protocol not in ("h1", "h2") or self.token not in ("first", "last"):
@@ -141,6 +155,13 @@ class Profile:
             raise ValueError("use 1 to 10000000 packets and 0 to 4096 spaces of padding")
         if any(0 < rate < 0.000001 for rate in (self.up_mbit, self.down_mbit)):
             raise ValueError("a nonzero rate must be at least one bit per second")
+        if self.alias and self.alias not in ALIASES:
+            raise ValueError("choose a test alias from " + ", ".join(ALIASES))
+        if self.alias and self.ordered:
+            raise ValueError("use either alias or ordered, not both")
+
+    def host(self):
+        return ORDERED if self.ordered else ALIASES.get(self.alias, LOOPBACK)
 
     def waits(self):
         waits = {}
@@ -586,13 +607,13 @@ def main():
     try:
         profile = Profile(**json.loads(args.profile.read_text()))
         command = fixture_limits(args.command)
-        host = ORDERED if profile.ordered else LOOPBACK
-        if profile.ordered:
+        host = profile.host()
+        if host != LOOPBACK:
             with Path("/run/hosts").open("a") as hosts:
                 print(LOOPBACK, host, file=hosts)
         with tempfile.TemporaryDirectory(dir="/run") as scratch:
             root = Path(scratch)
-            san = ("DNS:" if profile.ordered else "IP:") + host
+            san = ("DNS:" if host != LOOPBACK else "IP:") + host
             subprocess.run([*CHILD, "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
                             "-subj", "/CN=" + host, "-addext", "subjectAltName=" + san,
                             "-addext", "basicConstraints=critical,CA:FALSE", "-keyout", "key.pem",
