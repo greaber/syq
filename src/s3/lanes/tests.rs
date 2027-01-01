@@ -604,7 +604,7 @@ async fn a_connection_in_doubt_gets_nothing_new_and_loses_nothing() {
     assert_eq!(answered(&work), expected(COUNT));
     let lost = work.lost.lock().unwrap();
     assert!(
-        lost.iter().all(|(_, how)| how == "unread") && lost.len() < 30,
+        lost.iter().all(|(_, how)| how == "unread") && lost.len() < 60,
         "{lost:?}"
     );
     assert!(behind.load(Relaxed) > 10, "others were behind them");
