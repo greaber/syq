@@ -215,7 +215,7 @@ impl ControlLatency {
         }
     }
 }
-/// When a request was sent, and whether another had been answered before.
+/// When a request was sent, and whether it is sure to open a connection.
 #[derive(Debug)]
 struct ControlStart(tokio::time::Instant, bool);
 impl aws_smithy_types::config_bag::Storable for ControlStart {
@@ -363,11 +363,12 @@ impl Intercept for ControlLatency {
         if request.method() == "HEAD"
             || (request.method() == "GET" && request.uri().contains("list-type="))
         {
-            let later = self
+            let answered = self
                 .seen_response
                 .load(std::sync::atomic::Ordering::Relaxed);
+            let connects = !answered && TOGETHER.try_with(|()| ()).is_ok();
             cfg.interceptor_state()
-                .store_put(ControlStart(tokio::time::Instant::now(), later));
+                .store_put(ControlStart(tokio::time::Instant::now(), connects));
         }
         Ok(())
     }
@@ -388,18 +389,19 @@ impl Intercept for ControlLatency {
                 self.samples.observe_google();
             }
         }
-        if let Some(&ControlStart(start, later)) = cfg.load::<ControlStart>() {
+        if let Some(&ControlStart(start, connects)) = cfg.load::<ControlStart>() {
             let held = response.extension::<transport::Held>().is_some();
             if !held && ((200..300).contains(&status) || status == 404) {
                 let signing = response
                     .extension::<super::authorization::SigningWait>()
                     .map_or(Duration::ZERO, |wait| wait.0);
                 let elapsed = start.elapsed().saturating_sub(signing);
-                // The first requests, of which several can go at once, may
-                // include connection setup; see `ControlSamples`.
-                self.seen_response
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-                if later {
+                // The first response may include connection setup; see
+                // `ControlSamples`.
+                let first = !self
+                    .seen_response
+                    .swap(true, std::sync::atomic::Ordering::Relaxed);
+                if !first && !connects {
                     self.samples.observe(elapsed);
                 } else {
                     self.samples.observe_first(elapsed);
@@ -1599,6 +1601,11 @@ pub(super) async fn prefix_exists(client: &Client, bucket: &str, prefix: &str) -
     Ok(!output.contents().is_empty())
 }
 
+tokio::task_local! {
+    /// Present while several requests to one service go at once.
+    static TOGETHER: ();
+}
+
 /// Whether there is an object `target`, or any below it. Asks for both at once, if
 /// `requests` allows two.
 pub(super) async fn target_exists(
@@ -1629,7 +1636,8 @@ pub(super) async fn target_exists(
         let slot = requests.acquire().await;
         absent(slot.run(prefix_exists(client, bucket, &prefix)).await)
     };
-    match tokio::try_join!(object, below) {
+    let both = async { tokio::try_join!(object, below) };
+    match TOGETHER.scope((), both).await {
         Ok(_) => Ok(false),
         Err(None) => Ok(true),
         Err(Some(error)) => Err(error),

@@ -168,7 +168,8 @@ async fn the_first_requests_can_go_at_once() {
     let client = client_of(control.clone(), SharedHttpConnector::new(Together));
     let head = || client.head_object().bucket("bucket").key("key").send();
     let list = || client.list_objects_v2().bucket("bucket").send();
-    let (head, listed) = tokio::join!(head(), list());
+    let both = async { tokio::join!(head(), list()) };
+    let (head, listed) = TOGETHER.scope((), both).await;
     assert!(head.is_ok() && listed.is_ok());
     assert_eq!(control.fastest(), 30_000_000);
     // A later one finds a connection.
