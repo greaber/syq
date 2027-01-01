@@ -200,6 +200,11 @@ lto = "off"
 codegen-units = 16
 strip = "none"
 
+# Keep the SHA-256 compression loop and its block loader together without
+# LTO. Separate calls nearly doubled the instruction count for large files.
+[profile.release-fast.package."sha2@0.11"]
+codegen-units = 1
+
 # Published executables: whole-program optimization makes them smaller, at the
 # cost of a slower final link than ordinary release builds need.
 [profile.dist]
