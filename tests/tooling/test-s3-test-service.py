@@ -51,6 +51,18 @@ class Profiles(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises((ValueError, TypeError)):
                 dataclasses.replace(PROFILE, **bad)
 
+    def test_only_method_waits_accept_a_nonempty_list_of_durations(self):
+        for ms in ([], [True], [1, -2], [1, 1_000_001], [1, float("nan")], [[1]], ["odd"]):
+            with self.subTest(ms=ms), self.assertRaises(ValueError):
+                dataclasses.replace(PROFILE, get_ms=ms)
+        with self.assertRaises(ValueError):
+            dataclasses.replace(PROFILE, list_ms=[1, 2])
+        profile = dataclasses.replace(PROFILE, get_ms=[0, 0], put_ms=[0, 50])
+        self.assertEqual(profile.waits(), {"PUT": [0, 50], "HEAD": 4})
+        conf = service.caddyfile(profile)
+        self.assertNotIn("handle @GET", conf)
+        self.assertIn("handle @PUT", conf)
+
     def test_move_both_fields_without_changing_keys_or_token(self):
         self.assertEqual(service.page_body(PAGE, PROFILE), (PAGE, 2))
         p = dataclasses.replace(PROFILE, token="last", padding=11)
@@ -120,10 +132,24 @@ class Profiles(unittest.TestCase):
             self.assertEqual(prefix, ["prlimit", "--nofile=1024:", "--", "syq", "help"])
 
     def test_delay_histogram_preserves_tail_and_counts_repeated_values(self):
-        counts = collections.Counter({6: 2, 1: 97, 8: 1})
-        self.assertEqual(service.wait_summary(counts, 100),
+        slow, fast = service.Timer(100), service.Timer(40)
+        for extra in [6, 6, 8] + [1] * 97:
+            slow.record(100, extra)
+            fast.record(40, extra)
+        self.assertEqual(slow.summary(),
                          {"p50": 1, "p99": 6, "max": 8, "overloaded": False})
-        self.assertTrue(service.wait_summary(counts, 40)["overloaded"])
+        self.assertTrue(fast.summary()["overloaded"])
+
+    def test_each_overrun_is_compared_to_its_own_wait(self):
+        timer = service.Timer([10, 200])
+        for _ in range(50):
+            timer.record(200, 19)
+        for _ in range(49):
+            timer.record(10, 5)
+        timer.record(10, 6)
+        self.assertFalse(timer.summary()["overloaded"])
+        timer.record(10, 6)
+        self.assertTrue(timer.summary()["overloaded"])
 
     def test_count_listener_drops_separately_from_link_drops(self):
         counts = {"/proc/net/snmp": "Tcp: A RetransSegs\nTcp: 1 77\n",
@@ -206,19 +232,35 @@ class Listing(unittest.IsolatedAsyncioTestCase):
     async def test_one_delay_per_connection(self):
         writer = mock.Mock(drain=mock.AsyncMock())
         stats = collections.Counter()
-        overruns = collections.defaultdict(collections.Counter)
+        timers = PROFILE.timers()
         with (mock.patch.object(service.asyncio, "timeout", wraps=asyncio.timeout) as pause,
               mock.patch.object(service.time, "time", return_value=1.008)):
             for path in (b"/GET?x-id=GetObject", b"/HEAD"):
                 reader = asyncio.StreamReader()
                 reader.feed_data(b"GET " + path + b" HTTP/1.1\r\nX-Test-Start: 1000\r\n\r\n")
-                await service.pause(reader, writer, PROFILE.waits(), overruns, stats)
+                await service.pause(reader, writer, timers, stats)
         self.assertEqual(pause.call_count, 2)
         self.assertAlmostEqual(pause.call_args_list[0].args[0], .007)
         self.assertEqual(pause.call_args_list[1].args[0], 0)
-        self.assertGreaterEqual(service.wait_summary(overruns["HEAD"], 4)["max"], 4)
+        self.assertGreaterEqual(timers["HEAD"].summary()["max"], 4)
         self.assertEqual([stats["GET"], stats["HEAD"]], [1, 1])
         self.assertEqual(writer.write.call_args_list, [mock.call(b"HTTP/1.1 204 No Content\r\n\r\n")] * 2)
+
+    async def test_every_method_repeats_its_sequence_independently(self):
+        profile = dataclasses.replace(PROFILE, get_ms=[1, 0, 3], put_ms=[2, 1], head_ms=[4, 2])
+        timers = profile.timers()
+        stats = collections.Counter()
+        writer = mock.Mock(drain=mock.AsyncMock())
+        with (mock.patch.object(service.asyncio, "timeout", wraps=asyncio.timeout) as pause,
+              mock.patch.object(service.time, "time", return_value=1)):
+            for name in "GET HEAD GET PUT HEAD GET HEAD PUT GET".split():
+                reader = asyncio.StreamReader()
+                reader.feed_data(f"GET /{name} HTTP/1.1\r\nX-Test-Start: 1000\r\n\r\n".encode())
+                await service.pause(reader, writer, timers, stats)
+        self.assertEqual([call.args[0] for call in pause.call_args_list],
+                         [.001, .004, 0, .002, .002, .003, .004, .001, .001])
+        self.assertEqual(stats, {"GET": 4, "HEAD": 3, "PUT": 2})
+        self.assertEqual(next(profile.timers()["HEAD"].waits), 4)
 
     async def test_abandoned_delays_neither_wait_nor_count_requests(self):
         reader = asyncio.StreamReader()
@@ -228,7 +270,7 @@ class Listing(unittest.IsolatedAsyncioTestCase):
         stats = collections.Counter()
         with mock.patch.object(service.time, "time", return_value=1):
             async with asyncio.timeout(3):
-                await service.pause(reader, writer, {"HEAD": 60000}, {}, stats)
+                await service.pause(reader, writer, {"HEAD": service.Timer(60000)}, stats)
         writer.write.assert_not_called()
         self.assertEqual(stats, {"disconnects": 1})
 
@@ -236,7 +278,7 @@ class Listing(unittest.IsolatedAsyncioTestCase):
         reader = asyncio.StreamReader()
         reader.feed_data(b"PUT /bucket/key HTTP/1.1\r\nHost: test\r\n\r\n")
         with self.assertRaisesRegex(ValueError, "unexpected delay request"):
-            await service.pause(reader, mock.Mock(), PROFILE.waits(), {}, collections.Counter())
+            await service.pause(reader, mock.Mock(), PROFILE.timers(), collections.Counter())
 
     async def test_count_late_first_bytes_even_when_the_listing_was_ready(self):
         reader = asyncio.StreamReader()

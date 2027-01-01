@@ -35,12 +35,18 @@ in blocks of at most 16 KiB per thousand entries. "first_list_ms" and
 uses a private alias that makes release builds divide listings as on an
 ordered service.
 
-Each nonzero method wait adds a constant delay before forwarding to the
-store. For PUT, the proxy first reads up to 1 MiB. Use objects smaller
-than that. A PUT can complete after the client sends the body and disconnects.
+For GET, PUT and HEAD, give the wait in milliseconds as a number or a
+nonempty array. With "head_ms": [30, 30, 30, 400], every fourth HEAD waits
+400 ms. Each method repeats its sequence in the order requests reach the
+timer. A cancelled request can take a turn. Requests can finish out of
+order. Use service times, subtracting link delays that the fixture already
+adds. A fixed delay misses stalls behind slow requests.
+
+The wait comes before forwarding to the store. For PUT, the proxy first
+reads up to 1 MiB. Use objects smaller than that. A PUT can complete
+after the client sends the body and disconnects.
 Check the stored data after an interrupted transfer. Local proxy and store
-work costs extra. There is no model of how response times vary between
-requests or change under load.
+work costs extra. The supplied times do not change under load.
 
 Calibrate these separately against cold and reused connections. A replay
 doesn't measure how many connections a provider takes, or reproduce its
@@ -50,11 +56,11 @@ resends before drawing conclusions about the client. For delayed listings,
 the summary shows how late the headers were ready to send. For other waits,
 check the median, 99th percentile and maximum extra time in ms, including time
 queued at the timer. The timer has millisecond resolution. It flags overload
-when a listing or a method's 99th percentile exceeds the requested delay by
-both 5 ms and 10%. Unexpected disconnects also make timings suspect. The command
-can still check the files. Lower concurrency or use a quieter machine before
-comparing speeds. TCP retransmissions include local traffic and
-can occur without drops on the simulated path.
+when a listing or more than 1% of the requests for a method exceed their own
+requested delays by both 5 ms and 10%. Unexpected disconnects also make
+timings suspect. The command can still check the files. Lower concurrency
+or use a quieter machine before comparing speeds. TCP retransmissions
+include local traffic and can occur without drops on the simulated path.
 Drops on loopback or at a local TCP listener invalidate a run.
 """
 import argparse
@@ -65,6 +71,7 @@ import contextlib
 import dataclasses
 import gzip
 import http.client
+import itertools
 import json
 import os
 from pathlib import Path
@@ -89,6 +96,7 @@ UPLOAD = 9445
 # in release builds. The private network supplies the address and certificate.
 ORDERED = "s3.zz-test-1.amazonaws.com"
 DATA = ("GET", "PUT", "HEAD")
+Wait = float | list[float]
 CHILD = ["setpriv", "--pdeathsig", "KILL", "--inh-caps=-all", "--ambient-caps=-all", "--no-new-privs"]
 
 
@@ -99,9 +107,9 @@ class Profile:
     queue_packets: int
     up_mbit: float = 0
     down_mbit: float = 0
-    get_ms: float = 0
-    put_ms: float = 0
-    head_ms: float = 0
+    get_ms: Wait = 0
+    put_ms: Wait = 0
+    head_ms: Wait = 0
     list_ms: float = 0
     names_ms: float = 0
     page_ms: float = 0
@@ -118,9 +126,10 @@ class Profile:
             raise ValueError("use protocol h1 or h2 and token first or last")
         for field in dataclasses.fields(self):
             value = getattr(self, field.name)
-            if field.type is float:
-                if type(value) not in (int, float) or not 0 <= value <= 1_000_000:
-                    raise ValueError(f"{field.name} needs a number between 0 and 1000000")
+            if field.type is float or field.type is Wait:
+                values = value if field.type is Wait and isinstance(value, list) else [value]
+                if not values or any(type(v) not in (int, float) or not 0 <= v <= 1_000_000 for v in values):
+                    raise ValueError(f"{field.name} needs values between 0 and 1000000")
             elif type(value) is not field.type:
                 raise ValueError(f"wrong type for {field.name}")
         if not 1 <= self.queue_packets <= 10_000_000 or not 0 <= self.padding <= 4096:
@@ -129,7 +138,15 @@ class Profile:
             raise ValueError("a nonzero rate must be at least one bit per second")
 
     def waits(self):
-        return {name: ms for name in DATA if (ms := getattr(self, name.lower() + "_ms"))}
+        waits = {}
+        for name in DATA:
+            ms = getattr(self, name.lower() + "_ms")
+            if ms and (not isinstance(ms, list) or any(ms)):
+                waits[name] = ms
+        return waits
+
+    def timers(self):
+        return {key: Timer(ms) for key, ms in self.waits().items()}
 
 
 def net_admin():
@@ -335,23 +352,35 @@ def fetch(uri, headers):
             raise
 
 
-def wait_summary(counts, target):
-    """Report the median and tail without keeping a sample per request."""
-    total = counts.total()
-    cumulative = 0
-    result = {}
-    for ms, n in sorted(counts.items()):
-        cumulative += n
-        if cumulative * 2 >= total:
-            result.setdefault("p50", ms)
-        if cumulative * 100 >= 99 * total:
-            result.setdefault("p99", ms)
-    result["max"] = max(counts)
-    result["overloaded"] = result["p99"] > max(5, target / 10)
-    return result
+class Timer:
+    """Waits for one method and a histogram of the overruns."""
+
+    def __init__(self, ms):
+        self.waits = itertools.cycle(ms) if isinstance(ms, list) else itertools.repeat(ms)
+        self.overruns = collections.Counter()
+        self.late = 0
+
+    def record(self, requested, extra):
+        self.overruns[extra] += 1
+        if extra > max(5, requested / 10):
+            self.late += 1
+
+    def summary(self):
+        total = self.overruns.total()
+        cumulative = 0
+        result = {}
+        for ms, n in sorted(self.overruns.items()):
+            cumulative += n
+            if cumulative * 2 >= total:
+                result.setdefault("p50", ms)
+            if cumulative * 100 >= 99 * total:
+                result.setdefault("p99", ms)
+        result["max"] = max(self.overruns)
+        result["overloaded"] = self.late * 100 > total
+        return result
 
 
-async def pause(reader, writer, waits, overruns, stats):
+async def pause(reader, writer, timers, stats):
     # Caddy sends a bodyless request to this private Unix socket for each
     # wait. The query string may still include the S3 operation.
     try:
@@ -360,7 +389,7 @@ async def pause(reader, writer, waits, overruns, stats):
         return
     method, target, _ = request.split(b" ", 2)
     key = target.partition(b"?")[0].removeprefix(b"/").decode("ascii")
-    if method != b"GET" or key not in waits:
+    if method != b"GET" or key not in timers:
         raise ValueError("unexpected delay request")
     # Include the time in the proxy's queue for this socket. The proxy
     # supplies a millisecond timestamp. Use a monotonic timer from here on.
@@ -368,7 +397,8 @@ async def pause(reader, writer, waits, overruns, stats):
     if not stamp:
         raise ValueError("missing delay timestamp")
     elapsed = time.time() - int(stamp[1]) / 1000
-    seconds = waits[key] / 1000 - elapsed
+    requested = next(timers[key].waits)
+    seconds = requested / 1000 - elapsed
     deadline = time.monotonic() + seconds
     try:
         async with asyncio.timeout(max(0, seconds)):
@@ -382,7 +412,7 @@ async def pause(reader, writer, waits, overruns, stats):
     await writer.drain()
     stats[key] += 1
     late = max(0, round((time.monotonic() - deadline) * 1000, 1))
-    overruns[key][late] += 1
+    timers[key].record(requested, late)
 
 
 async def pages(reader, writer, p, seen, stats):
@@ -472,7 +502,7 @@ async def serve(p, command, root, host, children):
     loop = asyncio.get_running_loop()
     loop.set_default_executor(concurrent.futures.ThreadPoolExecutor(max_workers=33))
     stats = collections.Counter()
-    overruns = collections.defaultdict(collections.Counter)
+    timers = p.timers()
     seen = set()
 
     def failed_accept(loop, context):
@@ -501,9 +531,9 @@ async def serve(p, command, root, host, children):
     async with contextlib.AsyncExitStack() as stack:
         await stack.enter_async_context(listener(await asyncio.start_server(
             lambda r, w: handle(pages, r, w, p, seen), LOOPBACK, LIST, backlog=256)))
-        if waits := p.waits():
+        if timers:
             await stack.enter_async_context(listener(await asyncio.start_unix_server(
-                lambda r, w: handle(pause, r, w, waits, overruns), root / "delay.sock", backlog=4096)))
+                lambda r, w: handle(pause, r, w, timers), root / "delay.sock", backlog=4096)))
         with subprocess.Popen([*CHILD, "caddy", "run", "--config", "Caddyfile"], cwd=root,
                               env={"HOME": str(root), "PATH": os.environ["PATH"]},
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -530,7 +560,7 @@ async def serve(p, command, root, host, children):
             q, = [q for q in queues if q["kind"] == "netem" and q["dev"] == "syq-" + label]
             stats[label + "_drops"] = q["drops"]
             stats[label + "_bytes"] = q["bytes"]
-        delays = {key: wait_summary(counts, waits[key]) for key, counts in overruns.items()}
+        delays = {key: timer.summary() for key, timer in timers.items() if timer.overruns}
         if stats["late_pages"] or any(d["overloaded"] for d in delays.values()):
             print("S3 test service overloaded. Discard these timings.", file=sys.stderr)
         print("S3 test service", json.dumps(dict(stats, delay_overrun_ms=delays)), file=sys.stderr)
