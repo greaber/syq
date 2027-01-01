@@ -250,10 +250,20 @@ fn few_objects_in_parts_are_in_progress_where_resources_are_scarce() {
     crate::raise_nofile();
     let (mut upload, _temp) = route_engine("upload", &[]);
     assert_eq!(of(&upload, 30), 128);
+    // These go in one request.
+    upload.tuning.observe_control(Duration::from_millis(100));
+    assert_eq!(of(&upload, 17), 256);
+    of(&upload, 12);
+    assert_eq!(upload.tuning.request_limit(), 69);
     let tight = || (512 << 20) - 1;
     upload.tuning =
         tuning::Tuning::with_memory(&upload.options, &upload.args, Arc::default(), tight);
-    assert_eq!(of(&upload, 30), MULTIPART_OBJECTS);
+    upload.tuning.observe_control(Duration::from_millis(100));
+    for mib in [17, 24, 30] {
+        assert_eq!(of(&upload, mib), MULTIPART_OBJECTS, "{mib}");
+    }
+    of(&upload, 12);
+    assert_eq!(upload.tuning.request_limit(), tuning::INITIAL_REQUESTS);
 
     for (memory, expected) in [(4 << 30, 85), ((4 << 30) - 1, MULTIPART_OBJECTS)] {
         assert_eq!(objects(&relay_engine(memory, &[])), expected);
@@ -374,7 +384,7 @@ async fn tight_batches_start_requests_at_the_buffer_limit_and_back_off_from_it()
     assert_eq!(engine.tuning.request_limit(), 16);
 
     // A larger file streams, but its neighbors still fill the pool.
-    for (extra, requests) in [(17 * MIB, 8), (30 * MIB, 9), (161 * MIB, 18)] {
+    for (extra, requests) in [(9 * MIB, 8), (17 * MIB, 9), (161 * MIB, 18)] {
         let work = engine.object_workers(files().chain([extra])).unwrap();
         assert_eq!(work.limit(), 8);
         assert_eq!(engine.tuning.request_capacity(), requests);
@@ -391,11 +401,11 @@ async fn mixed_uploads_count_only_parts_that_can_run_together() {
     let defaults: &[&str] = &[];
     let absent = Some(Listed::Absent);
     for (flags, last, listed, objects, requests) in [
-        (defaults, 30u64, absent, 10, 20),
+        (defaults, 17u64, absent, 10, 20),
         // The last file can use eleven requests alongside nine two-part files.
         (defaults, 161, absent, 10, 29),
-        (defaults, 30, Some(Listed::Present(30 * MIB)), 10, 10),
-        (defaults, 30, None, 10, 20),
+        (defaults, 17, Some(Listed::Present(17 * MIB)), 10, 10),
+        (defaults, 17, None, 10, 20),
         (
             &["--resource-limits=s3-objects=3,s3-parts-per-object=2"][..],
             161,
@@ -411,7 +421,7 @@ async fn mixed_uploads_count_only_parts_that_can_run_together() {
                 224 * MIB
             });
         let sizes = std::iter::repeat_n(8 * MIB, 192)
-            .chain(std::iter::repeat_n(last.min(30) * MIB, 63))
+            .chain(std::iter::repeat_n(last.min(17) * MIB, 63))
             .chain([last * MIB]);
         let work = engine
             .batch_workers(sizes, |i| if i < 192 { absent } else { listed })
@@ -830,6 +840,41 @@ fn transfers_start_by_route_endpoint_and_explicit_limits() {
                 "{case}"
             );
         }
+    }
+}
+
+/// Uploads of files that take a while to send start with fewer requests where the service
+/// answers soon. Tigris keeps the usual start here, too, and so do fixed numbers.
+#[test]
+fn uploads_start_by_how_long_each_takes() {
+    crate::raise_nofile();
+    let usual = tuning::INITIAL_REQUESTS;
+    let (example, tigris) = ("https://storage.example", "https://t3.storage.dev");
+    for (endpoint, ms, kib, extra, start) in [
+        // Files that are mostly sent in the first round trips.
+        (example, 25, 255, "", (1028, false)),
+        (example, 25, 256, "", (288, true)),
+        (example, 25, 512, "", (169, true)),
+        (example, 100, 512, "", (512, true)),
+        (example, 100, 24 << 10, "", (59, true)),
+        (example, 100, 24 << 10, "s3-part-size=16M", (64, false)),
+        (example, 100, 100 << 10, "s3-part-size=200M", (usual, false)),
+        (example, 100, 5 << 10, "s3-requests=40", (40, false)),
+        (tigris, 100, 255, "", (64, false)),
+        (tigris, 100, 512, "", (64, false)),
+        (tigris, 100, 4 << 10, "", (usual, false)),
+    ] {
+        let mut flags = vec!["--s3-endpoint", endpoint];
+        if !extra.is_empty() {
+            flags.extend(["--performance-tuning", extra]);
+        }
+        let (engine, _temp) = route_engine("upload", &flags);
+        engine.tuning.observe_control(Duration::from_millis(ms));
+        let files = std::iter::repeat_n(kib << 10, 1200);
+        engine.object_workers(files).unwrap();
+        let requests = &engine.tuning.requests;
+        let found = (requests.limit(), requests.gradual());
+        assert_eq!(found, start, "{endpoint} {ms} ms {kib} KiB {extra}");
     }
 }
 

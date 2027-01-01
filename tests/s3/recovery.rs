@@ -859,7 +859,7 @@ fn an_interrupted_upload_keeps_its_part_size() {
         "{}",
         output_text(&first)
     );
-    // On its own this file would now be sent in parts of 6 or 16 MiB.
+    // On its own this file would now be sent in one request.
     let rerun = copy(&[]);
     assert!(rerun.status.success(), "{}", output_text(&rerun));
     assert!(

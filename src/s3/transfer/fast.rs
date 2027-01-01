@@ -58,6 +58,7 @@ pub(super) fn uploads_at_once(average: u64, tigris: bool) -> usize {
 
 const LOCAL_PART: u64 = 64 << 20;
 const TIGRIS_PART: u64 = 16 << 20;
+const TIGRIS_UPLOAD_PART: u64 = 8 << 20;
 const LOCAL_WORKERS: usize = 4;
 // Stay within the same bound as the parallel writer (8 MiB in active
 // batches, or 16 MiB in direct buffers, plus the queue and SDK buffers).
@@ -621,9 +622,7 @@ impl Engine {
         } else if neighbors.is_some() && small_upload {
             // Without a measurement, grow from the old size-based limit.
             // The extra room needn't turn into a burst of connections.
-            let room = tuning::small_object_room(largest);
-            let first = self.first_uploads(average).unwrap_or(room);
-            (first.min(room), true)
+            (tuning::small_object_room(largest), true)
         } else if neighbors.is_some() {
             // A request can reuse a connection while the one it started
             // finishes opening in the background. Increase by an eighth
@@ -827,14 +826,20 @@ impl Engine {
             && tuning::part_room() >= tuning::FAR_REQUESTS
     }
 
-    /// How many files of this average size to upload at once at first, if they are not
-    /// small and the service is known to be some way off.
+    /// How many files of this average size to upload at once at first, if that is known
+    /// to suit files of this size, and the service and this machine allow it. Each may
+    /// take memory to hash, beside what is set aside for uploads.
     fn first_uploads(&self, average: u64) -> Option<usize> {
-        let latency = self.tuning.control_latency()?;
         let applies = self.options.route == Route::Upload
-            && average >= LARGER_UPLOAD
-            && latency >= tuning::HIGH_LATENCY;
-        applies.then(|| uploads_in_flight(average, latency))
+            && (LARGER_UPLOAD..=tuning::WHOLE_UPLOAD).contains(&average)
+            && self.tuning.far()
+            && !self.short_of_memory();
+        let latency = self.tuning.control_latency().filter(|_| applies);
+        latency.map(|latency| uploads_in_flight(average, latency))
+    }
+
+    fn short_of_memory(&self) -> bool {
+        self.tuning.upload_buffer_bytes < tuning::UPLOAD_BUFFER_BYTES
     }
 
     /// Requests in flight when a batch starts, and whether they grow from
@@ -891,10 +896,19 @@ impl Engine {
     }
 
     /// The largest file that is sent in one request, if the user set no part size.
+    /// Without much memory, fewer files are in progress if they go in parts.
     fn whole_upload(&self) -> u64 {
         match self.tuning.tigris() {
+            _ if self.short_of_memory() => self.usual_upload_part(),
             true => tuning::TIGRIS_WHOLE_UPLOAD,
             false => tuning::WHOLE_UPLOAD,
+        }
+    }
+    /// The most that a part of an upload has, if the user set no part size.
+    pub(super) fn usual_upload_part(&self) -> u64 {
+        match self.tuning.tigris() {
+            true => TIGRIS_UPLOAD_PART,
+            false => tuning::UPLOAD_PART,
         }
     }
     pub(super) fn part_size(&self, size: u64) -> u64 {
@@ -912,7 +926,7 @@ impl Engine {
                 // No payload buffer: larger parts reduce provider round trips.
                 Route::ServerCopy { .. } => 256 * 1024 * 1024,
                 Route::Upload if size <= self.whole_upload() => self.whole_upload(),
-                Route::Upload if self.tuning.tigris() => 8 * 1024 * 1024,
+                Route::Upload if self.tuning.tigris() => TIGRIS_UPLOAD_PART,
                 // Nearby, no connection's rate is limited: more would only cost
                 // more to open.
                 Route::Upload if !self.nearby() => upload,

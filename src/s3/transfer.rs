@@ -2384,7 +2384,7 @@ impl Engine {
             return Ok(UploadPreparation::Finished(Outcome::Copied(size)));
         }
         // Other versions and settings send smaller files in parts, too.
-        let parts = size > part_size.min(super::tuning::HELD_UPLOAD_LIMIT);
+        let parts = size > part_size.min(super::tuning::MIN_UPLOAD_PART);
         if parts && source.kind() == ObjectKind::File && !self.args.dry_run {
             part_size = self.resumable_part(&source.key, size, part_size);
         }
@@ -3184,7 +3184,9 @@ impl Engine {
     }
     /// The part size to upload `key` with: that of an interrupted upload to
     /// go on with, or else `planned`. The automatic size depends on the rest
-    /// of the batch, which may have changed since.
+    /// of the batch, which may have changed since. An interrupted upload that
+    /// cannot go on is ended before another one in parts begins, so the file
+    /// does not go in one request then, if it is large enough.
     fn resumable_part(&self, key: &str, size: u64, planned: u64) -> u64 {
         #[derive(Deserialize)]
         struct Recorded {
@@ -3193,10 +3195,12 @@ impl Engine {
         if !self.options.automatic_part_size {
             return planned;
         }
-        State::peek(&self.identity(key, "upload"))
-            .map(|old: Recorded| old.part_size)
-            .filter(|&part| super::tuning::automatic_upload_part(part, size))
-            .unwrap_or(planned)
+        let old = State::peek(&self.identity(key, "upload"));
+        match old.map(|old: Recorded| old.part_size) {
+            Some(part) if super::tuning::automatic_upload_part(part, size) => part,
+            Some(_) => planned.min(self.usual_upload_part()),
+            None => planned,
+        }
     }
     async fn prepare_multipart(
         &self,
