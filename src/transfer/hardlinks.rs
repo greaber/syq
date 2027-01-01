@@ -394,7 +394,6 @@ impl Planner<'_> {
             let representative = self.enqueue(
                 (leaf.src, leaf.source),
                 leaf.dst,
-                leaf.rel,
                 leaf.dst_rel,
                 leaf.e,
                 destination,
@@ -490,7 +489,7 @@ impl Planner<'_> {
                 if !self.opts.quiet {
                     self.progress.eprintln(&format!(
                         "syq: {}: changed during transfer, retrying",
-                        leaf.rel
+                        planner::relative_name(&leaf.src, &leaf.dst_rel)
                     ));
                 }
                 let copy_whole = self
@@ -511,7 +510,6 @@ impl Planner<'_> {
         let job = self.enqueue_with(
             (leaf.src, leaf.source),
             leaf.dst,
-            leaf.rel,
             leaf.dst_rel,
             entry,
             Some(destination),
@@ -913,7 +911,6 @@ impl Planner<'_> {
             let representative = self.enqueue(
                 (leaf.src, leaf.source),
                 leaf.dst,
-                leaf.rel,
                 leaf.dst_rel,
                 leaf.e,
                 destination,
@@ -1554,8 +1551,7 @@ mod tests {
                 src: name.clone(),
                 source,
                 dst: [b"/dst/".as_slice(), &name].concat(),
-                dst_rel: name.clone(),
-                rel: String::from_utf8(name).unwrap(),
+                dst_rel: name,
                 e: entry.clone(),
                 contested: false,
             };
