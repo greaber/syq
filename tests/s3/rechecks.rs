@@ -1861,6 +1861,46 @@ fn objects_named_one_by_one_leave_no_records() {
     assert!(!store.path("cache/syq/s3-seen").exists());
 }
 
+/// A batch larger than the queue of source lookups. The first page of a
+/// directory still belongs to that name as finished files make room.
+#[test]
+fn named_downloads_keep_directories_among_the_files() {
+    let store = Store::new();
+    let names: Vec<_> = (0..300).map(|i| format!("backup/{i}")).collect();
+    let key = |i: usize| {
+        let name = &names[i];
+        if i.is_multiple_of(70) {
+            format!("{name}/note")
+        } else {
+            name.clone()
+        }
+    };
+    {
+        let mut objects = store.state.objects.lock().unwrap();
+        for i in 0..names.len() {
+            let object = Stored {
+                bytes: i.to_string().into_bytes(),
+                modified: START,
+                parts: false,
+                metadata: BTreeMap::new(),
+            };
+            objects.insert(key(i), object);
+        }
+    }
+    let mut args = vec!["--from", "s3://bucket"];
+    args.extend(names.iter().map(String::as_str));
+    args.extend(["--into", "copies", "--performance-tuning", "s3-requests=4"]);
+    let counts = store.cp(&args);
+    assert_eq!(asked(&counts, "GET"), names.len());
+    for i in 0..names.len() {
+        let path = key(i);
+        let path = store
+            .path("copies")
+            .join(path.strip_prefix("backup/").unwrap());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), i.to_string());
+    }
+}
+
 /// The directories an earlier download created show where to list, all at
 /// once. What has changed since is found all the same.
 #[test]

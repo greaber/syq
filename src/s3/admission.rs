@@ -321,21 +321,41 @@ where
     F: Future<Output = Result<T>> + Send + 'static,
     T: Send + 'static,
 {
-    let places = Arc::new(tokio::sync::Semaphore::new(most));
-    let lookups = stream::iter(lookups).then(move |lookup| {
-        // Reserve in source order. Otherwise a directory later in the
-        // queue could keep the first lookup from ever getting a place.
-        let place = places.clone().acquire_owned();
-        async move {
-            let place = place.await.expect("the places stay open");
-            Either::Right(async move {
-                let result = lookup.await;
-                let hold = (!result.as_ref().is_ok_and(is_file)).then_some(place);
-                Ok((result, hold))
-            })
+    let mut lookups = lookups.fuse();
+    let mut running = stream::FuturesUnordered::new();
+    let mut results = VecDeque::new();
+    let mut first = 0;
+    let mut held = 0;
+    stream::poll_fn(move |cx| {
+        let ahead = requests.room().saturating_mul(OBJECTS_PER_REQUEST);
+        let places = ahead.min(most).max(1);
+        loop {
+            // Reserve in source order. A later directory must never take
+            // the place that an earlier lookup still needs.
+            while running.len() + held < places && results.len() < places.saturating_mul(2) {
+                let Some(lookup) = lookups.next() else {
+                    break;
+                };
+                let index = first + results.len();
+                let task = Task(tokio::spawn(Box::pin(lookup)));
+                running.push(async move { (index, task.await) });
+                results.push_back(None);
+            }
+            if let Some((result, keeps_place)) = results.front_mut().and_then(Option::take) {
+                results.pop_front();
+                first += 1;
+                held -= usize::from(keeps_place);
+                return Poll::Ready(Some(result));
+            }
+            // Wake for any completed lookup, even while the first is slow.
+            let Some((index, result)) = ready!(running.poll_next_unpin(cx)) else {
+                return Poll::Ready(None);
+            };
+            let keeps_place = !result.as_ref().is_ok_and(is_file);
+            held += usize::from(keeps_place);
+            results[index - first] = Some((result, keeps_place));
         }
-    });
-    in_order(lookups, requests, most * OBJECTS_PER_REQUEST).map(|result| result?.0)
+    })
 }
 
 /// Completes when the request limit changes.

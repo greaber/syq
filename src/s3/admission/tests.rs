@@ -611,6 +611,48 @@ async fn finished_files_make_room_behind_a_slow_lookup() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn finished_files_make_room_even_when_the_request_limit_is_small() {
+    let requests = Arc::new(Budget::new(Some(2), None));
+    let started = Arc::new(AtomicUsize::new(0));
+    let lookups = (0..20).map(|n| {
+        let started = started.clone();
+        async move {
+            started.fetch_add(1, SeqCst);
+            if n == 0 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Ok(n)
+        }
+    });
+    let mut results = std::pin::pin!(source_lookups(lookups, requests, 16, |_| true));
+    assert_eq!(results.next().await.unwrap().unwrap(), 0);
+    // Two lookups per request, and one more round for completed files.
+    assert_eq!(started.load(SeqCst), 8);
+}
+
+#[tokio::test(start_paused = true)]
+async fn whole_pages_wait_for_their_turn_even_with_fewer_requests_than_places() {
+    let requests = Arc::new(Budget::new(Some(2), None));
+    let started = Arc::new(AtomicUsize::new(0));
+    let lookups = (0..40).map(|n| {
+        let started = started.clone();
+        async move {
+            started.fetch_add(1, SeqCst);
+            if n == 0 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Ok(n)
+        }
+    });
+    let mut results = std::pin::pin!(source_lookups(lookups, requests, 16, |_| false));
+    for n in 0..40 {
+        assert_eq!(results.next().await.unwrap().unwrap(), n);
+        assert!(started.load(SeqCst) <= n + 4);
+    }
+    assert!(results.next().await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
 async fn directories_and_failures_keep_their_places_until_their_turn() {
     let requests = Arc::new(Budget::new(Some(4), None));
     let started = Arc::new(AtomicUsize::new(0));
