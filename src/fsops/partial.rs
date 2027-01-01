@@ -4414,7 +4414,8 @@ impl FsOps {
             self.stop.check()?;
             check(file, size)
         };
-        let size = crate::hashing::sequential_file_hash(&f, &mut h, 1 << 20, &mut check)?;
+        let size =
+            crate::hashing::sequential_file_hash(&f, &mut h, &mut self.read_buffer, &mut check)?;
         Ok((size, h.finalize()))
     }
 
@@ -4462,7 +4463,7 @@ impl FsOps {
         } else {
             let mut hasher = algorithm.hasher();
             let read =
-                crate::hashing::sequential_file_hash(&file, &mut hasher, 1 << 20, &mut check)?;
+                crate::hashing::sequential_file_hash(&file, &mut hasher, &mut None, &mut check)?;
             (read, hasher.finalize())
         };
         let after = file.metadata()?;

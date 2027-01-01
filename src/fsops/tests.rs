@@ -380,6 +380,34 @@ fn differing_reads_keep_only_differing_blocks() {
     assert_eq!(results[1].data.len(), limit);
 }
 
+#[test]
+fn whole_file_hash_reuses_the_read_buffer_without_hashing_its_tail() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let path = dir.path().join("source");
+    let mut ops = FsOps::new();
+    // A previous range can be longer than a whole-file read.
+    let range = vec![37; 2 << 20];
+    let address = range.as_ptr();
+    ops.reuse_read_buffer(range);
+    for len in [(1 << 20) + 1, 17, 0, 4096] {
+        let contents = vec![71; len];
+        fs::write(&path, &contents).unwrap();
+        let mut last = 0;
+        let result = ops
+            .whole_file_hash(path.as_os_str().as_bytes(), None, &mut |_, size| {
+                assert!(size - last <= 1 << 20);
+                last = size;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(last, len as u64);
+        assert_eq!(result, (last, ops.hash_policy.algorithm.hash(&contents)));
+        let buffer = ops.read_buffer.as_ref().unwrap();
+        assert_eq!(buffer.as_ptr(), address);
+        assert!(buffer[1 << 20..].iter().all(|&b| b == 37));
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn whole_file_hash_sees_a_resize_under_its_reader_thread() {
