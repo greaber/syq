@@ -59,6 +59,9 @@ fn a_temporary_name_is_beside_the_one_it_is_for() {
         assert_eq!(is_temporary_of(&temporary, key), right, "{temporary} {key}");
         assert_eq!(is_temporary(&temporary), temporary.contains("/."));
     }
+    for parent in ["", "a/", &format!("{}/", "x".repeat(LONGEST_KEY - 27))] {
+        assert!(!is_temporary(&format!("{parent}.syq-tmp.{RANDOM}")));
+    }
     // That of a long key would be in another directory.
     let deep = format!("{}/file", "x".repeat(LONGEST_KEY - 5));
     assert!(!is_temporary_of(&temporary_key(&deep, RANDOM), &deep));
