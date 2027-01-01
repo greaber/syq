@@ -360,6 +360,47 @@ fn hash_policy_expected_mismatch_preserves_destination() {
     }
 }
 
+/// A good destination needs no source read. For a corrupt neighbor the
+/// replacement must itself satisfy the expected hash before publication.
+#[test]
+fn local_expected_hashes_keep_repair_and_refuse_neighbours_independently() {
+    let t = Tmp::new();
+    let mut mapping = String::new();
+    for (name, source, destination) in [
+        ("kept", b"bad", b"abc"),
+        ("repaired", b"abc", b"bad"),
+        ("refused", b"xyz", b"bad"),
+    ] {
+        let src = t.path(&format!("src/{name}"));
+        let dst = t.path(&format!("dst/{name}"));
+        write(&src, source);
+        write(&dst, destination);
+        set_mtime(&src, 1_700_000_000);
+        set_mtime(&dst, 1_700_000_000);
+        let file = expected_mapping(&t, name, name, Some("md5:900150983cd24fb0d6963f7d28e17f72"));
+        mapping.push_str(&fs::read_to_string(file).unwrap());
+        mapping.push('\n');
+    }
+    write(&t.path("mapping"), mapping.as_bytes());
+    let kept = fs::metadata(t.path("dst/kept")).unwrap().ino();
+    let output = native_syq(&[
+        "cp",
+        "--if-exists=update",
+        "--mapping",
+        &t.s("mapping"),
+        "-C",
+        &t.s("src"),
+        "--into",
+        &t.s("dst"),
+        "--performance-tuning=workers=1",
+    ]);
+    assert_eq!(output.status.code(), Some(23), "{output:?}");
+    assert_eq!(fs::metadata(t.path("dst/kept")).unwrap().ino(), kept);
+    assert_eq!(read(&t.path("dst/kept")), b"abc");
+    assert_eq!(read(&t.path("dst/repaired")), b"abc");
+    assert_eq!(read(&t.path("dst/refused")), b"bad");
+}
+
 /// Over a network, small files with expected hashes go in groups. They end
 /// as they do one by one, which `copy-path=ranges` selects: published or kept
 /// only with the expected contents, reported with the same records, and with
