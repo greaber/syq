@@ -10,13 +10,13 @@
 //!   takes a few round trips, as new connections send little at first.
 //! - From then on, if as many are in flight as may be, and the processors have not been busy
 //!   since the last look, some more may go. If the service is slow, there soon are as many as
-//!   memory allows.
-//! - The number never goes down, as that would close no connection. How many the service takes
-//!   sets the limit if it refuses one.
+//!   could have started at once. The usual measurements go on from there.
+//! - Until then, the number never goes down, as that would close no connection. How many the
+//!   service takes sets the limit if it refuses one.
 //!
 //! So however the service behaves, and however fast the machine is, no request is sent much later
-//! than if as many as memory allows had started at once. A path that is full holds the answers up
-//! as well, so there are as many then, too.
+//! than if all of those had started at once. A path that is full holds the answers up as well, so
+//! there are as many then, too.
 use super::{Budget, FAR_SMALL_REQUESTS, FIRST_TRIP, STRAGGLERS};
 use std::{
     sync::{Arc, Weak},
@@ -69,6 +69,8 @@ impl Processors {
 pub(super) struct Spare {
     began: Instant,
     processors: Processors,
+    /// From so many on, the usual measurements set the limit.
+    enough: usize,
     /// How many requests start, when the first ones may be answered, and how many more may go
     /// after a look.
     start: usize,
@@ -90,6 +92,7 @@ impl Spare {
         Self {
             began: now,
             processors,
+            enough: usize::MAX,
             // As many as were opened ahead have a connection already.
             start: sends(due).max(FAR_SMALL_REQUESTS),
             due: now + due,
@@ -115,10 +118,12 @@ impl Spare {
 }
 
 impl Budget {
-    /// Start a batch of small files with `ceiling` as the most requests in flight.
-    pub(super) fn fill(self: &Arc<Self>, spare: Spare, ceiling: usize) {
-        let began = spare.began;
-        self.start(spare.start, ceiling, |control| control.spare = Some(spare));
+    /// Start a batch of small files with `ceiling` as the most requests in flight, and with
+    /// fewer than `enough` if that will do.
+    pub(super) fn fill(self: &Arc<Self>, mut spare: Spare, enough: usize, ceiling: usize) {
+        let (began, start) = (spare.began, spare.start.min(enough));
+        spare.enough = enough;
+        self.start(start, ceiling, |control| control.spare = Some(spare));
         let budget = Arc::downgrade(self);
         tokio::spawn(async move {
             loop {
@@ -142,14 +147,19 @@ impl Budget {
         let Some(spare) = control.spare.as_mut().filter(|spare| spare.began == began) else {
             return false;
         };
-        let after = control.max.min(before + spare.more(now, all));
+        let enough = spare.enough.min(control.max);
+        let after = enough.min(before + spare.more(now, all)).max(before);
+        let goes_on = after < enough;
+        if !goes_on {
+            control.spare = None;
+            control.window.start = None;
+        }
         if after > before {
             crate::s3::diagnostics::request_spare(before, after);
-            state.limit = after;
+            state.changed(after, now);
             self.publish(&mut state, before, now);
         }
-        // There is nothing more to do once as many may be in flight as memory allows.
-        after < state.most()
+        goes_on
     }
 }
 

@@ -99,6 +99,7 @@ struct State {
     /// destination buckets can have different hostnames on the same service.
     pools: HashMap<(Scheme, Authority), (pool::Wait, usize)>,
     wait_for_pool: bool,
+    wait_longer: bool,
     /// How many connections have been opened to there, and those among them that no
     /// request has taken yet, with the time when they were opened.
     opened: usize,
@@ -324,6 +325,10 @@ impl Ahead {
     pub fn wait_for_pool(&self, enabled: bool) {
         self.state.lock().unwrap().wait_for_pool = enabled;
     }
+    /// Requests that `wait_for_pool` do so as long as opening a connection takes now.
+    pub fn wait_longer(&self, enabled: bool) {
+        self.state.lock().unwrap().wait_longer = enabled;
+    }
     pub(super) fn opens_with(
         &self,
         open: impl Fn(http::Uri, Turn) -> Connecting<Stream> + Send + Sync + 'static,
@@ -433,7 +438,7 @@ impl Ahead {
         state
             .pools
             .get(&pool_key(to)?)
-            .map(|(wait, _)| wait.clone())
+            .map(|(wait, _)| wait.clone().longer(state.wait_longer))
     }
     /// Connections made to this origin, including ones no longer in use.
     pub(super) fn connections(&self, to: &http::Uri) -> usize {
@@ -589,6 +594,7 @@ impl State {
             go_on: self.go_on,
             pools: std::mem::take(&mut self.pools),
             wait_for_pool: self.wait_for_pool,
+            wait_longer: self.wait_longer,
             to: http::Uri::from_parts(place).ok(),
             moved: self.to.is_some(),
             ..Self::default()

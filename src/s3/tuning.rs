@@ -450,15 +450,16 @@ impl Tuning {
         true
     }
     /// Start a batch of small uploads of `size` bytes on average, whose memory and
-    /// descriptors allow `ceiling` requests in flight at once. Returns whether it is known
-    /// how far away the service is, and how many processors there are.
-    pub fn fill(&self, size: u64, ceiling: usize) -> bool {
+    /// descriptors allow `ceiling` requests in flight at once, with fewer than `enough` if
+    /// that will do. Returns whether it is known how far away the service is, and how many
+    /// processors there are.
+    pub fn fill(&self, size: u64, enough: usize, ceiling: usize) -> bool {
         let round = self.control.ahead.tells().or(self.control.ahead.round());
         let Some((round, processors)) = round.zip(Processors::here()) else {
             return false;
         };
         let spare = Spare::new(size, round, processors);
-        self.requests.fill(spare, ceiling);
+        self.requests.fill(spare, enough, ceiling);
         true
     }
     pub fn ahead(&self) -> &Arc<super::client::Ahead> {

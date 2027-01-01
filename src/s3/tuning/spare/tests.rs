@@ -105,7 +105,7 @@ impl Copy {
             let budget = new_budget(None, None);
             let round = Duration::from_secs_f64(self.round);
             let spare = Spare::new(self.size as u64, round, processors(self.processors));
-            budget.fill(spare, self.most());
+            budget.fill(spare, self.most(), self.most());
             budget
         })
     }
@@ -239,7 +239,7 @@ fn a_machine_gets_no_more_requests_than_it_can_send() {
 
 fn start(fixed: Option<usize>, ceiling: Option<usize>, spare: Spare) -> Arc<Budget> {
     let budget = new_budget(fixed, ceiling);
-    budget.fill(spare, 4096);
+    budget.fill(spare, 4096, 4096);
     budget
 }
 /// Requests that are never answered, as many as there is room for.
@@ -321,7 +321,33 @@ async fn more_go_while_the_processors_have_time() {
     assert_eq!(limits(&budget, &[40, 40]).await.last(), Some(&(317 + 635)));
 }
 
-/// The number never goes down, also if the user allows few and the service is slow for a while.
+/// The usual measurements go on once as many are in flight as would have started without this.
+#[tokio::test(start_paused = true)]
+async fn the_usual_measurements_go_on_from_there() {
+    let measures = |budget: &Budget| {
+        let state = budget.state.lock().unwrap();
+        state.control.as_ref().unwrap().measures()
+    };
+    let round = Duration::from_millis(10);
+    let budget = new_budget(None, None);
+    budget.fill(Spare::new(1000, round, processors(4)), 1024, 4096);
+    busy(&budget);
+    assert_eq!((budget.limit(), measures(&budget)), (317, false));
+    tokio::time::sleep(round + STEP / 2).await;
+    assert_eq!((budget.limit(), measures(&budget)), (952, false));
+    tokio::time::sleep(STEP).await;
+    assert_eq!((budget.limit(), measures(&budget)), (1024, true));
+    // Nobody looks any more.
+    tokio::time::sleep(10 * STEP).await;
+    assert_eq!(budget.limit(), 1024);
+    // They may start as many at once.
+    let budget = new_budget(None, None);
+    budget.fill(Spare::new(1000, round, processors(4)), 300, 4096);
+    tokio::time::sleep(2 * STEP).await;
+    assert_eq!((budget.limit(), measures(&budget)), (300, true));
+}
+
+/// Until then, the number never goes down, also if the user allows few and the service is slow for a while.
 #[tokio::test(start_paused = true)]
 async fn the_number_does_not_go_down() {
     let spare = Spare::new(1000, Duration::from_millis(20), processors(4));
