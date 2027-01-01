@@ -116,7 +116,7 @@ pub trait Conn: Send {
         self.send(req)?;
         Ok(None)
     }
-    /// Give back a sent range's buffer for local reads or block comparisons.
+    /// Give back a sent range's buffer for local reads or hashing.
     fn reuse_read_buffer(&mut self, _buffer: Vec<u8>) {}
     /// Release the shared read buffer once range reads pause.
     fn release_read_buffer(&mut self) {}
