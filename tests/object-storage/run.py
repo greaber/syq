@@ -16,7 +16,7 @@ import tempfile
 import time
 
 GROUPS = (
-    ('fast',),
+    ('fast', 'small-objects'),
     ('enumeration',),
     ('listing',),
     ('check', 'fast-provider', 'mv'),
