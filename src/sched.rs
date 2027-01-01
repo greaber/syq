@@ -1361,11 +1361,13 @@ impl Drop for DonorReservation {
     }
 }
 
-/// Keeps an ordinary large-file publication visible to mixed-tree large-work
-/// tracking until the source recheck and finalization finish or requeue.
-/// Small files and copies without mixed-tree tracking carry `None` and skip
-/// scheduler locking.
-pub struct PublicationGuard(Option<Arc<Sched>>);
+/// Keeps the copy unfinished until a publication's source recheck and
+/// finalization finish or requeue. A `large` file also stays visible to
+/// mixed-tree large-work tracking.
+pub struct PublicationGuard {
+    sched: Arc<Sched>,
+    large: bool,
+}
 
 /// A worker that can hold claims (`Sched::works`), except while it is parked.
 pub struct Works {
@@ -1374,15 +1376,9 @@ pub struct Works {
 }
 
 impl Works {
-    /// Let a worker park that holds nothing. Not if it has queued a file again after
-    /// others had left because nothing was left to do, since they don't come back.
-    pub fn park(&mut self) -> bool {
-        let inner = self.sched.inner.lock().unwrap();
-        self.parked = !inner.seen_finished || inner.empty() || inner.abort;
-        if self.parked {
-            self.stop(inner);
-        }
-        self.parked
+    pub fn park(&mut self) {
+        self.parked = true;
+        self.stop(self.sched.inner.lock().unwrap());
     }
 
     pub fn unpark(&mut self) {
@@ -1407,9 +1403,12 @@ impl Works {
 
 impl Drop for Works {
     fn drop(&mut self) {
-        if !self.parked {
-            let inner = self.sched.inner.lock();
-            self.stop(inner.unwrap_or_else(PoisonError::into_inner));
+        if self.parked {
+            return;
+        }
+        // Where a worker panicked with the lock, that ends the copy.
+        if let Ok(inner) = self.sched.inner.lock() {
+            self.stop(inner);
         }
     }
 }
@@ -1435,14 +1434,17 @@ impl LeftOver {
 
 impl Drop for PublicationGuard {
     fn drop(&mut self) {
-        if let Some(sched) = &self.0 {
-            let mut g = sched
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let g = self.sched.inner.lock();
+        let mut g = g.unwrap_or_else(PoisonError::into_inner);
+        g.publishing -= 1;
+        if self.large {
             g.large_publishing -= 1;
-            sched.note_if_small_only(&mut g);
+            self.sched.note_if_small_only(&mut g);
         }
+        if g.finished() {
+            self.sched.tune_cv.notify_one();
+        }
+        self.sched.wake_takers(g, 0);
     }
 }
 
@@ -1477,8 +1479,6 @@ struct Inner {
     snapshot_donors: HashSet<(u64, u64)>,
     /// Workers that could hold a claim, unless they wait in `take` (`works`).
     working: usize,
-    /// Whether a worker has left because nothing was left to do.
-    seen_finished: bool,
     /// Workers that can still use a job index between queue operations.
     users: usize,
     files: FileQueue,
@@ -1487,6 +1487,8 @@ struct Inner {
     /// Claimed publications remain live until completed or returned to the queue.
     finishing: usize,
     /// Ordinary publications of files larger than `small_file_limit` in flight.
+    /// Files being put in place, after which they are done or queued again.
+    publishing: usize,
     large_publishing: usize,
     /// Streamed patches left for any worker, and those claimed and not yet
     /// settled. Each keeps its file unfinished.
@@ -1598,7 +1600,7 @@ impl Inner {
             queued: self.files.len() + self.ranges.len() + self.finishes.len() + self.patches.len(),
             files: self.probing,
             ranges: self.inflight.len(),
-            publications: self.finishing,
+            publications: self.finishing + self.publishing,
             patches: self.patching,
             workers: self.working,
         }
@@ -1614,6 +1616,7 @@ impl Inner {
     fn empty(&self) -> bool {
         self.probing == 0
             && self.finishing == 0
+            && self.publishing == 0
             && self.patching == 0
             && self.inflight.is_empty()
             && self.files.is_empty()
@@ -1644,8 +1647,6 @@ pub struct Sched {
     inner: Mutex<Inner>,
     /// What the copy was ended for, if nobody worked on it any more.
     left_over: OnceLock<LeftOver>,
-    /// Whether a worker ended with an error, and may have left what it had.
-    worker_failed: AtomicBool,
     cv: Condvar,
     /// Eager workers waiting to learn whether planning found file work
     /// (`wait_for_anticipated_file_work`). Their own condition variable keeps
@@ -2090,12 +2091,12 @@ impl Sched {
             inner: Mutex::new(Inner {
                 snapshot_donors: HashSet::new(),
                 working: 0,
-                seen_finished: false,
                 users: 0,
                 files: FileQueue::default(),
                 ranges: RangeQueue::default(),
                 finishes: Vec::new(),
                 finishing: 0,
+                publishing: 0,
                 large_publishing: 0,
                 patches: VecDeque::new(),
                 patching: 0,
@@ -2128,7 +2129,6 @@ impl Sched {
                 abort: false,
             }),
             left_over: OnceLock::new(),
-            worker_failed: AtomicBool::new(false),
             cv: Condvar::new(),
             file_work_cv: Condvar::new(),
             donor_cv: Condvar::new(),
@@ -2181,7 +2181,6 @@ impl Sched {
     /// On a terminal error it must advance to the join that reports the
     /// error, even if the tuning thread could not start.
     pub fn worker_exited(&self, failed: bool) {
-        self.worker_failed.fetch_or(failed, Relaxed);
         if failed && self.job_limit.get().is_some() {
             self.abort();
         } else {
@@ -2476,15 +2475,20 @@ impl Sched {
         self.mark_large_work(&mut g, limit);
     }
 
-    /// Keep an ordinary large-file publication visible until its source
-    /// recheck and finalization complete or requeue. Returns a no-op guard for
-    /// small files and copies without mixed-tree tracking.
+    /// Keep a publication visible until its source recheck and finalization
+    /// complete or requeue, so that no other worker leaves before.
     pub fn begin_publication(self: &Arc<Self>, idx: usize) -> PublicationGuard {
-        if !self.is_large_job(idx) {
-            return PublicationGuard(None);
+        let large = self.is_large_job(idx);
+        self.count_publication(&mut self.inner.lock().unwrap(), large)
+    }
+
+    fn count_publication(self: &Arc<Self>, g: &mut Inner, large: bool) -> PublicationGuard {
+        g.publishing += 1;
+        g.large_publishing += usize::from(large);
+        PublicationGuard {
+            sched: self.clone(),
+            large,
         }
-        self.inner.lock().unwrap().large_publishing += 1;
-        PublicationGuard(Some(self.clone()))
     }
 
     /// A grouped check can finish a large file without starting any
@@ -2494,9 +2498,9 @@ impl Sched {
         self: &Arc<Self>,
         first: usize,
         peers: &[usize],
-    ) -> PublicationGuard {
+    ) -> Option<PublicationGuard> {
         if self.mixed_small_limit.load(Acquire) == u64::MAX {
-            return PublicationGuard(None);
+            return None;
         }
         let mut g = self.inner.lock().unwrap();
         let before = g.large_probing.len();
@@ -2504,11 +2508,7 @@ impl Sched {
         for idx in peers {
             g.large_probing.remove(idx);
         }
-        if g.large_probing.len() == before {
-            return PublicationGuard(None);
-        }
-        g.large_publishing += 1;
-        PublicationGuard(Some(self.clone()))
+        (g.large_probing.len() < before).then(|| self.count_publication(&mut g, true))
     }
 
     fn note_if_small_only(&self, g: &mut Inner) {
@@ -2707,14 +2707,12 @@ impl Sched {
     }
 
     /// What was left when the copy had to be ended for it (`Inner::is_stuck`), or now
-    /// that every worker has ended, which should leave nothing. And whether no error of
-    /// a worker explains it.
-    pub fn left_over(&self) -> Option<(LeftOver, bool)> {
+    /// that every worker has ended, which should leave nothing.
+    pub fn left_over(&self) -> Option<LeftOver> {
         let inner = self.inner.lock().unwrap();
         let unfinished = !inner.abort && !inner.finished();
         let left = self.left_over.get().copied();
-        let left = left.or_else(|| unfinished.then(|| inner.left()))?;
-        Some((left, !self.worker_failed.load(Relaxed)))
+        left.or_else(|| unfinished.then(|| inner.left()))
     }
 
     /// Let speculative workers warm while the planner performs remote
@@ -3554,7 +3552,6 @@ impl Sched {
                 }
             }
             if g.finished() {
-                g.seen_finished = true;
                 self.tune_cv.notify_one();
                 return Some(Item::Exit);
             }
@@ -3568,8 +3565,8 @@ impl Sched {
             }
             if g.is_stuck() {
                 // This is the last worker to wait, and would forever. That takes a
-                // mistake in syq, or a worker that failed. Wait some seconds in case
-                // work still comes, then end the copy.
+                // mistake in syq. Wait some seconds in case work still comes, then end
+                // the copy.
                 let (inner, waited) = self.cv.wait_timeout(g, Self::STUCK).unwrap();
                 g = inner;
                 if waited.timed_out() && g.is_stuck() {
@@ -3911,14 +3908,7 @@ impl Sched {
             false
         };
         let publish = done && !g.abort && !g.failed.contains(&idx);
-        let guard = publish.then(|| {
-            if was_large {
-                g.large_publishing += 1;
-                PublicationGuard(Some(self.clone()))
-            } else {
-                PublicationGuard(None)
-            }
-        });
+        let guard = publish.then(|| self.count_publication(&mut g, was_large));
         if !(publish && was_large) {
             self.note_if_small_only(&mut g);
         }

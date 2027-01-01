@@ -362,18 +362,20 @@ impl Worker {
             }
             Ok(())
         })();
-        if r.as_ref()
-            .is_err_and(|error| error.is::<RangeReplyMismatch>() || !self.transport_dead())
-        {
+        if let Err(error) = &r {
+            self.leave_after(error);
+        }
+        self.job_access = None;
+        r
+    }
+
+    fn leave_after(&mut self, error: &anyhow::Error) {
+        if error.is::<RangeReplyMismatch>() || !self.transport_dead() {
             // Fatal local/protocol failures cannot be healed by reopening a
             // transport. Wake peers so the whole transfer unwinds.
             self.sched.abort();
         }
-        if let Err(error) = &r {
-            self.abandon_publications(error);
-        }
-        self.job_access = None;
-        r
+        self.abandon_publications(error);
     }
 
     /// Take the first latency allowance from the hashing configuration's
@@ -501,9 +503,18 @@ impl Worker {
     }
 
     pub(super) fn run_inner(&mut self) -> Result<()> {
+        let mut works = self.sched.works();
+        let result = self.work(&mut works);
+        if let Err(error) = &result {
+            // Before others could find what it has left.
+            self.leave_after(error);
+        }
+        result
+    }
+
+    fn work(&mut self, works: &mut crate::sched::Works) -> Result<()> {
         let mut first_item = true;
         let upload_only = self.lent.and_then(|_| self.sched.upload_with_companions());
-        let mut works = self.sched.works();
         loop {
             if self.is_outdated() {
                 // Every reply must be read before the connections close.
@@ -513,26 +524,22 @@ impl Worker {
                 // A parked worker keeps no publication waiting, nor a range
                 // read buffer.
                 self.settle_between_items(true)?;
-                if works.park() {
-                    self.job_access = None;
-                    self.src.release_read_buffer();
-                    let _parked = self
-                        .observation
-                        .as_ref()
-                        .map(|a| a.span(crate::transfer_observations::Stage::Parked));
-                    // Parked by the tuner: keep the connections, take no work.
-                    let sched = self.sched.clone();
-                    if !self
-                        .gate
-                        .park(self.id, || sched.is_aborted() || sched.finished())
-                    {
-                        return Ok(());
-                    }
-                    works.unpark();
-                } else {
-                    // Others have left, and that has queued a file again.
-                    self.gate.set_active(self.id + 1);
+                self.job_access = None;
+                self.src.release_read_buffer();
+                let _parked = self
+                    .observation
+                    .as_ref()
+                    .map(|a| a.span(crate::transfer_observations::Stage::Parked));
+                // Parked by the tuner: keep the connections, take no work.
+                let sched = self.sched.clone();
+                works.park();
+                if !self
+                    .gate
+                    .park(self.id, || sched.is_aborted() || sched.finished())
+                {
+                    return Ok(());
                 }
+                works.unpark();
             }
             if !self.publications.is_empty() {
                 // Take further work while publications are in flight, but

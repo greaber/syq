@@ -4412,16 +4412,14 @@ fn only_a_file_that_nobody_has_ends_a_copy() {
     assert!(!sched.is_aborted());
     assert!(matches!(sched.next(), Item::Exit));
     assert!(matches!(waits.join().unwrap(), Item::Exit));
-    let (left, unexplained) = sched.left_over().unwrap();
+    let left = sched.left_over().unwrap();
     assert_eq!((left.files, left.queued, left.workers), (1, 0, 2));
-    assert!(unexplained);
 
     let (sched, mut works, waits) = file_in_hand();
-    sched.worker_exited(true);
-    assert!(works.park());
+    works.park();
     assert!(matches!(waits.join().unwrap(), Item::Exit));
-    let (left, unexplained) = sched.left_over().unwrap();
-    assert_eq!((left.files, left.workers, unexplained), (1, 1, false));
+    let left = sched.left_over().unwrap();
+    assert_eq!((left.files, left.workers), (1, 1));
 }
 
 /// The last worker that leaves ends the copy itself if it had something, since a
@@ -4436,8 +4434,33 @@ fn the_last_worker_leaves_no_copy_waiting() {
     assert!(!sched.is_aborted());
     drop(works);
     assert!(sched.is_aborted());
-    let (left, unexplained) = sched.left_over().unwrap();
-    assert_eq!((left.files, left.workers, unexplained), (1, 0, true));
+    let left = sched.left_over().unwrap();
+    assert_eq!((left.files, left.workers), (1, 0));
+}
+
+/// A file can have to be copied again while it is put in place, so no worker leaves
+/// before, not even the only one that the tuner still wants.
+#[test]
+fn nobody_leaves_while_a_file_is_put_in_place() {
+    let sched = Arc::new(Sched::new(1 << 20, 2 << 20));
+    sched.push_file(test_job(b"a", 1));
+    sched.scan_done();
+    assert!(matches!(sched.next(), Item::File(0)));
+    let publication = sched.begin_publication(0);
+    assert!(sched.ranges_ready(0, Vec::new()).is_none());
+    assert!(sched.try_next().is_none() && !sched.finished());
+    sched.requeue(0);
+    drop(publication);
+    assert!(matches!(sched.next(), Item::File(0)));
+    let publication = sched.begin_publication(0);
+    assert!(sched.ranges_ready(0, Vec::new()).is_none());
+    let other = sched.clone();
+    let waits = std::thread::spawn(move || other.next());
+    while sched.inner.lock().unwrap().waiting_workers == 0 {
+        std::thread::yield_now();
+    }
+    drop(publication);
+    assert!(matches!(waits.join().unwrap(), Item::Exit));
 }
 
 /// Work that comes back while the last worker waits for it lets the copy go on.
@@ -4459,7 +4482,7 @@ fn a_finished_copy_leaves_nothing_over() {
     let sched = Arc::new(Sched::new(1 << 20, 2 << 20));
     sched.push_file(test_job(b"a", 1));
     sched.scan_done();
-    assert_eq!(sched.left_over().map(|(left, _)| left.queued), Some(1));
+    assert_eq!(sched.left_over().map(|left| left.queued), Some(1));
     assert!(matches!(sched.next(), Item::File(0)));
     assert!(sched.ranges_ready(0, Vec::new()).is_none());
     assert_eq!(sched.left_over(), None);

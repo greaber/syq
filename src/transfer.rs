@@ -7706,10 +7706,8 @@ fn run_transfer(
         );
     }
 
-    if let Some((left, unexplained)) = sched.left_over() {
-        if unexplained {
-            report_left_over(left);
-        }
+    if let Some(left) = sched.left_over() {
+        report_left_over(left);
         progress.error(&format!(
             "syq: the copy is incomplete, since some files were never finished. {}",
             rerun_advice(&args)
