@@ -13314,6 +13314,7 @@ fn both_receivers_start_a_file_over_whose_source_became_more_private() {
             scanned: proto::ScannedDestination::Absent,
             condition: proto::TargetCondition::Any,
         });
+        let last = last & !crate::fsops::process_umask();
         assert_eq!(mode_now(), last, "{case}");
         assert_eq!(fs::read(&file).unwrap(), b"private", "{case}");
         if linked {
