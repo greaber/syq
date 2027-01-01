@@ -4425,19 +4425,19 @@ impl FsOps {
         check: &mut impl FnMut(&File, u64) -> Result<()>,
     ) -> Result<(u64, ContentDigest)> {
         self.stop.check()?;
-        let f = if source.is_some()
+        let (f, metadata) = if source.is_some()
             || (self.destination_root.is_none() && !self.source_roots.is_empty())
         {
             if let Some((_, target)) = self.source_content_target(source)? {
-                open_registered_source(&target, self.inode_preservation.open_noatime)?
+                open_registered_source_known(&target, self.inode_preservation.open_noatime)?
             } else {
                 // Explicit rsync --insecure-links compatibility path.
-                open_existing_regular(&resolve(path), false)?
+                open_existing_regular_with_metadata(&resolve(path), false)?
             }
         } else if let Some(root) = &self.destination_root {
-            root.open_regular_read(&RelativePath::new(path)?)?
+            root.open_regular_read_known(&RelativePath::new(path)?)?
         } else {
-            open_existing_regular(&resolve(path), false)?
+            open_existing_regular_with_metadata(&resolve(path), false)?
         };
         check(&f, 0)?;
         crate::inode_metadata::prepare_read(&f, self.inode_preservation.open_noatime);
@@ -4446,8 +4446,13 @@ impl FsOps {
             self.stop.check()?;
             check(file, size)
         };
-        let size =
-            crate::hashing::sequential_file_hash(&f, &mut h, &mut self.read_buffer, &mut check)?;
+        let size = crate::hashing::sequential_file_hash(
+            &f,
+            metadata.len(),
+            &mut h,
+            &mut self.read_buffer,
+            &mut check,
+        )?;
         Ok((size, h.finalize()))
     }
 
@@ -4508,8 +4513,13 @@ impl FsOps {
             (size, hash)
         } else {
             let mut hasher = algorithm.hasher();
-            let read =
-                crate::hashing::sequential_file_hash(&file, &mut hasher, scratch, &mut check)?;
+            let read = crate::hashing::sequential_file_hash(
+                &file,
+                size,
+                &mut hasher,
+                scratch,
+                &mut check,
+            )?;
             (read, hasher.finalize())
         };
         let after = file.metadata()?;
