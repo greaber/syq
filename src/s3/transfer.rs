@@ -3637,8 +3637,8 @@ impl Engine {
                         && self.seen.get().is_some_and(|seen| seen.is_empty())),
                 beside: both,
                 decided: false,
-                // What is deleted is looked for at the source, if need be. That cannot be
-                // signed any more by then.
+                // Before something is deleted, the source is listed again if that was in
+                // ranges. By then, nothing can be signed any more.
                 without_ranges: self.args.delete
                     && self.signs_source()
                     && self.source_order_is_tested(),
@@ -4072,7 +4072,6 @@ impl Engine {
                                 prefix: prefix.clone(),
                                 selection,
                                 path: path.clone(),
-                                objects: listed.len(),
                             });
                         }
                     }
@@ -4122,17 +4121,7 @@ impl Engine {
                 }
                 local::claim(&mut claims, &path, directory)?;
                 if self.args.delete {
-                    if directory {
-                        prune.claim(path.as_bytes());
-                    } else if self.options.route.between_buckets()
-                        && !self.args.ignore_existing
-                        && !self.args.existing
-                        && !self.args.selection.expressions.active()
-                    {
-                        prune.claim_file(path.as_bytes());
-                    } else {
-                        prune.protect(path.as_bytes());
-                    }
+                    self.claim_source(&mut prune, &path, directory);
                 }
                 let judged = selection::judge(
                     &self.args.selection.expressions,

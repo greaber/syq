@@ -9,7 +9,6 @@ pub(super) struct Listed {
     pub selection: crate::cli::SourceSelection,
     /// Where its contents go.
     pub path: String,
-    pub objects: usize,
 }
 
 #[derive(Clone, Default)]
@@ -56,13 +55,6 @@ impl Plan {
     pub fn scope(&mut self, destination: &[u8]) {
         self.scopes.push(destination.to_vec());
         self.claim(destination);
-    }
-    /// The keys that would be copied to `path` if such a listing had shown them.
-    pub fn sources<'a>(&'a self, path: &'a [u8]) -> impl Iterator<Item = String> + 'a {
-        self.listed.iter().filter_map(move |listed| {
-            let rest = std::str::from_utf8(beneath(path, listed.path.as_bytes())?).ok()?;
-            (!rest.is_empty()).then(|| format!("{}{rest}", listed.prefix))
-        })
     }
     pub fn claim(&mut self, path: &[u8]) {
         self.claims.insert(self.spelling.of_path(path).into());

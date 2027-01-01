@@ -1791,12 +1791,6 @@ impl ListingObjects {
     }
 }
 impl Listing {
-    pub fn len(&self) -> usize {
-        match &self.objects {
-            ListingObjects::Plain(objects) => objects.len(),
-            ListingObjects::Timed(objects) => objects.len(),
-        }
-    }
     pub fn into_objects(self) -> Vec<(String, u64)> {
         match self.objects {
             ListingObjects::Plain(objects) => objects,

@@ -203,14 +203,14 @@ Ranges rely on the order in which a service lists keys. So syq uses them only
 for AWS, Backblaze B2, Cloudflare R2, Google Cloud Storage and Tigris, and
 checks the order as it goes. If something does not fit, it warns you and lists
 the prefix again by directory. Only AWS documents the order. For the others,
-`--prune` looks at the source once more before deleting anything. It asks for
-each file by name, or lists the source again if there are many, or if a name
-could stand for several. If the source still has one of them, syq deletes nothing
-and the copy fails.
+`--prune` lists the source once more by directory before it deletes anything,
+which takes longer for a directory with many objects. If that shows one of them,
+syq deletes nothing and the copy fails.
 
 Listings are divided by directory for other services, with `--ignore`, for
 directory buckets of AWS, and for `syq find` with a pattern, with `--limit` or on
-Cloudflare R2. When a bucket policy allows listing only the requested prefix and
+Cloudflare R2. So are those of a copy with `--prune` and `--auth-from`, unless
+AWS has the source. When a bucket policy allows listing only the requested prefix and
 denies narrower prefixes, copies and removals then list one page after another.
 `syq find` does the same if nothing has printed yet; otherwise it fails and tells
 you to rerun with `--performance-tuning s3-requests=1`.

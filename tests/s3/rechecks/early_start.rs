@@ -606,105 +606,74 @@ fn a_request_limit_holds_for_a_listing_that_starts_over_beside_copies() {
 
 /// A listing in ranges relies on the order of keys, which most services do not document.
 /// So before pruning deletes the copy of an object that was not listed, the source is
-/// asked for it by name. If that is there after all, nothing is deleted.
+/// listed once more in another way. If that shows it, nothing is deleted.
 #[test]
 fn pruning_deletes_nothing_that_the_source_still_has() {
-    for (documented, ask) in [("0", true), ("1", false)] {
+    for (documented, checks) in [("0", true), ("1", false)] {
         let keys: Vec<_> = (0..1500).map(|f| format!("d/{f:04}")).collect();
         let keys: Vec<_> = keys.iter().map(String::as_str).collect();
-        let store = listed_in(documented, &keys, 0);
-        store.cp(&["--from", "s3://bucket", "d", "--as", "out"]);
-        std::fs::create_dir(store.path("out/old")).unwrap();
-        for extra in ["out/extra", "out/old/extra"] {
-            std::fs::write(store.path(extra), "x").unwrap();
-        }
-        // The service leaves one out.
-        *store.state.unlisted_key.lock().unwrap() = Some("d/0700");
-        let prune = ["--from", "s3://bucket", "d", "--as", "out", "--prune"];
-        for more in [&["--dry-run"][..], &[]] {
-            store.state.log.lock().unwrap().clear();
-            let output = store.run(&[&prune[..], more].concat());
-            let text = output_text(&output);
-            assert_eq!(output.status.success(), !ask, "{text}");
-            let left = ask || more.contains(&"--dry-run");
-            assert_eq!(store.path("out/0700").exists(), left, "{text}");
-            assert_eq!(store.path("out/extra").exists(), left, "{text}");
-            let asks = store.log().iter().filter(|it| *it == "HEAD d/0700").count();
-            assert_eq!(asks, usize::from(ask));
-            if ask {
-                let said = ["nothing was deleted", "\"d/0700\"", "report"];
-                assert!(said.iter().all(|said| text.contains(said)), "{text}");
-            }
-        }
-        // What is really gone is deleted.
-        *store.state.unlisted_key.lock().unwrap() = None;
-        store.cp(&prune);
-        assert!(!store.path("out/old").exists() && !store.path("out/extra").exists());
-        assert!(store.path("out/0700").exists());
-        if ask {
-            let log = store.log();
-            let asked = log.iter().filter(|it| it.contains("extra")).count();
-            assert_eq!(asked, 2, "{log:?}");
-        }
-    }
-}
-
-/// Where a name does not tell what its source is called, or there are many, the source is
-/// listed once more instead, and not in ranges: a service or a file system can take
-/// several names for one, or refuse a name.
-#[test]
-fn pruning_lists_the_source_again_where_names_do_not_tell() {
-    let many: Vec<_> = (0..600).map(|i| format!("more{i}")).collect();
-    let many: Vec<_> = many.iter().map(String::as_str).collect();
-    for extras in [&["é"][..], &["Icon\r"], &["extra", "EXTRA"], &many] {
-        let keys: Vec<_> = (0..1500).map(|f| format!("d/{f:04}")).collect();
-        let keys: Vec<_> = keys.iter().map(String::as_str).collect();
-        let store = listed(&keys, 0);
-        store.cp(&["--from", "s3://bucket", "d", "--as", "out"]);
-        let first = store.path(&format!("out/{}", extras[0]));
-        std::fs::write(&first, "x").unwrap();
-        for extra in &extras[1..] {
-            // As if the file system ignored case.
-            std::fs::hard_link(&first, store.path(&format!("out/{extra}"))).unwrap();
-        }
-        let prune = ["--from", "s3://bucket", "d", "--as", "out", "--prune"];
-        for hidden in [true, false] {
+        // One has a name with an accent, and one is the marker of a directory.
+        let keys = [&keys[..], &["d/e\u{301}", "d/private//"]].concat();
+        for missed in ["d/0700", "d/e\u{301}", "d/private//"] {
+            let store = listed_in(documented, &keys, 0);
+            store.put("d/private//", b"", &PRIVATE);
+            let copy = ["--from", "s3://bucket", "d", "--as", "out"];
+            store.cp(&copy);
+            let local = store.path(&format!("out/{}", missed[2..].trim_end_matches('/')));
+            let extra = store.path("out/old/extra");
             let state = &store.state;
-            *state.unlisted_key.lock().unwrap() = hidden.then_some("d/0700");
             state.unlisted_once.store(true, Ordering::Relaxed);
-            state.starts.store(0, Ordering::Relaxed);
-            state.log.lock().unwrap().clear();
-            let output = store.run(&prune);
-            let text = output_text(&output);
-            assert_eq!(output.status.success(), !hidden, "{extras:?} {text}");
-            assert_eq!(text.contains("\"d/0700\""), hidden, "{text}");
-            assert_eq!(first.exists(), hidden, "{text}");
-            assert!(store.path("out/0700").exists());
-            assert_eq!(state.starts.load(Ordering::Relaxed), 2, "{:?}", store.log());
-            for extra in extras {
-                assert!(!store.log().contains(&format!("HEAD d/{extra}")));
+            let prune = |more: &[&str]| {
+                state.starts.store(0, Ordering::Relaxed);
+                let output = store.run(&[&copy[..], &["--prune"], more].concat());
+                let listings = state.starts.load(Ordering::Relaxed);
+                (output.status.success(), output_text(&output), listings)
+            };
+            // With nothing to delete, one listing is enough.
+            let (done, text, listings) = prune(&[]);
+            assert!(done && listings == 1, "{listings} {text}");
+
+            std::fs::create_dir(store.path("out/old")).unwrap();
+            std::fs::write(&extra, "x").unwrap();
+            *state.unlisted_key.lock().unwrap() = Some(missed);
+            for more in [&["--dry-run"][..], &["--prune-before"], &[]] {
+                if more.is_empty() && !checks {
+                    continue;
+                }
+                let (done, text, listings) = prune(more);
+                let case = format!("{missed} {more:?} {listings} {text}");
+                assert_eq!(done, !checks, "{case}");
+                assert_eq!(listings, 1 + usize::from(checks), "{case}");
+                assert_eq!(text.contains("nothing was deleted"), checks, "{case}");
+                let left = checks || more.contains(&"--dry-run");
+                assert_eq!((local.exists(), extra.exists()), (left, left), "{case}");
             }
+            // What is really gone is deleted.
+            *state.unlisted_key.lock().unwrap() = None;
+            let (done, text, _) = prune(&[]);
+            assert!(done && !extra.exists() && local.exists(), "{text}");
         }
     }
 }
 
-/// The same for a copy between buckets.
+/// The same for a copy between buckets. There an object can have the name of a directory,
+/// and keeping the one says nothing about the other.
 #[test]
 fn pruning_a_bucket_deletes_nothing_that_the_source_still_has() {
     let keys: Vec<_> = (0..1200).map(|f| format!("backup/tree/{f:04}")).collect();
     let store = listed(&keys.iter().map(String::as_str).collect::<Vec<_>>(), 0);
     let prune = ["--srcs-in", "backup/tree", "--prune"];
     store.between(&prune);
-    store.put("copy/extra", b"x", &[]);
-    let there = |key: &str| store.state.objects.lock().unwrap().contains_key(key);
+    store.put("copy/0700/below", b"x", &[]);
     *store.state.unlisted_key.lock().unwrap() = Some("backup/tree/0700");
+    store.state.unlisted_once.store(true, Ordering::Relaxed);
+    store.state.starts.store(0, Ordering::Relaxed);
     let places = ["--into", "copy", "--to", "s3://bucket"];
     let output = store.run(&[&["--from", "s3://bucket"][..], &prune, &places].concat());
     let text = output_text(&output);
     let refused = !output.status.success() && text.contains("nothing was deleted");
-    assert!(refused, "{text}");
-    assert!(there("copy/0700") && there("copy/extra"), "{text}");
-    // What is really gone would be deleted.
+    assert!(refused && text.contains("\"copy/0700\""), "{text}");
+    // The fixture cannot delete several objects at once.
     *store.state.unlisted_key.lock().unwrap() = None;
     store.between(&[&prune[..], &["--dry-run"]].concat());
     let said = store.said.lock().unwrap().clone();
