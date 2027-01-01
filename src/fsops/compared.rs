@@ -4,9 +4,10 @@
 use super::*;
 use crate::tree_digest::Digester;
 
-/// The most entries of directories that differ that one reply tells of. That is one
+/// The most entries of directories that differ that a copy is told of. That is one
 /// batch of the planner, which would ask for the same. If more differs, so does
-/// probably the rest, and the planner asks for what it comes to.
+/// probably the rest, and the planner asks for what it comes to. It waits for the
+/// replies before it begins, so more would hold it up.
 const TOLD: usize = crate::scan::BATCH;
 /// And the most that these take, with long names and link targets.
 const TOLD_BYTES: usize = 1 << 20;
@@ -28,7 +29,7 @@ struct Read {
 
 impl FsOps {
     pub(super) fn compare_directories(
-        &self,
+        &mut self,
         groups: &[DirectoryGroup],
         rule: CompareRule,
     ) -> Result<ComparedGroups> {
@@ -42,7 +43,8 @@ impl FsOps {
             .clone()
             .context("no destination is selected whose directories could be compared")?;
         let mut compared = ComparedGroups::default();
-        let (mut entries, mut bytes) = (TOLD, TOLD_BYTES);
+        let (told_entries, told_bytes) = self.compared_told;
+        let (mut entries, mut bytes) = (TOLD - told_entries, TOLD_BYTES - told_bytes);
         let mut devices = HashSet::new();
         let mut rest = groups;
         while !rest.is_empty() {
@@ -88,6 +90,7 @@ impl FsOps {
                 });
             }
         }
+        self.compared_told = (TOLD - entries, TOLD_BYTES - bytes);
         compared.devices = devices.into_iter().collect();
         compared.devices.sort_unstable();
         Ok(compared)
@@ -208,7 +211,7 @@ mod tests {
         DirectoryGroup {
             directories: directories
                 .iter()
-                .map(|it| it.as_bytes().to_vec())
+                .map(|it| join(&path_bytes(root), it.as_bytes()))
                 .collect(),
             entries,
             digest: crate::tree_digest::of_all(&digests),
@@ -313,21 +316,25 @@ mod tests {
         for name in ["0", "1", "3", "4", "5"] {
             fs::write(temp.path().join(name).join("00000"), b"larger").unwrap();
         }
-        let compared = compare(&mut FsOps::rooted_for_test(temp.path()), groups);
-        let told = compared.groups.iter().map(|group| match group {
-            ComparedGroup::Same => 's',
-            ComparedGroup::Differs(_) => 'd',
-            ComparedGroup::Unknown => '?',
-        });
-        assert_eq!(told.collect::<String>(), "ddsd??");
+        // In how many requests it asks makes no difference.
+        for size in [6, 4, 2, 1] {
+            let mut ops = FsOps::rooted_for_test(temp.path());
+            let replies = groups.chunks(size);
+            let replies = replies.flat_map(|it| compare(&mut ops, it.to_vec()).groups);
+            let told = replies.map(|group| match group {
+                ComparedGroup::Same => 's',
+                ComparedGroup::Differs(_) => 'd',
+                ComparedGroup::Unknown => '?',
+            });
+            assert_eq!(told.collect::<String>(), "ddsd??");
+        }
     }
 
     #[test]
     fn nothing_is_compared_without_a_destination() {
         let temp = crate::test_support::tempdir().unwrap();
         fill(&temp.path().join("a"), 1);
-        let mut told = group(temp.path(), &["a"]);
-        told.directories = vec![path_bytes(&temp.path().join("a"))];
+        let told = group(temp.path(), &["a"]);
         let request = Request::CompareDirectories {
             groups: vec![told],
             rule: RULE,

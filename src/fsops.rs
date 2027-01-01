@@ -916,6 +916,8 @@ pub struct FsOps {
     /// decide when one is worth listing before its stats; `None` once it has
     /// been listed or turned out not to be on NFS.
     #[cfg(target_os = "linux")]
+    /// Entries that `CompareDirectories` has told of, and about what these took.
+    compared_told: (usize, usize),
     listing_requests: HashMap<PathBytes, Option<usize>>,
     /// One reusable private `0700` APFS clone staging directory for this
     /// connection, flushed explicitly on `Apply` / end-of-worker and on drop.
@@ -1434,6 +1436,7 @@ impl FsOps {
             tight_tmpfs_destination: false,
             network_entries: HashMap::new(),
             #[cfg(target_os = "linux")]
+            compared_told: (0, 0),
             listing_requests: HashMap::new(),
             #[cfg(target_os = "macos")]
             clone_staging: crate::rooted::CloneStagingHandle::default(),
