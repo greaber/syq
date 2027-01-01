@@ -316,7 +316,7 @@ fn expensive_connections_do_not_hold_the_uploads_back() {
 }
 
 /// Connections that take a service milliseconds each do not hold back uploads that can share
-/// them, also if a slow path holds the uploads up.
+/// them, nor do some that never get ready. Also if a slow path holds the uploads up.
 #[test]
 fn uploads_that_share_connections_start_whatever_these_cost() {
     let far = Service {
@@ -335,21 +335,21 @@ fn uploads_that_share_connections_start_whatever_these_cost() {
     };
     let mut times = Vec::new();
     for (files, service, most) in [
-        (2000, far, 1.4),
-        (8192, far, 1.4),
-        (8192, varies, 1.2),
+        (2000, far, 1.8),
+        (8192, far, 1.7),
+        (8192, varies, 1.4),
         (4000, slow, 1.1),
     ] {
         let best = [256, 1024, 2048, 4096]
             .map(|requests| simulate(fixed(requests, files, service)))
             .into_iter()
             .fold(f64::INFINITY, f64::min);
-        for seems in [COST, 0.0088] {
+        for seems in [Some(COST), Some(0.0088), None] {
             let took = simulate(async {
                 let budget = new_budget(None, None);
                 let round = Duration::from_secs_f64(service.round);
                 let opening = Opening::new(files, SIZE, round).sharing(true);
-                budget.open(opening, 4096, move || told(seems, seems));
+                budget.open(opening, 4096, move || told(0.0126, seems));
                 upload(&budget, files, service).await
             });
             if took > most * best {

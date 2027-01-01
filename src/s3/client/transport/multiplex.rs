@@ -107,6 +107,11 @@ fn signed_authority(request: &mut Request<SdkBody>) -> Result<(), ConnectorError
     Ok(())
 }
 
+/// Whether an upload of a whole file of `size` bytes can share a connection with others.
+pub(in crate::s3) fn shares_upload(size: u64) -> bool {
+    (1..=SMALL).contains(&size)
+}
+
 fn put_size<B>(request: &Request<B>) -> Option<usize> {
     if request.method() != Method::PUT {
         return None;
@@ -118,7 +123,7 @@ fn put_size<B>(request: &Request<B>) -> Option<usize> {
         .ok()?
         .parse::<usize>()
         .ok()
-        .filter(|&size| (1..=SMALL as usize).contains(&size))
+        .filter(|&size| shares_upload(size as u64))
 }
 
 fn can_share(request: &Request<SdkBody>, replacement: bool) -> bool {

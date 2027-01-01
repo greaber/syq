@@ -1578,8 +1578,10 @@ async fn tiny_uploads_start_by_what_their_connections_cost() {
 #[tokio::test(start_paused = true)]
 async fn tiny_uploads_that_share_connections_do_not_go_by_what_these_cost() {
     crate::raise_nofile();
-    let limit = |streams, files, larger: Option<u64>| {
-        let (engine, _temp) = route_engine("upload", &[]);
+    let limit = |streams, files, larger: Option<u64>, memory: u64, share| {
+        let (mut engine, _temp) = route_engine("upload", &[]);
+        let (options, args) = (&engine.options, &engine.args);
+        engine.tuning = tuning::Tuning::with_memory(options, args, Arc::default(), || memory);
         engine.tuning.observe_control(Duration::from_millis(300));
         let ahead = engine.tuning.ahead();
         ahead.opened(256, Duration::from_millis(33), Duration::from_micros(4400));
@@ -1587,19 +1589,28 @@ async fn tiny_uploads_that_share_connections_do_not_go_by_what_these_cost() {
             ahead.sharing(streams);
         }
         let files = std::iter::repeat_n(4096, files).chain(larger);
-        let most = engine.object_workers(files).unwrap().objects;
-        (engine.tuning.request_limit(), most)
+        let workers = engine.upload_workers(files, new, || share).unwrap();
+        (engine.tuning.request_limit(), workers.objects)
     };
-    let (shared, most) = limit(Some(100), 8192, None);
-    assert_eq!(shared, most.min(1024));
-    // A few requests for each connection, or a connection that has closed, change nothing.
-    for streams in [None, Some(7), Some(0)] {
-        assert_eq!(limit(streams, 8192, None).0, 32, "{streams:?}");
+    const MEMORY: u64 = 512 << 20;
+    let (shared, most) = limit(Some(100), 8192, None, MEMORY, true);
+    assert_eq!(shared, most.min(512));
+    // Not so if each needs a connection of its own, if memory is short, or if the one that
+    // tells allows few requests or has closed.
+    for (streams, memory, share) in [
+        (None, MEMORY, true),
+        (Some(63), MEMORY, true),
+        (Some(0), MEMORY, true),
+        (Some(100), MEMORY - 1, true),
+        (Some(100), MEMORY, false),
+    ] {
+        let (alone, _) = limit(streams, 8192, None, memory, share);
+        assert_eq!(alone, 32, "{streams:?} {memory} {share}");
     }
     // Beside a file of a megabyte, they start with as many as if nothing told what one costs.
     let larger = Some(1 << 20);
-    assert_eq!(limit(None, 70_000, larger).0, 32);
-    let (shared, most) = limit(Some(100), 70_000, larger);
+    assert_eq!(limit(None, 70_000, larger, MEMORY, true).0, 32);
+    let (shared, most) = limit(Some(100), 70_000, larger, MEMORY, true);
     assert_eq!(shared, most.min(tuning::small_object_room(1 << 20)));
 }
 

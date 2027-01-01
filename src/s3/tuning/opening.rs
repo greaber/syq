@@ -18,9 +18,10 @@
 //! - A few requests start at once. How many more the path has room for shows before TLS,
 //!   which some services are slow with: at most one for each connection that was opened
 //!   ahead.
-//! - Requests that can share connections need few new ones, and a service can take far longer
-//!   for one of these than for a request. So [`SHARING`] start at once, whatever one seems to
-//!   cost, and the limit doubles each time that half of those sent then take no longer.
+//! - Uploads that can share connections need few new ones, and a service can take far longer
+//!   for one of these than for an upload. So [`SHARING`] start at once, and the limit doubles
+//!   up to [`MOST`] each time that answers take no longer. It goes there sooner if connections
+//!   turn out to cost little. What they cost has no other effect, and nothing waits for it.
 //! - From there, the limit grows to as many as fit, and no faster than they can be sent and
 //!   connections be opened for them. A service may drop those that come too fast. It does
 //!   not grow if all files will be done before a new connection is open.
@@ -58,9 +59,10 @@ use tokio::time::Instant;
 /// slow one gets. As many connections go on to TLS at once in any case. As many checks or
 /// uploads show how long the service takes.
 const LEAST: usize = 32;
-/// The same if they share connections. On slow paths, more took up to a sixth longer, as all
-/// were spread over the connections before it showed which of these are fast.
-const SHARING: usize = 1024;
+/// The requests that start at once if they share connections. On slow paths, more took longer,
+/// by up to a sixth for thousands, as all were spread over the connections before it showed
+/// which of these are fast. They also took more memory.
+const SHARING: usize = 512;
 /// The most requests in flight before the service has had time to refuse some. One
 /// provider was seen to accept about 2,700 of 4,096 that came at once, and to refuse the
 /// others. Those wait for a second or more.
@@ -102,7 +104,7 @@ const PATIENT: usize = 2;
 pub(super) struct Opening {
     began: Instant,
     files: usize,
-    /// Whether requests can share connections.
+    /// Whether requests share connections. Then `costs` are not used.
     shares: bool,
     /// A round trip, without the time that the service takes for an answer.
     round: f64,
@@ -254,9 +256,14 @@ impl Opening {
             back: None,
         }
     }
-    /// The same if its requests can share connections, as `shares` tells.
+    /// The same if its requests share connections, as `shares` tells.
     pub fn sharing(self, shares: bool) -> Self {
-        Self { shares, ..self }
+        let costs = shares.then_some((0.0, 0.0));
+        Self {
+            shares,
+            costs,
+            ..self
+        }
     }
     /// Whether a batch that might grow past the usual start should instead
     /// keep the smaller opening, including while its cost is still unknown.
@@ -306,7 +313,7 @@ impl Opening {
             let least = usual(costs(all.unwrap_or(path).min(SLOW * path)));
             let start = (self.round / least) as usize;
             self.look_anew();
-            return start.min(FAR_SMALL_REQUESTS).max(before).min(most);
+            return start.clamp(before, FAR_SMALL_REQUESTS).min(most);
         };
         if self.checking != (part < FEW) {
             // Others come now. What was seen until then says nothing about them.
@@ -319,14 +326,26 @@ impl Opening {
             true => (&self.checks, firsts.0),
             false => (&self.uploads, firsts.1),
         };
-        let request = usual(costs);
-        let (fit, limit) = (wait / request, before as f64);
+        let limit = before as f64;
+        let (fit, step) = if self.shares {
+            let each = cost.and_then(|cost| cost.all);
+            let fit = each.map_or(0.0, |each| wait / each.max(LITTLE));
+            (fit, f64::INFINITY)
+        } else {
+            // One more request needs another connection, which costs about as much as a check.
+            let request = usual(costs);
+            let step = STEP.as_secs_f64() / (costs.0 + request);
+            (wait / request, step.max(1.0))
+        };
         let left = self.files.saturating_sub(ends.done) as f64;
         let last = ends.last.half(now);
         let since = (now - changed).as_secs_f64();
         // It is one more at least.
-        let times = if self.shares { 2.0 } else { MORE };
-        let more = |limit: f64| (times * limit).max(limit + 1.0);
+        let doubles = self.shares && limit < MOST;
+        let more = |limit: f64| match doubles {
+            true => (2.0 * limit).min(MOST),
+            false => (MORE * limit).max(limit + 1.0),
+        };
         if let Some(back) = self.back {
             // Those that were sent before the step are answered first.
             if since <= back.took {
@@ -366,13 +385,8 @@ impl Opening {
         if left * wait <= 2.0 * self.round * limit {
             return before;
         }
-        // One more request needs another connection, which costs about as much as a check.
-        let step = match self.shares {
-            true => f64::INFINITY,
-            false => STEP.as_secs_f64() / (costs.0 + request),
-        };
         let goal = fit.min(MOST).max(self.shown);
-        let after = most.min(goal.min(limit + step.max(1.0)) as usize);
+        let after = most.min(goal.min(limit + step) as usize);
         if after > before {
             self.longer = 0;
             self.look_anew();

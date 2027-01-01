@@ -115,8 +115,9 @@ struct State {
 }
 
 type Streams = Box<dyn Fn() -> usize + Send>;
-/// The fewest requests on each connection for which these no longer count.
-const MANY: usize = 8;
+/// The fewest requests on each connection with which a few of these are enough. Services with
+/// HTTP/2 were seen to allow 100 or more.
+const MANY: usize = 64;
 
 /// What it takes to open one of many connections, in seconds.
 #[derive(Clone, Copy, Debug)]
@@ -492,6 +493,15 @@ impl Ahead {
         if state.leads(to) && state.streams.as_ref().is_none_or(|now| now() == 0) {
             state.streams = Some(Box::new(streams));
         }
+    }
+    /// Opens connections ahead however close the service is.
+    #[cfg(test)]
+    pub fn anywhere() -> Arc<Self> {
+        let far = Duration::ZERO;
+        Arc::new(Self {
+            far,
+            ..Self::default()
+        })
     }
     /// As if the first one had so many.
     #[cfg(test)]

@@ -400,14 +400,19 @@ impl Engine {
         sizes: impl Iterator<Item = u64>,
         new: impl Fn() -> bool,
     ) -> Result<Concurrency> {
-        self.plan_batch(sizes, |_| Some(Listed::Unknown), 0, (true, &new))
+        self.plan_batch(sizes, |_| Some(Listed::Unknown), 0, (true, &new, &|| false))
     }
 
     pub(super) fn comparison_workers(
         &self,
         sizes: impl Iterator<Item = u64>,
     ) -> Result<Concurrency> {
-        self.plan_batch(sizes, |_| Some(Listed::Unknown), 0, (false, &|| false))
+        self.plan_batch(
+            sizes,
+            |_| Some(Listed::Unknown),
+            0,
+            (false, &|| false, &|| false),
+        )
     }
 
     pub(super) fn batch_workers(
@@ -415,7 +420,18 @@ impl Engine {
         sizes: impl Iterator<Item = u64>,
         listed: impl Fn(usize) -> Option<Listed>,
     ) -> Result<Concurrency> {
-        self.plan_batch(sizes, listed, 0, (true, &|| false))
+        self.plan_batch(sizes, listed, 0, (true, &|| false, &|| false))
+    }
+
+    /// The same for the files of an upload, and whether nearly all of them can `share`
+    /// connections.
+    pub(super) fn upload_workers(
+        &self,
+        sizes: impl Iterator<Item = u64>,
+        listed: impl Fn(usize) -> Option<Listed>,
+        share: impl Fn() -> bool,
+    ) -> Result<Concurrency> {
+        self.plan_batch(sizes, listed, 0, (true, &|| false, &share))
     }
 
     /// Plan the workers of a small batch with a fixed count before deleting. A
@@ -468,7 +484,7 @@ impl Engine {
             prepared,
             |_| Some(Listed::Unknown),
             reserve,
-            (true, &|| false),
+            (true, &|| false, &|| false),
         )
         .map(Some)
     }
@@ -478,7 +494,7 @@ impl Engine {
         sizes: impl Iterator<Item = u64>,
         listed: impl Fn(usize) -> Option<Listed>,
         reserve: usize,
-        (copying, new): (bool, &dyn Fn() -> bool),
+        (copying, new, share): (bool, &dyn Fn() -> bool, &dyn Fn() -> bool),
     ) -> Result<Concurrency> {
         let mut mix = Mix::default();
         let mut empty = 0u64;
@@ -733,12 +749,13 @@ impl Engine {
         let tiny_uploads = small_upload && average <= FIRST_TRIP;
         // At the small-upload boundary, keep a slower start without
         // lowering the ceiling for the whole batch.
-        let opens = tiny_uploads
-            && fixed_workers.is_none()
-            && self.tuning.far()
+        let opens = tiny_uploads && fixed_workers.is_none() && self.tuning.far();
+        // So many more wait at once then that they would not fit in little memory.
+        let share = opens && !self.short_of_memory() && self.tuning.ahead().shares() && share();
+        let opens = opens
             && (neighbors.is_none()
                 || largest < SMALL_UPLOAD
-                || self.tuning.opens_fewer(count as usize, average));
+                || !share && self.tuning.opens_fewer(count as usize, average));
         let mut wait_for_pool = neighbors.is_some();
         if self.args.storage.source_authorization.is_some()
             && single_request
@@ -746,7 +763,7 @@ impl Engine {
         {
             self.tuning.requests.configure_signed_relay(capacity);
             self.source_requests().configure_signed_relay(capacity);
-        } else if opens && self.tuning.open(count as usize, average, capacity) {
+        } else if opens && self.tuning.open(count as usize, average, capacity, share) {
             // Opening already accounts for the cost of new connections.
             wait_for_pool = false;
         } else {
@@ -1730,6 +1747,9 @@ async fn read_exact_body<R: tokio::io::AsyncRead + Unpin>(
 
 #[cfg(test)]
 mod buffer_tests;
+
+#[cfg(test)]
+mod sharing_tests;
 
 #[cfg(test)]
 mod recovery_tests;

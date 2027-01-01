@@ -1050,7 +1050,8 @@ impl Engine {
             let workers = if plan.is_empty() {
                 self.batch_workers(unchanged.iter().map(|s| s.meta.len), |_| None)?
             } else {
-                self.batch_workers(plan.iter().map(|s| s.meta.len), self.probably(&plan))?
+                let sizes = plan.iter().map(|s| s.meta.len);
+                self.upload_workers(sizes, self.probably(&plan), || self.share(&plan))?
             };
             self.progress
                 .files_total
@@ -2173,6 +2174,19 @@ impl Engine {
                 known => known,
             }
         }
+    }
+    /// Whether nearly all files of `plan` can share connections: those that are small enough
+    /// and surely sent without a question. Each other request in flight needs one of its own.
+    fn share(&self, plan: &[Source]) -> bool {
+        let most = plan.len() / 32;
+        let others = plan.iter().enumerate().filter(|(i, source)| {
+            let sent = self.known(*i, &source.key) == Some(Listed::Absent)
+                || self.remembered_upload(source).is_some();
+            let shares =
+                source.kind() == ObjectKind::File && client::shares_upload(source.meta.len);
+            !(sent && shares)
+        });
+        others.take(most + 1).count() <= most
     }
     async fn check_upload_placement(&self, single_object: Option<bool>) -> Result<()> {
         if self.args.native.target_existence == Existence::Any {
