@@ -167,6 +167,9 @@ impl Cancellation {
         if get {
             super::listing::sent(&request);
         }
+        if let Some(super::stall::InFlight::Upload(upload)) = &in_flight {
+            super::tuning::sends_upload(upload);
+        }
         let request = send(request);
         let under_way = self.state.lock().unwrap().cancelled.is_none();
         let mut stop: Stop = Box::pin(self.clone().stopped(grace(under_way)));

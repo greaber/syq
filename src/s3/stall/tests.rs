@@ -693,25 +693,6 @@ mod uploads {
         drop(other);
     }
 
-    #[test]
-    fn in_flight_tell_whether_the_service_has_them() {
-        let (waiting, sending, mut stuck) = (whole(None), send(None), whole(None));
-        stuck.is_stuck();
-        let number = |sent: &Sent| InFlight::number(sent.upload());
-        let all = |known: usize| {
-            let uploads = uploads_in_flight(|number| number == known);
-            BTreeMap::from_iter(uploads)
-        };
-        let (waits, sends, sticks) = (number(&waiting), number(&sending), number(&stuck));
-        assert_eq!(
-            all(0),
-            [(waits, true), (sends, false), (sticks, false)].into()
-        );
-        assert!(all(sends)[&sends]);
-        drop(waiting);
-        assert_eq!(all(0), [(sends, false), (sticks, false)].into());
-    }
-
     #[tokio::test(start_paused = true)]
     async fn beside_something_else_are_no_stall() {
         let said = Said::listen();

@@ -193,8 +193,9 @@ too. Otherwise, the number grows step by step from there.
 Some services take long to answer an upload once they have the whole file. If
 most uploads wait for that for 80 ms or more, or for eight round trips if that
 is longer, all that wait make room for others, until twice as many are in
-progress. So the line stays busy. That needs Linux and files of 1 MiB to 24 MiB
-on average, and no number or limit of your own for requests or objects.
+progress. So the line stays busy. That needs Linux, files of up to 24 MiB each
+and of 1 MiB or more on average, and no number or limit of your own for requests
+or objects. It ends if the service refuses requests.
 
 Downloads of files under 1 MiB on average start with at most 256 requests. With
 new files of 200 KiB or more on average, and a round trip of 8 ms or less, they

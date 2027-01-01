@@ -9,10 +9,15 @@
 //! Another upload needs another connection then. That only pays if most uploads have to wait
 //! for longer than one takes to come up to speed ([`OPENS`], [`LEAST`]). Where the service
 //! answers most of them sooner, or sending takes longest, as over a slow path, all of them
-//! count. So they do while the service refuses requests, as then it is the service that takes
-//! no more.
-use super::{Budget, State};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+//! count. So they do for the rest of a batch once the service has refused a request, as it may
+//! take no more at once.
+use super::{Budget, Place, State, Turn, CURRENT};
+use crate::s3::stall::UploadInFlight;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 use tokio::{task::AbortHandle, time::Instant};
 
 /// The round trips until a new connection has come up to speed, and the least that a wait has to
@@ -20,107 +25,202 @@ use tokio::{task::AbortHandle, time::Instant};
 /// more of them. Cloudflare takes 170 ms.
 const OPENS: u32 = 8;
 const LEAST: Duration = Duration::from_millis(80);
+/// So many have to have waited for that long before it says anything.
+const ENOUGH: usize = 16;
+/// After so many answers, earlier ones count for half.
+const RECENT: usize = 512;
 /// A file of a megabyte takes a few times as long to send over a fast path.
 const LOOK: Duration = Duration::from_millis(3);
 
-/// How long the uploads of a batch wait for their answers.
-pub(super) struct Answers {
+/// How far the upload of a request has got.
+#[derive(Default)]
+pub(super) enum Upload {
+    /// It is none, or nobody wants to know.
+    #[default]
+    Unknown,
+    Sending(UploadInFlight),
+    /// The service has had all of it since then.
+    There(Instant),
+}
+
+/// The uploads of a batch that are in flight.
+pub(super) struct Waits {
+    /// The generation of the limit that the batch began with.
+    batch: u64,
     long: Duration,
-    /// Those in flight, and since when the service has all of them.
-    uploads: HashMap<usize, Option<Instant>>,
+    /// How many others there can be.
+    most: usize,
+    /// Those that the service was not seen to have yet.
+    sending: Vec<Sending>,
+    /// Since when it has had each of the others, in order.
+    there: VecDeque<Instant>,
     /// How many had their answers sooner than after a `long` wait, and how many did not.
     soon: usize,
     late: usize,
-}
-impl Answers {
-    /// For a service that is a `round` trip away.
-    pub fn new(round: Duration) -> Self {
-        Self {
-            long: LEAST.max(OPENS * round),
-            uploads: HashMap::new(),
-            soon: 0,
-            late: 0,
-        }
-    }
-    /// Whether this upload was there already at the last look.
-    pub fn waits(&self, upload: usize) -> bool {
-        matches!(self.uploads.get(&upload), Some(Some(_)))
-    }
-    /// How many of the `uploads` in flight are to make room, given whether the service has all
-    /// of each.
-    pub fn look(&mut self, uploads: Vec<(usize, bool)>) -> usize {
-        let (now, before) = (Instant::now(), std::mem::take(&mut self.uploads));
-        let is_late = |there: &Option<Instant>| there.is_some_and(|at| now - at >= self.long);
-        let mut answered = before.clone();
-        self.uploads = uploads
-            .into_iter()
-            .map(|(upload, there)| {
-                answered.remove(&upload);
-                let since = before.get(&upload).copied().flatten();
-                (upload, since.or(there.then_some(now)))
-            })
-            .collect();
-        let late = answered.values().filter(|there| is_late(there)).count();
-        self.soon += answered.len() - late;
-        self.late += late;
-        let waiting = self.uploads.values().filter(|there| is_late(there)).count();
-        match self.late + waiting > self.soon {
-            true => self.uploads.values().flatten().count(),
-            false => 0,
-        }
-    }
-}
-
-/// The uploads of a batch that wait, for as long as it goes on.
-pub(super) struct Waits {
-    uploads: usize,
+    /// Whether they make room.
+    makes_room: bool,
     watch: AbortHandle,
+}
+struct Sending {
+    turn: Weak<Turn>,
+    upload: UploadInFlight,
+}
+impl Sending {
+    fn is_at(&self, place: &Place) -> bool {
+        matches!(&place.upload, Upload::Sending(upload) if upload.is(&self.upload))
+    }
+    fn goes_on(&self) -> bool {
+        let turn = self.turn.upgrade();
+        turn.is_some_and(|turn| self.is_at(&turn.place.lock().unwrap()))
+    }
 }
 impl Drop for Waits {
     fn drop(&mut self) {
         self.watch.abort();
     }
 }
+impl Waits {
+    /// The service has all of these uploads by `now`.
+    fn arrive(&mut self, uploads: &[Sending], now: Instant) {
+        for one in uploads {
+            if let Some(turn) = one.turn.upgrade() {
+                let mut place = turn.place.lock().unwrap();
+                if one.is_at(&place) {
+                    place.upload = Upload::There(now);
+                    self.there.push_back(now);
+                }
+            }
+        }
+    }
+    fn judge(&mut self, now: Instant) {
+        let waits = |since: &Instant| now - *since >= self.long;
+        let late = self.late + self.there.partition_point(waits);
+        self.makes_room = late >= ENOUGH && late > self.soon;
+    }
+    /// An upload has its answer, or failed.
+    fn count(&mut self, late: bool) {
+        if self.soon + self.late >= RECENT {
+            (self.soon, self.late) = (self.soon / 2, self.late / 2);
+        }
+        match late {
+            true => self.late += 1,
+            false => self.soon += 1,
+        }
+    }
+}
+
+/// The request that the current task makes sends this upload now.
+pub(in crate::s3) fn sends_upload(upload: &UploadInFlight) {
+    let _ = CURRENT.try_with(|turn| {
+        let mut state = turn.budget.state.lock().unwrap();
+        let mut place = turn.place.lock().unwrap();
+        state.advance(Instant::now());
+        state.forget_upload(&mut place);
+        if let Some(waits) = &mut state.waits {
+            place.upload = Upload::Sending(upload.clone());
+            waits.sending.push(Sending {
+                turn: Arc::downgrade(turn),
+                upload: upload.clone(),
+            });
+        }
+    });
+}
 
 impl State {
-    /// How many requests in flight do not count.
+    fn waits_of(&mut self, batch: u64) -> Option<&mut Waits> {
+        self.waits.as_mut().filter(|waits| waits.batch == batch)
+    }
+    /// How many requests in flight count towards the limit.
+    pub(super) fn counted(&self) -> usize {
+        self.active.saturating_sub(self.waiting())
+    }
+    /// How many do not.
     pub(super) fn waiting(&self) -> usize {
         match &self.waits {
-            Some(waits) if self.pressure.is_none() => waits.uploads.min(self.limit),
+            Some(waits) if waits.makes_room => waits.there.len().min(self.limit).min(waits.most),
             _ => 0,
         }
+    }
+    /// The request at `place` is no longer in flight, and nor is its upload.
+    pub(super) fn upload_leaves(&mut self, place: &mut Place, now: Instant) {
+        let was = self.forget_upload(place);
+        if let Some(waits) = &mut self.waits {
+            match was {
+                Upload::Unknown => {}
+                Upload::Sending(_) => waits.count(false),
+                Upload::There(since) => waits.count(now - since >= waits.long),
+            }
+        }
+    }
+    /// It may be sent again.
+    fn forget_upload(&mut self, place: &mut Place) -> Upload {
+        let was = std::mem::take(&mut place.upload);
+        if let (Some(waits), Upload::There(since)) = (&mut self.waits, &was) {
+            // An earlier batch has its own.
+            if let Ok(at) = waits.there.binary_search(since) {
+                waits.there.remove(at);
+            }
+        }
+        was
     }
 }
 impl Budget {
     /// Let the uploads of the batch that has just been configured make room for others while
-    /// they wait, up to `most` of them. `count` tells how many do.
+    /// they wait, up to `most` of them. The service is a `round` trip away, and `is_there`
+    /// tells whether it has all of an upload.
     pub(super) fn leave_out(
         self: &Arc<Self>,
-        mut count: impl FnMut() -> usize + Send + 'static,
+        round: Duration,
         most: usize,
+        is_there: impl Fn(&UploadInFlight) -> bool + Send + 'static,
     ) {
-        let budget = Arc::downgrade(self);
+        let mut state = self.state.lock().unwrap();
+        let (batch, budget) = (state.generation, Arc::downgrade(self));
         let watch = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(LOOK).await;
-                let uploads = count().min(most);
-                let Some(budget) = budget.upgrade() else {
+                let budget = budget.upgrade();
+                if !budget.is_some_and(|budget| budget.see_waiting(batch, &is_there)) {
                     return;
-                };
-                let mut state = budget.state.lock().unwrap();
-                let (limit, before) = (state.limit, state.waiting());
-                if let Some(waits) = &mut state.waits {
-                    waits.uploads = uploads;
-                }
-                if state.waiting() != before {
-                    budget.publish(&mut state, limit, Instant::now());
                 }
             }
         });
-        self.state.lock().unwrap().waits = Some(Waits {
-            uploads: 0,
+        state.waits = Some(Waits {
+            batch,
+            long: LEAST.max(OPENS * round),
+            most,
+            sending: Vec::new(),
+            there: VecDeque::new(),
+            soon: 0,
+            late: 0,
+            makes_room: false,
             watch: watch.abort_handle(),
         });
+    }
+    /// See which uploads of the `batch` are there by now. Returns whether it goes on.
+    fn see_waiting(&self, batch: u64, is_there: impl Fn(&UploadInFlight) -> bool) -> bool {
+        let sending = match self.state.lock().unwrap().waits_of(batch) {
+            Some(waits) => std::mem::take(&mut waits.sending),
+            None => return false,
+        };
+        // Asking about many connections takes a while.
+        let (there, mut sending): (Vec<_>, Vec<_>) =
+            sending.into_iter().partition(|one| is_there(&one.upload));
+        sending.retain(Sending::goes_on);
+        let mut state = self.state.lock().unwrap();
+        let (now, limit) = (Instant::now(), state.limit);
+        // What is measured goes by how many count.
+        state.advance(now);
+        let Some(waits) = state.waits_of(batch) else {
+            return false;
+        };
+        waits.sending.append(&mut sending);
+        waits.arrive(&there, now);
+        waits.judge(now);
+        if state.room != state.limit + state.waiting() + state.refused {
+            self.publish(&mut state, limit, now);
+        }
+        true
     }
     #[cfg(test)]
     pub fn leaves_out(&self) -> bool {

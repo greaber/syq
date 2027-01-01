@@ -174,6 +174,10 @@ pub(super) enum Line {
     Known(Socket),
 }
 impl UploadInFlight {
+    /// Whether this is the same attempt as the `other`.
+    pub fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
     /// It goes by this connection. `at_once` if that takes all of it with the request, which
     /// it does if that is little and is there already.
     pub fn goes_by(&self, line: Line, at_once: bool) {
@@ -203,15 +207,6 @@ impl UploadInFlight {
     }
 }
 static UPLOADS_IN_FLIGHT: Mutex<BTreeMap<usize, UploadInFlight>> = Mutex::new(BTreeMap::new());
-/// The uploads in flight by number, and whether the service has confirmed all of each. That is
-/// not looked up for those that are `known` to be there.
-pub(super) fn uploads_in_flight(known: impl Fn(usize) -> bool) -> Vec<(usize, bool)> {
-    let uploads = UPLOADS_IN_FLIGHT.lock().unwrap();
-    let uploads = uploads.iter();
-    uploads
-        .map(|(number, upload)| (*number, known(*number) || upload.is_there().is_some()))
-        .collect()
-}
 
 /// Counts a request as in flight until its answer begins.
 pub(super) enum InFlight {

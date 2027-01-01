@@ -98,6 +98,7 @@ mod peers;
 mod pressure;
 mod relief;
 mod waiting;
+pub(in crate::s3) use waiting::sends_upload;
 mod widening;
 
 /// The bytes that a new connection usually sends in its first round trip.
@@ -455,16 +456,12 @@ impl Tuning {
         self.requests.widen_if(widening::speed(plenty, moved), most);
     }
     /// Uploads that wait for their answers make room for others, up to `most` of them, if most
-    /// have to wait for long.
+    /// have to wait for long. Only Linux tells what the service has.
     pub fn leave_out_waiting(&self, most: usize) {
         let round = self.control.ahead.round();
-        if let (Some(round), true) = (round, self.upload && most > 0) {
-            let mut answers = waiting::Answers::new(round);
-            let count = move || {
-                let uploads = super::stall::uploads_in_flight(|upload| answers.waits(upload));
-                answers.look(uploads)
-            };
-            self.requests.leave_out(count, most);
+        if let (Some(round), true) = (round, self.upload && cfg!(target_os = "linux")) {
+            self.requests
+                .leave_out(round, most, |upload| upload.is_there().is_some());
         }
     }
     /// Do that now, as later files are others than the start was for.
@@ -1027,7 +1024,7 @@ struct State {
     /// The long uploads in flight, and the downloads.
     overdue: Overdue,
     relief: Relief,
-    /// The uploads in flight that do not count.
+    /// The uploads in flight, if those that wait for their answers need not count.
     waits: Option<waiting::Waits>,
 }
 impl State {
@@ -1035,7 +1032,7 @@ impl State {
         if self.pressure.is_some() {
             return;
         }
-        let (active, old, limit, changed) = (self.active, self.old, self.limit, self.changed);
+        let (active, old, limit, changed) = (self.counted(), self.old, self.limit, self.changed);
         if let Some(control) = &mut self.control {
             let window = &mut control.window;
             let settled = old <= limit / STRAGGLERS
@@ -1099,7 +1096,7 @@ impl State {
         if self.pressure.is_some() {
             return;
         }
-        let limit = self.limit;
+        let (limit, counted) = (self.limit, self.counted());
         let Some(control) = &mut self.control else {
             return;
         };
@@ -1127,7 +1124,7 @@ impl State {
             return;
         };
         window.response = response;
-        let slots = (self.active, limit);
+        let slots = (counted, limit);
         let budget = &permit.turn.budget;
         let long: Vec<_> = self.overdue.long().chain(self.relief.long()).collect();
         let mut max = if budget.too_late(&long, slots, response, now) {
@@ -1176,8 +1173,9 @@ impl State {
         }
     }
     /// The request at `place` left the service.
-    fn leave(&mut self, place: &Place, now: Instant) {
+    fn leave(&mut self, place: &mut Place, now: Instant) {
         self.active -= 1;
+        self.upload_leaves(place, now);
         if place.apart.is_some() {
             self.apart.left(place.since, now);
         }
@@ -1235,6 +1233,8 @@ impl State {
             }
             let (limit, in_flight) = (self.limit, self.active + 1);
             let soon = self.persistent;
+            // It may take no more at once than the limit.
+            self.waits = None;
             self.pressure
                 .get_or_insert_with(|| Pressure::new(limit, in_flight, soon, now));
         }
@@ -1281,7 +1281,7 @@ impl State {
     fn next(&self, now: Instant) -> Next {
         match &self.pressure {
             Some(pressure) => pressure.next(self.active, now),
-            None if self.active < self.limit + self.waiting() => Next::Anyone,
+            None if self.counted() < self.limit => Next::Anyone,
             None => Next::Nobody,
         }
     }
@@ -1289,7 +1289,7 @@ impl State {
     /// free slots to the refused requests, which go first.
     fn admits(&self, now: Instant) -> bool {
         let turn = self.next(now) == Next::Anyone || self.starved(now);
-        turn && self.active + self.refused < self.most() + self.waiting()
+        turn && self.counted() + self.refused < self.most()
     }
     /// Whether requests that were refused time and again have had every turn for a
     /// while, and none was accepted. The service may refuse these for good and
@@ -1437,6 +1437,8 @@ struct Place {
     spent: Duration,
     /// Its place within a ceiling shared with another budget, while in flight.
     shared: Option<OwnedSemaphorePermit>,
+    /// How far an upload has got, if that can make room for another.
+    upload: waiting::Upload,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Status {
@@ -2020,6 +2022,7 @@ impl Budget {
             until: now,
             spent: Duration::ZERO,
             shared: None,
+            upload: waiting::Upload::default(),
         };
         state.send(&mut place, now);
         Permit {
@@ -2052,7 +2055,7 @@ impl Budget {
         place.shared = None;
         state.refused += 1;
         state.advance(now);
-        state.leave(&place, now);
+        state.leave(&mut place, now);
         state.tried(&mut place, Some(true), now);
         state.answered(true, &place, now);
         place.refusals += 1;
@@ -2116,7 +2119,7 @@ impl Budget {
         place.shared = None;
         if place.status == Status::Sent {
             state.advance(now);
-            state.leave(&place, now);
+            state.leave(&mut place, now);
             state.tried(&mut place, None, now);
             if place.accepted {
                 state.answered(false, &place, now);

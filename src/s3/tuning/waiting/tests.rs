@@ -1,94 +1,219 @@
 use super::*;
+use crate::s3::{
+    stall::{in_flight, InFlight},
+    tuning::{attempted, Permit},
+};
 use futures_util::FutureExt as _;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::Mutex;
 
-const LIMIT: usize = 4;
+const LIMIT: usize = 32;
+const MS: Duration = Duration::from_millis(1);
 
-/// Take as many slots as there are.
-fn fill(budget: &Arc<Budget>) -> Vec<super::super::Permit> {
-    std::iter::from_fn(|| budget.acquire().now_or_never()).collect()
+/// A service that is 5 ms away, and the uploads that it has all of.
+struct Service {
+    budget: Arc<Budget>,
+    has: Arc<Mutex<Vec<UploadInFlight>>>,
+}
+/// An upload in flight.
+struct Sent {
+    permit: Permit,
+    upload: UploadInFlight,
+    _in_flight: InFlight,
+}
+impl Service {
+    fn new(most: usize) -> Self {
+        let service = Self {
+            budget: Arc::new(Budget::new(None, None)),
+            has: Arc::default(),
+        };
+        service.begin(most);
+        service
+    }
+    /// A batch of uploads, of which up to `most` may make room.
+    fn begin(&self, most: usize) {
+        self.budget.configure(LIMIT, LIMIT, false);
+        let has = self.has.clone();
+        let is_there = move |upload: &UploadInFlight| {
+            let has = has.lock().unwrap();
+            has.iter().any(|one| one.is(upload))
+        };
+        self.budget.leave_out(5 * MS, most, is_there);
+    }
+    /// Send one if there is a slot.
+    fn send(&self) -> Option<Sent> {
+        let permit = self.budget.acquire().now_or_never()?;
+        let (upload, _in_flight) = attempt(&permit);
+        Some(Sent {
+            permit,
+            upload,
+            _in_flight,
+        })
+    }
+    fn fill(&self) -> Vec<Sent> {
+        std::iter::from_fn(|| self.send()).collect()
+    }
+    fn gets<'a>(&self, sent: impl IntoIterator<Item = &'a Sent>) {
+        let uploads = sent.into_iter().map(|sent| sent.upload.clone());
+        self.has.lock().unwrap().extend(uploads);
+    }
+}
+fn attempt(permit: &Permit) -> (UploadInFlight, InFlight) {
+    let request = http::Request::put("https://example.test/a");
+    let request = request.body(aws_smithy_types::body::SdkBody::from("body"));
+    let in_flight = in_flight(&mut request.unwrap().try_into().unwrap(), None).unwrap();
+    let InFlight::Upload(upload) = &in_flight else {
+        panic!("it is an upload");
+    };
+    let sends = permit.run(async { sends_upload(upload) });
+    sends.now_or_never().unwrap();
+    (upload.clone(), in_flight)
 }
 
-/// So many uploads that wait make room for as many others, up to the limit again and to what
-/// the files that can be open allow.
+/// Uploads that wait make room for as many others, up to the limit again and to what the files
+/// that can be open allow.
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn uploads_that_wait_make_room() {
-    for (waiting, most, more) in [(0, 9, 0), (3, 9, 3), (9, 9, LIMIT), (3, 2, 2)] {
-        let budget = Arc::new(Budget::new(None, None));
-        budget.configure(LIMIT, 256, false);
-        let uploads = Arc::new(AtomicUsize::new(0));
-        let count = uploads.clone();
-        budget.leave_out(move || count.load(Relaxed), most);
-        let mut sending = fill(&budget);
-        assert_eq!((sending.len(), budget.waiting()), (LIMIT, 0));
-        uploads.store(waiting, Relaxed);
+    for (waiting, most, more) in [(20, 99, 20), (20, 9, 9), (15, 99, 0)] {
         let case = format!("{waiting} of at most {most}");
+        let service = Service::new(most);
+        let sent = service.fill();
+        assert_eq!(sent.len(), LIMIT);
+        service.gets(&sent[..waiting]);
+        tokio::time::sleep(80 * MS).await;
+        assert_eq!(service.budget.waiting(), 0, "{case}");
         // Whoever waits for a slot gets one.
-        let next = tokio::time::timeout(4 * LOOK, budget.acquire()).await;
+        let next = tokio::time::timeout(8 * MS, service.budget.acquire()).await;
         assert_eq!(next.is_ok(), more > 0, "{case}");
-        sending.extend(next.ok());
-        sending.extend(fill(&budget));
-        assert_eq!(
-            (sending.len(), budget.waiting()),
-            (LIMIT + more, more),
-            "{case}"
-        );
-        assert_eq!(budget.room(), LIMIT + more, "{case}");
-        // They have their answers, and the limit holds again.
-        uploads.store(0, Relaxed);
-        tokio::time::sleep(2 * LOOK).await;
-        sending.truncate(LIMIT);
-        assert!(budget.acquire().now_or_never().is_none(), "{case}");
-        sending.pop();
-        assert!(budget.acquire().now_or_never().is_some(), "{case}");
+        assert_eq!(service.budget.waiting(), more, "{case}");
+        assert_eq!(service.budget.room(), LIMIT + more, "{case}");
+        let others = service.fill().len() + usize::from(next.is_ok());
+        assert_eq!(others, more, "{case}");
+    }
+    // No more than the limit again.
+    let service = Service::new(99);
+    let mut sent = service.fill();
+    for more in [LIMIT, 0] {
+        service.gets(&sent);
+        tokio::time::sleep(90 * MS).await;
+        let others = service.fill();
+        assert_eq!(others.len(), more);
+        sent.extend(others);
     }
 }
 
-/// A batch that was not told to leaves none out, whatever the one before it did. Nor does any
-/// while the service refuses requests.
+/// The room for another is gone at once when an upload has its answer, as that frees its slot.
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
-async fn they_count_in_other_batches_and_while_requests_are_refused() {
-    let budget = Arc::new(Budget::new(None, None));
-    budget.configure(LIMIT, 256, false);
-    budget.leave_out(|| 2, 9);
-    tokio::time::sleep(2 * LOOK).await;
-    assert_eq!(budget.waiting(), 2);
-    let sent = budget.acquire().await;
-    let refused = sent.run(async {
-        super::super::attempted(Some(503), Duration::ZERO);
-    });
-    refused.await;
-    assert_eq!(budget.waiting(), 0);
-    budget.configure(LIMIT, 256, false);
-    tokio::time::sleep(2 * LOOK).await;
-    assert_eq!(budget.waiting(), 0);
+async fn an_answer_does_not_make_room_twice() {
+    let service = Service::new(99);
+    let mut waiting = service.fill();
+    service.gets(&waiting);
+    tokio::time::sleep(90 * MS).await;
+    let sending = service.fill();
+    assert_eq!(sending.len(), LIMIT);
+    // All of these answers come between two looks.
+    waiting.truncate(LIMIT / 2);
+    assert_eq!(service.fill().len(), 0);
+    assert_eq!(service.budget.waiting(), LIMIT / 2);
+    drop(sending);
+    assert_eq!(service.fill().len(), LIMIT);
 }
 
-/// Uploads that wait make room if most have to wait for long. Otherwise, those are stragglers.
+/// Only what most uploads have to wait for makes room. Otherwise, those are stragglers.
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
-async fn uploads_make_room_if_most_have_to_wait_for_long() {
-    const MS: Duration = Duration::from_millis(1);
-    let mut answers = Answers::new(5 * MS);
-    let all = |there: [bool; 5]| (0..5).zip(there).collect::<Vec<_>>();
-    assert_eq!(answers.look(all([true, true, true, false, false])), 0);
-    assert!(answers.waits(0) && !answers.waits(3));
-    tokio::time::advance(79 * MS).await;
-    assert_eq!(answers.look(all([true, true, true, true, false])), 0);
-    tokio::time::advance(MS).await;
-    assert_eq!(answers.look(all([true, true, true, true, false])), 4);
-    // Three have their answers, one of them soon.
-    let left = || vec![(2, true), (4, true)];
-    assert_eq!(answers.look(left()), 2);
-    // Two more have them soon. That is as many as were late or still are.
-    answers.look([left(), vec![(5, true), (6, false)]].concat());
-    assert_eq!(answers.look(left()), 0);
-    tokio::time::advance(80 * MS).await;
-    assert_eq!(answers.look(left()), 2);
-    // Over a longer way, a wait is long only later.
-    let mut far = Answers::new(20 * MS);
-    far.look(left());
-    tokio::time::advance(159 * MS).await;
-    assert_eq!(far.look(left()), 0);
-    tokio::time::advance(MS).await;
-    assert_eq!(far.look(left()), 2);
+async fn stragglers_make_no_room() {
+    let service = Service::new(99);
+    let sent = service.fill();
+    // One has waited for long while the others have just been sent.
+    service.gets(&sent[..1]);
+    tokio::time::sleep(80 * MS).await;
+    service.gets(&sent[1..]);
+    tokio::time::sleep(8 * MS).await;
+    assert_eq!(service.budget.waiting(), 0);
+    drop(sent);
+    // That makes 31 soon and one late. 31 more that are late are not most.
+    let sent = service.fill();
+    service.gets(&sent[..30]);
+    tokio::time::sleep(90 * MS).await;
+    assert_eq!(service.budget.waiting(), 0);
+    service.gets(&sent[30..]);
+    tokio::time::sleep(90 * MS).await;
+    assert_eq!(service.budget.waiting(), LIMIT);
+}
+
+/// What was long ago counts for less: a service can answer sooner later on.
+#[test]
+fn earlier_answers_count_for_less() {
+    let runtime = tokio::runtime::Builder::new_current_thread().build();
+    let task = runtime.unwrap().spawn(async {});
+    let mut waits = Waits {
+        batch: 0,
+        long: LEAST,
+        most: 0,
+        sending: Vec::new(),
+        there: VecDeque::new(),
+        soon: 0,
+        late: 0,
+        makes_room: false,
+        watch: task.abort_handle(),
+    };
+    (0..10_000).for_each(|_| waits.count(true));
+    waits.judge(Instant::now());
+    assert!(waits.makes_room);
+    (0..RECENT).for_each(|_| waits.count(false));
+    waits.judge(Instant::now());
+    assert!(!waits.makes_room);
+}
+
+/// An upload that is sent again has to get there again.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn another_attempt_does_not_wait_yet() {
+    let service = Service::new(99);
+    let sent = service.fill();
+    service.gets(&sent);
+    tokio::time::sleep(90 * MS).await;
+    assert_eq!(service.budget.waiting(), LIMIT);
+    let again = attempt(&sent[0].permit);
+    assert_eq!(service.budget.waiting(), LIMIT - 1);
+    tokio::time::sleep(8 * MS).await;
+    assert_eq!(service.budget.waiting(), LIMIT - 1);
+    service.has.lock().unwrap().push(again.0.clone());
+    tokio::time::sleep(8 * MS).await;
+    assert_eq!(service.budget.waiting(), LIMIT);
+}
+
+/// A batch that was not told to leaves none out, whatever the one before it did. Nor does any
+/// once the service has refused a request.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn all_count_in_other_batches_and_after_a_refusal() {
+    let service = Service::new(99);
+    let waits = async || {
+        let sent = service.fill();
+        service.gets(&sent);
+        tokio::time::sleep(90 * MS).await;
+        (service.budget.waiting(), sent)
+    };
+    let (waiting, sent) = waits().await;
+    assert_eq!(waiting, LIMIT);
+    let refused = async { attempted(Some(503), Duration::ZERO) };
+    sent[0].permit.run(refused).await;
+    assert_eq!(service.budget.waiting(), 0);
+    assert!(!service.budget.leaves_out());
+    drop(sent);
+
+    service.begin(99);
+    let (waiting, sent) = waits().await;
+    assert_eq!(waiting, LIMIT);
+    service.budget.configure(LIMIT, 256, false);
+    tokio::time::sleep(8 * MS).await;
+    assert_eq!(service.budget.waiting(), 0);
+    drop(sent);
+    // The next batch begins with none.
+    service.begin(99);
+    assert_eq!(service.budget.waiting(), 0);
+    assert_eq!(waits().await.0, LIMIT);
 }
