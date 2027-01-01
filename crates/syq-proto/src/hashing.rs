@@ -292,19 +292,28 @@ impl Digest {
         Ok(())
     }
 
-    pub fn verify_reader(&self, reader: &mut impl Read) -> Result<()> {
+    /// Verify through EOF, using any nonempty scratch buffer.
+    pub fn verify_reader(&self, reader: &mut impl Read, buffer: &mut [u8]) -> Result<()> {
         let mut hasher = self.algorithm.hasher();
-        let mut buffer = vec![0; 1024 * 1024];
-        loop {
-            let count = reader
-                .read(&mut buffer)
-                .context("read file for expected hash")?;
-            if count == 0 {
-                break;
-            }
-            hasher.update(&buffer[..count]);
-        }
+        read_for_hash(reader, buffer, |bytes| hasher.update(bytes))
+            .context("read file for expected hash")?;
         self.verify(&hasher.finalize())
+    }
+}
+
+fn read_for_hash(
+    reader: &mut impl Read,
+    buffer: &mut [u8],
+    mut update: impl FnMut(&[u8]),
+) -> Result<()> {
+    // An empty buffer would report EOF on a nonempty file.
+    anyhow::ensure!(!buffer.is_empty(), "empty hash buffer");
+    loop {
+        let n = reader.read(buffer)?;
+        if n == 0 {
+            return Ok(());
+        }
+        update(&buffer[..n]);
     }
 }
 
@@ -338,9 +347,10 @@ impl ExpectedHashes {
         })
     }
 
-    pub fn verify_reader(&self, reader: &mut impl Read) -> Result<()> {
+    /// Verify all digests in one pass through EOF with a nonempty buffer.
+    pub fn verify_reader(&self, reader: &mut impl Read, buffer: &mut [u8]) -> Result<()> {
         let digests = match self {
-            Self::Single(digest) => return digest.verify_reader(reader),
+            Self::Single(digest) => return digest.verify_reader(reader, buffer),
             Self::Multiple(digests) => digests,
         };
         // Four supported algorithms bound both receiver CPU and allocations.
@@ -358,18 +368,12 @@ impl ExpectedHashes {
             );
         }
         let mut hashers: Vec<_> = digests.iter().map(|d| d.algorithm.hasher()).collect();
-        let mut buffer = vec![0; 1024 * 1024];
-        loop {
-            let count = reader
-                .read(&mut buffer)
-                .context("read file for expected hashes")?;
-            if count == 0 {
-                break;
-            }
+        read_for_hash(reader, buffer, |bytes| {
             for hasher in &mut hashers {
-                hasher.update(&buffer[..count]);
+                hasher.update(bytes);
             }
-        }
+        })
+        .context("read file for expected hashes")?;
         for (digest, hasher) in digests.iter().zip(hashers) {
             digest.verify(&hasher.finalize())?;
         }
@@ -434,7 +438,7 @@ mod tests {
             bytes: &bytes,
             read: 0,
         };
-        required.verify_reader(&mut reader).unwrap();
+        required.verify_reader(&mut reader, &mut [0; 4096]).unwrap();
         assert_eq!(reader.read, bytes.len());
         assert!(matches!(
             ExpectedHashes::collect([&digests[0], &digests[0]].into_iter()).unwrap(),
@@ -445,8 +449,49 @@ mod tests {
         let mut wrong = digests.clone();
         wrong[3] = Digest::hash_bytes(HashAlgorithm::Xxh3, b"different");
         assert!(ExpectedHashes::Multiple(wrong)
-            .verify_reader(&mut bytes.as_slice())
+            .verify_reader(&mut bytes.as_slice(), &mut [0; 4096])
             .is_err());
+    }
+
+    #[test]
+    fn verification_reads_to_eof_and_ignores_the_rest_of_the_buffer() {
+        let contents = b"some bytes";
+        let first = Digest::hash_bytes(HashAlgorithm::Sha256, contents);
+        let second = Digest::hash_bytes(HashAlgorithm::Blake3, contents);
+        let mut buffer = [0x5a; 7];
+        for expected in [
+            ExpectedHashes::Single(first.clone()),
+            ExpectedHashes::Multiple(vec![first, second]),
+        ] {
+            let mut reader = (&contents[..1]).chain(&contents[1..]);
+            expected.verify_reader(&mut reader, &mut buffer).unwrap();
+            let mut longer = contents.as_slice().chain(b"!".as_slice());
+            assert!(expected.verify_reader(&mut longer, &mut buffer).is_err());
+            assert!(expected
+                .verify_reader(&mut &contents[..9], &mut buffer)
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn verification_cannot_mistake_an_empty_buffer_or_an_error_for_eof() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("last read failed"))
+            }
+        }
+        let empty = Digest::hash_bytes(HashAlgorithm::Blake3, b"");
+        let second = Digest::hash_bytes(HashAlgorithm::Sha256, b"");
+        for expected in [
+            ExpectedHashes::Single(empty.clone()),
+            ExpectedHashes::Multiple(vec![empty, second]),
+        ] {
+            expected.verify_reader(&mut &b""[..], &mut [1]).unwrap();
+            assert!(expected.verify_reader(&mut &b"x"[..], &mut []).is_err());
+            let failure = expected.verify_reader(&mut Broken, &mut [1]).unwrap_err();
+            assert_eq!(failure.root_cause().to_string(), "last read failed");
+        }
     }
 
     #[test]

@@ -9,7 +9,10 @@ use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::os::{fd::AsRawFd, unix::net::UnixStream};
+use std::os::{
+    fd::{AsFd, AsRawFd},
+    unix::net::UnixStream,
+};
 use std::process::Child;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -251,9 +254,10 @@ impl Pipe {
     }
 
     pub(super) fn login(
-        input: impl Read + AsRawFd + Send + 'static,
+        input: impl Read + AsRawFd + AsFd + Send + 'static,
         output: impl Write + Send + 'static,
     ) -> Self {
+        crate::sys::enlarge_ssh_pipe(&input);
         let deadline = Deadline::default();
         let reader = LoginReader(input, deadline.clone());
         let mut pipe = Self::plain(reader, output);

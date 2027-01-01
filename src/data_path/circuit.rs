@@ -547,6 +547,7 @@ fn setup(engine: bool) -> Result<Option<(State, Role)>> {
                 "data path ready",
             )?;
             if let Some((rate, nice)) = stdio {
+                crate::sys::enlarge_ssh_pipe(&input);
                 state
                     .connected
                     .insert(0, Pipe::plain(input, output).paced(rate, false, nice)?);
