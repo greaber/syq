@@ -837,11 +837,11 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
         progress.set_results(writer);
     }
     let ticker = progress.spawn_ticker();
+    let mut copied_on = None;
     let result = (|| {
         args.read_copy_inputs()?;
         crate::data_path::prepare(&mut args)?;
-        let runtime = runtime()?;
-        runtime.block_on(async {
+        copied_on.insert(runtime()?).block_on(async {
             // A copy another machine started here takes its storage signatures
             // from that machine.
             authorization::started::attach(&mut args)?;
@@ -858,11 +858,10 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
                     .await?;
             }
             anyhow::Ok(())
-        })?;
-        // The copy has let go of its connections by now.
-        runtime.block_on(client::let_close());
-        anyhow::Ok(())
+        })
     })();
+    // The copy has let go of its connections, which still have to close.
+    let copied_on = copied_on.filter(|_| result.is_ok());
     diagnostics::finish();
     let unreachable = args
         .storage
@@ -938,6 +937,10 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
             .as_ref()
             .unwrap()
             .summarize(&args, &progress, code);
+    }
+    // Everything has been said, so a signal may end this.
+    if let Some(runtime) = copied_on {
+        runtime.block_on(client::let_close());
     }
     Ok(code)
 }

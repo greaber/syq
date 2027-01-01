@@ -176,11 +176,12 @@ with 32 uploads, and go on with that many as soon as the first ones show that th
 path is fast, which takes more than 1 Gbit/s. This needs Linux.
 Each connection needs a local port, and a closed one can hold its port for a
 minute. After a copy with more than 300 connections over HTTPS, syq lets the
-service close them first, which takes about one round trip and usually frees
-the ports at once. It waits for no more than half a second. On Linux 6.3 or later, connections to S3 services leave about a quarter
-of the ports to other programs. If several such uploads in a row use up the
-ports that syq can take, it says so and waits for one. If an upload is slow, try
-a lower limit, such as `--resource-limits s3-requests=512`.
+service close them before it exits. That takes about one round trip, and half a
+second at most, and usually frees the ports at once. On Linux 6.3 or later,
+connections to S3 services leave about a quarter of the ports to other
+programs. If several such uploads in a row use up the ports that syq can take,
+it says so and waits for one. If an upload is slow, try a lower limit, such as
+`--resource-limits s3-requests=512`.
 
 With two services, `--performance-tuning s3-requests=N` sets a count for
 each service. Use `--resource-limits s3-requests=N` for a single ceiling
