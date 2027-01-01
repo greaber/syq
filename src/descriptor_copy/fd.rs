@@ -11,18 +11,6 @@ use std::{
     },
 };
 
-// A small kernel pipe forces frequent producer/consumer wakeups and tiny
-// network requests even when both ends are fast. This bounded, best-effort
-// hint changes capacity only, never shared file status flags. Keep a larger
-// caller-selected capacity and keep copying if the per-user quota refuses it.
-#[cfg(target_os = "linux")]
-fn enlarge_pipe(file: &File) {
-    let size = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPIPE_SZ) };
-    if size > 0 && size < 1 << 20 {
-        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETPIPE_SZ, 1 << 20) };
-    }
-}
-
 // macOS poll can miss FIFO readability while a large blocking write is
 // pending, leaving both ends asleep despite buffered data. select wakes for
 // that data. Keep bounded waits so owned streams can still be cancelled.
@@ -239,9 +227,10 @@ impl Descriptor {
         {
             return Err(std::io::Error::last_os_error()).context("make owned stream cancellable");
         }
-        #[cfg(target_os = "linux")]
+        // A small kernel pipe forces frequent producer/consumer wakeups and tiny
+        // network requests even when both ends are fast.
         if kind.is_fifo() {
-            enlarge_pipe(&file);
+            crate::sys::enlarge_pipe(&file, 1 << 20);
         }
         let result = Self {
             prefix: bytes::Bytes::new(),

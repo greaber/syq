@@ -1165,6 +1165,14 @@ impl Root {
         self.open_regular(path, libc::O_RDONLY, false)
     }
 
+    /// The same, with the metadata read through the file once it is open.
+    pub fn open_regular_read_known(
+        &self,
+        path: &RelativePath,
+    ) -> Result<(File, std::fs::Metadata)> {
+        self.open_regular_known(path, libc::O_RDONLY)
+    }
+
     /// Open an existing regular file for mutation. Truncation occurs only after
     /// the opened descriptor has been verified as a regular file.
     #[cfg(any(test, feature = "test-hooks"))]

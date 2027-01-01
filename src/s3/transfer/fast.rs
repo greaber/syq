@@ -39,6 +39,13 @@ const SHORT_ROUND: Duration = Duration::from_millis(8);
 /// that is far away, and each request then takes longer than the rule expects.
 const SHORT_ANSWER: Duration = Duration::from_millis(100);
 const SMALL_DOWNLOAD: u64 = 200 << 10;
+/// From here on, an answer shows that the service takes its time. A server of one's own in the
+/// same network answers sooner.
+const SLOW_ANSWER: Duration = Duration::from_millis(8);
+/// Uploads at once if the path turns out to be faster than [`PATH`], and up to which average
+/// size. Fewer of the larger ones keep it busy, too.
+const FASTER_REQUESTS: usize = 256;
+const FASTER_AVERAGE: u64 = 2 << 20;
 /// How many files of a plan to look at for whether most are there already.
 const FIRST_FILES: u64 = 1000;
 
@@ -564,12 +571,13 @@ impl Engine {
         // For small objects allow payloads within 256 MiB and four
         // descriptors per object. Only small uploads require that much
         // room to proceed at all.
+        let room = tuning::DownloadRoom::current;
         let small_capacity = |largest| {
             let capacity = tuning::small_object_capacity_reserving(largest, reserve);
             if small_upload {
                 capacity
             } else {
-                Ok(capacity.unwrap_or(256))
+                Ok(capacity.unwrap_or_else(|_| room().streamed(&self.args)))
             }
         };
         let neighbors = if copying {
@@ -581,8 +589,11 @@ impl Engine {
         };
         let capacity = if let Some(room) = neighbors {
             room
-        } else if !single_request || route.is_server_copy() {
-            256
+        } else if route.is_server_copy() {
+            // These requests need no files, only a connection.
+            tuning::usual_ceiling(tuning::connection_room(0, 1), &self.args)
+        } else if !single_request {
+            room().streamed(&self.args)
         } else if *route == Route::Upload {
             // Keep the measured Tigris ceiling for files of 1 to 16 MiB. The
             // upload buffer budget bounds memory separately.
@@ -593,11 +604,11 @@ impl Engine {
             };
             small_capacity(largest.min(buffer_size))?
         } else if *route == Route::Download && copying && !self.args.dry_run {
-            tuning::DownloadRoom::current().capacity(largest, &self.args)
+            room().capacity(largest, &self.args)
         } else if largest < 1024 * 1024 {
             small_capacity(largest)?
         } else {
-            256
+            room().streamed(&self.args)
         };
         if let Some(requested) = fixed_workers.filter(|&n| small_upload && n > capacity) {
             // If the whole batch fits (one byte for an empty file), only
@@ -627,7 +638,7 @@ impl Engine {
         let objects = fixed_workers.unwrap_or(if single_request || neighbors.is_some() {
             capacity
         } else {
-            self.objects_in_parts(&mix, more_objects)
+            self.objects_in_parts(&mix, more_objects, capacity)
         });
         let objects = objects.min(object_limit).min(buffered);
         let capacity = if held == 0 {
@@ -741,16 +752,24 @@ impl Engine {
         } else {
             self.tuning.configure(initial, capacity, gradual);
             self.configure_source(initial, capacity, gradual);
-            if *route == Route::Download && suits.is_some() && initial < usual {
-                self.tuning.widen_if_faster(usual);
-            }
-            // If less than another round of files waits, each gets a slot soon anyway. Small
-            // files hardly wait for the path.
-            let waits = count >= 2 * initial as u64 && !tiny && *route == Route::Upload;
-            let more = suits.filter(|&suits| suits.min(objects) > initial && waits);
-            // A storage helper does not tell what its connections send.
-            if let Some(more) = more.filter(|_| self.options.gateway.is_none()) {
-                self.tuning.widen_if_fast(more);
+            // If less than another round of files waits, each gets a slot soon anyway.
+            let waits = count >= 2 * initial as u64;
+            // A storage helper does not tell what its connections move.
+            match (route, suits) {
+                _ if self.options.gateway.is_some() => {}
+                (Route::Download, Some(_)) if initial < usual => {
+                    self.tuning.widen_if_fast(None, usual);
+                }
+                (Route::Upload, Some(suits)) if waits => {
+                    // Smaller files hardly wait for the path, so their number goes on doubling.
+                    let fast = (suits.min(objects) > initial && !tiny).then_some(suits);
+                    let faster = (average <= FASTER_AVERAGE).then_some(FASTER_REQUESTS);
+                    let most = suits.max(faster.unwrap_or(0));
+                    if most.min(objects) > initial {
+                        self.tuning.widen_if_fast(fast, most);
+                    }
+                }
+                _ => {}
             }
         }
         self.tuning.ahead().wait_for_pool(wait_for_pool);
@@ -838,9 +857,10 @@ impl Engine {
             }
     }
 
-    /// How many objects to have in progress where some take several parts.
-    fn objects_in_parts(&self, mix: &Mix, more_objects: bool) -> usize {
-        if mix.tiny() {
+    /// How many objects to have in progress where some take several parts, beside up
+    /// to `capacity` requests.
+    fn objects_in_parts(&self, mix: &Mix, more_objects: bool, capacity: usize) -> usize {
+        let objects = if mix.tiny() {
             // Mostly small objects, with a few in parts.
             256
         } else if more_objects {
@@ -848,6 +868,15 @@ impl Engine {
             MULTIPART_OBJECTS.max(objects as usize)
         } else {
             MULTIPART_OBJECTS
+        };
+        // An upload in parts holds its file, the record of its parts, the lock of that
+        // and their directory open.
+        let uploads = (capacity / 4).max(1);
+        match self.options.route {
+            _ if capacity >= PARTS_IN_PROGRESS => objects,
+            Route::Upload if mix.divided.0 > uploads => objects.min(uploads),
+            Route::Download => objects.min(capacity),
+            _ => objects,
         }
     }
 
@@ -870,16 +899,12 @@ impl Engine {
         let single = self.single_requests(mix.largest);
         let neighbors = self.small_neighbors(mix, || room.small);
         self.tuning.ahead().wait_for_pool(neighbors.is_some());
-        let capacity = match neighbors {
-            Some(room) => room,
-            None if single => room.capacity(mix.largest, &self.args),
-            _ => 256,
-        };
+        let capacity = neighbors.unwrap_or_else(|| room.capacity(mix.largest, &self.args));
         let objects = if single || neighbors.is_some() {
             capacity
         } else {
             let roomy = room.small.is_some_and(|room| room >= PARTS_IN_PROGRESS);
-            self.objects_in_parts(mix, self.more_objects(mix) && roomy)
+            self.objects_in_parts(mix, self.more_objects(mix) && roomy, capacity)
         };
         let options = self.args.transfer.tuning_options;
         let fixed = options.and_then(|options| options.s3_object_workers);
@@ -957,7 +982,8 @@ impl Engine {
             return None;
         }
         let answer = self.tuning.first_answer()?;
-        (answer >= tuning::HIGH_LATENCY).then(|| in_flight(average, waits, answer))
+        let slow = self.tuning.control_latency() >= Some(SLOW_ANSWER);
+        slow.then(|| in_flight(average, waits, answer))
     }
 
     pub(super) fn short_of_memory(&self) -> bool {

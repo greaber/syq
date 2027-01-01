@@ -310,7 +310,10 @@ async fn few_objects_in_parts_are_in_progress_where_resources_are_scarce() {
     for descriptors in [1024, 64] {
         limits.rlim_cur = descriptors;
         crate::fsops::set_nofile_limits(&limits).unwrap();
-        assert_eq!(objects(&download), MULTIPART_OBJECTS, "{descriptors}");
+        // Each holds a file open.
+        let room = tuning::DownloadRoom::current().streamed(&download.args);
+        let expected = MULTIPART_OBJECTS.min(room);
+        assert_eq!(objects(&download), expected, "{descriptors}");
     }
 }
 
@@ -638,14 +641,16 @@ fn streamed_downloads_leave_room_for_files_as_requests_grow() {
         assert_eq!(requests.objects(), Some(limit));
     }
 
-    // Neither a comparison nor a preview opens destination files.
+    // A comparison and a preview can read all the files that are there.
     let sizes = || std::iter::repeat_n(1 << 20, 72);
     let comparison = engine.comparison_workers(sizes()).unwrap();
-    assert_eq!(comparison.objects, 256);
+    assert_eq!(comparison.objects, limit);
     let preview = planning_engine(&["--dry-run"]);
-    assert_eq!(preview.object_workers(sizes()).unwrap().objects, 256);
+    assert_eq!(preview.object_workers(sizes()).unwrap().objects, limit);
 
-    for (setting, objects, slots) in [("s3-requests=48", 256, 48), ("s3-objects=48", 48, 256)] {
+    // So many objects can need more requests than there is room for.
+    let slots = limit.max(48);
+    for (setting, objects, slots) in [("s3-requests=48", 256, 48), ("s3-objects=48", 48, slots)] {
         let fixed = planning_engine(&["--performance-tuning", setting]);
         let workers = fixed.object_workers(sizes()).unwrap();
         assert_eq!(workers.objects, objects);
@@ -658,9 +663,85 @@ fn streamed_downloads_leave_room_for_files_as_requests_grow() {
     }
 }
 
+/// A few objects in parts beside many small ones, and copies inside a service,
+/// keep to the open files as well. Where there are enough, nothing changes.
+#[test]
+fn every_copy_keeps_to_the_open_files() {
+    if !in_own_process("every_copy_keeps_to_the_open_files") {
+        return;
+    }
+    let mut limits = crate::fsops::nofile_limits().unwrap();
+    // The most requests, the objects in progress and the files that can be opened.
+    let plan = |route: &Route, extra: &[&str], (divided, small): (usize, usize), allowed: u64| {
+        let mut engine = planning_engine(extra);
+        engine.options.route = route.clone();
+        let small = || std::iter::repeat_n(1024u64, small);
+        let sizes = || small().chain(std::iter::repeat_n(6 << 30, divided));
+        let objects = engine.object_workers(sizes()).unwrap().objects;
+        let requests = &engine.tuning.requests;
+        let planned = requests.capacity();
+        if *route == Route::Download {
+            // The objects in parts are discovered later.
+            engine.object_workers(small().chain([1024])).unwrap();
+            let mut mix = Mix::default();
+            sizes().for_each(|size| engine.count(&mut mix, size));
+            engine.go_on_with(&mix, tuning::DownloadRoom::current(), false);
+            assert_eq!(requests.capacity(), planned, "{allowed}");
+            assert_eq!(requests.objects(), Some(objects), "{allowed}");
+        }
+        let open = crate::fsops::current_open_descriptor_count(allowed).unwrap();
+        (planned, objects, allowed as usize - open)
+    };
+    let source_bucket = || "source".into();
+    let inside = Route::ServerCopy {
+        source_bucket: source_bucket(),
+    };
+    let between = Route::Relay {
+        source_bucket: source_bucket(),
+    };
+    for allowed in [64, 112, 208, 512, 1024] {
+        if allowed > limits.rlim_max {
+            break;
+        }
+        limits.rlim_cur = allowed;
+        crate::fsops::set_nofile_limits(&limits).unwrap();
+        for route in [&Route::Upload, &Route::Download, &between] {
+            let (requests, _, free) = plan(route, &[], (1, 10_000), allowed);
+            assert_eq!(requests, (free / 3).min(256), "{route:?} {allowed}");
+            // Objects in parts can need more files than one for each request.
+            let (_, objects, _) = plan(route, &[], (100, 0), allowed);
+            let most = match route {
+                Route::Upload if allowed < 1024 => requests / 4,
+                Route::Download => requests,
+                _ => MULTIPART_OBJECTS,
+            };
+            assert_eq!(objects, most.min(MULTIPART_OBJECTS), "{route:?} {allowed}");
+        }
+        // These need no files.
+        let (requests, _, free) = plan(&inside, &[], (1, 1000), allowed);
+        assert_eq!(requests, (free / 2).min(256), "{allowed}");
+        // Requests that the user chose keep their number. Objects only get more requests
+        // than there is room for if they are more themselves.
+        for route in [&Route::Download, &between, &inside] {
+            let fixed = |option| {
+                let fixed = ["--performance-tuning", option];
+                plan(route, &fixed, (1, 1000), allowed).0
+            };
+            let (room, _, _) = plan(route, &[], (1, 1000), allowed);
+            assert_eq!(fixed("s3-requests=100"), 100, "{route:?}");
+            assert_eq!(
+                fixed("s3-objects=100"),
+                room.max(100),
+                "{route:?} {allowed}"
+            );
+            assert_eq!(fixed("s3-objects=1"), room, "{route:?} {allowed}");
+        }
+    }
+}
+
 /// Where the open-file limit leaves no room beyond the descriptors kept for
-/// sockets and opens, only small uploads fail. Small downloads keep the usual
-/// ceiling.
+/// sockets and opens, only small uploads fail. Small downloads get as much as
+/// larger ones.
 #[test]
 fn a_low_open_file_limit_fails_only_small_uploads() {
     if !in_own_process("a_low_open_file_limit_fails_only_small_uploads") {
@@ -676,10 +757,12 @@ fn a_low_open_file_limit_fails_only_small_uploads() {
     let small = || std::iter::repeat_n(1024u64, 100);
     // Downloads of small objects, few or many, a count the user fixed,
     for count in [2, 100] {
-        let workers = planning_engine(&[])
+        let engine = planning_engine(&[]);
+        let open = crate::fsops::current_open_descriptor_count(limits.rlim_cur).unwrap();
+        let workers = engine
             .object_workers(std::iter::repeat_n(1024u64, count))
             .unwrap();
-        assert_eq!(workers.objects, 256);
+        assert_eq!(workers.objects, (limits.rlim_cur as usize - open) / 3);
     }
     let fixed = planning_engine(&["--performance-tuning", "s3-objects=1"]);
     assert_eq!(fixed.object_workers(small()).unwrap().objects, 1);
@@ -979,7 +1062,7 @@ async fn uploads_start_by_how_long_each_takes() {
         // Files that are mostly sent in the first round trips.
         (example, 25, 255, "", (1028, false, None)),
         (example, 25, 256, "", (288, true, None)),
-        (example, 25, 512, "", (169, true, None)),
+        (example, 25, 512, "", (169, true, Some(256))),
         (example, 100, 512, "", (512, true, None)),
         // As many would be too much for some paths.
         (example, 100, 2 << 10, "", (usual, false, Some(169))),
@@ -1024,16 +1107,26 @@ async fn uploads_start_by_how_long_each_takes() {
         assert_eq!(engine.tuning.requests.widens_to(), widens, "{count}");
     }
     // A service that is closer than it seemed at first gets a few small files at once, as
-    // before, and the number only doubles.
+    // before. The number doubles, or goes up at once where the path proves fast.
     let (near, _temp) = route_engine("upload", &[]);
     near.tuning
         .observe_answers(Duration::from_millis(30), Duration::from_millis(12));
-    for (kib, start) in [(300, (64, false, None)), (2048, (32, false, Some(85)))] {
+    for (kib, start) in [(300, (64, false, Some(294))), (2048, (32, false, Some(85)))] {
         near.batch_workers(std::iter::repeat_n(kib << 10, 1000), new)
             .unwrap();
         let requests = &near.tuning.requests;
         let found = (requests.limit(), requests.gradual(), requests.widens_to());
         assert_eq!(found, start, "{kib} KiB");
+    }
+    // Right beside a service that takes its time, too, but not if it answers at once.
+    for (first, later, widens) in [(12, 12, Some(78)), (15, 3, None)] {
+        let (engine, _temp) = route_engine("upload", &[]);
+        let [first, later] = [first, later].map(Duration::from_millis);
+        engine.tuning.observe_answers(first, later);
+        engine.tuning.ahead().set_round(Duration::from_millis(1));
+        let files = std::iter::repeat_n(1 << 20, 1000);
+        engine.batch_workers(files, new).unwrap();
+        assert_eq!(engine.tuning.requests.widens_to(), widens, "{later:?}");
     }
     // If most of the files are there already, hardly any are sent.
     for (there, start) in [(500, 169), (501, 512)] {

@@ -55,6 +55,7 @@ use futures_util::{
 use serde::{Deserialize, Serialize};
 use std::sync::{OnceLock, RwLock};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs::File,
     os::unix::fs::{FileExt, MetadataExt},
@@ -292,6 +293,8 @@ fn directory_key(path: &RelativePath) -> Vec<u8> {
 pub(super) struct Engine {
     args: Arc<Args>,
     options: Options,
+    /// How the service that the copy writes to tells names apart.
+    spelling: super::spelling::Spelling,
     client: Client,
     discovered_region: Option<client::DiscoveredRegion>,
     progress: Arc<Progress>,
@@ -595,11 +598,18 @@ fn file_name<S: serde::Serializer>(path: &str, serializer: S) -> Result<S::Ok, S
 pub(super) struct DestinationListing {
     prefixes: Vec<String>,
     keys: HashMap<String, u64>,
+    /// Those that the service encodes in another way, as it does it.
+    respelled: HashSet<String>,
     /// Whether pruning goes by it. What was listed only to save requests is
     /// listed again for that, after the copy.
     prunes: bool,
 }
 impl DestinationListing {
+    /// Whether it has an object at `key` under another name.
+    fn hides(&self, key: &str, spelling: super::spelling::Spelling) -> bool {
+        let name = spelling.of(key);
+        self.respelled.contains(&*name) || *name != *key && self.keys.contains_key(&*name)
+    }
     fn covers(&self, key: &str) -> bool {
         self.prefixes.iter().any(|prefix| key.starts_with(prefix))
     }
@@ -798,6 +808,7 @@ impl Engine {
             bandwidth: (args.transfer.bwlimit_bytes != 0)
                 .then(|| crate::bwlimit::BandwidthLimit::new(args.transfer.bwlimit_bytes)),
             args,
+            spelling: options.spelling(),
             options,
             client,
             discovered_region,
@@ -971,6 +982,10 @@ impl Engine {
                 excluded,
                 single_object,
             } = tokio::task::spawn_blocking(move || local::upload_plan(&args)).await??;
+            let spelling = self.spelling;
+            let files = plan.iter().filter(|s| s.kind() != ObjectKind::Dir);
+            spelling.tell_apart(files.map(|source| source.key.as_str()))?;
+            prune.spell(spelling);
             self.progress.paths_ignored.fetch_add(ignored, Relaxed);
             self.progress.files_excluded.fetch_add(excluded, Relaxed);
             super::diagnostics::elapsed(scanning, "source_plan", plan.len() as u64);
@@ -2100,14 +2115,31 @@ impl Engine {
         position: usize,
         key: &str,
     ) -> impl std::future::Future<Output = Listed> + Send + 'static {
-        discovery::listed(
+        let listed = discovery::listed(
             &self.args,
             self.upload_keys.get(),
             self.empty_destination.get().map(String::as_str),
             self.discovery.get(),
             position,
             key,
-        )
+        );
+        let hides = self.hides(key);
+        async move { listed.await.unless_hidden(hides) }
+    }
+    /// Whether an object can be at `key` that listings show under another name, and
+    /// the copy's policy is about what is there. Then it has to ask. Without a complete
+    /// listing, that is so for each name that can have another.
+    fn hides(&self, key: &str) -> bool {
+        let trusts = || {
+            discovery::trusts_absence(&self.args) && discovery::trusts_absence_of(&self.args, key)
+        };
+        if !self.spelling.hides(key.as_bytes()) || trusts() {
+            return false;
+        }
+        match self.upload_keys.get().filter(|listing| listing.prunes) {
+            Some(listing) => listing.hides(key, self.spelling),
+            None => self.empty_destination.get().is_none(),
+        }
     }
     /// What `listed` will say about `key`, if the listings have already
     /// decided it.
@@ -2115,14 +2147,15 @@ impl Engine {
         if self.target_is_new() {
             return Some(Listed::Absent);
         }
-        discovery::known(
+        let known = discovery::known(
             &self.args,
             self.upload_keys.get(),
             self.empty_destination.get().map(String::as_str),
             self.discovery.get(),
             position,
             key,
-        )
+        );
+        known.map(|listed| listed.unless_hidden(self.hides(key)))
     }
     /// What is `known` of each file of `plan`, or else what is likely: that it is sent, as if
     /// nothing were there. That says how many to begin with, and not what becomes of it. Short
@@ -4161,7 +4194,18 @@ impl Engine {
                 });
             }
         }
-        let overlap = server_copy::check_overlap(&copy_sources, &copy_targets);
+        let mut overlap = server_copy::check_overlap(&copy_sources, &copy_targets);
+        let spelling = self.spelling;
+        let mut respelled = false;
+        for (key, _) in copy_sources.iter_mut().chain(&mut copy_targets) {
+            if let Cow::Owned(name) = spelling.of(key) {
+                *key = name;
+                respelled = true;
+            }
+        }
+        if respelled && overlap.is_ok() {
+            overlap = server_copy::check_overlap(&copy_sources, &copy_targets).context("Cloudflare R2 takes two names for one if they only differ in how Unicode encodes a letter with an accent");
+        }
         if same_bucket {
             overlap?;
         } else if overlap.is_err() {
@@ -5250,7 +5294,12 @@ impl Engine {
                     expected.verify(hash)?;
                 } else {
                     let f = root.open_regular_read(&partial_path)?;
-                    tokio::task::spawn_blocking(move || expected.verify_reader(&mut &f)).await??;
+                    let size = object.size;
+                    tokio::task::spawn_blocking(move || {
+                        expected
+                            .verify_reader(&mut &f, &mut crate::hashing::verification_buffer(size))
+                    })
+                    .await??;
                 }
             }
             // Fresh ranges validate the ETag, range, and total length.
@@ -5372,7 +5421,13 @@ impl Engine {
         let mut file = root.open_regular_read(path)?;
         let state = FileState::of(&file.metadata()?);
         let digest = expected.clone();
-        tokio::task::spawn_blocking(move || expected.verify_reader(&mut file)).await??;
+        tokio::task::spawn_blocking(move || {
+            expected.verify_reader(
+                &mut file,
+                &mut crate::hashing::verification_buffer(state.len),
+            )
+        })
+        .await??;
         Ok(Some(Hashed {
             state,
             digests: vec![ComparisonDigest::from(digest)],
@@ -5553,7 +5608,11 @@ impl Engine {
         // distinct requirement, never rehash the same digest twice.
         for expected in digests.into_iter().skip(1) {
             let f = file.clone();
-            tokio::task::spawn_blocking(move || expected.verify_reader(&mut &*f)).await??;
+            let size = object.size;
+            tokio::task::spawn_blocking(move || {
+                expected.verify_reader(&mut &*f, &mut crate::hashing::verification_buffer(size))
+            })
+            .await??;
         }
         self.check_cancelled()?;
         let writer = file.clone();
@@ -6747,6 +6806,7 @@ mod tests {
         let source_version = SourceVersion::new(&options, false);
         Engine {
             args,
+            spelling: options.spelling(),
             options,
             tuning,
             client: Client::from_conf(config),

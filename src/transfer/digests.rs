@@ -11,8 +11,8 @@
 //! 3. the source's attributes are read again, as after any copy, while later
 //!    groups go on.
 //!
-//! A file that does not pass the first step goes to the per-file path, which
-//! checks it again and copies it.
+//! A file that does not pass the first step goes to the per-file path for
+//! repair. A local whole-file copy need not check that hash twice.
 
 use super::*;
 use crate::transfer_tuning::COMPARE_WINDOW;
@@ -21,6 +21,10 @@ use crate::transfer_tuning::COMPARE_WINDOW;
 /// its files included. A larger file is checked on its own.
 const GROUP_FILES: usize = 256;
 const GROUP_BYTES: u64 = 4 << 20;
+
+/// A batch on this host saves requests even with four files. Each group
+/// reads one file at a time, so leave nearby slow reads for other workers.
+const LOCAL_FILES: usize = 4;
 
 /// What a group in flight waits for from the destination.
 enum Step {
@@ -40,7 +44,7 @@ impl Worker {
     /// size, one written in place and a hard link keep the per-file path. So
     /// does one that must be new: if the reply to its publication is lost,
     /// only that path recognizes its own file at the name. On the same host
-    /// its round trips cost nothing.
+    /// keep the per-file transfer so the receiver can clone the file.
     pub(super) fn verifies_in_batch(&self, job: &FileJobData) -> bool {
         if self.opts.same_host || self.opts.restricted_receiver {
             return false;
@@ -68,10 +72,20 @@ impl Worker {
                 .metadata_matches(job.rel_bytes(), &job.entry, existing)
     }
 
+    fn digest_file_limit(&self) -> u64 {
+        if self.opts.same_host {
+            GROUP_BYTES / LOCAL_FILES as u64
+        } else {
+            GROUP_BYTES
+        }
+    }
+
+    // On the same host, do this only for whole-file copies. A failed
+    // check can then go straight to replacement without losing block reuse.
     pub(super) fn digest_candidate(&self, idx: usize) -> bool {
         if self.opts.mapping_expected_hashes.is_empty()
             || self.opts.dry_run
-            || self.opts.same_host
+            || (self.opts.same_host && self.opts.reuses_blocks())
             || self.opts.restricted_receiver
             || self.opts.snapshots.enabled()
             || self.opts.tuning.force_ranges()
@@ -80,28 +94,48 @@ impl Worker {
         }
         let jobs = self.sched.jobs.lock().unwrap();
         let job = &jobs[idx];
-        job.attempt == 0
-            && !job.compare_per_file
-            && !(self.opts.hardlinks && job.entry.nlink > 1)
-            && job.entry.size <= GROUP_BYTES
-            && jobs
-                .destination(idx)
-                .is_some_and(|existing| self.digest_decides(job, existing))
+        if job.attempt != 0
+            || job.compare_per_file
+            || jobs.needs_digest_repair(idx)
+            || (self.opts.hardlinks && job.entry.nlink > 1)
+            || job.entry.size > self.digest_file_limit()
+        {
+            return false;
+        }
+        let Some(existing) = jobs.destination(idx) else {
+            return false;
+        };
+        // A network mount can be nested below a local directory.
+        // Leave its reads, and those of unknown devices, independent.
+        if self.opts.same_host
+            && !self.opts.local_devices.get().is_some_and(|devices| {
+                devices.contains(&job.entry.dev) && devices.contains(&existing.identity().0)
+            })
+        {
+            return false;
+        }
+        self.digest_decides(job, existing)
     }
 
     /// Claim files near `idx` whose expected hashes decide too, and keep
     /// those that pass.
     pub(super) fn keep_by_digest(&mut self, idx: usize) -> Result<()> {
         let size = self.job(idx).entry.size;
+        let count = if self.opts.same_host {
+            self.fast_batch_files.min(LOCAL_FILES)
+        } else {
+            self.fast_batch_files
+        };
         let peers = self.sched.take_comparison_peers(
             (idx, size),
             self.gate.active(),
-            self.fast_batch_files,
-            GROUP_BYTES,
+            count,
+            self.digest_file_limit(),
             2 * COMPARE_WINDOW as u64 * GROUP_BYTES,
             // A few large files can hold most of the bytes to hash.
             true,
         );
+        let _checks = self.sched.begin_digest_checks(idx, &peers);
         let (peers, others): (Vec<usize>, Vec<usize>) =
             peers.into_iter().partition(|&i| self.digest_candidate(i));
         self.sched.return_comparison_peers(&others);
@@ -169,22 +203,37 @@ impl Worker {
                 let response = self.dst.recv()?;
                 match step {
                     Step::Validated(group) => {
-                        let passed: Vec<bool> = match response {
-                            Response::DigestsValidated(checked) if checked.len() == group.len() => {
-                                checked.iter().map(std::result::Result::is_ok).collect()
+                        let checked = match response {
+                            Response::DigestsValidated(checks) if checks.len() == group.len() => {
+                                checks
                             }
                             Response::Err(_) | Response::EndpointError(_) => {
-                                vec![false; group.len()]
+                                // The group failed. We do not know which files need repair.
+                                let mut all = self.sched.jobs.lock().unwrap();
+                                for i in group {
+                                    all[files[i]].compare_per_file = true;
+                                }
+                                continue;
                             }
                             other => bail!("unexpected response {other:?}"),
                         };
-                        let mut kept = Vec::new();
-                        for (i, passed) in group.into_iter().zip(passed) {
-                            if passed {
-                                kept.push(i);
-                            } else {
-                                self.sched.jobs.lock().unwrap()[files[i]].compare_per_file = true;
-                            }
+                        let mut kept = group;
+                        if checked.iter().any(|check| check.is_err()) {
+                            let mut all = self.sched.jobs.lock().unwrap();
+                            let mut results = checked.iter();
+                            kept.retain(|&i| {
+                                if results.next().unwrap().is_ok() {
+                                    return true;
+                                }
+                                if self.compares_whole_here() {
+                                    // As after ValidateDigest failed for this file, try
+                                    // the kernel copy. Publication still checks the hash.
+                                    all.failed_digest(files[i]);
+                                } else {
+                                    all[files[i]].compare_per_file = true;
+                                }
+                                false
+                            });
                         }
                         // Nothing more is changed once the copy is aborted.
                         if kept.is_empty() || self.sched.is_aborted() {

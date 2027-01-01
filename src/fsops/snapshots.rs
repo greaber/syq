@@ -504,7 +504,13 @@ impl FsOps {
             };
             crate::inode_metadata::prepare_read(&contents, self.inode_preservation.open_noatime);
             let mut contents = self.stop.reading(contents);
-            if hash.verify_reader(&mut contents).is_err() {
+            if hash
+                .verify_reader(
+                    &mut contents,
+                    crate::hashing::reusable_buffer(&mut self.read_buffer, Some(checked.len)),
+                )
+                .is_err()
+            {
                 return Ok(None);
             }
             checked = root_metadata_from_std(&file.metadata()?)?;

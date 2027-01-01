@@ -438,17 +438,16 @@ impl Tuning {
     pub fn configure(&self, initial: usize, ceiling: usize, gradual: bool) {
         self.requests.configure(initial, ceiling, gradual);
     }
-    /// Go on with `most` requests as soon as the first ones show that the path is fast.
-    pub fn widen_if_fast(&self, most: usize) {
-        let sockets = self.control.ahead.sockets.clone();
-        let sends_fast = widening::moves_fast(widening::ENOUGH, move || sockets.sent());
-        self.requests.widen_if(sends_fast, most, true);
-    }
-    /// The same for a download whose start was for a path of 10 Gbit/s, if the path is faster.
-    pub fn widen_if_faster(&self, most: usize) {
-        let sockets = self.control.ahead.sockets.clone();
-        let receives_fast = widening::moves_fast(widening::PLENTY, move || sockets.received());
-        self.requests.widen_if(receives_fast, most, false);
+    /// Go on with this many requests as soon as the first ones show that the path is `fast`,
+    /// or `faster` than 10 Gbit/s, for which the number of requests is worked out.
+    pub fn widen_if_fast(&self, fast: Option<usize>, faster: usize) {
+        let (sockets, upload) = (self.control.ahead.sockets.clone(), self.upload);
+        let moved = move || match upload {
+            true => sockets.sent(),
+            false => sockets.received(),
+        };
+        let most = widening::Most { fast, faster };
+        self.requests.widen_if(widening::speed(moved), most);
     }
     /// Do that now, as later files are others than the start was for.
     pub fn widen_now(&self) {
@@ -2199,19 +2198,29 @@ impl DownloadRoom {
     }
 
     pub fn capacity(self, largest: u64, args: &crate::cli::Args) -> usize {
-        if largest < 1 << 20 {
-            self.small
-                .map_or(DEFAULT_CEILING, |room| room.min(small_object_room(largest)))
-        } else if args.transfer.tuning_options.is_some_and(|options| {
-            options.s3_requests.is_some() || options.s3_object_workers.is_some()
-        }) {
-            // Either fixed count can deliberately make use of descriptors
-            // we would reserve when both counts are automatic.
-            DEFAULT_CEILING
-        } else {
-            self.streamed
+        match self.small {
+            Some(room) if largest < 1 << 20 => room.min(small_object_room(largest)),
+            _ => self.streamed(args),
         }
     }
+
+    /// The most requests for objects that are larger, or only some of which are
+    /// small.
+    pub fn streamed(self, args: &crate::cli::Args) -> usize {
+        usual_ceiling(self.streamed, args)
+    }
+}
+
+/// The most requests in flight where there is `room` for so many. A fixed number
+/// of them, or of objects, can deliberately make use of descriptors that we would
+/// reserve otherwise.
+pub(super) fn usual_ceiling(room: usize, args: &crate::cli::Args) -> usize {
+    let options = args.transfer.tuning_options;
+    if options.is_some_and(|options| options.s3_requests.is_some()) {
+        return DEFAULT_CEILING;
+    }
+    let objects = options.and_then(|options| options.s3_object_workers);
+    room.max(objects.unwrap_or(0)).min(DEFAULT_CEILING)
 }
 
 pub(super) fn small_object_capacity_reserving(

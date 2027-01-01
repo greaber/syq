@@ -1,5 +1,6 @@
 //! Destination claims and directory scopes for local/S3 pruning.
-use std::{collections::BTreeSet, ffi::OsStr, os::unix::ffi::OsStrExt};
+use super::spelling::{composed, decomposed, path_in, Form, Spelling};
+use std::{borrow::Cow, collections::BTreeSet, ffi::OsStr, os::unix::ffi::OsStrExt};
 
 #[derive(Clone, Default)]
 pub(super) struct Plan {
@@ -7,6 +8,8 @@ pub(super) struct Plan {
     pub claims: BTreeSet<Vec<u8>>,
     protected: BTreeSet<Vec<u8>>,
     files: BTreeSet<Vec<u8>>,
+    /// How the destination tells the paths above apart.
+    spelling: Spelling,
 }
 
 pub(super) fn beneath<'a>(path: &'a [u8], root: &[u8]) -> Option<&'a [u8]> {
@@ -20,15 +23,33 @@ pub(super) fn beneath<'a>(path: &'a [u8], root: &[u8]) -> Option<&'a [u8]> {
 }
 
 impl Plan {
+    /// Go by what the destination takes for one name.
+    pub fn spell(&mut self, spelling: Spelling) {
+        if spelling == self.spelling {
+            return;
+        }
+        self.spelling = spelling;
+        for paths in [&mut self.claims, &mut self.protected, &mut self.files] {
+            let as_it_is = |path: &Vec<u8>| matches!(spelling.of_path(path), Cow::Borrowed(_));
+            if paths.iter().all(as_it_is) {
+                continue;
+            }
+            let spelled = |path: Vec<u8>| match spelling.of_path(&path) {
+                Cow::Owned(path) => path,
+                Cow::Borrowed(_) => path,
+            };
+            *paths = std::mem::take(paths).into_iter().map(spelled).collect();
+        }
+    }
     pub fn scope(&mut self, destination: &[u8]) {
         self.scopes.push(destination.to_vec());
         self.claim(destination);
     }
     pub fn claim(&mut self, path: &[u8]) {
-        self.claims.insert(path.to_vec());
+        self.claims.insert(self.spelling.of_path(path).into());
     }
     pub fn claim_file(&mut self, path: &[u8]) {
-        self.files.insert(path.to_vec());
+        self.files.insert(self.spelling.of_path(path).into());
     }
     fn ancestor(&self, path: &[u8]) -> bool {
         let mut prefix = path.to_vec();
@@ -42,6 +63,7 @@ impl Plan {
         })
     }
     pub fn keeps_object(&self, path: &[u8], directory: bool) -> bool {
+        let path = &*self.spelling.of_path(path);
         self.shields(path)
             || if directory {
                 self.claims.contains(path) || self.ancestor(path)
@@ -54,15 +76,17 @@ impl Plan {
     }
     pub fn protect(&mut self, path: &[u8]) {
         self.claim(path);
-        self.protected.insert(path.to_vec());
+        self.protected.insert(self.spelling.of_path(path).into());
     }
     pub fn keeps(&self, path: &[u8]) -> bool {
+        let path = &*self.spelling.of_path(path);
         self.claims.contains(path)
             || self.files.contains(path)
             || self.ancestor(path)
             || self.shields(path)
     }
     pub fn shields(&self, path: &[u8]) -> bool {
+        let path = &*self.spelling.of_path(path);
         self.protected.contains(path)
             || self.protected.contains(b"".as_slice())
             || path
@@ -76,18 +100,31 @@ impl Plan {
         directory: bool,
         matcher: Option<&ignore::gitignore::Gitignore>,
     ) -> bool {
+        let Some(matcher) = matcher else {
+            return false;
+        };
         // Each destination scope corresponds to a selected source root. Nested
         // roots restart anchoring, just as they do during source selection.
-        let Some(root) = self
-            .scopes
-            .iter()
-            .filter(|root| beneath(path, root).is_some())
+        let spelled = self.spelling.of_path(path);
+        let scopes = self.scopes.iter().map(|root| self.spelling.of_path(root));
+        let Some(root) = scopes
+            .filter(|root| beneath(&spelled, root).is_some())
             .max_by_key(|root| root.len())
         else {
             return false;
         };
-        let relative = beneath(path, root).unwrap();
-        matcher.is_some_and(|m| crate::scan::path_is_ignored(m, relative, directory))
+        // The rest of the path as it is: only the root can have another length.
+        let depth = match root.is_empty() {
+            true => 0,
+            false => 1 + root.iter().filter(|&&c| c == b'/').count(),
+        };
+        let mut parts = path.splitn(depth + 1, |c| *c == b'/');
+        let relative = parts.nth(depth).unwrap_or_default();
+        let ignored = |path: &[u8]| crate::scan::path_is_ignored(matcher, path, directory);
+        // A source can be ignored under another name of the same object.
+        let mut forms = [composed as Form, decomposed].into_iter();
+        ignored(relative)
+            || self.spelling.hides(relative) && forms.any(|form| ignored(&path_in(form, relative)))
     }
 }
 
@@ -170,6 +207,49 @@ mod tests {
         assert!(recovery(b"old/.syq-swap-123-4/data"));
         assert!(recovery(b"old/.syq-s3-123.partial"));
         assert!(!recovery(b"old/normal.partial"));
+    }
+
+    /// Cloudflare can list an object under another name than that of its source.
+    #[test]
+    fn other_spellings_are_kept_and_ignored_as_well() {
+        const NAMES: [&str; 2] = ["caf\u{e9}", "cafe\u{301}"];
+        for (ours, listed) in [(NAMES[0], NAMES[1]), (NAMES[1], NAMES[0])] {
+            let ours = |name: &str| format!("tree/{ours}{name}").into_bytes();
+            let listed = |name: &str| format!("tree/{listed}{name}").into_bytes();
+            let rules = [
+                "/ignored".into(),
+                format!("/{}/old", &NAMES[0]),
+                "/cafe*/*.tmp".into(),
+                // With the sign for Kelvin, which Cloudflare makes an ordinary letter.
+                "/300\u{212a}".into(),
+            ];
+            let matcher = crate::scan::build_ignore(&rules).unwrap();
+            let matcher = matcher.as_ref();
+            for spelling in [Spelling::Exact, Spelling::Composed] {
+                let one = spelling == Spelling::Composed;
+                let mut plan = Plan::default();
+                plan.scope(b"tree");
+                plan.claim_file(&ours("/claimed"));
+                plan.spell(spelling);
+                plan.protect(&ours("/protected"));
+                assert_eq!(plan.keeps_object(&listed("/claimed"), false), one);
+                assert_eq!(plan.keeps_object(&listed("/protected"), false), one);
+                assert_eq!(plan.shields(&listed("/protected/x")), one);
+                assert!(!plan.keeps_object(&listed("/other"), false));
+                for name in ["/old", "/x.tmp"] {
+                    // One of the two is as the rule has it.
+                    let both = [ours(name), listed(name)];
+                    let ignored = both.map(|path| plan.ignores(&path, false, matcher));
+                    assert!(ignored.contains(&true) && ignored.contains(&false) != one);
+                }
+                // The rule is for what is right beneath a root.
+                assert!(!plan.ignores(&listed("/ignored"), false, matcher));
+                plan.scope(&ours(""));
+                assert_eq!(plan.ignores(&listed("/ignored"), false, matcher), one);
+                assert!(plan.ignores(&ours("/ignored"), false, matcher));
+                assert_eq!(plan.ignores(&listed("/300\u{212a}"), false, matcher), one);
+            }
+        }
     }
 
     #[test]
