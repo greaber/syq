@@ -628,6 +628,13 @@ impl DestinationListing {
 /// Each may then hold the first page of a listing, up to 1,000 keys.
 const DIRECTORIES_AHEAD: usize = 256;
 
+fn explicit_directory(selection: SourceSelection) -> bool {
+    matches!(
+        selection,
+        SourceSelection::Contents | SourceSelection::Directory
+    )
+}
+
 /// The most sources that the open files leave room to look up at once. Each
 /// lookup may need its own connection.
 fn lookup_room() -> usize {
@@ -3687,6 +3694,23 @@ impl Engine {
         .await
     }
 
+    /// Only direct downloads can negotiate HTTP/2 during source checks.
+    /// Explicit directories go straight to a listing, and mappings have
+    /// their own selectors and leave the slice empty.
+    fn direct_source_checks(&self, locations: &[Location]) -> usize {
+        if self.options.route != Route::Download
+            || self.options.source_version.is_some()
+            || self.options.gateway.is_some()
+            || self.authorization.is_some()
+        {
+            return 0;
+        }
+        locations
+            .iter()
+            .filter(|l| !explicit_directory(l.selection))
+            .count()
+    }
+
     /// Plan a copy from the objects it names. A download gives its
     /// `destination`, which can show that it has been there before. With a `start`,
     /// objects can be copied before all are planned.
@@ -3811,12 +3835,6 @@ impl Engine {
         let compares_keys = same_bucket || self.may_be_one_bucket();
         let mut copy_sources = Vec::new();
         let mut copy_targets = Vec::new();
-        let directory = |selection| {
-            matches!(
-                selection,
-                SourceSelection::Contents | SourceSelection::Directory
-            )
-        };
         let prefix_for = |key: &str| {
             if key.is_empty() {
                 String::new()
@@ -3839,22 +3857,11 @@ impl Engine {
         let mapped = self.args.mapping.input.is_some();
         let several = locations.len() > 1 && self.options.source_version.is_none();
         let download = self.options.route == Route::Download;
-        // Explicit directories skip the HEAD. Mappings have their own
-        // selectors and leave locations empty.
-        let names = if download {
-            locations.iter().filter(|l| !directory(l.selection)).count()
-        } else {
-            0
-        };
-        let direct_names =
-            if several && self.options.gateway.is_none() && self.authorization.is_none() {
-                names
-            } else {
-                0
-            };
+        let direct_names = self.direct_source_checks(locations);
+        let named = download && locations.iter().any(|l| !explicit_directory(l.selection));
         let most = if mapped {
             lookup_room()
-        } else if download && names == 0 {
+        } else if download && !named {
             // Keep at least two rounds so the tuner can measure a response on
             // a warm connection. Counting only new TLS handshakes can turn a
             // local download into many more, smaller range requests.
@@ -3888,7 +3895,7 @@ impl Engine {
                         matcher.is_some() || !engine.notes_pages(&path)
                     }
                 };
-                if !mapped && directory(selection) {
+                if !mapped && explicit_directory(selection) {
                     let mut early = None;
                     if ahead() {
                         let checked = engine.check_prefix(bucket, key);
@@ -3984,7 +3991,7 @@ impl Engine {
             stream::iter(lookups).then(Box::pin).left_stream()
         } else {
             let requests = self.source_requests().clone();
-            let ordered = if several && names > 0 {
+            let ordered = if several && named {
                 super::admission::source_lookups(lookups, requests, most, |(_, exact, ..)| {
                     exact.is_some()
                 })
@@ -4029,7 +4036,7 @@ impl Engine {
                 |entry: &_| start.plan(self, &listing, (&key, destination_prefix), entry)
             });
             let mut each = each.as_mut().map(|each| each as &mut client::Each<'_>);
-            let listed = if directory(selection) && self.args.mapping.input.is_none() {
+            let listed = if explicit_directory(selection) && self.args.mapping.input.is_none() {
                 if let Some(first) = first.take() {
                     Some(list(&prefix, &path, Some(first), None).await?)
                 } else {
@@ -7062,6 +7069,34 @@ mod tests {
             "--into",
             "d",
         ])
+    }
+
+    #[test]
+    fn only_direct_named_downloads_count_toward_sharing_source_checks() {
+        let mut copy = download_engine();
+        let file = Location::parse("one").unwrap();
+        let mut sources = vec![file; 2560];
+        assert_eq!(copy.direct_source_checks(&[]), 0);
+        assert_eq!(copy.direct_source_checks(&sources[..1]), 1);
+        for selection in [SourceSelection::Directory, SourceSelection::Contents] {
+            sources.push(Location {
+                selection,
+                ..Location::parse("prefix").unwrap()
+            });
+        }
+        assert_eq!(copy.direct_source_checks(&sources), 2560);
+        sources.push(Location {
+            selection: SourceSelection::File,
+            ..Location::parse("another").unwrap()
+        });
+        assert_eq!(copy.direct_source_checks(&sources), 2561);
+        copy.options.source_version = Some("version".into());
+        assert_eq!(copy.direct_source_checks(&sources), 0);
+        copy.options.source_version = None;
+        copy.options.route = Route::ServerCopy {
+            source_bucket: "other".into(),
+        };
+        assert_eq!(copy.direct_source_checks(&sources), 0);
     }
 
     /// A listing shows an object that the `file` could be a copy of.

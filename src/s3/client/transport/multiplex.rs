@@ -37,8 +37,8 @@ use tokio::{sync::Notify, time::Instant};
 // Don't pay for a separate pool when a handful of warm connections suffice.
 const INDEPENDENT: usize = 8;
 // Lookup connections can carry two rounds of reads while new ones establish
-// TCP and TLS. Keep those connections for short lists of names, where too
-// little work would remain for the read window to grow from sharing.
+// TCP and TLS. Below this many names, too little work would remain for the
+// read window to grow from sharing.
 const KEEP_LOOKUP_CONNECTIONS: usize = (SHARED_ROUNDS + 2) * FAR_SMALL_REQUESTS;
 // The pool size for 4,096 requests once the protocol is known.
 const MAX_PROBES: usize = 64;
@@ -400,18 +400,15 @@ impl Pools {
     pub(super) fn choose(self: &Arc<Self>, request: &Request<SdkBody>) -> Option<Turn> {
         let extra_reads = match self.connect.ahead.named_files() {
             Some(files) if request.method() == Method::GET && !callback() && !listing(request) => {
-                if files <= KEEP_LOOKUP_CONNECTIONS {
-                    return None;
-                }
-                Some(files - KEEP_LOOKUP_CONNECTIONS)
+                Some(files.saturating_sub(KEEP_LOOKUP_CONNECTIONS))
             }
             _ => None,
         };
         // A replacement may request even a tiny object by range. Once
         // small reads have grown the request window, opening a connection
         // per replacement could cost hundreds of handshakes.
-        let replacement =
-            extra_reads.is_some() && request.headers().contains_key(http::header::RANGE);
+        let replacement = extra_reads.is_some_and(|left| left > 0)
+            && request.headers().contains_key(http::header::RANGE);
         if !can_share(request, replacement) {
             return None;
         }
@@ -435,11 +432,13 @@ impl Pools {
             state.spread_uploads(|| self.prepared(request.uri()));
         }
         let best = state.best(request.method() == Method::PUT);
-        // A batch of named sources begins with HEADs instead of a listing.
-        // Comparison HEADs and replacements still need an established pool.
-        if (replacement || request.method() == Method::HEAD && !named_lookup())
-            && state.ready.is_empty()
-        {
+        // A filter can leave just a few reads after many source checks.
+        // Like comparison HEADs and replacements, these can use an existing
+        // pool but do not probe for HTTP/2 themselves.
+        let needs_pool = replacement
+            || extra_reads == Some(0)
+            || request.method() == Method::HEAD && !named_lookup();
+        if needs_pool && state.ready.is_empty() {
             return None;
         }
         if list && matches!(best, Choice::Full) && !self.connect.ahead.first_of_copy(request.uri())
