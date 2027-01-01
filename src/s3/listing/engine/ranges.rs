@@ -694,6 +694,15 @@ impl Ranges {
             Ok(own) => own,
             Err(error) => return Err(LateMarkers::of(entries, error)),
         };
+        let ends = !over && self.ranges[at].token.is_none();
+        if ends {
+            // The listing ends here. If a later range has keys, they are new.
+            self.nothing_after(at + 1);
+            let more = self.ranges.len() > at + 1;
+            if more && self.order != Order::Documented {
+                return Err(LateMarkers::of(entries, Unordered.into()));
+            }
+        }
         entries.truncate(own);
         self.proved(at, own + told, !over);
         self.pages += 1;
@@ -704,16 +713,10 @@ impl Ranges {
         let range = &mut self.ranges[at];
         range.pages += 1;
         range.report(entries, found);
-        range.state = match (over, &range.token) {
-            (false, Some(_)) => State::Ready,
-            _ => State::Done,
+        range.state = match over || ends {
+            true => State::Done,
+            false => State::Ready,
         };
-        if !over && self.ranges[at].token.is_none() {
-            // The listing ends here. If a later range has keys, they are new.
-            self.nothing_after(at + 1);
-            let more = self.ranges.len() > at + 1;
-            ensure!(!more || self.order == Order::Documented, Unordered);
-        }
         self.expect_around(at);
         Ok(())
     }

@@ -576,3 +576,21 @@ fn content_md5_reads_the_opened_range_and_checks_the_source() {
         .unwrap_err();
     assert!(error.is::<crate::s3::local::SourceChanged>(), "{error:#}");
 }
+
+/// A part of a stream goes in chunks as well, which share its memory.
+#[tokio::test]
+async fn a_part_in_memory_is_sent_in_chunks() {
+    let data = Bytes::from(patterned(2 * CHUNK + 7));
+    let sent = part(&data);
+    assert_eq!(sent.bytes(), Some(&data[..]));
+    // Each copy that the SDK makes starts again.
+    for mut body in [sent.try_clone().unwrap(), sent] {
+        for (at, length) in [(0, CHUNK), (CHUNK, CHUNK), (2 * CHUNK, 7)] {
+            let rest = (data.len() - at) as u64;
+            assert!(!body.is_end_stream() && body.size_hint().exact() == Some(rest));
+            let chunk = frame(&mut body).await.unwrap().unwrap();
+            assert_eq!(chunk.as_ptr_range(), data[at..at + length].as_ptr_range());
+        }
+        assert!(body.is_end_stream() && frame(&mut body).await.is_none());
+    }
+}

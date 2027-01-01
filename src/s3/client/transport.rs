@@ -37,7 +37,10 @@ use std::{
     future::Future,
     net::SocketAddr,
     pin::Pin,
-    sync::{atomic::Ordering::Relaxed, Arc, OnceLock, Weak},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        Arc, OnceLock, Weak,
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -67,7 +70,7 @@ impl AcceptedEarly {
     pub(super) fn error() -> ConnectorError {
         ConnectorError::other(
             Box::new(Self(crate::s3::retry::Permanent::new(
-                "storage accepted an upload before all of it was sent over HTTP/2",
+                "storage accepted an upload before all of it was sent",
             ))),
             None,
         )
@@ -275,6 +278,43 @@ fn say_empty(request: &mut http::Request<SdkBody>) {
     }
 }
 
+const CHUNK: u64 = crate::s3::file_body::CHUNK as u64;
+
+/// What a connection still has to take of an upload, and whether the answer came too early.
+struct Upload(AtomicU64, AtomicBool);
+struct Uploading {
+    body: SdkBody,
+    upload: Arc<Upload>,
+}
+impl Body for Uploading {
+    type Data = bytes::Bytes;
+    type Error = BoxError;
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, BoxError>>> {
+        if self.upload.1.load(Relaxed) {
+            // The connection would go on with the rest otherwise.
+            return Poll::Ready(Some(Err("the upload has failed".into())));
+        }
+        let frame = std::task::ready!(Pin::new(&mut self.body).poll_frame(cx));
+        if let Some(data) = frame.iter().flatten().find_map(http_body::Frame::data_ref) {
+            let left = &self.upload.0;
+            left.store(
+                left.load(Relaxed).saturating_sub(data.len() as u64),
+                Relaxed,
+            );
+        }
+        Poll::Ready(frame)
+    }
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
 /// Without `patience`, the request fails if there is no port for a connection of its own.
 fn http1(
     pool: &legacy::Client<Connect, SdkBody>,
@@ -286,7 +326,8 @@ fn http1(
     ask(pool, request, connection, reuse, patience.then_some(None))
 }
 /// `connection` tells which one the request gets. With `patience` it waits for a port, and
-/// that tells while it does if somebody wants to know.
+/// that tells while it does if somebody wants to know. An upload only succeeds once the
+/// connection has taken all of it.
 fn ask(
     pool: &legacy::Client<Connect, SdkBody>,
     request: http::Request<SdkBody>,
@@ -299,7 +340,16 @@ fn ask(
         capture.set_connection_retriever(move || metadata(&connection));
     }
     let Waited(held) = request.extensions().get().cloned().unwrap_or_default();
-    let response = pool.request(request);
+    let (parts, body) = request.into_parts();
+    // A body whose rate is limited does not know its length. The connection takes a small
+    // one at once, before there can be an answer.
+    let length = super::path::content_length(&parts.headers).filter(|length| *length > CHUNK);
+    let upload = length.map(|length| Arc::new(Upload(length.into(), false.into())));
+    let body = match upload.clone() {
+        Some(upload) => SdkBody::from_body_1_x(Uploading { body, upload }),
+        None => body,
+    };
+    let response = pool.request(http::Request::from_parts(parts, body));
     HttpConnectorFuture::new(async move {
         let asks = pool::Asks {
             wait: reuse,
@@ -307,6 +357,12 @@ fn ask(
             patience: patience.map(|waits| (held.clone(), waits)),
         };
         let mut response = asks.request(response).await.map_err(classify)?;
+        if let Some(Upload(left, refused)) = upload.as_deref() {
+            if response.status().is_success() && left.load(Relaxed) > 0 {
+                refused.store(true, Relaxed);
+                return Err(AcceptedEarly::error());
+            }
+        }
         if held.load(Relaxed) {
             response.extensions_mut().insert(Held);
         }

@@ -885,6 +885,13 @@ use `--performance-tuning` to set a larger `s3-part-size`, or a number of
 four, up to 64 in all or the number you set if it is larger. To use less
 memory, set `--resource-limits s3-parts-per-object=N`.
 
+Once syq has read all of an upload's input, it sends late parts
+[a second time](#retries), as it does for files. It keeps those parts in
+memory until the object is complete. In a mapping, this starts when syq has
+read all streams. As an upload may only send an eighth more that way, one of up
+to eight full parts usually waits for a late one. With the usual part size, that
+is up to 128 MiB.
+
 On Linux, syq keeps this within half of the memory that is available when it
 starts, including under a container's limit (cgroup v2). With little memory, a
 stream uses fewer requests at once and can be slower. However little there is,

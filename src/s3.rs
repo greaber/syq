@@ -40,6 +40,7 @@ mod seen;
 mod source_version;
 mod spelling;
 mod stall;
+pub(crate) use diagnostics::finish as finish_diagnostics;
 pub(crate) use stall::{stalled_line, stalled_ms};
 pub(crate) mod state;
 pub(crate) mod stream;
@@ -377,6 +378,10 @@ impl Options {
             provider_rate: 0,
             source_rate: 0,
         }
+    }
+    /// Whether requests share a limited rate, here or at a helper.
+    fn paced_link(&self) -> bool {
+        self.provider_rate > 0 || self.gateway.as_ref().is_some_and(|path| path.paced)
     }
 
     /// Settings for a client of the source bucket in a copy between two
@@ -888,7 +893,10 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
             anyhow::Ok(())
         })
     })();
-    diagnostics::finish();
+    // The files of a mapping with streams are in the report of those.
+    if args.output.results_override.is_none() {
+        diagnostics::finish();
+    }
     let unreachable = args
         .storage
         .authorization

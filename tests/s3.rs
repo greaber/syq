@@ -511,7 +511,7 @@ fn serve(
             method,
             first.split_whitespace().nth(1).unwrap(),
             &headers,
-            &gate,
+            (&gate, &probes),
             source,
         );
         return;
