@@ -20,7 +20,7 @@ use tokio::sync::mpsc::UnboundedSender;
 pub(in crate::s3) mod levels;
 mod parts;
 mod ranges;
-pub(in crate::s3) use ranges::Misfit;
+pub(in crate::s3) use ranges::{Misfit, Starts};
 pub(in crate::s3) mod split;
 
 const MAX_CHILDREN: usize = 256;
@@ -171,6 +171,16 @@ impl Order {
             Self::Composed => composed(key) > composed(other),
         }
     }
+    /// Put `keys` in this order, each once.
+    fn sort(self, keys: &mut Vec<String>) {
+        use std::cmp::Ordering;
+        keys.sort_by(|a, b| match (self.follows(a, b), self.follows(b, a)) {
+            (true, _) => Ordering::Greater,
+            (_, true) => Ordering::Less,
+            _ => Ordering::Equal,
+        });
+        keys.dedup_by(|b, a| !self.follows(b, a));
+    }
     /// Whether `objects` are in this order, and after `start`.
     fn sorted(self, start: &str, objects: &Piece) -> bool {
         let mut keys = objects.keys();
@@ -221,6 +231,11 @@ pub(in crate::s3) trait Store {
         None
     }
 
+    /// Where ranges can start at once, if nothing goes on with keys before all are there.
+    fn starts(&self) -> Starts {
+        Starts::default()
+    }
+
     fn page(
         &self,
         prefix: &str,
@@ -229,16 +244,17 @@ pub(in crate::s3) trait Store {
         start_after: Option<&str>,
     ) -> impl Future<Output = Result<Page>>;
 
-    /// [`Self::page`] without a delimiter. This may tell `begun` objects of the page
-    /// before the rest has arrived, in their order.
+    /// [`Self::page`] without a delimiter, of up to `most` keys. This may tell `begun`
+    /// objects of the page before the rest has arrived, in their order.
     fn keys(
         &self,
         prefix: &str,
         token: Option<&str>,
         start_after: Option<&str>,
+        most: usize,
         begun: UnboundedSender<Begun>,
     ) -> impl Future<Output = Result<Keys>> {
-        drop(begun);
+        drop((most, begun));
         async move {
             let page = self.page(prefix, false, token, start_after).await?;
             Ok(page.into())
