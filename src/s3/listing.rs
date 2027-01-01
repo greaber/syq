@@ -328,9 +328,10 @@ impl Store for S3 {
         prefix: &str,
         token: Option<&str>,
         start_after: Option<&str>,
+        most: usize,
         begun: UnboundedSender<Begun>,
     ) -> Result<Keys> {
-        self.pieces(prefix, token, start_after, (begun, false))
+        self.pieces(prefix, token, start_after, most, (begun, false))
             .await
     }
 }
@@ -342,10 +343,11 @@ impl S3 {
         prefix: &str,
         token: Option<&str>,
         start_after: Option<&str>,
+        most: usize,
         (begun, only_more): (UnboundedSender<Begun>, bool),
     ) -> Result<Keys> {
         let reader = Reader::new(Some(begun), only_more);
-        let shown = self.ask(prefix, false, token, start_after, 1000, reader);
+        let shown = self.ask(prefix, false, token, start_after, most as i32, reader);
         let shown = shown.await?;
         Ok(Keys {
             objects: shown.objects.into(),

@@ -259,7 +259,7 @@ async fn arriving(store: &S3) -> (Vec<Begun>, Duration, Result<Keys>) {
         }
         (all, first)
     };
-    let (keys, (told, first)) = tokio::join!(store.keys("p/", None, None, begun), told);
+    let (keys, (told, first)) = tokio::join!(store.keys("p/", None, None, 1000, begun), told);
     (told, first, keys)
 }
 fn names<'a>(told: &'a [Begun], rest: &'a Keys) -> Vec<&'a str> {
@@ -306,7 +306,7 @@ async fn an_only_page_can_come_whole() {
         };
         let store = store([(document, true)], 8192);
         let (begun, mut told) = unbounded_channel();
-        let page = store.pieces("p/", None, None, (begun, true)).await;
+        let page = store.pieces("p/", None, None, 1000, (begun, true)).await;
         let page = page.unwrap();
         assert_eq!((told.try_recv().is_ok(), page.told > 0), (more, more));
         assert_eq!(page.told + page.objects.len(), 1000);
@@ -467,9 +467,10 @@ async fn a_page_with_too_many_objects_is_refused() {
             prefix: &str,
             token: Option<&str>,
             after: Option<&str>,
+            most: usize,
             begun: UnboundedSender<Begun>,
         ) -> Result<Keys> {
-            self.0.keys(prefix, token, after, begun).await
+            self.0.keys(prefix, token, after, most, begun).await
         }
     }
     for (count, piece) in [(1000, 8192), (1001, 8192), (1001, 1 << 20), (5000, 8192)] {
@@ -492,7 +493,7 @@ async fn a_page_is_in_flight_until_it_has_arrived_or_is_dropped() {
     for dropped in [false, true] {
         let store = store([(many(1000), true)], 5000);
         let (begun, mut told) = unbounded_channel();
-        let mut page = Box::pin(store.keys("p/", None, None, begun));
+        let mut page = Box::pin(store.keys("p/", None, None, 1000, begun));
         tokio::select! {
             _ = &mut page => panic!("it told nothing before the end"),
             begun = told.recv() => assert!(begun.is_some()),

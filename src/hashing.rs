@@ -194,24 +194,26 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
-/// Hash `file` from its current position in 1 MiB reads, calling
-/// `check` with the bytes read so far before each read and before hashing
-/// what the read returned. Returns the size hashed.
+/// Hash `file` from its current position in reads of up to 1 MiB. The
+/// length at open only sizes the buffer. Call `check` with the bytes read
+/// so far before each read and before hashing what the read returned.
+/// Return the size hashed.
 ///
 /// On Linux, from 8 MiB on, a file whose reads wait for storage has its
 /// remaining chunks read on a second thread. A cached file stays on this
 /// one: moving its chunks between cores costs more than reading them.
 pub(crate) fn sequential_file_hash(
     file: &std::fs::File,
+    size_hint: u64,
     hasher: &mut Hasher,
     scratch: &mut Option<Vec<u8>>,
     check: &mut impl FnMut(&std::fs::File, u64) -> anyhow::Result<()>,
 ) -> anyhow::Result<u64> {
     use std::io::Read;
     let mut input = file;
-    // A preview can hash thousands of small files on one connection.
-    // Reuse its range buffer instead of clearing a MiB for each file.
-    let buffer = reusable_buffer(scratch, None);
+    // A preview can hash small files on many connections. Reuse each
+    // connection's range buffer without reserving a MiB on all of them.
+    let mut buffer = reusable_buffer(scratch, Some(size_hint));
     let mut size = 0u64;
     #[cfg(target_os = "linux")]
     let mut large = None;
@@ -224,6 +226,11 @@ pub(crate) fn sequential_file_hash(
         size += n as u64;
         check(file, size)?;
         hasher.update(&buffer[..n]);
+        if size > size_hint && buffer.len() < CHUNK {
+            // The file grew or never reported its true size. Keep reading
+            // to EOF with the usual chunk size, including on a second thread.
+            buffer = reusable_buffer(scratch, None);
+        }
         #[cfg(target_os = "linux")]
         if size >= 8 << 20 {
             use crate::read_ahead::Activity;
@@ -364,10 +371,16 @@ mod tests {
         OVERLAP_CACHED_READS.set(true);
         let file = File::open(path).unwrap();
         let mut hasher = algorithm.hasher();
-        let size = sequential_file_hash(&file, &mut hasher, &mut None, &mut |mut file, size| {
-            assert_eq!(file.stream_position().unwrap(), size);
-            check(size)
-        })?;
+        let size = sequential_file_hash(
+            &file,
+            file.metadata()?.len(),
+            &mut hasher,
+            &mut None,
+            &mut |mut file, size| {
+                assert_eq!(file.stream_position().unwrap(), size);
+                check(size)
+            },
+        )?;
         Ok((size, hasher.finalize()))
     }
 

@@ -381,6 +381,69 @@ fn differing_reads_keep_only_differing_blocks() {
 }
 
 #[test]
+fn whole_file_hash_sizes_each_connection_buffer_from_the_opened_file() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let (mut source, roots, _control) = registered_source_worker(&[dir.path()]);
+    let file = roots[0].join(b"file").unwrap();
+    let mut destination = destination_ops(dir.path());
+    for (len, retained) in [
+        (0, 4096),
+        (19, 4096),
+        (4096, 4096),
+        (65537, 131072),
+        (7, 131072),
+    ] {
+        let contents = vec![len as u8; len];
+        fs::write(dir.path().join("file"), &contents).unwrap();
+        for (ops, reference) in [(&mut source, Some(&file)), (&mut destination, None)] {
+            let result = ops
+                .whole_file_hash(b"file", reference, &mut |_, _| Ok(()))
+                .unwrap();
+            assert_eq!(
+                result,
+                (len as u64, ops.hash_policy.algorithm.hash(&contents))
+            );
+            assert_eq!(ops.read_buffer.as_ref().unwrap().len(), retained);
+        }
+    }
+}
+
+#[test]
+fn whole_file_hash_reads_past_an_outdated_length() {
+    use std::io::Write;
+    let dir = crate::test_support::tempdir().unwrap();
+    let path = dir.path().join("file");
+    let contents: Vec<_> = (0..(1 << 20) + 71).map(|i| (i % 251) as u8).collect();
+    // Grow an empty file before the first read, or append just as a read
+    // reaches the original end of a nonempty file.
+    for original in [0, 17, 4096] {
+        fs::write(&path, &contents[..original]).unwrap();
+        let mut ops = destination_ops(dir.path());
+        let mut grew = false;
+        let mut last = 0;
+        let result = ops
+            .whole_file_hash(b"file", None, &mut |mut input, size| {
+                assert_eq!(input.stream_position().unwrap(), size);
+                assert!(size - last <= 1 << 20);
+                last = size;
+                if !grew && size == original as u64 {
+                    grew = true;
+                    File::options()
+                        .append(true)
+                        .open(&path)?
+                        .write_all(&contents[original..])?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert!(grew);
+        assert_eq!(ops.read_buffer.as_ref().unwrap().len(), 1 << 20);
+        assert_eq!(last, contents.len() as u64);
+        assert_eq!(result, (last, ops.hash_policy.algorithm.hash(&contents)));
+    }
+}
+
+#[test]
 fn whole_file_hash_reuses_the_read_buffer_without_hashing_its_tail() {
     let dir = crate::test_support::tempdir().unwrap();
     let path = dir.path().join("source");
@@ -6252,6 +6315,42 @@ fn fresh_nfs_partial_is_not_allocated_or_sized_before_writes() {
     file.write_all_at(b"payload", 1024).unwrap();
     assert_eq!(file.metadata().unwrap().len(), 1031);
     fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tmpfs_room_is_ample_up_to_half_of_it() {
+    use super::partial::has_ample_room;
+    const MIB: u64 = 1 << 20;
+    assert!(has_ample_room(4 * MIB, 8 * MIB));
+    assert!(!has_ample_room(4 * MIB + 1, 8 * MIB));
+    // Full, or without a limit.
+    assert!(!has_ample_room(MIB, 0));
+}
+
+/// Reserving room on tmpfs takes long, and no byte can arrive before.
+#[cfg(target_os = "linux")]
+#[test]
+fn tmpfs_partial_reserves_no_ample_room() {
+    const SIZE: u64 = 1 << 20;
+    let Ok(file) = tempfile::tempfile_in("/dev/shm") else {
+        return eprintln!("skipping: /dev/shm is not available");
+    };
+    // Others can use it during the test, so there has to be plenty.
+    if tmpfs_room(&file).is_none_or(|room| room < 64 * SIZE) {
+        return eprintln!("skipping: /dev/shm is nearly full or no tmpfs");
+    }
+    let traits = opened_file_system(&file).unwrap().1;
+    let taken = || file.metadata().unwrap().blocks() * 512;
+    preallocate_new_file(&file, SIZE, traits).unwrap();
+    assert_eq!((file.metadata().unwrap().len(), taken()), (SIZE, 0));
+    // A stream's file keeps its length, which says how much of it has arrived.
+    file.set_len(0).unwrap();
+    reserve_stream_space(&file, traits, SIZE).unwrap();
+    assert_eq!((file.metadata().unwrap().len(), taken()), (0, 0));
+    // Small files take their room as before.
+    preallocate_new_file(&file, SIZE / 2, traits).unwrap();
+    assert!(taken() >= SIZE / 2);
 }
 
 #[cfg(target_os = "linux")]
