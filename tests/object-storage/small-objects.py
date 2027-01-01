@@ -5,6 +5,7 @@ With one debug syq, compare what the SDK sends with what syq sends over its own
 connections (SYQ_S3_LANES): over several, and over one, which must then have
 several requests on their way. Or compare two debug builds, for example
 scripts/test_network.py python3 tests/object-storage/small-objects.py OLD NEW
+where only the last one gets the SYQ_S3_LANES that this has.
 Add --require-pipeline to require several outstanding requests on one HTTP/1.1
 connection in the last build. Reusing an idle connection doesn't count.
 """
@@ -491,21 +492,27 @@ async def check_trees(binary):
             service = TreeService()
             server, _, env = await start(service, Path(work), lanes)
             env.update(AWS_ACCESS_KEY_ID=service.credentials[0], AWS_SECRET_ACCESS_KEY=service.credentials[1],
-                       SYQ_TEST_S3_SEND_EARLY='1')
+                       SYQ_TEST_S3_SEND_EARLY='1', SYQ_S3_DIAGNOSTICS='1')
             async with server:
                 child = await asyncio.create_subprocess_exec(
                     binary, 'cp', '-q', f'--s3-directory-markers={markers}', '--srcs-in', source,
                     '--to', f's3://{BUCKET}', '--into', 'data', env=env,
-                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
-                status = await asyncio.wait_for(child.wait(), 40)
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+                _, stderr = await asyncio.wait_for(child.communicate(), 40)
             if service.errors:
                 raise service.errors[0]
             wanted = {k: v for k, v in expected.items() if not k.endswith('/') or markers == 'all'
                       or markers == 'empty' and k.startswith('data/empty/') and k != 'data/empty/'}
             differ = {k for k in service.stored.keys() | wanted.keys() if service.stored.get(k) != wanted.get(k)}
             print(f'Tree with {markers} markers over {lanes}: {len(service.stored)} objects', flush=True)
-            assert status == 0 and not differ, (markers, lanes, status, len(differ), sorted(differ)[:5])
+            assert child.returncode == 0 and not differ, (markers, lanes, child.returncode, len(differ), sorted(differ)[:5])
             assert max(service.writes.values()) == 1, 'an object was sent twice'
+            # The plan has what was not sent before. Which directories are empty shows only then.
+            report = next(line for line in stderr.splitlines() if b'S3_DIAGNOSTICS ' in line)
+            events = json.loads(report.split(b'S3_DIAGNOSTICS ')[1])['events']
+            planned = next(event['bytes'] for event in events if event.get('phase') == 'source_plan')
+            early = len(service.stored) - planned
+            assert (early > 1000) == (markers != 'empty'), (markers, planned, len(service.stored))
 
 
 async def main():
@@ -515,7 +522,7 @@ async def main():
     parser.add_argument('--require-pipeline', action='store_true')
     args = parser.parse_args()
     if args.candidate:
-        runs = [(args.binary, None), (args.candidate, None)]
+        runs = [(args.binary, None), (args.candidate, os.environ.get('SYQ_S3_LANES'))]
     else:
         runs = [(args.binary, lanes) for lanes in (None, 'all', 'all:1')]
         args.require_pipeline = True
@@ -544,14 +551,14 @@ async def main():
                 with tempfile.TemporaryDirectory() as work:
                     copy = run(binary.resolve(strict=True), case, Path(work), require, lanes)
                     service = await asyncio.wait_for(copy, 45)
+                if reference is not None:
+                    assert service.result == reference.result, (case, 'copy result differs')
+                    for key in service.trace.keys() | reference.trace.keys():
+                        assert service.trace.get(key) == reference.trace.get(key), (case, key, 'exchange differs')
                 # The object that something happens to can be the last one on its connection.
                 short = case.count > 1 and case.event in ('lost', 'cut', 'cut-header')
                 if not (require and short) or case.event in service.overlap:
                     break
-            if reference is not None:
-                assert service.result == reference.result, (case, 'copy result differs')
-                for key in service.trace.keys() | reference.trace.keys():
-                    assert service.trace.get(key) == reference.trace.get(key), (case, key, 'exchange differs')
             reference = service
         if service.overlap:
             pipelined[case.method].update(service.overlap)

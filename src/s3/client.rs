@@ -2564,6 +2564,7 @@ pub(super) fn from_headers<'a>(
     headers: impl Iterator<Item = (&'a [u8], &'a [u8])>,
 ) -> Result<Object> {
     const META: [&[u8]; 2] = [b"x-amz-meta-", b"x-goog-meta-"];
+    const OWN: &[u8] = b"syq-";
     let in_metadata = |name: &[u8]| {
         let starts = |start: &&&[u8]| {
             name.len() > start.len() && name[..start.len()].eq_ignore_ascii_case(start)
@@ -2585,8 +2586,14 @@ pub(super) fn from_headers<'a>(
             14 if is("content-length") => length = text()?.parse().ok(),
             16 if is("x-amz-version-id") => version = Some(text()?),
             _ => {
-                if let Some(start) = in_metadata(name) {
-                    metadata.push((&name[start..], text()?));
+                // Others can put anything into theirs.
+                let own = in_metadata(name).map(|start| &name[start..]);
+                let own = own.filter(|name| {
+                    let start = name.get(..OWN.len());
+                    start.is_some_and(|start| start.eq_ignore_ascii_case(OWN))
+                });
+                if let Some(name) = own {
+                    metadata.push((name, text()?));
                 }
             }
         }
