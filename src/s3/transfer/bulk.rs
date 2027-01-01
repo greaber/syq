@@ -417,9 +417,9 @@ impl<T: Clone, S: Default> Jobs<T, S> {
             self.outage.exhausted();
             return self.fail(job, ending);
         }
-        // How many connections there are decides how much the service gets to do. So one request
-        // that was refused can soon go again. The others may be done by then.
-        let usual = retry::delay(job.tries, throttled && job.tries > 0);
+        // If the service refuses too many, fewer go there altogether ([`lanes`]). So one of them can
+        // go again as soon as after any other failure. The others may be done by then.
+        let usual = retry::delay(job.tries, false);
         job.tries += 1;
         job.again.get_or_insert_with(stall::again);
         self.put_back(job, Some(wait.unwrap_or_default().max(usual)));

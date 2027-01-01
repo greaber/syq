@@ -42,6 +42,12 @@ impl Tally {
     }
 }
 
+/// The sums of these.
+pub(super) fn totals(rounds: &[Tally]) -> (u64, u64) {
+    let sum = |of: fn(&Tally) -> u64| rounds.iter().map(of).sum();
+    (sum(|tally| tally.answered), sum(|tally| tally.refused))
+}
+
 /// Answers are counted by the round in which their requests were sent: that which is being sent
 /// now, the one before, and all others.
 pub(super) const ROUNDS: usize = 3;
@@ -125,6 +131,8 @@ pub(super) struct Pace {
     answered: u64,
     warm_answered: u64,
     warm_time: f64,
+    /// All answers by the last turn.
+    last: u64,
     /// Connections before the last rise, and how many answers a second each of those got that
     /// were warm. How often the number has doubled before anything was known of that.
     before: Option<(f64, f64)>,
@@ -141,16 +149,14 @@ pub(super) struct Pace {
     /// For each: what was counted when it began, and how many requests were on their way at each
     /// turn since then, added up, and the turns.
     began: [(Tally, f64, f64); ROUNDS],
-    /// When the answers to the last one began to come, and whether many were refused so far.
+    /// When the answers to the last one began to come.
     answers: f64,
-    hurried: bool,
     /// The first round of which all requests were sent since the limit was lowered.
     first: usize,
     /// What came of them, the later ones counting more, and the shares that the last ones were
     /// refused.
     lately: (f64, f64),
     shares: [f64; 4],
-    last: [Tally; ROUNDS],
 }
 
 /// How many more connections are tried at a time. That doubles each time it goes well.
@@ -182,7 +188,7 @@ const USUAL: f64 = 0.03;
 const MORE: f64 = 1.5;
 /// Too few to tell a share from.
 const SOME: f64 = 4.0;
-/// So many, and that share, are reason enough to send less at once, by so much.
+/// The first time, so many and that share are reason enough to send less at once, by so much.
 const MANY: u64 = 50;
 const MANY_SHARE: f64 = 0.2;
 const HURRY: f64 = 0.25;
@@ -205,6 +211,7 @@ impl Pace {
             answered: 0,
             warm_answered: 0,
             warm_time: 0.0,
+            last: 0,
             before: None,
             blind: 0,
             computes: 0.0,
@@ -213,11 +220,9 @@ impl Pace {
             round: 1,
             began: [(Tally::default(), 0.0, 0.0); ROUNDS],
             answers: 0.0,
-            hurried: false,
             first: 0,
             lately: (0.0, 0.0),
             shares: [0.0; 4],
-            last: [Tally::default(); ROUNDS],
         }
     }
 
@@ -303,9 +308,8 @@ impl Pace {
             // They are not all there yet, and a change shows after those that are.
             self.settles = self.now + observed.answer.as_secs_f64();
         }
-        let answered = |rounds: &[Tally]| rounds.iter().map(|tally| tally.answered).sum::<u64>();
-        let before = std::mem::replace(&mut self.last, observed.rounds);
-        self.answered += answered(&observed.rounds).saturating_sub(answered(&before));
+        let (answered, _) = totals(&observed.rounds);
+        self.answered += answered - std::mem::replace(&mut self.last, answered);
         self.warm_answered += observed.warm_answered;
         self.warm_time += observed.warm as f64 * took.as_secs_f64();
         if is_limited || self.now < self.settles || observed.short {
@@ -414,14 +418,12 @@ impl Pace {
         let came =
             |began: &[(Tally, f64, f64); ROUNDS], of: usize| observed.rounds[of].since(began[of].0);
         let (answers, counts) = (came(&self.began, last), self.round > self.first);
-        if counts
-            && !self.hurried
+        if self.limit.is_none()
             && answers.refused >= MANY
             && answers.refused as f64 > MANY_SHARE * answers.all() as f64
         {
-            // Others would only be refused, too. How much less is right shows when all have their
-            // answers.
-            self.hurried = true;
+            // Others would only be refused, too. How many are right shows when all of these have
+            // their answers.
             self.limit_to(sent * HURRY, self.first_patience(observed.answer));
         }
         if came(&self.began, this).all() > 0 {
@@ -453,7 +455,6 @@ impl Pace {
     /// These are the `answers` to a round, which came in the time that they `lasted`. So many
     /// requests were on their way while it was `sent`.
     fn judge(&mut self, answers: Tally, sent: f64, lasted: f64, answer: Duration) {
-        let hurried = std::mem::take(&mut self.hurried);
         let (answered, refused) = (answers.answered as f64, answers.refused as f64);
         self.lately = (
             self.lately.0 / 2.0 + answered,
@@ -475,7 +476,7 @@ impl Pace {
             takes = takes.min((rate * answer.as_secs_f64()).max(takes * 0.1));
         }
         let patience = match self.limit {
-            Some(limit) if !hurried && (0.8..1.2).contains(&(takes / limit.takes)) => {
+            Some(limit) if (0.8..1.2).contains(&(takes / limit.takes)) => {
                 (limit.patience * GROWS).min(MOST)
             }
             _ => self.first_patience(answer),

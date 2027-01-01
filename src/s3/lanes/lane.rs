@@ -10,7 +10,7 @@ use super::{
         BATCH_BYTES,
     },
     http1::{self, Body},
-    pace::{Observed, Pace},
+    pace::{self, Observed, Pace, Tally, ROUNDS},
     template::Service,
 };
 use crate::s3::{
@@ -169,9 +169,11 @@ pub(super) struct Shared<W: Work> {
     /// How many requests are answered in a millisecond.
     speed: AtomicUsize,
     pub file_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
-    /// How many connections may carry requests, and how many are to be open.
+    /// How many connections may carry requests, how many are to be open, and how many requests may
+    /// be on their way.
     allowed: AtomicUsize,
     to_open: AtomicUsize,
+    most_sent: AtomicUsize,
     /// Connections that are open or being opened, those that are ready for requests, those that
     /// carry some, and the requests on their way.
     open: AtomicUsize,
@@ -185,9 +187,10 @@ pub(super) struct Shared<W: Work> {
     unsent: AtomicUsize,
     /// Those that have carried requests for some round trips.
     warm: AtomicUsize,
-    answered: AtomicU64,
     warm_answered: AtomicU64,
-    refused: AtomicU64,
+    /// Answers, by the rounds of their requests as [`Pace`] counts them, and which one this is.
+    rounds: [Came; ROUNDS],
+    this_round: AtomicUsize,
     /// Means in microseconds, or 0 if nothing is known yet.
     opening: Mean,
     round: Mean,
@@ -278,11 +281,17 @@ impl Openings {
     }
 }
 
+/// What came of the requests of a round.
+#[derive(Default)]
+struct Came {
+    answered: AtomicU64,
+    refused: AtomicU64,
+}
+
 /// What was counted at the last turn.
 pub(super) struct Counted {
     answered: u64,
     warm_answered: u64,
-    refused: u64,
     /// The processor time of all threads, and about how much of the processors that is.
     computed: Duration,
     computes: f64,
@@ -321,13 +330,15 @@ impl<W: Work> Shared<W> {
             closed_after: AtomicUsize::new(0),
             allowed: pace.allowed().into(),
             to_open: pace.open().into(),
+            most_sent: pace.requests().into(),
+            this_round: pace.round().into(),
+            rounds: Default::default(),
             pace: Mutex::new((
                 pace,
                 Instant::now(),
                 Counted {
                     answered: 0,
                     warm_answered: 0,
-                    refused: 0,
                     computed: processor_time(),
                     computes: 0.0,
                 },
@@ -350,9 +361,7 @@ impl<W: Work> Shared<W> {
             unsent: AtomicUsize::new(0),
             panicked: AtomicBool::new(false),
             warm: AtomicUsize::new(0),
-            answered: AtomicU64::new(0),
             warm_answered: AtomicU64::new(0),
-            refused: AtomicU64::new(0),
             opening: Mean::default(),
             round: Mean::default(),
             answering: Mean::default(),
@@ -366,12 +375,20 @@ impl<W: Work> Shared<W> {
         }
     }
 
+    fn came(&self) -> [Tally; ROUNDS] {
+        self.rounds.each_ref().map(|came| Tally {
+            answered: came.answered.load(Relaxed),
+            refused: came.refused.load(Relaxed),
+        })
+    }
+
     /// For the log.
     pub fn totals(&self) -> serde_json::Value {
         let micros = |mean: &Mean| mean.get().map(|time| time.as_micros() as u64);
+        let (answered, refused) = pace::totals(&self.came());
         serde_json::json!({
-            "answered": self.answered.load(Relaxed),
-            "refused": self.refused.load(Relaxed),
+            "answered": answered,
+            "refused": refused,
             "connections": self.opened.load(Relaxed),
             "most_open": self.most_open.load(Relaxed),
             "lost": self.lost.load(Relaxed),
@@ -396,10 +413,11 @@ impl<W: Work> Shared<W> {
         let computed = processor_time();
         let share = computed.saturating_sub(counted.computed).as_secs_f64()
             / (took.as_secs_f64() * self.bounds.processors as f64);
+        let rounds = self.came();
+        let (answered, refused) = pace::totals(&rounds);
         let now = Counted {
-            answered: self.answered.load(Relaxed),
+            answered,
             warm_answered: self.warm_answered.load(Relaxed),
-            refused: self.refused.load(Relaxed),
             computed,
             // A moment tells little.
             computes: counted.computes * 0.75 + share.min(1.0) * 0.25,
@@ -411,25 +429,26 @@ impl<W: Work> Shared<W> {
         // their number decides how fast it goes.
         let busy = self.busy.load(Relaxed);
         let depth = serves.map_or(1, |serves| depth(round, serves.as_secs_f64()));
-        let short = 2 * self.sent.load(Relaxed) < busy * depth;
+        let sent = self.sent.load(Relaxed);
+        let short = 2 * sent < busy * depth;
         let observed = Observed {
-            answered: now.answered - counted.answered,
-            refused: now.refused - counted.refused,
+            rounds,
+            on_the_way: sent as u64,
             ready: self.ready.load(Relaxed) as u64,
             warm: self.warm.load(Relaxed) as u64,
             warm_answered: now.warm_answered - counted.warm_answered,
             answer: round + serves.unwrap_or(usual / 4),
             open: self.opening.get().unwrap_or(usual),
             serves,
+            depth,
             short,
             computes: now.computes,
         };
         if self.timed.load(SeqCst) >= A_FEW && !self.has_answered.swap(true, SeqCst) {
             self.begin(pace);
         }
-        let (now_answered, now_refused) = (now.answered, now.refused);
+        let speed = (answered - counted.answered) as f64 / (took.as_secs_f64() * 1e3);
         *counted = now;
-        let speed = observed.answered as f64 / (took.as_secs_f64() * 1e3);
         self.speed.store(speed as usize, Relaxed);
         let allowed = pace.turn(took, observed);
         self.follow(pace);
@@ -444,7 +463,7 @@ impl<W: Work> Shared<W> {
                     "open": open, "ready": ready, "busy": busy,
                     "idle": self.idle.load(Relaxed), "warm": observed.warm,
                 },
-                "requests": { "sent": sent, "answered": now_answered, "refused": now_refused },
+                "requests": { "sent": sent, "answered": answered, "refused": refused },
                 "left": self.exchange.left(),
                 "files": self.exchange.stock(),
                 "computes": observed.computes,
@@ -458,6 +477,14 @@ impl<W: Work> Shared<W> {
     fn follow(&self, pace: &Pace) {
         self.allowed.store(pace.allowed(), Relaxed);
         self.to_open.store(pace.open(), Relaxed);
+        self.most_sent.store(pace.requests(), Relaxed);
+        self.this_round.store(pace.round(), Relaxed);
+    }
+
+    /// How many more requests may be on their way.
+    fn room(&self) -> usize {
+        let most = self.most_sent.load(Relaxed);
+        most.saturating_sub(self.sent.load(Relaxed))
     }
 
     /// Begin with `first` connections after all, if it was to be fewer.
@@ -621,7 +648,7 @@ impl<W: Work> Shared<W> {
     fn no_more(&self) {
         let open = self.open.load(Relaxed);
         if let Ok(mut pace) = self.pace.lock() {
-            pace.0.limit(open.saturating_sub(1));
+            pace.0.at_most(open.saturating_sub(1));
             self.follow(&pace.0);
         }
     }
@@ -671,6 +698,8 @@ struct Watch {
 struct Sent<J> {
     job: J,
     at: Instant,
+    /// The round in which it was sent, for [`Shared::rounds`].
+    round: usize,
     /// Where it ends in what the connection sends ([`Connection::has_left`]).
     place: u64,
     /// As in [`Shared::bytes`].
@@ -923,14 +952,18 @@ impl<W: Work> Link<W> {
             drop(answers);
             self.lane.answered(many, bytes);
             self.connection.uses(used);
-            match head.status {
-                429 | 503 => {
-                    shared.refused.fetch_add(1, Relaxed);
-                }
-                _ => {
-                    shared.answered.fetch_add(1, Relaxed);
-                }
-            }
+            let round = shared.this_round.load(Relaxed);
+            // Those of old rounds only count for the total.
+            let round = match sent.round + 1 >= round {
+                true => sent.round,
+                false => round + 1,
+            };
+            let came = &shared.rounds[round % ROUNDS];
+            let count = match head.status {
+                429 | 503 => &came.refused,
+                _ => &came.answered,
+            };
+            count.fetch_add(1, Relaxed);
             if self.warm {
                 shared.warm_answered.fetch_add(1, Relaxed);
             } else if !self.retired {
@@ -1004,7 +1037,9 @@ impl<W: Work> Link<W> {
         }
         // Few are shared fairly, as all of them take their time on a connection. That goes for
         // those that are on their way, too, and for connections that are about to be there.
+        // Nor should a few connections have all of those that the service allows.
         let unanswered = shared.exchange.left() + shared.sent.load(Relaxed);
+        let unanswered = unanswered.min(shared.most_sent.load(Relaxed));
         let open = shared.open.load(Relaxed).max(shared.wanted());
         let carry = open.min(shared.allowed.load(Relaxed));
         let fair = unanswered.div_ceil(carry.max(1)).max(1);
@@ -1021,9 +1056,10 @@ impl<W: Work> Link<W> {
             .min(shared.bounds.deepest)
             .saturating_sub(self.sent.len())
             .min(most - self.total);
-        let mut wanted = room;
+        let mut wanted = room.min(shared.room());
         let bounds = &shared.bounds;
-        if shared.unsent.load(Relaxed) > bounds.unsent
+        if wanted < room && wanted == 0
+            || shared.unsent.load(Relaxed) > bounds.unsent
             || !self.sent.is_empty() && shared.bytes.load(Relaxed) > bounds.on_the_way
         {
             // All of that can be in the memory of this machine, if the line is slow.
@@ -1046,7 +1082,7 @@ impl<W: Work> Link<W> {
             });
             let count = fit.count();
             self.connection.expect(all);
-            let at = Instant::now();
+            let (at, round) = (Instant::now(), shared.this_round.load(Relaxed));
             let (mut result, mut total) = (Ok(0), 0);
             for request in each.drain(..count) {
                 let work = &shared.exchange.work;
@@ -1061,6 +1097,7 @@ impl<W: Work> Link<W> {
                 self.sent.push_back(Sent {
                     job: request.job,
                     at,
+                    round,
                     place: *result.as_ref().unwrap_or(&u64::MAX),
                     bytes: on_its_way,
                 });
@@ -1169,7 +1206,8 @@ impl<W: Work> Lane<W> {
     /// Have connections send what there is for them by now.
     fn serve_idle(&self) {
         self.dry.set(false);
-        if self.shared.exchange.is_full() {
+        let room = self.shared.room();
+        if self.shared.exchange.is_full() || room == 0 {
             return;
         }
         let mut requests = self.requests.borrow_mut();
@@ -1181,7 +1219,7 @@ impl<W: Work> Lane<W> {
             true => 4 * BATCH,
             false => 0,
         };
-        let most = requests.each.len() + more;
+        let most = (requests.each.len() + more).min(room);
         drop(requests);
         self.wake_idle(most);
     }

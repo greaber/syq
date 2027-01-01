@@ -209,9 +209,10 @@ impl<L: Fn(f64) -> f64> Service<L> {
     fn copies(&mut self, pace: &mut Pace, seconds: f64) -> (f64, f64, usize) {
         let (began, start) = (self.came(), self.time);
         let (mut could, mut most, mut early) = (0.0, 0, began);
+        let mut files = f64::INFINITY;
         while self.time < seconds {
             could += (self.limit)(self.time).min(self.path) * TURN * (1.0 - self.stray);
-            most = most.max(self.turn(pace, &mut f64::INFINITY));
+            most = most.max(self.turn(pace, &mut files));
             if self.time < start + 4.0 {
                 early = self.came();
             }
@@ -283,7 +284,7 @@ fn makes_do_with_less_when_a_service_allows_less() {
     let mut pace = Pace::new(256, 16_384);
     service.copies(&mut pace, 30.0);
     let before = pace.requests();
-    let (used, refused, _) = service.copies(&mut pace, 60.0);
+    let (_, refused, _) = service.copies(&mut pace, 60.0);
     assert!(
         pace.requests() < before / 5 && refused < 0.1,
         "{before} to {}, {refused:.4} refused",
@@ -309,16 +310,17 @@ fn stops_where_more_connections_bring_nothing() {
 fn rises_to_the_most_where_nothing_speaks_against_it() {
     let mut service = service(|_| 1e9);
     let mut pace = Pace::new(1_024, 16_384);
+    let mut files = f64::INFINITY;
     while pace.allowed() < 16_384 {
-        service.turn(&mut pace, &mut f64::INFINITY);
+        service.turn(&mut pace, &mut files);
         assert!(service.time < 1.7, "{} by now", pace.allowed());
     }
     while service.time < 8.0 {
-        service.turn(&mut pace, &mut f64::INFINITY);
+        service.turn(&mut pace, &mut files);
     }
     assert_eq!((pace.allowed(), pace.open()), (16_384, 16_384));
     assert_eq!(pace.requests(), usize::MAX);
     // The system may turn out to have no room for that many.
     pace.at_most(1_000);
-    assert_eq!(service.turn(&mut pace, &mut f64::INFINITY), 1_000);
+    assert_eq!(service.turn(&mut pace, &mut files), 1_000);
 }
