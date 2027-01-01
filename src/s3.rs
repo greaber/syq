@@ -827,22 +827,15 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
         .build()?)
 }
 
-/// Where copies ran whose connections still have to close.
-static CLOSING: std::sync::Mutex<Vec<tokio::runtime::Runtime>> = std::sync::Mutex::new(Vec::new());
-
-/// A copy has ended well on `runtime`, and has let go of its connections.
-pub(crate) fn still_closes(runtime: tokio::runtime::Runtime) {
-    CLOSING.lock().unwrap().push(runtime);
-}
-/// At the end of a command, when everything has been reported: let services close most
-/// connections, if there are many. This frees their ports. A signal only ends the wait.
-pub(crate) fn let_close() {
-    let runtimes = std::mem::take(&mut *CLOSING.lock().unwrap());
-    let (Some(runtime), Some(closed)) = (runtimes.first(), client::let_close()) else {
+/// What ran on `runtime` has gone through and has let go of its connections. If there are
+/// many, let services close most of them first, which frees their ports. A signal only ends
+/// this wait.
+pub(crate) fn let_close(runtime: &tokio::runtime::Runtime) {
+    use crate::process::signals::{hang_up, interrupt_and_terminate};
+    let Some(closed) = client::let_close() else {
         return;
     };
     runtime.block_on(async {
-        use crate::process::signals::{hang_up, interrupt_and_terminate};
         let (Ok(mut signals), Ok(mut hang_up)) = (interrupt_and_terminate(), hang_up()) else {
             return;
         };
@@ -886,11 +879,11 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
         progress.set_results(writer);
     }
     let ticker = progress.spawn_ticker();
-    let mut copied_on = None;
     let result = (|| {
         args.read_copy_inputs()?;
         crate::data_path::prepare(&mut args)?;
-        copied_on.insert(runtime()?).block_on(async {
+        let runtime = runtime()?;
+        runtime.block_on(async {
             // A copy another machine started here takes its storage signatures
             // from that machine.
             authorization::started::attach(&mut args)?;
@@ -907,11 +900,10 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
                     .await?;
             }
             anyhow::Ok(())
-        })
+        })?;
+        let_close(&runtime);
+        anyhow::Ok(())
     })();
-    if let Some(runtime) = copied_on.filter(|_| result.is_ok()) {
-        still_closes(runtime);
-    }
     diagnostics::finish();
     let unreachable = args
         .storage
@@ -1033,31 +1025,6 @@ mod let_close_tests {
     use super::*;
     use std::time::{Duration, Instant};
 
-    /// Connections that close only once `after` has passed, if their runtime still exists then.
-    fn many(after: Duration) {
-        let runtime = tokio::runtime::Builder::new_multi_thread();
-        let runtime = { runtime }.worker_threads(1).enable_all().build().unwrap();
-        let open: Vec<_> = (0..200).map(|_| client::Counted::new()).collect();
-        runtime.spawn(async move {
-            tokio::time::sleep(after).await;
-            drop(open);
-        });
-        still_closes(runtime);
-    }
-
-    /// Mappings copy twice, first files and then callbacks.
-    #[test]
-    fn all_copies_of_a_command_get_to_close_their_connections() {
-        many(Duration::from_millis(50));
-        many(Duration::from_millis(100));
-        let began = Instant::now();
-        let_close();
-        assert!(began.elapsed() >= Duration::from_millis(50));
-        assert!(client::let_close().is_none());
-        // There is nothing left to wait for.
-        let_close();
-    }
-
     #[test]
     fn a_signal_only_ends_the_wait() {
         // The signal can come as soon as somebody listens for it.
@@ -1069,10 +1036,10 @@ mod let_close_tests {
                 return unsafe { libc::raise(libc::SIGINT) };
             }
         });
-        many(Duration::from_secs(600));
-        many(Duration::from_secs(600));
+        let _open: Vec<_> = (0..400).map(|_| client::Counted::new()).collect();
+        let runtime = runtime().unwrap();
         let began = Instant::now();
-        let_close();
+        let_close(&runtime);
         assert!(began.elapsed() < Duration::from_millis(450));
         assert_eq!(signal.join().unwrap(), 0);
     }

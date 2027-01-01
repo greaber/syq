@@ -40,7 +40,7 @@ const HEAD_START: Duration = Duration::from_millis(300);
 /// least this, as it can get thousands at once, and at most that.
 const SHORTEST: Duration = Duration::from_millis(50);
 const LONGEST: Duration = Duration::from_millis(500);
-/// Nobody waits if so few connections are left at the end of a command. Syq has about 21,000
+/// Nobody waits if so few connections are left at the end of a copy. Syq has about 21,000
 /// ports on Linux, so it would take 70 copies in a minute that each leave as many held to use
 /// them up. An upload can open 256 and a few more before it knows how many it needs.
 const FEW: usize = 300;
@@ -175,13 +175,16 @@ impl Goodbye {
             }
             None => return Poll::Ready(false),
         };
-        while Instant::now() < until {
+        // The time may be up because this task was late. So first read what is there. That ends,
+        // as Tokio only lets a task read so often at a time. If syq closed the connection
+        // without reading everything, that would be a reset.
+        loop {
             let mut rest = [0; 4096];
             let mut rest = ReadBuf::new(&mut rest);
             match Pin::new(&mut *stream).poll_read(cx, &mut rest) {
-                // If syq closed it without reading everything, that would be a reset.
                 Poll::Ready(Ok(())) if !rest.filled().is_empty() => {}
                 Poll::Ready(_) => return Poll::Ready(true),
+                Poll::Pending if Instant::now() >= until => return Poll::Ready(false),
                 Poll::Pending => {
                     let timer = || Box::pin(sleep_until(until));
                     let timer = self.timer.get_or_insert_with(timer);
@@ -189,7 +192,6 @@ impl Goodbye {
                 }
             }
         }
-        Poll::Ready(false)
     }
 }
 impl AsRawFd for Listed {
@@ -409,6 +411,15 @@ mod tests {
         let (mut stream, mut peer) = patient(Duration::from_millis(20), come()).await;
         timeout(SOON, stream.shutdown()).await.unwrap().unwrap();
         assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+
+        // It had closed, but this task only gets to look once the time is up.
+        let (mut stream, mut peer) = patient(Duration::ZERO, come()).await;
+        peer.write_all(&[1; 10_000]).await.unwrap();
+        drop(peer);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let Listed { stream, tls, .. } = &mut stream;
+        let goodbye = tls.as_mut().unwrap();
+        assert!(std::future::poll_fn(|cx| goodbye.poll_closed(stream, cx)).await);
 
         // It does not stop sending.
         let (mut stream, mut peer) = patient(Duration::from_millis(20), come()).await;

@@ -3,11 +3,12 @@ use crate::process::CommandExt as _;
 use std::process::Command;
 
 fn scenario(name: &str) {
+    fixture("stream-faults.py", name);
+}
+fn fixture(script: &str, name: &str) {
+    let scripts = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/object-storage/");
     let output = Command::new("python3")
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/object-storage/stream-faults.py"
-        ))
+        .arg(format!("{scripts}{script}"))
         .arg(env!("CARGO_BIN_EXE_syq"))
         .arg(name)
         .capture_output()
@@ -106,4 +107,10 @@ fn file_descriptors_preserve_metadata_and_skip_newer_objects() {
 #[test]
 fn existing_stream_destinations_obey_policy() {
     scenario("existing-policy");
+}
+
+/// Also while syq waits for the service to close the connections of a big copy.
+#[test]
+fn a_copy_ends_as_it_has_reported_whenever_a_signal_comes() {
+    fixture("goodbye.py", "signals");
 }

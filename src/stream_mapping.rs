@@ -217,7 +217,7 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
         runtime.block_on(sessions.cleanup_storage(args));
         drop(sessions);
         if result.is_ok() && !*channel.cancelled.borrow() {
-            crate::s3::still_closes(runtime);
+            crate::s3::let_close(&runtime);
         }
         result
     })();
@@ -285,6 +285,11 @@ fn run_pathname_phase(
     ensure!(
         code == 0 || code == 23,
         "pathname phase failed with exit status {code}"
+    );
+    // One that came while the copy only waited for its connections to close.
+    ensure!(
+        !crate::process::signals::operation_is_cancelled(),
+        "interrupted before the callbacks; rerun the command to continue"
     );
     Ok(directory.and_then(|slot| slot.get().copied()))
 }

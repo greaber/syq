@@ -710,7 +710,6 @@ fn run() {
             if code == 0 {
                 update::after_success(quiet);
             }
-            s3::let_close();
             crate::output::exit(code)
         }
         Err(e) => {
