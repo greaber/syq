@@ -674,7 +674,11 @@ impl Engine {
         let suits = match route {
             _ if !copying => None,
             Route::Upload if single_request && are_new => self.first_uploads(average),
-            Route::Download => self.first_downloads(&mix).filter(|_| new()),
+            // Look for files only if that can change anything.
+            Route::Download => self.first_downloads(&mix).filter(|&suits| {
+                let fewer = suits < initial && (suits as u64) < count;
+                fewer && self.request_limits().0.is_none() && new()
+            }),
             _ => None,
         };
         let suits = suits.map(|suits| suits.min(capacity));
@@ -683,7 +687,7 @@ impl Engine {
             Some(suits) if suits <= initial => (suits, true),
             _ => (initial, gradual),
         };
-        let initial = if more_objects && !medium {
+        let (initial, usual) = if more_objects && !medium {
             // Objects of one request fill a path with fewer. There can be one
             // more for each part that the others can be divided into, the
             // short last ones included.
@@ -692,9 +696,10 @@ impl Engine {
                 _ => tuning::MIN_UPLOAD_PART,
             };
             let parts = divided.0 + (divided.1 / least) as usize;
-            initial.min(tuning::INITIAL_REQUESTS + parts)
+            let most = tuning::INITIAL_REQUESTS + parts;
+            (initial.min(most), usual.min(most))
         } else {
-            initial
+            (initial, usual)
         };
         // Tiny files mostly wait for the service, and their connections cost about as
         // much as they do themselves.
@@ -721,8 +726,7 @@ impl Engine {
             self.tuning.configure(initial, capacity, gradual);
             self.configure_source(initial, capacity, gradual);
             if *route == Route::Download && suits.is_some() && initial < usual {
-                let requests = &self.tuning.requests;
-                requests.double_if_beyond(PATH, average, usual);
+                self.tuning.widen_if_faster(usual);
             }
             // If less than another round of files waits, each gets a slot soon anyway. Small
             // files hardly wait for the path.
@@ -866,6 +870,9 @@ impl Engine {
         let most = self.object_limit().unwrap_or(usize::MAX);
         let objects = fixed.unwrap_or(objects).min(most);
         self.tuning.requests.fit(capacity, objects);
+        if mix.bytes / mix.count.max(1) < SMALL_DOWNLOAD {
+            self.tuning.widen_now();
+        }
         if divided {
             self.tuning.usual_parts();
             self.divide(mix, objects);

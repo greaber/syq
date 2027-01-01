@@ -441,8 +441,18 @@ impl Tuning {
     /// Go on with `most` requests as soon as the first ones show that the path is fast.
     pub fn widen_if_fast(&self, most: usize) {
         let sockets = self.control.ahead.sockets.clone();
-        let moves_fast = widening::moves_fast(move || sockets.sent());
-        self.requests.widen_if(moves_fast, most);
+        let sends_fast = widening::moves_fast(widening::ENOUGH, move || sockets.sent());
+        self.requests.widen_if(sends_fast, most, true);
+    }
+    /// The same for a download whose start was for a path of 10 Gbit/s, if the path is faster.
+    pub fn widen_if_faster(&self, most: usize) {
+        let sockets = self.control.ahead.sockets.clone();
+        let receives_fast = widening::moves_fast(widening::PLENTY, move || sockets.received());
+        self.requests.widen_if(receives_fast, most, false);
+    }
+    /// Do that now, as later files are others than the start was for.
+    pub fn widen_now(&self) {
+        self.requests.widen_now();
     }
     /// Open connections for so many requests, which will be sent at once when the
     /// first ones are answered.
@@ -685,9 +695,6 @@ pub(super) struct Policy {
     growth: Growth,
     /// If later pages lift the ceiling, double only up to the old one.
     double_to: Option<usize>,
-    /// Double if the work is done faster than this: then the path is faster than the start
-    /// took it to be.
-    beyond: Option<f64>,
     /// The service asked for fewer requests during this batch.
     throttled: bool,
     /// Steps lower the limit, after a step up did not pay, until one costs
@@ -788,10 +795,9 @@ impl Policy {
             if limit >= double_to {
                 self.growth = Growth::Gradual;
             }
-            let faster = self.beyond.is_some_and(|rate| here.rate > rate);
             let grown = match self.growth {
                 Growth::Double => (limit * 2).min(double_to),
-                Growth::IfShared if sharing || faster => (limit * 2).min(double_to),
+                Growth::IfShared if sharing => (limit * 2).min(double_to),
                 _ => limit + step,
             };
             grown.min(max).max(limit)
@@ -1733,20 +1739,6 @@ impl Budget {
     /// requests that drew them have answered.
     pub fn configure(&self, initial: usize, ceiling: usize, gradual: bool) {
         self.start(initial, ceiling, |control| control.policy.start(gradual));
-    }
-    #[cfg(test)]
-    pub fn doubles_to(&self) -> Option<usize> {
-        let state = self.state.lock().unwrap();
-        state.control.as_ref()?.policy.double_to
-    }
-    /// Double to no more than `most` requests, as long as files of this average `size` move
-    /// faster than `path`, in bytes per second.
-    pub fn double_if_beyond(&self, path: f64, size: u64, most: usize) {
-        if let Some(control) = &mut self.state.lock().unwrap().control {
-            let size = size.max(1) as f64;
-            control.policy.beyond = Some(path * (size + REQUEST_CREDIT as f64) / size);
-            control.policy.double_to = Some(most);
-        }
     }
     /// A run of tiny files must not leave the next, larger ones opening
     /// a connection per request at the higher limit. Check the whole plan

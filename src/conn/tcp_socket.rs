@@ -343,8 +343,19 @@ pub(crate) fn sent_without_gaps(socket: &impl AsRawFd) -> Option<u64> {
     let all = std::mem::offset_of!(libc::tcp_info, tcpi_reord_seen) + size_of::<u32>();
     (length >= all && !gaps).then_some(info.tcpi_bytes_acked)
 }
+/// The same for what has come from there.
+#[cfg(target_os = "linux")]
+pub(crate) fn received_without_gaps(socket: &impl AsRawFd) -> Option<u64> {
+    let (info, length) = linux_info(socket)?;
+    let all = std::mem::offset_of!(libc::tcp_info, tcpi_rcv_ooopack) + size_of::<u32>();
+    (length >= all && info.tcpi_rcv_ooopack == 0).then_some(info.tcpi_bytes_received)
+}
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn sent_without_gaps<S>(_socket: &S) -> Option<u64> {
+    None
+}
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn received_without_gaps<S>(_socket: &S) -> Option<u64> {
     None
 }
 

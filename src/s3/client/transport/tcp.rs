@@ -33,9 +33,15 @@ impl Sockets {
     /// What has arrived from those that have lost nothing. This shows how fast the path is
     /// at a time, and not what was copied: connections can end or lose something at any time.
     pub fn sent(&self) -> u64 {
+        self.all(crate::conn::sent_without_gaps)
+    }
+    /// The same the other way.
+    pub fn received(&self) -> u64 {
+        self.all(crate::conn::received_without_gaps)
+    }
+    fn all(&self, moved: fn(&RawFd) -> Option<u64>) -> u64 {
         let open = self.0.lock().unwrap();
-        let sent = open.iter().map(crate::conn::sent_without_gaps);
-        sent.flatten().sum()
+        open.iter().filter_map(moved).sum()
     }
 }
 
@@ -202,6 +208,9 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         assert!(sockets.sent() < 1500, "{}", sockets.sent());
+        if crate::conn::received_without_gaps(&stream).is_some() {
+            assert_eq!(sockets.received(), 5000);
+        }
         // Nobody reads this, so at some time the system takes no more.
         let (piece, mut taken) = (vec![2; 1 << 20], 1000);
         let full = Duration::from_millis(300);

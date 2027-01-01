@@ -316,9 +316,9 @@ async fn connections_are_opened_while_the_source_is_listed() {
     assert_eq!(opened(true, &["--resource-limits=bandwidth=1M"]), 0);
 }
 
-/// A few files of the plan tell whether most of them are there already.
+/// A few files of the plan tell whether most of them are there already, with their size.
 #[test]
-fn a_few_files_tell_whether_a_download_is_new() {
+fn a_few_files_tell_whether_a_download_fetches_most() {
     let directory = crate::test_support::tempdir().unwrap();
     let destination = Destination {
         root: Arc::new(Root::open(directory.path()).unwrap()),
@@ -326,17 +326,28 @@ fn a_few_files_tell_whether_a_download_is_new() {
     };
     let plan: Vec<_> = (0..1000)
         .map(|i| {
-            let (job, _) = job(MIB);
+            let (job, _) = job(3);
             let path = format!("file {i}");
             Download { path, ..job }
         })
         .collect();
-    assert!(Engine::seem_new(&destination, &plan));
-    for (there, new) in [(400, true), (600, false)] {
-        for job in &plan[..there] {
-            std::fs::write(directory.path().join(&job.path), "").unwrap();
+    let write = |files: std::ops::Range<usize>, contents: &str| {
+        for job in &plan[files] {
+            std::fs::write(directory.path().join(&job.path), contents).unwrap();
         }
-        assert_eq!(Engine::seem_new(&destination, &plan), new, "{there}");
-    }
-    assert!(!Engine::seem_new(&destination, &plan[..1]));
+    };
+    let (usual, keeps) = (download(&[]), download(&["--if-exists=keep"]));
+    let fetches =
+        |plan: &[Download]| [&usual, &keeps].map(|engine| engine.fetches_most(&destination, plan));
+    assert_eq!(fetches(&plan), [true, true]);
+    write(0..300, "one");
+    assert_eq!(fetches(&plan), [true, true]);
+    write(300..600, "other");
+    assert_eq!(fetches(&plan), [true, false]);
+    write(300..600, "two");
+    assert_eq!(fetches(&plan), [false, false]);
+    assert_eq!(fetches(&plan[..1]), [false, false]);
+    // Those that are not there are not fetched either.
+    let update = download(&["--only-existing"]);
+    assert!(!update.fetches_most(&destination, &plan[600..]));
 }

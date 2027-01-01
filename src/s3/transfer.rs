@@ -903,14 +903,19 @@ impl Engine {
         }
     }
 
-    /// Whether most files of a `plan` are not there yet, going by a few of them.
-    fn seem_new(destination: &Destination, plan: &[Download]) -> bool {
-        const FEW: usize = 16;
+    /// Whether most files of a `plan` are to be fetched, going by a few of them. Those that
+    /// are there with the same size may only be looked up.
+    fn fetches_most(&self, destination: &Destination, plan: &[Download]) -> bool {
+        const FEW: usize = 8;
+        if self.args.existing {
+            return false;
+        }
         let there = |job: &&Download| {
             let path = RelativePath::new(job.path.as_bytes());
             path.is_ok_and(|path| {
                 let found = pruning::metadata_optional(&destination.root, &path);
-                found.is_ok_and(|found| found.is_some())
+                let same = |size| size == job.size || self.args.ignore_existing;
+                found.is_ok_and(|found| found.is_some_and(|found| same(found.len)))
             })
         };
         let some = || plan.iter().step_by(plan.len().div_ceil(FEW).max(1));
@@ -1212,8 +1217,8 @@ impl Engine {
                 mut service_times,
                 ..
             } = plan;
-            // Files that are there already may only be looked up.
-            let new = || !whole || Self::seem_new(&destination, &plan);
+            // A copy that has begun already did so because nothing was there.
+            let new = || !whole || self.fetches_most(&destination, &plan);
             let workers = self.download_workers(plan.iter().map(|s| s.size), new)?;
             self.prepare_downloads(whole, &plan, workers.limit());
             self.progress.files_total.store(plan.len() as u64, Relaxed);
