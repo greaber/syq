@@ -7796,7 +7796,7 @@ fn run_transfer(
         }
     }
     // For the next download from there (`login_download`). Those with a grant take nothing over
-    // their login, and each has a key file of its own, which would make it another server.
+    // their login. Most of them have a key file of their own, too, which no other copy names.
     let specs = [&src_ep, &dst_ep].into_iter().filter_map(real_remote_spec);
     let alone = match specs.collect::<Vec<_>>()[..] {
         [spec] if spec.restricted_grant.is_none() => round_trip.zip(Some(spec)),

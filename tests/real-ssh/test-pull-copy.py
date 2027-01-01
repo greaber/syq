@@ -167,13 +167,14 @@ def main():
         assert json.loads(remote("source", "syq persist status --json"))["authorized_ssh"] == []
 
         print("case: an approved download from far away notes nothing that no other one finds", flush=True)
-        far = "! grep -l afar ~/.cache/syq/tuning.memory/syq-*"
-        remote("source", far)
-        with running(command("far", udp=True, far=True)) as (process, output):
+        with running(command("far", ("-vv",), udp=True, far=True)) as (process, output):
             decide()
-            finish(process, output)
+            text = finish(process, output)
         copied("far")
-        remote("source", far)
+        assert "transport: encrypted UDP" in text, text
+        # Others do find that UDP got through there.
+        notes = remote("source", "cat ~/.cache/syq/tuning.memory/syq-*")
+        assert "udp_route" in notes and "afar" not in notes, notes
 
         print("case: approving a dry run of a download allows a preview, which reads no contents", flush=True)
         # The existing file differs in time only, so the preview compares
