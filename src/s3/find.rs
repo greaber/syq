@@ -33,6 +33,7 @@ use std::{
     sync::atomic::AtomicUsize,
     task::{Poll, Waker},
 };
+use tokio::sync::oneshot;
 
 /// The most objects looked up under `--limit` beyond the matches still wanted.
 const LIMIT_AHEAD: usize = 32;
@@ -114,6 +115,10 @@ pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Resul
             }
             let finder = Finder {
                 store: &store,
+                // What is printed cannot be taken back, so the order has to be certain. And
+                // a limit asks for the first that are listed.
+                order: listing::order(storage.endpoint.as_deref(), &storage.bucket)
+                    .filter(|order| order.is_settled() && options.limit.is_none()),
                 matches: RefCell::new(Matches::new(options, true)),
                 found: Cell::new(false),
                 policy,
@@ -240,6 +245,7 @@ pub(super) fn denied(error: &anyhow::Error) -> bool {
 
 struct Finder<'a, W> {
     store: &'a listing::S3,
+    order: Option<engine::Order>,
     matches: RefCell<Matches>,
     found: Cell<bool>,
     policy: Policy,
@@ -307,7 +313,7 @@ impl<W: Write> Finder<'_, W> {
                     .as_ref()
                     .is_none_or(|pattern| pattern.may_match_under(child))
             };
-            let paced = state.paced(&prefix);
+            let paced = state.paced(&prefix, true);
             return state
                 .run(levels::walk(
                     &paced,
@@ -331,9 +337,10 @@ impl<W: Write> Finder<'_, W> {
         }
         let mut pattern = pattern;
         let mut concurrency = self.concurrency;
+        let mut ordered = true;
         loop {
             let state = State::new(self, prefix.clone(), display.clone());
-            let paced = state.paced(&prefix);
+            let paced = state.paced(&prefix, ordered);
             let result = match &pattern {
                 Some(pattern) => {
                     state
@@ -393,17 +400,29 @@ impl<W: Write> Finder<'_, W> {
                 && (state.discovery_denied.get()
                     || error.downcast_ref::<engine::PartFailed>().is_some());
             if (pattern.is_none() && concurrency == 1)
-                || !(denied || error.is::<engine::Unordered>())
+                || !(denied || engine::is_out_of_order(&error))
             {
                 return Err(error);
             }
             if state.printed.get() {
                 if concurrency > 1 {
-                    return Err(error.context(
-                        "to list the prefix one page after another, as a policy that lets you list only the prefix itself requires, rerun with --performance-tuning s3-requests=1",
-                    ));
+                    let why = match denied {
+                        true => ", as a policy that lets you list only the prefix itself requires",
+                        false => "",
+                    };
+                    return Err(error.context(format!(
+                        "to list the prefix one page after another{why}, rerun with --performance-tuning s3-requests=1"
+                    )));
                 }
                 return Err(error);
+            }
+            // Without ranges, it can still list by directory.
+            if ordered && !denied && pattern.is_none() && self.ignore.is_none() {
+                if let Some(misfit) = error.downcast_ref() {
+                    listing::warn(misfit);
+                }
+                ordered = false;
+                continue;
             }
             pattern = None;
             concurrency = 1;
@@ -542,8 +561,12 @@ impl<'a, 'f, W: Write> State<'a, 'f, W> {
         }
     }
 
-    fn paced<'s>(&'s self, root: &'s str) -> Paced<'s, 'a, 'f, W> {
-        Paced { state: self, root }
+    fn paced<'s>(&'s self, root: &'s str, ordered: bool) -> Paced<'s, 'a, 'f, W> {
+        Paced {
+            state: self,
+            root,
+            ordered,
+        }
     }
 
     /// Run the listing alongside any attribute lookups its objects need.
@@ -986,6 +1009,7 @@ impl std::error::Error for LimitReached {}
 struct Paced<'s, 'a, 'f, W> {
     state: &'s State<'a, 'f, W>,
     root: &'s str,
+    ordered: bool,
 }
 
 impl<W: Write> Store for Paced<'_, '_, '_, W> {
@@ -1001,12 +1025,47 @@ impl<W: Write> Store for Paced<'_, '_, '_, W> {
         self.state.finder.store.divides()
     }
 
+    fn order(&self) -> Option<engine::Order> {
+        self.state.finder.order.filter(|_| self.ordered)
+    }
+
     async fn page(
         &self,
         prefix: &str,
         delimiter: bool,
         token: Option<&str>,
         start_after: Option<&str>,
+    ) -> Result<Page> {
+        let page = self
+            .state
+            .finder
+            .store
+            .page(prefix, delimiter, token, start_after);
+        self.pace(prefix, delimiter, page).await
+    }
+
+    async fn page_begun(
+        &self,
+        prefix: &str,
+        token: Option<&str>,
+        start_after: Option<&str>,
+        begun: oneshot::Sender<Vec<Entry>>,
+    ) -> Result<Page> {
+        let page = self
+            .state
+            .finder
+            .store
+            .page_begun(prefix, token, start_after, begun);
+        self.pace(prefix, false, page).await
+    }
+}
+
+impl<W: Write> Paced<'_, '_, '_, W> {
+    async fn pace(
+        &self,
+        prefix: &str,
+        delimiter: bool,
+        page: impl Future<Output = Result<Page>>,
     ) -> Result<Page> {
         self.state.room().await;
         self.state.finder.out.borrow_mut().flush()?;
@@ -1015,19 +1074,14 @@ impl<W: Write> Store for Paced<'_, '_, '_, W> {
             true => Some(self.state.finder.requests.slot().await),
             false => None,
         };
-        self.state
-            .finder
-            .store
-            .page(prefix, delimiter, token, start_after)
-            .await
-            .inspect_err(|error| {
-                let denied = error
-                    .downcast_ref::<client::RequestFailure>()
-                    .is_some_and(client::RequestFailure::denied);
-                if denied && (delimiter || prefix != self.root) {
-                    self.state.discovery_denied.set(true);
-                }
-            })
+        page.await.inspect_err(|error| {
+            let denied = error
+                .downcast_ref::<client::RequestFailure>()
+                .is_some_and(client::RequestFailure::denied);
+            if denied && (delimiter || prefix != self.root) {
+                self.state.discovery_denied.set(true);
+            }
+        })
     }
 }
 

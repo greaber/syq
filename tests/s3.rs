@@ -5390,7 +5390,10 @@ fn s3_prune_batches_account_for_every_key_and_continue_after_errors() {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(server.requests.load(Ordering::Relaxed), requests);
+        // A listing that goes on also looks a few keys ahead.
+        let ahead = if planned > 1000 { 8 } else { 0 };
+        let sent = server.requests.load(Ordering::Relaxed);
+        assert!((requests..=requests + ahead).contains(&sent), "{sent}");
         let text = std::fs::read_to_string(temp.path().join("results.ndjson")).unwrap();
         let records: Vec<serde_json::Value> = text
             .lines()
@@ -9199,9 +9202,9 @@ fn parallel_listing_failure_stops_copy_and_removal_before_mutation() {
     }
 }
 
-/// Lists `tree/` in order, but every other listing of keys in reverse: once
-/// a divided listing has handed keys over, it must list the prefix again one
-/// request at a time. `starts` counts the listings of `tree/` begun. With
+/// Lists `tree/` in order, but other prefixes and what comes after a key in
+/// reverse: once a divided listing has handed keys over, it must list the prefix
+/// again one request at a time. `starts` counts the listings of `tree/` begun. With
 /// `parts-prefix-policy`, a policy refuses every prefix but `tree/` instead.
 fn serve_unordered_parts(
     socket: &mut TcpStream,
@@ -9238,10 +9241,6 @@ fn serve_unordered_parts(
         );
         return;
     }
-    // A token counts the items of the listing before the page.
-    let start: usize = query
-        .get("continuation-token")
-        .map_or(0, |token| token.parse().unwrap());
     let mut items: Vec<String> = (0..40)
         .flat_map(|d| (0..300).map(move |i| format!("tree/d{d:02}/{i:04}")))
         .filter(|key| key.starts_with(prefix))
@@ -9251,13 +9250,24 @@ fn serve_unordered_parts(
         })
         .collect();
     items.dedup();
+    // A token counts the items of the listing before the page.
+    let start: usize = match (query.get("continuation-token"), query.get("start-after")) {
+        (Some(token), _) => token.parse().unwrap(),
+        (_, Some(after)) => items.partition_point(|item| **item <= **after),
+        _ => 0,
+    };
     let next = (items.len() > start + 1000).then_some(start + 1000);
     let mut page: Vec<_> = items.iter().skip(start).take(1000).collect();
-    if prefix == "tree/" && !delimiter && start == 0 {
+    let part = prefix != "tree/" || query.contains_key("start-after");
+    if !part && !delimiter && start == 0 {
         starts.fetch_add(1, Ordering::Relaxed);
     }
-    if prefix != "tree/" && !delimiter {
+    if part && !delimiter && fault == "parts-unordered" {
         page.reverse();
+    }
+    if !part && start == 1000 {
+        // The parts are there first.
+        thread::sleep(Duration::from_millis(200));
     }
     let body = page
         .iter()
@@ -9284,7 +9294,7 @@ fn serve_unordered_parts(
 fn find_lists_a_prefix_only_its_own_listing_may_list() {
     let temp = crate::test_support::tempdir().unwrap();
     let server = Server::start("parts-prefix-policy");
-    let find = |divide: bool, tuning: Option<&str>| {
+    let find = |divide: bool, more: &[&str]| {
         let process = server.command_for(temp.path(), "cp");
         let mut command = Command::new(process.get_program());
         for (name, value) in process.get_envs() {
@@ -9294,6 +9304,7 @@ fn find_lists_a_prefix_only_its_own_listing_may_list() {
             };
         }
         command.current_dir(temp.path());
+        command.env("SYQ_TEST_S3_ORDERED_LISTINGS", "1");
         if divide {
             command.env("SYQ_TEST_S3_DIVIDE_LISTINGS", "1");
         } else {
@@ -9311,19 +9322,23 @@ fn find_lists_a_prefix_only_its_own_listing_may_list() {
             "--s3-endpoint",
             &server.address,
         ]);
-        if let Some(tuning) = tuning {
-            command.args(["--performance-tuning", tuning]);
-        }
-        command.capture_output().unwrap()
+        command.args(more).capture_output().unwrap()
     };
     // 12,000 keys in 40 directories.
     let complete = 12_000 + 40;
-    // Divided into parts, or listed by directory where the store's order is
+    // Ranges only need the prefix itself. But with directories to ignore, divided
+    // into parts, or listed by directory where the store's order is
     // unknown, a narrower listing is refused. With nothing printed, the
     // listing starts over one page at a time; otherwise the error says what
     // to do.
     for divide in [true, false] {
-        let output = find(divide, None);
+        let output = find(divide, &[]);
+        assert!(output.status.success(), "{}", output_text(&output));
+        let found = String::from_utf8_lossy(&output.stdout);
+        let names: std::collections::BTreeSet<_> = found.lines().collect();
+        let counts = (found.lines().count(), names.len());
+        assert_eq!(counts, (complete, complete));
+        let output = find(divide, &["--ignore", "none/"]);
         if output.status.success() {
             assert_eq!(
                 String::from_utf8_lossy(&output.stdout).lines().count(),
@@ -9336,7 +9351,8 @@ fn find_lists_a_prefix_only_its_own_listing_may_list() {
                 output_text(&output)
             );
         }
-        let output = find(divide, Some("s3-requests=1"));
+        let whole = ["--ignore", "none/", "--performance-tuning", "s3-requests=1"];
+        let output = find(divide, &whole);
         assert!(output.status.success(), "{}", output_text(&output));
         assert_eq!(
             String::from_utf8_lossy(&output.stdout).lines().count(),
@@ -9380,12 +9396,9 @@ fn a_divided_listing_out_of_order_is_listed_again_whole() {
             "{command}: {}",
             output_text(&output)
         );
-        // Divided first, then listed again whole.
-        assert_eq!(
-            server.probes.load(Ordering::Relaxed),
-            2,
-            "{command}: listings of tree/"
-        );
+        // In ranges, in parts, and then whole.
+        let listings = server.probes.load(Ordering::Relaxed);
+        assert_eq!(listings, 3, "{command}");
         let (key, kind) = if command == "cp" {
             ("src", "trace")
         } else {

@@ -3,6 +3,7 @@
 //! This implementation uses bounded page-sized work and the listing command's
 //! own pattern semantics; no upstream source is copied.
 use super::pattern::Pattern;
+use crate::s3::spelling::composed;
 use anyhow::{ensure, Context, Result};
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use serde::Serialize;
@@ -11,15 +12,18 @@ use std::{
     future::Future,
     sync::atomic::{AtomicUsize, Ordering},
 };
+use tokio::sync::oneshot;
 
 pub(in crate::s3) mod levels;
 mod parts;
+mod ranges;
+pub(in crate::s3) use ranges::Misfit;
 pub(in crate::s3) mod split;
 
 const MAX_CHILDREN: usize = 256;
 const SPLIT_QUEUE_LIMIT: usize = 4096;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub(in crate::s3) struct Entry {
     pub key: String,
     pub size: u64,
@@ -102,6 +106,40 @@ impl Page {
     }
 }
 
+/// An order in which a service lists keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::s3) enum Order {
+    /// That of their bytes, as the service documents.
+    Documented,
+    /// The same, as far as tests have shown. So a listing has to show that it keeps to
+    /// it, as far as it can.
+    Bytes,
+    /// Also as tests have shown, that of their bytes once accents are composed.
+    /// Cloudflare R2 lists like this, but has had another order.
+    Composed,
+}
+
+impl Order {
+    /// Whether `key` comes after `other`.
+    fn follows(self, key: &str, other: &str) -> bool {
+        match self {
+            Self::Documented | Self::Bytes => key > other,
+            Self::Composed => composed(key) > composed(other),
+        }
+    }
+    /// Whether `entries` are in this order, and after `start`.
+    fn sorted(self, start: &str, entries: &[Entry]) -> bool {
+        let mut keys = entries.iter().map(|entry| entry.key.as_str());
+        keys.try_fold(start, |last, key| self.follows(key, last).then_some(key))
+            .is_some()
+    }
+    /// Whether what has been listed can be used before a page is whole, or where it
+    /// cannot be taken back.
+    pub fn is_settled(self) -> bool {
+        self != Self::Composed
+    }
+}
+
 pub(in crate::s3) trait Store {
     fn ordered(&self) -> bool {
         true
@@ -126,6 +164,19 @@ pub(in crate::s3) trait Store {
         false
     }
 
+    /// Whether requests whose answers are not needed any more have to end, as others
+    /// count with them.
+    fn waits(&self) -> bool {
+        false
+    }
+
+    /// The order of the keys, if the store is known to keep to it, and to return the
+    /// rest of the whole listing from any string on. Only then is a prefix listed in
+    /// ranges.
+    fn order(&self) -> Option<Order> {
+        None
+    }
+
     fn page(
         &self,
         prefix: &str,
@@ -133,6 +184,19 @@ pub(in crate::s3) trait Store {
         token: Option<&str>,
         start_after: Option<&str>,
     ) -> impl Future<Output = Result<Page>>;
+
+    /// [`Self::page`] without a delimiter. If others follow it, this may tell
+    /// `begun` the first objects of the page before the rest has arrived.
+    fn page_begun(
+        &self,
+        prefix: &str,
+        token: Option<&str>,
+        start_after: Option<&str>,
+        begun: oneshot::Sender<Vec<Entry>>,
+    ) -> impl Future<Output = Result<Page>> {
+        drop(begun);
+        self.page(prefix, false, token, start_after)
+    }
 }
 
 // A task can overlap a delimiter probe and a continuation page; bound actual
@@ -177,6 +241,12 @@ impl std::fmt::Display for Unordered {
 }
 impl std::error::Error for Unordered {}
 
+/// Whether a listing that divides a prefix failed because the keys did not come as it
+/// relies on. Another one can do without that.
+pub(in crate::s3) fn is_out_of_order(error: &anyhow::Error) -> bool {
+    error.is::<Unordered>() || error.is::<Misfit>()
+}
+
 /// The context of a failed listing of a narrower prefix that a listing in
 /// parts made: a policy may allow listing only the prefix itself.
 #[derive(Debug)]
@@ -192,6 +262,14 @@ fn refused(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<crate::s3::client::RequestFailure>()
         .is_some_and(crate::s3::client::RequestFailure::denied)
+}
+
+/// Whether the service understood a request and turned it down for good, as one
+/// that does not know a parameter can.
+fn turned_down(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<crate::s3::client::RequestFailure>()
+        .is_some_and(crate::s3::client::RequestFailure::turned_down)
 }
 
 /// Whether the store's listings may rely on UTF-8 byte order.
@@ -418,6 +496,11 @@ pub(in crate::s3) async fn read_after(
     start_after: Option<&str>,
 ) -> Result<Page> {
     let page = store.page(prefix, delimiter, token, start_after).await?;
+    check_page(page, prefix, delimiter, token)
+}
+
+/// A page, if it can be the answer to such a request.
+fn check_page(page: Page, prefix: &str, delimiter: bool, token: Option<&str>) -> Result<Page> {
     ensure!(
         page.entries.len() + page.prefixes.len() <= 1000,
         "S3 listing exceeded the requested page size"
@@ -772,10 +855,9 @@ pub(in crate::s3) async fn exact_in_directory(
 /// still be emitted, so callers must classify every entry themselves. With a
 /// concurrency of one, the listing stays flat apart from the lookahead.
 ///
-/// A listing in parts fails with [`Unordered`] when keys arrive out of order
-/// after part of it was handed to others; with a concurrency of one, or a
-/// store that does not divide, it is never in parts. A listing of a narrower
-/// prefix that fails, in parts or by directory, carries [`PartFailed`].
+/// With more, and without `prune`, it is a listing in `ranges`. This fails with
+/// [`Unordered`] if the store does not keep to what it needs. With `prune`,
+/// it is divided by directory ([`by_directory`]).
 pub(in crate::s3) async fn enumerate_prefix(
     store: &impl Store,
     prefix: &str,
@@ -787,8 +869,28 @@ pub(in crate::s3) async fn enumerate_prefix(
         (1..=256).contains(&concurrency),
         "concurrency must be between 1 and 256"
     );
+    if let Some(order) = store.order().filter(|_| concurrency > 1 && prune.is_none()) {
+        ranges::enumerate(store, prefix, order, concurrency, &mut emit).await?;
+        return Ok(Vec::new());
+    }
+    by_directory(store, prefix, concurrency, prune, &mut emit).await
+}
+
+/// [`enumerate_prefix`] with directories to skip, and where the order is not known.
+///
+/// A listing in parts fails with [`Unordered`] when keys arrive out of order
+/// after part of it was handed to others; with a concurrency of one, or a
+/// store that does not divide, it is never in parts. A listing of a narrower
+/// prefix that fails, in parts or by directory, carries [`PartFailed`].
+pub(super) async fn by_directory(
+    store: &impl Store,
+    prefix: &str,
+    concurrency: usize,
+    prune: Option<&Prune<'_>>,
+    emit: &mut impl FnMut(Entry) -> Result<()>,
+) -> Result<Vec<String>> {
     if in_parts(store, concurrency) {
-        return parts::enumerate_prefix(store, prefix, concurrency, prune, &mut emit).await;
+        return parts::enumerate_prefix(store, prefix, concurrency, prune, emit).await;
     }
     enumerate_jobs(
         store,
@@ -798,7 +900,7 @@ pub(in crate::s3) async fn enumerate_prefix(
         Job::Recursive {
             prefix: prefix.to_owned(),
         },
-        &mut emit,
+        emit,
     )
     .await
 }

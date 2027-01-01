@@ -2,12 +2,23 @@
 use super::spelling::{composed, decomposed, path_in, Form, Spelling};
 use std::{borrow::Cow, collections::BTreeSet, ffi::OsStr, os::unix::ffi::OsStrExt};
 
+/// A source prefix that was listed.
+#[derive(Clone)]
+pub(super) struct Listed {
+    pub prefix: String,
+    pub selection: crate::cli::SourceSelection,
+    /// Where its contents go.
+    pub path: String,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Plan {
     pub scopes: Vec<Vec<u8>>,
     pub claims: BTreeSet<Vec<u8>>,
     protected: BTreeSet<Vec<u8>>,
     files: BTreeSet<Vec<u8>>,
+    /// What comes from listings that rely on more than the service documents.
+    pub listed: Vec<Listed>,
     /// How the destination tells the paths above apart.
     spelling: Spelling,
 }
@@ -44,6 +55,10 @@ impl Plan {
     pub fn scope(&mut self, destination: &[u8]) {
         self.scopes.push(destination.to_vec());
         self.claim(destination);
+    }
+    /// How much it keeps. That only grows.
+    pub fn claimed(&self) -> usize {
+        self.claims.len() + self.files.len() + self.protected.len()
     }
     pub fn claim(&mut self, path: &[u8]) {
         self.claims.insert(self.spelling.of_path(path).into());

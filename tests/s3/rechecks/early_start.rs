@@ -353,7 +353,7 @@ fn a_directory_is_never_more_open_than_its_marker_beside_known_directories() {
 
 /// The same where parts of the listing reach directories before the rest does.
 #[test]
-fn a_directory_is_never_more_open_than_its_marker_in_a_listing_in_parts() {
+fn a_directory_is_never_more_open_than_its_marker_in_a_listing_in_ranges() {
     let directories = ["", "q/"].map(|q| (0..10).map(move |d| format!("d/p{d}/{q}")));
     let directories: Vec<_> = directories.into_iter().flatten().collect();
     let files = |directory: &String| {
@@ -377,8 +377,9 @@ fn a_directory_is_never_more_open_than_its_marker_in_a_listing_in_parts() {
         assert!(output.status.success(), "{}", output_text(&output));
         assert_eq!(seen, [0o700], "{directory}");
         let log = store.log();
-        let parts = log.iter().filter(|entry| entry.starts_with("LIST d/p"));
-        assert!(parts.count() > 3, "not in parts: {log:?}");
+        // It has 15 pages.
+        let lists = log.iter().filter(|entry| *entry == "LIST d/*");
+        assert!(lists.count() > 15, "not in ranges: {log:?}");
         let first = log.iter().position(|entry| entry.starts_with("GET"));
         let last = log.iter().rposition(|entry| entry.starts_with("LIST"));
         assert!(first < last, "{log:?}");
@@ -455,6 +456,47 @@ fn a_marker_that_comes_late_counts_even_if_the_listing_fails_then() {
     }
 }
 
+/// `syq find` can start over if the first page is out of order. It has printed nothing
+/// by then, not even a marker.
+#[test]
+fn a_find_starts_over_after_a_first_page_in_another_order() {
+    let keys = ["d/z", "d/p/", "d/a", "d/b"];
+    let store = listed(&keys, 2);
+    store.put("d/p/", b"", &[]);
+    *store.state.order.lock().unwrap() = keys.to_vec();
+    let mut find = store.command_of("find", &["--on", "s3://bucket", "d/"]);
+    let output = find.capture_output().unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    let mut found: Vec<_> = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    found.sort_unstable();
+    assert_eq!(found, ["d/a", "d/b", "d/p", "d/z"]);
+}
+
+/// Also if nothing can be listed any more once the order has turned out wrong.
+#[test]
+fn a_marker_that_comes_late_counts_even_if_the_listing_cannot_start_over() {
+    let store = late(&["d/a", "d/p/f", "d/p/", "d/z"], 2);
+    let first = store.state.held.lock().unwrap().clone().unwrap();
+    store.hold_all(move |state, request, from| {
+        if request == "LIST d/*" && from.is_none() {
+            let again = state.starts.load(Ordering::Relaxed) > 0;
+            state.unlisted.store(again, Ordering::Relaxed);
+        }
+        first(state, request, from)
+    });
+    let output = store.run(&["--from", "s3://bucket", "d", "--as", "out"]);
+    let text = output_text(&output);
+    assert!(
+        !output.status.success() && text.contains("AccessDenied"),
+        "{text}"
+    );
+    let found = std::fs::metadata(store.path("out/p")).unwrap();
+    assert_eq!(found.mode() & 0o777, 0o700, "{text}");
+}
+
 /// Where a store lists in another order than bytes, a marker could come after
 /// what is in its directory. Then the copy waits for the whole listing.
 #[test]
@@ -472,10 +514,15 @@ fn a_download_waits_for_a_listing_in_another_order() {
     assert!(last < first, "{log:?}");
 }
 
-/// A policy refuses the listings of directories that take the place of one of
-/// everything. That starts over, and nothing is copied or counted twice.
+/// A service lists in another order what comes after a key, or refuses that. Then the
+/// listing starts over, or goes on without. Nothing is copied or counted twice.
 #[test]
 fn a_listing_that_starts_over_copies_nothing_twice() {
+    for backwards in [true, false] {
+        starts_over(backwards);
+    }
+}
+fn starts_over(backwards: bool) {
     let directories = (0..40).flat_map(|d| (0..80).map(move |f| format!("d/e{d:02}/{f:02}")));
     let keys: Vec<_> = ["d/a".into(), "d/b".into()]
         .into_iter()
@@ -483,12 +530,20 @@ fn a_listing_that_starts_over_copies_nothing_twice() {
         .collect();
     let keys: Vec<_> = keys.iter().map(String::as_str).collect();
     let store = listed(&keys, 0);
-    *store.state.only.lock().unwrap() = Some("d/");
+    let state = &store.state;
+    state.backwards.store(backwards, Ordering::Relaxed);
+    state.from_start_only.store(!backwards, Ordering::Relaxed);
     let some = "--where=src.name = 'a' or src.path glob '**/e0?/79'";
     let counts = store.cp(&["--from", "s3://bucket", "d", some, "--as", "out"]);
+    // The user hears of it, once.
+    let said = store.said.lock().unwrap().clone();
+    let warned = said.matches("in another order than syq relies on").count();
+    assert_eq!(warned, usize::from(backwards), "{said}");
     let log = store.log();
-    let apart = log.iter().any(|entry| entry.starts_with("LIST d/e"));
-    assert!(apart, "not by directory: {log:?}");
+    let whole = log.iter().filter(|entry| *entry == "LIST d/*").count();
+    let starts = store.state.starts.load(Ordering::Relaxed);
+    assert!(whole > 1, "{log:?}");
+    assert_eq!(starts > 1, backwards, "{starts} listings");
     let copied: Vec<_> = (0..10).map(|d| format!("d/e{d:02}/79")).collect();
     let copied: Vec<_> = copied.iter().map(String::as_str).chain(["d/a"]).collect();
     assert_eq!(asked(&counts, "GET"), copied.len());
@@ -497,20 +552,148 @@ fn a_listing_that_starts_over_copies_nothing_twice() {
     assert!(said.contains("3,191"), "{said}");
 }
 
-/// So does a listing of several directories at once, those included that began
-/// before the first object was copied.
+/// Ranges rely on the order of the keys, so they are for services that are known to
+/// keep to one. What `syq find` has printed cannot be taken back, so there it has to
+/// be certain.
 #[test]
-fn a_request_limit_holds_for_listings_of_directories_beside_copies() {
+fn listings_are_in_ranges_only_where_the_order_is_known() {
+    let keys: Vec<_> = (0..3000).map(|f| format!("d/{f:04}")).collect();
+    let store = listed(&keys.iter().map(String::as_str).collect::<Vec<_>>(), 0);
+    store.state.slow.store(20, Ordering::Relaxed);
+    for (service, copies, finds) in [
+        ("s3.example.com", false, false),
+        ("storage.googleapis.com", true, true),
+        ("t3.storage.dev", true, true),
+        ("s3.eu-central-003.backblazeb2.com", true, true),
+        ("account.r2.cloudflarestorage.com", true, false),
+        ("r2.cloudflarestorage.com.example.com", false, false),
+        ("notgoogleapis.com", false, false),
+    ] {
+        let copy = ["--dry-run", "--from", "s3://bucket", "d", "--as", "out"];
+        let find = ["--on", "s3://bucket", "d"];
+        for (name, args, ranges) in [("cp", &copy[..], copies), ("find", &find, finds)] {
+            store.state.after_key.store(0, Ordering::Relaxed);
+            let mut command = store.command_of(name, args);
+            let known = format!("{}={service}", store.address);
+            command.env("SYQ_TEST_S3_KNOWN_AS", known);
+            let output = command.capture_output().unwrap();
+            assert!(output.status.success(), "{}", output_text(&output));
+            let asked = store.state.after_key.load(Ordering::Relaxed);
+            assert_eq!(asked > 0, ranges, "{name} {service}: {asked}");
+            if name == "find" {
+                let printed = String::from_utf8_lossy(&output.stdout);
+                let printed: std::collections::BTreeSet<_> = printed.lines().collect();
+                assert!(printed.iter().eq(&keys), "{service}: {}", printed.len());
+            }
+        }
+    }
+}
+
+/// Also when the listing has to start over: it first waits for what it has asked.
+#[test]
+fn a_request_limit_holds_for_a_listing_that_starts_over_beside_copies() {
+    let keys: Vec<_> = (0..4000).map(|f| format!("d/{f:04}")).collect();
+    let store = listed(&keys.iter().map(String::as_str).collect::<Vec<_>>(), 0);
+    store.state.slow.store(40, Ordering::Relaxed);
+    store.state.backwards.store(true, Ordering::Relaxed);
+    let some = "--where=src.path glob '**/0[0-3]*'";
+    let limit = "--resource-limits=s3-requests=4";
+    let counts = store.cp(&["--from", "s3://bucket", "d", some, limit, "--as", "out"]);
+    assert_eq!(asked(&counts, "GET"), 400);
+    assert!(store.state.starts.load(Ordering::Relaxed) > 1);
+    assert_eq!(store.state.most.load(Ordering::Relaxed), 4);
+}
+
+/// A listing in ranges relies on the order of keys, which most services do not document.
+/// So before pruning deletes the copy of an object that was not listed, the source is
+/// listed once more in another way. If that shows it, nothing is deleted.
+#[test]
+fn pruning_deletes_nothing_that_the_source_still_has() {
+    for (documented, checks) in [("0", true), ("1", false)] {
+        let keys: Vec<_> = (0..1500).map(|f| format!("d/{f:04}")).collect();
+        let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+        // One has a name with an accent, and one is the marker of a directory.
+        let keys = [&keys[..], &["d/e\u{301}", "d/private//"]].concat();
+        for missed in ["d/0700", "d/e\u{301}", "d/private//"] {
+            let store = listed_in(documented, &keys, 0);
+            store.put("d/private//", b"", &PRIVATE);
+            let copy = ["--from", "s3://bucket", "d", "--as", "out"];
+            store.cp(&copy);
+            let local = store.path(&format!("out/{}", missed[2..].trim_end_matches('/')));
+            let extra = store.path("out/old/extra");
+            let state = &store.state;
+            state.unlisted_once.store(true, Ordering::Relaxed);
+            let prune = |more: &[&str]| {
+                state.starts.store(0, Ordering::Relaxed);
+                let output = store.run(&[&copy[..], &["--prune"], more].concat());
+                let listings = state.starts.load(Ordering::Relaxed);
+                (output.status.success(), output_text(&output), listings)
+            };
+            // With nothing to delete, one listing is enough.
+            let (done, text, listings) = prune(&[]);
+            assert!(done && listings == 1, "{listings} {text}");
+
+            std::fs::create_dir(store.path("out/old")).unwrap();
+            std::fs::write(&extra, "x").unwrap();
+            *state.unlisted_key.lock().unwrap() = Some(missed);
+            for more in [&["--dry-run"][..], &["--prune-before"], &[]] {
+                if more.is_empty() && !checks {
+                    continue;
+                }
+                let (done, text, listings) = prune(more);
+                let case = format!("{missed} {more:?} {listings} {text}");
+                assert_eq!(done, !checks, "{case}");
+                assert_eq!(listings, 1 + usize::from(checks), "{case}");
+                assert_eq!(text.contains("nothing was deleted"), checks, "{case}");
+                let left = checks || more.contains(&"--dry-run");
+                assert_eq!((local.exists(), extra.exists()), (left, left), "{case}");
+            }
+            // What is really gone is deleted.
+            *state.unlisted_key.lock().unwrap() = None;
+            let (done, text, _) = prune(&[]);
+            assert!(done && !extra.exists() && local.exists(), "{text}");
+        }
+    }
+}
+
+/// The same for a copy between buckets. There an object can have the name of a directory,
+/// and keeping the one says nothing about the other.
+#[test]
+fn pruning_a_bucket_deletes_nothing_that_the_source_still_has() {
+    let keys: Vec<_> = (0..1200).map(|f| format!("backup/tree/{f:04}")).collect();
+    let store = listed(&keys.iter().map(String::as_str).collect::<Vec<_>>(), 0);
+    let prune = ["--srcs-in", "backup/tree", "--prune"];
+    store.between(&prune);
+    store.put("copy/0700/below", b"x", &[]);
+    *store.state.unlisted_key.lock().unwrap() = Some("backup/tree/0700");
+    store.state.unlisted_once.store(true, Ordering::Relaxed);
+    store.state.starts.store(0, Ordering::Relaxed);
+    let places = ["--into", "copy", "--to", "s3://bucket"];
+    let output = store.run(&[&["--from", "s3://bucket"][..], &prune, &places].concat());
+    let text = output_text(&output);
+    let refused = !output.status.success() && text.contains("nothing was deleted");
+    assert!(refused && text.contains("\"copy/0700\""), "{text}");
+    // The fixture cannot delete several objects at once.
+    *store.state.unlisted_key.lock().unwrap() = None;
+    store.between(&[&prune[..], &["--dry-run"]].concat());
+    let said = store.said.lock().unwrap().clone();
+    assert!(said.contains("1 deletion planned"), "{said}");
+}
+
+/// So does a listing in ranges, those included that began before the first object
+/// was copied.
+#[test]
+fn a_request_limit_holds_for_a_listing_in_ranges_beside_copies() {
     let directories = (0..40).flat_map(|d| (0..80).map(move |f| format!("d/e{d:02}/{f:02}")));
     let keys: Vec<_> = directories.collect();
     let keys: Vec<_> = keys.iter().map(String::as_str).collect();
     let store = listed(&keys, 0);
     store.state.slow.store(10, Ordering::Relaxed);
-    // All directories but the first few take long, until those are copied.
-    store.hold_all(|state, request, _| {
+    // All pages but the first take long, until some of that one is copied.
+    store.hold_all(|state, request, from| {
         let log = state.log.lock().unwrap();
         let reads = log.iter().filter(|entry| entry.starts_with("GET")).count();
-        !request.starts_with("LIST d/e") || request.starts_with("LIST d/e0") || reads >= 8
+        request != "LIST d/*" || from.is_none() || reads >= 8
     });
     // The first few of each directory.
     let some = "--where=src.path glob '**/0[0-7]'";
@@ -518,8 +701,8 @@ fn a_request_limit_holds_for_listings_of_directories_beside_copies() {
     let counts = store.cp(&["--from", "s3://bucket", "d", some, limit, "--as", "out"]);
     assert_eq!(asked(&counts, "GET"), 40 * 8);
     let log = store.log();
-    let apart = |entry: &&String| entry.starts_with("LIST d/e");
-    assert!(log.iter().filter(apart).count() > 3, "not by directory");
+    let lists = log.iter().filter(|entry| *entry == "LIST d/*").count();
+    assert!(lists > 4, "not in ranges: {lists}");
     assert_eq!(store.state.most.load(Ordering::Relaxed), 4);
 }
 
@@ -582,6 +765,21 @@ fn a_request_limit_holds_for_a_listing_beside_copies() {
     let args = ["--from", "s3://bucket", "--srcs-in", ".", "--into", "out"];
     store.cp(&[&args[..], &[limit]].concat());
     assert_eq!(store.state.most.load(Ordering::Relaxed), 2);
+}
+
+/// A download begins with the first objects of a page, while the rest is on its way.
+/// From then on, that page counts, too.
+#[test]
+fn a_download_begins_within_the_first_page_and_keeps_to_a_request_limit() {
+    let keys: Vec<_> = (0..1500).map(|f| format!("d/{f:04}")).collect();
+    let store = listed(&keys.iter().map(String::as_str).collect::<Vec<_>>(), 0);
+    store.state.slow.store(5, Ordering::Relaxed);
+    store.state.halves.store(16, Ordering::Relaxed);
+    let some = "--where=src.path glob '**/00*'";
+    let limit = "--resource-limits=s3-requests=4";
+    let counts = store.cp(&["--from", "s3://bucket", "d", some, limit, "--as", "out"]);
+    assert_eq!(asked(&counts, "GET"), 100);
+    assert_eq!(store.state.most.load(Ordering::Relaxed), 4);
 }
 
 /// How a move runs its copy.
