@@ -9538,6 +9538,17 @@ fn real_remote_spec(endpoint: &Endpoint) -> Option<&RemoteSpec> {
     }
 }
 
+// UDP can still answer after the first TCP probe. A later plan may
+// reserve fewer connections than this target for SSH or a UDP upload.
+fn may_adjust_start(src: &Endpoint, dst: &Endpoint, args: &Args) -> bool {
+    args.transfer.connections_default
+        && ((!src.is_remote() && real_remote_spec(dst).is_some_and(|s| asks_for_udp(args, s)))
+            || [src, dst]
+                .into_iter()
+                .filter_map(real_remote_spec)
+                .any(|s| s.data_transport() == DataTransport::Ssh))
+}
+
 fn selected_route(src: &Endpoint, dst: &Endpoint, args: &Args) -> String {
     let route = match (real_remote_spec(src), real_remote_spec(dst)) {
         (None, None) => args.output.plan_source_host.as_ref().map_or_else(
@@ -9570,7 +9581,13 @@ fn selected_route(src: &Endpoint, dst: &Endpoint, args: &Args) -> String {
         (false, 1) => "worker",
         (false, _) => "workers",
     };
-    let concurrency = if args.transfer.connections_default {
+    let concurrency = if may_adjust_start(src, dst, args) {
+        format!(
+            "target {} {} (auto-tuned)",
+            args.transfer.connections,
+            unit(args.transfer.connections)
+        )
+    } else if args.transfer.connections_default {
         format!(
             "{} initial {} (auto-tuned)",
             args.transfer.connections,

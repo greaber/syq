@@ -160,11 +160,29 @@ fn a_new_udp_upload_starts_with_four_even_ranges() {
         if create {
             fs::create_dir(&dst).unwrap();
         }
+        if placement == "--as" {
+            let dry = command(&t, false)
+                .arg("--dry-run")
+                .arg(&src)
+                .args(["--to", "127.0.0.1", placement])
+                .arg(&dst)
+                .run()
+                .unwrap();
+            assert_output_ok(&dry);
+            let plan = String::from_utf8_lossy(&dry.stdout);
+            assert!(
+                plan.contains("target 16 connections (auto-tuned)"),
+                "{plan}"
+            );
+            assert!(!dst.exists());
+        }
         let out = command(&t, false)
             .arg(&src)
             .args(["--to", "127.0.0.1", placement])
             .arg(&dst)
             .env("SYQ_TUNING_HISTORY", &history)
+            // Both missing targets exercise the path with a known size.
+            .env("SYQ_TEST_SCAN_AHEAD_WAIT", "1")
             .env("SYQ_TEST_WORKER_EVENTS", &events)
             .run()
             .unwrap();
@@ -192,7 +210,10 @@ fn a_new_udp_upload_starts_with_four_even_ranges() {
             .filter(|line| line.starts_with("range "))
             .map(|line| line.rsplit_once(' ').unwrap().1.parse::<u64>().unwrap())
             .collect();
-        assert_eq!(sizes, [RANGE; 4], "{events}");
+        // A slow worker can hand back part of its share. The scheduler
+        // test checks the four exact spans before any worker can do so.
+        assert_eq!(sizes.iter().sum::<u64>(), 4 * RANGE, "{events}");
+        assert!(sizes.iter().all(|&n| n <= RANGE), "{events}");
     }
 }
 

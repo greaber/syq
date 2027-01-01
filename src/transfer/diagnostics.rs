@@ -251,17 +251,7 @@ pub(super) fn print_transport_diagnostics(
     if !remote {
         crate::output::diagnostic!("syq: transport: local filesystem");
     }
-    // The completed plan can still adjust an SSH or UDP upload start.
-    let may_adjust_start = args.transfer.connections_default
-        && [src, dst]
-            .into_iter()
-            .filter_map(real_remote_spec)
-            .any(|spec| match spec.data_transport() {
-                DataTransport::Ssh => true,
-                DataTransport::Udp => !src.is_remote(),
-                DataTransport::EncryptedTcp | DataTransport::UnencryptedTcp => false,
-            });
-    if may_adjust_start {
+    if may_adjust_start(src, dst, args) {
         let dry = if args.dry_run {
             "; dry-run starts no workers"
         } else {
