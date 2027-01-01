@@ -963,6 +963,10 @@ async fn small_downloads_start_by_how_long_each_takes() {
     }
 }
 
+fn new(_: usize) -> Option<Listed> {
+    Some(Listed::Absent)
+}
+
 /// Uploads of files that take a while to send start with fewer requests where the service
 /// answers soon, and may go on with more where it does not. Tigris keeps the usual start
 /// here, too, and so do fixed numbers.
@@ -1006,7 +1010,7 @@ async fn uploads_start_by_how_long_each_takes() {
         let (engine, _temp) = route_engine("upload", &flags);
         engine.tuning.observe_control(Duration::from_millis(ms));
         let files = std::iter::repeat_n(kib << 10, 1200);
-        engine.object_workers(files).unwrap();
+        engine.batch_workers(files, new).unwrap();
         let requests = &engine.tuning.requests;
         let found = (requests.limit(), requests.gradual(), requests.widens_to());
         assert_eq!(found, start, "{endpoint} {ms} ms {kib} KiB {extra}");
@@ -1025,7 +1029,7 @@ async fn uploads_start_by_how_long_each_takes() {
     near.tuning
         .observe_answers(Duration::from_millis(30), Duration::from_millis(12));
     for (kib, start) in [(300, (64, false, None)), (2048, (32, false, Some(85)))] {
-        near.object_workers(std::iter::repeat_n(kib << 10, 1000))
+        near.batch_workers(std::iter::repeat_n(kib << 10, 1000), new)
             .unwrap();
         let requests = &near.tuning.requests;
         let found = (requests.limit(), requests.gradual(), requests.widens_to());
@@ -1040,6 +1044,54 @@ async fn uploads_start_by_how_long_each_takes() {
         };
         engine.batch_workers(files, listed).unwrap();
         assert_eq!(engine.tuning.request_limit(), start, "{there}");
+    }
+}
+
+/// Small files to a service nearby start with no more than they pay for.
+#[tokio::test]
+async fn small_uploads_nearby_start_with_fewer() {
+    crate::raise_nofile();
+    let usual = tuning::INITIAL_REQUESTS;
+    for (ms, round, kib, start) in [
+        (36, 6, 32, (468, true)),
+        (36, 6, 100, (234, true)),
+        (36, 6, 200, (180, true)),
+        (36, 6, 512, (146, true)),
+        (36, 6, 1023, (135, true)),
+        (90, 6, 32, (1096, true)),
+        (90, 8, 100, (512, true)),
+        // Over a longer round trip, and for larger files, as before.
+        (36, 9, 512, (221, true)),
+        (36, 9, 255, (1028, false)),
+        (36, 6, 2 << 10, (usual, false)),
+    ] {
+        let (engine, _temp) = route_engine("upload", &[]);
+        engine.tuning.observe_control(Duration::from_millis(ms));
+        let round = Duration::from_millis(round);
+        engine.tuning.ahead().set_round(round);
+        let files = std::iter::repeat_n(kib << 10, 4000);
+        engine.batch_workers(files, new).unwrap();
+        let requests = &engine.tuning.requests;
+        let found = (requests.limit(), requests.gradual());
+        assert_eq!(found, start, "{ms} and {round:?}, {kib} KiB");
+    }
+    // A file that may be there gets a question first, which may be all it needs.
+    let (engine, _temp) = route_engine("upload", &[]);
+    engine.tuning.observe_control(Duration::from_millis(36));
+    engine.tuning.ahead().set_round(Duration::from_millis(6));
+    let same = Some(Listed::Present(100 << 10));
+    for (others, fewer) in [(500, true), (501, false)] {
+        for other in [None, Some(Listed::Unknown), same] {
+            let files = std::iter::repeat_n(100 << 10, 4000);
+            let listed = |i| match i % 2 {
+                _ if i < others => other,
+                0 => new(i),
+                _ => Some(Listed::Present(7)),
+            };
+            engine.batch_workers(files, listed).unwrap();
+            let limit = engine.tuning.request_limit();
+            assert_eq!(limit == 234, fewer, "{others} {other:?}");
+        }
     }
 }
 
