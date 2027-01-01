@@ -2721,6 +2721,19 @@ fn parts_divide_a_batch_evenly_among_the_requests_it_starts_with() {
     ] {
         assert_eq!(automatic_upload_part(part * MIB, size * MIB), usable);
     }
+    for (old, size, planned, part) in [
+        (16, 20, 24, 16),
+        (16, 100, 8, 16),
+        // That cannot go on, and this does not go in one request.
+        (18, 20, 24, 16),
+        (18, 100, 8, 8),
+        // So large a file needs larger parts than usual.
+        (17, 160 << 10, 17, 17),
+    ] {
+        let parts = (planned * MIB, 16 * MIB);
+        let found = resumable_upload_part(old * MIB, size * MIB, parts);
+        assert_eq!(found, part * MIB, "{old} {size}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -2784,6 +2797,17 @@ fn a_lone_cold_response_keeps_the_wide_start_until_a_warm_one_arrives() {
     assert!(!tuning.far() && !tuning.local());
     tuning.control.observe(Duration::from_micros(500));
     assert!(tuning.local());
+    // What a first answer takes is told from either kind, and not by a name that took long
+    // to look up.
+    for (cold, warm, answer) in [(30, None, 30), (30, Some(14), 30), (200, Some(10), 25)] {
+        let tuning = new_tuning(false, true);
+        assert_eq!(tuning.first_answer(), None);
+        tuning.control.observe_first(Duration::from_millis(cold));
+        if let Some(warm) = warm {
+            tuning.control.observe(Duration::from_millis(warm));
+        }
+        assert_eq!(tuning.first_answer(), Some(Duration::from_millis(answer)));
+    }
     // Tigris uploads keep the usual start however far the endpoint is.
     let tigris = new_tuning(true, true);
     tigris.control.observe(Duration::from_millis(90));

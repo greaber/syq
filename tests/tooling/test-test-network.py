@@ -208,6 +208,26 @@ time.sleep(300)
             children.return_value.run.side_effect = run
             return rust.main(), calls
 
+    def test_macos_hands_over_with_a_cache_of_its_own(self):
+        class HandedOver(Exception):
+            pass
+
+        with tempfile.TemporaryDirectory() as work:
+            old = Path(work) / "target" / "test-user" / "cache" / "old"
+            old.mkdir(parents=True)
+            with patch.object(rust, "ROOT", Path(work)), patch.object(os, "chdir"), \
+                    patch.object(sys, "platform", "darwin"), \
+                    patch.object(sys, "argv", ["test.py", "--test", "local", "--", "--exact", "name"]), \
+                    patch.object(os, "execvp", side_effect=HandedOver) as handed_over:
+                with self.assertRaises(HandedOver):
+                    rust.main()
+            self.assertFalse(old.exists())
+            program, args = handed_over.call_args.args
+            self.assertEqual(program, "env")
+            self.assertIn(f"XDG_CACHE_HOME={old.parent}", args)
+            self.assertEqual(args[args.index("cargo"):], [
+                "cargo", "nextest", "run", "--locked", "--test", "local", "--", "--exact", "name"])
+
     def test_target_symlink_outside_checkout(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work) / "checkout"

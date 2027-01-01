@@ -145,6 +145,29 @@ pub(crate) fn is_replace_required_wire(error: &WireError) -> bool {
     replace_reason_wire(error).is_some()
 }
 
+/// The copy is to begin the file at `label` anew (`WireIoKind::StartOver`).
+pub(super) fn start_over(label: &Path) -> anyhow::Error {
+    anyhow::Error::new(WireError {
+        message: format!(
+            "{} is not the file that an earlier attempt wrote",
+            label.display()
+        ),
+        io_kind: Some(WireIoKind::StartOver),
+        raw_os_error: None,
+        condition_not_met: false,
+    })
+}
+
+/// Whether `error` says so.
+pub(crate) fn starts_over(error: &anyhow::Error) -> bool {
+    crate::conn::wire_error_of(error).is_some_and(starts_over_wire)
+}
+
+/// The same for an error the receiver sent.
+pub(crate) fn starts_over_wire(error: &WireError) -> bool {
+    matches!(error.io_kind, Some(WireIoKind::StartOver))
+}
+
 /// Whether applying `meta` under `flags` through `file`, whose metadata
 /// `current` was read through it, would change anything that needs the
 /// receiver to vouch for the file: anything, as the metadata step judges it
