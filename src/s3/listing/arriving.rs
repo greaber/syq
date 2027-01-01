@@ -18,7 +18,7 @@ use aws_smithy_runtime_api::{
     client::{
         interceptors::{
             context::{
-                BeforeDeserializationInterceptorContextMut, BeforeTransmitInterceptorContextRef,
+                BeforeDeserializationInterceptorContextMut, BeforeTransmitInterceptorContextMut,
                 FinalizerInterceptorContextRef,
             },
             Intercept,
@@ -36,7 +36,7 @@ use std::{
     sync::{Arc, Mutex},
     task::{ready, Context, Poll},
 };
-use tokio::sync::{mpsc::UnboundedSender, oneshot};
+use tokio::sync::mpsc::UnboundedSender;
 
 /// A copy can start on the next source while a request for the previous one
 /// still holds a slot. Dropping the copy aborts any that are left.
@@ -59,14 +59,13 @@ impl Pending {
 }
 
 /// A page can wait for admission or a retry without a request outstanding.
-/// If it is discarded during an attempt, tell the task keeping its slot
-/// when that attempt ends. The SDK must not start another one.
+/// If it is discarded during an attempt, that attempt is the last.
 #[derive(Debug, Default)]
 enum Attempt {
     #[default]
     Idle,
     Sent,
-    Last(Option<oneshot::Sender<()>>),
+    Last,
 }
 
 impl Reader {
@@ -90,18 +89,11 @@ impl Reader {
                 if !matches!(shared.attempt, Attempt::Sent) {
                     return;
                 }
-                let (tell, told) = oneshot::channel();
-                shared.attempt = Attempt::Last(Some(tell));
+                shared.attempt = Attempt::Last;
                 drop(shared);
                 let mut tasks = self.pending.0.lock().unwrap();
                 while tasks.try_join_next().is_some() {}
-                tasks.spawn(async move {
-                    tokio::select! {
-                        biased;
-                        _ = told => {}
-                        _ = page => {}
-                    }
-                });
+                tasks.spawn(async move { drop(page.await) });
             }
         }
 
@@ -521,33 +513,40 @@ impl Reader {
     }
 }
 
+/// The request is going to storage. Before this point a listing can still
+/// give up on it, for instance while another machine signs it.
+pub(in crate::s3) fn sent(request: &aws_smithy_runtime_api::client::orchestrator::HttpRequest) {
+    if let Some(reader) = request.extension::<Reader>() {
+        reader.0.lock().unwrap().attempt = Attempt::Sent;
+    }
+}
+
 impl Intercept for Reader {
     fn name(&self) -> &'static str {
         "SyqS3ListingReader"
     }
-    fn read_before_transmit(
+    fn modify_before_transmit(
         &self,
-        _: &BeforeTransmitInterceptorContextRef<'_>,
+        context: &mut BeforeTransmitInterceptorContextMut<'_>,
         _: &RuntimeComponents,
         _: &mut ConfigBag,
     ) -> Result<(), BoxError> {
-        let mut shared = self.0.lock().unwrap();
-        if matches!(shared.attempt, Attempt::Last(_)) {
-            return Err("listing already finished".into());
+        if SLOT.try_with(|_| ()).is_ok() {
+            context.request_mut().add_extension(self.clone());
         }
-        shared.attempt = Attempt::Sent;
         Ok(())
     }
     fn read_after_attempt(
         &self,
         _: &FinalizerInterceptorContextRef<'_>,
         _: &RuntimeComponents,
-        _: &mut ConfigBag,
+        cfg: &mut ConfigBag,
     ) -> Result<(), BoxError> {
         let mut shared = self.0.lock().unwrap();
-        if let Attempt::Last(tell) = &mut shared.attempt {
-            // A retry can start in this same poll, so keep the Last state.
-            drop(tell.take());
+        if matches!(shared.attempt, Attempt::Last) {
+            // This runs before the SDK decides whether to retry. It can
+            // otherwise start the next attempt in the very same poll.
+            crate::s3::client::last_listing_attempt(cfg);
         } else {
             shared.attempt = Attempt::Idle;
         }

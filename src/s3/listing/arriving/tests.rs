@@ -387,7 +387,7 @@ async fn only_the_outstanding_attempt_has_to_finish() {
         }
     }
 
-    for refused in [false, true] {
+    for (refused, fixed) in [(false, true), (true, true), (true, false)] {
         let response = page("", OBJECT, LAST);
         let first = if refused {
             REFUSED.to_owned()
@@ -403,7 +403,10 @@ async fn only_the_outstanding_attempt_has_to_finish() {
             bucket: "bucket".into(),
             divides: false,
         };
-        let budget = Arc::new(crate::s3::tuning::Budget::new(Some(1), None));
+        let budget = Arc::new(crate::s3::tuning::Budget::new(
+            fixed.then_some(1),
+            (!fixed).then_some(1),
+        ));
         let pending = Pending::default();
         let request = store.page("p/", false, None, None);
         let mut listing = Box::pin(pending.run(budget.acquire().await, request));
@@ -423,12 +426,33 @@ async fn only_the_outstanding_attempt_has_to_finish() {
 
 #[tokio::test]
 async fn a_discarded_page_skips_an_attempt_it_has_not_sent() {
+    use aws_smithy_runtime_api::client::http::{http_client_fn, SharedHttpConnector};
+
+    // Like a connector waiting on another machine for a signature. The
+    // SDK is ready to transmit, but the storage transport has seen nothing.
+    #[derive(Debug, Clone, Default)]
+    struct Signing(Arc<tokio::sync::Notify>);
+    impl HttpConnector for Signing {
+        fn call(&self, _: HttpRequest) -> HttpConnectorFuture {
+            self.0.notify_one();
+            HttpConnectorFuture::new(std::future::pending())
+        }
+    }
+
+    let mut store = store([], 64);
+    let signing = Signing::default();
+    let asked = signing.0.clone();
+    let transport = http_client_fn(move |_, _| SharedHttpConnector::new(signing.clone()));
+    let config = store.client.config().to_builder().http_client(transport);
+    store.client = aws_sdk_s3::Client::from_conf(config.build());
     let budget = Arc::new(crate::s3::tuning::Budget::new(Some(1), None));
     let pending = Pending::default();
-    let reader = Reader::new(None, false);
-    let unsent = reader.request(std::future::pending::<()>());
+    let unsent = store.page("p/", true, None, None);
     let mut listing = Box::pin(pending.run(budget.acquire().await, unsent));
-    assert!(futures_util::poll!(&mut listing).is_pending());
+    tokio::select! {
+        _ = &mut listing => panic!("finished before signing"),
+        () = asked.notified() => {}
+    }
     drop(listing);
     assert_eq!(budget.in_flight(), 0);
     assert!(pending.0.lock().unwrap().is_empty());

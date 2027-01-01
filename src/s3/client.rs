@@ -95,8 +95,8 @@ pub(super) fn without_sdk_retries() -> aws_sdk_s3::config::Builder {
         .interceptor(OwnRetries)
 }
 
-/// Marks a request retried by syq's own loop, which reports its outcome to
-/// the outage stop itself.
+/// A request whose result the SDK should not report to the outage stop.
+/// Usually syq's own retry loop does that.
 #[derive(Debug)]
 struct OwnRetries;
 impl aws_smithy_types::config_bag::Storable for OwnRetries {
@@ -114,6 +114,13 @@ impl Intercept for OwnRetries {
         cfg.interceptor_state().store_put(OwnRetries);
         Ok(())
     }
+}
+
+/// The service's answer still counts towards request limits, including a
+/// refusal. A discarded page has no more attempts and no result to report.
+pub(super) fn last_listing_attempt(cfg: &mut ConfigBag) {
+    cfg.interceptor_state().store_put(RetryConfig::disabled());
+    cfg.interceptor_state().store_put(OwnRetries);
 }
 
 /// Establishing a TCP/TLS connection must complete within this limit.
@@ -2164,26 +2171,15 @@ pub(super) async fn list_limited(
                 let (tell, mut told) = unbounded_channel();
                 let keys = self.inner.keys(prefix, token, start_after, most, tell);
                 tokio::pin!(keys);
-                let first = tokio::select! {
-                    biased;
-                    Some(first) = told.recv() => first,
-                    keys = &mut keys => {
-                        // All of it came at once.
-                        while let Ok(some) = told.try_recv() {
-                            let _ = begun.send(some);
-                        }
-                        return keys;
-                    }
-                };
-                // Copies can begin with these. A limited listing already
-                // has its slot for this page.
-                self.goes_on.store(true, Relaxed);
-                // The listing may have ended.
-                let _ = begun.send(first);
                 loop {
                     tokio::select! {
                         biased;
-                        Some(more) = told.recv() => drop(begun.send(more)),
+                        Some(more) = told.recv() => {
+                            // Copies can begin with these before the request
+                            // finishes. A limited listing already has its slot.
+                            self.goes_on.store(true, Relaxed);
+                            let _ = begun.send(more);
+                        }
                         keys = &mut keys => {
                             while let Ok(more) = told.try_recv() {
                                 let _ = begun.send(more);

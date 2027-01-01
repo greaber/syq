@@ -181,6 +181,17 @@ async fn copy(
     argv: &[&str],
     signs: Signer,
 ) -> (Arc<Engine>, Arc<Authorization>, Result<()>) {
+    let (engine, authorization) = prepare(bucket, argv, signs);
+    let copied = tokio::time::timeout(Duration::from_secs(60), engine.clone().copy());
+    let copied = copied.await.expect("the copy ends");
+    (engine, authorization, copied)
+}
+
+fn prepare(
+    bucket: &Arc<Bucket>,
+    argv: &[&str],
+    signs: Signer,
+) -> (Arc<Engine>, Arc<Authorization>) {
     use aws_sdk_s3::config::{Builder, Credentials, Region};
     // Copies overlap with lookups only where enough files can be open.
     crate::raise_nofile();
@@ -238,10 +249,7 @@ async fn copy(
     engine.client = aws_sdk_s3::Client::from_conf(config.build());
     engine.tuning.observe_control(ANSWER);
     bucket.interrupted.set(engine.cancelled.clone()).unwrap();
-    let engine = Arc::new(engine);
-    let copied = tokio::time::timeout(Duration::from_secs(60), engine.clone().copy());
-    let copied = copied.await.expect("the copy ends");
-    (engine, authorization, copied)
+    (Arc::new(engine), authorization)
 }
 
 fn copied(into: &std::path::Path) -> usize {
@@ -317,6 +325,39 @@ async fn a_limit_of_the_user_covers_lookups_which_come_first() {
             assert_eq!(bucket.most.load(Relaxed), most, "{limit:?}");
             assert!(bucket.looks_up_first(), "{limit:?}");
         }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn signed_lookups_share_the_limit_with_an_outstanding_listing() {
+    for limit in [
+        "--performance-tuning=s3-requests=3",
+        "--resource-limits=s3-requests=3",
+    ] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let into = temp.path().join("into");
+        let argv = [
+            "cp",
+            "--from",
+            "s3://fixture",
+            "--srcs-in",
+            "tree",
+            limit,
+            "--into",
+            into.to_str().unwrap(),
+        ];
+        let bucket = Arc::new(Bucket::holding(24));
+        let (engine, _authorization) = prepare(&bucket, &argv, Signs);
+        // One slot is still held by a page of a previous listing. The
+        // lookups and downloads can use the other two without waiting.
+        let _listing = engine.source_requests().acquire().await;
+        tokio::time::timeout(60 * SECOND, engine.clone().copy())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(copied(&into), 24);
+        assert_eq!(bucket.most.load(Relaxed), 2, "{limit}");
+        assert!(bucket.looks_up_first());
     }
 }
 

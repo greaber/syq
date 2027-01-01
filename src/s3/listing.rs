@@ -9,7 +9,7 @@ pub(super) mod pattern;
 mod tests;
 
 use anyhow::{Context, Result};
-pub(super) use arriving::Pending;
+pub(super) use arriving::{sent, Pending};
 use arriving::{Listed, Reader};
 use block::Block;
 use engine::{Begun, Entry, Keys, Order, Page, Store};

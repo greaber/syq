@@ -829,9 +829,11 @@ fn a_late_directory_answer_still_counts_against_the_request_limit() {
         "--resource-limits=s3-requests=3",
     ] {
         let store = Store::new();
+        // Two short pages, too few keys to note where to divide them.
+        store.state.page.store(120, Ordering::Relaxed);
         for root in ["one", "two"] {
             for dir in ["a", "b"] {
-                for i in 0..700 {
+                for i in 0..100 {
                     store.put(&format!("{root}/{dir}/{i:05}"), b"x", &[]);
                 }
             }
@@ -852,26 +854,22 @@ fn a_late_directory_answer_still_counts_against_the_request_limit() {
         store.state.slow.store(25, Ordering::Relaxed);
         // Delay the delimiter request, leaving the recursive pages free to
         // finish. Three more requests can be ready as soon as they do.
-        let started = std::sync::OnceLock::new();
+        let started = AtomicBool::new(false);
         store.hold_all(move |state, request, from| {
             // Arrange for the last recursive page to arrive first, even
             // if the mock service accepted the two requests out of order.
             if request == "LIST one/*" && from.is_some() {
-                return started.get().is_some();
+                return started.load(Ordering::Relaxed);
             }
             if request != "LIST one/" {
                 return true;
             }
-            let elapsed = started.get_or_init(std::time::Instant::now).elapsed();
-            elapsed >= Duration::from_millis(200)
-                && state
-                    .log
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|name| *name == "LIST one/*")
-                    .count()
-                    >= 2
+            started.store(true, Ordering::Relaxed);
+            // The first page of two/ can come early. Its continuation
+            // needs a slot after one/ has finished its recursive listing.
+            let log = state.log.lock().unwrap();
+            log.iter().filter(|name| *name == "LIST one/*").count() >= 2
+                && log.iter().filter(|name| *name == "LIST two/*").count() >= 2
         });
         store.state.most.store(0, Ordering::Relaxed);
         let counts = store.cp(&[&args[..], &[limit]].concat());
@@ -886,16 +884,9 @@ fn a_late_directory_answer_still_counts_against_the_request_limit() {
         }
         let most = store.state.most.load(Ordering::Relaxed);
         assert!(most <= 3, "{limit}: {most}, {:?}", store.log());
-        assert_eq!(
-            store
-                .log()
-                .iter()
-                .filter(|name| *name == "LIST one/")
-                .count(),
-            1,
-            "{limit}: {:?}",
-            store.log()
-        );
+        let log = store.log();
+        let delayed = log.iter().filter(|name| *name == "LIST one/").count();
+        assert_eq!(delayed, 1, "{limit}: {log:?}");
     }
 }
 
