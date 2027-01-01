@@ -74,13 +74,19 @@ fn run_beside_tcp(t: &Tmp, pull: bool, dst: &str, add: impl Fn(&mut Command)) ->
 }
 
 /// Repeat a `copy` to `dst` until it finds out whether UDP or another way is faster, which it
-/// says with `SYQ_DEBUG`. On a busy machine, it may have copied everything before.
+/// says with `SYQ_DEBUG`. On a busy machine, it may have copied everything before. Or all stood
+/// still for some seconds, and not only the other way: UDP reaches 6 MiB/s and more here.
 fn until_compared(t: &Tmp, dst: &str, copy: impl Fn() -> Output) -> Output {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         let out = copy();
         let log = stderr_of(&out);
-        if log.contains("UDP reached") {
+        let said = log.lines().find(|line| line.contains("UDP reached"));
+        let stood_still = |said: &str| {
+            let (udp, other) = said.split_once(", and ").unwrap();
+            !udp.ends_with("MiB/s") && other.contains(" 0 B/s")
+        };
+        if said.is_some_and(|said| !stood_still(said)) {
             return out;
         }
         // It has to be right all the same.
@@ -119,6 +125,110 @@ fn assert_copied(t: &Tmp) {
     }
     for name in ["large", "other/large"] {
         assert!(read(&t.path(&format!("dst/{name}"))) == read(&t.path(&format!("src/{name}"))));
+    }
+}
+
+#[test]
+fn a_copy_tells_what_it_knows_from_earlier_ones_and_where_that_is() {
+    let t = Tmp::new();
+    write(&t.path("src/file"), b"contents");
+    let copy = || {
+        let mut command = command(&t, true);
+        // Only then does it know from which network it reaches the server.
+        command.env("FAKE_SSH_CONNECTION", "127.0.0.1 40000 127.0.0.1 22");
+        let out = command.args(paths(&t, true)).run().unwrap();
+        assert_output_ok(&out);
+        let lines = stderr_of(&out);
+        let told = lines
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("from earlier copies: "));
+        told.map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert_eq!(copy(), [""; 0]);
+    let told = copy();
+    let (file, _) = &connection_memories(&t)[0];
+    let is_it = |it: &String| {
+        it.starts_with("its data port answered ") && it.ends_with(&format!(" ago ({file:?})"))
+    };
+    assert!(told.iter().any(is_it), "{file:?}: {told:?}");
+}
+
+#[test]
+fn a_new_udp_upload_starts_with_four_even_ranges() {
+    const RANGE: u64 = 56 << 20;
+    for (placement, create) in [("--into", true), ("--into", false), ("--as", false)] {
+        let t = Tmp::new();
+        let src = t.path("file");
+        let dst = t.path("dst");
+        let history = t.path("history.sqlite");
+        let events = t.path("events");
+        let results = t.path("results.ndjson");
+        File::create(&src).unwrap().set_len(4 * RANGE).unwrap();
+        if create {
+            fs::create_dir(&dst).unwrap();
+        }
+        if placement == "--as" {
+            let dry = command(&t, false)
+                .arg("--dry-run")
+                .arg(&src)
+                .args(["--to", "127.0.0.1", placement])
+                .arg(&dst)
+                .run()
+                .unwrap();
+            assert_output_ok(&dry);
+            let plan = String::from_utf8_lossy(&dry.stdout);
+            assert!(
+                plan.contains("target 16 connections (auto-tuned)"),
+                "{plan}"
+            );
+            assert!(!dst.exists());
+        }
+        let out = command(&t, false)
+            .arg(&src)
+            .args(["--to", "127.0.0.1", placement])
+            .arg(&dst)
+            .arg("--results")
+            .arg(&results)
+            .env("SYQ_TUNING_HISTORY", &history)
+            // Both missing targets exercise the path with a known size.
+            .env("SYQ_TEST_SCAN_AHEAD_WAIT", "1")
+            .env("SYQ_TEST_WORKER_EVENTS", &events)
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        let log = stderr_of(&out);
+        assert!(log.contains("transport: encrypted UDP"), "{log}");
+        assert_eq!(
+            started_workers(&history).0,
+            4,
+            "{placement} {create}: {log}"
+        );
+        assert!(
+            log.contains("UDP upload: starting with 4 connections"),
+            "{log}"
+        );
+        assert!(!log.contains("starting with 16 connections"), "{log}");
+        let db = rusqlite::Connection::open(history).unwrap();
+        let learned: i64 = db
+            .query_row("SELECT count(*) FROM learned", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(learned, 0);
+        let events = fs::read_to_string(events).unwrap();
+        let sizes: Vec<_> = events
+            .lines()
+            .filter(|line| line.starts_with("range "))
+            .map(|line| line.rsplit_once(' ').unwrap().1.parse::<u64>().unwrap())
+            .collect();
+        // A worker can refill its pipeline with part of another share.
+        // Only the terminal total includes those bytes in every case.
+        assert!(
+            !sizes.is_empty() && sizes.iter().all(|&n| n <= RANGE),
+            "{events}"
+        );
+        let records = fs::read_to_string(results).unwrap();
+        let summary: serde_json::Value =
+            serde_json::from_str(records.lines().last().unwrap()).unwrap();
+        assert_eq!(summary["bytes_transferred"], 4 * RANGE, "{summary}");
     }
 }
 

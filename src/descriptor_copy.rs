@@ -82,6 +82,14 @@ pub(crate) struct StreamPlacement {
     pub(crate) admission: Option<u64>,
 }
 
+impl StreamPlacement {
+    /// Whether the file itself must be new, and not the directory it goes to.
+    fn is_new_file(&self) -> bool {
+        let exact = self.name.is_none() && !self.in_mapping;
+        exact && self.existence == crate::cli::Existence::New
+    }
+}
+
 // Carried by the trailing DescriptorCopy request, behind the exact-build
 // handshake. Only unrestricted control sessions may use this protocol;
 // it never interprets grants or existing recovery records.

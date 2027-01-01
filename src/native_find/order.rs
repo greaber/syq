@@ -1,4 +1,4 @@
-use super::{Options, Printer, Record};
+use super::{kind_name, Format, Kind, Options, Printer, Record};
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::{cmp::Ordering, collections::BinaryHeap, io::Write, str::FromStr};
@@ -39,33 +39,63 @@ impl FromStr for Sort {
     }
 }
 
-/// All members of one heap use the same sort specification. Equal primary
-/// keys always use ascending path bytes, including in descending order.
-struct Row {
-    sort: Sort,
-    path: Vec<u8>,
-    number: Option<i128>,
-    kind: &'static str,
-    // Keep formatting errors with the row. A discarded row need never be
-    // representable in the output format (e.g. a non-UTF-8 path in JSON).
-    output: Result<Vec<u8>>,
+/// Each sort uses one value type, with missing values ordered first.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Key {
+    Missing,
+    Size(u64),
+    Time(i64, u32),
+    Depth(usize),
+    // Compare the path from this byte on. Find the basename just once.
+    PathFrom(usize),
 }
 
-impl Ord for Row {
-    fn cmp(&self, other: &Self) -> Ordering {
-        let primary = match self.sort.field {
-            Field::Path => self.path.cmp(&other.path),
-            Field::Name => basename(&self.path).cmp(basename(&other.path)),
-            _ => self.number.cmp(&other.number),
+/// Where to find a retained match's output. Only report a formatting
+/// error, such as a non-UTF-8 path in JSON, if this match is selected.
+enum Output {
+    Path,
+    LineAt(usize),
+    Error(anyhow::Error),
+}
+
+/// All rows in one listing use the same sort specification. Equal primary
+/// keys always use ascending path bytes, including in descending order.
+struct Row {
+    descending: bool,
+    // Keep the raw path and any formatted line together in one allocation.
+    bytes: Box<[u8]>,
+    key: Key,
+    kind: Kind,
+    output: Output,
+}
+
+impl Row {
+    fn path(&self) -> &[u8] {
+        match self.output {
+            Output::LineAt(at) => &self.bytes[..at],
+            _ => &self.bytes,
+        }
+    }
+
+    fn compare(&self, path: &[u8], key: Key, kind: Kind) -> Ordering {
+        let own = self.path();
+        let primary = match (self.key, key) {
+            (Key::PathFrom(a), Key::PathFrom(b)) => own[a..].cmp(&path[b..]),
+            _ => self.key.cmp(&key),
         };
-        let primary = if self.sort.descending {
+        let primary = if self.descending {
             primary.reverse()
         } else {
             primary
         };
         primary
-            .then_with(|| self.path.cmp(&other.path))
-            .then_with(|| self.kind.cmp(other.kind))
+            .then_with(|| own.cmp(path))
+            .then_with(|| kind_name(self.kind).cmp(kind_name(kind)))
+    }
+}
+impl Ord for Row {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.compare(other.path(), other.key, other.kind)
     }
 }
 impl PartialOrd for Row {
@@ -80,15 +110,20 @@ impl PartialEq for Row {
 }
 impl Eq for Row {}
 
-fn basename(path: &[u8]) -> &[u8] {
-    path.rsplit(|b| *b == b'/').next().unwrap_or(path)
+enum Rows {
+    // Collect until a limit would be exceeded. A listing that fits never
+    // builds a heap and can benefit from an already ordered walk.
+    Collect(Vec<Row>),
+    Best(BinaryHeap<Row>),
 }
 
 pub(crate) struct Matches {
     printer: Printer,
     sort: Option<Sort>,
     remaining: Option<usize>,
-    rows: BinaryHeap<Row>,
+    rows: Rows,
+    // Reuse a formatting buffer, so each row keeps just the bytes it needs.
+    line: Vec<u8>,
 }
 
 impl Matches {
@@ -97,7 +132,8 @@ impl Matches {
             printer: Printer::new(options, s3),
             sort: options.sort,
             remaining: options.limit,
-            rows: BinaryHeap::new(),
+            line: Vec::new(),
+            rows: Rows::Collect(Vec::new()),
         }
     }
 
@@ -129,34 +165,68 @@ impl Matches {
             }
             return Ok(());
         };
-        let number = match sort.field {
-            Field::Size => size.map(i128::from),
-            Field::Mtime => time.map(|(s, n)| i128::from(s) * 1_000_000_000 + i128::from(n)),
-            Field::Depth => Some(depth() as i128),
-            _ => None,
+        let key = match sort.field {
+            Field::Size => size.map_or(Key::Missing, Key::Size),
+            Field::Mtime => time.map_or(Key::Missing, |(s, n)| Key::Time(s, n)),
+            Field::Depth => Key::Depth(depth()),
+            Field::Path => Key::PathFrom(0),
+            Field::Name => Key::PathFrom(
+                record
+                    .path
+                    .iter()
+                    .rposition(|b| *b == b'/')
+                    .map_or(0, |p| p + 1),
+            ),
         };
-        let mut row = Row {
-            sort,
-            number,
-            kind: record.kind,
-            path: record.path.to_vec(),
-            output: Ok(Vec::new()),
+        let mut row = || {
+            let (bytes, output) = match self.printer.format {
+                Format::Plain | Format::TerminalPlain | Format::Null => (record.path, Output::Path),
+                Format::Long | Format::TerminalLong | Format::Json => {
+                    self.line.clear();
+                    self.line.extend_from_slice(record.path);
+                    match self.printer.write(&mut self.line, record) {
+                        Ok(()) => (self.line.as_slice(), Output::LineAt(record.path.len())),
+                        Err(error) => (record.path, Output::Error(error)),
+                    }
+                }
+            };
+            Row {
+                descending: sort.descending,
+                key,
+                kind: record.kind,
+                bytes: bytes.into(),
+                output,
+            }
         };
-        if self.remaining == Some(self.rows.len()) {
-            if self.rows.peek().is_some_and(|worst| row >= *worst) {
+        if let Rows::Collect(rows) = &mut self.rows {
+            if self.remaining != Some(rows.len()) {
+                rows.push(row());
                 return Ok(());
             }
-            self.rows.pop();
+            self.rows = Rows::Best(std::mem::take(rows).into());
         }
-        let mut bytes = Vec::new();
-        row.output = self.printer.write(&mut bytes, record).map(|()| bytes);
-        self.rows.push(row);
+        if let Rows::Best(rows) = &mut self.rows {
+            // Compare by reference before allocating a path we might not keep.
+            let mut worst = rows.peek_mut().expect("full heap with a positive limit");
+            if worst.compare(record.path, key, record.kind).is_gt() {
+                *worst = row();
+            }
+        }
         Ok(())
     }
 
     pub(crate) fn finish(&mut self, out: &mut impl Write) -> Result<()> {
-        for row in std::mem::take(&mut self.rows).into_sorted_vec() {
-            out.write_all(&row.output?)?;
+        let mut rows = match std::mem::replace(&mut self.rows, Rows::Collect(Vec::new())) {
+            Rows::Collect(rows) => rows,
+            Rows::Best(rows) => rows.into_vec(),
+        };
+        rows.sort_unstable();
+        for row in rows {
+            match row.output {
+                Output::Path => self.printer.write_path(out, &row.bytes)?,
+                Output::LineAt(at) => out.write_all(&row.bytes[at..])?,
+                Output::Error(error) => return Err(error),
+            }
         }
         Ok(())
     }

@@ -475,10 +475,80 @@ fn a_find_starts_over_after_a_first_page_in_another_order() {
     assert_eq!(found, ["d/a", "d/b", "d/p", "d/z"]);
 }
 
+/// Once the order has turned out wrong, the marker of another directory can come before
+/// that of the one around it. That is then not made before its marker is known.
+#[test]
+fn a_directory_is_never_more_open_than_a_marker_that_comes_after_one_in_it() {
+    // Nothing is copied of one that is left out.
+    let left_out = ["d/a", "d/p/q/skip", "d/z", "d/p/q/", "d/b", "d/p/"];
+    open_directory(&["d/a", "d/z", "d/p/q/", "d/b", "d/p/"], 2);
+    open_directory(&left_out, 3);
+}
+fn open_directory(order: &[&'static str], page: usize) {
+    let store = listed(order, page);
+    store.put("d/p/q/", b"", &PRIVATE);
+    store.put("d/p/", b"", &PRIVATE);
+    *store.state.order.lock().unwrap() = order.to_vec();
+    let (waits, out) = (std::sync::OnceLock::new(), store.path("out"));
+    store.hold_all(move |state, _, from| {
+        // What begins then has the time to.
+        let again = state.starts.load(Ordering::Relaxed) > 1;
+        let waited = || waits.get_or_init(std::time::Instant::now).elapsed();
+        (from.is_none() || out.join("z").exists())
+            && (!again || waited() > Duration::from_millis(200))
+    });
+    let some = "--where=src.name != 'skip'";
+    let args = ["--from", "s3://bucket", "d", some, "--as", "out"];
+    let (output, seen) = modes(&store, "out/p", &args);
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert_eq!(seen, [0o700], "{order:?}");
+    store.holds("out", &["d/a", "d/b", "d/z"]);
+}
+
+/// If only one page is out of order, it does not matter how much of it came first.
+#[test]
+fn a_find_takes_an_only_page_in_any_order() {
+    let mut keys: Vec<_> = (0..1000).map(|i| format!("d/{i:03}")).collect();
+    keys.swap(700, 701);
+    let keys: &[&'static str] = &keys.into_iter().map(|key| &*key.leak()).collect::<Vec<_>>();
+    let store = listed(keys, 0);
+    *store.state.order.lock().unwrap() = keys.to_vec();
+    let mut find = store.command_of("find", &["--on", "s3://bucket", "d/"]);
+    let output = find.capture_output().unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert_eq!(output.stdout.split(|byte| *byte == b'\n').count(), 1001);
+}
+
+/// What it has printed cannot be taken back. Then it stops, and the user hears why.
+#[test]
+fn a_find_that_has_printed_tells_of_a_later_page_in_another_order() {
+    let keys = ["d/a", "d/b", "d/z", "d/c"];
+    let store = listed(&keys, 2);
+    *store.state.order.lock().unwrap() = keys.to_vec();
+    let mut find = store.command_of("find", &["--on", "s3://bucket", "d/"]);
+    let output = find.capture_output().unwrap();
+    let text = output_text(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).starts_with("d/a\nd/b\n"),
+        "{text}"
+    );
+    let link = "https://report.syq.christmas/#event=s3-listing-order&at=src/s3/find.rs:";
+    assert_eq!(text.matches(link).count(), 1, "{text}");
+    assert!(!text.contains("Listing again"), "{text}");
+}
+
 /// Also if nothing can be listed any more once the order has turned out wrong.
 #[test]
 fn a_marker_that_comes_late_counts_even_if_the_listing_cannot_start_over() {
-    let store = late(&["d/a", "d/p/f", "d/p/", "d/z"], 2);
+    for order in [
+        ["d/a", "d/p/f", "d/p/", "d/z"],
+        ["d/a", "d/p/f", "d/p//", "d/z"],
+    ] {
+        cannot_start_over(late(&order, 2));
+    }
+}
+fn cannot_start_over(store: Store) {
     let first = store.state.held.lock().unwrap().clone().unwrap();
     store.hold_all(move |state, request, from| {
         if request == "LIST d/*" && from.is_none() {
@@ -515,7 +585,8 @@ fn a_download_waits_for_a_listing_in_another_order() {
 }
 
 /// A service lists in another order what comes after a key, or refuses that. Then the
-/// listing starts over, or goes on without. Nothing is copied or counted twice.
+/// listing starts over, or goes on without. Nothing is copied or counted twice. Once the
+/// order has turned out wrong, what the copy did not have yet waits for all markers.
 #[test]
 fn a_listing_that_starts_over_copies_nothing_twice() {
     for backwards in [true, false] {
@@ -533,23 +604,41 @@ fn starts_over(backwards: bool) {
     let state = &store.state;
     state.backwards.store(backwards, Ordering::Relaxed);
     state.from_start_only.store(!backwards, Ordering::Relaxed);
-    let some = "--where=src.name = 'a' or src.path glob '**/e0?/79'";
+    // Some of it takes longer. What is listed meanwhile could be copied.
+    let (waits, early) = (std::sync::OnceLock::new(), Arc::new(AtomicBool::new(false)));
+    let copies = early.clone();
+    store.hold_all(move |state, request, _| {
+        if request != "LIST d/e2*" {
+            return true;
+        }
+        let log = state.log.lock().unwrap();
+        let copied = log.iter().any(|entry| entry.starts_with("GET d/e3"));
+        copies.fetch_or(copied, Ordering::Relaxed);
+        waits.get_or_init(std::time::Instant::now).elapsed() > Duration::from_millis(200)
+    });
+    let some = "--where=src.name = 'a' or src.path glob '**/e0?/79' or src.path glob '**/e3?/79'";
     let counts = store.cp(&["--from", "s3://bucket", "d", some, "--as", "out"]);
     // The user hears of it, once.
     let said = store.said.lock().unwrap().clone();
     let warned = said.matches("in another order than syq relies on").count();
     assert_eq!(warned, usize::from(backwards), "{said}");
+    let link = "https://report.syq.christmas/#event=s3-listing-order&at=src/s3/client.rs:";
+    assert_eq!(said.matches(link).count(), warned, "{said}");
+    assert_eq!(said.matches("&service=other&").count(), warned, "{said}");
     let log = store.log();
     let whole = log.iter().filter(|entry| *entry == "LIST d/*").count();
     let starts = store.state.starts.load(Ordering::Relaxed);
     assert!(whole > 1, "{log:?}");
     assert_eq!(starts > 1, backwards, "{starts} listings");
-    let copied: Vec<_> = (0..10).map(|d| format!("d/e{d:02}/79")).collect();
+    assert!(!early.load(Ordering::Relaxed), "{log:?}");
+    assert_eq!(log.iter().any(|entry| entry == "LIST d/e2*"), backwards);
+    let copied = (0..10).chain(30..40).map(|d| format!("d/e{d:02}/79"));
+    let copied: Vec<_> = copied.collect();
     let copied: Vec<_> = copied.iter().map(String::as_str).chain(["d/a"]).collect();
     assert_eq!(asked(&counts, "GET"), copied.len());
     store.holds("out", &copied);
     let said = store.said.lock().unwrap().clone();
-    assert!(said.contains("3,191"), "{said}");
+    assert!(said.contains("3,181"), "{said}");
 }
 
 /// Ranges rely on the order of the keys, so they are for services that are known to
@@ -771,15 +860,18 @@ fn a_request_limit_holds_for_a_listing_beside_copies() {
 /// From then on, that page counts, too.
 #[test]
 fn a_download_begins_within_the_first_page_and_keeps_to_a_request_limit() {
-    let keys: Vec<_> = (0..1500).map(|f| format!("d/{f:04}")).collect();
-    let store = listed(&keys.iter().map(String::as_str).collect::<Vec<_>>(), 0);
-    store.state.slow.store(5, Ordering::Relaxed);
-    store.state.halves.store(16, Ordering::Relaxed);
-    let some = "--where=src.path glob '**/00*'";
-    let limit = "--resource-limits=s3-requests=4";
-    let counts = store.cp(&["--from", "s3://bucket", "d", some, limit, "--as", "out"]);
-    assert_eq!(asked(&counts, "GET"), 100);
-    assert_eq!(store.state.most.load(Ordering::Relaxed), 4);
+    // Also if that is the only one.
+    for count in [1500, 300] {
+        let keys: Vec<_> = (0..count).map(|f| format!("d/{f:04}")).collect();
+        let store = listed(&keys.iter().map(String::as_str).collect::<Vec<_>>(), 0);
+        store.state.slow.store(5, Ordering::Relaxed);
+        store.state.halves.store(16, Ordering::Relaxed);
+        let some = "--where=src.path glob '**/00*'";
+        let limit = "--resource-limits=s3-requests=4";
+        let counts = store.cp(&["--from", "s3://bucket", "d", some, limit, "--as", "out"]);
+        assert_eq!(asked(&counts, "GET"), 100);
+        assert_eq!(store.state.most.load(Ordering::Relaxed), 4);
+    }
 }
 
 /// How a move runs its copy.

@@ -181,6 +181,10 @@ fn an_interrupted_copy_removes_a_new_file_before_its_directory_is_protected() {
         let body = vec![b'n'; SIZE];
         let source = Store::start("source-key", &[("data", "large", &body, &[])]);
         let other = Store::start("destination-key", &[]);
+        // With 8 threads, the interrupt may only be noticed once the file is created. A
+        // copy may finish a file it has begun, so its contents must not all be there yet.
+        let released = Arc::new(AtomicBool::new(false));
+        source.faults.lock().unwrap().halt_range = Some((0, released.clone()));
         let mut command = syq(temp.path());
         configure(&mut command, &source, &other);
         let mut child = command
@@ -207,6 +211,7 @@ fn an_interrupted_copy_removes_a_new_file_before_its_directory_is_protected() {
         let protected = mode() == 0o500;
         std::fs::write(path("continue"), b"").unwrap();
         let output = child.wait_with_output().unwrap();
+        released.store(true, Ordering::SeqCst);
         let errors = String::from_utf8(output.stderr).unwrap();
         assert_eq!(output.status.code(), Some(1), "{errors}");
         assert!(errors.contains("interrupted"), "{errors}");

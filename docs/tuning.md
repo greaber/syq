@@ -175,20 +175,33 @@ Files under 1 MiB start with no more than that. Larger ones start with 32
 uploads, and go on with that many as soon as the first ones show that the path
 is fast, which takes more than 1 Gbit/s. This needs Linux.
 
-Uploads of files of up to 2 MiB on average can go on with 256 or more at once as
-soon as the path proves faster than 10 Gbit/s. This needs Linux, too. Where it
-doesn't apply, the number grows step by step.
+Uploads of files of up to 2 MiB on average go on with 256 or more at once as
+soon as the path proves much faster than that, from about 20 Gbit/s on. This
+needs Linux, too. Where it doesn't apply, the number grows step by step.
 
 Downloads of files under 1 MiB on average start with at most 256 requests. With
 new files of 200 KiB or more on average, and a round trip of 8 ms or less, they
 start with as many as keep a path of 10 Gbit/s busy if that is fewer. On Linux
 they go on with 256 if the path is faster than that.
 
-Each connection needs a local port, and a closed one can hold its port for a
-minute. On Linux 6.3 or later, connections to S3 services leave about a quarter
-of the ports to other programs. If several such uploads in a row use up the
-ports that syq can take, it says so and waits for one. If an upload is slow, try
-a lower limit, such as `--resource-limits s3-requests=512`.
+Each connection needs a local port. Some S3 services leave it to syq to hold
+that port for a minute after a connection over HTTPS is closed, so several large
+uploads in a row can use up the ports. On Linux, syq tries to prevent that. At
+the end of a copy with more than 300 open connections, it lets the service close
+them first if, for one of the service's addresses:
+
+- closed connections still hold more than 300 ports, and
+- all connections from this computer take more than a quarter of the system's
+  ports.
+
+That takes about one round trip, and half a second at most. It usually frees the
+ports of this copy, except for a few whose connections the service closes late.
+A mapping with both files and stream callbacks can wait after each.
+
+On Linux 6.3 or later, connections to S3 services also leave about a quarter of
+the ports to other programs. If there are still no more ports that syq can take,
+it says so and waits for one. If an upload is slow, try a lower limit, such as
+`--resource-limits s3-requests=512`.
 
 With two services, `--performance-tuning s3-requests=N` sets a count for
 each service. Use `--resource-limits s3-requests=N` for a single ceiling
@@ -288,9 +301,10 @@ start with more workers than usual. If that copy starts out far slower than
 the earlier one, with less than about a quarter of its files and of its
 bytes per second, syq drops the count and looks for a new one.
 
-When syq reserves two shares for a single SSH update, it leaves that copy
-out of future recommendations. It keeps both workers active on downloads
-and can adjust the count on uploads.
+When syq divides a single file into two shares for an SSH update or four
+for a new UDP upload, it leaves that copy out of future recommendations.
+It keeps both workers active on SSH downloads and can adjust the count
+on uploads.
 
 `--resource-limits workers=N` caps the count, while
 `--performance-tuning workers=N` fixes it and bypasses history. To turn
@@ -386,6 +400,13 @@ network, which syq tells by the address that the server sees you at. So a laptop
 that goes to another network starts afresh there. Through a jump host, all your
 networks look the same. Where your address changes often, each new one starts
 afresh, except IPv6 addresses of the same `/64` network.
+
+If a copy takes another route than you expect, run it with `-vv`. Lines that begin
+with `from earlier copies` say what syq remembered of the server as the copy
+began, how long ago that was, and in which file it is. Add `--dry-run` to see that
+without copying anything. To forget only what one file says, delete it on the
+machine that coordinates the copy, which is usually the source in a copy between
+two servers.
 
 The files hold no names or addresses, only digits that syq computes from them. `syq tuning-cache clear` deletes them along
 with the history, and an empty `SYQ_TUNING_CACHE` turns both off. What the

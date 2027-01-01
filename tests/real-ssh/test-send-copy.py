@@ -153,6 +153,9 @@ for faster in ("udp", "tcp"):
     assert ("sending file data over SSH now" in comparison) == (faster == "tcp"), text
 text = return_file("slow-udp", [])
 assert "UDP: not tried, since it was slower" in text, text
+# It says by which note of an earlier copy it goes.
+note = next((line for line in text.splitlines() if "from earlier copies: " in line), "")
+assert "UDP was slower than another way" in note and "/tuning.memory/syq-" in note, text
 
 print("case: the laptop paces a capped copy on the bytes it sends", flush=True)
 paced = receive_root / "send-paced"

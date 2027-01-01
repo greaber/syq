@@ -207,8 +207,8 @@ struct Faults {
     change_after_get: Option<String>,
     /// Ranged GETs from this offset on are throttled, asking for a long wait.
     throttle_range_from: Option<usize>,
-    /// The body of a ranged GET from this offset stops halfway until this is
-    /// set.
+    /// The body of a GET from this offset, 0 for one of a whole object, stops
+    /// halfway until this is set.
     halt_range: Option<(usize, Arc<AtomicBool>)>,
     /// The next ranged GET from this offset is refused.
     refuse_range_once: Option<usize>,
@@ -216,6 +216,8 @@ struct Faults {
     /// brings wrong bytes. It breaks off halfway, or else brings all of them
     /// with the checksum of the right ones.
     wrong_get_once: Option<(usize, WrongGet)>,
+    /// Ranged GETs from after the start bring the bytes before those asked for.
+    shift_ranges: bool,
     /// UploadPart of this part number is accepted as its body begins to arrive.
     accept_part_early: Option<u32>,
     /// The connection of the next UploadPart of this part number closes then.
@@ -1136,7 +1138,7 @@ fn serve_store(
                 let range = headers.get("range");
                 range.is_some_and(|range| range.starts_with(&format!("bytes={offset}-")))
             };
-            let (halt, wrong) = {
+            let (halt, wrong, shifted) = {
                 let mut faults = faults.lock().unwrap();
                 if faults.refuse_range_once.is_some_and(from) {
                     faults.refuse_range_once = None;
@@ -1145,14 +1147,14 @@ fn serve_store(
                     return reply(&mut socket, 503, &[], error, false);
                 }
                 let whole = !headers.contains_key("range");
-                let wrong = faults
-                    .wrong_get_once
-                    .filter(|(offset, _)| from(*offset) || whole && *offset == 0);
+                let from = |offset| from(offset) || whole && offset == 0;
+                let wrong = faults.wrong_get_once.filter(|(offset, _)| from(*offset));
                 if wrong.is_some() {
                     faults.wrong_get_once = None;
                 }
                 let halt = faults.halt_range.clone();
-                (halt.filter(|(offset, _)| from(*offset)), wrong)
+                let halt = halt.filter(|(offset, _)| from(*offset));
+                (halt, wrong, faults.shift_ranges)
             };
             let mut fields = object_fields(&stored);
             let size = stored.body.len();
@@ -1175,6 +1177,8 @@ fn serve_store(
                         return;
                     }
                     let end = end.parse::<usize>().unwrap().min(size - 1);
+                    let off = usize::from(shifted && start > 0);
+                    let (start, end) = (start - off, end - off);
                     fields.push((
                         "Content-Range".into(),
                         format!("bytes {start}-{end}/{size}"),

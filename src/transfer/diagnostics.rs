@@ -136,6 +136,12 @@ pub(super) fn print_remote_diagnostics(spec: &RemoteSpec, args: &Args) {
     if spec.file_path.is_some() {
         crate::output::diagnostic!("  transport: explicit data path");
     } else {
+        // Who asked for it may not read this account's files.
+        if !args.route.for_restricted_requester {
+            for found in spec.descriptions_of_memory().iter().flatten() {
+                crate::output::diagnostic!("  from earlier copies: {found}");
+            }
+        }
         print_direct_transport(spec, args);
     }
     if args.hashing.transfer_integrity {
@@ -245,12 +251,7 @@ pub(super) fn print_transport_diagnostics(
     if !remote {
         crate::output::diagnostic!("syq: transport: local filesystem");
     }
-    let automatic_ssh = args.transfer.connections_default
-        && [src, dst]
-            .into_iter()
-            .filter_map(real_remote_spec)
-            .any(|spec| spec.data_transport() == DataTransport::Ssh);
-    if automatic_ssh {
+    if may_adjust_start(src, dst, args) {
         let dry = if args.dry_run {
             "; dry-run starts no workers"
         } else {

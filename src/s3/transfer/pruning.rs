@@ -203,8 +203,9 @@ impl Engine {
         let Some(kept) = kept else {
             return Ok(());
         };
+        crate::s3::surprises::left_out();
         bail!(
-            "nothing was deleted: the source has an object for {:?}, but its first listing left it out. If something has just changed there, run the copy again. Otherwise the listing of this S3 service cannot be relied on. Please report this at https://github.com/greaber/syq/issues",
+            "nothing was deleted: the source has an object for {:?}, but its first listing left it out. If something has just changed there, run the copy again. Otherwise the listing of this S3 service cannot be relied on",
             String::from_utf8_lossy(&kept.path)
         )
     }

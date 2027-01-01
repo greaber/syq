@@ -579,7 +579,7 @@ impl FileSession {
                     selected = resolve_destination(path, *follow, placement, true)?;
                 }
                 let mut policy = *metadata;
-                if *write && *only_new {
+                if *write && (*only_new || placement.is_new_file()) {
                     // The file can appear between inspection and publication.
                     policy.if_exists = Some(crate::cli::IfExists::Error);
                 }
@@ -800,13 +800,6 @@ pub(crate) fn write_local_stream(
 ) -> Result<StreamWrite> {
     let mut slot = None;
     let mut ops = crate::fsops::FsOps::default();
-    let mut metadata = super::metadata::Policy::new(args);
-    // Keep and --as-new also protect against a file arriving during the GET.
-    if args.ignore_existing
-        || (placement.name.is_none() && placement.existence == crate::cli::Existence::New)
-    {
-        metadata.if_exists = Some(crate::cli::IfExists::Error);
-    }
     let open = Operation::Open {
         entry: 0,
         dry_run: args.dry_run,
@@ -818,7 +811,7 @@ pub(crate) fn write_local_stream(
         root: None,
         placement: placement.clone(),
         settings: Settings::default(),
-        metadata,
+        metadata: super::metadata::Policy::new(args),
         source_meta,
     };
     // Report the same entry the preview inspected, without a second path lookup.

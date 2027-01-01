@@ -1845,6 +1845,29 @@ fn temporary_paths_keep_every_byte_and_reject_nul_at_any_length() {
 }
 
 #[test]
+fn short_and_full_symlink_buffers_return_the_whole_target() {
+    let tree = TestDir::new("symlink-sizes");
+    let root = Root::open(tree.path()).unwrap();
+    let directory = root.open_directory(&relative(b"")).unwrap();
+    for len in [1, 24, 255, 256, 257, 511, 512, 513] {
+        let name = format!("link-{len}");
+        let mut target = vec![b'x'; len];
+        for separator in target.iter_mut().skip(63).step_by(64) {
+            *separator = b'/';
+        }
+        target[len - 1] = b'z';
+        symlink(OsStr::from_bytes(&target), tree.path().join(&name)).unwrap();
+        let found = root
+            .read_link_in_directory(&directory, name.as_bytes())
+            .unwrap();
+        assert_eq!(found, target);
+        if len == 24 {
+            assert!(found.capacity() < 256);
+        }
+    }
+}
+
+#[test]
 fn opened_directory_apis_reject_non_component_names() {
     let tree = TestDir::new("opened-directory-name");
     let root = Root::open(tree.path()).unwrap();

@@ -878,6 +878,11 @@ impl Engine {
         };
         Ok((engine, note))
     }
+    /// What keeps the connections to the services open.
+    pub fn clients(&self) -> impl Sized {
+        let source = self.source.as_ref().map(|source| source.client.clone());
+        (self.client.clone(), source)
+    }
     pub async fn run(self: Arc<Self>) -> Result<()> {
         let engine = self.clone();
         let work = async move {
@@ -3956,7 +3961,9 @@ impl Engine {
                     let confirmed = confirmed.map(EarlyStart::confirmation);
                     let contents = Contents::new(&engine, selection, &path, &selector.1);
                     let mut each = start.as_mut().map(|start| {
-                        |entry: &_| start.plan(&engine, &contents, (key, &target), entry)
+                        let (engine, contents) = (&engine, &contents);
+                        let names = (&**key, &*target);
+                        move |entry: &_, late| start.plan(engine, contents, names, (entry, late))
                     });
                     let listing = async {
                         match expected {
@@ -4062,7 +4069,9 @@ impl Engine {
                 }
             };
             let mut each = start.as_mut().map(|start| {
-                |entry: &_| start.plan(self, &listing, (&key, destination_prefix), entry)
+                let names = (&*key, destination_prefix);
+                let listing = &listing;
+                move |entry: &_, late| start.plan(self, listing, names, (entry, late))
             });
             let mut each = each.as_mut().map(|each| each as &mut client::Each<'_>);
             let listed = if explicit_directory(selection) && self.args.mapping.input.is_none() {

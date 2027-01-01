@@ -42,8 +42,8 @@ const SMALL_DOWNLOAD: u64 = 200 << 10;
 /// From here on, an answer shows that the service takes its time. A server of one's own in the
 /// same network answers sooner.
 const SLOW_ANSWER: Duration = Duration::from_millis(8);
-/// Uploads at once if the path turns out to be faster than [`PATH`], and up to which average
-/// size. Fewer of the larger ones keep it busy, too.
+/// Uploads at once if the path turns out to be much faster than [`PATH`], and up to which
+/// average size. Fewer of the larger ones keep it busy, too.
 const FASTER_REQUESTS: usize = 256;
 const FASTER_AVERAGE: u64 = 2 << 20;
 /// How many files of a plan to look at for whether most are there already.

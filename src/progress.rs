@@ -922,22 +922,49 @@ pub(crate) fn bar_line(
     line
 }
 
-pub fn human(n: u64) -> String {
-    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
-    let mut v = n as f64;
-    let mut i = 0;
-    while v >= 1024.0 && i < UNITS.len() - 1 {
-        v /= 1024.0;
-        i += 1;
+/// So many `seconds`, in the largest unit that still tells them apart.
+pub(crate) fn ago(seconds: u64) -> String {
+    match seconds {
+        0..=119 => format!("{seconds} s"),
+        120..=7199 => format!("{} min", seconds / 60),
+        7200..=172_799 => format!("{} h", seconds / 3600),
+        _ => format!("{} days", seconds / 86_400),
     }
-    if i == 0 {
-        format!("{n} B")
-    } else if v < 10.0 {
-        format!("{v:.2} {}", UNITS[i])
-    } else if v < 100.0 {
-        format!("{v:.1} {}", UNITS[i])
-    } else {
-        format!("{v:.0} {}", UNITS[i])
+}
+
+pub fn human(n: u64) -> String {
+    HumanSize(n).to_string()
+}
+
+/// Human-readable byte count, with an optional minimum column width.
+pub(crate) struct HumanSize(pub u64);
+
+impl std::fmt::Display for HumanSize {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+        let mut v = self.0 as f64;
+        let mut i = 0;
+        while v >= 1024.0 && i < UNITS.len() - 1 {
+            v /= 1024.0;
+            i += 1;
+        }
+        let unit = UNITS[i];
+        let width = out
+            .width()
+            .unwrap_or_default()
+            .saturating_sub(unit.len() + 1);
+        if i == 0 {
+            write!(out, "{:>width$} B", self.0)
+        } else {
+            let places = if v < 10.0 {
+                2
+            } else if v < 100.0 {
+                1
+            } else {
+                0
+            };
+            write!(out, "{v:>width$.places$} {unit}")
+        }
     }
 }
 
@@ -1005,6 +1032,31 @@ impl crate::tune::Meter for Progress {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn byte_counts_align_without_changing_precision_at_unit_boundaries() {
+        for (size, expected) in [
+            (0, "0 B"),
+            (1023, "1023 B"),
+            (1024, "1.00 KiB"),
+            (10 * 1024 - 1, "10.00 KiB"),
+            (10 * 1024, "10.0 KiB"),
+            (100 * 1024 - 1, "100.0 KiB"),
+            (100 * 1024, "100 KiB"),
+            ((1 << 20) - 1, "1024 KiB"),
+            (1 << 20, "1.00 MiB"),
+            (1 << 30, "1.00 GiB"),
+            (1 << 40, "1.00 TiB"),
+            (1 << 50, "1.00 PiB"),
+            (u64::MAX, "16384 PiB"),
+        ] {
+            assert_eq!(super::human(size), expected);
+            assert_eq!(
+                format!("{:>9}", super::HumanSize(size)),
+                format!("{expected:>9}")
+            );
+        }
+    }
+
     #[derive(Clone, Default)]
     struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
     impl std::io::Write for Sink {

@@ -116,14 +116,16 @@ Only `s3://` buckets work with `--auth-from` and in
 
 ### Retries
 
-With the default of 10, one request can keep retrying for several minutes if
-the service stops answering. A request other than an upload counts as failed,
-and is retried, when the service sends nothing for 60 seconds; a copy inside
-the service, or the request that completes a multipart upload, may take 10
-minutes to answer. The service may take any time to answer an upload, but the
-upload is retried if its connection is dead, for example because your computer
-changed networks. That can take a quarter of an hour to notice; if you don't
-want to wait, interrupt the copy and rerun the command. A transfer that keeps
+With the default of 10, one request can keep retrying for several minutes if the
+service stops answering. A request other than an upload counts as failed, and is
+retried, when the service sends nothing for 60 seconds; a copy inside the
+service, or the request that completes a multipart upload, may take 10 minutes
+to answer. The service may take any time to answer an upload, but the upload is
+retried if its connection is dead, for example because your computer changed
+networks. That can take a quarter of an hour to notice; if you don't want to
+wait, interrupt the copy and rerun the command. If the service accepts a
+connection, but doesn't go on to set up encryption within a second, syq opens
+another one beside it, or several one after another. A transfer that keeps
 making progress has no time limit. If 8 requests in a row still fail, syq stops;
 rerun the command once the service is back. If the service refuses requests
 (HTTP 429 or 503), syq first gives it about a minute to answer any other. That
@@ -437,13 +439,16 @@ with one HEAD request for the bucket itself.
   An upload replaces it if your file changed. What syq remembers is in
   `~/.cache/syq/s3-seen/`, which holds 112 bytes per object and the names of
   some directories, and which you can delete.
-- **Updates:** `--if-exists=keep`, `--into-new`, and `--as-new` protect
-  individual objects against concurrent creation, as far as your storage
-  service's consistency allows, but not a whole prefix. See
+- **Updates:** `--if-exists=keep`, `error` and `error-if-different`, `--as-new`,
+  and `--into-new` also keep an object that another program creates during the
+  copy, but don't protect a whole prefix. Syq asks your storage service to write
+  each object only if nothing is there. Whether and how reliably it checks that
+  is up to the service, and can differ between uploads and copies inside the
+  service, within or between buckets. Without the check, syq's object replaces
+  the other one. See
   [New objects on Google Cloud Storage](#new-objects-on-google-cloud-storage)
   for what is different there. Backblaze B2 has no way to create a file only if
-  nothing is there yet, so syq refuses these options there, as well as
-  `--if-exists=error` and `error-if-different`.
+  nothing is there yet, so syq refuses these options there.
   `--if-exists=update-if-older` compares stored file times, falling back to S3
   Last-Modified, which is the upload time rather than the file's age.
   `--in-place` is unsupported.

@@ -50,7 +50,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::{net::TcpStream, time::Instant};
+use tokio::{net::TcpStream, sync::Semaphore, time::Instant};
 use tower_service::Service;
 
 mod ahead;
@@ -64,36 +64,46 @@ pub(in crate::s3) use multiplex::{
     callback_request, shares_header, shares_upload, source_metadata, whole_object,
 };
 pub(super) use multiplex::{shareable, short_object};
-pub(in crate::s3) use ports::{is_shortage, Held, Waited};
+pub(in crate::s3) use ports::{is_shortage, pile_up, used, Held, Waited};
 #[cfg(test)]
-pub(super) use tcp::closed_port;
-pub(in crate::s3) use tcp::Socket;
+pub(in crate::s3) use tcp::{client_with, closed_port, left};
+pub(in crate::s3) use tcp::{let_close, open_to, Socket};
 
 /// Keep this distinct through the helper, where only a private error
 /// code crosses the data path. Repeating the PUT can turn a premature
 /// success into a misleading conflict.
 #[derive(Debug)]
-pub(super) struct AcceptedEarly(crate::s3::retry::Permanent);
+pub(super) struct AcceptedEarly {
+    error: crate::s3::retry::Permanent,
+    /// Whether the service named what it had stored.
+    pub stored: bool,
+}
 
 impl AcceptedEarly {
-    pub(super) fn error() -> ConnectorError {
-        ConnectorError::other(
-            Box::new(Self(crate::s3::retry::Permanent::new(
-                "storage accepted an upload before all of it was sent",
-            ))),
-            None,
-        )
+    /// The answer had these `headers`.
+    #[track_caller]
+    pub(super) fn error(headers: &http::HeaderMap) -> ConnectorError {
+        let content_type = headers.get(http::header::CONTENT_TYPE);
+        let stored = crate::s3::surprises::names_what_is_stored(
+            headers.contains_key(http::header::ETAG),
+            content_type.map(http::HeaderValue::as_bytes),
+        );
+        crate::s3::surprises::accepted_early(stored);
+        let error = crate::s3::retry::Permanent::new(
+            "storage accepted an upload before all of it was sent",
+        );
+        ConnectorError::other(Box::new(Self { error, stored }), None)
     }
 }
 
 impl std::fmt::Display for AcceptedEarly {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.0, out)
+        std::fmt::Display::fmt(&self.error, out)
     }
 }
 impl std::error::Error for AcceptedEarly {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0)
+        Some(&self.error)
     }
 }
 
@@ -146,6 +156,7 @@ fn over(connect: Connect) -> Transport {
             .build(connect.clone())
     };
     Transport {
+        _ends: Arc::new(tcp::Ends(connect.tcp.end.clone())),
         usual: pool(usize::MAX),
         apart: pool(usize::MAX),
         fresh: pool(0),
@@ -222,6 +233,8 @@ impl Pool {
 /// themselves.
 #[derive(Clone, Debug)]
 pub(super) struct Transport {
+    /// Goes first.
+    _ends: Arc<tcp::Ends>,
     usual: legacy::Client<Connect, SdkBody>,
     apart: legacy::Client<Connect, SdkBody>,
     /// Opens a new one for each request.
@@ -386,7 +399,7 @@ fn ask(
         if let Some(Upload(left, refused)) = upload.as_deref().filter(|_| is_long) {
             if response.status().is_success() && left.load(Relaxed) > 0 {
                 refused.store(true, Relaxed);
-                return Err(AcceptedEarly::error());
+                return Err(AcceptedEarly::error(response.headers()));
             }
         }
         if held.load(Relaxed) {
@@ -479,8 +492,10 @@ impl Connect {
             short_of_memory,
             ahead: Arc::downgrade(&ahead),
             ports: Arc::new(ports::Ports::of_syq()),
+            beside: false,
             patience: None,
             turn: None,
+            end: Arc::default(),
         };
         let https = tls.map_or_else(OnceLock::new, |tls| OnceLock::from(with_http1(tls)));
         let https = Arc::new(https);
@@ -491,8 +506,7 @@ fn with_http1(mut tls: rustls::ClientConfig) -> Arc<rustls::ClientConfig> {
     tls.alpn_protocols = vec![b"http/1.1".to_vec()];
     Arc::new(tls)
 }
-/// Let the usual HTTPS connector finish a TCP connection after the group
-/// has decided whether to go on to TLS without a waiting request.
+/// Lets the usual HTTPS connector go on with a TCP connection that is there.
 struct Connected(Option<TokioIo<tcp::Listed>>);
 impl Service<http::Uri> for Connected {
     type Response = TokioIo<tcp::Listed>;
@@ -534,31 +548,57 @@ async fn connect_to(
         }
         None => return Err(std::io::Error::other("missing scheme").into()),
     }
-    let tls = certificates(&https).await?;
-    let negotiated = |http2: &Config| {
-        http2
-            .get_or_init(|| {
-                let mut config = (*tls).clone();
-                config.alpn_protocols.insert(0, b"h2".to_vec());
-                Arc::new(config)
-            })
-            .clone()
-    };
-    if let Some(http2) = http2 {
-        if let Some(turn) = tcp.turn.clone() {
-            let connected = Connected(Some(tcp.call(uri.clone()).await?));
-            let tls = if turn.offers_http2() {
-                negotiated(&http2)
-            } else {
-                tls
-            };
-            return HttpsConnector::from((connected, tls)).call(uri).await;
-        }
-        return HttpsConnector::from((tcp, negotiated(&http2)))
-            .call(uri)
-            .await;
+    let mut tls = certificates(&https).await?;
+    let connected = tcp.call(uri.clone()).await?;
+    let offers_http2 = || tcp.turn.as_ref().is_none_or(Turn::offers_http2);
+    if let Some(http2) = http2.filter(|_| offers_http2()) {
+        let negotiated = || {
+            let mut config = (*tls).clone();
+            config.alpn_protocols.insert(0, b"h2".to_vec());
+            Arc::new(config)
+        };
+        tls = http2.get_or_init(negotiated).clone();
     }
-    HttpsConnector::from((tcp, tls)).call(uri).await
+    let secure = |connected| {
+        let connected = Connected(Some(connected));
+        HttpsConnector::from((connected, tls.clone())).call(uri.clone())
+    };
+    let first = secure(connected);
+    let another = async {
+        let _turn = ANOTHER.acquire().await?;
+        tokio::time::sleep(LATE).await;
+        let mut tcp = Tcp {
+            beside: true,
+            patience: None,
+            turn: None,
+            ..tcp.clone()
+        };
+        secure(tcp.call(uri.clone()).await?).await
+    };
+    tokio::select! {
+        // If it fails, the request is sent again.
+        result = first => result,
+        Ok(stream) = another => {
+            if let Some(turn) = &tcp.turn {
+                turn.is_replaced();
+            }
+            REPLACED.fetch_add(1, Relaxed);
+            Ok(stream)
+        }
+    }
+}
+/// A TLS handshake that takes longer than this gets another connection beside it. The copy
+/// uses the one that is ready first. On about one new connection in 10,000, AWS doesn't
+/// answer at all, and on the next one at once.
+const LATE: Duration = Duration::from_secs(1);
+/// Over a slow path, hundreds can take that long, and more connections would only add to
+/// that. So one handshake is watched at a time, and there is at most one more in a second.
+static ANOTHER: Semaphore = Semaphore::const_new(1);
+static REPLACED: AtomicU64 = AtomicU64::new(0);
+/// How many connections another one took the place of so far. What a request took says little
+/// of the service if that has changed meanwhile.
+pub(super) fn replaced() -> u64 {
+    REPLACED.load(Relaxed)
 }
 
 async fn certificates(
@@ -612,7 +652,16 @@ impl Service<http::Uri> for Connect {
             connect_to(uri, tcp, https, None).await
         };
         let connect = pool::open(connect, started);
-        Box::pin(async move { ports::within_time(patience.as_ref(), connect).await? })
+        let end = self.tcp.end.clone();
+        Box::pin(async move {
+            tokio::select! {
+                biased;
+                connected = ports::within_time(patience.as_ref(), connect) => connected?,
+                // The request took another connection. The pool lives for as long as this, and
+                // the others cannot say goodbye before it lets go of them.
+                () = end.comes() => Err("nothing needs it any more".into()),
+            }
+        })
     }
 }
 /// Whether the service has kept its end of a `stream` open that was not used yet. It
@@ -632,9 +681,12 @@ struct Tcp {
     short_of_memory: bool,
     ahead: Weak<Ahead>,
     ports: Arc<ports::Ports>,
+    /// Whether it is opened beside another one that is late.
+    beside: bool,
     /// Without it, a connection fails if there is no port.
     patience: Option<ports::Patience>,
     turn: Option<Turn>,
+    end: Arc<tcp::End>,
 }
 impl Tcp {
     /// Also returns how long this took once the address of the service was known.
@@ -666,7 +718,7 @@ impl Service<http::Uri> for Tcp {
                 turn.starts();
             }
             // Those that are opened ahead of requests may never be needed.
-            let asked = tcp.turn.is_none();
+            let asked = tcp.turn.is_none() && !tcp.beside;
             let connect = || tcp.connect(&uri);
             let (stream, took) = tcp
                 .ports
@@ -677,11 +729,14 @@ impl Service<http::Uri> for Tcp {
             }
             if let Some(turn) = tcp.turn {
                 turn.comes().await;
-            } else if let Some(ahead) = tcp.ahead.upgrade() {
+            } else if let Some(ahead) = tcp.ahead.upgrade().filter(|_| asked) {
                 ahead.connected(&uri, took);
             }
             let sockets = tcp.ahead.upgrade().map(|ahead| ahead.sockets.clone());
-            let stream = tcp::Listed::new(stream, sockets.unwrap_or_default());
+            let mut stream = tcp::Listed::new(stream, sockets.unwrap_or_default());
+            if uri.scheme() == Some(&http::uri::Scheme::HTTPS) {
+                stream = stream.with_tls(tcp.end, took);
+            }
             Ok(TokioIo::new(stream))
         })
     }
