@@ -66,7 +66,7 @@
 //! transfers. A released slot that needed no request contributes only to
 //! that accounting. It adds no work or completed request. Requests that
 //! stay in flight only bound that wait, to at most `UNCOVERED_WAIT`.
-use super::{Options, Route};
+use super::{admission::OBJECTS_PER_REQUEST, Options, Route};
 use apart::Apart;
 use early::Early;
 use opening::Opening;
@@ -97,6 +97,7 @@ mod overdue;
 mod peers;
 mod pressure;
 mod relief;
+mod widening;
 
 /// The bytes that a new connection usually sends in its first round trip.
 pub(super) const FIRST_TRIP: u64 = 14_600;
@@ -181,11 +182,19 @@ pub(super) fn small_object_requests(far: bool) -> (usize, bool) {
     }
 }
 
+/// The most files in progress where some of them have arrived and are being
+/// written ([`Budget::arrived`]).
+pub(super) const WITH_ARRIVED: usize = 256;
+
 /// The parts one object has in flight at most when a batch has others to
 /// fill the request limit, and the requests a batch in parts starts with.
 pub(super) const OBJECT_PARTS: usize = 64;
-/// The usual upload part, which is also the largest file sent in one
-/// request, and the smallest part S3 accepts.
+/// The largest file sent in one request. Beginning and ending an upload in parts
+/// takes two more, which smaller files don't make up for. Tigris takes longer over a
+/// large request.
+pub(super) const WHOLE_UPLOAD: u64 = 24 << 20;
+pub(super) const TIGRIS_WHOLE_UPLOAD: u64 = 16 << 20;
+/// The usual upload part, and the smallest part S3 accepts.
 pub(super) const UPLOAD_PART: u64 = 16 << 20;
 pub(super) const MIN_UPLOAD_PART: u64 = 5 << 20;
 /// The usual part of a copy between two services, for objects over
@@ -210,6 +219,17 @@ pub(super) const UPLOAD_BUFFER_BYTES: u64 = 256 << 20;
 /// into, leaving more than one.
 pub(super) fn automatic_upload_part(part: u64, size: u64) -> bool {
     (MIN_UPLOAD_PART..=UPLOAD_PART).contains(&part) && part < size && size.div_ceil(part) <= 10_000
+}
+/// The part size to upload `size` bytes with, after an interrupted upload in parts of
+/// `old`: that, to go on with it, or else the one that is `planned`. An upload that cannot
+/// go on is ended before another one in parts begins. So a file that would go in one
+/// request then goes in parts of the `usual` size, if it is large enough.
+pub(super) fn resumable_upload_part(old: u64, size: u64, (planned, usual): (u64, u64)) -> u64 {
+    match automatic_upload_part(old, size) {
+        true => old,
+        false if size <= planned => planned.min(usual),
+        false => planned,
+    }
 }
 /// Whether `part` is a size that automatic downloads may use, other than
 /// from Tigris or a nearby endpoint.
@@ -383,7 +403,12 @@ impl Tuning {
     }
     #[cfg(test)]
     pub fn observe_control(&self, elapsed: Duration) {
-        self.control.observe(elapsed);
+        self.control.observe_first(elapsed);
+    }
+    #[cfg(test)]
+    pub fn observe_answers(&self, first: Duration, later: Duration) {
+        self.control.observe_first(first);
+        self.control.observe(later);
     }
     /// Whether the endpoint is far enough away that small objects' requests
     /// spend nearly all their time waiting for it. Tigris uploads keep the
@@ -412,6 +437,12 @@ impl Tuning {
     /// of an eighth.
     pub fn configure(&self, initial: usize, ceiling: usize, gradual: bool) {
         self.requests.configure(initial, ceiling, gradual);
+    }
+    /// Go on with `most` requests as soon as the first ones show that the path is fast.
+    pub fn widen_if_fast(&self, most: usize) {
+        let sockets = self.control.ahead.sockets.clone();
+        let moves_fast = widening::moves_fast(move || sockets.sent());
+        self.requests.widen_if(moves_fast, most);
     }
     /// Open connections for so many requests, which will be sent at once when the
     /// first ones are answered.
@@ -509,6 +540,11 @@ impl Tuning {
     /// unless the request names the version ([`super::metadata_copy`]).
     pub fn hides_new_metadata(&self) -> bool {
         self.control.google.load(Relaxed)
+    }
+    /// How long the service takes to answer the first request, with what it takes to
+    /// connect. About the same whether or not there were others to tell that from.
+    pub fn first_answer(&self) -> Option<Duration> {
+        self.control.round_trip().map(|round| round * 5 / 2)
     }
     pub fn control_latency(&self) -> Option<Duration> {
         let ns = self.control.fastest();
@@ -667,6 +703,15 @@ impl Policy {
         } else {
             Growth::Double
         };
+    }
+
+    /// Forget what was measured, as with a new batch.
+    fn restart(&mut self, gradual: bool) {
+        *self = Self {
+            double_to: self.double_to,
+            ..Self::default()
+        };
+        self.start(gradual);
     }
 
     pub fn observe(&mut self, limit: usize, max: usize, sample: Sample) -> usize {
@@ -896,6 +941,7 @@ struct Control {
     window: Window,
     /// Sets the limit for a batch of tiny files, until a request is refused.
     opening: Option<Opening>,
+    widens: Option<widening::Widening>,
 }
 impl Control {
     fn new(max: usize, ceiling: Option<usize>, now: Instant) -> Self {
@@ -907,6 +953,7 @@ impl Control {
             policy: Policy::default(),
             window: Window::new(now),
             opening: None,
+            widens: None,
         }
     }
 }
@@ -1287,6 +1334,10 @@ pub(super) struct Budget {
     room: watch::Sender<usize>,
     /// The most objects in progress since `fit`, or 0 before.
     objects: AtomicUsize,
+    /// How many files that arrived are being written, and the most objects in
+    /// progress together with them. None counts if that is 0.
+    arrived: AtomicUsize,
+    with_arrived: AtomicUsize,
     /// Wakes `keep_time` when a pause ends before it means to look.
     earlier: Arc<Notify>,
     /// How often a request is sent again at most.
@@ -1297,6 +1348,14 @@ pub(super) struct Budget {
     shared: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
     /// The copy whose long requests to follow, if they may go again.
     job: std::sync::OnceLock<overdue::Job>,
+}
+
+/// A file that has arrived and is being written.
+pub(super) struct Arrived(Arc<Budget>);
+impl Drop for Arrived {
+    fn drop(&mut self) {
+        self.0.arrived.fetch_sub(1, Relaxed);
+    }
 }
 
 /// One request, across its retries.
@@ -1626,6 +1685,8 @@ impl Budget {
             changed: Notify::new(),
             room: watch::Sender::new(limit),
             objects: AtomicUsize::new(0),
+            arrived: AtomicUsize::new(0),
+            with_arrived: AtomicUsize::new(0),
             earlier: Default::default(),
             retries: super::DEFAULT_RETRIES,
             shared: std::sync::OnceLock::new(),
@@ -1718,6 +1779,7 @@ impl Budget {
     }
     fn start(&self, initial: usize, ceiling: usize, with: impl FnOnce(&mut Control)) {
         self.objects.store(0, Relaxed);
+        self.with_arrived.store(0, Relaxed);
         let mut state = self.state.lock().unwrap();
         let Some(control) = &mut state.control else {
             return;
@@ -1766,6 +1828,39 @@ impl Budget {
     /// The most objects in progress, if that has changed since the batch began.
     pub fn objects(&self) -> Option<usize> {
         Some(self.objects.load(Relaxed)).filter(|objects| *objects > 0)
+    }
+    /// Let files that have arrived make room for others, until `most` objects are
+    /// in progress.
+    pub fn count_arrived(&self, most: usize) {
+        self.with_arrived.store(most, Relaxed);
+    }
+    #[cfg(test)]
+    pub fn most_with_arrived(&self) -> usize {
+        self.with_arrived.load(Relaxed)
+    }
+    /// A file has arrived whole, and is being written until this is dropped. It
+    /// needs no more requests, so that their limit says nothing about it. Writing
+    /// can take far longer than a request, as on a network filesystem. Then most
+    /// files in progress are being written, and few requests are in flight, which
+    /// gives their limit no reason to grow. If such files counted towards it, the
+    /// destination could run out of files to write.
+    pub fn arrived(self: &Arc<Self>) -> Option<Arrived> {
+        let most = self.with_arrived.load(Relaxed);
+        if most == 0 {
+            return None;
+        }
+        let others = self.arrived.fetch_add(1, Relaxed);
+        let arrived = Arrived(self.clone());
+        if self.room().saturating_mul(OBJECTS_PER_REQUEST) + others < most {
+            // There may be room for another one now, so admission looks again.
+            self.room.send_modify(|_| {});
+        }
+        Some(arrived)
+    }
+    /// The most objects in progress if `objects` may be that have yet to arrive.
+    pub fn beside_arrived(&self, objects: usize) -> usize {
+        let all = objects.saturating_add(self.arrived.load(Relaxed));
+        all.min(self.with_arrived.load(Relaxed)).max(objects)
     }
     /// Start with as many requests as lookups of single objects do on an
     /// endpoint that is `far` away or not. A lookup holds a connection and no

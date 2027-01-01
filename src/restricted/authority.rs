@@ -1835,10 +1835,12 @@ impl RestrictedAuthority {
                     // file-lifecycle mutation and must not report an
                     // unfinished file. Nor did a preparation
                     // `--in-place=update` refused: the sender replaces the
-                    // file instead, through a stage.
+                    // file instead, through a stage. Nor is it a failure that the
+                    // sender has to begin the file anew.
                     let refused = stage == FileStage::Prepare
                         && matches!(response, proto::Response::EndpointError(error)
-                            if crate::fsops::vouch::is_replace_required_wire(error));
+                            if crate::fsops::vouch::is_replace_required_wire(error)
+                                || crate::fsops::vouch::starts_over_wire(error));
                     // A Finalize answered as one that already published its
                     // file changed nothing, and leaves alone any newer file
                     // the copy writes under its name.

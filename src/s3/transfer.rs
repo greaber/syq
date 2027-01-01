@@ -2434,7 +2434,9 @@ impl Engine {
             self.progress.add_bytes(size);
             return Ok(UploadPreparation::Finished(Outcome::Copied(size)));
         }
-        if size > part_size && source.kind() == ObjectKind::File && !self.args.dry_run {
+        // Other versions and settings send smaller files in parts, too.
+        let parts = size > part_size.min(super::tuning::MIN_UPLOAD_PART);
+        if parts && source.kind() == ObjectKind::File && !self.args.dry_run {
             part_size = self.resumable_part(&source.key, size, part_size);
         }
         let algorithm = Algorithm::for_upload(
@@ -2490,18 +2492,16 @@ impl Engine {
             _ => None,
         };
         unread &= comparison_algorithm.is_none() || compared.is_some();
+        let is_file = source.kind() == ObjectKind::File;
+        let small = size <= part_size && size <= HELD_UPLOAD_LIMIT;
         // Storage-authorized uploads prepare all files before sending
         // any, so they must never reserve or wait for these buffers.
-        let reservation = if self.authorization.is_none()
-            && source.kind() == ObjectKind::File
-            && size <= part_size
-            && size <= HELD_UPLOAD_LIMIT
-        {
+        let reservation = if self.authorization.is_none() && is_file && small {
             self.reserve_upload_buffer(size).await?
         } else {
             None
         };
-        let turn = if size > part_size && source.kind() == ObjectKind::File && !unread {
+        let turn = if is_file && !small && !unread {
             self.turn_to_read_first().await?
         } else {
             None
@@ -3242,9 +3242,8 @@ impl Engine {
             }
         }
     }
-    /// The part size to upload `key` with: that of an interrupted upload to
-    /// go on with, or else `planned`. The automatic size depends on the rest
-    /// of the batch, which may have changed since.
+    /// The part size to upload `key` with, after an interrupted upload that is recorded.
+    /// The automatic size depends on the rest of the batch, which may have changed since.
     fn resumable_part(&self, key: &str, size: u64, planned: u64) -> u64 {
         #[derive(Deserialize)]
         struct Recorded {
@@ -3253,10 +3252,11 @@ impl Engine {
         if !self.options.automatic_part_size {
             return planned;
         }
-        State::peek(&self.identity(key, "upload"))
-            .map(|old: Recorded| old.part_size)
-            .filter(|&part| super::tuning::automatic_upload_part(part, size))
-            .unwrap_or(planned)
+        let old = State::peek(&self.identity(key, "upload"));
+        old.map_or(planned, |old: Recorded| {
+            let parts = (planned, self.usual_upload_part());
+            super::tuning::resumable_upload_part(old.part_size, size, parts)
+        })
     }
     async fn prepare_multipart(
         &self,
@@ -5322,6 +5322,7 @@ impl Engine {
         // Writer task and skips creating a partial if a GET or digest fails.
         if object.size <= INLINE_DOWNLOAD {
             let mut chunks = Vec::new();
+            let compared = matches!(body, SingleBody::Compared(..));
             let hash = match body {
                 SingleBody::Compared(body, slot) => {
                     // Hold the GET's request slot through bandwidth pacing,
@@ -5369,6 +5370,10 @@ impl Engine {
                 expected.verify(&hasher.finalize())?;
             }
             self.check_cancelled()?;
+            // One kept from a comparison holds space that others need until it is
+            // written. Without that, their contents are fetched twice.
+            let arrived = (!compared).then(|| self.tuning.requests.arrived());
+            let _arrived = arrived.flatten();
             let engine = self.clone();
             let root = root.clone();
             let path = path.clone();

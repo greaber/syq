@@ -232,6 +232,109 @@ async fn objects_that_need_no_request_do_not_wait_for_the_request_limit() {
     assert!(started.elapsed() <= Duration::from_millis(350));
 }
 
+/// Four requests at a time, and up to `most` objects in progress with those that
+/// have arrived.
+fn four_requests(most: usize) -> Arc<Budget> {
+    let requests = Arc::new(Budget::new(Some(4), None));
+    requests.count_arrived(most);
+    requests
+}
+
+/// Download 1,000 files with a request of 1 ms each, and write them for a second.
+/// `small` ones need no more once they have arrived. Return the most in progress,
+/// and the milliseconds that all took.
+async fn download(requests: Arc<Budget>, small: bool) -> (usize, u128) {
+    let (progress, started) = (Progress::default(), tokio::time::Instant::now());
+    let workers = Concurrency {
+        objects: 4096,
+        ready: usize::MAX,
+        requests: Some(requests.clone()),
+    };
+    let work = |_: usize| {
+        let (requests, progress) = (requests.clone(), progress.clone());
+        async move {
+            progress.start();
+            let permit = requests.acquire().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            drop(permit);
+            let _arrived = small.then(|| requests.arrived());
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            progress.finish();
+            Ok(())
+        }
+    };
+    parallel((0..1000).collect(), workers, work).await.unwrap();
+    (progress.peak(), started.elapsed().as_millis())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_destination_has_files_to_write_however_few_requests_there_are() {
+    // The requests take a quarter of a second in all. So files are there to be
+    // written as soon as others have begun to be, and take four rounds.
+    let (most, took) = download(four_requests(256), true).await;
+    assert_eq!(most, 256);
+    assert!((4000..4300).contains(&took), "{took} ms");
+    // Where fewer files may be open, there are fewer.
+    assert_eq!(download(four_requests(40), true).await.0, 40);
+}
+
+#[tokio::test(start_paused = true)]
+async fn files_count_towards_the_request_limit_until_they_have_arrived() {
+    // Larger files never do before they are written, and others only count if
+    // they are to.
+    assert_eq!(download(four_requests(256), false).await.0, 8);
+    let requests = four_requests(0);
+    assert!(requests.arrived().is_none());
+    assert_eq!(download(requests, true).await.0, 8);
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_more_files_begin_while_the_service_refuses_requests() {
+    let requests = Arc::new(Budget::new(None, None));
+    requests.configure(4, 4096, false);
+    requests.count_arrived(256);
+    let (begun, arrived) = (Arc::new(AtomicUsize::new(0)), Progress::default());
+    let workers = Concurrency {
+        objects: 4096,
+        ready: usize::MAX,
+        requests: Some(requests.clone()),
+    };
+    let work = {
+        let (requests, begun, arrived) = (requests.clone(), begun.clone(), arrived.clone());
+        move |n: usize| {
+            let (requests, arrived) = (requests.clone(), arrived.clone());
+            begun.fetch_add(1, SeqCst);
+            async move {
+                let permit = requests.acquire().await;
+                if n >= 50 {
+                    let (refused, wait) = (Some(503), Duration::from_secs(600));
+                    permit
+                        .run(async { crate::s3::tuning::attempted(refused, wait) })
+                        .await;
+                    permit.back_off(Duration::ZERO).await;
+                }
+                drop(permit);
+                let _arrived = requests.arrived();
+                arrived.start();
+                // Some are written during the pause.
+                tokio::time::sleep(Duration::from_secs(10 * n as u64)).await;
+                arrived.finish();
+                Ok(())
+            }
+        }
+    };
+    let run = tokio::spawn(parallel((0..1000).collect(), workers, work));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(arrived.active.load(SeqCst) >= 49);
+    let to_arrive = || begun.load(SeqCst) - 50;
+    for _ in 0..10 {
+        let most = 2 * requests.room();
+        assert!(to_arrive() <= most, "{} of {most}", to_arrive());
+        tokio::time::sleep(Duration::from_secs(50)).await;
+    }
+    run.abort();
+}
+
 #[tokio::test(start_paused = true)]
 async fn streamed_jobs_run_as_they_arrive_within_the_limit() {
     let (sender, receiver) = tokio::sync::mpsc::channel(4);
