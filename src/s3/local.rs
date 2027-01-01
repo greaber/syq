@@ -179,6 +179,10 @@ impl Source {
         if !unchanged()? {
             bail!("symlink changed during S3 copy");
         }
+        // With such a size, a changed target could pass for the one that was copied.
+        if self.meta.len != 0 && self.meta.len != target.len() as u64 {
+            bail!("the filesystem reports a wrong size for this symlink");
+        }
         Ok(target)
     }
 }

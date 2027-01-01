@@ -2726,10 +2726,7 @@ impl Engine {
             let _turn = turn;
             if source_clone.kind() != ObjectKind::File {
                 let held = super::file_body::Held::from_vec(source_clone.bytes()?);
-                anyhow::ensure!(
-                    held.size() == size,
-                    "symlink changed during S3 copy, or its filesystem reports a wrong size for it"
-                );
+                anyhow::ensure!(held.size() == size, "symlink changed during S3 copy");
                 return Ok((
                     Some(upload_hashes::bytes(
                         held.chunks(),
