@@ -88,6 +88,7 @@ QUICK_TESTS = (
     "tests/tooling/test-release-readiness.py",
     "tests/tooling/test-release-test-inputs.py",
     "tests/tooling/test-release-timings.py",
+    "tests/tooling/test-report-form.cjs",
     "tests/tooling/test-run-focused-check.py",
     "tests/tooling/test-setup.sh",
     "tests/tooling/test-storage-fixture.py",

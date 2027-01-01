@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report something unexpected in syq</title>
+<link rel="stylesheet" href="report.css">
+<script type="module" src="report.js"></script>
+</head>
+<body>
+<main>
+<h1>Report something unexpected in syq</h1>
+<noscript><p>This page needs JavaScript to read the link that syq printed.</p></noscript>
+<p id="no-report" hidden>This address doesn't hold a report. Open the whole link that syq printed, or <a href="https://github.com/greaber/syq/issues">describe the problem on GitHub</a>, where it will be public.</p>
+<form id="report" hidden>
+  <p>This is what syq knows about it. <strong>Nothing has been sent yet.</strong></p>
+  <dl id="lines"></dl>
+  <fieldset id="question" hidden>
+    <legend></legend>
+    <label><input type="radio" name="answer" value="yes"> Yes</label>
+    <label><input type="radio" name="answer" value="no"> No</label>
+    <label><input type="radio" name="answer" value="don't know"> I don't know</label>
+  </fieldset>
+  <label for="comment">Anything else that may help? (optional)</label>
+  <textarea id="comment" rows="4" maxlength="8000" placeholder="What you were doing, whether it happens again, or syq's output"></textarea>
+  <label for="contact">May we write back? (optional)</label>
+  <input id="contact" type="text" maxlength="200" autocomplete="email" placeholder="Email address">
+  <label id="system-line" class="choice" hidden><input id="system" type="checkbox" checked> Include my system: <span id="system-name"></span></label>
+  <div class="end">
+    <button>Send report</button>
+    <p>Goes privately to the people who make syq. We keep what you see here and the date, not your IP address.</p>
+  </div>
+  <p id="failed" role="alert" hidden></p>
+</form>
+<p id="sent" role="status" tabindex="-1" hidden>Thank you. Your report has arrived, and you can close this page.</p>
+</main>
+</body>
+</html>
