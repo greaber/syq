@@ -152,10 +152,9 @@ impl Options {
 
 /// One listed entry, as output shows it. Each field is `None` when the
 /// entry has no such value or the walk did not read it.
-#[derive(Default)]
 pub(crate) struct Record<'a> {
     pub path: &'a [u8],
-    pub kind: &'static str,
+    pub kind: Kind,
     pub size: Option<u64>,
     pub mtime: Option<i64>,
     pub s3_last_modified: Option<i64>,
@@ -167,7 +166,25 @@ pub(crate) struct Record<'a> {
     pub link_target: Option<&'a [u8]>,
 }
 
-pub(crate) fn kind_name(kind: Kind) -> &'static str {
+impl<'a> Record<'a> {
+    pub(crate) fn new(path: &'a [u8], kind: Kind) -> Self {
+        Self {
+            path,
+            kind,
+            size: None,
+            mtime: None,
+            s3_last_modified: None,
+            etag: None,
+            mode: None,
+            uid: None,
+            gid: None,
+            ctime: None,
+            link_target: None,
+        }
+    }
+}
+
+fn kind_name(kind: Kind) -> &'static str {
     match kind {
         Kind::File => "file",
         Kind::Dir => "dir",
@@ -220,7 +237,7 @@ impl Printer {
             }
             Format::Long | Format::TerminalLong => {
                 let size = match record.size {
-                    Some(size) if record.kind != "dir" => crate::progress::human(size),
+                    Some(size) if record.kind != Kind::Dir => crate::progress::human(size),
                     _ => "-".into(),
                 };
                 let time = if self.s3 {
@@ -229,7 +246,7 @@ impl Printer {
                     record.mtime
                 };
                 let time = utc(time, self.format == Format::TerminalLong);
-                write!(out, "{:<7} {size:>9} {time}  ", record.kind)?;
+                write!(out, "{:<7} {size:>9} {time}  ", kind_name(record.kind))?;
                 self.write_name(out, record.path)?;
                 if let Some(target) = record.link_target {
                     out.write_all(b" -> ")?;
@@ -241,7 +258,7 @@ impl Printer {
                 let wants = |field| self.fields.contains(&field);
                 let json = Json {
                     path: utf8(record.path, "path")?,
-                    kind: wants(Field::Kind).then_some(record.kind),
+                    kind: wants(Field::Kind).then_some(kind_name(record.kind)),
                     size: record.size.filter(|_| wants(Field::Size)),
                     mtime: record.mtime.filter(|_| wants(Field::Mtime)),
                     s3_last_modified: record
@@ -1007,7 +1024,7 @@ impl<W: Sink> Walk<'_, W> {
             self.out,
             &Record {
                 path,
-                kind: kind_name(entry.kind),
+                kind: entry.kind,
                 size,
                 mtime: Some(entry.mtime),
                 s3_last_modified: None,

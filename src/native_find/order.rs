@@ -1,4 +1,4 @@
-use super::{Format, Options, Printer, Record};
+use super::{kind_name, Format, Kind, Options, Printer, Record};
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::{cmp::Ordering, collections::BinaryHeap, io::Write, str::FromStr};
@@ -65,7 +65,7 @@ struct Row {
     // Keep the raw path and any formatted line together in one allocation.
     bytes: Box<[u8]>,
     key: Key,
-    kind: &'static str,
+    kind: Kind,
     output: Output,
 }
 
@@ -77,7 +77,7 @@ impl Row {
         }
     }
 
-    fn compare(&self, path: &[u8], key: Key, kind: &str) -> Ordering {
+    fn compare(&self, path: &[u8], key: Key, kind: Kind) -> Ordering {
         let own = self.path();
         let primary = match (self.key, key) {
             (Key::PathFrom(a), Key::PathFrom(b)) => own[a..].cmp(&path[b..]),
@@ -90,7 +90,7 @@ impl Row {
         };
         primary
             .then_with(|| own.cmp(path))
-            .then_with(|| self.kind.cmp(kind))
+            .then_with(|| kind_name(self.kind).cmp(kind_name(kind)))
     }
 }
 impl Ord for Row {
@@ -111,10 +111,10 @@ impl PartialEq for Row {
 impl Eq for Row {}
 
 enum Rows {
-    // Keep only the best matches when a limit is given. Otherwise sort
-    // once at the end so we can benefit from an already ordered walk.
+    // Collect until a limit would be exceeded. A listing that fits never
+    // builds a heap and can benefit from an already ordered walk.
+    Collect(Vec<Row>),
     Best(BinaryHeap<Row>),
-    All(Vec<Row>),
 }
 
 pub(crate) struct Matches {
@@ -133,11 +133,7 @@ impl Matches {
             sort: options.sort,
             remaining: options.limit,
             line: Vec::new(),
-            rows: if options.limit.is_some() {
-                Rows::Best(BinaryHeap::new())
-            } else {
-                Rows::All(Vec::new())
-            },
+            rows: Rows::Collect(Vec::new()),
         }
     }
 
@@ -202,36 +198,32 @@ impl Matches {
                 output,
             }
         };
-        match &mut self.rows {
-            Rows::All(rows) => rows.push(row()),
-            Rows::Best(rows) if self.remaining == Some(rows.len()) => {
-                // Compare by reference before allocating a path we might not keep.
-                let mut worst = rows.peek_mut().expect("full heap with a positive limit");
-                if worst.compare(record.path, key, record.kind).is_gt() {
-                    *worst = row();
-                }
+        if let Rows::Collect(rows) = &mut self.rows {
+            if self.remaining != Some(rows.len()) {
+                rows.push(row());
+                return Ok(());
             }
-            Rows::Best(rows) => rows.push(row()),
+            self.rows = Rows::Best(std::mem::take(rows).into());
+        }
+        if let Rows::Best(rows) = &mut self.rows {
+            // Compare by reference before allocating a path we might not keep.
+            let mut worst = rows.peek_mut().expect("full heap with a positive limit");
+            if worst.compare(record.path, key, record.kind).is_gt() {
+                *worst = row();
+            }
         }
         Ok(())
     }
 
     pub(crate) fn finish(&mut self, out: &mut impl Write) -> Result<()> {
-        let rows = match &mut self.rows {
-            Rows::Best(rows) => std::mem::take(rows).into_sorted_vec(),
-            Rows::All(rows) => {
-                let mut rows = std::mem::take(rows);
-                rows.sort_unstable();
-                rows
-            }
+        let mut rows = match std::mem::replace(&mut self.rows, Rows::Collect(Vec::new())) {
+            Rows::Collect(rows) => rows,
+            Rows::Best(rows) => rows.into_vec(),
         };
+        rows.sort_unstable();
         for row in rows {
             match row.output {
-                Output::Path => {
-                    self.line.clear();
-                    self.printer.write_path(&mut self.line, &row.bytes)?;
-                    out.write_all(&self.line)?;
-                }
+                Output::Path => self.printer.write_path(out, &row.bytes)?,
                 Output::LineAt(at) => out.write_all(&row.bytes[at..])?,
                 Output::Error(error) => return Err(error),
             }
