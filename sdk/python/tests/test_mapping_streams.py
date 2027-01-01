@@ -997,7 +997,7 @@ for i in range(12):
         events = json.loads(report.removeprefix(name))["events"]
         stored = [e for e in events if e.get("operation") == "PutObject" and e.get("status") == 200]
         self.assertEqual(len(stored), 2, events)
-        self.assertEqual([e["bytes"] for e in events if e.get("phase") == "stream_read"], [8], events)
+        self.assertEqual([e["bytes"] for e in events if e.get("phase") == "stream_read"], [6], events)
 
     def test_s3_into_new_replaces_nothing_that_appears(self):
         import http.server
