@@ -984,11 +984,8 @@ async fn connect_with(
             every: options.headers.clone(),
             write: options.write_headers.clone(),
         });
-    let own = |header: &Header| super::google::is_own(&header.0);
     if options.is_google() {
         super::google::check_headers(options.headers.iter().chain(&options.write_headers))?;
-    }
-    if options.is_google() && options.headers.iter().any(own) {
         // Before the next one, which looks at what this has renamed.
         config = config.interceptor(super::google::Answers);
     }

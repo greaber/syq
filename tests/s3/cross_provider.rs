@@ -737,6 +737,8 @@ fn serve_store(
             if name == "x-amz-tagging" {
                 let count = url::form_urlencoded::parse(value.as_bytes()).count();
                 fields.push(("x-amz-tagging-count".into(), count.to_string()));
+            } else if google && name == "x-amz-storage-class" {
+                // It has its own name for this, which the answer to a HEAD gets below.
             } else if let Some(name) = name.strip_prefix("x-amz-meta-").filter(|_| own_form) {
                 fields.push((format!("x-goog-meta-{name}"), value.clone()));
             } else {

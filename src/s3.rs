@@ -729,6 +729,7 @@ impl Options {
             );
             for (flag, Header(name, _)) in headers {
                 if name.starts_with("x-amz-meta-")
+                    || name.starts_with("x-goog-meta-")
                     || matches!(
                         name.as_str(),
                         "content-type"
@@ -739,6 +740,7 @@ impl Options {
                             | "expires"
                             | "x-amz-tagging"
                             | "x-amz-website-redirect-location"
+                            | "x-goog-custom-time"
                     )
                 {
                     bail!("{flag} {name} (or its SYQ_S3_* variable) is not supported for S3-to-S3 copies: metadata and tag overrides behave differently for single-request and multipart copies");

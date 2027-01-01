@@ -792,7 +792,9 @@ impl Engine {
                     let added = self
                         .options
                         .headers_for("PUT", [])
-                        .filter(|header| header.0 == "x-amz-storage-class")
+                        .filter(|header| {
+                            matches!(&*header.0, "x-amz-storage-class" | "x-goog-storage-class")
+                        })
                         .last();
                     if let Some(super::super::Header(_, class)) = added {
                         desired_head.storage_class = Some(class.as_str().into());

@@ -6,7 +6,7 @@
 //! [`IF_GENERATION`]. A request with that, or with any other `x-goog-` header that the
 //! user gives, can have no `x-amz-` header. So they are all translated, and the request is
 //! signed the way Google signs, with the same access key. Google answers as it does to
-//! requests for S3, but for the names of some headers ([`Answers`]).
+//! requests for S3, but for the names of some more headers ([`Answers`]).
 //!
 //! Another machine that signs for a copy does that in a link, which covers all of these
 //! headers. Google refuses such a request if one is missing, other or not covered.
@@ -411,8 +411,8 @@ impl Storable for Versioned {
     type Storer = StoreReplace<Self>;
 }
 
-/// Gives headers that Google names differently in the answer to a request of its own form
-/// the names that they have for S3.
+/// Gives headers of Google's answers the names that they have for S3. It calls the class of
+/// an object by its own name in any case, and others in answers to its own form.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Answers;
 impl Intercept for Answers {
@@ -452,6 +452,8 @@ impl Intercept for Answers {
         for (name, value) in headers.iter() {
             if let Some(name) = name.strip_prefix("x-goog-meta-") {
                 named.push((format!("x-amz-meta-{name}"), value.to_owned()));
+            } else if name == "x-goog-storage-class" {
+                named.push(("x-amz-storage-class".into(), value.to_owned()));
             } else if name == "x-goog-generation" && versioned {
                 named.push(("x-amz-version-id".into(), value.to_owned()));
             } else if name == "x-goog-hash" {
