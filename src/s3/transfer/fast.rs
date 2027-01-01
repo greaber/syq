@@ -400,14 +400,20 @@ impl Engine {
         sizes: impl Iterator<Item = u64>,
         new: impl Fn() -> bool,
     ) -> Result<Concurrency> {
-        self.plan_batch(sizes, |_| Some(Listed::Unknown), 0, (true, &new))
+        self.plan_batch(sizes, |_| Some(Listed::Unknown), 0, (true, &new), None)
     }
 
     pub(super) fn comparison_workers(
         &self,
         sizes: impl Iterator<Item = u64>,
     ) -> Result<Concurrency> {
-        self.plan_batch(sizes, |_| Some(Listed::Unknown), 0, (false, &|| false))
+        self.plan_batch(
+            sizes,
+            |_| Some(Listed::Unknown),
+            0,
+            (false, &|| false),
+            None,
+        )
     }
 
     pub(super) fn batch_workers(
@@ -415,7 +421,21 @@ impl Engine {
         sizes: impl Iterator<Item = u64>,
         listed: impl Fn(usize) -> Option<Listed>,
     ) -> Result<Concurrency> {
-        self.plan_batch(sizes, listed, 0, (true, &|| false))
+        self.plan_batch(sizes, listed, 0, (true, &|| false), None)
+    }
+
+    pub(super) fn upload_workers(
+        &self,
+        sources: &[local::Source],
+        listed: impl Fn(usize) -> Option<Listed>,
+    ) -> Result<Concurrency> {
+        self.plan_batch(
+            sources.iter().map(|s| s.meta.len),
+            listed,
+            0,
+            (true, &|| false),
+            Some(sources),
+        )
     }
 
     /// Plan the workers of a small batch with a fixed count before deleting. A
@@ -469,6 +489,7 @@ impl Engine {
             |_| Some(Listed::Unknown),
             reserve,
             (true, &|| false),
+            None,
         )
         .map(Some)
     }
@@ -479,6 +500,7 @@ impl Engine {
         listed: impl Fn(usize) -> Option<Listed>,
         reserve: usize,
         (copying, new): (bool, &dyn Fn() -> bool),
+        sources: Option<&[local::Source]>,
     ) -> Result<Concurrency> {
         let mut mix = Mix::default();
         let mut empty = 0u64;
@@ -587,7 +609,7 @@ impl Engine {
         } else {
             None
         };
-        let capacity = if let Some(room) = neighbors {
+        let mut capacity = if let Some(room) = neighbors {
             room
         } else if route.is_server_copy() {
             // These requests need no files, only a connection.
@@ -611,15 +633,33 @@ impl Engine {
             room().streamed(&self.args)
         };
         if let Some(requested) = fixed_workers.filter(|&n| small_upload && n > capacity) {
-            // If the whole batch fits (one byte for an empty file), only
-            // descriptors and the task ceiling can limit the fixed count.
-            let fits = bytes.saturating_add(empty) <= budget;
+            // Before refusing a fixed count, check what the objects really
+            // need. A directory's length on disk can set both the largest
+            // size and the total over budget, but its marker is empty.
+            let mut payload = largest;
+            let mut total = bytes.saturating_add(empty);
+            if let Some(sources) = sources.filter(|_| total > budget) {
+                (payload, total) = sources
+                    .iter()
+                    .map(local::Source::object_size)
+                    .fold((0, 0u64), |(largest, total), size| {
+                        (largest.max(size), total.saturating_add(size.max(1)))
+                    });
+                if payload < largest {
+                    // This batch would have failed. Let each worker use a
+                    // request if the largest real payload permits it.
+                    capacity = small_capacity(payload)?.min(requested);
+                }
+            }
+            // If the whole batch fits, only descriptors and the task
+            // ceiling can limit the fixed count.
+            let fits = total <= budget;
             let capacity = if fits { small_capacity(0)? } else { capacity };
             if requested > capacity {
                 let when = if reserve > 0 { " before pruning" } else { "" };
                 // The buffers may have no room for that many either.
                 let limited =
-                    requested <= tuning::small_object_room(if fits { 0 } else { largest });
+                    requested <= tuning::small_object_room(if fits { 0 } else { payload });
                 let or = if limited {
                     format!(", or {}", crate::open_files::raise_it())
                 } else {
