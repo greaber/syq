@@ -62,7 +62,8 @@ fn a_link_is_what_google_expects() {
         ("if-none-match", "\"tag\""),
         // These would take the place of others.
         (IF_GENERATION, "7"),
-        ("x-goog-meta-note", "other"),
+        ("x-goog-copy-source", "bucket/other"),
+        ("x-goog-copy-source-generation", "8"),
     ] {
         assert!(
             link(&request.clone().header(name, value)).is_err(),
@@ -123,6 +124,107 @@ fn a_query_is_signed_as_google_expects() {
         let complete = complete.clone().header(condition.0, condition.1);
         assert!(link(address, &complete, lasts, "auto", &credentials()).is_err());
     }
+}
+
+/// What the user says to Google goes before what syq or the user says to S3.
+#[test]
+fn googles_own_settings_go_first() {
+    let given = [
+        ("x-goog-storage-class", "COLDLINE"),
+        ("x-amz-storage-class", "STANDARD"),
+        ("x-amz-acl", "private"),
+        ("x-amz-tagging", "a=b"),
+        ("content-type", "text/x"),
+    ];
+    let expected = [
+        ("content-type", "text/x"),
+        ("x-goog-acl", "private"),
+        ("x-goog-storage-class", "COLDLINE"),
+    ];
+    let expected = expected.map(|(name, value)| (name.to_owned(), value.to_owned()));
+    assert_eq!(own_form(given.into_iter()).unwrap(), expected.into());
+}
+
+/// Google does not apply these, and says nothing about it.
+#[test]
+fn a_header_that_google_would_ignore_is_refused() {
+    let own = "x-goog-user-project: mine";
+    let key = "x-amz-server-side-encryption-customer-key: c2VjcmV0";
+    for (headers, lost) in [
+        (
+            &[key][..],
+            Some("x-amz-server-side-encryption-customer-key"),
+        ),
+        (
+            &[own, key],
+            Some("x-amz-server-side-encryption-customer-key"),
+        ),
+        (&[own, "x-amz-tagging: a=b"], Some("x-amz-tagging")),
+        (&["x-amz-tagging: a=b", own], Some("x-amz-tagging")),
+        (&["x-amz-tagging: a=b"], None),
+        (&["x-amz-server-side-encryption: AES256"], None),
+        (
+            &[own, "x-amz-storage-class: NEARLINE", "cache-control: x"],
+            None,
+        ),
+    ] {
+        let headers: Vec<crate::s3::Header> = headers.iter().map(|h| h.parse().unwrap()).collect();
+        let error = check_headers(headers.iter()).err().map(|e| e.to_string());
+        assert_eq!(error.is_some(), lost.is_some(), "{error:?}");
+        let error = error.unwrap_or_default();
+        assert!(error.contains(lost.unwrap_or_default()), "{error}");
+        assert!(!error.contains("c2Vj"), "{error}");
+    }
+}
+
+/// An object with metadata that syq cannot read is not one without it.
+#[tokio::test]
+async fn answers_of_google_have_the_names_for_s3() {
+    #[derive(Debug, Clone)]
+    struct Found(&'static [u8]);
+    impl HttpConnector for Found {
+        fn call(&self, _: HttpRequest) -> HttpConnectorFuture {
+            let label = http::HeaderValue::from_bytes(self.0).unwrap();
+            let response = http::Response::builder()
+                .header("content-length", "0")
+                .header("x-goog-meta-label", label)
+                .header("x-goog-generation", "7")
+                .header(
+                    "x-goog-hash",
+                    "crc32c=AAAAAA==,md5=1B2M2Y8AsgTpgAmY7PhCfg==",
+                )
+                .body(SdkBody::empty())
+                .unwrap();
+            HttpConnectorFuture::ready(Ok(HttpResponse::try_from(response).unwrap()))
+        }
+    }
+    for (label, versioned) in [("café", true), ("café", false)] {
+        let client = answering(Found(label.as_bytes()));
+        let head = client.head_object().bucket("bucket").key("key");
+        let head = head.set_version_id(versioned.then(|| "7".into()));
+        let head = head.send().await.unwrap();
+        assert_eq!(head.metadata().unwrap()["label"], label);
+        assert_eq!(head.version_id(), versioned.then_some("7"));
+        assert_eq!(head.checksum_crc32_c(), Some("AAAAAA=="));
+    }
+    let client = answering(Found(b"caf\xe9"));
+    let head = client.head_object().bucket("bucket").key("key");
+    let error = aws_sdk_s3::error::DisplayErrorContext(head.send().await.unwrap_err());
+    assert!(error.to_string().contains("x-goog-meta-label"), "{error}");
+}
+
+fn answering(connector: impl HttpConnector + 'static) -> Client {
+    let connector = SharedHttpConnector::new(connector);
+    let config = Builder::new()
+        .behavior_version_latest()
+        .region(Region::new("auto"))
+        .endpoint_url("https://storage.googleapis.com")
+        .force_path_style(true)
+        .credentials_provider(credentials())
+        .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
+        .http_client(http_client_fn(move |_, _| connector.clone()))
+        .interceptor(Answers);
+    Client::from_conf(config.build())
 }
 
 /// Keeps the last request.

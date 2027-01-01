@@ -686,6 +686,12 @@ fn headers_of_google_go_with_every_copy() {
                 let google = Google::holding(&ours);
                 let [every, write] = [PROJECT, TIME].map(|(n, v)| format!("src={n}: {v}"));
                 let given = ["--s3-header", &every, "--s3-write-header", &write];
+                // One of them is enough.
+                let only_writes = google.copy(from, &[&given[2..], policy].concat());
+                let case = format!("{size} {from:?}\n{}", output_text(&only_writes));
+                assert!(only_writes.status.success(), "{case}");
+                assert!(google.target().body == ours, "{case}");
+                google.store.remove("backup", TARGET);
                 let output = google.copy(from, &[&given, policy].concat());
                 let case = format!("{size} {from:?} {policy:?}\n{}", output_text(&output));
                 assert!(output.status.success(), "{case}");
@@ -729,5 +735,19 @@ fn headers_of_google_go_with_every_copy() {
                 assert!(all, "{case}{log:?}");
             }
         }
+    }
+}
+
+/// Nothing is sent without a setting that the user asked for.
+#[test]
+fn a_header_that_google_would_ignore_is_refused() {
+    for from in [From::File, From::SameService] {
+        let google = Google::holding(b"ours");
+        let header = "src=x-amz-server-side-encryption-customer-key: c2VjcmV0";
+        let output = google.copy(from, &["--s3-header", header, "--as"]);
+        let case = format!("{from:?}\n{}", output_text(&output));
+        assert!(!output.status.success(), "{case}");
+        assert!(case.contains("would not apply the header"), "{case}");
+        assert!(google.store.log().is_empty(), "{case}");
     }
 }

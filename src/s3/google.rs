@@ -137,15 +137,55 @@ fn is_for_s3(name: &str) -> bool {
     name.starts_with("x-amz-") || name == "if-none-match"
 }
 
+/// The `headers` of a request for S3 in Google's own form. What the user has set with a
+/// header of Google's own goes before the same setting for S3.
+fn own_form<'a>(
+    headers: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Result<BTreeMap<String, String>> {
+    let (own, others): (Vec<_>, Vec<_>) = headers.partition(|(name, _)| is_own(name));
+    let own = own.into_iter().map(|(n, v)| (n.to_owned(), v.to_owned()));
+    let mut form: BTreeMap<String, String> = own.collect();
+    for (name, value) in others.into_iter().flat_map(|(n, v)| translated(n, v)) {
+        // Only one would be signed, perhaps not the one that was checked.
+        let decides = name == IF_GENERATION || name.starts_with("x-goog-copy-source");
+        anyhow::ensure!(
+            !decides || !form.contains_key(&name),
+            "two headers of a request mean {name}"
+        );
+        form.entry(name).or_insert(value);
+    }
+    Ok(form)
+}
+
 /// Turn the headers of a request for S3 into those of Google's own form.
 fn translate_headers(headers: &mut Headers) -> Result<()> {
+    let form = own_form(headers.iter())?;
     let theirs = headers.iter().filter(|(name, _)| is_for_s3(name));
-    let theirs: Vec<(String, String)> = theirs.map(|(n, v)| (n.into(), v.into())).collect();
-    for (name, _) in &theirs {
-        headers.remove(name.as_str());
+    let theirs: Vec<String> = theirs.map(|(name, _)| name.into()).collect();
+    for name in theirs {
+        headers.remove(name);
     }
-    for (name, value) in theirs.iter().flat_map(|(n, v)| translated(n, v)) {
+    for (name, value) in form.into_iter().filter(|(name, _)| is_own(name)) {
         headers.try_insert(name, value)?;
+    }
+    Ok(())
+}
+
+/// Refuse headers for S3 that the user has given and Google would not apply. Beside one of
+/// Google's own, syq would leave them out. Without one, Google does, and stores an object
+/// without the key that was to encrypt it.
+pub(super) fn check_headers<'a>(
+    headers: impl Iterator<Item = &'a super::Header> + Clone,
+) -> Result<()> {
+    let own = headers.clone().any(|header| is_own(&header.0));
+    for super::Header(name, _) in headers {
+        let lost = name.strip_prefix("x-amz-").is_some_and(|name| {
+            name.starts_with("server-side-encryption-") || own && !is_shared(name)
+        });
+        anyhow::ensure!(
+            !lost,
+            "Google Cloud Storage would not apply the header {name}; use its own, which start with x-goog-"
+        );
     }
     Ok(())
 }
@@ -197,14 +237,6 @@ fn translate(request: &mut HttpRequest, credentials: &Credentials) -> Result<()>
         headers.contains_key(IF_GENERATION),
         method == "PUT" && query.is_empty(),
     )?;
-    // The checksum that the SDK adds is lost, and Google asks for one here.
-    let deletes = method == "POST" && query.split('&').any(|field| field.starts_with("delete"));
-    if deletes && !headers.contains_key("content-md5") {
-        let body = request.body().bytes().context("no list to delete")?;
-        let digest = super::checksum::Algorithm::Md5.digest(body);
-        let digest = digest.context("no MD5")?;
-        request.headers_mut().insert("content-md5", digest);
-    }
     let (scheme, rest) = address.split_once("://").context("no scheme")?;
     let (host, _) = rest.split_once('/').context("no path")?;
     let path = &rest[host.len()..];
@@ -293,14 +325,8 @@ pub(super) fn link(
     let after = address.split_once("://").context("no scheme")?.1;
     let path = &after[after.find('/').context("no path")?..];
 
-    let mut headers = BTreeMap::new();
-    for (name, value) in request.headers.iter().flat_map(|(n, v)| translated(n, v)) {
-        // Only one of them would be signed, perhaps not the one that was checked.
-        anyhow::ensure!(
-            headers.insert(name.clone(), value).is_none(),
-            "two headers of a request mean {name}"
-        );
-    }
+    let headers = request.headers.iter();
+    let headers = own_form(headers.map(|(n, v)| (n.as_str(), v.as_str())))?;
     let covered = headers.iter().map(|(n, v)| (n.as_str(), v.as_str()));
     let mut covered: BTreeMap<&str, &str> = covered.collect();
     covered.insert("host", host);
@@ -322,7 +348,9 @@ pub(super) fn link(
         let strict = |text| percent_encoding::utf8_percent_encode(text, QUERY);
         format!("{}={}", strict(name), strict(value))
     });
-    let query = canonical(&fields.collect::<Vec<_>>().join("&"))?;
+    let mut fields: Vec<_> = fields.collect();
+    fields.sort_unstable();
+    let query = fields.join("&");
     let contents = "UNSIGNED-PAYLOAD";
     let signature = signature(
         (&request.method, path, &query),
@@ -413,6 +441,13 @@ impl Intercept for Answers {
             .load::<Versioned>()
             .is_some_and(|versioned| versioned.0);
         let headers = context.response_mut().headers_mut();
+        let unreadable = headers.iter_bytes().find(|(name, value)| {
+            name.starts_with("x-goog-meta-") && std::str::from_utf8(value).is_err()
+        });
+        if let Some((name, _)) = unreadable {
+            // Or a copy would lose it without a word.
+            return Err(format!("the Metadata of the object has an unreadable {name}").into());
+        }
         let mut named = Vec::new();
         for (name, value) in headers.iter() {
             if let Some(name) = name.strip_prefix("x-goog-meta-") {
