@@ -2100,6 +2100,7 @@ fn serve(
                 ),
                 "listing-exists" => {
                     assert_eq!(query.get("max-keys").map(|s| s.as_ref()), Some("2"));
+                    assert!(!query.contains_key("continuation-token"));
                     (object("data/other"), true)
                 }
                 "listing-budget" | "listing-budget-many" => {
