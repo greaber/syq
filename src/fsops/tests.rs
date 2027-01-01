@@ -618,6 +618,7 @@ fn a_file_whose_early_read_failed_is_opened_again() {
         .collect();
     let wanted = |bytes| ContentsAhead {
         bytes,
+        after_pause: 0,
         since: None,
         largest: u64::MAX,
         only_sources: false,
@@ -670,6 +671,7 @@ fn only_files_with_a_later_change_are_read_ahead() {
     let mut read = |since, bytes, largest| {
         let wanted = ContentsAhead {
             bytes,
+            after_pause: 0,
             since,
             largest,
             only_sources: false,
