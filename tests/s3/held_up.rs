@@ -630,6 +630,21 @@ fn one_slow_answer_among_many_is_no_stall() {
     assert_eq!((said, stalled_ms), (vec![], 0));
 }
 
+/// Small files can go over connections of their own, which the SDK knows nothing of.
+#[cfg(target_os = "linux")]
+#[test]
+fn one_of_many_files_that_the_service_does_not_answer_is_a_stall() {
+    let (said, stalled_ms) = stalls("held-up-silent", |temp, command| {
+        std::fs::create_dir(temp.join("tree")).unwrap();
+        for i in 0..60 {
+            std::fs::write(temp.join(format!("tree/{i}")), "small").unwrap();
+        }
+        command.env("SYQ_S3_LANES", "all");
+        command.args(["--srcs-in", "tree", "--to", "s3://bucket", "--into", "p"]);
+    });
+    is_told(&said, stalled_ms);
+}
+
 /// What the requests of a copy with `SYQ_S3_DIAGNOSTICS` did.
 fn events(text: &str) -> impl Iterator<Item = serde_json::Value> {
     text.lines()
