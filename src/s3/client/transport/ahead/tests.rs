@@ -340,6 +340,65 @@ async fn a_request_takes_the_next_connection_if_one_has_failed() {
     }
 }
 
+/// If the service leaves one that was opened ahead without an answer, a request takes the one
+/// that replaces it.
+#[tokio::test]
+async fn a_request_takes_the_connection_that_replaces_another() {
+    let (config, trust) = certified();
+    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}/", listener.local_addr().unwrap());
+    let accepted = Arc::new(AtomicUsize::new(0));
+    // The requests that are there, and the permits to answer them.
+    let (arrived, answers) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(1)));
+    let (count, arrives, answered) = (accepted.clone(), arrived.clone(), answers.clone());
+    tokio::spawn(async move {
+        let mut silent = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            if count.fetch_add(1, Relaxed) == 1 {
+                silent.push(socket);
+                continue;
+            }
+            let (tls, arrives, answers) = (tls.clone(), arrives.clone(), answered.clone());
+            tokio::spawn(async move {
+                let mut connection = tls.accept(socket).await.unwrap();
+                let mut head = [0; 1024];
+                while connection.read(&mut head).await.is_ok_and(|read| read > 0) {
+                    arrives.add_permits(1);
+                    answers.acquire().await.unwrap().forget();
+                    let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                    connection.write_all(answer).await.unwrap();
+                    connection.flush().await.unwrap();
+                }
+            });
+        }
+    });
+    let ahead = ahead(ANY);
+    let client = http_client_for(ahead.clone(), Some(trust), false);
+    ahead.expect(2);
+    get(&client, &url).await.unwrap();
+    let together = ahead.state.lock().unwrap().together.clone().unwrap();
+    let replaced = async {
+        while together.seen.lock().unwrap().ready[0].is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let limit = Duration::from_secs(20);
+    tokio::time::timeout(limit, replaced).await.unwrap();
+    assert_eq!(together.seen.lock().unwrap().replaced, [0]);
+    // Each needs a connection, as neither gets an answer before both are there.
+    let both = futures_util::future::join(get(&client, &url), get(&client, &url));
+    let answer = async {
+        arrived.acquire_many(3).await.unwrap().forget();
+        answers.add_permits(2);
+    };
+    let all = async { tokio::join!(both, answer) };
+    let ((one, other), ()) = tokio::time::timeout(limit, all).await.unwrap();
+    one.unwrap();
+    other.unwrap();
+    assert_eq!(accepted.load(Relaxed), 3);
+}
+
 /// Over HTTPS, a service may send session tickets before it gets a request.
 #[tokio::test(flavor = "multi_thread")]
 async fn connections_opened_ahead_have_finished_the_tls_handshake() {
@@ -609,8 +668,10 @@ async fn looking_up_a_name_does_not_count() {
         short_of_memory: false,
         ahead: Arc::downgrade(&ahead),
         ports: Arc::default(),
+        beside: false,
         patience: None,
         turn: None,
+        end: Arc::default(),
     };
     tower_service::Service::call(&mut tcp, uri).await.unwrap();
     assert!(ahead.state.lock().unwrap().round.unwrap() < TOOK);

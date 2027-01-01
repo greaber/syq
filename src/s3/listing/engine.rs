@@ -2,7 +2,10 @@
 //! <https://github.com/quodlibetor/s3glob/blob/v0.4.17/src/glob_matcher.rs>
 //! This implementation uses bounded page-sized work and the listing command's
 //! own pattern semantics; no upstream source is copied.
-use super::pattern::Pattern;
+use super::{
+    block::{Block, Piece},
+    pattern::Pattern,
+};
 use crate::s3::spelling::composed;
 use anyhow::{ensure, Context, Result};
 use futures_util::{stream::FuturesUnordered, StreamExt};
@@ -12,12 +15,12 @@ use std::{
     future::Future,
     sync::atomic::{AtomicUsize, Ordering},
 };
-use tokio::sync::oneshot;
+use tokio::sync::mpsc::UnboundedSender;
 
 pub(in crate::s3) mod levels;
 mod parts;
 mod ranges;
-pub(in crate::s3) use ranges::Misfit;
+pub(in crate::s3) use ranges::{Misfit, Starts};
 pub(in crate::s3) mod split;
 
 const MAX_CHILDREN: usize = 256;
@@ -106,6 +109,47 @@ impl Page {
     }
 }
 
+/// Some objects of a page, before the rest of it.
+#[derive(Debug)]
+pub(in crate::s3) struct Begun {
+    pub objects: Piece,
+    /// Whether other pages follow.
+    pub more: bool,
+}
+
+/// A page without a delimiter.
+pub(in crate::s3) struct Keys {
+    pub objects: Piece,
+    /// How many were told before, which these come after. If the page had to be asked for
+    /// again, it has all.
+    pub told: usize,
+    pub next: Option<String>,
+    pub complete: bool,
+}
+
+impl From<Page> for Keys {
+    fn from(page: Page) -> Self {
+        let objects: Block = page.entries.into_iter().collect();
+        Self {
+            objects: objects.into(),
+            told: 0,
+            next: page.next,
+            complete: page.complete,
+        }
+    }
+}
+
+impl Keys {
+    /// As [`Page::ensure_decided`].
+    pub fn ensure_decided(&self) -> Result<()> {
+        ensure!(
+            self.next.is_some() || self.complete,
+            "incomplete S3 listing"
+        );
+        Ok(())
+    }
+}
+
 /// An order in which a service lists keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::s3) enum Order {
@@ -127,9 +171,19 @@ impl Order {
             Self::Composed => composed(key) > composed(other),
         }
     }
-    /// Whether `entries` are in this order, and after `start`.
-    fn sorted(self, start: &str, entries: &[Entry]) -> bool {
-        let mut keys = entries.iter().map(|entry| entry.key.as_str());
+    /// Put `keys` in this order, each once.
+    fn sort(self, keys: &mut Vec<String>) {
+        use std::cmp::Ordering;
+        keys.sort_by(|a, b| match (self.follows(a, b), self.follows(b, a)) {
+            (true, _) => Ordering::Greater,
+            (_, true) => Ordering::Less,
+            _ => Ordering::Equal,
+        });
+        keys.dedup_by(|b, a| !self.follows(b, a));
+    }
+    /// Whether `objects` are in this order, and after `start`.
+    fn sorted(self, start: &str, objects: &Piece) -> bool {
+        let mut keys = objects.keys();
         keys.try_fold(start, |last, key| self.follows(key, last).then_some(key))
             .is_some()
     }
@@ -177,6 +231,11 @@ pub(in crate::s3) trait Store {
         None
     }
 
+    /// Where ranges can start at once, if nothing goes on with keys before all are there.
+    fn starts(&self) -> Starts {
+        Starts::default()
+    }
+
     fn page(
         &self,
         prefix: &str,
@@ -185,17 +244,21 @@ pub(in crate::s3) trait Store {
         start_after: Option<&str>,
     ) -> impl Future<Output = Result<Page>>;
 
-    /// [`Self::page`] without a delimiter. If others follow it, this may tell
-    /// `begun` the first objects of the page before the rest has arrived.
-    fn page_begun(
+    /// [`Self::page`] without a delimiter, of up to `most` keys. This may tell `begun`
+    /// objects of the page before the rest has arrived, in their order.
+    fn keys(
         &self,
         prefix: &str,
         token: Option<&str>,
         start_after: Option<&str>,
-        begun: oneshot::Sender<Vec<Entry>>,
-    ) -> impl Future<Output = Result<Page>> {
-        drop(begun);
-        self.page(prefix, false, token, start_after)
+        most: usize,
+        begun: UnboundedSender<Begun>,
+    ) -> impl Future<Output = Result<Keys>> {
+        drop((most, begun));
+        async move {
+            let page = self.page(prefix, false, token, start_after).await?;
+            Ok(page.into())
+        }
     }
 }
 
@@ -499,12 +562,30 @@ pub(in crate::s3) async fn read_after(
     check_page(page, prefix, delimiter, token)
 }
 
+/// Whether a page can have so many names.
+fn check_size(names: usize) -> Result<()> {
+    ensure!(names <= 1000, "S3 listing exceeded the requested page size");
+    Ok(())
+}
+
+/// The same for what is left of a page without a delimiter.
+fn check_keys(keys: Keys, prefix: &str, token: Option<&str>) -> Result<Keys> {
+    let none = Page {
+        next: keys.next,
+        ..Page::default()
+    };
+    let next = check_page(none, prefix, false, token)?.next;
+    check_size(keys.told + keys.objects.len())?;
+    ensure!(
+        keys.objects.keys().all(|key| key.starts_with(prefix)),
+        "S3 listing returned a key outside the requested prefix"
+    );
+    Ok(Keys { next, ..keys })
+}
+
 /// A page, if it can be the answer to such a request.
 fn check_page(page: Page, prefix: &str, delimiter: bool, token: Option<&str>) -> Result<Page> {
-    ensure!(
-        page.entries.len() + page.prefixes.len() <= 1000,
-        "S3 listing exceeded the requested page size"
-    );
+    check_size(page.entries.len() + page.prefixes.len())?;
     ensure!(
         page.next
             .as_deref()
@@ -870,6 +951,10 @@ pub(in crate::s3) async fn enumerate_prefix(
         "concurrency must be between 1 and 256"
     );
     if let Some(order) = store.order().filter(|_| concurrency > 1 && prune.is_none()) {
+        let mut emit = |objects: Piece| {
+            let mut objects = objects.iter();
+            objects.try_for_each(|object| emit(object.entry()))
+        };
         ranges::enumerate(store, prefix, order, concurrency, &mut emit).await?;
         return Ok(Vec::new());
     }

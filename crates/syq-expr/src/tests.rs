@@ -217,6 +217,28 @@ fn directory_selection_bypasses_where_but_not_copy_if() {
 }
 
 #[test]
+fn only_a_reference_to_the_source_link_target_needs_its_bytes() {
+    let listing = |s| {
+        Policy::compile_listing(Some(s))
+            .unwrap()
+            .uses_source_link_target()
+    };
+    assert!(!listing("kind = 'symlink' and name != 'link_target'"));
+    assert!(listing("src.link_target is not null"));
+    assert!(listing(
+        "if(kind = 'symlink', coalesce(link_target, ''), name) glob 'a*'"
+    ));
+    assert!(listing("name in ['a', link_target]"));
+    let update = |s| {
+        Policy::compile(None, Some(s))
+            .unwrap()
+            .uses_source_link_target()
+    };
+    assert!(!update("dst.link_target is not null"));
+    assert!(update("src.link_target != dst.link_target"));
+}
+
+#[test]
 fn destination_mtime_is_distinct_from_source_and_service_times() {
     let update = |s| Policy::compile(None, Some(s)).unwrap();
     assert!(update("not dst.exists or src.mtime > dst.mtime").uses_destination_mtime());

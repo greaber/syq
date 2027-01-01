@@ -1236,7 +1236,7 @@ mod tests {
                 .iter()
                 .flat_map(|name| (0..count).map(move |i| format!("{prefix}{name}/{i:04}")));
             let keys: Vec<_> = keys.collect();
-            Expected::new(&Bucket, prefix, keys.len(), |at| &keys[at])
+            Expected::new(&Bucket, None, prefix, keys.len(), |at| &keys[at])
         };
         let (one, other) = (place("p/", ["a", "b"], 300), place("q/", ["c", "d"], 300));
         let seen = open();

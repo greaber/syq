@@ -826,7 +826,8 @@ impl Engine {
             ..self.destination_pages(PAGE).store
         };
         let prefix = self.copies_prefix()?;
-        let places = Expected::new(&store, &prefix, keys.len(), |at| &keys[at]);
+        let order = listing::order(endpoint, bucket);
+        let places = Expected::new(&store, order, &prefix, keys.len(), |at| &keys[at]);
         Ok(places.or_else(|| Some(Expected::somewhere(&prefix, keys.len()))))
     }
     /// Whether a copy between buckets leaves an object as it is if the listings

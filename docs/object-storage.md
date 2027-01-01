@@ -116,14 +116,16 @@ Only `s3://` buckets work with `--auth-from` and in
 
 ### Retries
 
-With the default of 10, one request can keep retrying for several minutes if
-the service stops answering. A request other than an upload counts as failed,
-and is retried, when the service sends nothing for 60 seconds; a copy inside
-the service, or the request that completes a multipart upload, may take 10
-minutes to answer. The service may take any time to answer an upload, but the
-upload is retried if its connection is dead, for example because your computer
-changed networks. That can take a quarter of an hour to notice; if you don't
-want to wait, interrupt the copy and rerun the command. A transfer that keeps
+With the default of 10, one request can keep retrying for several minutes if the
+service stops answering. A request other than an upload counts as failed, and is
+retried, when the service sends nothing for 60 seconds; a copy inside the
+service, or the request that completes a multipart upload, may take 10 minutes
+to answer. The service may take any time to answer an upload, but the upload is
+retried if its connection is dead, for example because your computer changed
+networks. That can take a quarter of an hour to notice; if you don't want to
+wait, interrupt the copy and rerun the command. If the service accepts a
+connection, but doesn't go on to set up encryption within a second, syq opens
+another one beside it, or several one after another. A transfer that keeps
 making progress has no time limit. If 8 requests in a row still fail, syq stops;
 rerun the command once the service is back. If the service refuses requests
 (HTTP 429 or 503), syq first gives it about a minute to answer any other. That
@@ -411,11 +413,13 @@ with one HEAD request for the bucket itself.
   if only an object's metadata changes there, listings don't show it.
 
   To save time over long distances, a repeated copy of a directory with 500
-  objects or more asks for its directories' listings at the same time. It
-  sends up to one LIST request for each 250 objects, or two where the
-  directories' names have little in common, instead of one for each 1,000.
-  The first repeat of a download on another machine can send up to 30 more, and
-  so can the first copies between two directories of one service.
+  objects or more asks for its directories' listings at the same time. On AWS,
+  Backblaze B2, Cloudflare R2, Google Cloud Storage and Tigris, it also asks for
+  several parts of a large directory at the same time. It sends up to one LIST
+  request for each 250 objects, or two where the directories' names have little
+  in common, instead of one for each 1,000. The first repeat of a download on
+  another machine can send up to 30 more, and so can the first copies between
+  two directories of one service.
 
   A small upload to AWS, Cloudflare R2, Google Cloud Storage or Tigris, of up to
   64 files with up to 2 MiB in all, doesn't ask first what is there. It tells the
@@ -436,7 +440,7 @@ with one HEAD request for the bucket itself.
   longer read while it stays the same. Once it changes, a download reports it.
   An upload replaces it if your file changed. What syq remembers is in
   `~/.cache/syq/s3-seen/`, which holds 112 bytes per object and the names of
-  some directories, and which you can delete.
+  some directories and objects, and which you can delete.
 - **Updates:** `--if-exists=keep`, `error` and `error-if-different`, `--as-new`,
   and `--into-new` also keep an object that another program creates during the
   copy, but don't protect a whole prefix. Syq asks your storage service to write

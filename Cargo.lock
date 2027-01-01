@@ -3236,6 +3236,7 @@ dependencies = [
  "lz4",
  "md-5",
  "md5-many",
+ "memchr",
  "percent-encoding",
  "postcard",
  "rayon",

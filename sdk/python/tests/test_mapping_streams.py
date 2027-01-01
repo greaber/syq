@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import socket
 import sys
 import unittest
@@ -787,6 +788,16 @@ for i in range(12):
         fixture = Path(__file__).resolve().parents[3] / "tests/object-storage/stream-faults.py"
         result = subprocess.run([sys.executable, fixture, self.binary, "mapping-few-files"], capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stdout.decode() + result.stderr.decode())
+
+    @unittest.skipUnless(shutil.which("openssl"), "needs openssl for a certificate")
+    def test_s3_connections_of_files_and_callbacks_end_with_a_goodbye(self):
+        import subprocess
+        from pathlib import Path
+        fixture = Path(__file__).resolve().parents[3] / "tests/object-storage/goodbye.py"
+        for case in ("mapping", "mapping-interrupted"):
+            with self.subTest(case=case):
+                result = subprocess.run([sys.executable, fixture, self.binary, case], capture_output=True, timeout=60)
+                self.assertEqual(result.returncode, 0, result.stdout.decode(errors="replace") + result.stderr.decode(errors="replace"))
 
     def test_s3_small_requests_outnumber_live_callbacks_in_both_directions(self):
         import hashlib

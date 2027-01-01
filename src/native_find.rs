@@ -152,10 +152,9 @@ impl Options {
 
 /// One listed entry, as output shows it. Each field is `None` when the
 /// entry has no such value or the walk did not read it.
-#[derive(Default)]
 pub(crate) struct Record<'a> {
     pub path: &'a [u8],
-    pub kind: &'static str,
+    pub kind: Kind,
     pub size: Option<u64>,
     pub mtime: Option<i64>,
     pub s3_last_modified: Option<i64>,
@@ -167,7 +166,25 @@ pub(crate) struct Record<'a> {
     pub link_target: Option<&'a [u8]>,
 }
 
-pub(crate) fn kind_name(kind: Kind) -> &'static str {
+impl<'a> Record<'a> {
+    pub(crate) fn new(path: &'a [u8], kind: Kind) -> Self {
+        Self {
+            path,
+            kind,
+            size: None,
+            mtime: None,
+            s3_last_modified: None,
+            etag: None,
+            mode: None,
+            uid: None,
+            gid: None,
+            ctime: None,
+            link_target: None,
+        }
+    }
+}
+
+fn kind_name(kind: Kind) -> &'static str {
     match kind {
         Kind::File => "file",
         Kind::Dir => "dir",
@@ -204,28 +221,35 @@ impl Printer {
         }
     }
 
+    fn write_path(&self, out: &mut impl Write, path: &[u8]) -> std::io::Result<()> {
+        self.write_name(out, path)?;
+        out.write_all(if self.format == Format::Null {
+            b"\0"
+        } else {
+            b"\n"
+        })
+    }
+
     pub(crate) fn write(&self, out: &mut impl Write, record: &Record) -> Result<()> {
         match self.format {
-            Format::Plain | Format::TerminalPlain => {
-                self.write_name(out, record.path)?;
-                out.write_all(b"\n")?;
-            }
-            Format::Null => {
-                out.write_all(record.path)?;
-                out.write_all(b"\0")?;
+            Format::Plain | Format::TerminalPlain | Format::Null => {
+                self.write_path(out, record.path)?;
             }
             Format::Long | Format::TerminalLong => {
-                let size = match record.size {
-                    Some(size) if record.kind != "dir" => crate::progress::human(size),
-                    _ => "-".into(),
-                };
+                write!(out, "{:<7} ", kind_name(record.kind))?;
+                match record.size {
+                    Some(size) if record.kind != Kind::Dir => {
+                        write!(out, "{:>9} ", crate::progress::HumanSize(size))?
+                    }
+                    _ => write!(out, "{:>9} ", "-")?,
+                }
                 let time = if self.s3 {
                     record.s3_last_modified
                 } else {
                     record.mtime
                 };
-                let time = utc(time, self.format == Format::TerminalLong);
-                write!(out, "{:<7} {size:>9} {time}  ", record.kind)?;
+                write_utc(out, time, self.format == Format::TerminalLong)?;
+                out.write_all(b"  ")?;
                 self.write_name(out, record.path)?;
                 if let Some(target) = record.link_target {
                     out.write_all(b" -> ")?;
@@ -237,7 +261,7 @@ impl Printer {
                 let wants = |field| self.fields.contains(&field);
                 let json = Json {
                     path: utf8(record.path, "path")?,
-                    kind: wants(Field::Kind).then_some(record.kind),
+                    kind: wants(Field::Kind).then_some(kind_name(record.kind)),
                     size: record.size.filter(|_| wants(Field::Size)),
                     mtime: record.mtime.filter(|_| wants(Field::Mtime)),
                     s3_last_modified: record
@@ -298,24 +322,35 @@ fn utf8<'a>(bytes: &'a [u8], what: &str) -> Result<&'a str> {
 }
 
 /// Label UTC on terminals, keeping the original column widths in pipes.
-fn utc(seconds: Option<i64>, terminal: bool) -> String {
-    seconds
-        .and_then(|seconds| time::OffsetDateTime::from_unix_timestamp(seconds).ok())
-        .map_or_else(
-            || format!("{:<width$}", "-", width = if terminal { 23 } else { 19 }),
-            |time| {
-                format!(
-                    "{:04}-{:02}-{:02} {:02}:{:02}:{:02}{}",
-                    time.year(),
-                    u8::from(time.month()),
-                    time.day(),
-                    time.hour(),
-                    time.minute(),
-                    time.second(),
-                    if terminal { " UTC" } else { "" }
-                )
-            },
-        )
+fn write_utc(out: &mut impl Write, seconds: Option<i64>, terminal: bool) -> std::io::Result<()> {
+    let Some(time) = seconds.and_then(|s| time::OffsetDateTime::from_unix_timestamp(s).ok()) else {
+        return write!(
+            out,
+            "{:<width$}",
+            "-",
+            width = if terminal { 23 } else { 19 }
+        );
+    };
+    let (year, month, day) = time.to_calendar_date();
+    write!(out, "{year:04}")?;
+    // Each field after the year is one separator followed by two digits.
+    let mut stamp = *b"-00-00 00:00:00";
+    let values = [
+        u8::from(month),
+        day,
+        time.hour(),
+        time.minute(),
+        time.second(),
+    ];
+    for (field, n) in stamp.chunks_exact_mut(3).zip(values) {
+        field[1] = b'0' + n / 10;
+        field[2] = b'0' + n % 10;
+    }
+    out.write_all(&stamp)?;
+    if terminal {
+        out.write_all(b" UTC")?;
+    }
+    Ok(())
 }
 
 /// How output shows a root given as `path`: without trailing slashes,
@@ -509,7 +544,7 @@ pub fn write_local(options: &Options, out: &mut impl Sink) -> Result<usize> {
         out,
         matches: Matches::new(options, false),
         read_link_targets: matches!(options.format, Format::Long | Format::TerminalLong)
-            || policy.selection.is_some()
+            || policy.uses_source_link_target()
             || options
                 .include
                 .as_ref()
@@ -1003,7 +1038,7 @@ impl<W: Sink> Walk<'_, W> {
             self.out,
             &Record {
                 path,
-                kind: kind_name(entry.kind),
+                kind: entry.kind,
                 size,
                 mtime: Some(entry.mtime),
                 s3_last_modified: None,

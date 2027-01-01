@@ -1,6 +1,9 @@
 //! The reader against the SDK's own, on responses in pieces of any size.
 use super::*;
-use crate::s3::listing::{engine::Store, read_by_sdk, S3};
+use crate::s3::listing::{
+    engine::{self, Entry, Keys, Page, Store},
+    read_by_sdk, S3,
+};
 use aws_smithy_runtime_api::{
     client::{
         http::{HttpConnector, HttpConnectorFuture},
@@ -10,6 +13,7 @@ use aws_smithy_runtime_api::{
     http::StatusCode,
 };
 use std::{collections::VecDeque, future::Future, time::Duration};
+use tokio::sync::mpsc::unbounded_channel;
 
 /// A body that comes in pieces, each after a while. It can break off.
 struct Pieces {
@@ -41,14 +45,16 @@ impl Body for Pieces {
 }
 
 /// Answers every request with the next of these documents, in pieces of so many
-/// bytes. One that is not whole breaks off.
+/// bytes. One that is not whole breaks off, and [`REFUSED`] is refused for now.
 #[derive(Debug, Clone)]
 struct Answers(Arc<Mutex<VecDeque<(String, bool)>>>, usize);
+const REFUSED: &str = "<Error><Code>SlowDown</Code></Error>";
 impl HttpConnector for Answers {
     fn call(&self, _: HttpRequest) -> HttpConnectorFuture {
         let Some((document, whole)) = self.0.lock().unwrap().pop_front() else {
             return HttpConnectorFuture::ready(Err(ConnectorError::user("no more".into())));
         };
+        let status = if document == REFUSED { 503 } else { 200 };
         let pieces = document.as_bytes().chunks(self.1);
         let body = Pieces {
             pieces: pieces.map(Bytes::copy_from_slice).collect(),
@@ -58,7 +64,7 @@ impl HttpConnector for Answers {
         };
         let body = SdkBody::from_body_1_x(body);
         HttpConnectorFuture::ready(Ok(HttpResponse::new(
-            StatusCode::try_from(200).unwrap(),
+            StatusCode::try_from(status).unwrap(),
             body,
         )))
     }
@@ -74,11 +80,24 @@ fn store(documents: impl IntoIterator<Item = (String, bool)>, piece: usize) -> S
     }
 }
 
-/// What the SDK makes of a document.
+/// What the SDK makes of a document. Its fields of each object have to be in the block.
 async fn by_sdk(document: &str) -> Option<Listed> {
     let store = store([(document.to_owned(), true)], 1 << 20);
     let response = store.client.list_objects_v2().bucket("bucket");
-    let mut listed = read_by_sdk(&response.send().await.ok()?).ok()?;
+    let response = response.send().await.ok()?;
+    let mut listed = read_by_sdk(&response).ok()?;
+    for (object, sdk) in listed.objects.iter().zip(response.contents()) {
+        let time = sdk.last_modified().map(|t| (t.secs(), t.subsec_nanos()));
+        let class = sdk.storage_class().map(|class| class.as_str());
+        assert_eq!(
+            (Some(object.key), object.etag, object.storage_class),
+            (sdk.key(), sdk.e_tag(), class)
+        );
+        assert_eq!(
+            (Some(object.size as i64), object.last_modified),
+            (sdk.size(), time)
+        );
+    }
     listed.decode().ok()?;
     Some(listed)
 }
@@ -117,6 +136,8 @@ async fn reads_what_the_sdk_reads() {
         page("", "<Contents><Key>p/100%25+1</Key><Size>1</Size></Contents>", LAST),
         page("<EncodingType>url</EncodingType>", "<Contents><Key>p/%C3%A9%F0%9F%98%80</Key><Size>1</Size></Contents>", LAST),
         page("", "<Contents><Key>p/é&amp;&lt;&gt;&apos;&#x1F600;&#233;</Key><Size>1</Size></Contents>", LAST),
+        // Codes of characters, of other bytes, and none at all.
+        page("<EncodingType>url</EncodingType>", "<Contents><Key>p%2f%25%2B+%zz%2%</Key><Size>1</Size></Contents><Contents><Key>%F0%9F%98%80a%2Fb%</Key><Size>1</Size></Contents><Contents><Key>%+1%4</Key><Size>1</Size></Contents>", LAST),
         page(MORE, "<CommonPrefixes><Prefix>p/a/</Prefix></CommonPrefixes><CommonPrefixes><Prefix>p/b/</Prefix></CommonPrefixes>", ""),
         page("<Prefix/><Delimiter/>", "<Contents><Owner><ID>1</ID><DisplayName>me</DisplayName></Owner><Key>k</Key><Size>18446744073709551</Size><StorageClass>GLACIER</StorageClass></Contents>", LAST),
         // Neither truncated nor not.
@@ -124,6 +145,7 @@ async fn reads_what_the_sdk_reads() {
         page("", "<Contents><Key>k</Key><Size>1</Size><LastModified>1999-12-31T23:59:59Z</LastModified></Contents><Contents><Key>l</Key><Size>1</Size><LastModified>2024-02-29T00:00:00.123456789Z</LastModified></Contents>", LAST),
         page("<IsTruncated>true</IsTruncated><NextContinuationToken></NextContinuationToken>", OBJECT, ""),
         page("", &OBJECT.replace("STANDARD", "A&amp;B"), LAST),
+        page("", "<Contents><Key>k</Key><Size>1</Size><ETag></ETag><StorageClass></StorageClass></Contents>", LAST),
         page("", OBJECT, LAST).replace("<ListBucketResult ", "<ListBucketResult xmlns:x=\"b\" "),
         page("", OBJECT, LAST) + "\n",
         page("", OBJECT, LAST).replace("\"?>", "\" standalone=\"yes\"?>"),
@@ -148,6 +170,9 @@ async fn leaves_to_the_sdk_what_it_does_not_know() {
         page("", "<Contents><Key>k</Key></Contents>", LAST),
         page("", "<Contents><Size>1</Size></Contents>", LAST),
         page("", "<Contents><Key/><Size>1</Size></Contents>", LAST),
+        page("", "<Contents><Key>k&nbsp;</Key><Key>k</Key><Size>1</Size></Contents>", LAST),
+        page("", &OBJECT.replace("<Size>", "<ETag>1</ETag><Size>"), LAST),
+        page("", &OBJECT.replace("<Size>", "<StorageClass>1</StorageClass><Size>"), LAST),
         page("", "<Contents><Key>k</Key><Size>1</Size><LastModified>2018-07-09T20:39:21+02:00</LastModified></Contents>", LAST),
         page("", "<Contents><Key>k</Key><Size>1</Size><LastModified>yesterday</LastModified></Contents>", LAST),
         page("<IsTruncated>maybe</IsTruncated>", OBJECT, ""),
@@ -184,16 +209,13 @@ async fn leaves_to_the_sdk_what_it_does_not_know() {
             .request("", false, None, None, 1000)
             .await;
         let expected = by_sdk(document).await;
-        let keys = |entries: Vec<Entry>| entries.into_iter().map(|entry| entry.key);
-        assert_eq!(
-            listed
-                .ok()
-                .map(|page| keys(page.entries).collect::<Vec<_>>()),
-            expected
-                .filter(|listed| listed.truncated.is_some())
-                .map(|listed| keys(listed.entries).collect()),
-            "{document}"
-        );
+        let expected = expected.filter(|listed| listed.truncated.is_some());
+        let keys = |page: Page| -> Vec<_> { page.entries.into_iter().map(|it| it.key).collect() };
+        let names = |listed: Listed| -> Vec<_> {
+            let objects = listed.objects.iter();
+            objects.map(|object| object.key.to_owned()).collect()
+        };
+        assert_eq!(listed.ok().map(keys), expected.map(names), "{document}");
     }
 }
 
@@ -214,25 +236,84 @@ fn many(count: usize) -> String {
     page(MORE, &(0..count).map(object).collect::<String>(), "")
 }
 
-/// From far away, the rest of a page takes much longer than its start.
-#[tokio::test(start_paused = true)]
-async fn tells_what_a_page_begins_with_before_the_rest() {
-    let store = store([(many(1000), true)], 8192);
-    let (begun, told) = oneshot::channel();
-    let started = tokio::time::Instant::now();
-    let page = async {
-        let page = store.page_begun("p/", None, None, begun).await.unwrap();
-        (page, started.elapsed())
-    };
-    let told = async { (told.await.unwrap(), started.elapsed()) };
-    let ((page, whole), (begun, first)) = tokio::join!(page, told);
-    assert_eq!(page.entries.len(), 1000);
-    assert!((16..40).contains(&begun.len()), "{}", begun.len());
-    assert_eq!(page.entries[..begun.len()], begun);
-    assert!(first * 10 < whole, "{first:?} {whole:?}");
+/// The same page, if no other follows.
+fn last(document: &str) -> String {
+    let token = "<NextContinuationToken>1ueGcxLPRx1Tr/XYExHnhbYLgveDs2J/wm36Hy4vbOwM=</NextContinuationToken>";
+    assert!(document.contains(token));
+    let document = document.replace(token, "");
+    document.replace("<IsTruncated>true", "<IsTruncated>false")
 }
 
-/// It is only told once it is certain that others follow and what the names are.
+/// What is told of a page before the rest of it, the time of the first of that, and the
+/// rest.
+async fn arriving(store: &S3) -> (Vec<Begun>, Duration, Result<Keys>) {
+    let (begun, mut told) = unbounded_channel();
+    let started = tokio::time::Instant::now();
+    let told = async {
+        let (mut all, mut first) = (Vec::new(), Duration::ZERO);
+        while let Some(some) = told.recv().await {
+            if all.is_empty() {
+                first = started.elapsed();
+            }
+            all.push(some);
+        }
+        (all, first)
+    };
+    let (keys, (told, first)) = tokio::join!(store.keys("p/", None, None, 1000, begun), told);
+    (told, first, keys)
+}
+fn names<'a>(told: &'a [Begun], rest: &'a Keys) -> Vec<&'a str> {
+    let told = told.iter().flat_map(|some| some.objects.keys());
+    told.chain(rest.objects.keys()).collect()
+}
+fn entries(told: &[Begun], rest: &Keys) -> Vec<Entry> {
+    let told = told.iter().flat_map(|some| some.objects.iter());
+    told.chain(rest.objects.iter())
+        .map(|object| object.entry())
+        .collect()
+}
+
+/// From far away, the rest of a page takes much longer than its start.
+#[tokio::test(start_paused = true)]
+async fn tells_what_a_page_has_as_it_comes() {
+    for more in [true, false] {
+        let mut document = many(1000);
+        if !more {
+            document = last(&document);
+        }
+        let expected = by_sdk(&document).await.unwrap().objects;
+        let started = tokio::time::Instant::now();
+        let (told, first, rest) = arriving(&store([(document, true)], 8192)).await;
+        let (rest, whole) = (rest.unwrap(), started.elapsed());
+        assert!(told.len() > 20 && first * 10 < whole, "{first:?} {whole:?}");
+        assert!(told
+            .iter()
+            .all(|some| some.more == more && some.objects.len() >= ENOUGH));
+        assert!(rest.told > 900 && rest.next.is_some() == more);
+        let expected: Vec<_> = expected.iter().map(|object| object.entry()).collect();
+        assert!(expected.len() == 1000 && entries(&told, &rest) == expected);
+    }
+}
+
+/// `syq find` cannot take back what it has printed of a page that turns out wrong.
+#[tokio::test]
+async fn an_only_page_can_come_whole() {
+    for more in [true, false] {
+        let document = many(1000);
+        let document = match more {
+            true => document,
+            false => last(&document),
+        };
+        let store = store([(document, true)], 8192);
+        let (begun, mut told) = unbounded_channel();
+        let page = store.pieces("p/", None, None, 1000, (begun, true)).await;
+        let page = page.unwrap();
+        assert_eq!((told.try_recv().is_ok(), page.told > 0), (more, more));
+        assert_eq!(page.told + page.objects.len(), 1000);
+    }
+}
+
+/// It is only told once it is certain whether others follow and what the names are.
 #[tokio::test]
 async fn what_is_uncertain_is_not_told() {
     const MORE: &str =
@@ -241,33 +322,94 @@ async fn what_is_uncertain_is_not_told() {
     for (head, name, tail, certain) in [
         (MORE, "p/", "", true),
         ("", "p/", MORE, false),
-        (LAST, "p/", "", false),
+        (LAST, "p/", "", true),
         (MORE, "p%2F", URL, false),
         (&format!("{URL}{MORE}"), "p%2F", "", true),
     ] {
         let object = |i| OBJECT.replace("p/a", &format!("{name}{i:04}"));
         let document = page(head, &(0..50).map(object).collect::<String>(), tail);
-        let store = store([(document.clone(), true)], 4096);
-        let (begun, told) = oneshot::channel();
-        let (page, told) = tokio::join!(store.page_begun("", None, None, begun), told);
-        assert_eq!(page.unwrap().entries.len(), 50);
-        assert_eq!(told.is_ok(), certain, "{document}");
-        assert!(told.is_err() || told.unwrap()[1].key == "p/0001");
+        let (told, _, rest) = arriving(&store([(document.clone(), true)], 4096)).await;
+        let rest = rest.unwrap();
+        assert_eq!(
+            (!told.is_empty(), rest.told > 0),
+            (certain, certain),
+            "{document}"
+        );
+        let all: Vec<_> = (0..50).map(|i| format!("p/{i:04}")).collect();
+        assert_eq!(names(&told, &rest), all);
     }
 }
 
-/// A response that breaks off is asked for again, and only the next one counts.
+/// A response that breaks off is asked for again. The next one is whole, and nothing of it
+/// is told before.
 #[tokio::test]
 async fn a_page_that_breaks_off_is_read_anew() {
     let half = many(700);
-    let store = store(
-        [(half[..half.len() / 2].to_owned(), false), (many(3), true)],
-        5000,
-    );
-    let (begun, told) = oneshot::channel();
-    let (page, told) = tokio::join!(store.page_begun("p/", None, None, begun), told);
-    assert_eq!(page.unwrap().entries.len(), 3);
-    assert!(told.unwrap().len() >= ENOUGH);
+    let half = half[..half.len() / 2].to_owned();
+    let store = store([(half, false), (many(300), true)], 5000);
+    let (told, _, rest) = arriving(&store).await;
+    let rest = rest.unwrap();
+    assert!(rest.told == 0 && rest.objects.len() == 300);
+    assert!(told.iter().map(|some| some.objects.len()).sum::<usize>() > 300);
+}
+
+/// One that was refused at first is as good as any.
+#[tokio::test]
+async fn a_page_that_was_refused_at_first_is_told_as_it_comes() {
+    let store = store([(REFUSED.to_owned(), true), (many(1000), true)], 8192);
+    let (told, _, rest) = arriving(&store).await;
+    let rest = rest.unwrap();
+    assert!(told.len() > 20 && rest.told > 900 && rest.told + rest.objects.len() == 1000);
+}
+
+/// What the reader cannot read is left to the SDK with all that was told.
+#[tokio::test]
+async fn a_page_that_turns_out_unusual_is_whole() {
+    let (at, document) = (20_000, many(1000));
+    let at = at + document[at..].find("<Contents>").unwrap();
+    let document = format!("{}<!-- -->{}", &document[..at], &document[at..]);
+    let (told, _, rest) = arriving(&store([(document, true)], 5000)).await;
+    let rest = rest.unwrap();
+    assert!(!told.is_empty() && rest.told == 0 && rest.objects.len() == 1000);
+}
+
+/// A page with more objects than were asked for is refused, in however many pieces it comes.
+#[tokio::test]
+async fn a_page_with_too_many_objects_is_refused() {
+    struct Ranged(S3);
+    impl Store for Ranged {
+        fn order(&self) -> Option<engine::Order> {
+            Some(engine::Order::Bytes)
+        }
+        async fn page(
+            &self,
+            prefix: &str,
+            delimiter: bool,
+            token: Option<&str>,
+            after: Option<&str>,
+        ) -> Result<Page> {
+            self.0.page(prefix, delimiter, token, after).await
+        }
+        async fn keys(
+            &self,
+            prefix: &str,
+            token: Option<&str>,
+            after: Option<&str>,
+            most: usize,
+            begun: UnboundedSender<Begun>,
+        ) -> Result<Keys> {
+            self.0.keys(prefix, token, after, most, begun).await
+        }
+    }
+    for (count, piece) in [(1000, 8192), (1001, 8192), (1001, 1 << 20), (5000, 8192)] {
+        let last = last(&many(count));
+        let store = Ranged(store([(last, true)], piece));
+        let listed = engine::enumerate_prefix(&store, "p/", 8, None, |_| Ok(())).await;
+        match listed {
+            Ok(_) => assert_eq!(count, 1000),
+            Err(error) => assert!(count > 1000 && error.to_string().contains("page size")),
+        }
+    }
 }
 
 /// As long as the rest arrives, the copy does not only wait for answers to its uploads. Nobody may
@@ -278,11 +420,11 @@ async fn a_page_is_in_flight_until_it_has_arrived_or_is_dropped() {
     use crate::s3::stall::tests::others;
     for dropped in [false, true] {
         let store = store([(many(1000), true)], 5000);
-        let (begun, told) = oneshot::channel();
-        let mut page = Box::pin(store.page_begun("p/", None, None, begun));
+        let (begun, mut told) = unbounded_channel();
+        let mut page = Box::pin(store.keys("p/", None, None, 1000, begun));
         tokio::select! {
             _ = &mut page => panic!("it told nothing before the end"),
-            begun = told => assert!(begun.is_ok()),
+            begun = told.recv() => assert!(begun.is_some()),
         }
         assert_eq!(others(), 1);
         if !dropped {

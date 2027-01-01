@@ -158,6 +158,8 @@ struct Seen {
     /// ready to be used.
     went_on: Vec<usize>,
     ready: Vec<Option<Instant>>,
+    /// Those that another connection took the place of. How long that took tells nothing.
+    replaced: Vec<usize>,
     /// An unused opening owns its socket until claimed or expired.
     /// Let the pool claim it synchronously without extending its life.
     shared: Vec<Option<(Weak<Socket>, Duration)>>,
@@ -176,6 +178,7 @@ impl Together {
             spaced: false,
             went_on: Vec::with_capacity(connections),
             ready: vec![None; connections],
+            replaced: Vec::new(),
             shared: vec![None; connections],
         };
         let seen = Mutex::new(seen);
@@ -264,6 +267,10 @@ impl Turn {
         together.comes(place);
         together.go[place].notified().await;
         together.seen.lock().unwrap().went_on.push(place);
+    }
+    /// Another connection is ready in its place.
+    pub fn is_replaced(&self) {
+        self.0.seen.lock().unwrap().replaced.push(self.1);
     }
 }
 /// How much later each of these was than the one before, if most have a time. Whatever
@@ -436,8 +443,11 @@ impl Ahead {
             let few = seen.failed.iter().take(together.go_on.few);
             few.filter(|failed| !**failed).count()
         };
-        let ready = seen.went_on.iter().map(|place| seen.ready[*place]);
-        let ready = ready.chain(std::iter::repeat(None)).take(at_once);
+        let went_on = seen.went_on.iter().map(Some);
+        let went_on = went_on.chain(std::iter::repeat(None)).take(at_once);
+        let ready = went_on
+            .filter(|place| place.is_none_or(|place| !seen.replaced.contains(place)))
+            .map(|place| seen.ready[*place?]);
         let all = spread(&ready.collect::<Vec<_>>());
         Some(Cost {
             path: (HANDSHAKE * seen.each).as_secs_f64(),

@@ -1163,10 +1163,19 @@ impl Policy {
     }
 
     pub fn uses_source_s3_time(&self) -> bool {
+        self.uses_source(Field::S3LastModified)
+    }
+
+    /// Whether a condition can inspect the bytes of a source symlink's target.
+    pub fn uses_source_link_target(&self) -> bool {
+        self.uses_source(Field::LinkTarget)
+    }
+
+    fn uses_source(&self, field: Field) -> bool {
         [&self.selection, &self.update]
             .into_iter()
             .flatten()
-            .any(|e| e.root.uses_field(false, Field::S3LastModified))
+            .any(|e| e.root.uses_field(false, field))
     }
     /// Whether an update condition can inspect the destination's modification time.
     pub fn uses_destination_mtime(&self) -> bool {

@@ -854,6 +854,42 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
         .build()?)
 }
 
+/// What ran on `runtime` has gone through, and only its `clients` are left. Let go of them. If
+/// ports pile up, services get to close their connections first, which frees the ports. A
+/// signal ends the wait for that, and nobody waits after one.
+pub(crate) fn let_close(runtime: &tokio::runtime::Runtime, clients: impl Sized) {
+    let_close_if(client::pile_up, runtime, clients);
+}
+fn let_close_if(
+    pile_up: impl FnOnce(&[std::net::SocketAddr]) -> bool,
+    runtime: &tokio::runtime::Runtime,
+    clients: impl Sized,
+) {
+    use crate::process::signals;
+    runtime.block_on(async move {
+        let towards = client::used(&client::open_to());
+        if towards.is_empty() {
+            return;
+        }
+        // Everything is copied, so no signal ends syq without its result while it looks or waits.
+        let listeners = (signals::interrupt_and_terminate(), signals::hang_up());
+        let (Ok(mut signals), Ok(mut hang_up)) = listeners else {
+            return;
+        };
+        // One may have come just before this. The listeners know of any that comes later.
+        if signals::operation_is_cancelled() || !pile_up(&towards) {
+            return;
+        }
+        let (interrupt, terminate) = &mut *signals;
+        tokio::select! {
+            () = client::let_close(clients) => {}
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+            _ = hang_up.recv() => {}
+        }
+    });
+}
+
 pub(crate) fn run(mut args: Args) -> Result<i32> {
     // Checking a file's hash, often against one stored with the object,
     // costs less than an upload or download, so --hash-or-copy compares.
@@ -887,11 +923,13 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
     let result = (|| {
         args.read_copy_inputs()?;
         crate::data_path::prepare(&mut args)?;
-        runtime()?.block_on(async {
+        let runtime = runtime()?;
+        let clients = runtime.block_on(async {
             // A copy another machine started here takes its storage signatures
             // from that machine.
             authorization::started::attach(&mut args)?;
             let engine = transfer::Engine::new(Arc::new(args.clone()), progress.clone()).await?;
+            let clients = engine.clients();
             engine.run().await?;
             // A relay signs as it streams, including metadata discovered
             // while reading and any multipart cleanup on the destination.
@@ -903,8 +941,10 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
                     .finish()
                     .await?;
             }
-            anyhow::Ok(())
-        })
+            anyhow::Ok(clients)
+        })?;
+        let_close(&runtime, clients);
+        anyhow::Ok(())
     })();
     // The files of a mapping with streams are in the report of those.
     if args.output.results_override.is_none() {
@@ -1023,6 +1063,72 @@ fn run_on_server(mut args: Args) -> Result<i32> {
         });
     }
     outcome
+}
+
+#[cfg(test)]
+mod let_close_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Shells can have SIGINT ignored in the background.
+    fn signal() {
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+    }
+    /// Of a client with more than 300 connections, which services don't close.
+    fn time(pile_up: impl FnOnce() -> bool) -> Duration {
+        let (client, open) = client::client_with(200);
+        let runtime = runtime().unwrap();
+        let began = Instant::now();
+        let look = |towards: &[std::net::SocketAddr]| {
+            assert_eq!(towards.len(), 2);
+            pile_up()
+        };
+        let_close_if(look, &runtime, client);
+        let took = began.elapsed();
+        drop(open);
+        took
+    }
+    const WAIT: Duration = Duration::from_millis(450);
+
+    #[test]
+    fn syq_waits_only_if_ports_pile_up() {
+        assert!(time(|| false) < WAIT);
+        assert!(time(|| true) > WAIT);
+        // A few connections are not worth looking.
+        let (client, _open) = client::client_with(150);
+        let_close_if(|_| panic!(), &runtime().unwrap(), client);
+    }
+
+    #[test]
+    fn a_signal_ends_the_wait() {
+        let took = time(|| {
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                signal();
+            });
+            true
+        });
+        assert!(
+            (Duration::from_millis(50)..WAIT).contains(&took),
+            "{took:?}"
+        );
+        // Nobody waits for the connections of another client that ends after that.
+        let (client, _open) = client::client_with(200);
+        drop(client);
+        assert_eq!(client::left(), 0);
+    }
+
+    /// It does not end syq either.
+    #[test]
+    fn nobody_waits_after_a_signal_while_syq_looks() {
+        let looks = || {
+            signal();
+            true
+        };
+        assert!(time(looks) < WAIT);
+        // And nobody looks after one.
+        assert!(time(|| panic!()) < WAIT);
+    }
 }
 
 #[cfg(test)]

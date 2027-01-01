@@ -140,20 +140,23 @@ impl EarlyStart {
     }
     /// Plan the object that a listing of `contents` has just shown, as
     /// [`Engine::download_plan`] does, and have it copied. The names of the
-    /// `source` and the `target` are the user's.
+    /// `source` and the `target` are the user's. If it is a marker that comes too
+    /// `late` for that, only have its directory be private from here on.
     pub fn plan(
         &mut self,
         engine: &Engine,
         contents: &Contents<'_>,
         (source, target): (&str, &str),
-        entry: &Entry,
+        (entry, late): (&Entry, bool),
     ) -> Result<()> {
         engine.check_cancelled()?;
         let Some((path, directory)) = contents.place(&entry.key, entry.size)? else {
             return Ok(());
         };
         selection::check_placement(&path, directory)?;
-        local::claim(&mut self.claims, &path, directory)?;
+        if !late {
+            local::claim(&mut self.claims, &path, directory)?;
+        }
         let expressions = &engine.args.selection.expressions;
         let service_time = entry
             .last_modified
@@ -172,7 +175,7 @@ impl EarlyStart {
             target,
         )?;
         if judged.excluded() {
-            self.excluded += 1;
+            self.excluded += u64::from(!late);
             return Ok(());
         }
         let job = Download {
@@ -195,6 +198,10 @@ impl EarlyStart {
             copy_source: None,
             source_object: None,
         };
+        if late {
+            let root = &self.destination.root;
+            return self.directories.expect(root, &job, &engine.args);
+        }
         self.send(engine, (job, service_time))
     }
     /// Have `planned` copied, within limits that suit all that is planned so far.

@@ -46,12 +46,14 @@ struct State {
     /// Milliseconds before an answer to a question, and before the second half of
     /// an object.
     slow: AtomicUsize,
-    /// How many objects have to be asked for before the second half of each page that
-    /// others follow.
+    /// How many objects have to be asked for before the second half of each page.
     halves: AtomicUsize,
     pauses: AtomicUsize,
     /// Refuse a listing that starts after a key.
     from_start_only: AtomicBool,
+    /// Refuse a listing that asks for fewer keys than usual, and how many have been.
+    whole_pages: AtomicBool,
+    too_small: AtomicUsize,
     /// List backwards what comes after a key.
     backwards: AtomicBool,
     /// Listings of a prefix from the start, and those after a key.
@@ -106,6 +108,9 @@ struct Store {
     temp: tempfile::TempDir,
     /// Whether syq takes the service to list in byte order, in debug builds.
     divides: &'static str,
+    /// Whether syq takes it to keep to the order of bytes. Otherwise it lists by
+    /// directory.
+    ordered: &'static str,
     /// Whether it takes files to be in memory.
     in_memory: &'static str,
     /// The service that some tests have syq take it for.
@@ -316,6 +321,12 @@ fn respond(
                 let text = b"<Error><Code>AccessDenied</Code></Error>";
                 return reply_and_stay(socket, 403, &[date], text, false);
             }
+            let keys_asked: usize = query["max-keys"].parse().unwrap();
+            if keys_asked < 1000 && state.whole_pages.load(Ordering::Relaxed) {
+                state.too_small.fetch_add(1, Ordering::Relaxed);
+                let text = b"<Error><Code>AccessDenied</Code></Error>";
+                return reply_and_stay(socket, 403, &[date], text, false);
+            }
             if !after.is_empty() && state.from_start_only.load(Ordering::Relaxed) {
                 let text = b"<Error><Code>InvalidArgument</Code></Error>";
                 return reply_and_stay(socket, 400, &[date], text, false);
@@ -390,7 +401,7 @@ fn respond(
                 fields.push(("x-goog-metageneration".into(), "1".into()));
             }
             let reads = state.halves.load(Ordering::Relaxed);
-            if more && reads > 0 {
+            if reads > 0 && delimiter.is_empty() {
                 drop(objects);
                 // It is under way until all of it is sent.
                 let active = state.active.fetch_add(1, Ordering::Relaxed) + 1;
@@ -521,6 +532,8 @@ impl Store {
             halves: AtomicUsize::new(0),
             pauses: AtomicUsize::new(0),
             from_start_only: AtomicBool::new(false),
+            whole_pages: AtomicBool::new(false),
+            too_small: AtomicUsize::new(0),
             backwards: AtomicBool::new(false),
             starts: AtomicUsize::new(0),
             after_key: AtomicUsize::new(0),
@@ -573,6 +586,7 @@ impl Store {
             stop,
             worker: Some(worker),
             temp: test_support::tempdir().unwrap(),
+            ordered: "1",
             divides: "0",
             in_memory: "1",
             known_as: "",
@@ -622,7 +636,7 @@ impl Store {
             .env("XDG_CACHE_HOME", self.path("cache"))
             .env(TREAT_HTTP_AS_HTTPS, "1")
             .env("SYQ_TEST_S3_DIVIDE_LISTINGS", self.divides)
-            .env("SYQ_TEST_S3_ORDERED_LISTINGS", "1")
+            .env("SYQ_TEST_S3_ORDERED_LISTINGS", self.ordered)
             .env("SYQ_TEST_S3_FILES_IN_MEMORY", self.in_memory)
             .envs(
                 self.changes_show
@@ -2030,7 +2044,8 @@ fn named_downloads_keep_directories_among_the_files() {
 /// once. What has changed since is found all the same.
 #[test]
 fn a_rerun_of_a_download_lists_its_directories_at_once() {
-    let store = Store::new();
+    let mut store = Store::new();
+    store.ordered = "0";
     for (directory, count) in [("a", 700), ("b", 700), ("c/deep", 10)] {
         let directory = store.path("tree").join(directory);
         std::fs::create_dir_all(&directory).unwrap();
@@ -2110,12 +2125,90 @@ fn a_rerun_of_a_download_lists_its_directories_at_once() {
     assert_eq!(asked(&store.download(), "LIST"), 1);
 }
 
+/// What is deleted must not depend on an order that is only known from tests. So if the
+/// directories are known, they are listed for that, and nothing needs to be listed twice.
+#[test]
+fn a_rerun_that_prunes_lists_known_directories_once() {
+    let store = three_directories();
+    store.wait(10);
+    let args = ["--from", "s3://bucket", "--srcs-in", "backup/tree"];
+    let args = [&args[..], &["--into", "out", "--prune"]].concat();
+    store.setup_copy(&args);
+    for extra in [false, true] {
+        let path = store.path("out/extra");
+        if extra {
+            std::fs::write(&path, "x").unwrap();
+        }
+        let again = store.cp(&args);
+        assert_eq!(asked(&again, "LIST"), 4, "{again:?}");
+        assert!(!path.exists());
+    }
+}
+
+/// Where the order of the names is known, an earlier download also shows where to list a
+/// large directory in many parts at once. What has changed since is found all the same.
+#[test]
+fn a_rerun_of_a_download_asks_for_all_of_a_large_directory_at_once() {
+    let store = uploaded(3000);
+    store.wait(10);
+    store.setup_copy(&DOWNLOAD);
+    store.state.slow.store(400, Ordering::Relaxed);
+    store.state.most.store(0, Ordering::Relaxed);
+    let again = store.download();
+    assert_eq!((asked(&again, "HEAD"), asked(&again, "GET")), (1, 0));
+    // Parts of a few hundred each, beside the HEAD.
+    assert_eq!(asked(&again, "LIST"), 12, "{again:?}");
+    assert_eq!(store.state.most.load(Ordering::Relaxed), 13);
+    store.state.slow.store(20, Ordering::Relaxed);
+    for limit in [2, 5] {
+        store.state.most.store(0, Ordering::Relaxed);
+        let limits = format!("s3-requests={limit}");
+        let limited = [&DOWNLOAD[..], &["--resource-limits", &limits]].concat();
+        assert_eq!(asked(&store.cp(&limited), "GET"), 0);
+        let most = store.state.most.load(Ordering::Relaxed);
+        assert!(most <= limit, "{most} of {limit}");
+    }
+    store.state.slow.store(0, Ordering::Relaxed);
+    // Many have gone, and many are new, most of them in one place.
+    let mut objects = store.state.objects.lock().unwrap();
+    let object = objects["backup/tree/00001"].clone();
+    objects.retain(|key, _| !("backup/tree/01000".."backup/tree/01500").contains(&&**key));
+    for i in 0..1700 {
+        objects.insert(format!("backup/tree/02000-{i:04}"), object.clone());
+    }
+    objects.insert("backup/tree/!first".into(), object.clone());
+    objects.insert("backup/tree/~last".into(), object);
+    drop(objects);
+    let args = ["--from", "s3://bucket", "--srcs-in", "backup/tree"];
+    let again = store.cp(&[&args[..], &["--into", "out", "--prune"]].concat());
+    assert_eq!(asked(&again, "GET"), 1702, "{again:?}");
+    let there = |name: &str| store.path("out").join(name).exists();
+    assert!(there("!first") && there("~last") && there("02000-1699"));
+    assert!(there("00999") && !there("01000") && !there("01499") && there("01500"));
+    // That was noted, too.
+    assert_eq!(asked(&store.download(), "GET"), 0);
+    // A policy can refuse such requests, also where pages are taken whole.
+    for service in ["storage.googleapis.com", "a.r2.cloudflarestorage.com"] {
+        let known = format!("{}={service}", store.address);
+        for refuses in [false, true] {
+            store.state.whole_pages.store(refuses, Ordering::Relaxed);
+            let mut command = store.command_of("cp", &DOWNLOAD);
+            command.env("SYQ_TEST_S3_KNOWN_AS", &known);
+            let output = command.capture_output().unwrap();
+            assert!(output.status.success(), "{}", output_text(&output));
+            let refused = store.state.too_small.swap(0, Ordering::Relaxed);
+            assert_eq!(refused > 0, refuses, "{service}");
+        }
+    }
+}
+
 /// So does a rerun for several names. The first copy reads the first page of
 /// each before its turn. That page shows all of `a` and part of `b`, and an
 /// ordinary listing goes on from there. The rerun has no use for it.
 #[test]
 fn a_rerun_for_several_names_lists_their_directories_at_once() {
-    let store = Store::new();
+    let mut store = Store::new();
+    store.ordered = "0";
     for tree in ["one", "two"] {
         for directory in ["a", "b"] {
             let directory = store.path("tree").join(tree).join(directory);
@@ -2178,7 +2271,8 @@ fn three_directories() -> Store {
 /// without notes would not ask it for.
 #[test]
 fn a_service_that_lists_only_whole_directories_is_asked_for_that() {
-    let store = three_directories();
+    let mut store = three_directories();
+    store.ordered = "0";
     store.wait(10);
     for status in [400, 403] {
         store.state.undivided.store(0, Ordering::Relaxed);
@@ -2194,7 +2288,8 @@ fn a_service_that_lists_only_whole_directories_is_asked_for_that() {
 /// What a listing showed before it turned out not to hold counts for nothing.
 #[test]
 fn an_upload_that_prunes_forgets_a_listing_that_did_not_hold() {
-    let store = three_directories();
+    let mut store = three_directories();
+    store.ordered = "0";
     store.wait(10);
     store.upload(&["--prune"]);
     only_lists(&store.upload(&["--prune"]));
@@ -2535,7 +2630,8 @@ fn a_first_rerun_between_buckets_needs_only_the_listings() {
 /// The directories of the source tell where the copies are.
 #[test]
 fn a_first_rerun_between_buckets_lists_both_by_directory() {
-    let store = Store::new();
+    let mut store = Store::new();
+    store.ordered = "0";
     for i in 0..1200 {
         let directory = store.path(&format!("tree/{}", i % 3));
         std::fs::create_dir_all(&directory).unwrap();
@@ -2562,7 +2658,8 @@ fn a_first_rerun_between_buckets_lists_both_by_directory() {
 /// that of the places they are copied to.
 #[test]
 fn another_destination_is_not_asked_about_names_it_does_not_get() {
-    let store = Store::new();
+    let mut store = Store::new();
+    store.ordered = "0";
     for i in 0..600 {
         let directory = ["public/a", "public/b", "secret"][i % 3];
         let directory = store.path("tree").join(directory);

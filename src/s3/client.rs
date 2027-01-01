@@ -42,13 +42,13 @@ use std::{collections::HashMap, sync::atomic::AtomicBool, time::Duration};
 pub(super) mod for_tests {
     pub(in crate::s3) use super::transport::{certified, http_client_for};
 }
-#[cfg(test)]
-pub(super) use transport::http_client;
 use transport::http_client_for;
 pub(super) use transport::{
-    callback_request, connect_directly, is_shortage, shares_header, shares_upload, whole_object,
-    Ahead, Cost, Socket, Waited,
+    callback_request, connect_directly, is_shortage, let_close, open_to, pile_up, shares_header,
+    shares_upload, used, whole_object, Ahead, Cost, Socket, Waited,
 };
+#[cfg(test)]
+pub(super) use transport::{client_with, http_client, left};
 
 // The SDK retries throttling only by known error codes in an XML body. HEAD
 // responses have no body, and some providers send HTTP 429 with other codes,
@@ -240,8 +240,9 @@ pub(super) fn long_response_timeouts() -> aws_sdk_s3::config::Builder {
 }
 
 /// Time HEAD and LIST responses to their headers, less any wait for a
-/// signature. One that had to wait for a local port tells nothing. Each is one
-/// small exchange, unlike data requests, whose duration follows their bodies.
+/// signature. One that had to wait for a local port tells nothing, nor does one
+/// while a stuck connection was replaced. Each is one small exchange, unlike
+/// data requests, whose duration follows their bodies.
 /// Only an answer about the object or listing counts: errors and throttling
 /// describe the service, and a redirect comes from a region that does not hold
 /// the bucket.
@@ -259,9 +260,10 @@ impl ControlLatency {
         }
     }
 }
-/// When a request was sent, and whether it is sure to open a connection.
+/// When a request was sent, whether it is sure to open a connection, and how many had been
+/// replaced by then.
 #[derive(Debug)]
-struct ControlStart(tokio::time::Instant, bool);
+struct ControlStart(tokio::time::Instant, bool, u64);
 impl aws_smithy_types::config_bag::Storable for ControlStart {
     type Storer = aws_smithy_types::config_bag::StoreReplace<Self>;
 }
@@ -411,8 +413,9 @@ impl Intercept for ControlLatency {
                 .seen_response
                 .load(std::sync::atomic::Ordering::Relaxed);
             let connects = !answered && TOGETHER.try_with(|()| ()).is_ok();
+            let now = tokio::time::Instant::now();
             cfg.interceptor_state()
-                .store_put(ControlStart(tokio::time::Instant::now(), connects));
+                .store_put(ControlStart(now, connects, transport::replaced()));
         }
         Ok(())
     }
@@ -433,8 +436,9 @@ impl Intercept for ControlLatency {
                 self.samples.observe_google();
             }
         }
-        if let Some(&ControlStart(start, connects)) = cfg.load::<ControlStart>() {
-            let held = response.extension::<transport::Held>().is_some();
+        if let Some(&ControlStart(start, connects, replaced)) = cfg.load::<ControlStart>() {
+            let held = response.extension::<transport::Held>().is_some()
+                || transport::replaced() != replaced;
             if !held && ((200..300).contains(&status) || status == 404) {
                 let signing = response
                     .extension::<super::authorization::SigningWait>()
@@ -1325,14 +1329,18 @@ pub(super) fn check_marker_kind(key: &str, size: u64, metadata: Option<&Metadata
 }
 
 impl Object {
+    pub(super) fn entry_kind(&self) -> crate::proto::Kind {
+        match self.kind() {
+            ObjectKind::File => crate::proto::Kind::File,
+            ObjectKind::Dir => crate::proto::Kind::Dir,
+            ObjectKind::Symlink => crate::proto::Kind::Symlink,
+        }
+    }
+
     pub(super) fn expression_file(&self) -> crate::expression::File<'static> {
         crate::expression::File {
             exists: true,
-            kind: Some(match self.kind() {
-                ObjectKind::File => crate::proto::Kind::File,
-                ObjectKind::Dir => crate::proto::Kind::Dir,
-                ObjectKind::Symlink => crate::proto::Kind::Symlink,
-            }),
+            kind: Some(self.entry_kind()),
             size: (self.kind() != ObjectKind::Dir).then_some(self.size),
             mtime: self.metadata.as_ref().map(|m| (m.mtime, m.nsec)),
             s3_last_modified: Some((self.mtime, 0)),
@@ -1895,12 +1903,12 @@ impl ListingObjects {
             Self::Detailed(objects) => objects[at].0.as_str(),
         };
         if taken.is_empty() {
-            return Expected::new(store, prefix, count, key);
+            return Expected::new(store, store.order(), prefix, count, key);
         }
         let taken = taken.iter().map(String::as_str);
         let mut keys: Vec<_> = (0..count).map(key).chain(taken).collect();
         keys.sort_unstable();
-        Expected::new(store, prefix, keys.len(), |at| keys[at])
+        Expected::new(store, store.order(), prefix, keys.len(), |at| keys[at])
     }
 }
 impl Listing {
@@ -2003,19 +2011,24 @@ pub(super) struct ListOptions<'a> {
     pub decided: bool,
     /// Whether not to list in ranges.
     pub without_ranges: bool,
-    /// Given each object as its page arrives, if more pages follow the first.
-    /// The listing then returns only the others.
+    /// Whether everything is listed again before something is deleted, if this was in
+    /// ranges. So if it is known in which directories the objects are, it is not.
+    pub checked_again: bool,
+    /// Given objects as they arrive, if the first page does not come all at once or
+    /// others follow it. The listing then returns only the others.
     ///
     /// A directory's marker comes before anything in the directory. So this gets
     /// nothing from a directory bucket, which lists in any order. Once a page is out
-    /// of order, it only gets more markers.
+    /// of order, it is only told of other markers.
     pub each: Option<&'a mut Each<'a>>,
     /// The request limit that all pages but the first count against, as copies
     /// can run beside them.
     pub beside_copies: Option<&'a std::sync::Arc<super::tuning::Budget>>,
 }
-/// What takes the objects of a listing as they arrive.
-pub(super) type Each<'a> = dyn FnMut(&super::listing::engine::Entry) -> Result<()> + Send + 'a;
+/// What takes the objects of a listing as they arrive. It is only told of the marker of a
+/// directory that comes too `late` to have it copied, as the listing returns that.
+pub(super) type Each<'a> =
+    dyn FnMut(&super::listing::engine::Entry, bool) -> Result<()> + Send + 'a;
 
 /// What a listing gives to `each`, and the keys that it has given.
 struct Given<'a, 'b> {
@@ -2026,8 +2039,8 @@ struct Given<'a, 'b> {
     /// Whether the listing has kept anything back since it started.
     kept: bool,
     keys: Vec<String>,
-    /// The markers of directories among them. A listing that is out of order can
-    /// show one twice before it ends for that.
+    /// The markers of directories that the listing has shown since it started. One
+    /// that is out of order can show them twice.
     markers: std::collections::HashSet<String>,
     /// Those from before the listing started over, sorted. It shows them again.
     before: Vec<String>,
@@ -2039,8 +2052,9 @@ struct Given<'a, 'b> {
 }
 impl Given<'_, '_> {
     /// Give `entry` to `each` if the listing `offers` it, or return it. What was
-    /// returned can include the marker of a directory. So from then on this only
-    /// gives other markers, which the copies that have begun need at once.
+    /// returned can include the marker of a directory. So from then on this returns
+    /// everything. But it tells `each` of other markers at once, since copies that have
+    /// begun can need them.
     fn offer(
         &mut self,
         entry: super::listing::engine::Entry,
@@ -2050,20 +2064,20 @@ impl Given<'_, '_> {
         if self.before.binary_search(&entry.key).is_ok() {
             return Ok(None);
         }
+        let offers = offers && !self.kept;
         let marker = is_directory_marker(&entry.key, entry.size);
-        if marker && self.markers.contains(&entry.key) {
+        if marker && self.each.is_some() && !self.markers.insert(entry.key.clone()) {
             return Ok(None);
         }
-        let offers = (offers && !self.kept) || (self.any && marker);
-        let Some(each) = self.each.as_mut().filter(|_| offers) else {
-            self.kept = true;
+        let late = self.any && !offers && marker;
+        self.kept |= !offers;
+        if let Some(each) = self.each.as_mut().filter(|_| offers || late) {
+            self.failed = true;
+            each(&entry, late)?;
+            (self.any, self.failed) = (true, false);
+        }
+        if !offers || self.each.is_none() {
             return Ok(Some(entry));
-        };
-        self.failed = true;
-        each(&entry)?;
-        (self.any, self.failed) = (true, false);
-        if marker {
-            self.markers.insert(entry.key.clone());
         }
         // A prefix with more objects directly in it than a page shows is not
         // listed by directory, now or later. So where these are is of no use.
@@ -2078,6 +2092,7 @@ impl Given<'_, '_> {
     }
     fn start_over(&mut self) {
         self.kept = false;
+        self.markers.clear();
         self.before.append(&mut self.keys);
         self.before.sort_unstable();
     }
@@ -2118,6 +2133,7 @@ pub(super) async fn list_limited(
         beside,
         decided,
         without_ranges,
+        checked_again,
         each,
         beside_copies,
     } = options;
@@ -2127,7 +2143,7 @@ pub(super) async fn list_limited(
     };
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
-    use tokio::sync::oneshot;
+    use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
     /// Whether the service could not answer, however it was asked.
     fn unanswered(error: &anyhow::Error) -> bool {
         error
@@ -2145,6 +2161,7 @@ pub(super) async fn list_limited(
         root: &'a str,
         discovery_denied: AtomicBool,
         order: Option<engine::Order>,
+        starts: engine::Starts,
         /// Whether its listings have kept to that, and whether there are ranges.
         ordered: AtomicBool,
         ranges: AtomicBool,
@@ -2154,9 +2171,9 @@ pub(super) async fn list_limited(
         requests: Option<&'a std::sync::Arc<super::tuning::Budget>>,
         beside_copies: Option<&'a std::sync::Arc<super::tuning::Budget>>,
         decided: bool,
-        /// Whether a page has shown that more follow, and whether one was out of
-        /// order. For that, the last key before each token, if anything takes the
-        /// objects as they arrive.
+        /// Whether a page has shown that more follow, or has come in pieces, and whether
+        /// one was out of order. For that, the last key before each token, if anything
+        /// takes the objects as they arrive.
         goes_on: AtomicBool,
         disordered: AtomicBool,
         last: Option<std::sync::Mutex<std::collections::HashMap<String, String>>>,
@@ -2213,6 +2230,9 @@ pub(super) async fn list_limited(
         fn order(&self) -> Option<engine::Order> {
             self.order.filter(|_| self.ordered.load(Relaxed))
         }
+        fn starts(&self) -> engine::Starts {
+            self.starts.clone()
+        }
         async fn page(
             &self,
             prefix: &str,
@@ -2220,70 +2240,136 @@ pub(super) async fn list_limited(
             token: Option<&str>,
             start_after: Option<&str>,
         ) -> Result<Page> {
-            self.ask(prefix, delimiter, token, start_after, None).await
+            let page = self.inner.page(prefix, delimiter, token, start_after);
+            self.ask(prefix, delimiter, token, start_after, page).await
         }
 
-        async fn page_begun(
+        async fn keys(
             &self,
             prefix: &str,
             token: Option<&str>,
             start_after: Option<&str>,
-            begun: oneshot::Sender<Vec<engine::Entry>>,
-        ) -> Result<Page> {
+            most: usize,
+            begun: UnboundedSender<engine::Begun>,
+        ) -> Result<engine::Keys> {
             // Copies can begin with these, so the markers have to come first.
-            let begun = Some(begun).filter(|_| self.order.is_some_and(engine::Order::is_settled));
-            self.ask(prefix, false, token, start_after, begun).await
+            if !self.order.is_some_and(engine::Order::is_settled) {
+                let inner = &self.inner;
+                let page = inner.request(prefix, false, token, start_after, most as i32);
+                let page = self.ask(prefix, false, token, start_after, page).await?;
+                return Ok(page.into());
+            }
+            self.ranges.fetch_or(start_after.is_some(), Relaxed);
+            let alone = prefix == self.root && token.is_none() && start_after.is_none();
+            if alone {
+                if let Some(page) = self.first.lock().unwrap().take() {
+                    self.goes_on.fetch_or(page.next.is_some(), Relaxed);
+                    return Ok(page.into());
+                }
+            }
+            let alone = alone && !self.began.load(Relaxed);
+            let keys = async {
+                if !alone {
+                    return self
+                        .inner
+                        .keys(prefix, token, start_after, most, begun)
+                        .await;
+                }
+                let (tell, mut told) = unbounded_channel();
+                let keys = self.inner.keys(prefix, token, start_after, most, tell);
+                tokio::pin!(keys);
+                let first = tokio::select! {
+                    biased;
+                    Some(first) = told.recv() => first,
+                    keys = &mut keys => {
+                        // All of it came at once.
+                        while let Ok(some) = told.try_recv() {
+                            let _ = begun.send(some);
+                        }
+                        return keys;
+                    }
+                };
+                // Copies can begin with these. From now on, the rest of the page counts
+                // with them.
+                self.goes_on.store(true, Relaxed);
+                let slot = match self.beside_copies {
+                    Some(requests) => Some(requests.acquire().await),
+                    None => None,
+                };
+                // The listing may have ended.
+                let _ = begun.send(first);
+                let rest = async {
+                    loop {
+                        tokio::select! {
+                            biased;
+                            Some(more) = told.recv() => drop(begun.send(more)),
+                            keys = &mut keys => {
+                                while let Ok(more) = told.try_recv() {
+                                    let _ = begun.send(more);
+                                }
+                                return keys;
+                            }
+                        }
+                    }
+                };
+                match slot {
+                    Some(slot) => slot.run(rest).await,
+                    None => rest.await,
+                }
+            };
+            let keys = self.send(alone, prefix != self.root, keys).await?;
+            if self.decided {
+                keys.ensure_decided()?;
+            }
+            self.goes_on.fetch_or(keys.next.is_some(), Relaxed);
+            Ok(keys)
         }
     }
     impl Checked<'_> {
+        /// Ask for a page with `page`, which is not sent if the page is there already.
         async fn ask(
             &self,
             prefix: &str,
             delimiter: bool,
             token: Option<&str>,
             start_after: Option<&str>,
-            begun: Option<oneshot::Sender<Vec<engine::Entry>>>,
+            page: impl std::future::Future<Output = Result<Page>>,
         ) -> Result<Page> {
             // The engine still validates, filters and orders the page.
             // A retry or fallback starts a new listing.
-            let first = !delimiter && token.is_none();
+            let first = !delimiter && token.is_none() && start_after.is_none();
             self.ranges.fetch_or(start_after.is_some(), Relaxed);
-            if prefix == self.root && first && start_after.is_none() {
+            if prefix == self.root && first {
                 if let Some(page) = self.first.lock().unwrap().take() {
                     self.note(&page, None, None);
                     return Ok(page);
                 }
             }
+            let alone = prefix == self.root && first && !self.began.load(Relaxed);
+            let page = self.send(alone, delimiter || prefix != self.root, page);
+            let page = page.await?;
+            if self.decided && !delimiter {
+                page.ensure_decided()?;
+            }
+            if !delimiter {
+                self.note(&page, token, start_after);
+            }
+            Ok(page)
+        }
+
+        /// Send a request within the limits. The first page is `alone`, as no copy can
+        /// have begun. A policy can refuse one that only helps `discovery`.
+        async fn send<T>(
+            &self,
+            alone: bool,
+            discovery: bool,
+            page: impl std::future::Future<Output = Result<T>>,
+        ) -> Result<T> {
             let _slot = match self.slots {
                 Some(slots) => Some(slots.acquire().await?),
                 None => None,
             };
             let began = self.began.load(Relaxed);
-            let alone = prefix == self.root && first && start_after.is_none() && !began;
-            let page = async {
-                let Some(begun) = begun else {
-                    return self.inner.page(prefix, delimiter, token, start_after).await;
-                };
-                let (tell, told) = oneshot::channel();
-                let page = self.inner.page_begun(prefix, token, start_after, tell);
-                tokio::pin!(page);
-                let entries = tokio::select! {
-                    biased;
-                    Ok(entries) = told => entries,
-                    page = &mut page => return page,
-                };
-                // Only a page that others follow tells this.
-                self.goes_on.store(true, Relaxed);
-                // Copies can begin now, so the rest of this page counts with them. The
-                // listing may have ended.
-                let Some(requests) = self.beside_copies.filter(|_| alone) else {
-                    let _ = begun.send(entries);
-                    return page.await;
-                };
-                let slot = requests.acquire().await;
-                let _ = begun.send(entries);
-                slot.run(page).await
-            };
             let page = async {
                 match began {
                     true => transport::apart(page).await,
@@ -2295,18 +2381,9 @@ pub(super) async fn list_limited(
                 None => page.await,
             };
             page.inspect_err(|error| {
-                if (delimiter || prefix != self.root) && denied(error) {
+                if discovery && denied(error) {
                     self.discovery_denied.store(true, Relaxed);
                 }
-            })
-            .and_then(|page| {
-                if self.decided && !delimiter {
-                    page.ensure_decided()?;
-                }
-                if !delimiter {
-                    self.note(&page, token, start_after);
-                }
-                Ok(page)
             })
         }
     }
@@ -2322,11 +2399,12 @@ pub(super) async fn list_limited(
     // A listing of a directory bucket can reach what is in a directory before its
     // marker.
     let each = each.filter(|_| !inner.slash_only());
-    let store = Checked {
+    let mut store = Checked {
         inner,
         root: prefix,
         discovery_denied: AtomicBool::new(false),
         order: listing::order(endpoint, bucket).filter(|_| !without_ranges),
+        starts: engine::Starts::default(),
         ordered: AtomicBool::new(true),
         ranges: AtomicBool::new(false),
         first: std::sync::Mutex::new(first),
@@ -2368,11 +2446,24 @@ pub(super) async fn list_limited(
     } else {
         concurrency
     };
-    let mut plan = places
-        .and_then(|seen| seen.expected(prefix))
-        .and_then(|expected| expected.plan(&store, width));
-    let mut ahead =
-        again && places.is_some() && plan.is_none() && engine::split::goes_ahead(&store, width);
+    let expected = places.and_then(|seen| seen.expected(prefix));
+    let plan = expected.clone();
+    let mut plan = plan.and_then(|expected| expected.plan(&store, width));
+    // If objects are given to somebody early, a file could be copied before the marker of
+    // its directory is known.
+    let in_ranges = store.order.is_some() && concurrency > 1 && given.each.is_none();
+    if in_ranges && !(checked_again && plan.is_some()) {
+        let starts = expected.map(|expected| expected.starts(width));
+        store.starts = starts.unwrap_or_default();
+    }
+    if !store.starts.after.is_empty() {
+        plan = None;
+    }
+    let mut ahead = again
+        && places.is_some()
+        && plan.is_none()
+        && store.starts.after.is_empty()
+        && engine::split::goes_ahead(&store, width);
     let mut fallback = false;
     let forget = || {
         if let Some(seen) = seen {
@@ -2385,6 +2476,7 @@ pub(super) async fn list_limited(
             probes: AtomicUsize::new(if fallback { 0 } else { LOOKAHEAD_PROBES }),
         });
         let mut objects = ListingObjects::new(retain_times, retain_etags);
+        store.ranges.store(false, Relaxed);
         if plan.is_some() || ahead {
             let mut emit = |entry: engine::Entry| {
                 // This takes several pages.
@@ -2490,7 +2582,8 @@ pub(super) async fn list_limited(
                 objects.sort();
                 if let Some(seen) = places {
                     // These name no directory where many objects are beside them.
-                    let places = (!given.forgotten && given.direct <= engine::split::PAGE)
+                    let many = given.direct > engine::split::PAGE && store.order().is_none();
+                    let places = (!given.forgotten && !many)
                         .then(|| objects.places(given.all(), &store, prefix))
                         .flatten();
                     // Where a policy refuses such requests, they are no use.
@@ -2503,6 +2596,11 @@ pub(super) async fn list_limited(
                     objects,
                     excluded,
                 });
+            }
+            // A policy could refuse smaller pages than usual.
+            Err(error) if !store.starts.after.is_empty() && denied(&error) => {
+                store.starts = engine::Starts::default();
+                forget();
             }
             // Exact-prefix IAM policies can permit the original LIST while
             // denying discovery or child prefixes. No caller has consumed the
@@ -2519,7 +2617,8 @@ pub(super) async fn list_limited(
             // List by directory instead. That relies on key order only when it lists
             // a prefix in parts. Then list it whole.
             Err(error) if !fallback && engine::is_out_of_order(&error) => {
-                // Copies that have begun need the markers now.
+                // Copies that have begun need the markers now. No others begin early.
+                store.disordered.store(true, Relaxed);
                 if let Some(misfit) = error.downcast_ref::<engine::Misfit>() {
                     for marker in &misfit.markers {
                         if given.any {
@@ -3158,7 +3257,7 @@ mod tests {
     fn a_listing_in_parts_that_starts_over_gives_nothing_twice() {
         use super::{super::listing::engine::Entry, Given};
         let mut got = Vec::new();
-        let mut each = |entry: &Entry| {
+        let mut each = |entry: &Entry, _| {
             got.push(entry.key.clone());
             Ok(())
         };
@@ -3193,14 +3292,14 @@ mod tests {
     }
 
     /// Whoever gets a file early has got every marker that was listed by then. So
-    /// nothing overtakes what a listing has kept back, unless it is a marker that
-    /// can be of use.
+    /// nothing overtakes what a listing has kept back. Once there is something, it is told
+    /// of the other markers.
     #[test]
     fn a_listing_gives_no_object_before_a_marker_that_it_has_shown() {
         use super::{super::listing::engine::Entry, Given};
         let mut got = Vec::new();
-        let mut each = |entry: &Entry| {
-            got.push(entry.key.clone());
+        let mut each = |entry: &Entry, late| {
+            got.push((entry.key.clone(), late));
             anyhow::ensure!(entry.key != "bad", "refused");
             Ok(())
         };
@@ -3239,20 +3338,27 @@ mod tests {
             ("p/a", true, true),
             ("p/b", false, false),
             ("p/c", true, false),
-            ("q/", false, true),
+            ("p/", false, true),
+            ("q/", false, false),
             ("q/a", true, false),
+            ("r/", true, false),
+            ("q/", false, true),
         ] {
             assert_eq!(offer(&mut given, key, offers).unwrap(), taken, "{key}");
         }
         // It shows the same again, and the rest.
         given.start_over();
-        for (key, taken) in [("p/", true), ("p/a", true), ("p/b", true), ("q/", true)] {
-            assert_eq!(offer(&mut given, key, true).unwrap(), taken, "{key}");
+        for key in ["p/", "p/a", "p/b", "q/"] {
+            assert!(offer(&mut given, key, true).unwrap(), "{key}");
         }
         assert!(!given.failed);
         assert!(offer(&mut given, "bad", true).is_err());
         assert!(given.failed);
-        assert_eq!(got, ["p/", "p/a", "q/", "p/b", "bad"]);
+        let got: Vec<_> = got.iter().map(|(key, late)| (&**key, *late)).collect();
+        let late = [("q/", true), ("r/", true)];
+        let first = [&[("p/", false), ("p/a", false)][..], &late].concat();
+        let again = [("p/b", false), ("q/", false), ("bad", false)];
+        assert_eq!(got, [first, again.to_vec()].concat());
     }
 
     #[test]
