@@ -33,9 +33,9 @@ use tokio::time::Instant;
 
 /// The time from one look to the next.
 const STEP: Duration = Duration::from_millis(10);
-/// The most processors that are likely to be the limit. Four or fewer were seen to be for files
-/// of 32 KiB, unless the line was slow, and no upload was slower. Eight were not always, and 24
-/// were not.
+/// The most processors that are likely to be the limit. Up to four were, for files of 32 KiB,
+/// unless the line was slow, and no upload took over 6% longer. Eight were not always,
+/// and 24 were not.
 const FEW: usize = 4;
 /// The least processor time for a request, in seconds. It was 0.31 ms with four processors.
 const PROCESSOR: f64 = 0.00025;
