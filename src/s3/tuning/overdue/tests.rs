@@ -1340,16 +1340,15 @@ async fn the_second_try_of_an_upload_is_told_as_the_first() {
     assert!(message.contains("answer 1 upload after 6"), "{message}");
 }
 
-/// What a second try sends does not show that the copy gets further, until it stands for the
-/// upload.
+/// What a second try sends does not show that the copy gets further.
 #[tokio::test(start_paused = true)]
-async fn a_second_try_is_no_progress_before_it_takes_over() {
+async fn what_a_second_try_sends_is_no_progress() {
     let said = stall::tests::Said::listen();
     let copy = Fixture::new(4, 100 * 8 * MIB);
     let permit = copy.budget.acquire().await;
     let attempt = permit.attempt(8 * MIB, true);
     attempt.0.as_ref().unwrap().moving.progress().second_try = true;
-    let _first = pieces(attempt.report(), false);
+    let mut first = pieces(attempt.report(), true);
     let mut second = pieces(attempt.report_second(), true);
     // Another request keeps failing.
     let _fails = stall::again();
@@ -1359,10 +1358,9 @@ async fn a_second_try_is_no_progress_before_it_takes_over() {
     }
     said.until(13).await;
     said.once();
-    // The first one has failed.
-    attempt.over(0);
+    // What the first one sends does.
     said.until(20).await;
-    assert!(takes(&mut second));
+    assert!(takes(&mut first));
     said.until(29).await;
     said.once();
     said.until(33).await;

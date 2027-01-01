@@ -622,9 +622,9 @@ async fn opening_a_connection_shows_when_a_part_is_late() {
 /// Whatever becomes of second tries, nothing waits for a part without an end.
 #[tokio::test(start_paused = true)]
 async fn a_part_that_never_ends_goes_again() {
-    let second_fails = |part, attempt: usize| match (part, attempt) {
+    let second_is_refused = |part, attempt: usize| match (part, attempt) {
         (LATE, 1) => Try::Silent,
-        (LATE, 2) => Try::Fails(0),
+        (LATE, 2) => Try::Busy,
         _ => Try::Answer(0),
     };
     let both_get_stuck = |part, attempt| match (part, attempt) {
@@ -644,8 +644,8 @@ async fn a_part_that_never_ends_goes_again() {
     let data = data();
     for (case, script, most, tries) in [
         (
-            "second fails",
-            second_fails as fn(usize, usize) -> Try,
+            "second is refused",
+            second_is_refused as fn(usize, usize) -> Try,
             None,
             3,
         ),

@@ -6,8 +6,8 @@
 //!
 //! It bounds how long a connection takes, by `CONNECT_TIMEOUT` whatever a
 //! request asks for, since all share one pool. `cancel::client` wraps it, and
-//! bounds how long a response takes, except for that to an upload. Only parts of an
-//! upload have a limit as well, for how long nothing may move ([`stands_still`]).
+//! bounds how long a response takes, except for that to an upload. Parts of an
+//! upload have a limit here instead, for how long nothing may move ([`stands_still`]).
 use super::{
     super::{
         dns::CoalescingDns,
@@ -310,15 +310,12 @@ fn say_empty(request: &mut http::Request<SdkBody>) {
 
 const CHUNK: u64 = crate::s3::file_body::CHUNK as u64;
 
-/// What a connection takes of an upload.
-#[derive(Default)]
+/// What a connection still has to take of an upload, whether the answer came too early, and
+/// whether the connection waits for the next piece.
 struct Upload {
-    /// How much is left, unless that does not matter.
     left: AtomicU64,
-    /// Whether the connection waits for more, which comes from a file or from another machine.
-    waits: AtomicBool,
-    /// Whether the answer came too early.
     refused: AtomicBool,
+    waits: AtomicBool,
 }
 struct Uploading {
     body: SdkBody,
@@ -343,9 +340,12 @@ impl Body for Uploading {
             let left = self.upload.left.load(Relaxed);
             let left = left.saturating_sub(data.len() as u64);
             self.upload.left.store(left, Relaxed);
-            if let Some(upload) = self.in_flight.as_ref().filter(|_| left == 0) {
-                upload.is_whole();
-            }
+        }
+        // The last piece can say so itself if nobody knows the length.
+        let none_left = self.upload.left.load(Relaxed) == 0;
+        let all = none_left || frame.is_none() || self.body.is_end_stream();
+        if let Some(upload) = self.in_flight.as_ref().filter(|_| all) {
+            upload.is_whole();
         }
         Poll::Ready(frame)
     }
@@ -357,27 +357,29 @@ impl Body for Uploading {
     }
 }
 
-/// Whether this sends a part of an object, and not a copy of one that the service has. Parts
-/// are not stored before the upload is completed, so one of them may come twice.
+/// Whether it sends a part of an object, and not a copy inside the service.
 fn is_part(request: &http::request::Parts) -> bool {
-    let query = request.uri.query().unwrap_or_default();
+    let (query, headers) = (request.uri.query().unwrap_or_default(), &request.headers);
     let mut query = url::form_urlencoded::parse(query.as_bytes());
+    let copies = ["x-amz-copy-source", "x-goog-copy-source"];
     request.method == http::Method::PUT
         && query.any(|(name, _)| name == "partNumber")
-        && !(request.headers.keys()).any(|name| name.as_str().ends_with("-copy-source"))
+        && !copies.iter().any(|name| headers.contains_key(*name))
 }
 /// How often syq looks within [`HEADER_TIMEOUT`] whether a part moves.
 const LOOKS: u32 = 12;
-/// Completes once nothing has moved for a part for [`HEADER_TIMEOUT`]: the other end of the
-/// `connection` has confirmed no more of it, and has not answered. On a slow line, some of it is
-/// confirmed all the time. What syq itself waits for does not count.
-async fn stands_still(connection: &CaptureConnection, upload: &Upload) {
+/// Completes once nothing has moved for a part for [`HEADER_TIMEOUT`]: the other end of its
+/// connection has confirmed no more of it, while syq had more to send or waited for the answer.
+/// On a slow line, some of it is confirmed all the time.
+async fn stands_still(connection: CaptureConnection, upload: Arc<Upload>) {
     let (mut before, mut looks) = (None, 0);
-    // This counts looks, as the answer may be there if this process was paused.
+    // If this process was paused, that is one look, and the answer may be there.
     while looks < LOOKS {
         tokio::time::sleep(HEADER_TIMEOUT / LOOKS).await;
-        let connected = connection.connection_metadata();
-        let socket = connected.as_ref().and_then(Socket::of);
+        let socket = connection
+            .connection_metadata()
+            .as_ref()
+            .and_then(Socket::of);
         // There is none until the part has a connection.
         let confirmed = socket.and_then(|socket| socket.confirmed());
         let moves = confirmed.is_none() || confirmed != before || upload.waits.load(Relaxed);
@@ -398,7 +400,8 @@ fn http1(
 }
 /// `connection` tells which one the request gets. With `patience` it waits for a port, and
 /// that tells while it does if somebody wants to know. An upload only succeeds once the
-/// connection has taken all of it, and a part fails if it [stands still](stands_still).
+/// connection has taken all of it. A part fails if it [stands still](stands_still), and comes
+/// again like after any other failure.
 fn ask(
     pool: &legacy::Client<Connect, SdkBody>,
     request: http::Request<SdkBody>,
@@ -413,20 +416,26 @@ fn ask(
     let Waited(held) = request.extensions().get().cloned().unwrap_or_default();
     let listing = continuations::interested() && on_spare(&request);
     let (parts, body) = request.into_parts();
-    // A body whose rate is limited does not know its length. The connection takes a small
-    // one at once, before there can be an answer.
-    let length = super::path::content_length(&parts.headers).filter(|length| *length > CHUNK);
+    // A body whose rate is limited does not know its length.
+    let length = super::path::content_length(&parts.headers);
+    // The answer to a small one cannot come much too early.
+    let is_long = length.is_some_and(|length| length > CHUNK);
     let in_flight = parts.extensions.get::<UploadInFlight>().cloned();
+    // The connection takes a small one that is in memory at once. Others can come in pieces.
+    let at_once = !is_long && (body.bytes().is_some() || body.is_end_stream());
     if let Some(upload) = &in_flight {
-        upload.goes_by(Line::Captured(connection.clone()), length.is_none());
+        upload.goes_by(Line::Captured(connection.clone()), at_once);
     }
-    let part = is_part(&parts);
-    let upload = (part || length.is_some()).then(|| {
+    let is_part = is_part(&parts);
+    let upload = (is_long || is_part || in_flight.is_some() && !at_once).then(|| {
         Arc::new(Upload {
-            left: length.unwrap_or_default().into(),
-            ..Default::default()
+            left: length.unwrap_or(u64::MAX).into(),
+            refused: false.into(),
+            waits: false.into(),
         })
     });
+    let part = upload.clone().filter(|_| is_part);
+    let part = part.map(|upload| stands_still(connection.clone(), upload));
     let body = match upload.clone() {
         Some(upload) => SdkBody::from_body_1_x(Uploading {
             body,
@@ -436,45 +445,36 @@ fn ask(
         None => body,
     };
     let mut response = pool.request(http::Request::from_parts(parts, body));
-    HttpConnectorFuture::new(async move {
+    let response = HttpConnectorFuture::new(async move {
         let follow = listing.then(Instant::now);
         let preview = (listing && continuations::previewing()).then(|| connection.clone());
-        let its = connection.clone();
-        let gets_stuck = async {
-            match upload.as_deref().filter(|_| part) {
-                Some(upload) => stands_still(&its, upload).await,
-                None => std::future::pending().await,
-            }
-        };
         let asks = pool::Asks {
             wait: reuse,
             capture: connection,
             patience: patience.map(|waits| (held.clone(), waits)),
         };
-        let response = asks.request(async {
-            if let Some(connection) = preview {
-                // Hyper checks the idle pool before asking Connect for a new
-                // socket. A failed checkout, even a retry on a stale socket,
-                // leaves this page for the ordinary request.
-                let first = futures_util::poll!(&mut response);
-                if connection.connection_metadata().is_none()
-                    || matches!(&first, Poll::Ready(Err(e)) if e.is_connect())
-                {
-                    return std::future::pending().await;
+        let mut response = asks
+            .request(async {
+                if let Some(connection) = preview {
+                    // Hyper checks the idle pool before asking Connect for a new
+                    // socket. A failed checkout, even a retry on a stale socket,
+                    // leaves this page for the ordinary request.
+                    let first = futures_util::poll!(&mut response);
+                    if connection.connection_metadata().is_none()
+                        || matches!(&first, Poll::Ready(Err(e)) if e.is_connect())
+                    {
+                        return std::future::pending().await;
+                    }
+                    continuations::submitted().await;
+                    if let Poll::Ready(result) = first {
+                        return result;
+                    }
                 }
-                continuations::submitted().await;
-                if let Poll::Ready(result) = first {
-                    return result;
-                }
-            }
-            response.await
-        });
-        let mut response = tokio::select! {
-            biased;
-            response = response => response.map_err(classify)?,
-            () = gets_stuck => return Err(ConnectorError::timeout(StoodStill.into())),
-        };
-        if let Some(upload) = upload.as_deref() {
+                response.await
+            })
+            .await
+            .map_err(classify)?;
+        if let Some(upload) = upload.as_deref().filter(|_| is_long) {
             if response.status().is_success() && upload.left.load(Relaxed) > 0 {
                 upload.refused.store(true, Relaxed);
                 return Err(AcceptedEarly::error());
@@ -497,6 +497,16 @@ fn ask(
             }
         }))
         .map_err(|error| ConnectorError::other(error.into(), None))
+    });
+    let Some(stands_still) = part else {
+        return response;
+    };
+    HttpConnectorFuture::new(async move {
+        tokio::select! {
+            biased;
+            response = response => response,
+            () = stands_still => Err(ConnectorError::timeout(StoodStill.into())),
+        }
     })
 }
 

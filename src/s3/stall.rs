@@ -9,11 +9,12 @@
 //!   [`FAILING`], and no request succeeded and no data came, the copy stands still. The
 //!   first four backoffs of a request take three seconds at most, so a hiccup is over by
 //!   then.
-//! - If nothing fails, only uploads can wait for long, as they have no time limit. Once
-//!   every request in flight is an upload that its connection has taken whole, and the other
-//!   end has confirmed all of it, the copy can only wait for an answer. After [`FAILING`],
-//!   that is a stall too. Only Linux tells what was confirmed, and only of connections to the
-//!   service, not of those to a helper.
+//! - If nothing fails, only uploads can wait for long. They may take any time to be sent,
+//!   and whole objects any time to be answered. Once every request in flight is an upload
+//!   that its connection has taken whole, and the other end has confirmed all of it, the
+//!   copy can only wait for an answer. After [`FAILING`], that is a stall too. Only Linux
+//!   tells what was confirmed, and only of connections to the service, not of those to a
+//!   helper.
 //! - Otherwise, a slow connection may still be sending them. The requests that
 //!   `tuning::overdue` follows know when a connection last took a piece of theirs, and the
 //!   user hears of it after [`UNANSWERED`].
@@ -24,7 +25,6 @@ use super::{
     client::{is_shortage, query_names, Socket, HEADER_TIMEOUT},
     file_body::ReadFailure,
     outage::transient_status,
-    tuning::Try,
 };
 use aws_smithy_runtime_api::client::{
     dns::ResolveDnsError, orchestrator::HttpRequest, result::ConnectorError,
@@ -73,8 +73,8 @@ pub(super) fn progress() {
         PROGRESS.store(true, Relaxed);
     }
 }
-/// A connection has taken more of an upload of which another try is still under way. That does
-/// not end a stall, but the upload may have its answer soon.
+/// A connection has taken more of the second try at an upload. That does not end a stall, but
+/// the upload may have its answer soon.
 pub(super) fn other_try_moves() {
     if !OTHER_TRY.load(Relaxed) {
         OTHER_TRY.store(true, Relaxed);
@@ -146,9 +146,20 @@ pub(super) struct UploadInFlight(Arc<Flying>);
 #[derive(Debug)]
 struct Flying {
     began: Instant,
-    /// If it has two tries, which of them this is.
-    which: Option<Try>,
+    /// If it may have two tries.
+    tries: Option<Tries>,
     state: Mutex<Sending>,
+}
+/// What the two tries at an upload have in common: since when one of them has waited for its
+/// answer.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Tries(Arc<Mutex<Option<Instant>>>);
+impl Tries {
+    /// One of them has done so since `then`, and the other one may have for longer.
+    fn wait(&self, then: Instant) -> Instant {
+        let since = &mut *self.0.lock().unwrap();
+        *since.insert(since.map_or(then, |since| since.min(then)))
+    }
 }
 #[derive(Debug, Default)]
 struct Sending {
@@ -165,7 +176,7 @@ pub(super) enum Line {
 }
 impl UploadInFlight {
     /// It goes by this connection. `at_once` if that takes all of it with the request, which
-    /// it does if that is little.
+    /// it does if that is little and is there already.
     pub fn goes_by(&self, line: Line, at_once: bool) {
         let whole = at_once.then_some(self.0.began);
         *self.0.state.lock().unwrap() = Sending {
@@ -181,14 +192,15 @@ impl UploadInFlight {
     /// Since when it can only have waited for the service, which has confirmed all of it.
     pub fn is_there(&self) -> Option<Instant> {
         let state = self.0.state.lock().unwrap();
-        let there = match state.line.as_ref()? {
-            Line::Known(socket) => socket.is_confirmed(),
+        let whole = state.whole?;
+        let socket = match state.line.as_ref()? {
+            Line::Known(socket) => socket.clone(),
             Line::Captured(connection) => {
                 let connected = connection.connection_metadata();
-                Socket::of(connected.as_ref()?)?.is_confirmed()
+                Socket::of(connected.as_ref()?)?
             }
         };
-        state.whole.filter(|_| there)
+        socket.is_confirmed().then_some(whole)
     }
 }
 static UPLOADS_IN_FLIGHT: Mutex<BTreeMap<usize, UploadInFlight>> = Mutex::new(BTreeMap::new());
@@ -204,8 +216,10 @@ impl InFlight {
     }
     /// What there is of an answer that `goes_on` is another request in flight.
     pub fn answered(self, goes_on: bool) -> Option<Counts> {
+        // There is always one of the two.
+        let answer = goes_on.then(|| Counts::on(&OTHERS));
         drop(self);
-        goes_on.then(|| Counts::on(&OTHERS))
+        answer
     }
 }
 impl Drop for InFlight {
@@ -216,9 +230,9 @@ impl Drop for InFlight {
         }
     }
 }
-/// Count `request` as in flight where syq can know whether the service has an upload. `which`
-/// is for one that has two tries.
-pub(super) fn in_flight(request: &mut HttpRequest, which: Option<Try>) -> Option<InFlight> {
+/// Count `request` as in flight where syq can know whether the service has an upload. It can be
+/// one of the two `tries` at it.
+pub(super) fn in_flight(request: &mut HttpRequest, tries: Option<Tries>) -> Option<InFlight> {
     if !cfg!(target_os = "linux") {
         return None;
     }
@@ -228,7 +242,7 @@ pub(super) fn in_flight(request: &mut HttpRequest, which: Option<Try>) -> Option
     }
     let upload = UploadInFlight(Arc::new(Flying {
         began: Instant::now(),
-        which,
+        tries,
         state: Mutex::default(),
     }));
     request.add_extension(upload.clone());
@@ -239,28 +253,39 @@ pub(super) fn in_flight(request: &mut HttpRequest, which: Option<Try>) -> Option
 /// Whether it brings the contents of an object or of a part, and not a copy inside the service
 /// or settings.
 fn is_upload(request: &HttpRequest) -> bool {
+    if request.method() != "PUT" {
+        return false;
+    }
+    let (copies, headers) = (
+        ["x-amz-copy-source", "x-goog-copy-source"],
+        request.headers(),
+    );
     // Those of a signature in a link begin like this as well.
     let extra = |name: &str| name.get(..2).is_some_and(|x| x.eq_ignore_ascii_case("x-"));
     let mut names = query_names(request.uri());
-    let whole = names.all(|name| extra(&name) || matches!(&*name, "partNumber" | "uploadId"));
-    let mut headers = request.headers().iter();
-    request.method() == "PUT" && whole && !headers.any(|(name, _)| name.ends_with("-copy-source"))
+    names.all(|name| extra(&name) || matches!(&*name, "partNumber" | "uploadId"))
+        && !copies.iter().any(|name| headers.contains_key(*name))
 }
 /// How many uploads the copy only waits for, and since when at most, if nothing else is in
-/// flight and the service has confirmed all of them. Of two tries, only one counts.
+/// flight and the service has confirmed all of them. Two tries are one upload, and it waits
+/// once either of them does.
 fn only_unanswered() -> Option<(usize, Instant)> {
     if OTHERS.load(Relaxed) > 0 {
         return None;
     }
     let uploads = UPLOADS_IN_FLIGHT.lock().unwrap();
-    let counts = |upload: &&UploadInFlight| upload.0.which.as_ref().is_none_or(Try::counts);
-    let mut waiting = None;
-    for upload in uploads.values().filter(counts) {
-        let since = upload.is_there()?;
-        let (number, latest) = waiting.unwrap_or((0, since));
-        waiting = Some((number + 1, since.max(latest)));
+    let mut waiting = BTreeMap::<_, Option<Instant>>::new();
+    for (number, upload) in &*uploads {
+        let (mut number, mut there) = (*number, upload.is_there());
+        if let Some(tries) = &upload.0.tries {
+            number = Arc::as_ptr(&tries.0).addr();
+            there = there.map(|since| tries.wait(since));
+        }
+        let since = waiting.entry(number).or_insert(there);
+        *since = (*since).into_iter().chain(there).min();
     }
-    waiting
+    let waiting: Vec<_> = waiting.into_values().collect::<Option<_>>()?;
+    Some((waiting.len(), waiting.into_iter().max()?))
 }
 
 /// Syq itself ended an attempt, to send the request again or because another one will do.

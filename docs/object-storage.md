@@ -120,8 +120,10 @@ With the default of 10, one request can keep retrying for several minutes if
 the service stops answering. A request other than an upload counts as failed,
 and is retried, when the service sends nothing for 60 seconds; a copy inside
 the service, or the request that completes a multipart upload, may take 10
-minutes to answer. The service may take any time to answer an upload, but the
-upload is retried if its connection is dead, for example because your computer
+minutes to answer. A part of a multipart upload counts as failed when nothing
+moves for 60 seconds: the service confirms no more of its data and doesn't
+answer. The service may take any time to answer an upload in a single request,
+but that is retried if its connection is dead, for example because your computer
 changed networks. That can take a quarter of an hour to notice; if you don't
 want to wait, interrupt the copy and rerun the command. A transfer that keeps
 making progress has no time limit. If 8 requests in a row still fail, syq stops;
@@ -140,8 +142,8 @@ syq: no S3 request has succeeded for 10 s: 32 failed and are being tried again. 
 ```
 
 It also says so if the other end of the connection has confirmed all data of the
-uploads, and only the answers are missing. Then the service is slow, or a proxy
-on the way to it:
+uploads, and only the answers are missing. Then the service may be slow, or a
+proxy on the way to it, or the answers are late on their way back:
 
 ```text
 syq: no S3 request has succeeded for 10 s: all data of 1 upload was sent and confirmed, but there is no answer yet
