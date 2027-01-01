@@ -1025,6 +1025,7 @@ impl<W: Write> Store for Paced<'_, '_, '_, W> {
     fn may_tell_order(&self) -> bool {
         let finder = self.state.finder;
         finder.unlimited
+            && self.ordered
             && listing::may_tell_order(finder.endpoint.as_deref(), &finder.store.bucket)
     }
 

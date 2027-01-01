@@ -1555,8 +1555,7 @@ async fn directory_buckets_and_their_access_points_list_only_prefixes_that_end_i
     }
 }
 
-/// Ceph shows by its answers. What is known of it then goes for that endpoint alone, whether
-/// the bucket was named in the path or in the host.
+/// Ceph shows by its answers. That then goes for the bucket at that endpoint alone.
 #[test]
 fn ceph_shows_by_its_answers() {
     for (id, ceph) in [
@@ -1574,6 +1573,8 @@ fn ceph_shows_by_its_answers() {
             "tx00000d32327488546dd8g-006b37fff4-1260762415-default",
             false,
         ),
+        // OpenStack Swift, with a suffix of the provider's.
+        ("txa6fe1622597a4ec79922f-006b37d306-1-eu", false),
         ("04efb855-5551-4212-bf93-e41a059072a1", false),
         ("18F6B1BFF21D336E", false),
         ("", false),
@@ -1586,31 +1587,28 @@ fn ceph_shows_by_its_answers() {
         note_service(uri, &headers);
     };
     let ceph = "Ceph Object Gateway (squid)";
+    note("https://ceph-test.example/b?list-type=2", "server", ceph);
     note(
-        "https://path.ceph-test.example/b?list-type=2",
+        "https://ceph-test.example/way/in/b/?prefix=a",
         "server",
         ceph,
     );
-    note(
-        "https://b.host.ceph-test.example:8443/?prefix=a",
-        "server",
-        ceph,
-    );
-    note("https://minio.ceph-test.example/b", "server", "MinIO");
+    note("https://ceph-test.example/other/b", "server", "MinIO");
     for (endpoint, bucket, known) in [
-        ("https://path.ceph-test.example", "b", true),
-        ("https://path.ceph-test.example/", "other", true),
-        ("https://path.ceph-test.example:443", "b", true),
-        ("https://path.ceph-test.example:8443", "b", false),
-        ("https://path.ceph-test.example", "b--x-s3", false),
-        ("https://host.ceph-test.example:8443", "b", true),
-        ("https://host.ceph-test.example:8443", "other", false),
-        ("https://host.ceph-test.example", "b", false),
-        ("https://minio.ceph-test.example", "b", false),
-        ("https://ceph-test.example", "b", false),
+        ("https://ceph-test.example", "b", true),
+        ("https://ceph-test.example/", "b", true),
+        ("https://ceph-test.example:443", "b", true),
+        ("https://ceph-test.example/way/in", "b", true),
+        ("https://ceph-test.example/way/in/", "b", true),
+        ("https://ceph-test.example/way", "b", false),
+        ("https://ceph-test.example/other", "b", false),
+        ("https://ceph-test.example", "other", false),
+        ("http://ceph-test.example", "b", false),
+        ("https://ceph-test.example:8443", "b", false),
+        ("https://b.ceph-test.example", "b", false),
+        ("https://example", "b", false),
     ] {
         let order = order(Some(endpoint), bucket);
-        assert_eq!(order.is_some(), known, "{endpoint} {bucket}");
-        assert!(order.is_none_or(|order| order == Order::Bytes));
+        assert_eq!(order, known.then_some(Order::Bytes), "{endpoint} {bucket}");
     }
 }

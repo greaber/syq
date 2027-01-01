@@ -1994,6 +1994,16 @@ impl Given<'_, '_> {
     }
 }
 
+/// The service is not the one whose order of keys an earlier copy has noted.
+#[derive(Debug)]
+struct OtherService;
+impl std::fmt::Display for OtherService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("another S3 service is at this endpoint now")
+    }
+}
+impl std::error::Error for OtherService {}
+
 /// Delimiter requests a filtered listing may spend looking past a first page
 /// in which every object is in an ignored directory. Deep chains must not
 /// turn a flat listing into an unbounded walk.
@@ -2125,7 +2135,7 @@ pub(super) async fn list_limited(
             order.filter(|_| self.ordered.load(Relaxed))
         }
         fn may_tell_order(&self) -> bool {
-            self.told_at.is_some()
+            self.told_at.is_some() && self.ordered.load(Relaxed)
         }
         fn starts(&self) -> engine::Starts {
             self.starts.clone()
@@ -2215,6 +2225,7 @@ pub(super) async fn list_limited(
                 }
             };
             let keys = self.send(alone, prefix != self.root, keys).await?;
+            self.ensure_noted_order()?;
             if self.decided {
                 keys.ensure_decided()?;
             }
@@ -2250,8 +2261,19 @@ pub(super) async fn list_limited(
             }
             if !delimiter {
                 self.note(&page, token, start_after);
+                self.ensure_noted_order()?;
             }
             Ok(page)
+        }
+
+        /// An earlier copy can have noted the order of another service that was there.
+        fn ensure_noted_order(&self) -> Result<()> {
+            let told = self.told_at.filter(|_| self.order().is_some());
+            let told = told.map(|at| listing::order(Some(at), &self.inner.bucket));
+            match told {
+                Some(None) => Err(OtherService.into()),
+                _ => Ok(()),
+            }
         }
 
         /// Send a request within the limits. The first page is `alone`, as no copy can
@@ -2347,11 +2369,14 @@ pub(super) async fn list_limited(
     let expected = places.and_then(|seen| seen.expected(prefix));
     let plan = expected.clone();
     let mut plan = plan.and_then(|expected| expected.plan(&store, width));
-    // An earlier copy can have noted the order.
-    let noted = expected.as_ref().and_then(|expected| expected.order);
-    store.order = store.order.or(noted.filter(|_| store.told_at.is_some()));
     // If objects are given to somebody early, a file could be copied before the marker of
     // its directory is known.
+    if store.told_at.is_some() && given.each.is_none() {
+        // An earlier copy can have noted the order. The first answer shows whether that
+        // still holds.
+        let noted = expected.as_ref().and_then(|expected| expected.order);
+        store.order = noted.filter(|order| *order == engine::Order::Bytes);
+    }
     let in_ranges = store.order.is_some() && concurrency > 1 && given.each.is_none();
     if in_ranges && !(checked_again && plan.is_some()) {
         let starts = expected.map(|expected| expected.starts(width));
@@ -2441,13 +2466,15 @@ pub(super) async fn list_limited(
         let mut excluded = 0;
         let mut subtrees = HashSet::new();
         given.start_over();
+        let mut begun = false;
         let outcome = engine::enumerate_prefix(
             &store,
             prefix,
             if fallback { 1 } else { concurrency },
             prune.as_ref(),
             |entry| {
-                if !given.any && given.each.is_some() {
+                if !std::mem::replace(&mut begun, true) {
+                    // Now it is known how it goes on.
                     given.starts_over |=
                         matcher.is_none() && concurrency > 1 && store.order().is_some();
                 }
@@ -2501,6 +2528,10 @@ pub(super) async fn list_limited(
                     objects,
                     excluded,
                 });
+            }
+            Err(error) if error.is::<OtherService>() => {
+                (store.order, store.starts) = (None, engine::Starts::default());
+                forget();
             }
             // A policy could refuse smaller pages than usual.
             Err(error) if !store.starts.after.is_empty() && denied(&error) => {

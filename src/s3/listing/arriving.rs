@@ -467,9 +467,11 @@ impl Intercept for Reader {
     ) -> Result<(), BoxError> {
         // The one before may have ended halfway. Then this one has all of the page.
         let mut shared = self.0.lock().unwrap();
-        super::note_service(&shared.uri, context.response().headers());
         shared.listed = None;
         let response = context.response_mut();
+        if response.status().as_u16() == 200 {
+            super::note_service(&shared.uri, response.headers());
+        }
         if response.status().as_u16() == 200 && !response.headers().contains_key("content-encoding")
         {
             let length = response.headers().get("content-length");

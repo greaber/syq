@@ -590,17 +590,24 @@ fn a_download_waits_for_a_listing_in_another_order() {
 #[test]
 fn a_listing_that_starts_over_copies_nothing_twice() {
     for backwards in [true, false] {
-        starts_over(backwards);
+        for ceph in [false, true] {
+            starts_over(backwards, ceph);
+        }
     }
 }
-fn starts_over(backwards: bool) {
+fn starts_over(backwards: bool, ceph: bool) {
     let directories = (0..40).flat_map(|d| (0..80).map(move |f| format!("d/e{d:02}/{f:02}")));
     let keys: Vec<_> = ["d/a".into(), "d/b".into()]
         .into_iter()
         .chain(directories)
         .collect();
     let keys: Vec<_> = keys.iter().map(String::as_str).collect();
-    let store = listed(&keys, 0);
+    let mut store = listed(&keys, 0);
+    if ceph {
+        // Its order only shows with the first page.
+        store.ordered = "0";
+        *store.state.server.lock().unwrap() = "Ceph Object Gateway (squid)";
+    }
     let state = &store.state;
     state.backwards.store(backwards, Ordering::Relaxed);
     state.from_start_only.store(!backwards, Ordering::Relaxed);
@@ -890,15 +897,18 @@ fn a_service_that_turns_out_to_be_ceph_is_listed_in_ranges() {
         store.ordered = "0";
         *store.state.server.lock().unwrap() = server;
         let after = || store.state.after_key.swap(0, Ordering::Relaxed);
-        let mut find = store.command_of("find", &["--on", "s3://bucket", "d/"]);
-        let output = find.capture_output().unwrap();
-        assert!(output.status.success(), "{}", output_text(&output));
-        let mut found: Vec<_> = std::str::from_utf8(&output.stdout)
-            .unwrap()
-            .lines()
-            .collect();
-        found.sort_unstable();
-        assert_eq!((found, after() > 0), (keys.clone(), ceph), "{server}");
+        // A look whether the directory is there can tell, too.
+        for at in [&["--on", "s3://bucket", "d/"][..], &["--on", "s3://bucket"]] {
+            let output = store.command_of("find", at).capture_output().unwrap();
+            assert!(output.status.success(), "{}", output_text(&output));
+            let mut found: Vec<_> = std::str::from_utf8(&output.stdout)
+                .unwrap()
+                .lines()
+                .filter(|key| *key != "d")
+                .collect();
+            found.sort_unstable();
+            assert_eq!((found, after() > 0), (keys.clone(), ceph), "{server}");
+        }
 
         let some = "--where=src.path glob '**/??00'";
         let args = ["--from", "s3://bucket", "d", some, "--as", "out"];
@@ -915,6 +925,15 @@ fn a_service_that_turns_out_to_be_ceph_is_listed_in_ranges() {
         assert!(!store.path("out/extra").exists());
         let listings = store.state.starts.load(Ordering::Relaxed);
         assert_eq!(listings, 1 + usize::from(ceph), "{server}");
+        // Another service can be there later. Its first answers show that.
+        *store.state.server.lock().unwrap() = "MinIO";
+        store.put("d/x000", b"d/x000", &[]);
+        store.state.after_key.store(0, Ordering::Relaxed);
+        store.cp(&args);
+        assert!(store.path("out/x000").exists());
+        store.state.after_key.store(0, Ordering::Relaxed);
+        store.cp(&args);
+        assert_eq!(store.state.after_key.load(Ordering::Relaxed), 0);
     }
 }
 

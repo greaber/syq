@@ -14,6 +14,7 @@ use block::Block;
 use engine::{Begun, Entry, Keys, Order, Page, Store};
 #[cfg(test)]
 use pattern::Pattern;
+use std::collections::BTreeSet;
 use tokio::sync::mpsc::UnboundedSender;
 
 /// ListObjectsV2 pages for every S3 listing: `find` and `ls`, `map`, and
@@ -58,49 +59,50 @@ pub(super) fn lists_in_byte_order(endpoint: Option<&str>, bucket: &str) -> bool 
         || general_purpose_bucket(bucket) && endpoint.is_some_and(test_divides_at)
 }
 
-/// Where Ceph has answered, as host and port.
-static CEPH: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+/// The buckets that Ceph has listed, as the URLs that were asked ([`listed_at`]).
+static CEPH: std::sync::RwLock<BTreeSet<String>> = std::sync::RwLock::new(BTreeSet::new());
 
-/// Note where a request went, to `uri`, if the answer has the `headers` of Ceph. Many
-/// storage providers run that.
+/// Note that a listing at `uri` came from Ceph, if it has such `headers`. Many storage
+/// providers run that.
 fn note_service(uri: &str, headers: &aws_smithy_runtime_api::http::Headers) {
     let header = |name| headers.get(name).unwrap_or_default();
     let ceph = header("server").starts_with("Ceph Object Gateway")
         || is_ceph_request(header("x-amz-request-id"));
-    let Some(authority) = authority(uri).filter(|_| ceph) else {
+    let Some(bucket) = listed_at(uri, "").filter(|_| ceph) else {
         return;
     };
-    if !CEPH.read().unwrap().contains(&authority) {
-        CEPH.write().unwrap().push(authority);
+    if !CEPH.read().unwrap().contains(&bucket) {
+        CEPH.write().unwrap().insert(bucket);
     }
 }
 /// Whether Ceph makes such request IDs: tx00000c10b4c2d9542a427-006b37d306-9b2a60e3-zone.
+/// The first number has 64 bits. Those of OpenStack Swift look the same, but are random
+/// all through.
 fn is_ceph_request(id: &str) -> bool {
-    let mut parts = id.strip_prefix("tx").unwrap_or_default().splitn(4, '-');
+    let mut parts = id
+        .strip_prefix("tx00000")
+        .unwrap_or_default()
+        .splitn(4, '-');
     let mut hex = |length: Option<usize>| {
         let part = parts.next().unwrap_or_default();
         length.is_none_or(|length| part.len() == length)
             && !part.is_empty()
             && part.bytes().all(|byte| byte.is_ascii_hexdigit())
     };
-    let (number, time, instance) = (hex(Some(21)), hex(Some(10)), hex(None));
+    let (number, time, instance) = (hex(Some(16)), hex(Some(10)), hex(None));
     number && time && instance && parts.next().is_some_and(|zone| !zone.is_empty())
 }
-fn authority(uri: &str) -> Option<String> {
-    let url = url::Url::parse(uri).ok()?;
-    let host = url.host_str()?.trim_end_matches('.').to_owned();
-    Some(format!("{host}:{}", url.port_or_known_default()?))
+/// The URL at which `bucket` is listed at `endpoint`, without what is asked for. A bucket is
+/// in the path at any endpoint that the user names.
+fn listed_at(endpoint: &str, bucket: &str) -> Option<String> {
+    let mut url = url::Url::parse(endpoint).ok()?;
+    url.set_query(None);
+    let url = format!("{}/{bucket}", url.as_str().trim_end_matches('/'));
+    Some(url.trim_end_matches('/').to_owned())
 }
-/// Whether that was at `endpoint`, or at the name that `bucket` has there.
 fn runs_ceph(endpoint: &str, bucket: &str) -> bool {
     let known = CEPH.read().unwrap();
-    let Some(endpoint) = authority(endpoint).filter(|_| !known.is_empty()) else {
-        return false;
-    };
-    known.iter().any(|host| {
-        let rest = host.strip_suffix(endpoint.as_str());
-        rest.is_some_and(|rest| rest.is_empty() || rest.strip_suffix('.') == Some(bucket))
-    })
+    !known.is_empty() && listed_at(endpoint, bucket).is_some_and(|at| known.contains(&at))
 }
 
 /// Whether the first page of a listing can still tell the order of others
