@@ -9643,6 +9643,7 @@ mod directory_metadata_tests {
 #[cfg(test)]
 mod joined_source_tests {
     use super::*;
+    use crate::descriptor_broker::DescriptorSessionSlot;
 
     #[test]
     fn relative_names_show_the_mapped_path_or_the_source_root_basename() {
@@ -9678,9 +9679,8 @@ mod joined_source_tests {
     }
 
     /// A source called `name`: a directory with one in it, or something else.
-    fn source(name: &str, kind: Kind) -> Mapped {
+    fn source(session: &DescriptorSessionSlot, name: &str, kind: Kind) -> Mapped {
         let root = std::fs::File::open("/").unwrap();
-        let session = crate::descriptor_broker::DescriptorSessionSlot::default();
         let root = session.register(root).unwrap().root_id();
         let destination = |path: String| (format!("dst/{path}").into_bytes(), path.into_bytes());
         let mut mapped = Mapped {
@@ -9717,9 +9717,12 @@ mod joined_source_tests {
 
     #[test]
     fn joined_leaves_keep_their_own_registered_source_and_relative_names() {
-        let mut batch = source("one", File);
-        let mut second = source("two", File);
-        let root = second.others[0].root.selection.root();
+        let session = DescriptorSessionSlot::default();
+        let mut batch = source(&session, "one", File);
+        let mut second = source(&session, "two", File);
+        let first_root = batch.others[0].root.selection.root();
+        let second_root = second.others[0].root.selection.root();
+        assert_ne!(first_root, second_root);
         let leaf = &mut second.others[0];
         leaf.e.path = b"mapped/\xff".to_vec();
         leaf.mapped_source = Some(b"actual/\xfe".as_slice().into());
@@ -9730,6 +9733,7 @@ mod joined_source_tests {
         assert_eq!(first.src_name(), b"one");
         let first = first.into_planned();
         assert_eq!(first.src, b"one");
+        assert_eq!(first.source.root(), first_root);
         assert_eq!(first.source.relative(), b"one");
         assert_eq!(first.dst_rel, b"one");
         let second = leaves.next().unwrap();
@@ -9737,14 +9741,18 @@ mod joined_source_tests {
         assert_eq!(second.relative_name(), r#""two/mapped/\xFF""#);
         let second = second.into_planned();
         assert_eq!(second.src, b"two/actual/\xfe");
-        assert_eq!(second.source.root(), root);
+        assert_eq!(second.source.root(), second_root);
         assert_eq!(second.source.relative(), b"two/actual/\xfe");
         assert_eq!(second.dst_rel, b"two/mapped/\xff");
     }
 
     #[test]
     fn exact_target_has_an_empty_relative_path_and_a_source_basename() {
-        let mut leaf = source("single", File).others.pop().unwrap();
+        let mut leaf = source(&DescriptorSessionSlot::default(), "single", File)
+            .others
+            .pop()
+            .unwrap();
+        leaf.dst = b"dst/renamed".to_vec();
         leaf.dst_start = leaf.dst.len();
         assert!(leaf.dst_rel().is_empty());
         assert_eq!(leaf.relative_name(), "single");
@@ -9775,9 +9783,10 @@ mod joined_source_tests {
     /// for a directory, itself, the one in it, and where it has files. Without
     /// any of it, nothing is there.
     fn joined(sources: &[(&str, Kind)], found: &[&[Found]], numbers: bool) -> usize {
+        let session = DescriptorSessionSlot::default();
         let mut mapped: Vec<_> = sources
             .iter()
-            .map(|(name, kind)| source(name, *kind))
+            .map(|(name, kind)| source(&session, name, *kind))
             .collect();
         for (source, found) in mapped.iter_mut().zip(found) {
             let mut found = found.iter().map(|found| {
