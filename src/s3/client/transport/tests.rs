@@ -120,7 +120,7 @@ enum Serves {
     Answers(u64),
     /// It reads the first bytes and no more.
     Stuck,
-    /// It reads a little every 10 seconds.
+    /// It reads a little every 50 seconds, until the rest fits in the buffers.
     Slow,
     /// It says for so many seconds that it is at work.
     Works(u64),
@@ -147,10 +147,14 @@ impl Serves {
                 Self::Slow => {
                     // What the system does in real time takes none in this clock.
                     thread::sleep(Duration::from_millis(50));
-                    sleep(10).await;
+                    if left > 8 * PIECE {
+                        sleep(50).await;
+                    }
                 }
             }
         }
+        // The system can take a moment to confirm the last of it.
+        thread::sleep(Duration::from_millis(50));
         match self {
             Self::Answers(seconds) => sleep(seconds).await,
             Self::Works(seconds) => {
@@ -251,23 +255,25 @@ fn zeros(size: usize) -> (usize, SdkBody) {
     (size, SdkBody::from(vec![0; size]))
 }
 
-/// A part comes again if nothing moves for 30 seconds. What the service does not have by then, it
-/// never gets.
+/// A part comes again if the service has it and does not answer for 30 seconds, and if nothing
+/// moves for 5 minutes. What the service does not have by then, it never gets.
 #[tokio::test(start_paused = true)]
 async fn a_part_ends_once_nothing_moves_for_it() {
     for tls in [false, true] {
-        for (size, service) in [
-            (2 << 20, Serves::Answers(3600)),
-            (1000, Serves::Answers(3600)),
-            (4 << 20, Serves::Stuck),
+        for (size, service, limit) in [
+            (2 << 20, Serves::Answers(3600), 30),
+            (1000, Serves::Answers(3600), 30),
+            (4 << 20, Serves::Stuck, 300),
         ] {
             let went = put(PART, zeros(size), service, tls).await;
             let error = went.sent.unwrap_err();
             assert!(error.is_timeout(), "{error:?}");
             let text = format!("{:?}", anyhow::Error::from(error));
-            assert!(text.contains("did not answer for 30 s"), "{text}");
+            let says = format!("did not answer for {limit} s");
+            assert!(text.contains(&says), "{tls} {size} {service:?} {text}");
             // The clock can jump while the system is at work.
-            assert!((30..60).contains(&went.seconds), "{}", went.seconds);
+            let took = limit..limit + 30;
+            assert!(took.contains(&went.seconds), "{}", went.seconds);
             assert!(went.reset, "{tls} {size} {service:?}");
             assert!(went.after <= size / 2, "{tls} {size} {}", went.after);
             assert!(!went.holds_port, "{tls} {size} {service:?}");
@@ -304,7 +310,7 @@ async fn what_moves_goes_on() {
     for (query, body, service, least) in [
         (PART, zeros(2 << 20), Serves::Answers(25), 25),
         (PART, zeros(2 << 20), Serves::Works(300), 300),
-        (PART, zeros(2 << 20), Serves::Slow, 300),
+        (PART, zeros(2 << 20), Serves::Slow, 1000),
         (PART, waits, Serves::Answers(1), 800),
         ("", zeros(2 << 20), Serves::Answers(3600), 3600),
         (

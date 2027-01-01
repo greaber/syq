@@ -6,14 +6,14 @@
 //!
 //! It bounds how long a connection takes, by `CONNECT_TIMEOUT` whatever a
 //! request asks for, since all share one pool. `cancel::client` wraps it, and
-//! bounds how long a response takes, except for that to an upload. A part of one has
-//! a limit here instead, for how long nothing may move ([`stands_still`]).
+//! bounds how long a response takes, except for that to an upload. The answer to a part
+//! of one has a limit here, from when the service has all of it ([`stands_still`]).
 use super::{
     super::{
         dns::CoalescingDns,
         stall::{Line, UploadInFlight},
     },
-    CONNECT_TIMEOUT, HEADER_TIMEOUT, PART_TIMEOUT,
+    CONNECT_TIMEOUT, HEADER_TIMEOUT, PART_TIMEOUT, STUCK_TIMEOUT,
 };
 use aws_smithy_runtime_api::{
     box_error::BoxError,
@@ -292,12 +292,14 @@ fn say_empty(request: &mut http::Request<SdkBody>) {
 
 const CHUNK: u64 = crate::s3::file_body::CHUNK as u64;
 
-/// What a connection still has to take of an upload, whether the answer came too early, and
-/// whether the connection waits for the next piece.
+/// What a connection still has to take of an upload, and whether it has all.
 struct Upload {
     left: AtomicU64,
-    refused: AtomicBool,
+    whole: AtomicBool,
+    /// Whether the connection waits for the next piece.
     waits: AtomicBool,
+    /// Whether the answer came too early.
+    refused: AtomicBool,
 }
 struct Uploading {
     body: SdkBody,
@@ -325,9 +327,11 @@ impl Body for Uploading {
         }
         // The last piece can say so itself if nobody knows the length.
         let none_left = self.upload.left.load(Relaxed) == 0;
-        let all = none_left || frame.is_none() || self.body.is_end_stream();
-        if let Some(upload) = self.in_flight.as_ref().filter(|_| all) {
-            upload.is_whole();
+        if none_left || frame.is_none() || self.body.is_end_stream() {
+            self.upload.whole.store(true, Relaxed);
+            if let Some(upload) = &self.in_flight {
+                upload.is_whole();
+            }
         }
         Poll::Ready(frame)
     }
@@ -348,15 +352,14 @@ fn is_part(request: &http::request::Parts) -> bool {
         && query.any(|(name, _)| name == "partNumber")
         && !copies.iter().any(|name| headers.contains_key(*name))
 }
-/// For how long nothing may move for a part, which is less the first time.
+/// How long a service may take to answer a part that it has, which is less the first time.
 #[derive(Clone, Copy, Debug)]
 struct Limit(Duration);
 /// How often syq looks whether a part moves.
 const LOOKS: Duration = Duration::from_secs(5);
-/// Ends the `connection` of a part once nothing has moved for it for as long as the `limit`: the
-/// other end has confirmed no more of it, and has sent nothing. On a slow line, some of it is
-/// confirmed all the time. Returns the error for that, and the part comes again like after any
-/// other.
+/// Ends the `connection` of a part once the other end has confirmed all of it, and has sent
+/// nothing for as long as the `limit`, or if nothing at all has moved for [`STUCK_TIMEOUT`].
+/// Returns the error for that, and the part comes again like after any other.
 async fn stands_still(
     connection: CaptureConnection,
     part: Arc<Upload>,
@@ -368,23 +371,25 @@ async fn stands_still(
         connected.as_ref().and_then(Socket::of)
     };
     let (mut before, mut looks) = (None, 0);
-    loop {
+    let limit = loop {
         tokio::time::sleep(LOOKS).await;
         // While the connection waits for more of the part, it is up to syq to go on.
         let waits = part.waits.load(Relaxed);
         let now = socket()
             .filter(|_| !waits)
-            .and_then(|socket| Some((socket.confirmed()?, socket.received())));
-        if now.is_none() || now != before {
+            .and_then(|socket| Some((socket.confirmed()?, socket.written(), socket.received())));
+        let Some((confirmed, written, _)) = now.filter(|_| now == before) else {
             (before, looks) = (now, 0);
             continue;
-        }
+        };
         // If this process was paused, that is one look, and the answer may be there.
         looks += 1;
+        let there = part.whole.load(Relaxed) && confirmed == written;
+        let limit = if there { limit } else { STUCK_TIMEOUT };
         if LOOKS * looks >= limit && socket().is_none_or(|socket| socket.give_up()) {
-            break;
+            break limit;
         }
-    }
+    };
     // The pool must not give it to another request, whatever comes now.
     if let Some(connection) = connection.connection_metadata().as_ref() {
         connection.poison();
@@ -433,8 +438,9 @@ fn ask(
     let upload = (is_long || is_part || in_flight.is_some() && !at_once).then(|| {
         Arc::new(Upload {
             left: length.unwrap_or(u64::MAX).into(),
-            refused: false.into(),
+            whole: false.into(),
             waits: false.into(),
+            refused: false.into(),
         })
     });
     let limit = parts.extensions.get().copied();
@@ -544,7 +550,7 @@ impl std::fmt::Display for ConnectTimedOut {
 }
 impl Error for ConnectTimedOut {}
 
-/// The end of a part that [stood still](stands_still) for so long.
+/// The end of a part after it has [stood still](stands_still) for so long.
 #[derive(Debug)]
 pub(super) struct NoAnswer(pub Duration);
 impl std::fmt::Display for NoAnswer {

@@ -119,13 +119,16 @@ impl Intercept for OwnRetries {
 /// Establishing a TCP/TLS connection must complete within this limit.
 pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Waiting for S3 response headers must not stall indefinitely. Uploads and
-/// long server-side operations override this per request. After a try that failed,
-/// this is also how long nothing may move for a part of an upload.
+/// long server-side operations override this per request. For a part of an upload,
+/// this counts from when the service has all of it, if a try has failed before.
 pub(super) const HEADER_TIMEOUT: Duration = Duration::from_secs(60);
-/// The same for its first try. Services almost always answer a part within seconds. One that
+/// The same for the first try. Services almost always answer a part within seconds. One that
 /// does not may take minutes, or never answer, and then another try usually does not have to
-/// wait. But some services and slow lines need longer every time.
+/// wait. But some services may need longer every time.
 pub(super) const PART_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long nothing at all may move for a part that the service does not have yet. On a slow
+/// line, one that shares it with many others can wait long for its turn.
+pub(super) const STUCK_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// Maximum silence while actively awaiting response-body bytes.
 pub(super) const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Server-side copies (up to 5 GiB) and large multipart completions can work on
@@ -181,7 +184,7 @@ pub(super) fn request_timeouts() -> TimeoutConfig {
 /// part size and link bandwidth. Because the HTTP client's `read_timeout`
 /// covers sending the full request body plus awaiting response headers, uploads
 /// disable it while keeping connection setup and response-body idle limits. The
-/// transport ends parts for which nothing moves any more.
+/// transport ends parts that the service does not answer, or that got stuck.
 pub(super) fn upload_config() -> aws_sdk_s3::config::Builder {
     without_sdk_retries().timeout_config(
         TimeoutConfig::builder()

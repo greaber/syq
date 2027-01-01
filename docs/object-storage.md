@@ -120,10 +120,11 @@ With the default of 10, one request can keep retrying for several minutes if the
 service stops answering. A request other than an upload counts as failed, and is
 retried, when the service sends nothing for 60 seconds; a copy inside the
 service, or the request that completes a multipart upload, may take 10 minutes
-to answer. A part of a multipart upload counts as failed when nothing moves for
-30 seconds, and after that try for 60 seconds: the service confirms no more of
-its data and sends nothing. The service may take any time to answer an upload in
-a single request. That one is retried if its connection is dead, for example
+to answer. A part of a multipart upload counts as failed when the other end of
+the connection has confirmed all of its data, but the service doesn't answer for
+30 seconds, or for 60 seconds in later tries. It also does if nothing of it
+moves for 5 minutes. The service may take any time to answer an upload in a
+single request. That one is retried if its connection is dead, for example
 because your computer changed networks. That can take a quarter of an hour to
 notice; if you don't want to wait, interrupt the copy and rerun the command. A
 transfer that keeps making progress has no time limit. If 8 requests in a row

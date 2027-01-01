@@ -79,7 +79,10 @@ impl Socket {
     /// How many bytes it has confirmed. Nobody knows once the connection is closed.
     pub fn confirmed(&self) -> Option<u64> {
         let left = self.unconfirmed()?;
-        Some(self.0.written.load(Relaxed).saturating_sub(left))
+        Some(self.written().saturating_sub(left))
+    }
+    pub fn written(&self) -> u64 {
+        self.0.written.load(Relaxed)
     }
     /// How many bytes have come from there.
     pub fn received(&self) -> u64 {

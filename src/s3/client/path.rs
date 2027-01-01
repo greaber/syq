@@ -3,7 +3,7 @@
 //! Small objects can share a stream in either direction. A group never
 //! shares credentials, outcomes or the provider's request slots.
 mod bulk;
-use super::transport::{self, Pool};
+use super::transport::{self, NoAnswer, Pool};
 use crate::{
     bwlimit::BandwidthLimit,
     data_path::{mux, Pipe},
@@ -221,15 +221,17 @@ const PROVIDER_TLS: u32 = 0x53590003;
 const PROVIDER_DNS: u32 = 0x53590004;
 const PROVIDER_REJECTED: u32 = 0x53590005;
 const ACCEPTED_EARLY: u32 = 0x53590006;
-const NO_ANSWER: u32 = 0x53590007;
+// With the seconds for which there was none.
+const NO_ANSWER: u32 = 0x53591000;
+const SECONDS: u32 = 0xfff;
 
 fn provider_error(error: &ConnectorError) -> h2::Reason {
     for cause in retry::causes(error) {
         if cause.is::<super::transport::AcceptedEarly>() {
             return ACCEPTED_EARLY.into();
         }
-        if cause.is::<super::transport::NoAnswer>() {
-            return NO_ANSWER.into();
+        if let Some(NoAnswer(time)) = cause.downcast_ref() {
+            return (NO_ANSWER | time.as_secs() as u32 & SECONDS).into();
         }
         if cause.is::<rustls::Error>()
             || cause
@@ -275,8 +277,9 @@ fn reset_error(reason: h2::Reason) -> ConnectorError {
         PROVIDER_TIMEOUT => {
             ConnectorError::timeout("the storage helper timed out contacting the service".into())
         }
-        NO_ANSWER => {
-            ConnectorError::timeout(super::transport::NoAnswer(super::HEADER_TIMEOUT).into())
+        code if code & !SECONDS == NO_ANSWER => {
+            let time = std::time::Duration::from_secs((code & SECONDS).into());
+            ConnectorError::timeout(NoAnswer(time).into())
         }
         PROVIDER_IO => ConnectorError::io(
             "the storage helper lost its connection to the service or could not connect".into(),
