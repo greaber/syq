@@ -568,7 +568,7 @@ impl std::fmt::Display for NoAnswer {
         let seconds = self.0.as_secs();
         write!(
             f,
-            "the service did not answer for {seconds} s, and took no more of the part"
+            "the service did not answer for {seconds} s, and took no more of the upload"
         )
     }
 }

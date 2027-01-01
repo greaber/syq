@@ -126,10 +126,12 @@ enum Serves {
     Works(u64),
 }
 impl Serves {
+    /// The clock stands still once the upload has `begun`.
     async fn serve(
         self,
         connection: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
         size: usize,
+        begun: impl FnOnce(),
     ) {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let sleep = |seconds| tokio::time::sleep(Duration::from_secs(seconds));
@@ -137,6 +139,7 @@ impl Serves {
         while !head.ends_with(b"\r\n\r\n") {
             head.push(connection.read_u8().await.unwrap());
         }
+        begun();
         let (mut left, mut piece) = (size, vec![0; PIECE]);
         while left > 0 {
             let most = left.min(PIECE);
@@ -177,8 +180,7 @@ const PIECE: usize = 64 << 10;
 struct Went {
     sent: Result<HttpResponse, ConnectorError>,
     seconds: u64,
-    /// How many bytes the service could read after that, and whether the connection ended with
-    /// a reset.
+    /// How many bytes the service could read after that, and whether it heard of a reset.
     after: usize,
     reset: bool,
     /// Whether the system keeps the port of the connection.
@@ -210,17 +212,20 @@ async fn put(query: &str, (size, body): (usize, SdkBody), service: Serves, tls: 
         };
         tokio::select! {
             () = async {
-                service.serve(&mut connection, size).await;
+                // Until here, the clock could jump over the time that connecting may take.
+                service.serve(&mut connection, size, tokio::time::pause).await;
                 std::future::pending().await
             } => {}
             () = is_over.notified() => {}
         }
         let (mut after, mut piece) = (0, vec![0; PIECE]);
         loop {
-            match connection.read(&mut piece).await {
-                Ok(0) => return (after, false, client),
-                Ok(read) => after += read,
-                Err(error) => {
+            // If a service has no room for more, macOS often does not tell it of a reset.
+            let hears = tokio::time::timeout(Duration::from_secs(60), connection.read(&mut piece));
+            match hears.await {
+                Ok(Ok(0)) | Err(_) => return (after, false, client),
+                Ok(Ok(read)) => after += read,
+                Ok(Err(error)) => {
                     let reset = error.kind() == std::io::ErrorKind::ConnectionReset;
                     return (after, reset, client);
                 }
@@ -240,6 +245,7 @@ async fn put(query: &str, (size, body): (usize, SdkBody), service: Serves, tls: 
     over.notify_one();
     let (after, reset, port) = server.await.unwrap();
     let holds_port = tokio::net::TcpSocket::new_v4().unwrap().bind(port).is_err();
+    tokio::time::resume();
     Went {
         sent,
         seconds,
@@ -257,7 +263,7 @@ fn zeros(size: usize) -> (usize, SdkBody) {
 
 /// A part comes again if the service has it and does not answer for 30 seconds, and if nothing
 /// moves for 5 minutes. What the service does not have by then, it never gets.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_part_ends_once_nothing_moves_for_it() {
     for tls in [false, true] {
         for (size, service, limit) in [
@@ -274,7 +280,8 @@ async fn a_part_ends_once_nothing_moves_for_it() {
             // The clock can jump while the system is at work.
             let took = limit..limit + 30;
             assert!(took.contains(&went.seconds), "{}", went.seconds);
-            assert!(went.reset, "{tls} {size} {service:?}");
+            let hears = cfg!(target_os = "linux") || matches!(service, Serves::Answers(_));
+            assert!(went.reset || !hears, "{tls} {size} {service:?}");
             assert!(went.after <= size / 2, "{tls} {size} {}", went.after);
             assert!(!went.holds_port, "{tls} {size} {service:?}");
         }
@@ -282,7 +289,7 @@ async fn a_part_ends_once_nothing_moves_for_it() {
 }
 
 /// A service may need that long for each of them.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn another_try_has_longer() {
     let budget = Arc::new(crate::s3::tuning::Budget::new(None, None));
     let slot = budget.acquire().await;
@@ -296,7 +303,7 @@ async fn another_try_has_longer() {
 
 /// It can take any time as long as something moves, or as syq has nothing to send. Other
 /// requests have no such limit, and no connection with an answer ends with a reset.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn what_moves_goes_on() {
     // As the file gives it, it takes longer than that.
     let waits = futures_util::stream::iter(0..4);
