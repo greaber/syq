@@ -723,7 +723,8 @@ impl Permit {
                 Some(Part { again, helper, .. }) => self.attempt(length, !again).through(helper),
                 None => self.attempt(length, false),
             };
-            let sent = self.send_once(&attempt, &send).await;
+            let sent = TRIES.scope(Default::default(), self.send_once(&attempt, &send));
+            let sent = sent.await;
             if let Some(part) = part.filter(|_| attempt.had_second_try()) {
                 part.second_try.store(true, Relaxed);
             }
@@ -860,6 +861,12 @@ pub(in crate::s3) struct Part<'a> {
 tokio::task_local! {
     /// The current task makes the second try of an upload.
     static SECOND_TRY: ();
+    /// What it has in common with the first one.
+    static TRIES: stall::Tries;
+}
+/// If the current task makes one of the tries at an upload, this is the same for the other one.
+pub(in crate::s3) fn tries() -> Option<stall::Tries> {
+    TRIES.try_with(Clone::clone).ok()
 }
 /// Whether the current task makes the second try of an upload. That takes a new
 /// connection.
@@ -1035,8 +1042,11 @@ impl http_body::Body for Reporting {
         progress.with_service[usize::from(sent.is_some())] = !frame.is_pending();
         if taken > 0 {
             progress.last = Some(Instant::now());
-            if !moving.failed {
-                stall::progress();
+            match sent {
+                _ if moving.failed => {}
+                None => stall::progress(),
+                // The first one may wait as before.
+                Some(_) => stall::other_try_moves(),
             }
         }
         match (sent, &frame) {

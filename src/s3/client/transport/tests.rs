@@ -113,6 +113,56 @@ async fn an_upload_succeeds_only_once_all_of_it_was_sent() {
     }
 }
 
+/// A small upload can come in pieces as well, as with a limited rate. The service has it once it
+/// has the last one.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_upload_is_there_once_its_last_piece_is() {
+    use crate::s3::stall::{in_flight, InFlight};
+    use tokio::io::AsyncReadExt as _;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = http_client();
+    for (pieces, says_length) in [(1, true), (2, true), (2, false)] {
+        let (more, rest) = tokio::sync::mpsc::unbounded_channel();
+        let piece = || http_body::Frame::data(bytes::Bytes::from(vec![0; 1000]));
+        let body = if pieces == 1 {
+            SdkBody::from(vec![0; 1000])
+        } else {
+            more.send(piece()).unwrap();
+            let rest = futures_util::stream::unfold(rest, |mut rest| async {
+                Some((Ok::<_, std::io::Error>(rest.recv().await?), rest))
+            });
+            let rest = futures_util::StreamExt::fuse(rest);
+            SdkBody::from_body_1_x(http_body_util::StreamBody::new(rest))
+        };
+        let url = format!("http://{}/b/k", listener.local_addr().unwrap());
+        let mut upload = http::Request::put(url);
+        if says_length {
+            upload = upload.header("content-length", 1000 * pieces);
+        }
+        let mut upload = HttpRequest::try_from(upload.body(body).unwrap()).unwrap();
+        let counted = in_flight(&mut upload, None).unwrap();
+        let InFlight::Upload(state) = &counted else {
+            panic!("it is no upload");
+        };
+        let sends = tokio::spawn(connector(&client).call(upload));
+        let (mut connection, _) = listener.accept().await.unwrap();
+        // The head is shorter than that.
+        connection.read_exact(&mut vec![0; 1000]).await.unwrap();
+        if pieces > 1 {
+            // Everything that was sent is confirmed.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(state.is_there().is_none(), "{says_length}");
+            more.send(piece()).unwrap();
+            drop(more);
+        }
+        while state.is_there().is_none() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        sends.abort();
+    }
+}
+
 /// Many services offer HTTP/2 and prefer it. A request must get a connection of
 /// its own all the same, and leave it to a later one.
 #[tokio::test(flavor = "multi_thread")]

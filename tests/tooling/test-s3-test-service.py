@@ -51,6 +51,25 @@ class Profiles(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises((ValueError, TypeError)):
                 dataclasses.replace(PROFILE, **bad)
 
+    def test_choose_the_endpoint_for_each_listing_order(self):
+        self.assertEqual(PROFILE.host(), "127.0.0.1")
+        self.assertEqual(dataclasses.replace(PROFILE, ordered=True).host(), "s3.zz-test-1.amazonaws.com")
+        suffixes = {"tigris": ".tigris.dev", "backblaze": ".backblazeb2.com",
+                    "google": ".googleapis.com", "cloudflare": ".r2.cloudflarestorage.com"}
+        self.assertEqual(set(service.ALIASES), set(suffixes))
+        for alias, suffix in suffixes.items():
+            with self.subTest(alias=alias):
+                profile = dataclasses.replace(PROFILE, alias=alias)
+                self.assertEqual(profile.host(), "zz-test-1" + suffix)
+                self.assertEqual(dataclasses.replace(profile, alias=""), PROFILE)
+                with self.assertRaisesRegex(ValueError, "either alias or ordered"):
+                    dataclasses.replace(profile, ordered=True)
+
+    def test_alias_cannot_supply_a_host_name(self):
+        for alias in ("example.org", "google\nother", "127.0.0.1", None, False, ["tigris"]):
+            with self.subTest(alias=alias), self.assertRaisesRegex(ValueError, "alias"):
+                dataclasses.replace(PROFILE, alias=alias)
+
     def test_only_method_waits_accept_a_nonempty_list_of_durations(self):
         for ms in ([], [True], [1, -2], [1, 1_000_001], [1, float("nan")], [[1]], ["odd"]):
             with self.subTest(ms=ms), self.assertRaisesRegex(ValueError, "get_ms needs a number or a nonempty"):

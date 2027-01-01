@@ -348,6 +348,7 @@ async fn the_provisional_limit_does_not_open_a_socket_per_request() {
         busy: AtomicUsize::new(1),
         retired: AtomicBool::new(false),
         idle: AtomicBool::new(false),
+        tcp: None,
     });
     Origin::add(&opening.origin, socket.clone(), Duration::from_millis(100));
     opening.socket = Some(socket.clone());
@@ -375,6 +376,7 @@ async fn the_first_uploads_can_spread_over_already_open_connections() {
             busy: AtomicUsize::new(busy),
             retired: AtomicBool::new(false),
             idle: AtomicBool::new(false),
+            tcp: None,
         })
     };
     let mut origin = Origin::default();
@@ -429,6 +431,7 @@ async fn a_full_connection_waits_for_the_others_to_receive_settings() {
             busy: AtomicUsize::new(streams),
             retired: AtomicBool::new(false),
             idle: AtomicBool::new(false),
+            tcp: None,
         }));
     }
     let turn = choose();
@@ -471,6 +474,7 @@ async fn uploads_wait_for_settings_before_queueing_on_the_listing_connection() {
             busy: AtomicUsize::new(busy),
             retired: AtomicBool::new(false),
             idle: AtomicBool::new(false),
+            tcp: None,
         }));
     }
     let ready = origin.lock().unwrap().ready.clone();
@@ -704,6 +708,7 @@ async fn two_stream_socket() -> (Arc<Socket>, impl std::future::Future<Output = 
         busy: AtomicUsize::new(0),
         retired: AtomicBool::new(false),
         idle: AtomicBool::new(false),
+        tcp: None,
     });
     let close = async move {
         drop(peer);
@@ -964,7 +969,7 @@ async fn a_limit_drop_after_submission_cannot_strand_a_put() {
     assert!(futures_util::poll!(&mut driver).is_pending());
     let result = tokio::time::timeout(
         BODY_IDLE_TIMEOUT * 2,
-        put(&mut stream, SdkBody::from("body"), response, 4),
+        put(&mut stream, SdkBody::from("body"), response, (4, None)),
     )
     .await
     .expect("PUT must time out waiting for admission");
@@ -983,7 +988,7 @@ async fn a_put_cannot_wait_forever_for_the_first_or_next_window_update() {
         assert!(futures_util::poll!(&mut driver).is_pending());
         let request = Request::put("https://example.test/a").body(()).unwrap();
         let (response, mut stream) = client.send_request(request, false).unwrap();
-        let send = put(&mut stream, SdkBody::from("body"), response, 4);
+        let send = put(&mut stream, SdkBody::from("body"), response, (4, None));
         tokio::pin!(send);
         assert!(futures_util::poll!(&mut send).is_pending());
         assert!(futures_util::poll!(&mut driver).is_pending());
@@ -1012,7 +1017,7 @@ async fn a_success_must_follow_the_last_byte_of_a_put() {
         assert!(futures_util::poll!(&mut driver).is_pending());
         let request = Request::put("https://example.test/a").body(()).unwrap();
         let (response, mut stream) = client.send_request(request, false).unwrap();
-        let send = put(&mut stream, SdkBody::from("body"), response, 4);
+        let send = put(&mut stream, SdkBody::from("body"), response, (4, None));
         tokio::pin!(send);
         assert!(futures_util::poll!(&mut send).is_pending());
         assert!(futures_util::poll!(&mut driver).is_pending());
@@ -1052,7 +1057,7 @@ async fn a_put_preserves_an_early_rejection_followed_by_a_reset() {
         let (response, mut stream) = client.send_request(request, false).unwrap();
         // Flush only the headers.
         assert!(futures_util::poll!(&mut driver).is_pending());
-        let send = put(&mut stream, SdkBody::from("body"), response, 4);
+        let send = put(&mut stream, SdkBody::from("body"), response, (4, None));
         tokio::pin!(send);
         // Let the client queue DATA. Hold the driver
         // until the peer has sent its response and reset.
@@ -1834,4 +1839,49 @@ async fn small_objects_share_other_connections_while_there_is_no_port() {
     let held = |response: &HttpResponse| response.extension::<ports::Held>().is_some();
     assert!(batch.iter().flatten().any(held));
     server.abort();
+}
+
+/// Only once the connection has taken all of it, which takes the service's consent.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn an_upload_is_whole_once_the_connection_has_it() {
+    use tokio::io::AsyncWriteExt;
+    let (wire, mut peer) = tokio::io::duplex(8192);
+    let (mut client, mut driver) = h2::client::Builder::new().handshake(wire).await.unwrap();
+    // The service takes two bytes for now.
+    peer.write_all(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 2])
+        .await
+        .unwrap();
+    assert!(futures_util::poll!(&mut driver).is_pending());
+    let mut upload = http::Request::put("https://example.test/a")
+        .body(SdkBody::from("body"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let _in_flight = crate::s3::stall::in_flight(&mut upload, None);
+    let upload = upload.try_into_http1x().unwrap();
+    let upload = upload
+        .extensions()
+        .get::<UploadInFlight>()
+        .cloned()
+        .unwrap();
+    let (one, _other) = std::os::unix::net::UnixStream::pair().unwrap();
+    upload.goes_by(Line::Known(crate::s3::client::Socket::on(&one)), false);
+    let request = Request::put("https://example.test/a").body(()).unwrap();
+    let (response, mut stream) = client.send_request(request, false).unwrap();
+    let body = SdkBody::from("body");
+    let send = put(&mut stream, body, response, (4, Some(upload.clone())));
+    tokio::pin!(send);
+    assert!(futures_util::poll!(&mut send).is_pending());
+    assert!(futures_util::poll!(&mut driver).is_pending());
+    assert!(upload.is_there().is_none());
+    // Two more, for the stream.
+    peer.write_all(&[0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0, 2])
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        assert!(futures_util::poll!(&mut driver).is_pending());
+        assert!(futures_util::poll!(&mut send).is_pending());
+    }
+    assert!(upload.is_there().is_some());
 }

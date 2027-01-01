@@ -140,6 +140,39 @@ fn wide_directories_list_in_walk_order() {
 }
 
 #[test]
+fn a_limit_resumes_siblings_across_groups_and_uninspected_names() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let mut expected = Vec::new();
+    let batch = crate::scan::FIRST_BATCH;
+    for i in 0..batch + 3 * LIMIT_BATCH {
+        let name = format!("f{i:06}");
+        let path = temp.path().join(&name);
+        if [batch - 3, batch + 1, batch + LIMIT_BATCH + 1].contains(&i) {
+            std::fs::create_dir_all(path.join("in")).unwrap();
+            for child in ["a", "in/b", "z"] {
+                std::fs::write(path.join(child), "x").unwrap();
+                expected.push(format!("{name}/{child}"));
+            }
+            std::fs::write(path.join("in/c.tmp"), "x").unwrap();
+        } else if i < 2 * LIMIT_BATCH {
+            // Leave enough misses to inspect more names after the first groups.
+            std::fs::write(path, "").unwrap();
+        } else {
+            std::fs::write(path, "x").unwrap();
+            expected.push(name);
+        }
+    }
+    let mut opts = options(temp.path());
+    opts.ignore = vec!["*.tmp".into()];
+    opts.where_expression = Some("size > 0B".into());
+    assert_eq!(lines(&opts), expected);
+    for limit in [batch + 4, batch + LIMIT_BATCH] {
+        opts.limit = Some(limit);
+        assert_eq!(lines(&opts), &expected[..limit]);
+    }
+}
+
+#[test]
 fn depth_counts_levels_beneath_each_root() {
     let temp = tree();
     let mut options = options(temp.path());

@@ -357,7 +357,9 @@ class Timings:
 
     Total includes helper installation. None means a measurement is unavailable,
     while zero means no work or less than a millisecond. Only the final result
-    of a copy to or from object storage has ``stalled_ms``.
+    of a copy to or from object storage has ``stalled_ms``, the time in which it
+    stood still because requests kept failing, waited for a local port, or had
+    no answer although all data was sent and confirmed.
     """
 
     total_ms: int

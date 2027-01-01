@@ -16,7 +16,7 @@ use super::{
 use crate::s3::{
     client::{connect_directly, is_shortage, CONNECT_TIMEOUT, HEADER_TIMEOUT},
     dns::CoalescingDns,
-    stall::{unanswered, Unanswered},
+    stall::{on_a_lane, unanswered, InFlight, Unanswered},
 };
 use rustls::{pki_types::ServerName, ClientConfig};
 use std::{
@@ -644,13 +644,18 @@ struct Lane<W: Work> {
     idle: RefCell<Vec<Rc<Watch>>>,
     spare: RefCell<Vec<Rc<Watch>>>,
     watched: RefCell<Vec<std::rc::Weak<Watch>>>,
+    /// For whoever watches the copy, what they have on their way.
+    waits_for: RefCell<Option<InFlight>>,
 }
 
 /// What others may see of a connection.
 struct Watch {
     socket: RawFd,
-    /// Since when something is on its way without a sign of the service.
+    /// Since when something is on its way without a sign of the service. That are so many
+    /// requests, and these bytes of them are still here.
     since: Cell<Option<Instant>>,
+    sent: Cell<usize>,
+    unsent: Cell<usize>,
     /// What the other end had confirmed when somebody looked last, and when that had changed.
     /// This is for the silence that began at the time before it.
     confirmed: Cell<Option<(Instant, u64, Instant)>>,
@@ -678,9 +683,8 @@ struct Link<W: Work> {
     connection: Connection,
     watch: Rc<Watch>,
     sent: VecDeque<Sent<W::Job>>,
-    /// Requests that it got in all, and the bytes of them that are in [`Shared::unsent`].
+    /// Requests that it got in all.
     total: usize,
-    unsent: usize,
     /// It gets no more, and the service has said that it takes none.
     closing: bool,
     refuses: bool,
@@ -711,7 +715,7 @@ impl<W: Work> Drop for Link<W> {
 impl<W: Work> Link<W> {
     /// So many bytes of requests wait here by now.
     fn count_unsent(&mut self, now: usize) {
-        let before = std::mem::replace(&mut self.unsent, now);
+        let before = self.watch.unsent.replace(now);
         if now == before {
             return;
         }
@@ -767,7 +771,7 @@ impl<W: Work> Link<W> {
                 return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
             }
             self.become_ready();
-            let has_more = self.unsent > 0 || self.send_more()?;
+            let has_more = self.watch.unsent.get() > 0 || self.send_more()?;
             let mut goes_on = false;
             if self.broken.is_none() && !self.connection.is_sent() {
                 match self.connection.poll_flush(cx) {
@@ -790,6 +794,7 @@ impl<W: Work> Link<W> {
                 break;
             }
         }
+        self.watch.sent.set(self.sent.len());
         if self.sent.is_empty() {
             self.watch.since.set(None);
         } else if self.watch.since.get().is_none() {
@@ -1244,6 +1249,8 @@ impl<W: Work> Lane<W> {
         let watch = Rc::new(Watch {
             socket,
             since: Cell::new(None),
+            sent: Cell::new(0),
+            unsent: Cell::new(0),
             confirmed: Cell::new(None),
             expired: Cell::new(false),
             unanswered: RefCell::default(),
@@ -1258,7 +1265,6 @@ impl<W: Work> Lane<W> {
             watch,
             sent: VecDeque::new(),
             total: 0,
-            unsent: 0,
             closing: false,
             refuses: false,
             broken: None,
@@ -1327,18 +1333,26 @@ impl<W: Work> Lane<W> {
         }
     }
 
-    /// Look for connections on which the service has been silent for too long.
+    /// Look for connections on which the service has been silent for too long, and say what the
+    /// copy waits for.
     fn look_after(&self) {
         let mut watched = self.watched.borrow_mut();
+        // Whether something is not on its way there any more, or comes from there.
+        let mut moves = false;
+        // The uploads that have got there, and since when the last of them has been.
+        let mut there: Option<(usize, Instant)> = None;
         watched.retain(|watch| {
             // The number of its socket can belong to another one once it has ended.
             let Some(watch) = watch.upgrade().filter(|watch| !watch.ended.get()) else {
                 return false;
             };
-            let silent = |since: &Instant| since.elapsed() >= LOOK;
-            let Some(since) = watch.since.get().filter(silent) else {
+            let Some(since) = watch.since.get() else {
                 return true;
             };
+            if since.elapsed() < LOOK {
+                moves = true;
+                return true;
+            }
             // A slow path can take long for what is on its way. As long as that arrives, the
             // service has nothing to answer yet.
             let confirmed = crate::conn::confirmed(&watch.socket).unwrap_or(0);
@@ -1350,6 +1364,12 @@ impl<W: Work> Lane<W> {
                 _ => since,
             };
             watch.confirmed.set(Some((since, confirmed, last)));
+            if !W::READS && watch.unsent.get() == 0 && crate::conn::all_confirmed(&watch.socket) {
+                let (count, latest) = there.unwrap_or((0, last));
+                there = Some((count + watch.sent.get(), latest.max(last)));
+            } else {
+                moves = true;
+            }
             if last.elapsed() >= HEADER_TIMEOUT {
                 if !W::READS {
                     watch.unanswered.borrow_mut().get_or_insert_with(unanswered);
@@ -1362,6 +1382,9 @@ impl<W: Work> Lane<W> {
             }
             true
         });
+        // The new one counts before the old one ends, so there is always one of them.
+        let now = (moves || there.is_some()).then(|| on_a_lane(there.filter(|_| !moves)));
+        self.waits_for.replace(now);
     }
 }
 
@@ -1379,6 +1402,7 @@ pub(super) async fn run<W: Work>(shared: Arc<Shared<W>>, number: usize, stop: &A
         idle: RefCell::default(),
         spare: RefCell::default(),
         watched: RefCell::default(),
+        waits_for: RefCell::default(),
     });
     let handing_on = lane.clone();
     let mut tasks = tokio::task::JoinSet::new();

@@ -71,7 +71,7 @@ use apart::Apart;
 use early::Early;
 use opening::Opening;
 use overdue::Overdue;
-pub(super) use overdue::{is_second_try, Part};
+pub(super) use overdue::{is_second_try, tries, Part};
 pub(super) use peers::Peers;
 use pressure::{Change, Next, Pressure};
 use relief::Relief;

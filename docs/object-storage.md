@@ -139,14 +139,23 @@ the same if they wait for a [local port](tuning.md#s3-copies).
 syq: no S3 request has succeeded for 10 s: 32 failed and are being tried again. Last error: a connection was refused
 ```
 
-It also tells you if large uploads have waited a minute for an answer. On a slow
-connection, they may still be on their way. After one of these messages, you see
-another only if the copy gets further and then stops once more, and no more than
-five in all. `--quiet` turns them off.
+It also says so if the other end of the connection has confirmed all data of the
+uploads, and only the answers are missing. Then the service may be slow, or a
+proxy on the way to it, or the answers are late on their way back:
 
-With `--stats`, the copy ends with a line such as `stalled: 41 s` if requests kept
-failing or waiting for a local port like that. It adds up the time of all such
-stalls, but not the time in which uploads only waited for an answer. The
+```text
+syq: no S3 request has succeeded for 10 s: all data of 1 upload was sent and confirmed, but there is no answer yet
+```
+
+syq can't be sure of that on macOS, through an SSH helper, or while a slow
+connection is still sending. It then tells you once large uploads have waited a
+minute for an answer. After one of these messages, you see another only if the
+copy gets further and then stops once more, and no more than five in all.
+`--quiet` turns them off.
+
+With `--stats`, the copy ends with a line such as `stalled: 41 s` if it stood
+still like that. It adds up the time of all such stalls, but not of waits for
+uploads that may still have been on their way. The
 [results](automation.md#result) have it as `stalled_ms`.
 
 A few requests can be much slower than the others, for example on a crowded

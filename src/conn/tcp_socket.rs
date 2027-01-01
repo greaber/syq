@@ -371,6 +371,14 @@ pub(crate) fn confirmed(socket: &impl AsRawFd) -> Option<u64> {
         None
     }
 }
+/// Whether the other end has confirmed all that was written to this socket, as far as the system
+/// tells.
+pub(crate) fn all_confirmed(socket: &impl AsRawFd) -> bool {
+    // What the system has not sent yet is in there as well.
+    let mut left: libc::c_int = 0;
+    let told = unsafe { libc::ioctl(socket.as_raw_fd(), libc::TIOCOUTQ, &raw mut left) == 0 };
+    cfg!(target_os = "linux") && told && left == 0
+}
 /// The same for what has come from there.
 #[cfg(target_os = "linux")]
 pub(crate) fn received_without_gaps(socket: &impl AsRawFd) -> Option<u64> {
