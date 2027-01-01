@@ -78,9 +78,12 @@ const A_FEW: usize = 16;
 const EXPLANATION: usize = 256 << 10;
 /// What connections read into, one after another.
 const BUFFER: usize = 256 << 10;
-/// A request that was sent while others were on their way should have its answer this long after
-/// theirs. Otherwise the service, or something in front of it, may have lost it. One that was alone
-/// has longer, or all the time if it is an upload.
+/// A download that was asked for while others were on their way should have its answer this long
+/// after theirs. Otherwise the service, or something in front of it, may have lost the request. One
+/// that was alone has longer.
+///
+/// An upload has all the time. If it were sent again, and the service got to the first one after
+/// that, it could replace something that is newer than both.
 const LOST: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
 /// How often lanes look at things that nobody tells them.
 const TICK: Duration = Duration::from_millis(10);
@@ -295,9 +298,10 @@ impl Openings {
     }
 }
 
-/// What came of the requests of a round.
+/// The requests of a round, without those that were lost, and what came of them.
 #[derive(Default)]
 struct Came {
+    sent: AtomicU64,
     answered: AtomicU64,
     refused: AtomicU64,
 }
@@ -393,6 +397,7 @@ impl<W: Work> Shared<W> {
 
     fn came(&self) -> [Tally; ROUNDS] {
         self.rounds.each_ref().map(|came| Tally {
+            sent: came.sent.load(Relaxed),
             answered: came.answered.load(Relaxed),
             refused: came.refused.load(Relaxed),
         })
@@ -495,6 +500,12 @@ impl<W: Work> Shared<W> {
         self.to_open.store(pace.open(), Relaxed);
         self.most_sent.store(pace.requests(), Relaxed);
         self.this_round.store(pace.round(), Relaxed);
+    }
+
+    /// What counts for this round, unless it is over.
+    fn of_round(&self, round: usize) -> Option<&Came> {
+        let is_open = round + 1 >= self.this_round.load(Relaxed);
+        is_open.then(|| &self.rounds[round % ROUNDS])
     }
 
     /// How many more requests may be on their way.
@@ -984,13 +995,11 @@ impl<W: Work> Link<W> {
             drop(answers);
             self.lane.answered(many, bytes);
             self.connection.uses(used);
-            let round = shared.this_round.load(Relaxed);
             // Those of old rounds only count for the total.
-            let round = match sent.round + 1 >= round {
-                true => sent.round,
-                false => round + 1,
+            let came = match shared.of_round(sent.round) {
+                Some(came) => came,
+                None => &shared.rounds[(shared.this_round.load(Relaxed) + 1) % ROUNDS],
             };
-            let came = &shared.rounds[round % ROUNDS];
             let count = match head.status {
                 429 | 503 => &came.refused,
                 _ => &came.answered,
@@ -1139,6 +1148,9 @@ impl<W: Work> Link<W> {
             self.began.get_or_insert(at);
             self.total += count;
             shared.sent.fetch_add(count, Relaxed);
+            shared.rounds[round % ROUNDS]
+                .sent
+                .fetch_add(count as u64, Relaxed);
             shared.exchange.sent(count);
             result?;
             wanted -= count;
@@ -1175,6 +1187,9 @@ impl<W: Work> Link<W> {
                 })
             });
         for (place, sent) in self.sent.drain(..).enumerate() {
+            if let Some(came) = shared.of_round(sent.round) {
+                came.sent.fetch_sub(1, Relaxed);
+            }
             let unread = self.refuses || !self.connection.has_left(sent.place);
             let lost = cut.take().unwrap_or_else(|| match place {
                 _ if unread => Lost::Unread,
@@ -1442,9 +1457,9 @@ impl<W: Work> Lane<W> {
             } else {
                 moves = true;
             }
-            let behind = watch.behind.get();
+            let behind = W::READS && watch.behind.get();
             if last.elapsed() >= if behind { LOST } else { HEADER_TIMEOUT } {
-                if !behind && !W::READS {
+                if !W::READS {
                     watch.unanswered.borrow_mut().get_or_insert_with(unanswered);
                     return true;
                 }

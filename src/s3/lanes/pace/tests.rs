@@ -16,6 +16,8 @@ struct Service<L: Fn(f64) -> f64> {
     /// How long a request takes it, and the round trip to it.
     serves: f64,
     round: f64,
+    /// Such shares of the answers take longer by these times. Refusals never do.
+    late: Vec<(f64, f64)>,
     /// What the path to it can carry, in requests a second.
     path: f64,
     time: f64,
@@ -28,9 +30,9 @@ struct Service<L: Fn(f64) -> f64> {
     /// answers on their way back.
     there: VecDeque<(f64, usize, f64)>,
     waiting: VecDeque<(usize, f64)>,
-    back: VecDeque<Back>,
+    back: Vec<Back>,
     on_the_way: f64,
-    answers: [Back; ROUNDS],
+    rounds: [Back; ROUNDS],
 }
 /// A time, and how many since then.
 type Since = (f64, f64);
@@ -38,6 +40,7 @@ type Since = (f64, f64);
 struct Back {
     at: f64,
     round: usize,
+    sent: f64,
     answered: f64,
     refused: f64,
     /// Those that were answered on connections that had carried requests for a while.
@@ -53,6 +56,7 @@ fn service<L: Fn(f64) -> f64>(limit: L) -> Service<L> {
         closes: false,
         serves: 0.022,
         round: 0.15,
+        late: Vec::new(),
         path: f64::INFINITY,
         time: 0.0,
         ready: 0.0,
@@ -60,9 +64,17 @@ fn service<L: Fn(f64) -> f64>(limit: L) -> Service<L> {
         at_work: Vec::new(),
         there: VecDeque::new(),
         waiting: VecDeque::new(),
-        back: VecDeque::new(),
+        back: Vec::new(),
         on_the_way: 0.0,
-        answers: Default::default(),
+        rounds: Default::default(),
+    }
+}
+
+/// The place of a round. What belongs to an old one only counts for the sum of all.
+fn counts_for(round: usize, pace: &Pace) -> usize {
+    match round + 1 >= pace.round() {
+        true => round % ROUNDS,
+        false => (pace.round() + 1) % ROUNDS,
     }
 }
 
@@ -106,14 +118,17 @@ impl<L: Fn(f64) -> f64> Service<L> {
         let room = room.sum::<f64>().min(pace.requests() as f64) - self.on_the_way;
         let sent = room.min(left).max(0.0);
         self.there
-            .push_back((now + self.round / 2.0, pace.round() % ROUNDS, sent));
+            .push_back((now + self.round / 2.0, pace.round(), sent));
+        self.rounds[pace.round() % ROUNDS].sent += sent;
         self.on_the_way += sent;
         while let Some((_, round, n)) = self.there.pop_front_if(|(at, ..)| *at <= now) {
             self.waiting.push_back((round, n));
         }
 
         let waiting: f64 = self.waiting.iter().map(|(_, n)| n).sum();
-        let done = (waiting.min(busy) * step / self.serves)
+        // Connections that are to close get their answers first.
+        let working = busy.max(waiting / self.depth());
+        let done = (waiting.min(working) * step / self.serves)
             .min(waiting)
             .min(self.path * step);
         self.credit = (self.credit + (self.limit)(now) * step).min(self.burst);
@@ -124,13 +139,21 @@ impl<L: Fn(f64) -> f64> Service<L> {
         while let Some((round, n)) = self.waiting.front_mut().filter(|_| rest > 1e-9) {
             let some = n.min(rest);
             let answered = some * answered / done;
-            self.back.push_back(Back {
-                at: now + self.round / 2.0,
-                round: *round,
-                answered,
-                refused: some - answered,
-                warm: answered * warm,
-            });
+            let mut back = |share: f64, after: f64, refused: f64| {
+                self.back.push(Back {
+                    at: now + self.round / 2.0 + after,
+                    round: *round,
+                    sent: 0.0,
+                    answered: answered * share,
+                    refused,
+                    warm: answered * share * warm,
+                });
+            };
+            let late: f64 = self.late.iter().map(|(share, _)| share).sum();
+            back(1.0 - late, 0.0, some - answered);
+            self.late
+                .iter()
+                .for_each(|(share, after)| back(*share, *after, 0.0));
             (*n, rest) = (*n - some, rest - some);
             self.waiting.pop_front_if(|(_, n)| *n <= 1e-9);
         }
@@ -138,16 +161,18 @@ impl<L: Fn(f64) -> f64> Service<L> {
         if self.closes && busy > 0.0 {
             let closed = (done - answered).min(busy * 0.9);
             self.ready -= closed;
-            for (_, n) in &mut self.waiting {
-                again += *n * closed / busy;
-                *n *= 1.0 - closed / busy;
+            for (round, n) in &mut self.waiting {
+                let unread = *n * closed / busy;
+                self.rounds[counts_for(*round, pace)].sent -= unread;
+                again += unread;
+                *n -= unread;
             }
             self.on_the_way -= again;
         }
 
-        while let Some(back) = self.back.pop_front_if(|back| back.at <= now) {
+        for back in self.back.extract_if(.., |back| back.at <= now) {
             self.on_the_way -= back.answered + back.refused;
-            let all = &mut self.answers[back.round];
+            let all = &mut self.rounds[counts_for(back.round, pace)];
             all.answered += back.answered;
             all.refused += back.refused;
             all.warm += back.warm;
@@ -164,7 +189,7 @@ impl<L: Fn(f64) -> f64> Service<L> {
 
     /// Answers so far, those of them on warm connections, and refusals.
     fn came(&self) -> (f64, f64, f64) {
-        self.answers.iter().fold((0.0, 0.0, 0.0), |sum, round| {
+        self.rounds.iter().fold((0.0, 0.0, 0.0), |sum, round| {
             (
                 sum.0 + round.answered,
                 sum.1 + round.warm,
@@ -185,7 +210,8 @@ impl<L: Fn(f64) -> f64> Service<L> {
         let busy = self.ready.min(pace.allowed() as f64);
         let answer = self.round + (busy / self.path).max(self.serves);
         let observed = Observed {
-            rounds: self.answers.map(|round| Tally {
+            rounds: self.rounds.map(|round| Tally {
+                sent: round.sent as u64,
                 answered: round.answered as u64,
                 refused: round.refused as u64,
             }),
@@ -243,6 +269,45 @@ fn uses_what_a_service_allows() {
                 );
             }
         }
+    }
+}
+
+/// Backblaze refuses one in fifty at times, and that at once, while it may take seconds to store
+/// something. So the first answers to what was sent together are mostly refusals.
+#[test]
+fn refusals_that_come_first_do_not_count_more_than_others() {
+    let mut service = service(|_| 1e6);
+    (service.stray, service.serves) = (0.02, 0.05);
+    service.late = vec![(0.5, 0.2), (0.2, 1.0), (0.01, 5.0)];
+    let mut pace = Pace::new(2_048, 2_048);
+    service.copies(&mut pace, 60.0);
+    let (answered, ..) = service.came();
+    // With nothing but connections that take one after another, it would be this.
+    let could = 2_048.0 * 5.0 / (0.15 + 0.05 + 0.5 * 0.2 + 0.2 + 0.05) * 60.0;
+    assert!(answered > 0.7 * could, "{answered:.0} of {could:.0}");
+}
+
+/// Backblaze does that now and then, for up to a minute.
+#[test]
+fn is_soon_back_after_a_service_has_refused_everything() {
+    for closes in [false, true] {
+        let mut service = service(|time| match time {
+            5.0..45.0 => 0.0,
+            _ => 20_000.0,
+        });
+        service.closes = closes;
+        let mut pace = Pace::new(2_048, 16_384);
+        service.copies(&mut pace, 8.0);
+        let (.., before) = service.came();
+        service.copies(&mut pace, 45.0);
+        let (.., refused) = service.came();
+        let refused = refused - before;
+        let (used, ..) = service.copies(&mut pace, 50.0);
+        let (later, ..) = service.copies(&mut pace, 60.0);
+        assert!(
+            refused < 1_000.0 && used > 0.5 && later > 0.9,
+            "closes {closes}: {refused:.0} refused, {used:.3} used, {later:.3} later"
+        );
     }
 }
 

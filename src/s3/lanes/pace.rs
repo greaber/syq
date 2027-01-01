@@ -18,21 +18,25 @@
 //! once requests are refused, there is a limit to how many can be on their way, as there is for
 //! the packets of a connection in TCP. It follows CUBIC (RFC 9438): a little below what the
 //! service took, soon close to that, there for a while, and then more and more. The time that
-//! this takes grows each time it ends in the same place.
+//! this takes grows each time it ends in the same place. If the service took far more until a
+//! moment ago, that is where the limit goes back to first, or half way after each time in vain.
 //!
 //! Nothing here reads a clock or talks to anybody. So the tests go through hours in an
 //! instant.
 use std::time::Duration;
 
-/// What was answered by now, and what was refused because there were too many.
+/// What was sent by now, leaving out what was lost, and what was answered, or refused because
+/// there were too many.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Tally {
+    pub sent: u64,
     pub answered: u64,
     pub refused: u64,
 }
 impl Tally {
     fn since(self, before: Self) -> Self {
         Self {
+            sent: self.sent.saturating_sub(before.sent),
             answered: self.answered.saturating_sub(before.answered),
             refused: self.refused.saturating_sub(before.refused),
         }
@@ -48,14 +52,14 @@ pub(super) fn totals(rounds: &[Tally]) -> (u64, u64) {
     (sum(|tally| tally.answered), sum(|tally| tally.refused))
 }
 
-/// Answers are counted by the round in which their requests were sent: that which is being sent
-/// now, the one before, and all others.
+/// Requests and their answers are counted by the round in which the former were sent: this one, the
+/// one before, and all others.
 pub(super) const ROUNDS: usize = 3;
 
 /// What has happened since the last turn, and how things stand.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Observed {
-    /// What has come of all requests, by their [`Pace::round`] modulo [`ROUNDS`].
+    /// All requests and what has come of them, by their [`Pace::round`] modulo [`ROUNDS`].
     pub rounds: [Tally; ROUNDS],
     /// Requests that have no answer yet.
     pub on_the_way: u64,
@@ -100,18 +104,26 @@ enum Phase {
 /// What is known of a service that has refused requests.
 #[derive(Clone, Copy, Debug)]
 struct Limit {
-    /// With so many on their way, it took all it could.
-    takes: f64,
+    /// So many on their way seem to be right. Until then, the number grows more and more slowly, and
+    /// after that faster and faster.
+    right: f64,
+    /// This share of them was missing at first.
+    lacked: f64,
     /// Since when, without the time in which there were not enough requests to tell.
     since: f64,
-    /// Twice as many are tried when this is over, and a bit.
+    /// Seconds in which twice as many would be reached from there.
     patience: f64,
+    /// Nothing at all was accepted. There is no use in more until something is.
+    waits: bool,
 }
 impl Limit {
     /// How many requests may be on their way at this time.
     fn at(&self, now: f64) -> f64 {
-        let time = (now - self.since) / self.patience - LESS.cbrt();
-        (self.takes * (1.0 + time.powi(3))).max(1.0)
+        if self.waits {
+            return LOWEST;
+        }
+        let time = (now - self.since) / self.patience - self.lacked.cbrt();
+        (self.right * (1.0 + time.powi(3))).max(LOWEST)
     }
 }
 
@@ -148,19 +160,24 @@ pub(super) struct Pace {
     /// way.
     limit: Option<Limit>,
     carriers: f64,
-    /// Requests are sent in this round now. The last one is over once any of them has an answer.
+    /// The limit since the last turn.
+    in_force: f64,
+    /// Requests are sent in this round now. It ends when any of them has an answer, and most of
+    /// those of the round before have theirs.
     round: usize,
     /// For each: what was counted when it began, and how many requests were on their way at each
     /// turn since then, added up, and the turns.
     began: [(Tally, f64, f64); ROUNDS],
-    /// When the answers to the last one began to come.
-    answers: f64,
+    /// When it began.
+    round_began: f64,
     /// The first round of which all requests were sent since the limit was lowered.
     first: usize,
     /// What came of them, the later ones counting more, and the shares that the last ones were
     /// refused.
     lately: (f64, f64),
     shares: [f64; 4],
+    /// So many on their way went well, or half as many after each time that they did not.
+    good: f64,
 }
 
 /// How many more connections are tried at a time. That doubles each time it goes well.
@@ -181,6 +198,10 @@ const STRAINED: f64 = 3.0;
 
 /// So much less than the service took is sent after refusals.
 const LESS: f64 = 0.05;
+/// No service is so busy that this many requests at a time make a difference. And so many are too
+/// few to see how many it takes.
+const LOWEST: f64 = 4.0;
+const HARMLESS: f64 = 16.0;
 /// The patience of a [`Limit`] at first, in seconds and in round trips, whichever is longer. And how
 /// it grows, up to this.
 const FIRST: f64 = 1.0;
@@ -196,8 +217,19 @@ const MORE: f64 = 1.5;
 const SOME: f64 = 4.0;
 /// The first time, so many and that share are reason enough to send less at once, by so much.
 const MANY: u64 = 50;
-const MANY_SHARE: f64 = 0.2;
+const MANY_SHARE: f64 = 0.1;
 const HURRY: f64 = 0.25;
+/// This share of the requests of a round has to have an answer before it says anything. Refusals
+/// can come long before the others. But some requests may never get one, so after so many seconds
+/// and round trips, it is over anyway.
+const ENOUGH_OF_THEM: f64 = 0.75;
+const TOO_LONG: f64 = 1.0;
+const TOO_MANY_TRIPS: f64 = 5.0;
+/// With more than this share too many, requests also have to wait for each other.
+const CROWDED: f64 = 0.2;
+/// If fewer than that were accepted, the service does not have too many requests, but something
+/// else is the matter. Or a quota is used up.
+const NOTHING: f64 = 0.02;
 /// Connections for a limited number of requests. With twice as many as would be at work all the
 /// time, few requests wait for others.
 const SPARE: f64 = 2.0;
@@ -225,12 +257,14 @@ impl Pace {
             computes: 0.0,
             limit: None,
             carriers: 1.0,
+            in_force: f64::INFINITY,
             round: 1,
             began: [(Tally::default(), 0.0, 0.0); ROUNDS],
-            answers: 0.0,
+            round_began: 0.0,
             first: 0,
             lately: (0.0, 0.0),
             shares: [0.0; 4],
+            good: 0.0,
         }
     }
 
@@ -413,16 +447,17 @@ impl Pace {
     /// See whether the service refuses requests. Returns whether that is what decides how many are
     /// on their way.
     fn keep_to_limit(&mut self, took: Duration, observed: &Observed) -> bool {
-        let sent = observed.on_the_way as f64;
+        let (on_the_way, most) = (observed.on_the_way as f64, self.in_force);
         if let Some(limit) = &mut self.limit {
+            limit.waits &= totals(&observed.rounds).0 == self.last;
             // It goes on until it is well out of the way. There is nothing to learn from one that
-            // nobody comes close to.
-            if sent < 0.5 * limit.at(self.now) {
+            // nobody comes close to, but a few more do no harm in any case.
+            if limit.waits || on_the_way < 0.5 * most && most > HARMLESS {
                 limit.since += took.as_secs_f64();
             }
         }
         let (this, last) = (self.round % ROUNDS, (self.round - 1) % ROUNDS);
-        let sent = sent.min(self.limit.map_or(f64::INFINITY, |limit| limit.at(self.now)));
+        let sent = on_the_way.min(most);
         self.began[this].1 += sent;
         self.began[this].2 += 1.0;
         let came =
@@ -430,14 +465,17 @@ impl Pace {
         let (answers, counts) = (came(&self.began, last), self.round > self.first);
         if self.limit.is_none()
             && answers.refused >= MANY
-            && answers.refused as f64 > MANY_SHARE * answers.all() as f64
+            && answers.refused as f64 > MANY_SHARE * answers.sent as f64
         {
             // Others would only be refused, too. How many are right shows when all of these have
             // their answers.
-            self.limit_to(sent * HURRY, self.first_patience(observed.answer));
+            self.limit_to(sent * HURRY, self.first_patience(observed.answer), false);
         }
-        if came(&self.began, this).all() > 0 {
-            let lasted = self.now - std::mem::replace(&mut self.answers, self.now);
+        let lasted = self.now - self.round_began;
+        let tells = answers.all() as f64 >= ENOUGH_OF_THEM * answers.sent as f64
+            || lasted > TOO_LONG + TOO_MANY_TRIPS * observed.answer.as_secs_f64();
+        if came(&self.began, this).all() > 0 && tells {
+            self.round_began = self.now;
             self.round += 1;
             let next = self.round % ROUNDS;
             self.began[next] = (observed.rounds[next], sent, 1.0);
@@ -446,15 +484,21 @@ impl Pace {
                 self.judge(answers, sent / turns.max(1.0), lasted, observed.answer);
             }
         }
-        self.limit
-            .is_some_and(|limit| observed.on_the_way as f64 >= 0.8 * limit.at(self.now))
+        let limited = self.limit.map(|limit| limit.at(self.now));
+        self.in_force = limited.unwrap_or(f64::INFINITY);
+        on_the_way >= 0.8 * most.min(self.in_force)
     }
 
-    fn limit_to(&mut self, takes: f64, patience: f64) {
+    /// The service takes so many requests at a time by now.
+    fn limit_to(&mut self, takes: f64, patience: f64, waits: bool) {
+        self.good /= 2.0;
+        let right = self.good.max(takes).max(LOWEST);
         self.limit = Some(Limit {
-            takes: takes.max(1.0),
+            right,
+            lacked: 1.0 - takes * (1.0 - LESS) / right,
             since: self.now,
             patience,
+            waits,
         });
     }
 
@@ -465,33 +509,37 @@ impl Pace {
     /// These are the `answers` to a round, which came in the time that they `lasted`. So many
     /// requests were on their way while it was `sent`.
     fn judge(&mut self, answers: Tally, sent: f64, lasted: f64, answer: Duration) {
-        let (answered, refused) = (answers.answered as f64, answers.refused as f64);
-        self.lately = (
-            self.lately.0 / 2.0 + answered,
-            self.lately.1 / 2.0 + refused,
-        );
-        self.shares.rotate_left(1);
-        self.shares[3] = refused / (answered + refused).max(1.0);
-        let all = self.lately.0 + self.lately.1;
-        let usual = self.shares.iter().copied().fold(USUAL, f64::min);
-        if self.lately.1 < SOME || self.lately.1 <= (FEW + MORE * usual) * all {
+        if self.limit.is_some_and(|limit| limit.waits) {
+            // There is still nothing to learn.
+            self.first = self.round;
             return;
         }
-        let share = self.lately.0 / all;
+        // Those without an answer by now are none that were refused.
+        let all = answers.sent.max(answers.all()) as f64;
+        let refused = answers.refused as f64;
+        self.lately = (self.lately.0 / 2.0 + all, self.lately.1 / 2.0 + refused);
+        self.shares.rotate_left(1);
+        self.shares[3] = refused / all.max(1.0);
+        let all = self.lately.0;
+        let usual = self.shares.iter().copied().fold(USUAL, f64::min);
+        if self.lately.1 < SOME || self.lately.1 <= (FEW + MORE * usual) * all {
+            self.good = self.good.max(sent);
+            return;
+        }
+        let share = 1.0 - self.lately.1 / all;
         let mut takes = sent * share;
-        if share < 1.0 - MANY_SHARE {
-            // With that many too many, they also waited for each other. But if little was sent for
-            // another reason, it could have been more.
-            let rate = answered / lasted.max(1e-3);
+        if share < 1.0 - CROWDED {
+            // But if little was sent for another reason, it could have been more than that.
+            let rate = answers.answered as f64 / lasted.max(1e-3);
             takes = takes.min((rate * answer.as_secs_f64()).max(takes * 0.1));
         }
         let patience = match self.limit {
-            Some(limit) if (0.8..1.2).contains(&(takes / limit.takes)) => {
+            Some(limit) if (0.8..1.2).contains(&(takes / limit.right)) => {
                 (limit.patience * GROWS).min(MOST)
             }
             _ => self.first_patience(answer),
         };
-        self.limit_to(takes, patience);
+        self.limit_to(takes, patience, share < NOTHING);
         self.lately = (0.0, 0.0);
         self.first = self.round;
     }
