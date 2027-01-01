@@ -850,26 +850,36 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
         .build()?)
 }
 
-/// What ran on `runtime` has gone through and has let go of its connections. If services get
-/// to close them first, wait until they have closed most, which frees their ports. A signal
-/// ends this wait, and nobody waits after one.
-pub(crate) fn let_close(runtime: &tokio::runtime::Runtime) {
+/// What ran on `runtime` has gone through, and only its `clients` are left. Let go of them. If
+/// ports pile up, services get to close their connections first, which frees the ports. A
+/// signal ends the wait for that, and nobody waits after one.
+pub(crate) fn let_close(runtime: &tokio::runtime::Runtime, clients: impl Sized) {
+    let_close_if(client::pile_up, runtime, clients);
+}
+fn let_close_if(
+    pile_up: impl FnOnce(&[std::net::SocketAddr]) -> bool,
+    runtime: &tokio::runtime::Runtime,
+    clients: impl Sized,
+) {
     use crate::process::signals;
-    let Some(closed) = client::let_close() else {
-        return;
-    };
-    runtime.block_on(async {
+    runtime.block_on(async move {
+        let towards = client::used(&client::open_to());
+        if towards.is_empty() {
+            return;
+        }
+        // Everything is copied, so from here on no signal ends syq without its result.
         let listeners = (signals::interrupt_and_terminate(), signals::hang_up());
         let (Ok(mut signals), Ok(mut hang_up)) = listeners else {
             return;
         };
-        // It may have come just before this.
-        if signals::operation_is_cancelled() {
+        // One may have come just before this, and looking can take a while.
+        let cancelled = signals::operation_is_cancelled;
+        if cancelled() || !pile_up(&towards) || cancelled() {
             return;
         }
         let (interrupt, terminate) = &mut *signals;
         tokio::select! {
-            () = closed => {}
+            () = client::let_close(clients) => {}
             _ = interrupt.recv() => {}
             _ = terminate.recv() => {}
             _ = hang_up.recv() => {}
@@ -911,11 +921,12 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
         args.read_copy_inputs()?;
         crate::data_path::prepare(&mut args)?;
         let runtime = runtime()?;
-        runtime.block_on(async {
+        let clients = runtime.block_on(async {
             // A copy another machine started here takes its storage signatures
             // from that machine.
             authorization::started::attach(&mut args)?;
             let engine = transfer::Engine::new(Arc::new(args.clone()), progress.clone()).await?;
+            let clients = engine.clients();
             engine.run().await?;
             // A relay signs as it streams, including metadata discovered
             // while reading and any multipart cleanup on the destination.
@@ -927,9 +938,9 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
                     .finish()
                     .await?;
             }
-            anyhow::Ok(())
+            anyhow::Ok(clients)
         })?;
-        let_close(&runtime);
+        let_close(&runtime, clients);
         anyhow::Ok(())
     })();
     // The files of a mapping with streams are in the report of those.
@@ -1057,39 +1068,59 @@ mod let_close_tests {
     use std::time::{Duration, Instant};
 
     /// Shells can have SIGINT ignored in the background.
-    const SIGNAL: i32 = libc::SIGTERM;
-
-    #[test]
-    fn a_signal_ends_the_wait() {
-        // It can come as soon as somebody listens for it.
-        let signal = std::thread::spawn(|| loop {
-            let mut now: libc::sigaction = unsafe { std::mem::zeroed() };
-            unsafe { libc::sigaction(SIGNAL, std::ptr::null(), &mut now) };
-            std::thread::sleep(Duration::from_millis(20));
-            if now.sa_sigaction != libc::SIG_DFL {
-                return unsafe { libc::raise(SIGNAL) };
-            }
-        });
-        let _left = client::left(400);
+    fn signal() {
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+    }
+    /// Of a client with more than 300 connections, which services don't close.
+    fn time(pile_up: impl FnOnce() -> bool) -> Duration {
+        let (client, open) = client::client_with(200);
         let runtime = runtime().unwrap();
         let began = Instant::now();
-        let_close(&runtime);
-        assert!(began.elapsed() < Duration::from_millis(450));
-        assert_eq!(signal.join().unwrap(), 0);
+        let look = |towards: &[std::net::SocketAddr]| {
+            assert_eq!(towards.len(), 2);
+            pile_up()
+        };
+        let_close_if(look, &runtime, client);
+        let took = began.elapsed();
+        drop(open);
+        took
+    }
+    const WAIT: Duration = Duration::from_millis(450);
+
+    #[test]
+    fn syq_waits_only_if_ports_pile_up() {
+        assert!(time(|| false) < WAIT);
+        assert!(time(|| true) > WAIT);
+        // A few connections are not worth looking.
+        let (client, _open) = client::client_with(150);
+        let_close_if(|_| panic!(), &runtime().unwrap(), client);
     }
 
     #[test]
-    fn nobody_waits_after_a_signal() {
-        let runtime = runtime().unwrap();
-        runtime.block_on(async {
-            let mut signals = crate::process::signals::interrupt_and_terminate().unwrap();
-            assert_eq!(unsafe { libc::raise(SIGNAL) }, 0);
-            signals.1.recv().await;
+    fn a_signal_ends_the_wait() {
+        let took = time(|| {
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                signal();
+            });
+            true
         });
-        let _left = client::left(400);
-        let began = Instant::now();
-        let_close(&runtime);
-        assert!(began.elapsed() < Duration::from_millis(450));
+        assert!(
+            (Duration::from_millis(50)..WAIT).contains(&took),
+            "{took:?}"
+        );
+    }
+
+    /// It does not end syq either.
+    #[test]
+    fn nobody_waits_after_a_signal_while_syq_looks() {
+        let looks = || {
+            signal();
+            true
+        };
+        assert!(time(looks) < WAIT);
+        // And nobody looks after one.
+        assert!(time(|| panic!()) < WAIT);
     }
 }
 

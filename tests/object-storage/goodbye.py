@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""How syq leaves the connections of a big copy to a service that waits for it to close them.
+"""How syq leaves the connections of a big copy to a service if ports have piled up towards it.
 
 goodbye.py SYQ CASE. The mapping cases need the Python SDK. Makes a certificate with openssl.
 """
 from concurrent.futures import ThreadPoolExecutor
-import collections
+import contextlib
 import faulthandler
 import http.server
 import json
 import os
 from pathlib import Path
 import resource
+import select
 import signal
 import socket
 import ssl
@@ -21,12 +22,32 @@ import threading
 import time
 
 SYQ, CASE = sys.argv[1:]
-# Syq only lets a service close first if it has more than 300 connections to it at the end, and if
-# ports have piled up. To see to that, the first answer waits for so many requests, and `pile_up`
-# leaves ports held as earlier copies would have done.
+# Syq only lets a service close first if it has more than 300 connections at the end. To see to
+# that, the first answer of a big copy waits for so many requests.
 FILES, REQUESTS, TOGETHER = 400, 340, 310
+# On a busy machine, a server can answer too late, or a signal come too late.
+ATTEMPTS = 5
 # Shells can have SIGINT ignored in the background.
 SIGNAL = signal.SIGTERM
+
+
+class Copy:
+    """What the server sees of one."""
+
+    def __init__(self, together=TOGETHER, keeps_open=False):
+        self.together, self.keeps_open = together, keeps_open
+        self.stored, self.all_there = set(), threading.Event()
+        self.lock, self.open, self.ended, self.waiting = threading.Lock(), 0, 0, 0
+        # Syq waits for the server to close its connections.
+        self.goodbye = threading.Event()
+
+    def count(self, opened=0, ended=0, waiting=0):
+        with self.lock:
+            self.open += opened
+            self.ended += ended
+            self.waiting += waiting
+            if self.waiting > 30:
+                self.goodbye.set()
 
 
 class Storage(http.server.BaseHTTPRequestHandler):
@@ -36,8 +57,14 @@ class Storage(http.server.BaseHTTPRequestHandler):
         pass
 
     def setup(self):
-        self.request = self.server.context.wrap_socket(self.request, server_side=True, suppress_ragged_eofs=False)
-        super().setup()
+        self.copy = self.server.copy
+        self.copy.count(opened=1)
+        try:
+            self.request = self.server.context.wrap_socket(self.request, server_side=True)
+            super().setup()
+        except OSError:
+            self.copy.count(opened=-1)
+            raise
 
     def reply(self, body=b'', **headers):
         self.send_response(200)
@@ -49,30 +76,30 @@ class Storage(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.reply(b'<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>')
 
+    def do_HEAD(self):
+        self.send_response(404)
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
     def do_PUT(self):
         self.rfile.read(int(self.headers['Content-Length']))
-        self.server.stored.add(self.path)
-        if len(self.server.stored) >= self.server.together:
-            self.server.all_there.set()
-        self.server.all_there.wait(30)
+        self.copy.stored.add(self.path)
+        if len(self.copy.stored) >= self.copy.together:
+            self.copy.all_there.set()
+        self.copy.all_there.wait(30)
         self.reply(ETag='"stored"')
 
     def handle(self):
-        try:
+        with contextlib.suppress(OSError):
             super().handle()
-            self.server.endings.append('goodbye')
-            if len(self.server.endings) > 30:
-                self.server.goodbye.set()
-        except OSError as error:
-            self.server.endings.append(type(error).__name__)
-        # Closed here, this holds no port of syq. Otherwise that is left to syq.
+        self.copy.count(ended=1)
+        # Closed without an answer to the goodbye, like some services do. If syq has closed it
+        # before, its port stays held.
         with socket.socket(fileno=self.request.detach()) as raw:
-            raw.settimeout(20)
-            try:
-                while self.server.keeps_open and raw.recv(4096):
-                    pass
-            except OSError:
-                pass
+            if self.copy.keeps_open and not select.select([raw], [], [], 0.005)[0]:
+                self.copy.count(waiting=1)
+                select.select([raw], [], [], 20)
+        self.copy.count(opened=-1)
 
     def finish(self):
         pass
@@ -88,56 +115,76 @@ class Server(http.server.ThreadingHTTPServer):
     def shutdown_request(self, request):
         request.close()
 
+    def held(self):
+        """How many ports closed connections hold towards this server."""
+        here = f'0100007F:{self.server_port:04X}'
+        lines = Path('/proc/net/tcp').read_text().splitlines()
+        return sum(line.split()[2:4] == [here, '06'] for line in lines)
 
-def environment(temp):
+    def pile_up(self):
+        """Leave more than a quarter of all ports held, as earlier copies would have done."""
+        low, high = map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split())
+        # Linux takes held ports again within a machine, and lets go of them after a minute.
+        while (missing := (high - low + 1) // 4 + 300 - self.held()) > 0:
+            for _ in range(missing):
+                with socket.create_connection(self.server_address):
+                    there, _ = self.socket.accept()
+                there.close()
+
+    @contextlib.contextmanager
+    def serve(self, copy):
+        self.pile_up()
+        self.copy = copy
+        serving = threading.Thread(target=self.serve_forever, kwargs={'poll_interval': 0.05})
+        serving.start()
+        try:
+            yield
+        finally:
+            self.shutdown()
+            serving.join()
+
+    def frees_ports(self, run):
+        """Whether the ports of a big copy are not held after it. It closes more than 300 connections."""
+        for attempt in range(ATTEMPTS):
+            copy = Copy()
+            with self.serve(copy):
+                before = self.held()
+                run(copy)
+                while copy.open:
+                    time.sleep(0.01)
+            more = self.held() - before
+            print('attempt', attempt, copy.ended, 'connections ended,', more, 'more ports held', flush=True)
+            assert copy.ended > 300, copy.ended
+            # Syq does not wait for the last 30.
+            if more < 60:
+                return True
+        return False
+
+
+def make_server(temp):
+    """Returns it, and the environment for clients."""
     config = '[req]\ndistinguished_name=dn\n[dn]\ncommonName=name\n[v3]\nsubjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\n'
     (temp / 'config').write_text(config)
     subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=localhost',
                     '-config', 'config', '-extensions', 'v3', '-keyout', 'key.pem', '-out', 'cert.pem'],
                    cwd=temp, check=True, capture_output=True)
-    Server.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    Server.context.load_cert_chain(temp / 'cert.pem', temp / 'key.pem')
-    env = {k: v for k, v in os.environ.items() if not k.startswith(('AWS_', 'SYQ_'))}
-    return {**env, 'AWS_ACCESS_KEY_ID': 'fixture', 'AWS_SECRET_ACCESS_KEY': 'fixture', 'AWS_EC2_METADATA_DISABLED': 'true',
-            'AWS_CONFIG_FILE': os.devnull, 'AWS_SHARED_CREDENTIALS_FILE': os.devnull, 'SSL_CERT_FILE': str(temp / 'cert.pem'),
-            'HOME': str(temp / 'home'), 'XDG_CACHE_HOME': str(temp / 'cache')}
-
-
-def pile_up(listener):
-    """Leave more than a quarter of the ports held towards this server."""
-    low, high = map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split())
-    # New connections take a few of them again, as Linux allows that within a machine.
-    for _ in range((high - low + 1) // 4 + 300):
-        with socket.create_connection(listener.getsockname()):
-            there, _ = listener.accept()
-        there.close()
-
-
-def serve(keeps_open=False, together=TOGETHER, piled_up=True):
     server = Server(('127.0.0.1', 0), Storage)
-    if piled_up:
-        pile_up(server.socket)
-    server.keeps_open = keeps_open
-    server.stored, server.endings = set(), []
-    server.together, server.all_there = together, threading.Event()
-    # So many connections have ended that syq has let go of all. It now waits if it ever does.
-    server.goodbye = threading.Event()
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    return server
+    server.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.context.load_cert_chain(temp / 'cert.pem', temp / 'key.pem')
+    # Otherwise OpenSSL answers the end of a connection without a goodbye, and that frees its port.
+    server.context.options |= ssl.OP_IGNORE_UNEXPECTED_EOF
+    env = {k: v for k, v in os.environ.items() if not k.startswith(('AWS_', 'SYQ_'))}
+    return server, {
+        **env, 'AWS_ACCESS_KEY_ID': 'fixture', 'AWS_SECRET_ACCESS_KEY': 'fixture', 'AWS_EC2_METADATA_DISABLED': 'true',
+        'AWS_CONFIG_FILE': os.devnull, 'AWS_SHARED_CREDENTIALS_FILE': os.devnull, 'SSL_CERT_FILE': str(temp / 'cert.pem'),
+        'HOME': str(temp / 'home'), 'XDG_CACHE_HOME': str(temp / 'cache')}
 
 
-def check_endings(server):
-    # Syq does not wait for the last 30.
-    endings = list(server.endings)
-    goodbyes = endings.count('goodbye')
-    assert goodbyes > 270 and len(endings) - goodbyes <= 30, collections.Counter(endings)
-
-
-def mapping(source, env):
-    """The connections of both phases of a mapping end with a goodbye. A signal between them ends it."""
+def mapping(server, source, env):
+    """The ports of both phases of a mapping are not held. A signal between them ends it."""
     import syq
     client = syq.Client(executable=SYQ, env=env, timeout=60)
-    called, children, servers = [], [], []
+    called, children = [], []
 
     def produce(out):
         called.append(True)
@@ -145,21 +192,16 @@ def mapping(source, env):
     callbacks = [syq.MappingEntry(syq.StreamSource(produce), f'callback{n}') for n in range(FILES)]
     files = [syq.MappingEntry(f'file{n}', f'file{n}') for n in range(FILES)]
 
-    def copy(plan, keeps_open=False, **options):
-        with serve(keeps_open) as server:
-            servers.append(server)
-            try:
-                client.cp(mapping=plan, to='s3://bucket', into='.', s3_endpoint=f'https://127.0.0.1:{server.server_port}',
-                          s3_region='fixture', performance_tuning=f's3-requests={REQUESTS}', **options)
-            finally:
-                server.shutdown()
+    def run(plan):
+        client.cp(mapping=plan, to='s3://bucket', into='.', s3_endpoint=f'https://127.0.0.1:{server.server_port}',
+                  s3_region='fixture', performance_tuning=f's3-requests={REQUESTS}', cwd=source)
 
     if CASE == 'mapping':
-        for plan, options in ((callbacks, {}), (files + callbacks[:1], {'cwd': source})):
-            copy(plan, **options)
-            stored = servers[-1].stored
-            assert len(stored) == len(plan), (len(stored), len(plan))
-            check_endings(servers[-1])
+        for plan in (callbacks, files + callbacks[:1]):
+            def copy(seen):
+                run(plan)
+                assert len(seen.stored) == len(plan), (len(seen.stored), len(plan))
+            assert server.frees_ports(copy)
         return
 
     class Kept(subprocess.Popen):
@@ -168,22 +210,18 @@ def mapping(source, env):
             children.append(self)
     subprocess.Popen = Kept
 
-    def interrupt(servers, over):
-        while not servers:
-            time.sleep(0.01)
-        while not servers[0].goodbye.wait(0.01):
-            assert not over.is_set(), 'syq ended without a goodbye'
+    def interrupt(copy, over):
+        while not copy.goodbye.wait(0.01):
+            assert not over.is_set(), 'syq did not wait'
         return interrupted(children[-1])
-    # Syq waits for 50 ms here. On a busy machine, the signal can come after that.
-    for attempt in range(5):
+    for attempt in range(ATTEMPTS):
         print('attempt', attempt, flush=True)
-        failed, over = False, threading.Event()
         called.clear()
-        servers.clear()
-        with ThreadPoolExecutor(1) as pool:
-            sent = pool.submit(interrupt, servers, over)
+        copy, failed, over = Copy(keeps_open=True), False, threading.Event()
+        with server.serve(copy), ThreadPoolExecutor(1) as pool:
+            sent = pool.submit(interrupt, copy, over)
             try:
-                copy(files + callbacks, keeps_open=True, cwd=source)
+                run(files + callbacks)
             except (syq.SyqOperationError, syq.SyqProtocolError):
                 # It usually comes while syq waits, but can also end syq after that.
                 failed = True
@@ -214,14 +252,14 @@ def interrupted(child):
     return there
 
 
-def signals(temp, source, env):
+def signals(server, temp, source, env):
     """Whenever a signal comes, syq ends as it has reported, or without a report."""
     few = temp / 'few'
     few.mkdir()
     for n in range(32):
         (few / f'file{n}').write_bytes(b'file')
 
-    def command(source, server):
+    def command(source):
         return [SYQ, 'cp', '--srcs-in', str(source), '--to', 's3://bucket', '--into', '.', '--results-fd', '1',
                 '--s3-endpoint', f'https://127.0.0.1:{server.server_port}', '--s3-region', 'fixture',
                 '--performance-tuning', f's3-requests={REQUESTS}']
@@ -237,17 +275,16 @@ def signals(temp, source, env):
         assert threads < 8, f'the report came while {threads} threads still ran'
         return status, child.stderr.read()
 
-    def copy(source, since=None, after=0):
-        """Returns how syq ended and what it reported, how long it took, whether the signal found it, and the server."""
+    def run(copy, source, since=None, after=0):
+        """Returns how syq ended and what it reported, and whether the signal found it."""
         print(len(list(source.iterdir())), 'files, signal after', since, after, flush=True)
-        together = TOGETHER if source != few else 0
-        with serve(since == 'goodbye', together, source != few) as server, ThreadPoolExecutor(1) as pool, \
-                subprocess.Popen(command(source, server), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
-            began, sent = time.monotonic(), False
+        sent = False
+        with ThreadPoolExecutor(1) as pool, subprocess.Popen(
+                command(source), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
             try:
                 reading = pool.submit(read, child)
-                while since == 'goodbye' and not server.goodbye.wait(0.005):
-                    assert child.poll() is None, 'syq ended without a goodbye'
+                while since == 'goodbye' and not copy.goodbye.wait(0.005):
+                    assert child.poll() is None, 'syq did not wait'
                 if since:
                     time.sleep(after)
                     sent = interrupted(child)
@@ -255,22 +292,29 @@ def signals(temp, source, env):
                 child.wait(50)
             finally:
                 child.kill()
-                server.shutdown()
         code = child.returncode
         fine = {None: code < 0, 'success': code in (0, -SIGNAL)}.get(status, code == 1)
         assert fine, (since, after, code, status, said)
-        return (code, status), time.monotonic() - began, sent, server
+        return (code, status), sent
 
     done = (0, 'success')
-    end, _, _, server = copy(source)
-    assert end == done, end
-    check_endings(server)
-    _, took, _, _ = copy(few)
-    for n in range(8):
-        copy(few, 'start', took * n / 8)
-    ends = [copy(source, 'goodbye', after) for after in (0, 0.01, 0.03, 0.1)]
+
+    def whole(copy):
+        end, _ = run(copy, source)
+        assert end == done, end
+    assert server.frees_ports(whole)
+    with server.serve(Copy(together=0)):
+        began = time.monotonic()
+        run(server.copy, few)
+        took = time.monotonic() - began
+        for n in range(8):
+            run(server.copy, few, 'start', took * n / 8)
+    ends = []
+    for after in (0, 0.01, 0.03, 0.1):
+        with server.serve(Copy(keeps_open=True)):
+            ends.append(run(server.copy, source, 'goodbye', after))
     # The first ones usually come while syq waits. The copy has gone through by then.
-    assert any(sent and end == done for end, _, sent, _ in ends), ends
+    assert any(sent and end == done for end, sent in ends), ends
 
 
 def main():
@@ -290,11 +334,11 @@ def main():
         source.mkdir()
         for n in range(FILES):
             (source / f'file{n}').write_bytes(b'file')
-        env = environment(temp)
+        server, env = make_server(temp)
         if CASE == 'signals':
-            signals(temp, source, env)
+            signals(server, temp, source, env)
         else:
-            mapping(source, env)
+            mapping(server, source, env)
 
 
 main()

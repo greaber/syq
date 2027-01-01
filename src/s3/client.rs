@@ -44,11 +44,11 @@ pub(super) mod for_tests {
 }
 use transport::http_client_for;
 pub(super) use transport::{
-    callback_request, is_shortage, let_close, shares_header, shares_upload, whole_object, Ahead,
-    Cost, Socket, Waited,
+    callback_request, is_shortage, let_close, open_to, pile_up, shares_header, shares_upload, used,
+    whole_object, Ahead, Cost, Socket, Waited,
 };
 #[cfg(test)]
-pub(super) use transport::{http_client, left};
+pub(super) use transport::{client_with, http_client};
 
 // The SDK retries throttling only by known error codes in an XML body. HEAD
 // responses have no body, and some providers send HTTP 429 with other codes,

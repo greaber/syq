@@ -215,9 +215,8 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
             run_callback_phase(args, &runtime, manifest.callbacks, callbacks, totals)
         })();
         runtime.block_on(sessions.cleanup_storage(args));
-        drop(sessions);
         if result.is_ok() && !*channel.cancelled.borrow() {
-            crate::s3::let_close(&runtime);
+            crate::s3::let_close(&runtime, sessions);
         }
         if args.storage.options.is_some() {
             crate::s3::finish_diagnostics();
