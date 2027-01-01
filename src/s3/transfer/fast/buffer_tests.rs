@@ -108,8 +108,17 @@ fn a_marker_can_make_the_largest_local_entry_an_empty_upload() {
         .is_err());
     assert_eq!(fixed.upload_workers(&plan, fresh).unwrap().objects, 257);
     assert_eq!(fixed.upload_workers(&plan, |_| None).unwrap().objects, 257);
-    // The automatic schedule and the request ceiling haven't changed.
-    assert_eq!(fixed.tuning.request_capacity(), 256);
+    // The directory shouldn't limit the requests in this new case either.
+    assert_eq!(fixed.tuning.request_capacity(), 257);
+    // With fewer files the batch fit even at local sizes. Its existing
+    // allowance for extra object workers does not raise its request cap.
+    let smaller = make(&["--performance-tuning=s3-objects=257"]);
+    assert_eq!(
+        smaller.upload_workers(&plan[3..], fresh).unwrap().objects,
+        257
+    );
+    assert_eq!(smaller.tuning.request_capacity(), 256);
+    // Automatic scheduling stays the same.
     let automatic = make(&[]);
     let before = automatic
         .batch_workers(plan.iter().map(|s| s.meta.len), fresh)

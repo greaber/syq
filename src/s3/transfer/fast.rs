@@ -609,7 +609,7 @@ impl Engine {
         } else {
             None
         };
-        let capacity = if let Some(room) = neighbors {
+        let mut capacity = if let Some(room) = neighbors {
             room
         } else if route.is_server_copy() {
             // These requests need no files, only a connection.
@@ -636,28 +636,30 @@ impl Engine {
             // Before refusing a fixed count, check what the objects really
             // need. A directory's length on disk can set both the largest
             // size and the total over budget, but its marker is empty.
-            let (payload, total) = if let Some(sources) = sources {
-                sources
+            let mut payload = largest;
+            let mut total = bytes.saturating_add(empty);
+            if let Some(sources) = sources.filter(|_| total > budget) {
+                (payload, total) = sources
                     .iter()
                     .map(local::Source::object_size)
                     .fold((0, 0u64), |(largest, total), size| {
                         (largest.max(size), total.saturating_add(size.max(1)))
-                    })
-            } else {
-                (largest, bytes.saturating_add(empty))
-            };
+                    });
+                if payload < largest {
+                    // This batch would have failed. Let each worker use a
+                    // request if the largest real payload permits it.
+                    capacity = small_capacity(payload)?.min(requested);
+                }
+            }
             // If the whole batch fits, only descriptors and the task
             // ceiling can limit the fixed count.
-            let needed = if total <= budget { 0 } else { payload };
-            let capacity = if needed < largest {
-                small_capacity(needed)?
-            } else {
-                capacity
-            };
+            let fits = total <= budget;
+            let capacity = if fits { small_capacity(0)? } else { capacity };
             if requested > capacity {
                 let when = if reserve > 0 { " before pruning" } else { "" };
                 // The buffers may have no room for that many either.
-                let limited = requested <= tuning::small_object_room(needed);
+                let limited =
+                    requested <= tuning::small_object_room(if fits { 0 } else { payload });
                 let or = if limited {
                     format!(", or {}", crate::open_files::raise_it())
                 } else {
