@@ -109,6 +109,39 @@ impl Link {
     }
 }
 
+/// What every link tells of the run.
+struct Facts {
+    version: String,
+    system: String,
+    command: String,
+    variables: String,
+}
+impl Facts {
+    fn gather() -> Self {
+        let argv = crate::destination::handoff::command_line().unwrap_or_default();
+        Self {
+            version: crate::identity::version().into(),
+            system: crate::identity::platform(),
+            command: outline(argv),
+            variables: variables(),
+        }
+    }
+}
+
+fn link(event: &str, at: &str, facts: &Facts, said: &str, stack: &str) -> String {
+    // The stack comes last: some terminals leave the punctuation at the end of an
+    // address out of a link.
+    Link::new(event)
+        .with("at", at)
+        .with("syq", &facts.version)
+        .with("sys", &facts.system)
+        .with("run", &facts.command)
+        .with("env", &facts.variables)
+        .with_start("said", said, "&stack=".len() + stack.len())
+        .with("stack", stack)
+        .0
+}
+
 /// Tell people about a crash, which is any panic: a failed assertion, an
 /// `unwrap` of nothing, an index out of bounds.
 pub(crate) fn report_crashes() {
@@ -131,22 +164,10 @@ fn tell(crash: &PanicHookInfo<'_>) {
     let mut message = format!("syq: unexpected: syq crashed. It panicked at {at}: {text}");
     // Later crashes mostly follow from the first, such as at a lock it held.
     if !out_of_threads(text) && !TOLD.swap(true, Relaxed) {
-        let argv = crate::destination::handoff::command_line().unwrap_or_default();
-        // The stack comes last: some terminals leave the punctuation at the end
-        // of an address out of a link.
-        let stack = syq_crash_stack();
-        let link = Link::new("crash")
-            .with("at", &at)
-            .with("syq", crate::identity::version())
-            .with("sys", &crate::identity::platform())
-            .with("run", &outline(argv))
-            .with("env", &variables())
-            .with_start("said", text, "&stack=".len() + stack.len())
-            .with("stack", &stack);
+        let link = link("crash", &at, &Facts::gather(), text, &syq_crash_stack());
         let _ = write!(
             message,
-            "\nThis should never happen. Please tell us by opening this link. Nothing is sent until you press Send:\n  {}",
-            link.0
+            "\nThis should never happen. Please tell us by opening this link. Nothing is sent until you press Send:\n  {link}"
         );
     }
     crate::output::emit_from_panic(format_args!("{message}"));

@@ -89,6 +89,7 @@ QUICK_TESTS = (
     "tests/tooling/test-release-readiness.py",
     "tests/tooling/test-release-test-inputs.py",
     "tests/tooling/test-release-timings.py",
+    "tests/tooling/test-report-form.cjs",
     "tests/tooling/test-run-focused-check.py",
     "tests/tooling/test-setup.sh",
     "tests/tooling/test-storage-fixture.py",
@@ -119,7 +120,8 @@ GROUPS = {
     "branch": ("test-dispatched-checks-status.py",),
     # ci.yml also checks workflow syntax and script references for this group.
     "workflows": ("test-crash-stack.py", "test-doc-selector.cjs", "test-doc-site.py", "test-doc-tools.py",
-                  "test-real-ssh-scenarios.py", "test-storage-fixture.py", "test-tool-examples.py"),
+                  "test-real-ssh-scenarios.py", "test-report-form.cjs", "test-storage-fixture.py",
+                  "test-tool-examples.py"),
     "setup": ("test-rust-test-timeouts.py", "test-setup.sh", "test-test-network.py"),
 }
 

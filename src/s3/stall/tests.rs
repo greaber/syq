@@ -589,3 +589,246 @@ async fn errors_of_http2_are_lost_connections() {
         tokio::join!(service, client);
     }
 }
+
+fn request(method: &str, query: &str, headers: &[(&str, &str)]) -> HttpRequest {
+    let mut request = http::Request::builder()
+        .method(method)
+        .uri(format!("http://service/key{query}"));
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    request.body(SdkBody::empty()).unwrap().try_into().unwrap()
+}
+
+/// How many requests are in flight that are no uploads.
+#[cfg(target_os = "linux")]
+pub(in crate::s3) fn others() -> usize {
+    OTHERS.load(Relaxed)
+}
+
+#[test]
+fn only_contents_of_objects_and_parts_are_uploads() {
+    let signed = "?x-id=UploadPart&partNumber=1&uploadId=a&X-Amz-Signature=b";
+    for query in ["", "?x-id=PutObject", signed] {
+        assert!(is_upload(&request("PUT", query, &[])), "{query}");
+        for name in ["x-amz-copy-source", "x-goog-copy-source"] {
+            assert!(!is_upload(&request("PUT", query, &[(name, "other")])));
+        }
+    }
+    for query in ["?tagging", "?acl=", "?x-id=PutObjectTagging&tagging"] {
+        assert!(!is_upload(&request("PUT", query, &[])), "{query}");
+    }
+    assert!(!is_upload(&request("POST", "?uploadId=a", &[])));
+    // What the user stores with an object can have any name.
+    let named = [("x-amz-meta-copy-source", "other")];
+    assert!(is_upload(&request("PUT", "", &named)));
+}
+
+/// Uploads on connections of their own. The service confirms everything at once.
+#[cfg(target_os = "linux")]
+mod uploads {
+    use super::*;
+    use crate::s3::{cancel::Cancellation, client::Socket};
+    use std::{io::Write, net::TcpStream};
+
+    struct Sent {
+        in_flight: InFlight,
+        ends: [TcpStream; 2],
+    }
+    fn send(tries: Option<&Tries>) -> Sent {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let one = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let in_flight = in_flight(&mut request("PUT", "", &[]), tries.cloned()).unwrap();
+        let sent = Sent {
+            in_flight,
+            ends: [one, listener.accept().unwrap().0],
+        };
+        let socket = Socket::on(&sent.ends[0]);
+        sent.upload().goes_by(Line::Known(socket), false);
+        sent
+    }
+    fn whole(tries: Option<&Tries>) -> Sent {
+        let sent = send(tries);
+        sent.upload().is_whole();
+        sent
+    }
+    impl Sent {
+        fn upload(&self) -> &UploadInFlight {
+            match &self.in_flight {
+                InFlight::Upload(upload) => upload,
+                InFlight::Other { .. } => panic!("it is no upload"),
+            }
+        }
+        /// More than the system can send while nobody reads it.
+        fn is_stuck(&mut self) {
+            self.ends[0].set_nonblocking(true).unwrap();
+            while self.ends[0].write(&[0; 1 << 20]).is_ok() {}
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn that_only_wait_for_their_answers_are_a_stall() {
+        let said = Said::listen();
+        let tries = Tries::default();
+        let (one, other) = (whole(Some(&tries)), whole(None));
+        said.until(5).await;
+        // What a second try sends changes nothing for the first one.
+        let second = send(Some(&tries));
+        said.until(8).await;
+        second.upload().is_whole();
+        said.until(24).await;
+        let (at, message) = said.once();
+        assert!((10..=12).contains(&at), "{at}");
+        let end = " s: all data of 2 uploads was sent and confirmed, but there is no answer yet";
+        assert!(message.ends_with(end), "{message}");
+        assert!((22..=25).contains(&stalled().as_secs()), "{:?}", stalled());
+        // An answer comes, and then others wait as long.
+        progress();
+        drop((one, second));
+        said.until(33).await;
+        assert!((22..=25).contains(&stalled().as_secs()), "{:?}", stalled());
+        said.until(38).await;
+        let said = said.all();
+        assert!(said[1].1.contains(" all data of 1 upload was "), "{said:?}");
+        drop(other);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn beside_something_else_are_no_stall() {
+        let said = Said::listen();
+        let waiting = whole(None);
+        // One that has not been taken whole, and one that is still on its way.
+        let begun = send(None);
+        said.until(20).await;
+        drop(begun);
+        let mut stuck = whole(None);
+        stuck.is_stuck();
+        said.until(40).await;
+        drop(stuck);
+        // Another request, and an answer that still arrives.
+        let other = in_flight(&mut request("POST", "?uploadId=a", &[]), None);
+        said.until(60).await;
+        drop(other);
+        let answer = whole(None).in_flight.answered(true);
+        said.until(80).await;
+        drop(answer);
+        // Others that succeed, or are sent.
+        for second in 81..100 {
+            drop(whole(None));
+            progress();
+            said.until(second).await;
+        }
+        for second in [108, 116] {
+            let another = whole(None);
+            said.until(second).await;
+            drop(another);
+        }
+        drop(waiting);
+        assert_eq!(said.all(), []);
+        assert_eq!(stalled(), Duration::ZERO);
+    }
+
+    /// The service says for a while that it is at work on something else.
+    #[tokio::test(start_paused = true)]
+    async fn beside_an_answer_that_trickles_in_are_no_stall() {
+        let copy = Copy::new(|_, _| Reply::Works(15));
+        let waiting = whole(None);
+        let complete = copy.client.complete_multipart_upload().bucket("bucket");
+        let complete = complete.key("key").upload_id("id").customize();
+        let complete = complete.config_override(long_response_timeouts());
+        complete.send().await.unwrap();
+        assert!(copy.said.start.elapsed() >= Duration::from_secs(15));
+        // It counts from the end of that.
+        copy.said.until(24).await;
+        assert_eq!(copy.said.all(), []);
+        copy.said.until(28).await;
+        copy.said.once();
+        drop(waiting);
+    }
+
+    /// The first try got stuck, and its connection keeps what it still has to send.
+    #[tokio::test(start_paused = true)]
+    async fn wait_once_one_of_their_tries_does() {
+        let said = Said::listen();
+        let tries = Tries::default();
+        let mut first = send(Some(&tries));
+        first.is_stuck();
+        said.until(5).await;
+        let second = whole(Some(&tries));
+        said.until(10).await;
+        // That the connection has taken the rest as well changes nothing.
+        first.upload().is_whole();
+        said.until(20).await;
+        let (at, message) = said.once();
+        assert!((15..=17).contains(&at), "{at}");
+        assert!(message.contains(" all data of 1 upload was "), "{message}");
+        assert!((13..=15).contains(&stalled().as_secs()), "{:?}", stalled());
+        drop((first, second));
+    }
+
+    /// The second one goes on waiting for the same.
+    #[tokio::test(start_paused = true)]
+    async fn wait_since_the_first_try_did() {
+        let said = Said::listen();
+        let tries = Tries::default();
+        let first = whole(Some(&tries));
+        said.until(6).await;
+        let second = whole(Some(&tries));
+        said.until(8).await;
+        drop(first);
+        said.until(15).await;
+        let (at, _) = said.once();
+        assert!((10..=12).contains(&at), "{at}");
+        assert!((13..=15).contains(&stalled().as_secs()), "{:?}", stalled());
+        drop(second);
+    }
+
+    /// Whatever keeps the rest of it.
+    #[tokio::test(start_paused = true)]
+    async fn are_not_hidden_by_an_answer_that_has_ended() {
+        for reply in [Reply::Breaks, Reply::Silent, Reply::Works(100)] {
+            let cancellation = Arc::<Cancellation>::default();
+            let service = Service {
+                start: Instant::now(),
+                script: Arc::new(move |_, _| reply),
+            };
+            let client = throttling_tests::cancellable(service, cancellation.clone());
+            let get = client.get_object().bucket("bucket").key("key");
+            let mut answer = get.send().await.unwrap();
+            assert_eq!(OTHERS.load(Relaxed), 1);
+            if let Reply::Works(_) = reply {
+                cancellation.cancel();
+            }
+            while let Some(Ok(_)) = answer.body.next().await {}
+            assert_eq!(OTHERS.load(Relaxed), 0, "{reply:?}");
+            drop(answer);
+        }
+    }
+}
+
+/// A failure and a wait for an answer at the same time are one stall.
+#[test]
+fn stalls_of_both_kinds_count_once() {
+    let mut now = Instant::now();
+    let (start, mut look) = (now, Look::new(now));
+    let mut looks = |seconds: u64, again, unanswered| {
+        for _ in 0..seconds {
+            now += Duration::from_secs(1);
+            let waiting = Waiting {
+                again,
+                unanswered: (unanswered > 0).then_some((unanswered, start)),
+                ..Default::default()
+            };
+            look.at(now, false, waiting);
+        }
+    };
+    looks(12, 1, 0);
+    looks(8, 1, 1);
+    looks(20, 0, 1);
+    assert_eq!(stalled(), Duration::from_secs(40));
+    // Each for too short.
+    looks(5, 0, 0);
+    looks(9, 1, 0);
+    looks(9, 0, 1);
+    assert_eq!(stalled(), Duration::from_secs(40));
+}

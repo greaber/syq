@@ -1,0 +1,1 @@
+https://report.syq.christmas/#event=crash&at=tokio-1.48.0/src/runtime/park.rs:12&syq=0.13.0%2Bdev.0123456789ab.dirty&sys=macos-aarch64&run=cp+_+x3+--to+ssh+--performance-tuning+workers=4+--compare+hash&env=SYQ_DEBUG,TMPDIR&said=cannot+open+%22/home/me/a%26b;c=1%22:%0A%3Cb%3E+50%25+%C3%A9&stack=mrxqiB-w1_wCzmB9z4B

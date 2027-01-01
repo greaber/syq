@@ -1,0 +1,18 @@
+{
+  "$schema": "../syq-dl/node_modules/wrangler/config-schema.json",
+  "name": "syq-report",
+  "main": "src/index.js",
+  "compatibility_date": "2026-09-01",
+  "workers_dev": false,
+  // Invocation logs would keep the senders' IP addresses beside their reports.
+  "observability": { "logs": { "enabled": true, "invocation_logs": false } },
+  "routes": [{ "pattern": "report.syq.christmas", "custom_domain": true }],
+  "assets": { "directory": "./public" },
+  "d1_databases": [{ "binding": "DB", "database_name": "syq-report" }],
+  "ratelimits": [
+    { "name": "LIMITER", "namespace_id": "7797", "simple": { "limit": 5, "period": 60 } }
+  ],
+  // Who gets the emails is the secret MAIL_TO.
+  "send_email": [{ "name": "EMAIL" }],
+  "vars": { "MAIL_FROM": "report@syq.christmas" }
+}

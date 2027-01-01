@@ -123,6 +123,26 @@ fn a_place_has_no_directories_of_the_build_machine() {
     }
 }
 
+/// The form's own test reads the same link. Released versions print such links for
+/// years, so what they hold can only grow.
+#[test]
+fn a_link_is_what_the_form_reads() {
+    let facts = Facts {
+        version: "0.13.0+dev.0123456789ab.dirty".into(),
+        system: "macos-aarch64".into(),
+        command: "cp _ x3 --to ssh --performance-tuning workers=4 --compare hash".into(),
+        variables: "SYQ_DEBUG,TMPDIR".into(),
+    };
+    let link = link(
+        "crash",
+        "tokio-1.48.0/src/runtime/park.rs:12",
+        &facts,
+        "cannot open \"/home/me/a&b;c=1\":\n<b> 50% é",
+        "mrxqiB-w1_wCzmB9z4B",
+    );
+    assert_eq!(link, include_str!("crash-link.txt").trim_end());
+}
+
 #[test]
 fn a_link_holds_what_there_is_room_for() {
     let link = |text: &str, after: &str| {
