@@ -486,16 +486,16 @@ impl Engine {
         let mut kept = 0u64;
         let mut multipart = BTreeMap::<usize, usize>::new();
         self.tuning.usual_parts();
-        // How many of the first files seem to be there already, and how many are known not to.
-        let (mut there, mut absent) = (0u64, 0u64);
+        // How many of the first files seem to be there already, and how many surely are not.
+        let (mut there, mut lacking) = (0u64, 0u64);
         for (i, size) in sizes.enumerate() {
             self.count(&mut mix, size);
             if mix.count <= FIRST_FILES {
                 let same = |n| n == size || self.args.ignore_existing;
                 match listed(i) {
-                    Some(Listed::Present(n) | Listed::Copied(n)) => there += u64::from(same(n)),
-                    Some(Listed::Absent) => absent += 1,
-                    _ => {}
+                    Some(Listed::Present(n) | Listed::Copied(n)) if same(n) => there += 1,
+                    Some(Listed::Unknown) | None => {}
+                    _ => lacking += 1,
                 }
             }
             if size <= kept_limit {
@@ -678,10 +678,10 @@ impl Engine {
             self.initial_requests(tiny, small_upload, single_request, capacity)
         };
         // For files that are there already, an upload mostly takes a question. Many small ones
-        // can be asked about at once, so these have to be known to be new.
+        // can be asked about at once, so most of these have to be known to be sent.
         let first = count.min(FIRST_FILES);
         let are_new = match average < SMALL_UPLOAD {
-            true => 2 * absent >= first,
+            true => 2 * lacking >= first,
             false => 2 * there <= first,
         };
         let suits = match route {

@@ -1079,13 +1079,18 @@ async fn small_uploads_nearby_start_with_fewer() {
     let (engine, _temp) = route_engine("upload", &[]);
     engine.tuning.observe_control(Duration::from_millis(36));
     engine.tuning.ahead().set_round(Duration::from_millis(6));
-    for (unknown, fewer) in [(500, true), (501, false)] {
-        for other in [None, Some(Listed::Unknown), Some(Listed::Present(7))] {
+    let same = Some(Listed::Present(100 << 10));
+    for (others, fewer) in [(500, true), (501, false)] {
+        for other in [None, Some(Listed::Unknown), same] {
             let files = std::iter::repeat_n(100 << 10, 4000);
-            let listed = |i| if i < unknown { other } else { new(i) };
+            let listed = |i| match i % 2 {
+                _ if i < others => other,
+                0 => new(i),
+                _ => Some(Listed::Present(7)),
+            };
             engine.batch_workers(files, listed).unwrap();
             let limit = engine.tuning.request_limit();
-            assert_eq!(limit == 234, fewer, "{unknown} {other:?}");
+            assert_eq!(limit == 234, fewer, "{others} {other:?}");
         }
     }
 }

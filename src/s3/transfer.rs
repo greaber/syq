@@ -1112,7 +1112,7 @@ impl Engine {
                 }
                 let workers = match early {
                     Some(workers) => workers,
-                    // What was there already has been left out.
+                    // The questions have been asked. What is left is sent.
                     None => self.batch_workers(sizes(), |_| Some(Listed::Absent))?,
                 };
                 parallel(prepared, workers, |(key, label, kind, expected, work)| {
