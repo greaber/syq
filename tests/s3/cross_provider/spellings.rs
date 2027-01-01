@@ -286,6 +286,52 @@ fn pruning_keeps_an_object_under_its_other_name() {
     }
 }
 
+/// A folder is the same one under both names, and so is the object that marks it.
+#[test]
+fn a_folder_under_its_other_name_is_the_same() {
+    for [ours, theirs] in both_ways() {
+        let [keep, more, source] = ["keep", "more", "new"].map(|name| format!("{ours}/{name}"));
+        let [marker, there, old] = ["", "keep", "old"].map(|name| format!("tree/{theirs}/{name}"));
+        let objects: [Seed<'_>; 5] = [
+            ("data", &keep, b"keep", &[]),
+            ("data", &more, b"more", &[]),
+            ("backup", &marker, b"", &[]),
+            ("backup", &there, b"keep", &[]),
+            ("backup", &old, b"old", &[]),
+        ];
+        let cloudflare = Cloudflare::start(&objects);
+        let files = |cloudflare: &Cloudflare| {
+            let keys = cloudflare.store.keys("backup").into_iter();
+            let names = keys.map(|key| key.rsplit('/').next().unwrap().to_owned());
+            names
+                .filter(|name| !name.is_empty())
+                .collect::<BTreeSet<_>>()
+        };
+        let to = ["--to", "src://backup", "--into", "tree"];
+        let from = ["cp", "--prune", "--from", "dst://data", "--src-dir", ours];
+        let output = cloudflare.run(&[&from[..], &to].concat(), &[]);
+        let case = format!("{ours:?} {theirs:?}\n{}", output_text(&output));
+        assert!(output.status.success(), "{case}");
+        assert_eq!(
+            files(&cloudflare),
+            ["keep", "more"].map(str::to_owned).into(),
+            "{case}"
+        );
+
+        let cloudflare = Cloudflare::start(&objects[2..]);
+        cloudflare.write(&[(&source, "new"), ("z", "z")]);
+        let from = ["cp", "--prune", "--if-exists=error", "--srcs-in", "tree"];
+        let output = cloudflare.run(&[&from[..], &to].concat(), &[]);
+        let case = format!("{ours:?} {theirs:?}\n{}", output_text(&output));
+        assert!(output.status.success(), "{case}");
+        assert_eq!(
+            files(&cloudflare),
+            ["new", "z"].map(str::to_owned).into(),
+            "{case}"
+        );
+    }
+}
+
 /// A listing does not show either that a policy about what is there has nothing to keep.
 #[test]
 fn a_policy_finds_an_object_under_its_other_name() {

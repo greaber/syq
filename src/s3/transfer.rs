@@ -2122,9 +2122,10 @@ impl Engine {
     /// Whether an object can be at `key` that listings show under another name, and
     /// the copy's policy is about what is there. Then it has to ask.
     fn hides(&self, key: &str) -> bool {
-        self.spelling.hides(key.as_bytes())
-            && !discovery::trusts_absence(&self.args)
-            && self.empty_destination.get().is_none()
+        let trusts = || {
+            discovery::trusts_absence(&self.args) && discovery::trusts_absence_of(&self.args, key)
+        };
+        self.spelling.hides(key.as_bytes()) && !trusts() && self.empty_destination.get().is_none()
     }
     /// What `listed` will say about `key`, if the listings have already
     /// decided it.

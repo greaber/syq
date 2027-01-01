@@ -417,6 +417,8 @@ impl Engine {
                 if !prefix.is_empty() {
                     prefix.push('/');
                 }
+                let spelled = self.spelling.of(&prefix);
+                let beneath = |key: &str| self.spelling.of(key).starts_with(&*spelled);
                 let listed = match self
                     .upload_keys
                     .get()
@@ -425,7 +427,7 @@ impl Engine {
                     Some(listed) => listed
                         .keys
                         .iter()
-                        .filter(|(key, _)| key.starts_with(&prefix))
+                        .filter(|(key, _)| beneath(key))
                         .map(|(key, size)| (key.clone(), *size))
                         .collect(),
                     None => client::list(
@@ -441,7 +443,7 @@ impl Engine {
                 for (key, size) in listed {
                     self.check_cancelled()?;
                     anyhow::ensure!(
-                        key.starts_with(&prefix),
+                        beneath(&key),
                         "S3 listing returned a key outside the requested prefix"
                     );
                     if !seen.insert(key.as_bytes().to_vec()) {
