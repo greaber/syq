@@ -59,9 +59,10 @@ pub(super) async fn abort_upload(
         .key(&*place.key)
         .upload_id(place.id)
         .send();
+    // Another 404 can come from something on the way, or be about the bucket.
     let gone = |error: &SdkError<_>| {
-        let answer = error.raw_response();
-        answer.is_some_and(|answer| answer.status().as_u16() == 404)
+        let error = error.as_service_error();
+        error.is_some_and(AbortMultipartUploadError::is_no_such_upload)
     };
     match cleaning_up(abort).await {
         Err(error) if !gone(&error) => Err(error),

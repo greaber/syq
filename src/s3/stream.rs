@@ -1027,32 +1027,40 @@ async fn upload(
     );
     let published = plan.session.window.request(publish).await;
     if let Err(error) = published {
-        if protects_existing(plan)
-            && !is_new(plan)
-            && error
-                .raw_response()
-                .is_some_and(|r| r.status().as_u16() == 412)
-        {
+        let status = error.raw_response().map(|r| r.status().as_u16());
+        let code = error.as_service_error().and_then(|e| e.meta().code());
+        // The upload may be complete, although the answer to that was lost. Some services find
+        // that it is gone before they look at the condition.
+        let gone = code == Some("NoSuchUpload")
+            && plan.controls.metadata.if_exists == Some(crate::cli::IfExists::ErrorIfDifferent);
+        if protects_existing(plan) && !is_new(plan) && (status == Some(412) || gone) {
             let hashes = completed
                 .iter()
                 .map(|(_, hash, length)| (hash.clone(), *length))
                 .collect::<Vec<_>>();
-            Box::pin(accept_existing(
+            let accepted = Box::pin(accept_existing(
                 client,
                 plan,
                 &hashes,
                 metadata.as_ref(),
                 metadata_update,
             ))
-            .await?;
+            .await;
+            if gone && accepted.is_err() {
+                return Err(error.into_service_error()).context(MAY_BE_COMPLETE);
+            }
+            accepted?;
             plan.session.abort(&plan.key, &id).await?;
         } else {
-            return Err(error.into_service_error()).context("complete multipart upload (destination may have completed if the response was lost)");
+            return Err(error.into_service_error()).context(MAY_BE_COMPLETE);
         }
     }
     *upload_id = None;
     Ok(())
 }
+
+const MAY_BE_COMPLETE: &str =
+    "complete multipart upload (destination may have completed if the response was lost)";
 
 /// Whether nothing was at the target.
 fn is_new(plan: &Plan<'_>) -> bool {

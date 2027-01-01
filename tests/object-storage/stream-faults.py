@@ -67,6 +67,8 @@ class Handler(fake_s3.Handler):
             if 'list-type=2' in self.path:
                 STATE['lists'] = STATE.get('lists', 0) + 1
                 self.reply(200, fake_s3.LIST_EMPTY)
+            elif STATE['existing'] is None:
+                self.reply(404, b'<Error><Code>NoSuchKey</Code></Error>')
             else:
                 STATE['reads'] = STATE.get('reads', 0) + 1
                 self.reply(200, STATE['existing'], {'ETag': '"original"', **STATE.get('metadata', {})})
@@ -181,16 +183,20 @@ class Handler(fake_s3.Handler):
             self.reply(200, b'<InitiateMultipartUploadResult><UploadId>metadata</UploadId></InitiateMultipartUploadResult>')
             return
         if 'uploadId=' in self.path:
+            gone = STATE.get('gone')
+            if gone and STATE.get('upload_first'):
+                self.reply(404, b'<Error><Code>NoSuchUpload</Code></Error>')
+                return
             if CASE == 'existing-policy' and STATE['existing'] is not None and self.headers.get('If-None-Match') == '*':
                 self.reply(412, b'<Error><Code>PreconditionFailed</Code></Error>')
                 return
-            if STATE.get('gone'):
+            if gone:
                 self.reply(404, b'<Error><Code>NoSuchUpload</Code></Error>')
                 return
             STATE['published'] = b''.join(STATE['parts'][n] for n in sorted(STATE['parts']))
             STATE['completed'] = True
             if STATE.get('loses_answer'):
-                STATE.update(existing=STATE['published'], gone=True)
+                STATE.update(existing=STATE.get('left', STATE['published']), gone=True)
                 self.close_connection = True
                 return
             self.reply(200, b'<CompleteMultipartUploadResult><ETag>"done"</ETag></CompleteMultipartUploadResult>')
@@ -202,7 +208,7 @@ class Handler(fake_s3.Handler):
     def do_DELETE(self):
         STATE['aborts'] += 1
         if STATE.get('gone'):
-            self.reply(404, b'<Error><Code>NoSuchUpload</Code></Error>')
+            self.reply(404, STATE.get('abort_error', b'<Error><Code>NoSuchUpload</Code></Error>'))
             return
         self.reply(204)
 
@@ -365,15 +371,34 @@ with tempfile.TemporaryDirectory(prefix='syq-stream-') as temp, Server(('127.0.0
                 assert STATE['published'] is None
             failure(run(base + ['--to', 's3://bucket', '--as-new', 'object'], input=b'stored', env=env))
             # The upload was completed, but the answer to that got lost. Repeating it finds the
-            # object, which is the right one, and the upload that it would abort is gone.
-            STATE.update(existing=None, parts={}, metadata={}, head_status=404, loses_answer=True, gone=False)
-            result = run(put + ['--if-exists=error-if-different'], input=DATA, env=env)
-            success(result)
-            assert STATE['published'] == DATA and STATE['gone']
-            assert result.stderr == b'', result.stderr
-            # Without the condition, nothing tells whether the object is there.
-            STATE.update(existing=None, parts={}, gone=False)
-            result = run(put, input=DATA, env=env)
+            # object or that the upload is gone. The object is the right one, and there is nothing
+            # to abort any more.
+            def loses(flags, **state):
+                for name in ('left', 'abort_error'):
+                    STATE.pop(name, None)
+                STATE.update(existing=None, parts={}, metadata={}, head_status=404, loses_answer=True, gone=False, aborts=0)
+                STATE.update(state)
+                result = run(put + flags, input=DATA, env=env)
+                assert STATE['published'] == DATA and STATE['gone']
+                assert STATE['aborts'] >= 1, 'the upload was not aborted'
+                return result
+            for upload_first in (False, True):
+                result = loses(['--if-exists=error-if-different'], upload_first=upload_first)
+                success(result)
+                assert result.stderr == b'', result.stderr
+                # Another 404 does not show that.
+                for error in (b'', b'<html>not found</html>', b'<Error><Code>NoSuchBucket</Code></Error>'):
+                    result = loses(['--if-exists=error-if-different'], upload_first=upload_first, abort_error=error)
+                    failure(result)
+                    assert b'could not confirm multipart cleanup' in result.stderr, result.stderr
+            # Something else is there by then, or nothing. What the service said counts.
+            for left in (b'x' * len(DATA), None):
+                result = loses(['--if-exists=error-if-different'], upload_first=True, left=left)
+                failure(result)
+                assert b'destination may have completed' in result.stderr, result.stderr
+                assert b'NoSuchUpload' in result.stderr, result.stderr
+            # Without the option, nothing tells whether the right object is there.
+            result = loses([], upload_first=False)
             failure(result)
             assert b'destination may have completed' in result.stderr, result.stderr
             assert b'multipart cleanup' not in result.stderr, result.stderr
