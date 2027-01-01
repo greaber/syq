@@ -6122,6 +6122,16 @@ fn preallocate(f: &File, size: u64, traits: FileSystemTraits, keep_size: bool) -
             .set_len(size)
             .context("set compressed destination file length");
     }
+    if traits.file_system_type == libc::TMPFS_MAGIC as u32
+        && size >= RESERVED_ON_TMPFS
+        && test_fallocate_errno().is_none()
+        && has_ample_tmpfs_room(f, size)
+    {
+        if !keep_size {
+            f.set_len(size).context("set destination file length")?;
+        }
+        return Ok(());
+    }
     let length = libc::off_t::try_from(size).context("file is too large to preallocate")?;
     let mode = if keep_size {
         libc::FALLOC_FL_KEEP_SIZE
@@ -6138,6 +6148,20 @@ fn preallocate(f: &File, size: u64, traits: FileSystemTraits, keep_size: bool) -
         }
         Err(error) => Err(error).context("preallocate destination file"),
     }
+}
+
+/// Smaller files always get their room on tmpfs, since asking for the free room takes about as long.
+#[cfg(target_os = "linux")]
+const RESERVED_ON_TMPFS: u64 = 1 << 20;
+
+/// Whether `file` is on a tmpfs of which `size` more bytes take at most a quarter of the free room.
+///
+/// tmpfs fills all that it reserves with zeros, in one thread and before the first byte can arrive:
+/// about a third of a second per GiB. So that is only done where room could be short. Other files of
+/// the same copy may need room, too, so this asks for more than the file needs.
+#[cfg(target_os = "linux")]
+fn has_ample_tmpfs_room(file: &File, size: u64) -> bool {
+    tmpfs_room(file).is_some_and(|room| size <= room / 4)
 }
 
 #[cfg(target_os = "linux")]
