@@ -659,6 +659,15 @@ enum Request {
     Punch(std::ops::Range<usize>),
 }
 
+fn all_zero(bytes: &[u8]) -> bool {
+    // Reject most dense blocks immediately. Slice equality lets the compiler
+    // use a bulk comparison for blocks with long runs of zeros.
+    bytes.first().is_none_or(|&byte| byte == 0)
+        && bytes
+            .chunks(ZEROS.len())
+            .all(|chunk| chunk == &ZEROS[..chunk.len()])
+}
+
 /// Plan writing `data` at `offset` as `write_at` does.
 pub(crate) fn plan<'a>(
     file: &File,
@@ -679,7 +688,7 @@ pub(crate) fn plan<'a>(
         let absolute = offset + cursor as u64;
         let len = (block - absolute % block).min((data.len() - cursor) as u64) as usize;
         let hole = (!clear_existing || (absolute.is_multiple_of(block) && len as u64 == block))
-            && data[cursor..cursor + len].iter().all(|byte| *byte == 0);
+            && all_zero(&data[cursor..cursor + len]);
         if !hole {
             cursor += len;
             continue;
@@ -691,9 +700,7 @@ pub(crate) fn plan<'a>(
         cursor += len;
         while cursor < data.len() {
             let len = block.min((data.len() - cursor) as u64) as usize;
-            if (clear_existing && len as u64 != block)
-                || data[cursor..cursor + len].iter().any(|byte| *byte != 0)
-            {
+            if (clear_existing && len as u64 != block) || !all_zero(&data[cursor..cursor + len]) {
                 break;
             }
             cursor += len;
@@ -889,6 +896,21 @@ fn try_punch(file: &File, offset: u64, len: u64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_scan_checks_every_byte_including_partial_chunks() {
+        let boundary = ZEROS.len();
+        let mut data = vec![0; boundary + 19];
+        let bytes = &mut data[1..];
+        assert!(all_zero(bytes));
+        for i in [0, 1, 4095, 4096, boundary - 1, boundary, bytes.len() - 1] {
+            bytes[i] = 0x80;
+            assert!(all_zero(&bytes[..i]));
+            assert!(!all_zero(&bytes[..=i]));
+            assert!(!all_zero(bytes));
+            bytes[i] = 0;
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
