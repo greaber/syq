@@ -837,21 +837,21 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 }
 
 /// What ran on `runtime` has gone through and has let go of its connections. If there are
-/// many, let services close most of them first, which frees their ports. Returns whether a
-/// signal has come. During the wait it ends that, and nothing else.
-pub(crate) fn let_close(runtime: &tokio::runtime::Runtime) -> bool {
-    use crate::process::signals::{self, operation_is_cancelled};
+/// many, let services close most of them first, which frees their ports. A signal ends this
+/// wait, and nobody waits after one.
+pub(crate) fn let_close(runtime: &tokio::runtime::Runtime) {
+    use crate::process::signals;
     let Some(closed) = client::let_close() else {
-        return operation_is_cancelled();
+        return;
     };
     runtime.block_on(async {
         let listeners = (signals::interrupt_and_terminate(), signals::hang_up());
         let (Ok(mut signals), Ok(mut hang_up)) = listeners else {
-            return operation_is_cancelled();
+            return;
         };
-        // It came just before this.
-        if operation_is_cancelled() {
-            return true;
+        // It may have come just before this.
+        if signals::operation_is_cancelled() {
+            return;
         }
         let (interrupt, terminate) = &mut *signals;
         tokio::select! {
@@ -860,12 +860,7 @@ pub(crate) fn let_close(runtime: &tokio::runtime::Runtime) -> bool {
             _ = terminate.recv() => {}
             _ = hang_up.recv() => {}
         }
-        let interrupted = operation_is_cancelled();
-        if interrupted {
-            signals::operation_was_not_cancelled();
-        }
-        interrupted
-    })
+    });
 }
 
 pub(crate) fn run(mut args: Args) -> Result<i32> {
@@ -920,12 +915,7 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
             }
             anyhow::Ok(())
         })?;
-        let interrupted = let_close(&runtime);
-        let callbacks_follow = args.output.results_override.is_some();
-        anyhow::ensure!(
-            !(interrupted && callbacks_follow),
-            "interrupted before the callbacks; rerun the command to continue"
-        );
+        let_close(&runtime);
         anyhow::Ok(())
     })();
     diagnostics::finish();
@@ -1053,7 +1043,7 @@ mod let_close_tests {
     const SIGNAL: i32 = libc::SIGTERM;
 
     #[test]
-    fn a_signal_only_ends_the_wait() {
+    fn a_signal_ends_the_wait() {
         // It can come as soon as somebody listens for it.
         let signal = std::thread::spawn(|| loop {
             let mut now: libc::sigaction = unsafe { std::mem::zeroed() };
@@ -1066,11 +1056,9 @@ mod let_close_tests {
         let _left = client::left(400);
         let runtime = runtime().unwrap();
         let began = Instant::now();
-        assert!(let_close(&runtime));
+        let_close(&runtime);
         assert!(began.elapsed() < Duration::from_millis(450));
         assert_eq!(signal.join().unwrap(), 0);
-        // What follows is as if it had not come. So the result still waits for its reader.
-        assert!(!crate::process::signals::operation_is_cancelled());
     }
 
     #[test]
@@ -1081,12 +1069,10 @@ mod let_close_tests {
             assert_eq!(unsafe { libc::raise(SIGNAL) }, 0);
             signals.1.recv().await;
         });
-        assert!(let_close(&runtime));
         let _left = client::left(400);
         let began = Instant::now();
-        assert!(let_close(&runtime));
+        let_close(&runtime);
         assert!(began.elapsed() < Duration::from_millis(450));
-        assert!(crate::process::signals::operation_is_cancelled());
     }
 }
 

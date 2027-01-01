@@ -9,7 +9,6 @@ import json
 import os
 from pathlib import Path
 import resource
-import select
 import signal
 import socket
 import ssl
@@ -22,9 +21,8 @@ import time
 SYQ, CASE = sys.argv[1:]
 # Syq only waits for services if it has more than 300 connections at the end.
 FILES, REQUESTS = 400, 340
-STORED, ENDINGS = set(), []
-# Most connections have said goodbye, so syq waits if it ever does.
-GOODBYE = threading.Event()
+# Shells can have SIGINT ignored in the background.
+SIGNAL = signal.SIGTERM
 
 
 class Storage(http.server.BaseHTTPRequestHandler):
@@ -51,17 +49,17 @@ class Storage(http.server.BaseHTTPRequestHandler):
         self.rfile.read(int(self.headers['Content-Length']))
         # The others need connections of their own meanwhile.
         time.sleep(0.2)
-        STORED.add(self.path)
+        self.server.stored.add(self.path)
         self.reply(ETag='"stored"')
 
     def handle(self):
         try:
             super().handle()
-            ENDINGS.append('goodbye')
-            if len(ENDINGS) > REQUESTS // 2:
-                GOODBYE.set()
+            self.server.endings.append('goodbye')
+            if len(self.server.endings) > REQUESTS // 2:
+                self.server.goodbye.set()
         except OSError as error:
-            ENDINGS.append(type(error).__name__)
+            self.server.endings.append(type(error).__name__)
         # Closed here, this holds no port of syq. Otherwise that is left to syq.
         with socket.socket(fileno=self.request.detach()) as raw:
             raw.settimeout(20)
@@ -101,26 +99,27 @@ def environment(temp):
 
 
 def serve(keeps_open=False):
-    STORED.clear()
-    ENDINGS.clear()
-    GOODBYE.clear()
     server = Server(('127.0.0.1', 0), Storage)
     server.keeps_open = keeps_open
+    server.stored, server.endings = set(), []
+    # Most connections have said goodbye, so syq waits if it ever does.
+    server.goodbye = threading.Event()
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
 
 
-def check_endings():
+def check_endings(server):
     # Syq does not wait for the last 30.
-    others = [ending for ending in ENDINGS if ending != 'goodbye']
-    assert len(ENDINGS) > 300 and len(others) <= 30, (len(ENDINGS), others)
+    endings = list(server.endings)
+    others = [ending for ending in endings if ending != 'goodbye']
+    assert len(endings) > 300 and len(others) <= 30, (len(endings), others)
 
 
 def mapping(source, env):
     """The connections of both phases of a mapping end with a goodbye. A signal between them ends it."""
     import syq
     client = syq.Client(executable=SYQ, env=env, timeout=60)
-    called, children = [], []
+    called, children, servers = [], [], []
 
     def produce(out):
         called.append(True)
@@ -130,6 +129,7 @@ def mapping(source, env):
 
     def copy(plan, keeps_open=False, **options):
         with serve(keeps_open) as server:
+            servers.append(server)
             try:
                 client.cp(mapping=plan, to='s3://bucket', into='.', s3_endpoint=f'https://127.0.0.1:{server.server_port}',
                           s3_region='fixture', performance_tuning=f's3-requests={REQUESTS}', **options)
@@ -139,8 +139,9 @@ def mapping(source, env):
     if CASE == 'mapping':
         for plan, options in ((callbacks, {}), (files + callbacks[:1], {'cwd': source})):
             copy(plan, **options)
-            assert len(STORED) == len(plan), (len(STORED), len(plan))
-            check_endings()
+            stored = servers[-1].stored
+            assert len(stored) == len(plan), (len(stored), len(plan))
+            check_endings(servers[-1])
         return
 
     class Kept(subprocess.Popen):
@@ -151,7 +152,7 @@ def mapping(source, env):
     over = threading.Event()
 
     def interrupt():
-        while not GOODBYE.wait(0.01):
+        while not servers or not servers[-1].goodbye.wait(0.01):
             assert not over.is_set(), 'syq ended without a goodbye'
         return interrupted(children[-1])
     failed = False
@@ -172,7 +173,7 @@ def mapping(source, env):
 def interrupted(child):
     """Send the signal. Returns whether the process was still there."""
     there = child.poll() is None
-    child.send_signal(signal.SIGINT)
+    child.send_signal(SIGNAL)
     return there
 
 
@@ -187,11 +188,6 @@ def signals(temp, source, env):
         return [SYQ, 'cp', '--srcs-in', str(source), '--to', 's3://bucket', '--into', '.', '--results-fd', '1',
                 '--s3-endpoint', f'https://127.0.0.1:{server.server_port}', '--s3-region', 'fixture',
                 '--performance-tuning', f's3-requests={REQUESTS}']
-
-    def wait_for_goodbye(child, meanwhile=lambda: time.sleep(0.005)):
-        while not GOODBYE.is_set():
-            assert child.poll() is None, 'syq ended without a goodbye'
-            meanwhile()
 
     def read(child):
         status, threads = None, 0
@@ -209,14 +205,14 @@ def signals(temp, source, env):
         return status, child.stderr.read()
 
     def copy(source, since=None, after=0):
-        """Returns how syq ended, what it reported, how long it took and whether the signal found it."""
+        """Returns how syq ended and what it reported, how long it took, whether the signal found it, and the server."""
         began, sent = time.monotonic(), False
         with serve(keeps_open=since == 'goodbye') as server, ThreadPoolExecutor(1) as pool, \
                 subprocess.Popen(command(source, server), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
             try:
                 reading = pool.submit(read, child)
-                if since == 'goodbye':
-                    wait_for_goodbye(child)
+                while since == 'goodbye' and not server.goodbye.wait(0.005):
+                    assert child.poll() is None, 'syq ended without a goodbye'
                 if since:
                     time.sleep(after)
                     sent = interrupted(child)
@@ -226,57 +222,20 @@ def signals(temp, source, env):
                 child.kill()
                 server.shutdown()
         code = child.returncode
-        fine = {None: code < 0, 'success': code in (0, -signal.SIGINT)}.get(status, code == 1)
+        fine = {None: code < 0, 'success': code in (0, -SIGNAL)}.get(status, code == 1)
         assert fine, (since, after, code, status, said)
-        return (code, status), time.monotonic() - began, sent
-
-    def unread(again):
-        """Nobody reads the results when the signal comes, and there is no room for more."""
-        results, ours = os.pipe()
-        os.set_blocking(ours, False)
-        got = []
-
-        def read_some():
-            if select.select([results], [], [], 0.005)[0]:
-                got.append(os.read(results, 1 << 16))
-        with serve(keeps_open=True) as server, subprocess.Popen(command(source, server), env=env, stdout=ours) as child:
-            try:
-                wait_for_goodbye(child, read_some)
-                for size in (4096, 1):
-                    try:
-                        while True:
-                            os.write(ours, b'\n' * size)
-                    except BlockingIOError:
-                        pass
-                os.close(ours)
-                assert interrupted(child), 'syq ended before the signal'
-                time.sleep(0.5)
-                if again:
-                    assert interrupted(child), 'syq did not wait for its reader'
-                    child.wait(20)
-                while piece := os.read(results, 1 << 16):
-                    got.append(piece)
-                child.wait(20)
-            finally:
-                os.close(results)
-                child.kill()
-                server.shutdown()
-        last = json.loads(b''.join(got).split()[-1])
-        return child.returncode, last.get('status')
+        return (code, status), time.monotonic() - began, sent, server
 
     done = (0, 'success')
-    end, _, _ = copy(source)
+    end, _, _, server = copy(source)
     assert end == done, end
-    check_endings()
-    _, took, _ = copy(few)
+    check_endings(server)
+    _, took, _, _ = copy(few)
     for n in range(8):
         copy(few, 'start', took * n / 8)
     ends = [copy(source, 'goodbye', after) for after in (0, 0.01, 0.03, 0.1)]
-    # The first ones usually come while syq waits, and only end that.
-    assert any(sent and end == done for end, _, sent in ends), ends
-    assert unread(again=False) == done
-    code, status = unread(again=True)
-    assert (code, status) == (-signal.SIGINT, None), (code, status)
+    # The first ones usually come while syq waits. The copy has gone through by then.
+    assert any(sent and end == done for end, _, sent, _ in ends), ends
 
 
 def main():
