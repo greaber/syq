@@ -1134,6 +1134,7 @@ fn a_copy_ends_when_nobody_has_a_file_any_more() {
         assert_eq!(stderr.matches(link).count(), 1, "{workers:?}: {stderr}");
         assert!(stderr.contains("&queued=0&files=1&ranges=0&"), "{stderr}");
         assert!(stderr.contains("the copy is incomplete"), "{stderr}");
+        assert!(stderr.contains("another file for --results"), "{stderr}");
         assert!(!t.path("dst/b").exists());
         let records = String::from_utf8(read(&t.path("run.ndjson"))).unwrap();
         let last = records.lines().last().unwrap();

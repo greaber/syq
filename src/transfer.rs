@@ -7710,7 +7710,10 @@ fn run_transfer(
         if unexplained {
             report_left_over(left);
         }
-        progress.error("syq: the copy is incomplete: some files were never finished. Run it again");
+        progress.error(&format!(
+            "syq: the copy is incomplete, since some files were never finished. {}",
+            rerun_advice(&args)
+        ));
         sched.abort();
     }
 

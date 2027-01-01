@@ -15587,6 +15587,27 @@ fn snapshot_pull_checks_matches_together_and_copies_the_others_together() {
     );
 }
 
+/// A worker that the tuner has no use for parks, and leaves the files to others. But
+/// those leave once nothing is left to do. A file that is queued again after that is
+/// still copied.
+#[test]
+fn a_file_queued_again_after_others_have_left_is_copied() {
+    let (sched, _, _, mut worker) = snapshot_pull_fixture(5);
+    worker.id = 1;
+    assert!(!worker.gate.allowed(worker.id));
+    for _ in 0..5 {
+        let Item::File(idx) = sched.next() else {
+            panic!("a file")
+        };
+        assert!(sched.ranges_ready(idx, Vec::new()).is_none());
+    }
+    assert!(matches!(sched.next(), Item::Exit));
+    sched.requeue(4);
+    worker.run_inner().unwrap();
+    assert!(sched.finished());
+    assert_eq!(worker.progress.files_done.load(Relaxed), 1);
+}
+
 #[test]
 fn snapshot_dedupe_batches_uploads_with_nothing_to_share() {
     let (sched, _, dst, mut worker) = snapshot_pull_fixture(5);

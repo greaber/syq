@@ -4391,7 +4391,11 @@ fn file_in_hand() -> (Arc<Sched>, Works, std::thread::JoinHandle<Item>) {
     let other = sched.clone();
     let waits = std::thread::spawn(move || {
         let _works = other.works();
-        other.next()
+        let item = other.next();
+        if let Item::File(idx) = item {
+            assert!(other.ranges_ready(idx, Vec::new()).is_none());
+        }
+        item
     });
     while sched.inner.lock().unwrap().waiting_workers == 0 {
         std::thread::yield_now();
@@ -4399,12 +4403,12 @@ fn file_in_hand() -> (Arc<Sched>, Works, std::thread::JoinHandle<Item>) {
     (sched, works, waits)
 }
 
-/// A worker may take any time over its file. Once it waits for work or leaves, nobody
+/// A worker may take any time over its file. Once it waits for work or parks, nobody
 /// has that file any more, and the copy ends.
 #[test]
 fn only_a_file_that_nobody_has_ends_a_copy() {
     let (sched, _works, waits) = file_in_hand();
-    std::thread::sleep(Sched::STUCK * 2);
+    std::thread::sleep(Sched::STUCK * 3 / 2);
     assert!(!sched.is_aborted());
     assert!(matches!(sched.next(), Item::Exit));
     assert!(matches!(waits.join().unwrap(), Item::Exit));
@@ -4412,12 +4416,28 @@ fn only_a_file_that_nobody_has_ends_a_copy() {
     assert_eq!((left.files, left.queued, left.workers), (1, 0, 2));
     assert!(unexplained);
 
-    let (sched, works, waits) = file_in_hand();
+    let (sched, mut works, waits) = file_in_hand();
     sched.worker_exited(true);
-    drop(works);
+    assert!(works.park());
     assert!(matches!(waits.join().unwrap(), Item::Exit));
     let (left, unexplained) = sched.left_over().unwrap();
     assert_eq!((left.files, left.workers, unexplained), (1, 1, false));
+}
+
+/// The last worker that leaves ends the copy itself if it had something, since a
+/// planner can wait for that as well.
+#[test]
+fn the_last_worker_leaves_no_copy_waiting() {
+    let sched = Arc::new(Sched::new(1 << 20, 2 << 20));
+    sched.push_file(test_job(b"a", 1));
+    sched.scan_done();
+    let works = sched.works();
+    assert!(matches!(sched.next(), Item::File(0)));
+    assert!(!sched.is_aborted());
+    drop(works);
+    assert!(sched.is_aborted());
+    let (left, unexplained) = sched.left_over().unwrap();
+    assert_eq!((left.files, left.workers, unexplained), (1, 0, true));
 }
 
 /// Work that comes back while the last worker waits for it lets the copy go on.
@@ -4425,9 +4445,13 @@ fn only_a_file_that_nobody_has_ends_a_copy() {
 fn a_file_handed_back_in_time_is_still_copied() {
     let (sched, works, waits) = file_in_hand();
     drop(works);
+    // It waits again, now for a limited time.
+    while sched.inner.lock().unwrap().waits < 2 {
+        std::thread::yield_now();
+    }
     sched.requeue_probed(0);
     assert!(matches!(waits.join().unwrap(), Item::File(0)));
-    assert!(!sched.is_aborted());
+    assert!(sched.finished() && !sched.is_aborted());
 }
 
 #[test]

@@ -9,7 +9,7 @@ use std::sync::atomic::{
     AtomicBool, AtomicU64, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
 };
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 mod paths;
@@ -1367,17 +1367,49 @@ impl Drop for DonorReservation {
 /// scheduler locking.
 pub struct PublicationGuard(Option<Arc<Sched>>);
 
-/// A worker that can hold claims (`Sched::works`).
-pub struct Works(Arc<Sched>);
+/// A worker that can hold claims (`Sched::works`), except while it is parked.
+pub struct Works {
+    sched: Arc<Sched>,
+    parked: bool,
+}
+
+impl Works {
+    /// Let a worker park that holds nothing. Not if it has queued a file again after
+    /// others had left because nothing was left to do, since they don't come back.
+    pub fn park(&mut self) -> bool {
+        let inner = self.sched.inner.lock().unwrap();
+        self.parked = !inner.seen_finished || inner.empty() || inner.abort;
+        if self.parked {
+            self.stop(inner);
+        }
+        self.parked
+    }
+
+    pub fn unpark(&mut self) {
+        self.sched.inner.lock().unwrap().working += 1;
+        self.parked = false;
+    }
+
+    fn stop(&self, mut inner: MutexGuard<'_, Inner>) {
+        inner.working -= 1;
+        // A worker that panics ends the copy in any case.
+        if !inner.is_stuck() || std::thread::panicking() {
+            return;
+        }
+        if inner.waiting_workers > 0 {
+            // Let one of them notice it.
+            self.sched.cv.notify_one();
+        } else {
+            self.sched.give_up(inner);
+        }
+    }
+}
 
 impl Drop for Works {
     fn drop(&mut self) {
-        let inner = self.0.inner.lock();
-        let mut inner = inner.unwrap_or_else(PoisonError::into_inner);
-        inner.working -= 1;
-        if inner.is_stuck() {
-            // Let one of those that wait notice it.
-            self.0.cv.notify_one();
+        if !self.parked {
+            let inner = self.sched.inner.lock();
+            self.stop(inner.unwrap_or_else(PoisonError::into_inner));
         }
     }
 }
@@ -1445,6 +1477,8 @@ struct Inner {
     snapshot_donors: HashSet<(u64, u64)>,
     /// Workers that could hold a claim, unless they wait in `take` (`works`).
     working: usize,
+    /// Whether a worker has left because nothing was left to do.
+    seen_finished: bool,
     /// Workers that can still use a job index between queue operations.
     users: usize,
     files: FileQueue,
@@ -2056,6 +2090,7 @@ impl Sched {
             inner: Mutex::new(Inner {
                 snapshot_donors: HashSet::new(),
                 working: 0,
+                seen_finished: false,
                 users: 0,
                 files: FileQueue::default(),
                 ranges: RangeQueue::default(),
@@ -2653,12 +2688,22 @@ impl Sched {
     }
 
     /// How long the workers wait for work that nobody has any more.
-    const STUCK: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 5000 });
+    const STUCK: Duration = Duration::from_millis(if cfg!(test) { 1000 } else { 5000 });
 
     /// Count the caller as a worker that can hold claims, until this is dropped.
     pub fn works(self: &Arc<Self>) -> Works {
         self.inner.lock().unwrap().working += 1;
-        Works(self.clone())
+        Works {
+            sched: self.clone(),
+            parked: false,
+        }
+    }
+
+    /// End a copy that nobody can finish, and remember what is left of it.
+    fn give_up(&self, inner: MutexGuard<'_, Inner>) {
+        let _ = self.left_over.set(inner.left());
+        drop(inner);
+        self.abort();
     }
 
     /// What was left when the copy had to be ended for it (`Inner::is_stuck`), or now
@@ -3509,6 +3554,7 @@ impl Sched {
                 }
             }
             if g.finished() {
+                g.seen_finished = true;
                 self.tune_cv.notify_one();
                 return Some(Item::Exit);
             }
@@ -3527,9 +3573,7 @@ impl Sched {
                 let (inner, waited) = self.cv.wait_timeout(g, Self::STUCK).unwrap();
                 g = inner;
                 if waited.timed_out() && g.is_stuck() {
-                    let _ = self.left_over.set(g.left());
-                    drop(g);
-                    self.abort();
+                    self.give_up(g);
                     g = self.inner.lock().unwrap();
                 }
             } else {

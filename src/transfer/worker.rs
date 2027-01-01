@@ -503,7 +503,7 @@ impl Worker {
     pub(super) fn run_inner(&mut self) -> Result<()> {
         let mut first_item = true;
         let upload_only = self.lent.and_then(|_| self.sched.upload_with_companions());
-        let mut works = Some(self.sched.works());
+        let mut works = self.sched.works();
         loop {
             if self.is_outdated() {
                 // Every reply must be read before the connections close.
@@ -513,22 +513,26 @@ impl Worker {
                 // A parked worker keeps no publication waiting, nor a range
                 // read buffer.
                 self.settle_between_items(true)?;
-                self.job_access = None;
-                self.src.release_read_buffer();
-                let _parked = self
-                    .observation
-                    .as_ref()
-                    .map(|a| a.span(crate::transfer_observations::Stage::Parked));
-                // Parked by the tuner: keep the connections, take no work.
-                let sched = self.sched.clone();
-                drop(works.take());
-                if !self
-                    .gate
-                    .park(self.id, || sched.is_aborted() || sched.finished())
-                {
-                    return Ok(());
+                if works.park() {
+                    self.job_access = None;
+                    self.src.release_read_buffer();
+                    let _parked = self
+                        .observation
+                        .as_ref()
+                        .map(|a| a.span(crate::transfer_observations::Stage::Parked));
+                    // Parked by the tuner: keep the connections, take no work.
+                    let sched = self.sched.clone();
+                    if !self
+                        .gate
+                        .park(self.id, || sched.is_aborted() || sched.finished())
+                    {
+                        return Ok(());
+                    }
+                    works.unpark();
+                } else {
+                    // Others have left, and that has queued a file again.
+                    self.gate.set_active(self.id + 1);
                 }
-                works.replace(self.sched.works());
             }
             if !self.publications.is_empty() {
                 // Take further work while publications are in flight, but
@@ -852,14 +856,14 @@ impl Worker {
                 return Ok(());
             }
             Item::File(idx) => {
-                // Or forget that it has taken it.
+                // Tests make a worker forget that it has taken a file.
                 #[cfg(debug_assertions)]
                 if std::env::var_os("SYQ_TEST_WORKER_FORGETS")
                     .is_some_and(|name| name.as_encoded_bytes() == self.job(idx).dst().as_slice())
                 {
                     return Ok(());
                 }
-                // Tests make a worker fail unexpectedly while it holds a file.
+                // And fail unexpectedly while it holds one.
                 #[cfg(debug_assertions)]
                 if std::env::var_os("SYQ_TEST_WORKER_PANIC")
                     .is_some_and(|name| name.as_encoded_bytes() == self.job(idx).dst().as_slice())
