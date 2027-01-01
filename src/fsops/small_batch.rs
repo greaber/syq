@@ -2798,7 +2798,7 @@ impl FsOps {
         if let Some(source) = source {
             self.write_patch_stage(source, stage, unobserved)?;
         } else if let Some(clone) = &put.clone_of {
-            self.clone_small_contents(stage, clone, waits_for_source(put), unobserved)
+            self.clone_small_contents(stage, clone, put.expected_hash.is_some(), unobserved)
                 .inspect_err(|_| stream::discard_stage(stage))?;
         } else {
             self.write_small_contents(stage, &put.data, unobserved)?;
@@ -2836,6 +2836,15 @@ impl FsOps {
         Ok(())
     }
 
+    /// Whether `CopyLocal` copies a file of this size between these two
+    /// filesystems without looking for holes, which can make ZFS write out
+    /// what is pending first.
+    #[cfg(target_os = "linux")]
+    fn ignores_holes(&self, source: &File, stage: &SmallStage, size: u64) -> bool {
+        let kind = |file| opened_file_system(file).map_or(0, |(_, fs)| fs.file_system_type);
+        partial::cross_fs_userspace_copy(kind(source), kind(&stage.file), size, true, false)
+    }
+
     /// Copy the registered file into a new stage. Where requested, try
     /// to clone it first. Its name is checked again before publication
     /// (`recheck_clones`).
@@ -2843,7 +2852,7 @@ impl FsOps {
         &self,
         stage: &SmallStage,
         clone: &CloneOf,
-        in_kernel: bool,
+        checked: bool,
         unobserved: Option<&AtomicU64>,
     ) -> Result<()> {
         let (source, metadata) = self
@@ -2879,15 +2888,14 @@ impl FsOps {
             record_test_event("SYQ_TEST_SMALL_CLONES", format_args!("read {size}"))?;
             return buffered();
         }
-        // As CopyLocal does. A copy in the kernel then reads from disk in
-        // larger requests. A clone reads nothing, and this costs it little.
+        // These steps and the looks for holes below are as in CopyLocal.
+        let grouped = clone.method == SmallCopy::InKernel;
+        let in_kernel = grouped || checked;
+        // A file can have few blocks because it is compressed, too.
         #[cfg(target_os = "linux")]
-        if in_kernel {
-            // SAFETY: the descriptor stays open, and the advice changes no data.
-            unsafe {
-                libc::posix_fadvise(source.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL);
-            }
-        }
+        let dense = || {
+            crate::sparse::seek_extent(&source, 0, libc::SEEK_HOLE).is_ok_and(|hole| hole >= size)
+        };
         let copying = unobserved.is_none().then(|| {
             self.operation
                 .span(crate::transfer_observations::Stage::FilesystemCopy)
@@ -2905,10 +2913,8 @@ impl FsOps {
             && metadata.blocks().saturating_mul(512) < size
             && opened_file_system(&source).map_or(true, |(_, fs)| {
                 crate::sparse::Spans::worthwhile(&source, fs.file_system_type, &metadata)
-                    // Btrfs reports few blocks for compressed data, too.
-                    && !crate::sparse::seek_extent(&source, 0, libc::SEEK_HOLE)
-                        .is_ok_and(|hole| hole >= size)
             })
+            && !(grouped && dense())
         {
             return Err(NotCloned::ThisFile.into());
         }
@@ -2919,6 +2925,13 @@ impl FsOps {
         )?;
         #[cfg(target_os = "linux")]
         if in_kernel && cloned.is_err() {
+            if grouped {
+                // The kernel then reads from disk in larger requests.
+                // SAFETY: the descriptor stays open, and the advice changes no data.
+                unsafe {
+                    libc::posix_fadvise(source.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL);
+                }
+            }
             let length = self.stage_length(stage)?;
             let taking = length.as_ref().map(|length| length.alone());
             let copied = basis_copy::DonorCopy::new(&source, &stage.file)
@@ -2940,6 +2953,7 @@ impl FsOps {
                 cloned = Ok(());
             } else if metadata.blocks().saturating_mul(512) < size
                 && crate::sparse::reliable_extent_map(&source, &metadata)
+                && !(grouped && (self.ignores_holes(&source, stage, size) || dense()))
             {
                 // When the kernel refuses, the individual transfer can
                 // still find holes on the range path (notably from ZFS).

@@ -557,22 +557,27 @@ fn larger_files_copied_together_keep_their_holes() {
         file.set_len(size).unwrap();
     }
     write(&t.path("src/dense"), &prng(size as usize, 3));
+    // Where a filesystem compresses this one, it has few blocks as well.
+    write(&t.path("src/text"), &b"words ".repeat(50_000));
     let out = Command::new(env!("CARGO_BIN_EXE_syq"))
         .args(["cp", "--no-progress", "--srcs-in", &t.s("src")])
         .args(["--into", &t.s("dst")])
         // The filesystem refuses to clone.
         .env("SYQ_TEST_DESTINATION_ZFS", "unsynced")
-        .env("SYQ_TEST_SMALL_CLONES", t.path("clones"))
+        .env("SYQ_DEBUG", "1")
         .run()
         .unwrap();
     assert_output_ok(&out);
     assert_same_files(&t.path("src"), &t.path("dst"));
     let file = File::open(t.path("src/a")).unwrap();
     let mount = syq_rooted::fs_caps::file_system_of(&file).unwrap();
+    if batches_checked_files(&t) && matches!(mount.facts().kind, "xfs" | "ext" | "zfs") {
+        // The two with a hole are copied by themselves, and no other.
+        let observed = tuning_observed(&out);
+        let alone = ["local_whole_files", "range_requests"].map(|key| observed[key].as_u64());
+        assert_eq!(alone.iter().flatten().sum::<u64>(), 2, "{observed}");
+    }
     if matches!(mount.facts().kind, "xfs" | "ext") {
-        // Only the dense one was copied with others. The path for single
-        // files finds the holes.
-        assert_eq!(taken_and_read(&t)[0], 1);
         for name in ["a", "b"] {
             let blocks = fs::metadata(t.path("dst").join(name)).unwrap().blocks();
             assert!(blocks * 512 < size / 2, "{name}: {blocks}");

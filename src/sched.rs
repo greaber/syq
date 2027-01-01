@@ -3259,6 +3259,9 @@ impl Sched {
             drop(batch);
             self.notify_takers(g.waiting_workers, left);
             g.files.enter(first, first_size);
+            if first_size > self.small_file_limit.load(Relaxed) {
+                g.large_probing.insert(first);
+            }
             return Some(first);
         }
         None

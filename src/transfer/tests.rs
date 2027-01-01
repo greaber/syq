@@ -4053,6 +4053,7 @@ fn a_mixed_batch_keeps_timed_reads_on_the_sender() {
     assert_eq!(worker.progress.files_done.load(Relaxed), 12);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_local_receiver_copies_larger_files_in_groups_of_their_own() {
     let size = 100 << 10;
@@ -4064,7 +4065,11 @@ fn a_local_receiver_copies_larger_files_in_groups_of_their_own() {
         }
         let small = sched.push_file(pipeline_job(b"small", 4096));
         sched.scan_done();
-        let src = Arc::new(Mutex::new(PipelineState::default()));
+        // The sender reads on this machine, and for these files not at all.
+        let src = Arc::new(Mutex::new(PipelineState {
+            synchronous: true,
+            ..Default::default()
+        }));
         let dst = Arc::new(Mutex::new(PipelineState {
             latency,
             auto_small_size: Some(size),
@@ -4120,6 +4125,56 @@ fn a_local_receiver_copies_larger_files_in_groups_of_their_own() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_group_of_larger_files_leaves_existing_ones_to_other_workers() {
+    let sched = Arc::new(Sched::new(1 << 20, 1 << 20));
+    for i in 0..8 {
+        let mut job = pipeline_job(format!("file{i}").as_bytes(), (100 << 10) - i);
+        if i % 2 == 1 {
+            job.dst_entry = Some(job.entry.to_entry());
+        }
+        sched.push_file(job);
+    }
+    sched.set_mixed_small_limit(LOCAL_FAST_FILE_BYTES);
+    sched.scan_done();
+    let src = Arc::new(Mutex::new(PipelineState::default()));
+    let dst = Arc::new(Mutex::new(PipelineState {
+        auto_small_size: Some(100 << 10),
+        ..Default::default()
+    }));
+    let mut worker = pipeline_worker(&sched, &src, &dst, true);
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.same_host = true;
+    opts.same_machine = true;
+    opts.dst_remote = false;
+    opts.block = 1 << 20;
+    let _ = opts.small_file_copies.set(SmallFileCopies {
+        clone_all: false,
+        checked_from: None,
+        read_from: None,
+        grouped_from: Some(1),
+    });
+    worker.gate = Gate::new(1);
+    worker.fast_batch_files = 64;
+    let item = sched.next();
+    worker.process_item(item).unwrap();
+    // The new ones are copied, and nothing was done about the others.
+    assert!(worker.grouped);
+    assert_eq!(worker.progress.files_done.load(Relaxed), 4);
+    let sent = dst.lock().unwrap().requests.len();
+    assert!((1..=4).contains(&sent), "{sent}");
+    let mut left: Vec<_> = (0..4)
+        .map(|_| match sched.next() {
+            Item::File(idx) => idx,
+            _ => panic!("missing a file"),
+        })
+        .collect();
+    left.sort();
+    assert_eq!(left, [1, 3, 5, 7]);
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn only_plain_new_files_on_the_source_device_are_copied_in_groups() {
     type Change = fn(&mut FileJob, &mut Opts);
@@ -4165,7 +4220,7 @@ fn only_plain_new_files_on_the_source_device_are_copied_in_groups() {
         });
         change(&mut job, opts);
         sched.push_file(job);
-        let expected = cfg!(target_os = "linux") && ["plain", "largest"].contains(&name);
+        let expected = ["plain", "largest"].contains(&name);
         assert_eq!(worker.fast_eligible(0), expected, "{name}");
     }
 }

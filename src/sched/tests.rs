@@ -2684,6 +2684,37 @@ fn a_batch_of_larger_files_leaves_the_small_ones() {
 }
 
 #[test]
+fn a_larger_file_taken_from_another_batch_still_counts_as_large() {
+    let sched = Arc::new(Sched::new(1 << 20, 1 << 20));
+    sched.set_small_file_limit(128);
+    for i in 0..3 {
+        sched.push_file(test_job(format!("{i}").as_bytes(), 300));
+    }
+    sched.set_mixed_small_limit(128);
+    sched.scan_done();
+    let Item::File(first) = sched.next() else {
+        panic!("missing first file")
+    };
+    assert_eq!(sched.begin_fast_batch(1, 3), 3);
+    let mut batch = vec![first];
+    batch.extend(sched.take_sizes_near(first, 129..=400, 2, u64::MAX));
+    sched.mark_fast(2);
+    let copying = sched.begin_large_batch(&batch).unwrap();
+    let files = batch.iter().map(|&idx| (300, idx)).collect();
+    let (_, shared) = sched.share_fast_groups(files, [0..1, 1..2, 2..3].into());
+    let Item::File(stolen) = sched.next() else {
+        panic!("nothing to take")
+    };
+    assert_eq!(stolen, batch[2]);
+    assert_eq!(sched.finish_fast_groups(&shared), [true, true, false]);
+    sched.complete_fast_batch(2);
+    drop(copying);
+    assert!(Sched::has_large_work(&sched.inner.lock().unwrap(), 128));
+    sched.ranges_ready(stolen, Vec::new());
+    assert!(!Sched::has_large_work(&sched.inner.lock().unwrap(), 128));
+}
+
+#[test]
 fn nearby_batches_fill_across_directories_without_skipping_siblings() {
     let sched = Sched::new(64, 128);
     for parent in ["a", "b"] {

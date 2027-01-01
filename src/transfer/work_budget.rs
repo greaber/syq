@@ -59,7 +59,10 @@ impl WorkBudget {
     /// hold up others while there are idle workers.
     pub fn grouped_files() -> Self {
         let mut budget = Self::default();
-        budget.start_with_one_file();
+        budget.limit = WorkSize {
+            bytes: budget.max_bytes,
+            files: 1,
+        };
         budget.set_latency_target(Duration::from_millis(5));
         budget
     }

@@ -962,6 +962,9 @@ impl Worker {
                                 || self.is_done_ahead(i)
                                 || self.digest_candidate(i)
                                 || self.snapshot_candidate(i)
+                                // Others have to go alone, so leave them to
+                                // idle workers.
+                                || first_bytes > most
                             {
                                 self.sched.return_unstarted(Item::File(i));
                                 false
@@ -970,10 +973,8 @@ impl Worker {
                             }
                         });
                         self.sched.mark_fast(fast.len() - 1);
-                        self.grouped = first_bytes > most;
-                        let _large = (self.grouped).then(|| self.sched.begin_large_batch(&fast));
                         let copied = self.copy_claimed(fast, slow, upload, directory);
-                        (self.one_request, self.grouped) = (false, false);
+                        self.one_request = false;
                         copied?;
                     }
                     Way::Alone => {
@@ -2109,6 +2110,8 @@ impl Worker {
             let all = self.sched.jobs.lock().unwrap();
             batch.iter().map(|&i| all.snapshot(i)).collect()
         };
+        self.grouped = (jobs.iter()).any(|job| self.copies_grouped(job, job.dst_entry.as_deref()));
+        let _large = self.grouped.then(|| self.sched.begin_large_batch(batch));
         self.benchmark.small_batches += 1;
         self.benchmark.max_batch_files = self.benchmark.max_batch_files.max(jobs.len() as u64);
         self.benchmark.max_batch_bytes = self
