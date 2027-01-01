@@ -407,8 +407,8 @@ impl Pools {
         // A replacement may request even a tiny object by range. Once
         // small reads have grown the request window, opening a connection
         // per replacement could cost hundreds of handshakes.
-        let replacement = extra_reads.is_some_and(|left| left > 0)
-            && request.headers().contains_key(http::header::RANGE);
+        let replacement =
+            extra_reads.is_some() && request.headers().contains_key(http::header::RANGE);
         if !can_share(request, replacement) {
             return None;
         }
@@ -751,7 +751,23 @@ impl Turn {
             self.opening = None;
             self.origin.lock().unwrap().opening -= 1;
         } else if let (Some(opened), Some(pools)) = (opened, &self.opening) {
-            let (ready, setup) = opened?;
+            let (ready, setup) = match opened {
+                // A peer may close on an HTTP/2 offer instead of picking
+                // HTTP/1.1. If this was the first offer on a source check,
+                // send the HEAD once, on the usual pool.
+                Err(error) if request.method() == Method::HEAD && named_lookup() => {
+                    {
+                        let mut state = self.origin.lock().unwrap();
+                        if !state.ready.is_empty() {
+                            return Err(error);
+                        }
+                        state.http1 = true;
+                    }
+                    pools.connect.ahead.http1(request.uri());
+                    return http1(&usual, request, reuse, true).await;
+                }
+                other => other?,
+            };
             let socket = match ready {
                 Ready::Shared(socket) => {
                     let ahead = &pools.connect.ahead;

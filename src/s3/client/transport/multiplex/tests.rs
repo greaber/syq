@@ -1227,7 +1227,7 @@ async fn negotiate_on_source_check(connector: &SharedHttpConnector, url: &str) -
 #[tokio::test]
 async fn source_heads_can_negotiate_a_connection_for_the_files_to_follow() {
     let peer = Peer::start(8).await;
-    peer.bodies.add_permits(2);
+    peer.bodies.add_permits(3);
     let head = negotiate_on_source_check(&peer.connector(), &peer.url).await;
     assert_eq!(head.headers().get("socket"), Some("0"));
     let body = ByteStream::new(head.into_body()).collect().await.unwrap();
@@ -1238,6 +1238,22 @@ async fn source_heads_can_negotiate_a_connection_for_the_files_to_follow() {
     let read = peer.get().await;
     assert_eq!(read.headers().get("socket"), Some("0"));
     ByteStream::new(read.into_body()).collect().await.unwrap();
+
+    // A replacement in the same plan may ask for the first range
+    // without the whole_object scope around an ordinary small read.
+    let range = Request::get(&peer.url)
+        .header("range", "bytes=0-16383")
+        .body(SdkBody::empty())
+        .unwrap();
+    let read = peer
+        .connector()
+        .call(HttpRequest::try_from(range).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(read.headers().get("socket"), Some("0"));
+    assert_eq!(read.status().as_u16(), 206);
+    let body = ByteStream::new(read.into_body()).collect().await.unwrap();
+    assert_eq!(body.into_bytes().as_ref(), b"read");
 }
 
 #[tokio::test]
@@ -1386,6 +1402,15 @@ async fn answer_on_one_connection(
 
 #[tokio::test]
 async fn source_checks_hand_an_http1_connection_back_for_the_reads() {
+    check_then_read_http1(false).await;
+}
+
+#[tokio::test]
+async fn a_refused_offer_on_a_source_check_leaves_the_http1_pool_usable() {
+    check_then_read_http1(true).await;
+}
+
+async fn check_then_read_http1(reject_offer: bool) {
     let (mut config, trust) = certified();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let ahead = Arc::<Ahead>::default();
@@ -1395,7 +1420,19 @@ async fn source_checks_hand_an_http1_connection_back_for_the_reads() {
     let client = SharedHttpClient::new(transport);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("https://{}/file", listener.local_addr().unwrap());
-    let server = answer_on_one_connection(listener, config, &["HEAD /file", "GET /file"]);
+    let server = async {
+        if reject_offer {
+            let (socket, _) = listener.accept().await.unwrap();
+            let offered =
+                tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), socket)
+                    .await
+                    .unwrap();
+            assert!(offered.client_hello().alpn().unwrap().any(|p| p == b"h2"));
+            // Close before accepting any request. Only the usual
+            // connection should ever see the HEAD.
+        }
+        answer_on_one_connection(listener, config, &["HEAD /file", "GET /file"]).await;
+    };
     let requests = async {
         let connector = client.http_connector(
             &HttpConnectorSettings::builder().build(),

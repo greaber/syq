@@ -7073,6 +7073,8 @@ mod tests {
 
     #[test]
     fn only_direct_named_downloads_count_toward_sharing_source_checks() {
+        use crate::s3::authorization;
+
         let mut copy = download_engine();
         let file = Location::parse("one").unwrap();
         let mut sources = vec![file; 2560];
@@ -7093,6 +7095,13 @@ mod tests {
         copy.options.source_version = Some("version".into());
         assert_eq!(copy.direct_source_checks(&sources), 0);
         copy.options.source_version = None;
+        let request = authorization::request_for(&copy.args, &copy.options).unwrap();
+        let configuration = authorization::Signer::fixture(request).configuration;
+        let (local, _remote) = std::os::unix::net::UnixStream::pair().unwrap();
+        let signer = authorization::Authorization::new("fixture".into(), configuration, local);
+        copy.authorization = Some(Arc::new(signer));
+        assert_eq!(copy.direct_source_checks(&sources), 0);
+        copy.authorization = None;
         copy.options.route = Route::ServerCopy {
             source_bucket: "other".into(),
         };
