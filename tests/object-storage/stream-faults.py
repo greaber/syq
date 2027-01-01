@@ -71,6 +71,10 @@ class Handler(fake_s3.Handler):
                 self.reply(404, b'<Error><Code>NoSuchKey</Code></Error>')
             else:
                 STATE['reads'] = STATE.get('reads', 0) + 1
+                if STATE.get('partial'):
+                    size = len(STATE['existing'])
+                    self.reply(206, STATE['existing'], {'ETag': '"original"', 'Content-Range': f'bytes 0-{size-1}/{size+12}'})
+                    return
                 self.reply(200, STATE['existing'], {'ETag': '"original"', **STATE.get('metadata', {})})
             return
 
@@ -103,6 +107,9 @@ class Handler(fake_s3.Handler):
     def do_PUT(self):
         STATE['writes'] += 1
         data = self.body()
+        if STATE.get('deny_metadata') and self.headers.get('x-amz-copy-source'):
+            self.reply(403, b'<Error><Code>AccessDenied</Code></Error>')
+            return
         if CASE == 'existing-policy' and self.headers.get('x-amz-copy-source'):
             assert self.headers['x-amz-copy-source-if-match'] == '"original"'
             assert urllib.parse.unquote(self.headers['x-amz-copy-source']) == 'bucket/object'
@@ -374,11 +381,14 @@ with tempfile.TemporaryDirectory(prefix='syq-stream-') as temp, Server(('127.0.0
             # object or that the upload is gone. The object is the right one, and there is nothing
             # to abort any more.
             def loses(flags, **state):
-                for name in ('left', 'abort_error'):
+                for name in ('left', 'abort_error', 'partial', 'deny_metadata'):
                     STATE.pop(name, None)
                 STATE.update(existing=None, parts={}, metadata={}, head_status=404, loses_answer=True, gone=False, aborts=0)
                 STATE.update(state)
-                result = run(put + flags, input=DATA, env=env)
+                source = Path(temp) / 'source'
+                source.write_bytes(DATA)
+                with source.open('rb') as stream:
+                    result = run(put + flags, stdin=stream, env=env)
                 assert STATE['published'] == DATA and STATE['gone']
                 assert STATE['aborts'] >= 1, 'the upload was not aborted'
                 return result
@@ -397,6 +407,18 @@ with tempfile.TemporaryDirectory(prefix='syq-stream-') as temp, Server(('127.0.0
                 failure(result)
                 assert b'destination may have completed' in result.stderr, result.stderr
                 assert b'NoSuchUpload' in result.stderr, result.stderr
+            # What is there may be longer than what came.
+            for upload_first in (False, True):
+                result = loses(['--if-exists=error-if-different'], upload_first=upload_first, partial=True)
+                failure(result)
+                assert b'only a part' in result.stderr, result.stderr
+            # It is the right one, but its metadata cannot be changed.
+            for upload_first in (False, True):
+                flags = ['--if-exists=error-if-different', '--copy-metadata=mtime']
+                result = loses(flags, upload_first=upload_first, head_status=200, deny_metadata=True)
+                failure(result)
+                assert b'AccessDenied' in result.stderr, result.stderr
+                assert (b'NoSuchUpload' in result.stderr) == upload_first, result.stderr
             # Without the option, nothing tells whether the right object is there.
             result = loses([], upload_first=False)
             failure(result)

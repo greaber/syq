@@ -1046,10 +1046,13 @@ async fn upload(
                 metadata_update,
             ))
             .await;
-            if gone && accepted.is_err() {
-                return Err(error.into_service_error()).context(MAY_BE_COMPLETE);
-            }
-            accepted?;
+            accepted.map_err(|other| match gone {
+                true => {
+                    let first = anyhow::Error::new(error.into_service_error());
+                    other.context(format!("{MAY_BE_COMPLETE}: {first:#}"))
+                }
+                false => other,
+            })?;
             plan.session.abort(&plan.key, &id).await?;
         } else {
             return Err(error.into_service_error()).context(MAY_BE_COMPLETE);
@@ -1117,6 +1120,11 @@ async fn accept_existing(
                 }
                 Err(e) => return Err(e.into()),
             };
+            anyhow::ensure!(
+                object.content_range().is_none(),
+                "S3 returned only a part of the destination object, which may differ: {}",
+                plan.key
+            );
             anyhow::ensure!(
                 object.content_length() == Some(expected_len as i64),
                 "destination contents differ: {} (--if-exists=error-if-different)",
