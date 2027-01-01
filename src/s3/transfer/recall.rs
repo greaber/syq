@@ -146,7 +146,10 @@ impl Engine {
             let open = || self.open_seen(prefix, Some(plan.len()));
             self.seen.get_or_init(open);
         }
-        self.expect_uploads(plan);
+        // All of a new target has been expected.
+        if !self.target_is_new() {
+            self.expect_uploads(plan);
+        }
         // For so few, it only tells which large files need not be read again.
         let Some(seen) = self.seen.get().filter(|_| recalls && !few) else {
             return Ok(false);
@@ -245,7 +248,7 @@ impl Engine {
     }
     /// Have connections opened for the files of `plan` that will be sent at once. Those
     /// that need nothing according to the records will not.
-    fn expect_uploads(&self, plan: &[Source]) {
+    pub(super) fn expect_uploads(&self, plan: &[Source]) {
         // The connections must not take descriptors that the files need.
         let limit = self.object_limit();
         let room = tuning::small_object_capacity(0).unwrap_or(0);

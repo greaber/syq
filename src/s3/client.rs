@@ -215,8 +215,9 @@ impl ControlLatency {
         }
     }
 }
+/// When a request was sent, and whether another had been answered before.
 #[derive(Debug)]
-struct ControlStart(tokio::time::Instant);
+struct ControlStart(tokio::time::Instant, bool);
 impl aws_smithy_types::config_bag::Storable for ControlStart {
     type Storer = aws_smithy_types::config_bag::StoreReplace<Self>;
 }
@@ -362,8 +363,11 @@ impl Intercept for ControlLatency {
         if request.method() == "HEAD"
             || (request.method() == "GET" && request.uri().contains("list-type="))
         {
+            let later = self
+                .seen_response
+                .load(std::sync::atomic::Ordering::Relaxed);
             cfg.interceptor_state()
-                .store_put(ControlStart(tokio::time::Instant::now()));
+                .store_put(ControlStart(tokio::time::Instant::now(), later));
         }
         Ok(())
     }
@@ -384,19 +388,18 @@ impl Intercept for ControlLatency {
                 self.samples.observe_google();
             }
         }
-        if let Some(ControlStart(start)) = cfg.load::<ControlStart>() {
+        if let Some(&ControlStart(start, later)) = cfg.load::<ControlStart>() {
             let held = response.extension::<transport::Held>().is_some();
             if !held && ((200..300).contains(&status) || status == 404) {
                 let signing = response
                     .extension::<super::authorization::SigningWait>()
                     .map_or(Duration::ZERO, |wait| wait.0);
                 let elapsed = start.elapsed().saturating_sub(signing);
-                // The first response may include connection setup; see
-                // `ControlSamples`.
-                if self
-                    .seen_response
-                    .swap(true, std::sync::atomic::Ordering::Relaxed)
-                {
+                // The first requests, of which several can go at once, may
+                // include connection setup; see `ControlSamples`.
+                self.seen_response
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                if later {
                     self.samples.observe(elapsed);
                 } else {
                     self.samples.observe_first(elapsed);

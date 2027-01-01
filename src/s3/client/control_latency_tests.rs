@@ -46,6 +46,10 @@ impl HttpConnector for Responses {
 }
 
 fn client(control: Arc<ControlSamples>) -> Client {
+    client_of(control, SharedHttpConnector::new(Responses))
+}
+
+fn client_of(control: Arc<ControlSamples>, answers: SharedHttpConnector) -> Client {
     Client::from_conf(
         aws_sdk_s3::config::Builder::new()
             .behavior_version_latest()
@@ -54,7 +58,7 @@ fn client(control: Arc<ControlSamples>) -> Client {
                 "test", "test", None, None, "fixture",
             ))
             .retry_config(RetryConfig::disabled())
-            .http_client(http_client_fn(|_, _| SharedHttpConnector::new(Responses)))
+            .http_client(http_client_fn(move |_, _| answers.clone()))
             .interceptor(ControlLatency::new(control))
             .build(),
     )
@@ -135,6 +139,41 @@ async fn latency_uses_individual_control_responses_and_ignores_errors_and_data()
         .await
         .is_err());
     assert_eq!(control.fastest(), 1_000_000);
+}
+
+/// Answers a HEAD after 30 ms and a listing after 50 ms.
+#[derive(Debug, Clone)]
+struct Together;
+impl HttpConnector for Together {
+    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+        let head = request.method() == "HEAD";
+        HttpConnectorFuture::new(async move {
+            tokio::time::sleep(Duration::from_millis(if head { 30 } else { 50 })).await;
+            let body = "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
+            let mut response = HttpResponse::new(200.try_into().unwrap(), SdkBody::from(body));
+            let length = if head { 0 } else { body.len() };
+            response
+                .headers_mut()
+                .insert("content-length", length.to_string());
+            Ok(response)
+        })
+    }
+}
+
+/// Each of them opens a connection. So the slower one tells nothing that the other
+/// does not.
+#[tokio::test(start_paused = true)]
+async fn the_first_requests_can_go_at_once() {
+    let control = Arc::<ControlSamples>::default();
+    let client = client_of(control.clone(), SharedHttpConnector::new(Together));
+    let head = || client.head_object().bucket("bucket").key("key").send();
+    let list = || client.list_objects_v2().bucket("bucket").send();
+    let (head, listed) = tokio::join!(head(), list());
+    assert!(head.is_ok() && listed.is_ok());
+    assert_eq!(control.fastest(), 30_000_000);
+    // A later one finds a connection.
+    list().await.unwrap();
+    assert_eq!(control.fastest(), 50_000_000);
 }
 
 /// How long the fake storage service takes to answer, and how long the fake
