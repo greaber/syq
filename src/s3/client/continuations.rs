@@ -41,7 +41,7 @@ pub(in crate::s3) fn previewing() -> bool {
     PREVIEW.try_with(|_| ()).is_ok()
 }
 
-/// Stop the first poll at submission. The HTTP/2 driver can send and
+/// Stop the first poll at submission. The connection driver can send and
 /// buffer a response while the SDK waits for the caller to need it.
 /// Only then can the SDK prepare a retry.
 pub(super) async fn submitted() {
@@ -165,8 +165,8 @@ impl<'a> Continuations<'a> {
             return current.result.await;
         };
         let mut next = start(value);
-        // Try once on the current connection. If preparation or a
-        // stream would have to wait, discard the attempt. In particular
+        // Try once on an existing connection. If preparation or sending
+        // would have to wait, discard the attempt. In particular
         // do not hold a signed request until the preceding page finishes.
         let sent = PREVIEW
             .scope(Cell::new(false), async {
