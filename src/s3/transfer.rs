@@ -635,6 +635,34 @@ fn explicit_directory(selection: SourceSelection) -> bool {
     )
 }
 
+/// The lookup iterator and the planner share this hint. Each lookup
+/// takes its own copy when admitted, before it moves to another task.
+struct SourceChecks {
+    names: std::sync::atomic::AtomicUsize,
+    dry_run: bool,
+}
+
+impl SourceChecks {
+    fn new(names: usize, dry_run: bool) -> Self {
+        Self {
+            names: names.into(),
+            dry_run,
+        }
+    }
+
+    fn sharing(&self) -> usize {
+        self.names.load(Relaxed)
+    }
+
+    fn planned(&self, size: u64) {
+        // Large reads use HTTP/1.1. Use the remaining checks to
+        // establish connections that the reads can reuse.
+        if !self.dry_run && size > super::tuning::FIRST_TRIP {
+            self.names.store(0, Relaxed);
+        }
+    }
+}
+
 /// The most sources that the open files leave room to look up at once. Each
 /// lookup may need its own connection.
 fn lookup_room() -> usize {
@@ -3857,8 +3885,7 @@ impl Engine {
         let mapped = self.args.mapping.input.is_some();
         let several = locations.len() > 1 && self.options.source_version.is_none();
         let download = self.options.route == Route::Download;
-        let direct_names =
-            std::sync::atomic::AtomicUsize::new(self.direct_source_checks(locations));
+        let checks = SourceChecks::new(self.direct_source_checks(locations), self.args.dry_run);
         let named = download && locations.iter().any(|l| !explicit_directory(l.selection));
         let most = if mapped {
             lookup_room()
@@ -3877,7 +3904,7 @@ impl Engine {
         let target: Arc<str> = destination_prefix.into();
         let lookups = selectors.map(|selector| {
             let (engine, base, matcher) = (self.clone(), base.clone(), matcher.clone());
-            let direct_names = direct_names.load(Relaxed);
+            let direct_names = checks.sharing();
             let (destination, target) = (destination.cloned(), target.clone());
             let start = early.take();
             async move {
@@ -4014,15 +4041,6 @@ impl Engine {
                 early,
                 started,
             ) = selector?;
-            // Large reads use HTTP/1.1. Use the remaining checks to
-            // establish connections that the reads can reuse.
-            if !self.args.dry_run
-                && exact
-                    .as_ref()
-                    .is_some_and(|object| object.size > super::tuning::FIRST_TRIP)
-            {
-                direct_names.store(0, Relaxed);
-            }
             start = start.or(started);
             let (mut first, early) = match early {
                 Some(Early::Page(page)) => (Some(page), None),
@@ -4241,6 +4259,9 @@ impl Engine {
                 }
                 if track_empty_markers {
                     undecided_where.push(judged.selected.is_none());
+                }
+                if !from_listing {
+                    checks.planned(size);
                 }
                 out.push(Download {
                     expression_path: judged.expression_path,
@@ -7117,6 +7138,21 @@ mod tests {
             source_bucket: "other".into(),
         };
         assert_eq!(copy.direct_source_checks(&sources), 0);
+    }
+
+    #[test]
+    fn only_a_planned_large_read_ends_sharing_for_later_checks() {
+        let last = super::super::tuning::FIRST_TRIP;
+        for dry_run in [false, true] {
+            let checks = SourceChecks::new(8192, dry_run);
+            checks.planned(last);
+            assert_eq!(checks.sharing(), 8192);
+            checks.planned(last + 1);
+            let later = if dry_run { 8192 } else { 0 };
+            assert_eq!(checks.sharing(), later);
+            checks.planned(1);
+            assert_eq!(checks.sharing(), later);
+        }
     }
 
     /// A listing shows an object that the `file` could be a copy of.

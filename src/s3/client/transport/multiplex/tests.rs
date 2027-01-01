@@ -1268,6 +1268,31 @@ async fn source_heads_can_negotiate_a_connection_for_the_files_to_follow() {
 }
 
 #[tokio::test]
+async fn a_source_check_can_use_an_open_stream_if_another_connection_fails() {
+    let mut peer = Peer::start(8).await;
+    peer.bodies.add_permits(2);
+    let connector = peer.connector();
+    let first = negotiate_on_source_check(&connector, &peer.url).await;
+    assert_eq!(first.headers().get("socket"), Some("0"));
+    ByteStream::new(first.into_body()).collect().await.unwrap();
+    // Keep serving the established connection but refuse new ones.
+    peer.listener.abort();
+    assert!((&mut peer.listener).await.unwrap_err().is_cancelled());
+    source_metadata(8192, async {
+        let head = Request::head(&peer.url).body(SdkBody::empty()).unwrap();
+        let _busy = peer.pools.choose(&head).unwrap();
+        // Two checks at once would normally grow the pool.
+        assert!(peer.pools.choose(&head).unwrap().opening.is_some());
+        let response = connector
+            .call(HttpRequest::try_from(head).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.headers().get("socket"), Some("0"));
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn shared_source_checks_do_not_count_as_shared_reads() {
     let budget = Arc::new(crate::s3::tuning::Budget::new(None, None));
     let peer = Peer::start(8).await;
@@ -1411,17 +1436,28 @@ async fn answer_on_one_connection(
     }
 }
 
+enum Offer {
+    SelectHttp1,
+    Reject,
+    Ignore,
+}
+
 #[tokio::test]
 async fn source_checks_hand_an_http1_connection_back_for_the_reads() {
-    check_then_read_http1(false).await;
+    check_then_read_http1(Offer::SelectHttp1).await;
 }
 
 #[tokio::test]
 async fn a_refused_offer_on_a_source_check_leaves_the_http1_pool_usable() {
-    check_then_read_http1(true).await;
+    check_then_read_http1(Offer::Reject).await;
 }
 
-async fn check_then_read_http1(reject_offer: bool) {
+#[tokio::test]
+async fn a_source_check_can_use_http1_when_the_offer_times_out() {
+    check_then_read_http1(Offer::Ignore).await;
+}
+
+async fn check_then_read_http1(offer: Offer) {
     let (mut config, trust) = certified();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let ahead = Arc::<Ahead>::default();
@@ -1432,17 +1468,24 @@ async fn check_then_read_http1(reject_offer: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("https://{}/file", listener.local_addr().unwrap());
     let server = async {
-        if reject_offer {
+        let mut stalled = None;
+        if !matches!(offer, Offer::SelectHttp1) {
             let (socket, _) = listener.accept().await.unwrap();
             let offered =
                 tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), socket)
                     .await
                     .unwrap();
             assert!(offered.client_hello().alpn().unwrap().any(|p| p == b"h2"));
-            // Close before accepting any request. Only the usual
-            // connection should ever see the HEAD.
+            if matches!(offer, Offer::Ignore) {
+                // Leave this handshake unanswered until the copy finishes.
+                stalled = Some(offered);
+                tokio::time::pause();
+                tokio::time::advance(CONNECT_TIMEOUT + Duration::from_secs(1)).await;
+                tokio::time::resume();
+            }
         }
         answer_on_one_connection(listener, config, &["HEAD /file", "GET /file"]).await;
+        drop(stalled);
     };
     let requests = async {
         let connector = client.http_connector(
@@ -1458,7 +1501,7 @@ async fn check_then_read_http1(reject_offer: bool) {
         })
         .await;
     };
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(CONNECT_TIMEOUT + Duration::from_secs(5), async {
         tokio::join!(server, requests);
     })
     .await

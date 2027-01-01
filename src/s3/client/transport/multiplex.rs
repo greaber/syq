@@ -739,37 +739,35 @@ impl Turn {
         let opened = match &self.opening {
             Some(pools) => {
                 let open = Box::pin(pools.open(request.uri().clone()));
-                let opened = tokio::time::timeout(CONNECT_TIMEOUT, open).await;
-                Some(opened.map_err(|_| ConnectorError::timeout(ConnectTimedOut.into()))?)
+                let opened = tokio::time::timeout(CONNECT_TIMEOUT, open)
+                    .await
+                    .unwrap_or_else(|_| Err(ConnectorError::timeout(ConnectTimedOut.into())));
+                Some(opened)
             }
             None => None,
         };
-        let mut held = opened.as_ref().is_some_and(|opened| {
-            let error = opened.as_ref().err();
-            error.is_some_and(|error| ports::is_shortage(error))
-        });
-        if held {
+        let error = opened.as_ref().and_then(|result| result.as_ref().err());
+        let mut held = error.is_some_and(|error| ports::is_shortage(error));
+        if held || (error.is_some() && request.method() == Method::HEAD && named_lookup()) {
             // Go on without another connection.
-            self.opening = None;
-            self.origin.lock().unwrap().opening -= 1;
-        } else if let (Some(opened), Some(pools)) = (opened, &self.opening) {
-            let (ready, setup) = match opened {
-                // A peer may close on an HTTP/2 offer instead of picking
-                // HTTP/1.1. If this was the first offer on a source check,
-                // send the HEAD once, on the usual pool.
-                Err(error) if request.method() == Method::HEAD && named_lookup() => {
-                    {
-                        let mut state = self.origin.lock().unwrap();
-                        if !state.ready.is_empty() {
-                            return Err(error);
-                        }
-                        state.http1 = true;
-                    }
+            let pools = self.opening.take().unwrap();
+            let mut state = self.origin.lock().unwrap();
+            state.opening -= 1;
+            if !held {
+                // Offering HTTP/2 is optional. No HEAD has been sent yet.
+                // Use a spare stream or the usual pool. If there is no
+                // shared connection, stop probing this origin.
+                if let Choice::Ready(socket) = state.best(false) {
+                    socket.busy.fetch_add(1, Relaxed);
+                    self.socket = Some(socket);
+                } else if state.ready.is_empty() {
+                    state.http1 = true;
+                    drop(state);
                     pools.connect.ahead.http1(request.uri());
-                    return http1(&usual, request, reuse, true).await;
                 }
-                other => other?,
-            };
+            }
+        } else if let (Some(opened), Some(pools)) = (opened, &self.opening) {
+            let (ready, setup) = opened?;
             let socket = match ready {
                 Ready::Shared(socket) => {
                     let ahead = &pools.connect.ahead;
