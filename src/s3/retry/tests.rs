@@ -191,6 +191,7 @@ async fn bulk_throttling_recovers_after_more_than_two_retries_and_honors_zero() 
             .map(|key| Target {
                 key: key.into(),
                 version: None,
+                etag: None,
             })
             .collect();
         let mut results = Vec::new();

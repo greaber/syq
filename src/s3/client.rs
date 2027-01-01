@@ -1762,36 +1762,66 @@ pub(super) struct Listing {
 
 type TimedListingObject = (String, u64, Option<(i64, u32)>);
 
-// Store timestamps with their keys when requested. Plain listings retain the
-// compact pair representation and pay no per-object cost for unused times.
+/// What tells an object from another one with its key, as far as a listing or a HEAD
+/// shows: its size, when it was stored, and its ETag.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Looks {
+    pub size: u64,
+    pub modified: Option<(i64, u32)>,
+    pub etag: Option<Box<str>>,
+}
+
+/// What to keep of each listed object beside its key and size.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) enum Retain {
+    /// Nothing, which costs nothing.
+    #[default]
+    Size,
+    Time,
+    Looks,
+}
+
 enum ListingObjects {
     Plain(Vec<(String, u64)>),
     Timed(Vec<TimedListingObject>),
+    Whole(Vec<(String, Looks)>),
 }
 impl ListingObjects {
-    fn new(retain_times: bool) -> Self {
-        if retain_times {
-            Self::Timed(Vec::new())
-        } else {
-            Self::Plain(Vec::new())
+    fn new(retain: Retain) -> Self {
+        match retain {
+            Retain::Size => Self::Plain(Vec::new()),
+            Retain::Time => Self::Timed(Vec::new()),
+            Retain::Looks => Self::Whole(Vec::new()),
         }
     }
-    fn push(&mut self, key: String, size: u64, time: Option<(i64, u32)>) {
+    fn push(&mut self, entry: super::listing::engine::Entry) {
+        let (key, size, modified) = (entry.key, entry.size, entry.last_modified);
         match self {
             Self::Plain(objects) => objects.push((key, size)),
-            Self::Timed(objects) => objects.push((key, size, time)),
+            Self::Timed(objects) => objects.push((key, size, modified)),
+            Self::Whole(objects) => {
+                let etag = entry.etag.map(String::into_boxed_str);
+                let looks = Looks {
+                    size,
+                    modified,
+                    etag,
+                };
+                objects.push((key, looks));
+            }
         }
     }
     fn is_empty(&self) -> bool {
         match self {
             Self::Plain(objects) => objects.is_empty(),
             Self::Timed(objects) => objects.is_empty(),
+            Self::Whole(objects) => objects.is_empty(),
         }
     }
     fn sort(&mut self) {
         match self {
             Self::Plain(objects) => objects.sort_unstable_by(|a, b| a.0.cmp(&b.0)),
             Self::Timed(objects) => objects.sort_unstable_by(|a, b| a.0.cmp(&b.0)),
+            Self::Whole(objects) => objects.sort_unstable_by(|a, b| a.0.cmp(&b.0)),
         }
     }
     /// Where these objects are, once sorted, and those with the keys `taken`.
@@ -1799,10 +1829,12 @@ impl ListingObjects {
         let count = match self {
             Self::Plain(objects) => objects.len(),
             Self::Timed(objects) => objects.len(),
+            Self::Whole(objects) => objects.len(),
         };
         let key = |at: usize| match self {
             Self::Plain(objects) => objects[at].0.as_str(),
             Self::Timed(objects) => objects[at].0.as_str(),
+            Self::Whole(objects) => objects[at].0.as_str(),
         };
         if taken.is_empty() {
             return Expected::new(store, store.order(), prefix, count, key);
@@ -1821,17 +1853,42 @@ impl Listing {
                 .into_iter()
                 .map(|(key, size, _)| (key, size))
                 .collect(),
+            ListingObjects::Whole(objects) => objects
+                .into_iter()
+                .map(|(key, looks)| (key, looks.size))
+                .collect(),
         }
     }
     pub fn into_entries(self) -> impl Iterator<Item = TimedListingObject> {
-        let (plain, timed) = match self.objects {
-            ListingObjects::Plain(objects) => (objects, Vec::new()),
-            ListingObjects::Timed(objects) => (Vec::new(), objects),
-        };
+        let (mut plain, mut timed, mut whole) = (Vec::new(), Vec::new(), Vec::new());
+        match self.objects {
+            ListingObjects::Plain(objects) => plain = objects,
+            ListingObjects::Timed(objects) => timed = objects,
+            ListingObjects::Whole(objects) => whole = objects,
+        }
+        let plain = plain.into_iter().map(|(key, size)| (key, size, None));
+        let whole = whole.into_iter();
         plain
-            .into_iter()
-            .map(|(key, size)| (key, size, None))
             .chain(timed)
+            .chain(whole.map(|(key, looks)| (key, looks.size, looks.modified)))
+    }
+    /// The objects with what the listing was to keep of them.
+    pub fn into_looks(self) -> Vec<(String, Looks)> {
+        if let ListingObjects::Whole(objects) = self.objects {
+            return objects;
+        }
+        let looks = |(key, size, modified)| {
+            let etag = None;
+            (
+                key,
+                Looks {
+                    size,
+                    modified,
+                    etag,
+                },
+            )
+        };
+        self.into_entries().map(looks).collect()
     }
 }
 
@@ -1889,7 +1946,7 @@ pub(super) async fn list_sharing(
 #[derive(Default)]
 pub(super) struct ListOptions<'a> {
     pub matcher: Option<&'a ignore::gitignore::Gitignore>,
-    pub retain_times: bool,
+    pub retain: Retain,
     pub slots: Option<&'a tokio::sync::Semaphore>,
     /// The request limit its pages count against, if any.
     pub requests: Option<&'a std::sync::Arc<super::tuning::Budget>>,
@@ -2016,7 +2073,7 @@ impl std::error::Error for OtherService {}
 /// turn a flat listing into an unbounded walk.
 const LOOKAHEAD_PROBES: usize = 4;
 
-/// Like [`list`], optionally keeping each object's LIST timestamp. With
+/// Like [`list`], optionally keeping more of what the listing shows of each object. With
 /// `matcher`, ignored objects are left out and counted, and an ignored
 /// directory counts once however many objects it holds, as in a filesystem
 /// walk. The listing can then skip ignored directories without enumerating
@@ -2031,7 +2088,7 @@ pub(super) async fn list_limited(
 ) -> Result<Listing> {
     let ListOptions {
         matcher,
-        retain_times,
+        retain,
         slots,
         requests,
         pending,
@@ -2384,7 +2441,7 @@ pub(super) async fn list_limited(
             subtree: &subtree,
             probes: AtomicUsize::new(if fallback { 0 } else { LOOKAHEAD_PROBES }),
         });
-        let mut objects = ListingObjects::new(retain_times);
+        let mut objects = ListingObjects::new(retain);
         store.ranges.store(false, Relaxed);
         if plan.is_some() || ahead {
             let mut emit = |entry: engine::Entry| {
@@ -2394,7 +2451,7 @@ pub(super) async fn list_limited(
                     seen.listed(&entry);
                 }
                 if let Some(entry) = given.offer(entry, prefix, store.offers())? {
-                    objects.push(entry.key, entry.size, entry.last_modified);
+                    objects.push(entry);
                 }
                 store.began.store(given.any, Relaxed);
                 Ok(())
@@ -2444,7 +2501,7 @@ pub(super) async fn list_limited(
                     }
                 }
             }
-            objects = ListingObjects::new(retain_times);
+            objects = ListingObjects::new(retain);
         }
         let mut excluded = 0;
         let mut subtrees = HashSet::new();
@@ -2476,7 +2533,7 @@ pub(super) async fn list_limited(
                             seen.listed(&entry);
                         }
                         if let Some(entry) = given.offer(entry, prefix, store.offers())? {
-                            objects.push(entry.key, entry.size, entry.last_modified);
+                            objects.push(entry);
                         }
                         store.began.store(given.any, Relaxed);
                     }

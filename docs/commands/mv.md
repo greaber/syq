@@ -153,8 +153,13 @@ file, a symlink, or what a directory holds just for the moment in which syq read
 it. USB sticks and memory cards (FAT and exFAT) and FUSE filesystems such as SSHFS
 can give a file another inode number at any time. There, syq goes without that,
 and by the name of a directory, and misses that another one like it has taken its
-place. An S3 object overwritten at the same key is still removed. So don't change
-files while a move runs.
+place.
+
+For objects in a bucket, syq goes by the size, the ETag and the time in a listing
+that it makes right before it removes them. AWS checks the ETag once more as it
+deletes an object. Other services don't, so syq misses an object that is replaced
+after that listing. Anywhere, it misses what a listing doesn't show, such as new
+tags. So don't change files while a move runs.
 
 Moving objects out of a versioned S3 bucket leaves their earlier versions in
 the bucket, where they are still stored and billed until you delete them.

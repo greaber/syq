@@ -33,9 +33,11 @@ OBJECTS = {}
 # Each object's x-amz-meta-* headers, as stored.
 META = {}
 UPLOADS = {}
-# A key whose first download changes an object: (key, data), or None as data
-# to delete it.
+# A key whose first download or copy changes an object: (key, data), or None as
+# data to delete it.
 ON_GET = {}
+# The objects that were stored a second after the others.
+LATER = set()
 # A prefix whose second listing leaves out an object: its key. Of a move's
 # sources, the removal asks for the first and the third, and the copy for that.
 LEFT_OUT = {}
@@ -69,9 +71,20 @@ def etag(data):
 
 
 def object_headers(key, data):
-    headers = {'ETag': etag(data), 'Last-Modified': 'Sun, 13 Sep 2020 12:26:40 GMT'}
+    headers = {'ETag': etag(data), 'Last-Modified': f'Sun, 13 Sep 2020 12:26:4{int(key in LATER)} GMT'}
     headers.update(META.get(key, {}))
     return headers
+
+
+def read_once(key):
+    if key in ON_GET:
+        changed, contents = ON_GET.pop(key)
+        if contents is None:
+            del OBJECTS[changed]
+        else:
+            if OBJECTS.get(changed) == contents:
+                LATER.add(changed)
+            OBJECTS[changed] = contents
 
 
 def metadata(headers):
@@ -126,12 +139,7 @@ class Handler(fake_s3.Handler):
             ACTIVE['most'] = None
             data = OBJECTS.get(key)
             headers = object_headers(key, data) if data is not None else None
-            if key in ON_GET:
-                changed, contents = ON_GET.pop(key)
-                if contents is None:
-                    del OBJECTS[changed]
-                else:
-                    OBJECTS[changed] = contents
+            read_once(key)
         if data is None:
             self.reply(404, b'<Error><Code>NoSuchKey</Code></Error>')
             return
@@ -175,7 +183,7 @@ class Handler(fake_s3.Handler):
                 data = OBJECTS[key]
             contents.append(f'<Contents><Key>{escape(key)}</Key><Size>{len(data)}</Size>'
                             f'<ETag>{escape(etag(data))}</ETag>'
-                            '<LastModified>2020-09-13T12:26:40.000Z</LastModified></Contents>')
+                            f'<LastModified>2020-09-13T12:26:4{int(key in LATER)}.000Z</LastModified></Contents>')
         body = ('<ListBucketResult>' + ('' if unsaid else ending)
                 + ''.join(contents)
                 + ''.join(f'<CommonPrefixes><Prefix>{escape(p)}</Prefix></CommonPrefixes>' for p in prefixes)
@@ -224,6 +232,7 @@ class Handler(fake_s3.Handler):
             else:
                 META[key] = dict(META.get(source, {}))
             OBJECTS[key] = data
+            read_once(source)
         self.reply(200, f'<CopyObjectResult><ETag>{escape(etag(data))}</ETag>'
                         '<LastModified>2020-09-13T12:26:40.000Z</LastModified>'
                         '</CopyObjectResult>'.encode())
@@ -246,6 +255,8 @@ class Handler(fake_s3.Handler):
             self.reply(200, f'<CompleteMultipartUploadResult><ETag>{escape(tag)}</ETag>'
                             '</CompleteMultipartUploadResult>'.encode())
         elif 'delete' in query:
+            # Not every service that is not AWS takes this. Google refuses the batch.
+            assert b'ETag' not in data, data
             names = [element.text or '' for element in ET.fromstring(data).iter()
                      if element.tag.endswith('Key')]
             outcomes = []
@@ -561,6 +572,33 @@ def away_during_upload(s3):
     assert not Path(TEMP, 'followed').is_symlink()
     for name in 'away/other', 'link':
         assert name.encode() in result.stderr, result.stderr
+
+
+def replaced_during_move(s3):
+    """An object that someone else replaces once it has been copied stays, and so does
+    what holds it: to another place, within the bucket, and named by itself."""
+    for to in [], ['--to', 's3://bucket']:
+        for selector in ['--src-dir', 'tree'], ['--src-non-dirs', 'tree/contents', 'tree/again', 'tree/same']:
+            OBJECTS.clear()
+            META.clear()
+            LATER.clear()
+            OBJECTS.update({'tree/contents': b'contents', 'tree/again': b'again', 'tree/same': b'same', 'tree/': b''})
+            ON_GET.update({'tree/contents': ('tree/contents', b'replaced'), 'tree/again': ('tree/again', b'again')})
+            move = ['mv', '--from', 's3://bucket', *s3, *selector, *to, '--into', 'to', '--results-fd=1']
+            result = run(move)
+            assert not ON_GET, ON_GET
+            records = [json.loads(line) for line in result.stdout.splitlines()]
+            kept = sorted(r['path']['value'] for r in records if r['type'] == 'source_kept')
+            assert kept == ['tree/again', 'tree/contents'], records
+            assert records[-1]['entries_kept'] == 2 and records[-1]['removal_status'] == 'success', records
+            assert {key: data for key, data in OBJECTS.items() if key.startswith('tree/')} == {
+                'tree/': b'', 'tree/contents': b'replaced', 'tree/again': b'again'}, OBJECTS
+            assert b'kept 2 entries' in result.stderr, result.stderr
+            # Moving what is left takes the new contents along.
+            run(['mv', '--from', 's3://bucket', *s3, '--srcs-in', 'tree', *to, '--into', 'rest'])
+            assert not any(key.startswith('tree/') and key != 'tree/' for key in OBJECTS), OBJECTS
+            moved = OBJECTS['rest/contents'] if to else Path(TEMP, 'rest/contents').read_bytes()
+            assert moved == b'replaced', moved
 
 
 def written_to_after_upload(s3):
@@ -883,6 +921,7 @@ with tempfile.TemporaryDirectory(prefix='syq-mv-') as TEMP, \
                AWS_SHARED_CREDENTIALS_FILE=os.devnull, HOME=TEMP, SYQ_NO_UPDATE_CHECK='1',
                XDG_CACHE_HOME=os.path.join(TEMP, 'cache'), XDG_CONFIG_HOME=os.path.join(TEMP, 'config'))
     {'mv': mv_case, 'denied-removal': denied_removal, 'away': away_during_upload, 'written': written_to_after_upload,
+     'replaced': replaced_during_move,
      'changed': changed_during_comparison, 'linked-results': linked_results,
      'undecided': undecided, 'unread': unread, 'one-entry': one_entry,
      'pruned-places': pruned_places, 'mounted-places': mounted_places}[CASE](connection(server.server_port))

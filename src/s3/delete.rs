@@ -24,6 +24,17 @@ type Outcome = std::result::Result<u64, Failure>;
 pub(super) struct Target {
     pub key: String,
     pub version: Option<String>,
+    /// Delete the object only if it still has this ETag. Only for a service that is
+    /// known to check it: others ignore it in a batch, or refuse the whole batch.
+    pub etag: Option<String>,
+}
+
+impl Target {
+    /// Whether an error with this `code` says that there is nothing left to delete. A
+    /// service says so only if it was to check the ETag.
+    fn is_gone(&self, code: Option<&str>) -> bool {
+        self.etag.is_some() && code == Some("NoSuchKey")
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -34,6 +45,8 @@ pub(super) struct Failure {
     pub os_kind: Option<&'static str>,
     // Counts bulk operations; SDK transport retries remain internal.
     pub attempts: u64,
+    /// The object does not have the ETag that it was to be deleted with.
+    pub changed: bool,
     bulk_retry: bool,
     throttled: bool,
 }
@@ -46,6 +59,7 @@ impl Failure {
             retryable,
             os_kind,
             attempts: 1,
+            changed: code == Some("PreconditionFailed"),
             bulk_retry: false,
             throttled: super::retry::throttled(code, status),
         }
@@ -60,6 +74,7 @@ impl Failure {
             retryable: "unknown",
             os_kind: None,
             attempts: 0,
+            changed: false,
             bulk_retry: false,
             throttled: false,
         }
@@ -262,6 +277,7 @@ impl Deleter<'_> {
             .bucket(self.bucket)
             .key(&target.key)
             .set_version_id(target.version.clone())
+            .set_if_match(target.etag.clone())
             .send();
         let result = if self.individual {
             super::authorization::deleting(send).await
@@ -282,11 +298,17 @@ impl Deleter<'_> {
                     Ok(1)
                 }
             }
-            Err(error) => Err(Failure::new(
-                format!("{}: {error}", client::failure("S3 removal", &error)),
-                error.as_service_error().and_then(|e| e.code()),
-                error.raw_response().map(|r| r.status().as_u16()),
-            )),
+            Err(error) => {
+                let code = error.as_service_error().and_then(|e| e.code());
+                if target.is_gone(code) {
+                    return Ok(1);
+                }
+                Err(Failure::new(
+                    format!("{}: {error}", client::failure("S3 removal", &error)),
+                    code,
+                    error.raw_response().map(|r| r.status().as_u16()),
+                ))
+            }
         }
     }
 
@@ -298,6 +320,7 @@ impl Deleter<'_> {
                 ObjectIdentifier::builder()
                     .key(&t.key)
                     .set_version_id(t.version.clone())
+                    .set_e_tag(t.etag.clone())
                     .build()
                     .expect("key provided")
             })
@@ -374,6 +397,9 @@ impl Deleter<'_> {
                             }
                         }
                         if let Some(error) = error {
+                            if target.is_gone(error.code()) {
+                                return Ok(1);
+                            }
                             let mut failure = Failure::new(
                                 format!(
                                     "{}: {}",

@@ -66,6 +66,8 @@ struct Entry {
     version: Option<String>,
     marker: bool,
     selector: u64,
+    /// What a listing or a HEAD showed of it. Only for a move, whose sources can change.
+    looks: client::Looks,
 }
 impl Entry {
     fn kind(&self) -> &'static str {
@@ -74,6 +76,18 @@ impl Entry {
         } else {
             "file"
         }
+    }
+    /// A hash of its looks, for `list_for_move`. Some services quote an ETag in one
+    /// answer and not in another.
+    fn state(&self) -> u64 {
+        let (seconds, nanoseconds) = self.looks.modified.unwrap_or_default();
+        let etag = self.looks.etag.as_deref().unwrap_or_default();
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&self.looks.size.to_le_bytes());
+        hasher.update(&seconds.to_le_bytes());
+        hasher.update(&nanoseconds.to_le_bytes());
+        hasher.update(etag.trim_matches('"').as_bytes());
+        u64::from_le_bytes(hasher.finalize().as_bytes()[..8].try_into().unwrap())
     }
 }
 
@@ -131,6 +145,7 @@ async fn versions(
                 version: Some(version.into()),
                 marker,
                 selector: 0,
+                looks: Default::default(),
             });
         }
         // Versions that are not listed would stay behind unnoticed.
@@ -192,7 +207,7 @@ impl Intercept for SkipUnusedHeaders {
     }
 }
 
-async fn present(client: &Client, bucket: &str, key: &str) -> Result<bool> {
+async fn present(client: &Client, bucket: &str, key: &str) -> Result<Option<client::Looks>> {
     match client
         .head_object()
         .bucket(bucket)
@@ -202,13 +217,17 @@ async fn present(client: &Client, bucket: &str, key: &str) -> Result<bool> {
         .send()
         .await
     {
-        Ok(_) => Ok(true),
+        Ok(head) => Ok(Some(client::Looks {
+            size: head.content_length().unwrap_or(0).try_into().unwrap_or(0),
+            modified: head.last_modified().map(|t| (t.secs(), t.subsec_nanos())),
+            etag: head.e_tag().map(Into::into),
+        })),
         Err(error)
             if error
                 .raw_response()
                 .is_some_and(|r| r.status().as_u16() == 404) =>
         {
-            Ok(false)
+            Ok(None)
         }
         Err(error) => {
             let message = client::failure("resolve S3 removal key", &error);
@@ -343,6 +362,7 @@ impl<'a> Lookup<'a> {
         } else {
             format!("{key}/")
         };
+        let mut looks = None;
         let exact = !directory
             && if use_versions {
                 listed.iter().any(|e| {
@@ -350,7 +370,8 @@ impl<'a> Lookup<'a> {
                 })
             } else {
                 let slot = self.requests.acquire().await;
-                slot.run(present(client, bucket, &key)).await?
+                looks = slot.run(present(client, bucket, &key)).await?;
+                looks.is_some()
             };
         if use_versions && exact_version.is_none() && !exact {
             listed.extend(versions(client, &self.requests, bucket, &prefix, false).await?);
@@ -379,17 +400,23 @@ impl<'a> Lookup<'a> {
                     options.concurrency.min(self.requests.capacity()),
                     client::ListOptions {
                         requests: Some(&self.requests),
+                        // Nothing else has to tell them from others.
+                        retain: match args.native.move_fd {
+                            Some(_) => client::Retain::Looks,
+                            None => client::Retain::Size,
+                        },
                         ..Default::default()
                     },
                 )
                 .await?
-                .into_objects()
+                .into_looks()
                 .into_iter()
-                .map(|(key, _)| Entry {
+                .map(|(key, looks)| Entry {
                     key,
                     version: None,
                     marker: false,
                     selector: 0,
+                    looks,
                 })
                 .collect();
                 anyhow::ensure!(
@@ -414,6 +441,7 @@ impl<'a> Lookup<'a> {
                     version: None,
                     marker: false,
                     selector: 0,
+                    looks: looks.unwrap_or_default(),
                 });
             }
         }
@@ -545,10 +573,10 @@ fn finished(
     }
 }
 
-/// For `rm --move-fd`: list the keys the selectors select now, then wait for
-/// `syq mv`'s copy. Returns those that it copied, or None when the move gave
-/// up, so nothing is removed.
-fn list_for_move(args: &Args, fd: i32) -> Result<Option<Listed>> {
+/// For `rm --move-fd`: list the objects the selectors select now, then wait for
+/// `syq mv`'s copy. Returns those that it copied, with their [`Entry::state`], or None
+/// when the move gave up, so nothing is removed.
+fn list_for_move(args: &Args, fd: i32) -> Result<Option<Listed<u64>>> {
     let socket = crate::rm::move_socket(fd)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -595,7 +623,7 @@ fn list_for_move(args: &Args, fd: i32) -> Result<Option<Listed>> {
         }
         let mut keys = Listed::default();
         for entry in entries {
-            keys.insert(object_key(&entry.key));
+            keys.insert_with(object_key(&entry.key), entry.state());
         }
         anyhow::Ok(keys)
     })?;
@@ -605,12 +633,15 @@ fn list_for_move(args: &Args, fd: i32) -> Result<Option<Listed>> {
 }
 
 /// For `rm --move-fd`: split planned entries into those to remove, which
-/// `listed` holds, and the keys created since or not copied, which stay. A
-/// directory marker stays too while it holds such a key.
-fn split_listed(entries: Vec<Entry>, listed: &Listed) -> (Vec<Entry>, Vec<String>) {
+/// `listed` holds, and the keys created or replaced since or not copied, which
+/// stay. A directory marker stays too while it holds such a key.
+///
+/// An object that was replaced between the first listing and the copy stays although
+/// it was copied. If it was replaced after that, the copy has the former contents.
+fn split_listed(entries: Vec<Entry>, listed: &Listed<u64>) -> (Vec<Entry>, Vec<String>) {
     let (listed_entries, new): (Vec<_>, Vec<_>) = entries
         .into_iter()
-        .partition(|entry| listed.contains(&object_key(&entry.key)));
+        .partition(|entry| listed.get(&object_key(&entry.key)) == Some(&entry.state()));
     let new = new.into_iter().map(|entry| entry.key).collect::<Vec<_>>();
     let holding = new
         .iter()
@@ -721,9 +752,22 @@ pub(super) fn run(args: Args) -> Result<i32> {
                 individual: args.storage.remove.individual_deletes(&options, authorization.is_some()),
                 retries: options.retries,
             };
+            // AWS checks the ETag of each object in a batch, which costs nothing.
+            // Cloudflare, Tigris and Backblaze ignore it there, and Google refuses the
+            // batch. Another machine signs for a deletion without this.
+            let conditional = listed.is_some()
+                && authorization.is_none()
+                && listing::aws_bucket(endpoint, &options.bucket);
             let identify = |entry: &Entry| delete::Target {
                 key: entry.key.clone(),
                 version: entry.version.clone(),
+                etag: entry.looks.etag.as_deref().filter(|_| conditional).map(Into::into),
+            };
+            let mut keep = |key: &str| {
+                kept.add(key.as_bytes());
+                if let Some(writer) = progress.results_writer() {
+                    writer.emit_kept(key.as_bytes());
+                }
             };
             if args.dry_run {
                 for entry in &entries {
@@ -739,8 +783,9 @@ pub(super) fn run(args: Args) -> Result<i32> {
                 let split = entries.partition_point(|e| !e.marker);
                 let (data, markers) = entries.split_at(split);
                 deleter
-                    .run(data, identify, &check, |entry, result| {
-                        finished(&args, &progress, &mut summary, entry, result);
+                    .run(data, identify, &check, |entry, result| match result {
+                        Err(failure) if failure.changed => keep(&entry.key),
+                        result => finished(&args, &progress, &mut summary, entry, result),
                     })
                     .await?;
                 if summary.entries_failed == 0 {
@@ -860,10 +905,14 @@ mod tests {
             version: None,
             marker: false,
             selector: 0,
+            looks: client::Looks {
+                etag: Some("\"first\"".into()),
+                ..Default::default()
+            },
         };
         let mut listed = Listed::default();
         for key in ["tree/", "tree/a", "tree/sub/", "tree/sub/b", "tree/other/"] {
-            listed.insert(object_key(key));
+            listed.insert_with(object_key(key), entry(key).state());
         }
         let planned = [
             "tree/",
@@ -883,6 +932,39 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(remove, ["tree/a", "tree/sub/b", "tree/other/"]);
         assert_eq!(new, ["tree/sub/new", "tree/fresh/"]);
+    }
+
+    /// An object that was replaced since stays, whether by other contents or by the
+    /// same ones with other metadata, and so does the marker above it.
+    #[test]
+    fn a_listed_removal_keeps_objects_replaced_since() {
+        let entry = |key: &str, modified: i64, etag: &str| Entry {
+            key: key.to_owned(),
+            version: None,
+            marker: false,
+            selector: 0,
+            looks: client::Looks {
+                size: 3,
+                modified: Some((modified, 0)),
+                etag: Some(etag.into()),
+            },
+        };
+        let mut listed = Listed::default();
+        for key in ["a/", "a/contents", "a/metadata", "b/", "b/quoted"] {
+            let entry = entry(key, 7, "\"first\"");
+            listed.insert_with(object_key(key), entry.state());
+        }
+        let planned = vec![
+            entry("a/", 7, "\"first\""),
+            entry("a/contents", 7, "\"second\""),
+            entry("a/metadata", 8, "\"first\""),
+            entry("b/", 7, "\"first\""),
+            entry("b/quoted", 7, "first"),
+        ];
+        let (remove, kept) = split_listed(planned, &listed);
+        let remove: Vec<_> = remove.into_iter().map(|entry| entry.key).collect();
+        assert_eq!(remove, ["b/", "b/quoted"]);
+        assert_eq!(kept, ["a/contents", "a/metadata"]);
     }
 
     #[test]

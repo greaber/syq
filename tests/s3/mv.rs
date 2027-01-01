@@ -47,6 +47,11 @@ fn mv_keeps_what_was_written_to_after_the_upload() {
     scenario("written");
 }
 
+#[test]
+fn mv_keeps_objects_that_were_replaced_after_they_were_copied() {
+    scenario("replaced");
+}
+
 /// Not only for moves: every command that copies or removes what it lists.
 #[test]
 fn a_listing_that_does_not_say_whether_it_goes_on_loses_nothing() {

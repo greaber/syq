@@ -758,6 +758,7 @@ impl Engine {
             |c| crate::s3::delete::Target {
                 key: c.key.clone().unwrap(),
                 version: None,
+                etag: None,
             },
             || self.check_cancelled(),
             |candidate, result| {
