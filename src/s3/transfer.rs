@@ -1048,9 +1048,9 @@ impl Engine {
             // With nothing left to copy, a worker count that the files would
             // not allow is still refused, before anything is pruned.
             let workers = if plan.is_empty() {
-                self.batch_workers(unchanged.iter().map(|s| s.meta.len), |_| None)?
+                self.upload_workers(&unchanged, |_| None)?
             } else {
-                self.batch_workers(plan.iter().map(|s| s.meta.len), self.probably(&plan))?
+                self.upload_workers(&plan, self.probably(&plan))?
             };
             self.progress
                 .files_total

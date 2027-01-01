@@ -311,6 +311,192 @@ fn taken_and_read(t: &Tmp) -> [usize; 2] {
 }
 
 #[cfg(all(debug_assertions, target_os = "linux"))]
+fn batches_checked_files(t: &Tmp) -> bool {
+    use syq_rooted::fs_traits::{file_system_key, file_system_traits};
+
+    let dir = fs::File::open(&t.0).unwrap();
+    let mount = syq_rooted::fs_caps::file_system_of(&dir).unwrap();
+    let key = file_system_key(&dir, dir.metadata().unwrap().dev());
+    !file_system_traits(&dir, key).synchronous
+        && mount.fsid().iter().any(|b| *b != 0)
+        && matches!(
+            mount.facts().kind,
+            "ext" | "xfs" | "btrfs" | "tmpfs" | "zfs"
+        )
+}
+
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn the_receiver_checks_its_copies_of_small_mapped_files_before_publication() {
+    let t = Tmp::new();
+    let local = batches_checked_files(&t);
+    let mut mapping = String::new();
+    for (name, data) in [("good", b"abc"), ("bad", b"xyz")] {
+        write(&t.path(&format!("src/{name}")), data);
+        let file =
+            hashing::expected_mapping(&t, name, name, Some("md5:900150983cd24fb0d6963f7d28e17f72"));
+        mapping.push_str(&fs::read_to_string(file).unwrap());
+        mapping.push('\n');
+    }
+    write(&t.path("mapping"), mapping.as_bytes());
+    for (dst, args) in [
+        ("new", &[][..]),
+        ("refused", &[][..]),
+        ("sync", &[][..]),
+        ("sparse", &["--sparse"][..]),
+        ("ranges", &["--performance-tuning=copy-path=ranges"][..]),
+        ("limited", &["--resource-limits=bandwidth=1G"][..]),
+    ] {
+        let mut copy = Command::new(env!("CARGO_BIN_EXE_syq"));
+        if dst == "refused" {
+            copy.env("SYQ_TEST_DESTINATION_ZFS", "unsynced")
+                .env("SYQ_TEST_SETTLED_SOURCES", t.path("settled"));
+        } else if dst == "sync" {
+            copy.env("SYQ_TEST_COPY_LOCAL_NFS_SYNC", "1");
+        }
+        let out = copy
+            .args([
+                "cp",
+                "--no-progress",
+                "--open-noatime",
+                "--mapping",
+                &t.s("mapping"),
+            ])
+            .args(["-C", &t.s("src"), "--into", &t.s(dst)])
+            .args(args)
+            .env("SYQ_TEST_SMALL_CLONES", t.path("clones"))
+            .run()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(23), "{dst}: {out:?}");
+        assert_eq!(read(&t.path(dst).join("good")), b"abc");
+        assert!(!t.path(dst).join("bad").exists());
+        let taken = taken_and_read(&t)[0];
+        if dst == "sync" || !args.is_empty() {
+            assert_eq!(taken, 0, "{dst}");
+        } else if local {
+            assert_eq!(taken, 2, "{dst}");
+            if dst == "refused" {
+                let attempts = fs::read_to_string(t.path("settled")).unwrap();
+                assert!(attempts.lines().count() >= 2 && attempts.lines().all(|l| l == "refused"));
+            }
+        }
+    }
+}
+
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_checked_small_file_keeps_its_hole_when_a_clone_is_refused() {
+    let t = Tmp::new();
+    let path = t.path("src/file");
+    write(&path, b"");
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(65536)
+        .unwrap();
+    let mapping = hashing::expected_mapping(
+        &t,
+        "file",
+        "file",
+        Some("md5:fcd6bcb56c1689fcef28b57c22475bad"),
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .args(["cp", "--no-progress", "--mapping", &mapping])
+        .args(["-C", &t.s("src"), "--into", &t.s("dst")])
+        .env("SYQ_TEST_DESTINATION_ZFS", "unsynced")
+        .env("SYQ_TEST_SMALL_CLONES", t.path("clones"))
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    let dst = t.path("dst/file");
+    assert!(read(&dst) == vec![0; 65536]);
+    // On XFS even the ordinary local path copies around holes. A
+    // buffered fallback inside the batch would have allocated every byte.
+    let file = fs::File::open(&path).unwrap();
+    let mount = syq_rooted::fs_caps::file_system_of(&file).unwrap();
+    if mount.facts().kind == "xfs" && file.metadata().unwrap().blocks() == 0 {
+        assert_eq!(taken_and_read(&t)[0], 0);
+        assert!(fs::metadata(dst).unwrap().blocks() * 512 < 65536);
+    }
+}
+
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_checked_small_copy_rechecks_its_source_name_before_publication() {
+    // Replace the source with a different inode before the recheck.
+    // The expected MD5 is that of "abc".
+    for (before, after, replacement_mode, same_time) in [
+        (b"abc", b"xyz", 0o664, false),
+        (b"xyz", b"abc", 0o664, false),
+        // The retry must not publish the new inode with the original's
+        // wider permissions just because size and mtime match.
+        (b"xyz", b"abc", 0o600, true),
+    ] {
+        let t = Tmp::new();
+        if same_time && !batches_checked_files(&t) {
+            // Only a refused checked clone has stronger evidence of a
+            // change than the matching size and time of the replacement.
+            continue;
+        }
+        let file = t.path("src/file");
+        write(&file, before);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o664)).unwrap();
+        set_mtime(&file, 1_600_000_000);
+        let mapping = hashing::expected_mapping(
+            &t,
+            "file",
+            "file",
+            Some("md5:900150983cd24fb0d6963f7d28e17f72"),
+        );
+        let (ready, go_on) = (t.path("ready"), t.path("go-on"));
+        let mut copy = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args([
+                "cp",
+                "--no-progress",
+                "--copy-metadata=permissions",
+                "--mapping",
+                &mapping,
+            ])
+            .args(["-C", &t.s("src"), "--into", &t.s("out")])
+            .env("SYQ_TEST_SMALL_CLONES", t.path("clones"))
+            .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", &ready)
+            .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", &go_on)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_confinement_marker(&mut copy, &ready, "the checked file's source recheck");
+        let stages = partial_files(&t.path("out"));
+        let modes: Vec<_> = stages
+            .iter()
+            .map(|p| fs::metadata(p).unwrap().mode() & 0o077)
+            .collect();
+        fs::rename(&file, t.path("old")).unwrap();
+        write(&file, after);
+        fs::set_permissions(&file, fs::Permissions::from_mode(replacement_mode)).unwrap();
+        if same_time {
+            set_mtime(&file, 1_600_000_000);
+        }
+        release_confinement_barrier(&go_on);
+        let out = copy.wait_with_output().unwrap();
+        assert_eq!(modes, [0]);
+        let dst = t.path("out/file");
+        if same_time {
+            assert!(taken_and_read(&t)[0] > 0);
+        }
+        if after == b"abc" {
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(read(&dst), b"abc");
+            assert_eq!(fs::metadata(dst).unwrap().mode() & 0o777, replacement_mode);
+        } else {
+            assert_eq!(out.status.code(), Some(23), "{out:?}");
+            assert!(!dst.exists());
+        }
+    }
+}
+
+#[cfg(all(debug_assertions, target_os = "linux"))]
 #[test]
 fn the_receiver_takes_small_files_from_the_source() {
     let t = Tmp::new();

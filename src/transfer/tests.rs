@@ -7275,6 +7275,35 @@ fn new_files_with_expected_hashes_go_in_batches_unless_they_must_be_new() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_checked_copy_below_a_mount_must_be_on_the_planned_source_device() {
+    use crate::hashing::{Digest, HashAlgorithm};
+    let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+    let mut job = pipeline_job(b"file", 8);
+    job.entry.dev = 1;
+    let name = job.rel_bytes().to_vec();
+    sched.push_file(job);
+    let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.same_host = true;
+    opts.same_machine = true;
+    opts.dst_remote = false;
+    opts.local_devices.set([1, 2].into()).unwrap();
+    opts.numbered_destination.set(2).unwrap();
+    let digest = Digest::hash_bytes(HashAlgorithm::Sha256, b"contents");
+    opts.mapping_expected_hashes = [(name, digest)].into();
+    let _ = opts.clones_small_files.set(SmallFileClones {
+        all: false,
+        checked_from: Some(1),
+    });
+    assert!(worker.fast_eligible(0));
+    // Both devices are local, but only device 1 is the source root.
+    // A bind mount can show the destination's device under the source.
+    sched.jobs.lock().unwrap()[0].entry.dev = 2;
+    assert!(!worker.fast_eligible(0));
+}
+
 /// A dry run compares small files in groups for which each side hashes its
 /// own files and learns nothing of the other's. A file a side could not hash
 /// fails with that error and is not tried again. Files too large to group,
