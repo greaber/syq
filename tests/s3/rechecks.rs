@@ -816,14 +816,17 @@ fn a_new_target_is_not_what_an_earlier_copy_has_left() {
 /// once about what is below it, at the same time unless the user allows one request.
 #[test]
 fn a_copy_to_a_new_target_asks_two_questions_at_once() {
-    let store = Store::new();
+    let mut store = Store::new();
     store.files(20);
     assert_eq!(asked(&store.upload(&[]), "PUT"), 20);
     store.state.slow.store(50, Ordering::Relaxed);
-    for (from, tree) in [
-        (&[][..], "tree"),
-        (&["--from", "s3://bucket"], "backup/tree"),
+    // A copy between buckets plans as it lists where keys come in order.
+    for (from, tree, divides) in [
+        (&[][..], "tree", "0"),
+        (&["--from", "s3://bucket"], "backup/tree", "0"),
+        (&["--from", "s3://bucket"], "backup/tree", "1"),
     ] {
+        store.divides = divides;
         for (source, limited) in [("", false), ("/00000", false), ("/00000", true)] {
             let mut objects = store.state.objects.lock().unwrap();
             objects.retain(|key, _| !key.starts_with("new/"));
@@ -838,7 +841,7 @@ fn a_copy_to_a_new_target_asks_two_questions_at_once() {
             store.cp(&[from, &[&source], &to, limit].concat());
             let log = store.state.log.lock().unwrap().clone();
             let most = store.state.most.load(Ordering::Relaxed);
-            let case = format!("{from:?} {source} {limited} {most} {log:?}");
+            let case = format!("{from:?} {source} {divides} {limited} {most} {log:?}");
             let (head, list) = ("HEAD new", "LIST new/");
             let others = |r: &&String| !["PUT", "COPY"].contains(&&r[..r.find(' ').unwrap()]);
             let mut asked: Vec<_> = log.iter().filter(others).collect();
