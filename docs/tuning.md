@@ -147,9 +147,11 @@ uses HTTPS.
 
 Connections take CPU time and memory, and if the server can't accept them that
 fast, some of them wait for a second. Each one also needs a local port, and a
-closed one can hold its port for a minute. If several such uploads in a row use
-up the ports, syq says so and waits for a free one. If an upload is slow, try a
-lower limit, such as `--resource-limits s3-requests=512`.
+closed one can hold its port for a minute. On Linux 6.3 or later, connections to
+S3 services leave about a quarter of the ports to other programs. If several such
+uploads in a row use up the ports that syq can take, it says so and waits for
+one. If an upload is slow, try a lower limit, such as
+`--resource-limits s3-requests=512`.
 
 With two services, `--performance-tuning s3-requests=N` sets a count for
 each service. Use `--resource-limits s3-requests=N` for a single ceiling

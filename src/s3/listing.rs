@@ -49,8 +49,14 @@ pub(super) fn lists_in_key_order(bucket: &str) -> bool {
 /// S3 compatibility page states no order (https://www.tigrisdata.com/docs/api/s3/);
 /// and every self-hosted or unrecognized endpoint.
 pub(super) fn lists_in_byte_order(endpoint: Option<&str>, bucket: &str) -> bool {
-    general_purpose_bucket(bucket)
-        && endpoint.is_none_or(|endpoint| aws_endpoint(endpoint) || test_divides_at(endpoint))
+    aws_bucket(endpoint, bucket)
+        || general_purpose_bucket(bucket) && endpoint.is_some_and(test_divides_at)
+}
+
+/// Whether `bucket` is a general purpose bucket of AWS. `None` is the AWS endpoint
+/// the SDK chooses.
+pub(super) fn aws_bucket(endpoint: Option<&str>, bucket: &str) -> bool {
+    general_purpose_bucket(bucket) && endpoint.is_none_or(aws_endpoint)
 }
 
 /// Whether a debug build takes the test server at `endpoint` to list in

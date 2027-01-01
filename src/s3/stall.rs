@@ -360,7 +360,7 @@ fn known(
         return of("open_files", "no more files or connections may be open");
     }
     if is_shortage(io) {
-        let words = "no local port was free for another connection";
+        let words = "there was no local port to spare for another connection";
         return of("no_local_port", words);
     }
     match io.kind() {
