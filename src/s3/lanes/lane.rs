@@ -5,7 +5,9 @@
 //! into a round trip. How many that are follows from what is measured on it.
 use super::{
     connection::Connection,
-    exchange::{processor_time, Answer, Answers, Exchange, Lost, Reply, Requests, Work, BATCH},
+    exchange::{
+        processor_time, Answer, Answers, Exchange, Lost, Reply, Request, Requests, Work, BATCH,
+    },
     http1::{self, Body},
     pace::{Observed, Pace},
     template::Service,
@@ -600,10 +602,8 @@ struct Watch {
 struct Sent<J> {
     job: J,
     at: Instant,
-    /// How often everything had left the connection before, and where this ends in what goes next
-    /// ([`Connection::has_left`]).
-    flush: usize,
-    place: usize,
+    /// Where it ends in what the connection sends ([`Connection::has_left`]).
+    place: u64,
 }
 
 /// A connection and what is on its way there.
@@ -612,9 +612,8 @@ struct Link<W: Work> {
     connection: Connection,
     watch: Rc<Watch>,
     sent: VecDeque<Sent<W::Job>>,
-    /// Requests that it got in all, and how often those have all left this machine.
+    /// Requests that it got in all.
     total: usize,
-    flushes: usize,
     /// It gets no more, and the service has said that it takes none.
     closing: bool,
     refuses: bool,
@@ -688,20 +687,12 @@ impl<W: Work> Link<W> {
             self.become_ready();
             self.send_more()?;
             if self.broken.is_none() && !self.connection.is_sent() {
-                match self.connection.poll_flush(cx) {
-                    Poll::Ready(Ok(())) => self.flushes += 1,
-                    Poll::Ready(Err(error)) => {
-                        // What the service has said before that is worth hearing first. Then this
-                        // ends for whoever reads, too.
-                        self.broken.get_or_insert(error);
-                        self.closing = true;
-                        self.retire();
-                    }
-                    Poll::Pending => {}
-                }
-                // An answer can have come before the end of its request had left.
-                if !self.connection.unused().is_empty() {
-                    self.take_answers()?;
+                if let Poll::Ready(Err(error)) = self.connection.poll_flush(cx) {
+                    // What the service has said before that is worth hearing first. Then this ends
+                    // for whoever reads, too.
+                    self.broken.get_or_insert(error);
+                    self.closing = true;
+                    self.retire();
                 }
             }
             if self.closing && self.sent.is_empty() {
@@ -785,11 +776,11 @@ impl<W: Work> Link<W> {
                 continue;
             }
             let good = head.status < 300;
-            let has_left = sent.flush < self.flushes || self.connection.has_left(sent.place);
+            let has_left = self.connection.has_left(sent.place);
             if good && !has_left {
-                // So this cannot be meant for all of the request. It counts only if the rest goes
-                // out after all.
-                return Ok(());
+                // So this cannot be meant for all of the request, which may not get there.
+                let early = http1::Malformed("it came before all of the request had gone out");
+                return Err(malformed(early));
             }
             let most = match head.status {
                 200 => shared.bounds.largest.max(EXPLANATION),
@@ -940,29 +931,29 @@ impl<W: Work> Link<W> {
             }
             let Requests { bytes, each } = &mut *requests;
             let count = wanted.min(each.len());
-            let parts: Vec<_> = each
-                .iter()
-                .take(count)
-                .flat_map(|request| [request.head.clone(), request.body.clone()])
-                .filter(|range| !range.is_empty())
-                .map(|range| IoSlice::new(&bytes[range]))
-                .collect();
-            let mut behind: usize = parts.iter().map(|part| part.len()).sum();
-            self.connection.send(&parts)?;
+            let length = |request: &Request<_>| request.head.len() + request.body.len();
+            let all = each.iter().take(count).map(length).sum();
+            self.connection.expect(all);
             let at = Instant::now();
+            let mut result = Ok(0);
             for request in each.drain(..count) {
-                behind -= request.head.len() + request.body.len();
+                let parts = [request.head, request.body];
+                let parts = parts.map(|range| IoSlice::new(&bytes[range]));
+                if result.is_ok() {
+                    result = self.connection.send(&parts);
+                }
+                // Even if that has failed, it counts as sent, and then as lost.
                 self.sent.push_back(Sent {
                     job: request.job,
                     at,
-                    flush: self.flushes,
-                    place: self.connection.place_before(behind),
+                    place: *result.as_ref().unwrap_or(&u64::MAX),
                 });
             }
             self.began.get_or_insert(at);
             self.total += count;
             shared.sent.fetch_add(count, Relaxed);
             shared.exchange.sent(count);
+            result?;
             wanted -= count;
         }
         Ok(())
@@ -1153,7 +1144,6 @@ impl<W: Work> Lane<W> {
             watch,
             sent: VecDeque::new(),
             total: 0,
-            flushes: 0,
             closing: false,
             refuses: false,
             broken: None,

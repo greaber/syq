@@ -14,40 +14,18 @@ use tokio::{
 
 pub(super) struct Connection {
     tcp: TcpStream,
-    /// Or plain HTTP, which then waits in `output` to be sent.
+    /// None for plain HTTP.
     tls: Option<Box<ClientConnection>>,
+    /// What has yet to go to the system, encrypted if it has to be, how much of that has gone, and
+    /// where it ends in all that was ever sent.
     output: Vec<u8>,
     sent: usize,
-    /// Since everything had gone to the system: the bytes and the times that [`Self::send`] was
-    /// called with, and the bytes that have gone.
-    queued: usize,
-    sends: usize,
-    left: usize,
+    end: u64,
     /// What the service has sent, and how much of that has been used.
     input: Vec<u8>,
     used: usize,
     /// It sends nothing more.
     ended: bool,
-}
-
-/// Lets rustls write to a socket that is not ready.
-struct Writer<'a, 'b>(&'a mut TcpStream, &'a mut Context<'b>);
-fn now<T>(result: Poll<io::Result<T>>) -> io::Result<T> {
-    match result {
-        Poll::Ready(result) => result,
-        Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
-    }
-}
-impl Write for Writer<'_, '_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        now(Pin::new(&mut *self.0).poll_write(self.1, bytes))
-    }
-    fn write_vectored(&mut self, bytes: &[IoSlice<'_>]) -> io::Result<usize> {
-        now(Pin::new(&mut *self.0).poll_write_vectored(self.1, bytes))
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 impl Connection {
@@ -73,9 +51,7 @@ impl Connection {
             tls: tls.map(Box::new),
             output: Vec::new(),
             sent: 0,
-            queued: 0,
-            sends: 0,
-            left: 0,
+            end: 0,
             input: Vec::new(),
             used: 0,
             ended: false,
@@ -126,11 +102,14 @@ impl Connection {
         };
         while !read.is_empty() {
             tls.read_tls(&mut read)?;
-            let state = tls.process_new_packets().map_err(|error| {
-                // Tell the service why before the connection ends, if that is possible.
-                let _ = tls.write_tls(&mut Writer(&mut self.tcp, cx));
-                io::Error::new(io::ErrorKind::InvalidData, error)
-            })?;
+            let state = match tls.process_new_packets() {
+                Ok(state) => state,
+                Err(error) => {
+                    // Tell the service why before the connection ends, if that is possible.
+                    let _ = self.poll_flush(cx);
+                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, error)));
+                }
+            };
             let more = state.plaintext_bytes_to_read();
             if more > 0 {
                 let before = self.input.len();
@@ -146,22 +125,21 @@ impl Connection {
         Poll::Ready(Ok(()))
     }
 
-    /// Have `parts` sent after everything before them.
-    pub fn send(&mut self, parts: &[IoSlice<'_>]) -> io::Result<()> {
-        if self.is_sent() {
-            (self.queued, self.sends, self.left) = (0, 0, 0);
-        }
-        self.queued += parts.iter().map(|part| part.len()).sum::<usize>();
-        self.sends += 1;
+    /// About so many bytes will be sent next.
+    pub fn expect(&mut self, bytes: usize) {
+        // TLS adds a little to each request.
+        self.output.reserve(bytes + bytes / 32 + 64);
+    }
+
+    /// Have `parts` sent after everything before them. Returns where they end, for
+    /// [`Self::has_left`].
+    pub fn send(&mut self, parts: &[IoSlice<'_>]) -> io::Result<u64> {
         let Some(tls) = &mut self.tls else {
-            if self.sent == self.output.len() {
-                self.output.clear();
-                self.sent = 0;
-            }
             for part in parts {
                 self.output.extend_from_slice(part);
+                self.end += part.len() as u64;
             }
-            return Ok(());
+            return Ok(self.end);
         };
         let mut whole: usize = parts.iter().map(|part| part.len()).sum();
         let written = tls.writer().write_vectored(parts)?;
@@ -175,56 +153,47 @@ impl Connection {
                 writer.write_all(&part[skip..])?;
             }
         }
+        self.gather()?;
+        Ok(self.end)
+    }
+
+    /// Take what TLS has to send.
+    fn gather(&mut self) -> io::Result<()> {
+        if let Some(tls) = &mut self.tls {
+            let before = self.output.len();
+            while tls.wants_write() {
+                tls.write_tls(&mut self.output)?;
+            }
+            self.end += (self.output.len() - before) as u64;
+        }
         Ok(())
     }
 
-    /// Where everything that waits by now ends, but for the last `bytes`. That is what
-    /// [`Self::has_left`] goes by.
-    pub fn place_before(&self, bytes: usize) -> usize {
-        // TLS puts a little around each of its records, which hold this much at the most.
-        const AROUND: usize = 32;
-        const RECORD: usize = 16 << 10;
-        let end = self.queued - bytes;
-        match self.tls {
-            Some(_) => end + AROUND * (end / RECORD + self.sends),
-            None => end,
-        }
-    }
-
-    /// Whether it is certain that what ends at this `place` has gone to the system.
-    pub fn has_left(&self, place: usize) -> bool {
-        self.left >= place || self.is_sent()
+    /// Whether everything up to this place has gone to the system.
+    pub fn has_left(&self, place: u64) -> bool {
+        let waits = self.output.len() - self.sent;
+        place + waits as u64 <= self.end
     }
 
     /// Whether everything has gone to the system.
     pub fn is_sent(&self) -> bool {
-        match &self.tls {
-            Some(tls) => !tls.wants_write(),
-            None => self.sent == self.output.len(),
-        }
+        self.sent == self.output.len() && self.tls.as_ref().is_none_or(|tls| !tls.wants_write())
     }
 
     /// Ready once everything has gone to the system.
     pub fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while !self.is_sent() {
-            let mut writer = Writer(&mut self.tcp, cx);
-            let written = match &mut self.tls {
-                Some(tls) => tls.write_tls(&mut writer),
-                None => writer.write(&self.output[self.sent..]),
-            };
-            match written {
+        self.gather()?;
+        while self.sent < self.output.len() {
+            let rest = &self.output[self.sent..];
+            match ready!(Pin::new(&mut self.tcp).poll_write(cx, rest)) {
                 Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-                Ok(n) => {
-                    self.left += n;
-                    if self.tls.is_none() {
-                        self.sent += n;
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Poll::Pending,
+                Ok(n) => self.sent += n,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => return Poll::Ready(Err(error)),
             }
         }
+        // There can be many connections, and few of them have something to send at a time.
+        (self.output, self.sent) = (Vec::new(), 0);
         Poll::Ready(Ok(()))
     }
 }
