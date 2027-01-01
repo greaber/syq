@@ -619,7 +619,7 @@ impl Engine {
             let _ = self.upload_keys.set(super::DestinationListing {
                 prefixes,
                 keys,
-                prunes: false,
+                ..Default::default()
             });
         };
         let (Some(sources), Some(seen)) = (self.sources.get(), self.seen.get()) else {

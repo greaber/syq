@@ -591,6 +591,14 @@ impl Engine {
             found.keys.extend(listing?.into_objects());
         }
         drop(listings);
+        let respelled = found
+            .keys
+            .keys()
+            .filter_map(|key| match self.spelling.of(key) {
+                Cow::Owned(name) => Some(name),
+                Cow::Borrowed(_) => None,
+            });
+        found.respelled = respelled.collect();
         found.prefixes = prefixes;
         Ok(found)
     }

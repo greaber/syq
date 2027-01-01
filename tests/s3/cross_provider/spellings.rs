@@ -335,6 +335,7 @@ fn a_folder_under_its_other_name_is_the_same() {
 /// A listing does not show either that a policy about what is there has nothing to keep.
 #[test]
 fn a_policy_finds_an_object_under_its_other_name() {
+    const NEW: &str = "tree/300K \u{f6}";
     for [ours, theirs] in both_ways() {
         let (source, there) = (format!("tree/{ours}"), format!("tree/{theirs}"));
         let old: &[(&str, &str)] = &[
@@ -349,6 +350,7 @@ fn a_policy_finds_an_object_under_its_other_name() {
         let mut objects: Vec<Seed<'_>> = vec![
             ("data", &source, b"ours", old),
             ("data", "tree/z", b"z", old),
+            ("data", NEW, b"new", old),
             ("backup", &there, b"newer", &[]),
             ("backup", "tree/z", b"z", &[]),
         ];
@@ -371,7 +373,7 @@ fn a_policy_finds_an_object_under_its_other_name() {
                     let mut args = vec!["cp", policy];
                     args.extend(prune);
                     if from.is_empty() {
-                        cloudflare.write(&[(ours, "ours"), ("z", "z")]);
+                        cloudflare.write(&[(ours, "ours"), ("z", "z"), (&NEW[5..], "new")]);
                     } else {
                         args.extend(["--from", from]);
                     }
@@ -406,6 +408,13 @@ fn a_policy_finds_an_object_under_its_other_name() {
                     let body = object.unwrap_or_else(|| panic!("{case}")).body;
                     let expected = if keeps { "newer" } else { "ours" };
                     assert_eq!(body, expected.as_bytes(), "{case}");
+                    // A listing for pruning is complete, and shows that this is new.
+                    let log = cloudflare.store.log();
+                    let asked = log.iter().any(|r| r.method == "HEAD" && r.key == NEW);
+                    let listed = policy.ends_with("older") && !prune.is_empty();
+                    assert!(!(asked && listed), "{case}{log:?}");
+                    let new = cloudflare.store.object("backup", NEW);
+                    assert_eq!(new.is_some(), keeps, "{case}");
                 }
             }
         }

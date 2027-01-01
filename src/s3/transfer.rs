@@ -598,11 +598,18 @@ fn file_name<S: serde::Serializer>(path: &str, serializer: S) -> Result<S::Ok, S
 pub(super) struct DestinationListing {
     prefixes: Vec<String>,
     keys: HashMap<String, u64>,
+    /// Those that the service encodes in another way, as it does it.
+    respelled: HashSet<String>,
     /// Whether pruning goes by it. What was listed only to save requests is
     /// listed again for that, after the copy.
     prunes: bool,
 }
 impl DestinationListing {
+    /// Whether it has an object at `key` under another name.
+    fn hides(&self, key: &str, spelling: super::spelling::Spelling) -> bool {
+        let name = spelling.of(key);
+        self.respelled.contains(&*name) || *name != *key && self.keys.contains_key(&*name)
+    }
     fn covers(&self, key: &str) -> bool {
         self.prefixes.iter().any(|prefix| key.starts_with(prefix))
     }
@@ -2120,12 +2127,19 @@ impl Engine {
         async move { listed.await.unless_hidden(hides) }
     }
     /// Whether an object can be at `key` that listings show under another name, and
-    /// the copy's policy is about what is there. Then it has to ask.
+    /// the copy's policy is about what is there. Then it has to ask. Without a complete
+    /// listing, that is so for each name that can have another.
     fn hides(&self, key: &str) -> bool {
         let trusts = || {
             discovery::trusts_absence(&self.args) && discovery::trusts_absence_of(&self.args, key)
         };
-        self.spelling.hides(key.as_bytes()) && !trusts() && self.empty_destination.get().is_none()
+        if !self.spelling.hides(key.as_bytes()) || trusts() {
+            return false;
+        }
+        match self.upload_keys.get().filter(|listing| listing.prunes) {
+            Some(listing) => listing.hides(key, self.spelling),
+            None => self.empty_destination.get().is_none(),
+        }
     }
     /// What `listed` will say about `key`, if the listings have already
     /// decided it.
