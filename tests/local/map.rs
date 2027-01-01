@@ -313,6 +313,35 @@ fn native_map_reads_ahead_in_depth_first_order() {
     assert_eq!(dsts(&["src"]), named);
 }
 
+/// A filter error in one entry doesn't suppress earlier siblings or the
+/// contents of an earlier directory.
+#[test]
+fn native_map_reports_filter_errors_in_walk_order() {
+    let t = Tmp::new();
+    for name in ["a/one", "a/two", "b", "c"] {
+        write(&t.path(&format!("src/{name}")), b"");
+    }
+    for (name, before) in [
+        ("two", &["a", "a/one"][..]),
+        ("b", &["a", "a/one", "a/two"][..]),
+    ] {
+        let selection = format!("src.name != '{name}' or 1 / 0 = 0");
+        let out = syq_map_in(&t.path(""), &["--srcs-in", "src", "--where", &selection]);
+        assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+        assert!(
+            stderr_of(&out).contains("division by zero"),
+            "{}",
+            stderr_of(&out)
+        );
+        let printed: Vec<String> = std::str::from_utf8(&out.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| map_path(&serde_json::from_str(line).unwrap(), "src"))
+            .collect();
+        assert_eq!(printed, before);
+    }
+}
+
 /// An unreadable directory fails the map after the entries before it, with
 /// the error that names the failure. The directory stays searchable so every
 /// platform fails at the same step: macOS needs search permission to open it.
