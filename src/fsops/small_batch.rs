@@ -58,11 +58,11 @@ fn fat_batch(built: bool, run: &[(usize, RootedTarget)]) -> Option<Arc<Mutex<()>
     Some(crate::write_gate::directory_batch(info.dev(), info.ino()))
 }
 
-/// A checked file would otherwise use CopyLocal. Like that path, inspect
-/// the actual directory because it can be on a mount below the root.
-/// Don't create and then discard every stage on a slow filesystem.
+/// Like CopyLocal, inspect the actual destination directory. A mount
+/// below the root may need a different way of copying. Decide before
+/// making any stages there.
 #[cfg(target_os = "linux")]
-fn batches_checked_copies(target: &RootedTarget) -> bool {
+fn batches_local_reads(target: &RootedTarget) -> bool {
     #[cfg(debug_assertions)]
     if std::env::var_os("SYQ_TEST_COPY_LOCAL_NFS_SYNC").is_some() {
         return false;
@@ -781,13 +781,22 @@ fn check_patch_layout(patch: &SmallPatch) -> Result<()> {
 /// The copy ID that names the stage of `put`. A file sent again after its
 /// connection dropped can find its first attempt still at work, and a stage
 /// both used could be written after one of them checked and published it. A
-/// file with an expected hash therefore gets a stage of its own each time.
+/// file whose source or expected hash must be checked therefore gets
+/// a stage of its own each time.
 fn stage_copy_id(put: &SmallPut) -> Result<CopyId> {
     let mut copy_id = put.copy_id;
-    if put.expected_hash.is_some() {
-        getrandom::fill(&mut copy_id).context("name the stage of a checked file")?;
+    if put.expected_hash.is_some() || waits_for_source(put) {
+        getrandom::fill(&mut copy_id).context("name the stage of a small file")?;
     }
     Ok(copy_id)
+}
+
+/// The receiver must recheck the source name before it can expose what
+/// it read. Checked local copies also have to pass the hash check.
+fn waits_for_source(put: &SmallPut) -> bool {
+    put.clone_of
+        .as_ref()
+        .is_some_and(|s| s.method == SmallCopy::Read || put.expected_hash.is_some())
 }
 
 /// Open the stage of `put` for writing only, unless its expected hash is to
@@ -2221,16 +2230,15 @@ impl FsOps {
             }
             #[cfg(target_os = "linux")]
             {
-                let checked =
-                    |i: usize| puts[i].clone_of.is_some() && puts[i].expected_hash.is_some();
+                let local = |i: usize| waits_for_source(&puts[i]);
                 if run
                     .iter()
-                    .find(|(i, _)| checked(*i))
-                    .is_some_and(|(_, target)| !batches_checked_copies(target))
+                    .find(|(i, _)| local(*i))
+                    .is_some_and(|(_, target)| !batches_local_reads(target))
                 {
                     let retry = wire_error(&NotCloned::ThisFile.into());
                     run.retain(|(i, _)| {
-                        if !checked(*i) {
+                        if !local(*i) {
                             return true;
                         }
                         results[*i] = Err(retry.clone());
@@ -2261,12 +2269,13 @@ impl FsOps {
         results
     }
 
-    /// With transfer integrity, check the contents a put carries. One that
-    /// carries none can still use copy_file_range if it has an expected
-    /// hash. Other files are sent with data after a cross-device refusal.
+    /// With transfer integrity, check the contents a put carries. A
+    /// cross-device refusal rules out only ordinary clones. A checked
+    /// copy can still use copy_file_range, and a read needs neither.
     pub(super) fn check_put(&self, put: &SmallPut) -> Result<()> {
         if let Some(clone) = &put.clone_of {
-            if put.expected_hash.is_none()
+            if clone.method == SmallCopy::TryClone
+                && put.expected_hash.is_none()
                 && unclonable_devices()
                     .lock()
                     .unwrap()
@@ -2662,10 +2671,8 @@ impl FsOps {
             }
         }
         let policy = StagePolicy::new(Sidecar::Stage);
-        if put.clone_of.is_some() && put.expected_hash.is_some() {
-            // As for CopyLocal, keep the contents private until the source
-            // name and the expected hash have both been checked.
-            return self.open_small_stage(target, &copy_id, policy);
+        if waits_for_source(put) {
+            return self.open_small_stage(target, &copy_id, written_stage(put, policy));
         }
         let policy = if fresh || (cfg!(target_os = "linux") && source.is_some()) {
             // A stage that may be read back is opened for reading too.
@@ -2778,13 +2785,13 @@ impl FsOps {
         } else {
             self.write_small_contents(stage, &put.data, unobserved)?;
         }
+        if waits_for_source(put) {
+            // A source change takes precedence over a hash mismatch.
+            // Finish these stages in recheck_clones, as CopyLocal would
+            // wait for the coordinator's recheck before finalizing.
+            return Ok(());
+        }
         if let Some(expected) = &put.expected_hash {
-            if put.clone_of.is_some() {
-                // A source change takes precedence over a hash mismatch.
-                // Finish these stages in recheck_clones, as CopyLocal would
-                // wait for the coordinator's recheck before finalizing.
-                return Ok(());
-            }
             let size = source.map_or_else(|| put.size(), |source| source.patch.len);
             // No retry could use the file: its contents are complete.
             stage
@@ -2811,10 +2818,9 @@ impl FsOps {
         Ok(())
     }
 
-    /// Clone the source file into a new stage, or copy it where the
-    /// filesystem cannot clone it. Whatever is wrong with the source, the
-    /// copy finds out when it reads the file as usual. Its path is checked
-    /// again before publication (`recheck_clones`).
+    /// Copy the registered file into a new stage. Where requested, try
+    /// to clone it first. Its name is checked again before publication
+    /// (`recheck_clones`).
     fn clone_small_contents(
         &self,
         stage: &SmallStage,
@@ -2835,6 +2841,27 @@ impl FsOps {
             })
             .context(NotCloned::ThisFile)?;
         let size = metadata.len();
+        let buffered = || {
+            #[cfg(debug_assertions)]
+            Self::delay_small_read();
+            let mut data = vec![0; size as usize];
+            let reading = unobserved.is_none().then(|| {
+                self.operation
+                    .span(crate::transfer_observations::Stage::SourceRead)
+            });
+            source
+                .read_exact_at(&mut data, 0)
+                .context(NotCloned::ThisFile)?;
+            if let Some(reading) = reading {
+                reading.bytes(size);
+            }
+            self.write_small_contents(stage, &data, unobserved)
+        };
+        if clone.method == SmallCopy::Read {
+            #[cfg(debug_assertions)]
+            record_test_event("SYQ_TEST_SMALL_CLONES", format_args!("read {size}"))?;
+            return buffered();
+        }
         let copying = unobserved.is_none().then(|| {
             self.operation
                 .span(crate::transfer_observations::Stage::FilesystemCopy)
@@ -2908,11 +2935,7 @@ impl FsOps {
         }
         // Even after a short copy followed by a refusal, replace the
         // whole range. A short source read must fail before publication.
-        let mut data = vec![0; size as usize];
-        source
-            .read_exact_at(&mut data, 0)
-            .context(NotCloned::ThisFile)?;
-        self.write_small_contents(stage, &data, unobserved)
+        buffered()
     }
 
     /// Look the sources of cloned files up again by their paths, as those of
@@ -3013,10 +3036,10 @@ impl FsOps {
         stage: &SmallStage,
         siblings: Option<&crate::rooted::SiblingDirectory<'_>>,
     ) -> Result<PublishedStage> {
-        // Keep the checked clone private through sibling readbacks and
+        // Keep the local copy private through sibling readbacks and
         // the wait for the directory. Give it its final permissions only
         // when we are ready to rename it.
-        if put.clone_of.is_some() && put.expected_hash.is_some() {
+        if waits_for_source(put) {
             self.prepare_small_stage(put, stage)
                 .inspect_err(|_| stream::discard_stage(stage))?;
         }
@@ -3338,6 +3361,7 @@ mod tests {
                 &algo.hash(b"old"),
             )));
             item.clone_of = Some(Box::new(CloneOf {
+                method: SmallCopy::TryClone,
                 source: roots[0].join(format!("sub/{name}").as_bytes()).unwrap(),
                 scanned: fingerprint(&meta),
                 mtime: (meta.mtime(), meta.mtime_nsec() as u32),
@@ -3385,6 +3409,7 @@ mod tests {
         assert!(ops.put_request(&put("file", b"")).is_none());
         let mut cloned = new.clone();
         cloned.clone_of = Some(Box::new(CloneOf {
+            method: SmallCopy::TryClone,
             source: registered[0].clone(),
             scanned: fingerprint(&fs::metadata(temporary.path()).unwrap()),
             mtime: (0, 0),

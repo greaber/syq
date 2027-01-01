@@ -3070,6 +3070,18 @@ impl FsOps {
         })
     }
 
+    /// Tests give each file the delay of distant storage, whether
+    /// the sender or the receiver reads it.
+    #[cfg(debug_assertions)]
+    pub(super) fn delay_small_read() {
+        if let Some(delay) = std::env::var("SYQ_TEST_SMALL_READ_MS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+        {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
+    }
+
     /// Read each small source whole, convert its contents and payload hash
     /// with `convert` as soon as it is read, and attach the source's metadata
     /// rechecked after every read.
@@ -3085,14 +3097,8 @@ impl FsOps {
         }
         let mut blocks = Vec::with_capacity(reads.len());
         for read in reads {
-            // Tests give each file the delay of distant storage.
             #[cfg(debug_assertions)]
-            if let Some(delay) = std::env::var("SYQ_TEST_SMALL_READ_MS")
-                .ok()
-                .and_then(|value| value.parse().ok())
-            {
-                std::thread::sleep(std::time::Duration::from_millis(delay));
-            }
+            Self::delay_small_read();
             // Metadata is enough for an empty file, even with mode 000.
             let result = if read.len() == 0 {
                 self.source_content_target(read.source())

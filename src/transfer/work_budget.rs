@@ -27,6 +27,9 @@ pub(super) struct WorkBudget {
     late_floor_samples: Option<(usize, Duration)>,
     /// How many small files a slow read got through (`note_read`).
     pub portion: usize,
+    /// The sender has read enough files within one portion to show
+    /// that this worker can let the receiver read the next ones.
+    pub fast_reads: bool,
 }
 impl Default for WorkBudget {
     fn default() -> Self {
@@ -41,6 +44,7 @@ impl Default for WorkBudget {
             round_trip: Duration::ZERO,
             late_floor_samples: None,
             portion: usize::MAX,
+            fast_reads: false,
         }
     }
 }
@@ -88,6 +92,7 @@ impl WorkBudget {
             round_trip: Duration::ZERO,
             late_floor_samples: None,
             portion: usize::MAX,
+            fast_reads: false,
         }
     }
 
@@ -159,6 +164,11 @@ impl WorkBudget {
     /// Claiming no more than that leaves the others for idle workers. Fewer
     /// than it takes to fill the time would hide that reads are slow.
     pub fn note_read(&mut self, files: usize, took: Duration, portion: Duration) {
+        // A full portion at this rate would read more than the slow
+        // storage threshold. The first request can be just one file.
+        self.fast_reads = took
+            < (portion / crate::sched::SLOW_PORTION_FILES as u32)
+                * files.min(crate::sched::SLOW_PORTION_FILES) as u32;
         self.portion = if took >= portion {
             files.max(1)
         } else if took < portion / 2 {

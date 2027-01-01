@@ -1035,6 +1035,7 @@ mod tests {
         // One that is to be cloned from a source that is not there.
         let mut cloned = puts(12);
         cloned[11].clone_of = Some(Box::new(CloneOf {
+            method: SmallCopy::TryClone,
             source: postcard::from_bytes(&postcard::to_stdvec(&(1u64, &b"gone"[..])).unwrap())
                 .unwrap(),
             scanned: fingerprint(&fs::metadata(tree.path()).unwrap()),
