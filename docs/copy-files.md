@@ -644,9 +644,10 @@ only with `--copy-metadata=permissions`. See
 [Update policies](commands/cp.md#update-policies) before combining in-place
 writes with other policies.
 
-If a source changes while syq copies it, syq copies it again. If the source has
-also become more private, syq first removes the new file that it had begun in
-place, so nobody who has that one open can read the new contents.
+When syq finds that a source changed while it was being copied, it copies it
+again. If the source has also become more private, and others could read the new
+file that syq had begun in place, syq first replaces that file with a private
+one. What it had written before then can include some of the new contents.
 
 <a id="preserve-metadata"></a>
 

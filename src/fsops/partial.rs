@@ -504,22 +504,21 @@ impl FsOps {
                 }
             }
             // The source can have changed since this copy created the file, and more may
-            // be able to read that than what is to come. Nobody keeps it open, either.
+            // be able to read that than what is to come. So another one takes its place.
             if let Some((mode, group)) = create.filter(|_| held.mode_counts) {
                 let others = match group.is_some_and(|group| opened.gid() != group) {
                     true => 0,
                     false => mode & 0o077,
                 };
                 if opened.mode() & 0o077 & !others != 0 {
-                    let removed = target
-                        .root
-                        .unlink_if_same_regular(&target.relative, (opened.dev(), opened.ino()));
-                    anyhow::ensure!(
-                        removed,
-                        "cannot remove {}, whose source has become more private",
-                        target.label.display()
-                    );
+                    target.root.unlink(&target.relative)?;
+                    if held.file.metadata()?.nlink() == 0 {
+                        // Where others have it open, its contents would still take up room.
+                        let _ = held.file.set_len(0);
+                    }
                     stages::take(stages::of(self.stage_scope, target, copy_id, true));
+                    // The copy may never hear of this, and compare what is there again.
+                    self.create_inplace_output(target, copy_id, mode, group, declared)?;
                     return Err(vouch::start_over(&target.label));
                 }
             }
@@ -556,11 +555,9 @@ impl FsOps {
             }
         }
         if compared.is_some() {
-            // Its blocks would be skipped in a file that lacks them.
-            bail!(
-                "destination {} was compared, but this copy does not hold it",
-                target.label.display()
-            );
+            // Its blocks would be skipped in a file that lacks them. An earlier attempt may
+            // have finished it without the copy hearing of that.
+            return Err(vouch::start_over(&target.label));
         }
         let Some((mode, group)) = create else {
             return Ok(None);
@@ -590,15 +587,15 @@ impl FsOps {
                 let created = file.metadata()?;
                 note_created_owner(&created);
                 let mode_counts = created.mode() & 0o777 & !(mode | 0o200) == 0;
-                let file = stages::hold(
+                let file = stages::hold_as(
                     held_for,
                     &target.relative,
                     file.into(),
                     Some(created),
                     true,
                     declared,
+                    Some(mode_counts),
                 )?;
-                stages::note_mode_counts(held_for, mode_counts);
                 return Ok(InplaceOutput::Created { file, stage: None });
             }
             Err(error) if !error_is_kind(&error, io::ErrorKind::AlreadyExists) => {
@@ -4147,8 +4144,7 @@ impl FsOps {
                     .is_some_and(|named| (named.dev, named.ino) == (held.dev(), held.ino())))
             };
             if in_place || at_name().unwrap_or(false) {
-                finalizing.hold_again(&relative, &file, opened, created, declared)?;
-                stages::note_mode_counts(held_for, mode_counts);
+                finalizing.hold_again(&relative, &file, opened, created, declared, mode_counts)?;
             }
         }
         result

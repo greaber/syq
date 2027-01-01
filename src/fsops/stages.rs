@@ -329,6 +329,19 @@ pub(super) fn hold(
     created: bool,
     declared: u64,
 ) -> io::Result<HeldFile> {
+    hold_as(target, relative, file, opened, created, declared, None)
+}
+
+/// `hold`, with what `Got::mode_counts` is to say, if that is new.
+pub(super) fn hold_as(
+    target: For<'_>,
+    relative: &RelativePath,
+    file: HeldFile,
+    opened: Option<fs::Metadata>,
+    created: bool,
+    declared: u64,
+    mode_counts: Option<bool>,
+) -> io::Result<HeldFile> {
     let scope = target.scope;
     let held = hold_if(
         target.key(),
@@ -337,6 +350,7 @@ pub(super) fn hold(
         opened,
         created,
         declared,
+        mode_counts,
         false,
         |registry| registry.running(scope),
     )?;
@@ -365,6 +379,7 @@ pub(super) fn hold_interrupted(
         Some(opened),
         true,
         declared,
+        None,
         false,
         |r| {
             r.running(key.scope)
@@ -385,6 +400,7 @@ fn hold_if(
     opened: Option<fs::Metadata>,
     created: bool,
     declared: u64,
+    mode_counts: Option<bool>,
     again: bool,
     allowed: impl FnOnce(&Registry) -> bool,
 ) -> io::Result<bool> {
@@ -407,7 +423,7 @@ fn hold_if(
         // A local copy holds the file that it created once more when it is done.
         let before = registry.held.get(&key);
         let before = before.filter(|it| created && it.created && it.relative == *relative);
-        let mode_counts = before.is_some_and(|it| it.mode_counts);
+        let mode_counts = mode_counts.unwrap_or_else(|| before.is_some_and(|it| it.mode_counts));
         let held = Held {
             file,
             opened,
@@ -452,13 +468,6 @@ pub(super) fn get(target: For<'_>) -> io::Result<Option<Got>> {
         declared: held.declared,
         mode_counts: held.mode_counts,
     }))
-}
-
-/// Remember whether the mode of the file held for `target` counts (`Got::mode_counts`).
-pub(super) fn note_mode_counts(target: For<'_>, counts: bool) {
-    if let Some(held) = registry().held.get_mut(&target.key()) {
-        held.mode_counts = counts;
-    }
 }
 
 /// Declare the file held for `target` `declared` bytes long, as a request
@@ -533,6 +542,7 @@ impl Finalizing {
         opened: Option<fs::Metadata>,
         created: bool,
         declared: u64,
+        mode_counts: bool,
     ) -> io::Result<()> {
         let key = &self.0;
         hold_if(
@@ -542,6 +552,7 @@ impl Finalizing {
             opened,
             created,
             declared,
+            Some(mode_counts),
             true,
             |registry| registry.finalizing.get(key) == Some(&false),
         )
@@ -916,7 +927,7 @@ mod tests {
                 .recv_timeout(std::time::Duration::from_millis(200))
                 .is_err());
             finalizing
-                .hold_again(&first.relative, &first.file, None, true, u64::MAX)
+                .hold_again(&first.relative, &first.file, None, true, u64::MAX, false)
                 .unwrap();
             drop(finalizing);
             let second = receiver
@@ -962,7 +973,7 @@ mod tests {
                 .is_err());
             release(scope);
             finalizing
-                .hold_again(&first.relative, &first.file, None, true, u64::MAX)
+                .hold_again(&first.relative, &first.file, None, true, u64::MAX, false)
                 .unwrap();
             drop(finalizing);
             let found = receiver

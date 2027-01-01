@@ -149,7 +149,7 @@ pub(crate) fn is_replace_required_wire(error: &WireError) -> bool {
 pub(super) fn start_over(label: &Path) -> anyhow::Error {
     anyhow::Error::new(WireError {
         message: format!(
-            "{} was removed, as its source has become more private",
+            "{} is not the file that an earlier attempt wrote",
             label.display()
         ),
         io_kind: Some(WireIoKind::StartOver),
@@ -160,8 +160,12 @@ pub(super) fn start_over(label: &Path) -> anyhow::Error {
 
 /// Whether `error` says so.
 pub(crate) fn starts_over(error: &anyhow::Error) -> bool {
-    let wire = crate::conn::wire_error_of(error);
-    wire.is_some_and(|error| matches!(error.io_kind, Some(WireIoKind::StartOver)))
+    crate::conn::wire_error_of(error).is_some_and(starts_over_wire)
+}
+
+/// The same for an error the receiver sent.
+pub(crate) fn starts_over_wire(error: &WireError) -> bool {
+    matches!(error.io_kind, Some(WireIoKind::StartOver))
 }
 
 /// Whether applying `meta` under `flags` through `file`, whose metadata

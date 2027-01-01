@@ -3020,8 +3020,9 @@ pub(crate) enum WireIoKind {
     /// vouch for the file (`fsops::vouch`), for this reason. The copy
     /// replaces it as it replaces a changed file.
     ReplaceRequired(ReplaceReason),
-    /// The receiver has removed the file that this copy had created in place, as
-    /// more could read that than what is to come. The copy begins the file anew.
+    /// The receiver no longer has the file that an earlier attempt wrote in place, as
+    /// more could read that than what is to come, or as it was finished. The copy begins
+    /// the file anew.
     StartOver,
     /// Data the receiver was sent failed its integrity check
     /// (`fsops::CorruptedInTransit`): copying it again may succeed.

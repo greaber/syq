@@ -3002,14 +3002,16 @@ fn retry_in_place(
     appears: Option<&[u8]>,
     change: impl FnOnce(),
 ) -> Output {
-    retry_in_place_and(t, (command, way), appears, change, &mut [])
+    retry_in_place_and(t, (command, way), &[], appears, change, &mut [])
 }
 
-/// The same, and then take each of these `steps` as the copy has written `dst/file` again.
+/// The same with these `settings`, and then take each of these `steps` as the copy has
+/// written `dst/file` again.
 #[cfg(debug_assertions)]
 fn retry_in_place_and(
     t: &Tmp,
     (command, way): (&[&str], &str),
+    settings: &[(&str, &str)],
     appears: Option<&[u8]>,
     change: impl FnOnce(),
     steps: &mut [&mut dyn FnMut()],
@@ -3046,7 +3048,8 @@ fn retry_in_place_and(
         // Files compared in groups are written and finished in one step.
         .env("SYQ_TEST_PER_FILE_COMPARISON", "1")
         .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", &written)
-        .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", &publish);
+        .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", &publish)
+        .envs(settings.iter().copied());
     if appears.is_some() {
         copy.env("SYQ_TEST_HOLD_REQUEST", "prepare")
             .env("SYQ_TEST_HOLD_REQUEST_READY_FILE", &preparing)
@@ -3201,6 +3204,7 @@ fn in_place_retry_lets_nobody_read_what_only_the_first_mode_allowed() {
             let out = retry_in_place_and(
                 &t,
                 (command, way),
+                &[],
                 None,
                 || {
                     assert_eq!(modes_of(&first), [0o644], "{case}");
@@ -3222,6 +3226,66 @@ fn in_place_retry_lets_nobody_read_what_only_the_first_mode_allowed() {
             assert_output_ok(&out);
             assert_eq!(modes_of(&third), [last], "{case}");
             assert!(read(&dst) == third, "{case}");
+            assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 1, "{case}");
+        }
+    }
+}
+
+/// The copy may not hear that the receiver has begun the file anew, or finished it, as the
+/// connection is lost.
+#[cfg(debug_assertions)]
+#[test]
+fn in_place_retry_goes_on_after_a_lost_reply() {
+    let new = &["cp", "--in-place=new"][..];
+    let update = &["cp", "--in-place=update"][..];
+    let rsync = &["rsync", "-rt", "--inplace"][..];
+    for command in [new, update, rsync] {
+        for (request, nth) in [("prepare", "2"), ("finalize", "1")] {
+            let case = format!("{command:?} {request}");
+            let t = Tmp::new();
+            let (src, dst) = (t.path("src/file"), t.path("dst/file"));
+            let [first, second] = [51, 52].map(|seed| prng(5 << 20, seed));
+            write(&src, &first);
+            fs::set_permissions(&src, fs::Permissions::from_mode(0o644)).unwrap();
+            let change = || {
+                fs::set_permissions(&src, fs::Permissions::from_mode(0o600)).unwrap();
+                write(&src, &second);
+                set_mtime(&src, 1_600_000_000);
+            };
+            let dropped = t.s("dropped");
+            let settings = [
+                ("SYQ_TEST_DROP_AFTER_REQUEST", request),
+                ("SYQ_TEST_DROP_AFTER_N_REQUESTS", nth),
+                ("SYQ_TEST_DROP_MARKER", &dropped),
+            ];
+            let finished = request == "finalize";
+            let mut later = || {
+                if finished {
+                    // The copy asks once more whether the source is as it was.
+                    assert!(t.path("dropped").exists(), "{case}");
+                    change();
+                }
+            };
+            let mut written = || assert!(t.path("dropped").exists(), "{case}");
+            let steps: &mut [&mut dyn FnMut()] = match finished {
+                true => &mut [&mut later, &mut written],
+                false => &mut [&mut written],
+            };
+            let out = retry_in_place_and(
+                &t,
+                (command, "up"),
+                &settings,
+                None,
+                || {
+                    if !finished {
+                        change();
+                    }
+                },
+                steps,
+            );
+            assert_output_ok(&out);
+            assert!(read(&dst) == second, "{case}");
+            assert_eq!(fs::metadata(&dst).unwrap().mode() & 0o7777, 0o600, "{case}");
             assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 1, "{case}");
         }
     }

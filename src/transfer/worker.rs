@@ -3084,8 +3084,8 @@ impl Worker {
         replacing
     }
 
-    /// Whether `error` says that the file which an earlier attempt at `idx` created in
-    /// place is gone. Then the next one begins as if there had been none.
+    /// Whether `error` says that what an earlier attempt at `idx` wrote in place does not
+    /// count any more. Then the next one begins as if there had been nothing.
     fn starting_over(&self, idx: usize, error: &anyhow::Error) -> bool {
         if !crate::fsops::vouch::starts_over(error) {
             return false;
