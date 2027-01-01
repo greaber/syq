@@ -179,6 +179,27 @@ impl Record {
             listed: false,
         }
     }
+    /// What to remember of an object that was uploaded within these times, if that is of use.
+    fn of_upload(
+        key: &str,
+        (size, etag): (u64, Option<&str>),
+        stored: &Metadata,
+        sent: std::ops::RangeInclusive<i64>,
+    ) -> Option<Self> {
+        let etag = etag.unwrap_or_default();
+        // No response has told the time yet.
+        if *sent.start() == i64::MIN || etag.trim_matches('"').is_empty() {
+            return None;
+        }
+        let span = sent
+            .end()
+            .saturating_sub(*sent.start())
+            .saturating_add(2 * SKEW);
+        // One that took longer is asked about once.
+        let span = u8::try_from(span).ok().filter(|span| *span <= 60)?;
+        let when = (sent.end() + SKEW, span);
+        Some(Self::new(key, (size, etag), when, Some(stored)))
+    }
     /// Whether a listed object is still the one recorded.
     fn shows(&self, entry: &Entry) -> bool {
         let (Some(etag), Some((modified, _))) = (&entry.etag, entry.last_modified) else {
@@ -472,19 +493,7 @@ impl Learning<'_> {
         stored: &Metadata,
         sent: std::ops::RangeInclusive<i64>,
     ) {
-        let etag = etag.unwrap_or_default();
-        let span = sent
-            .end()
-            .saturating_sub(*sent.start())
-            .saturating_add(2 * SKEW);
-        // No response has told the time yet.
-        if *sent.start() == i64::MIN || etag.trim_matches('"').is_empty() {
-            return;
-        }
-        // One that took longer is asked about once.
-        if let Ok(span @ ..=60) = u8::try_from(span) {
-            let when = (sent.end() + SKEW, span);
-            let record = Record::new(key, (size, etag), when, Some(stored));
+        if let Some(record) = Record::of_upload(key, (size, etag), stored, sent) {
             self.learned.extend(self.seen.to_put_down(record));
         }
     }
@@ -858,7 +867,9 @@ impl Seen {
         stored: &Metadata,
         sent: std::ops::RangeInclusive<i64>,
     ) {
-        self.learning().uploaded(key, size, etag, stored, sent);
+        if let Some(record) = Record::of_upload(key, (size, etag), stored, sent) {
+            self.add(record);
+        }
     }
     fn add(&self, record: Record) {
         if let Some(record) = self.to_put_down(record) {

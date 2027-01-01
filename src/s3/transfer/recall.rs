@@ -617,6 +617,10 @@ impl Engine {
         let slot = self.tuning.requests.acquire().await;
         let page = listing::engine::read(&store, &prefixes[0], false, None);
         if let Ok(page) = slot.run(page).await {
+            if page.complete && page.entries.is_empty() && self.trusts_empty() {
+                // Later listings could show what this copy itself has sent by then.
+                let _ = self.empty_destination.set(prefixes[0].clone());
+            }
             *self.sampled.lock().unwrap() = Some((prefixes[0].clone(), page));
         }
     }
@@ -626,12 +630,11 @@ impl Engine {
         let page = sampled.as_ref().map(|(_, page)| page);
         page.is_some_and(|page| page.complete && page.entries.is_empty())
     }
-    /// Open the notes on what earlier copies have stored, for an upload of at least so many
-    /// files that begins before there is a plan.
-    pub(super) fn open_notes(&self, files: usize) {
+    /// Open the notes on what earlier copies have stored, for an upload that begins before anybody
+    /// knows how many files it has.
+    pub(super) fn open_notes(&self) {
         if let (true, Ok(prefixes)) = (self.remembers(), self.destination_prefixes()) {
-            self.seen
-                .get_or_init(|| self.open_seen(&prefixes[0], Some(files)));
+            self.seen.get_or_init(|| self.open_seen(&prefixes[0], None));
         }
     }
     /// List the destination, for a copy that lists its source meanwhile and

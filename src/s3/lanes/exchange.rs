@@ -285,8 +285,8 @@ impl<W: Work> Exchange<W> {
     /// The batch that was in this `buffer` is done.
     pub fn reuse(&self, mut buffer: Vec<u8>) {
         // Few files are larger than usual, and nobody needs so many buffers at a time.
-        const LARGEST: usize = 1 << 20;
-        const MOST: usize = 256;
+        const LARGEST: usize = 512 << 10;
+        const MOST: usize = 128;
         if buffer.capacity() == 0 || buffer.capacity() > LARGEST {
             return;
         }

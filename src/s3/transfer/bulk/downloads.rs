@@ -8,7 +8,7 @@ pub(super) struct Fetch {
     job: Download,
     /// What the listing said about its contents. Only the order of answers tells which object
     /// each is about, so this makes sure of it.
-    etag: String,
+    listed: Box<ListedContents>,
 }
 
 /// When an object was asked for, by the service's clock.
@@ -21,13 +21,23 @@ fn is_absent(error: &anyhow::Error) -> bool {
     causes.any(|cause: &io::Error| cause.kind() == io::ErrorKind::NotFound)
 }
 
+/// What came of writing a file.
+enum Put {
+    There,
+    /// Something else has its name.
+    Taken,
+    /// It has to be done in another way.
+    NotSo,
+}
+
 /// Why what the service has sent is not the file that was asked for.
 enum Odd {
     /// Its checksum is another than the service says.
     Damaged,
-    /// It is another object than the one that was listed, or not a file. The usual way can
-    /// deal with that.
-    DoesNotSuit,
+    /// It is another object than the one that was listed. The usual way can deal with that.
+    Another,
+    /// It is a symlink, which listings do not show. That goes the usual way, too.
+    NoFile,
     Fails(anyhow::Error),
 }
 
@@ -79,9 +89,11 @@ impl Downloads {
         let job = &fetch.job;
         let object = client::from_headers(&job.key, job.size, lanes::headers(head));
         let object = object.map_err(Odd::Fails)?;
-        let same = object.etag.trim_matches('"') == fetch.etag.trim_matches('"');
-        if !same || object.kind() != ObjectKind::File {
-            return Err(Odd::DoesNotSuit);
+        if object.etag.trim_matches('"') != fetch.listed.etag.trim_matches('"') {
+            return Err(Odd::Another);
+        }
+        if object.kind() != ObjectKind::File {
+            return Err(Odd::NoFile);
         }
         let checks = self.template.read().unwrap().wants_checksums();
         if checks && !lanes::are_intact(head, contents) {
@@ -90,8 +102,8 @@ impl Downloads {
         Ok(object)
     }
 
-    /// Write a file that has no name until it is complete, which is the fastest way. Returns
-    /// whether that was possible. `held` keeps the directory open for the next one.
+    /// Write a file that has no name until it is complete, which is the fastest way. `held` keeps
+    /// the directory open for the next one.
     #[cfg(target_os = "linux")]
     fn put_at_once(
         &self,
@@ -99,11 +111,11 @@ impl Downloads {
         path: &RelativePath,
         object: &Object,
         contents: &[u8],
-    ) -> Result<bool> {
+    ) -> Result<Put> {
         use std::io::Write as _;
         let (engine, root) = (&self.engine, &self.destination.root);
         if engine.args.sparse || self.needs_names.load(Relaxed) {
-            return Ok(false);
+            return Ok(Put::NotSo);
         }
         if !root.holds_parent(path, held)? {
             self.directories.create_missing_parents(root, path)?;
@@ -111,7 +123,7 @@ impl Downloads {
         let parent = root.held_parent(path, held)?;
         // Elsewhere it takes more to find out that all was written.
         if root.close_reports_writes_on(parent.metadata()?.dev()) {
-            return Ok(false);
+            return Ok(Put::NotSo);
         }
         let mut file = match parent.create_unnamed(0o600) {
             Ok(file) => file,
@@ -123,7 +135,7 @@ impl Downloads {
                 ) {
                     self.needs_names.store(true, Relaxed);
                 }
-                return Ok(false);
+                return Ok(Put::NotSo);
             }
         };
         file.write_all(contents)?;
@@ -137,13 +149,12 @@ impl Downloads {
         )?;
         engine.check_cancelled()?;
         match parent.give_name(&file, path.leaf()?.1) {
-            Ok(()) => Ok(true),
-            Err(error) => {
-                // Something may have got the name meanwhile. Otherwise it would fail for all.
-                if error.kind() != io::ErrorKind::AlreadyExists {
-                    self.needs_names.store(true, Relaxed);
-                }
-                Ok(false)
+            Ok(()) => Ok(Put::There),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(Put::Taken),
+            Err(_) => {
+                // That would happen to all.
+                self.needs_names.store(true, Relaxed);
+                Ok(Put::NotSo)
             }
         }
     }
@@ -154,24 +165,29 @@ impl Downloads {
         _: &RelativePath,
         _: &Object,
         _: &[u8],
-    ) -> Result<bool> {
-        Ok(false)
+    ) -> Result<Put> {
+        Ok(Put::NotSo)
     }
 
+    /// Write the file, unless there is something by now.
     fn place(
         &self,
         held: &mut Option<HeldParent>,
         (fetch, asked): (&Fetch, &Asked),
         object: &Object,
         contents: &[u8],
-    ) -> Result<Outcome> {
+    ) -> Result<Option<Outcome>> {
         let (engine, root) = (&self.engine, &self.destination.root);
         engine.learn(object, asked.0);
         engine.check_cancelled()?;
         let path = RelativePath::new(fetch.job.path.as_bytes())?;
-        if self.put_at_once(held, &path, object, contents)? {
-            engine.progress.add_bytes(object.size);
-            return Ok(Outcome::Copied(object.size));
+        match self.put_at_once(held, &path, object, contents)? {
+            Put::There => {
+                engine.progress.add_bytes(object.size);
+                return Ok(Some(Outcome::Copied(object.size)));
+            }
+            Put::Taken => return Ok(None),
+            Put::NotSo => {}
         }
         self.directories.create_missing_parents(root, &path)?;
         let parent = fetch.job.path.rsplit_once('/');
@@ -193,19 +209,22 @@ impl Downloads {
         };
         file.put_beside(&partial, None)?;
         engine.progress.add_bytes(object.size);
-        Ok(Outcome::Copied(object.size))
+        Ok(Some(Outcome::Copied(object.size)))
     }
 
-    /// Write an object that has arrived, and report it.
+    /// Write an object that has arrived, and report it. Returns false if there is something in its
+    /// place by now. What becomes of that depends on what the user wants, so it goes the usual way.
     fn store(
         &self,
         held: &mut Option<HeldParent>,
         fetch: (&Fetch, &Asked),
         object: &Object,
         contents: &[u8],
-    ) {
+    ) -> bool {
         let (job, destination) = (&fetch.0.job, &self.destination);
-        let result = self.place(held, fetch, object, contents);
+        let Some(result) = self.place(held, fetch, object, contents).transpose() else {
+            return false;
+        };
         let result = result.map_err(|error| {
             let fills = self.fills_destination;
             self.engine.explain_download(destination, job, fills, error)
@@ -215,6 +234,7 @@ impl Downloads {
             // Nor can any other object be written.
             self.engine.cancel();
         }
+        true
     }
 }
 
@@ -233,7 +253,7 @@ impl Work for Downloads {
         }
         let template = self.template.read().unwrap().clone();
         let stamp = template.stamp();
-        let sending = self.engine.tuning.service_clock();
+        let (sending, signed) = (self.engine.tuning.service_clock(), Instant::now());
         let mut writing = Writing::default();
         writing.text = std::mem::take(&mut requests.bytes);
         let (mut held, mut missing) = (None, None);
@@ -250,7 +270,7 @@ impl Work for Downloads {
                 self.jobs.leave(&job);
                 continue;
             }
-            job.template = template.number;
+            (job.template, job.signed) = (template.number, Some(signed));
             job.sent = Asked(sending);
             let start = writing.text.len();
             let key = job.what().job.key.as_bytes();
@@ -280,15 +300,18 @@ impl Work for Downloads {
                     let contents = &bytes[reply.body.clone()];
                     match self.judge(fetch, &bytes[reply.head.clone()], contents) {
                         Ok(object) => {
-                            let fetch = (fetch, &answer.job.sent);
-                            self.store(&mut held, fetch, &object, contents);
-                            done += 1;
+                            let asked = &answer.job.sent;
+                            match self.store(&mut held, (fetch, asked), &object, contents) {
+                                true => done += 1,
+                                false => self.jobs.leave(&answer.job),
+                            }
                         }
                         Err(Odd::Damaged) => {
                             let ending = Ending::of(&answer, bytes);
                             self.jobs.try_again(answer.job, ending, false, None);
                         }
-                        Err(Odd::DoesNotSuit) => self.jobs.does_not_suit(&answer.job),
+                        Err(Odd::Another) => self.jobs.does_not_suit(&answer.job),
+                        Err(Odd::NoFile) => self.jobs.leave(&answer.job),
                         Err(Odd::Fails(error)) => {
                             self.settle(&fetch.job, &Err(error));
                             done += 1;
@@ -371,17 +394,24 @@ impl Downloading {
 }
 
 impl Engine {
-    /// Get ready to download small files in bulk, if that is possible. They may only replace
-    /// what this copy has put there, and nothing but where they go may matter.
-    pub(in crate::s3::transfer) async fn begin_bulk_downloads(
-        self: &Arc<Self>,
+    /// Whether the small files of a download that begins early may go their own way. Nothing but
+    /// where they go may matter, and there can be nothing that they would replace.
+    pub(in crate::s3::transfer) fn may_download_in_bulk(
+        &self,
         destination: &Arc<Destination>,
-        directories: &Arc<Directories>,
-        fills_destination: bool,
-    ) -> Option<Downloading> {
+    ) -> bool {
+        let holds_something = || {
+            let place = self.place_of(&self.args.native.locations[0], &destination.prefix);
+            place.map_or(true, |path| recall::holds_files(Some(destination), &path))
+        };
+        self.suits_lanes()
+            && self.allows_bulk_downloads()
+            && !self.suits_directories(&destination.root)
+            && !holds_something()
+    }
+    pub(super) fn allows_bulk_downloads(&self) -> bool {
         let expressions = &self.args.selection.expressions;
-        let suits = self.suits_lanes()
-            && self.options.route == Route::Download
+        self.options.route == Route::Download
             && !self.args.existing
             && !self.args.checksum
             && !self.args.hashing.transfer_integrity
@@ -390,10 +420,17 @@ impl Engine {
             && expressions.update.is_none()
             // Each directory would have to be made writable first.
             && self.args.widen_dirs == WidenDirs::None
-            && !self.suits_directories(&destination.root);
-        if !suits {
-            return None;
-        }
+    }
+
+    /// Get ready to download small files in bulk, if that is possible.
+    pub(in crate::s3::transfer) async fn begin_bulk_downloads(
+        self: &Arc<Self>,
+        destination: &Arc<Destination>,
+        directories: &Arc<Directories>,
+        fills_destination: bool,
+    ) -> Option<Downloading> {
+        // What a listing says of contents is only kept for this.
+        self.in_bulk.store(false, Relaxed);
         let template = Arc::new(self.template(Kind::Get).await?);
         let setup = Setup {
             // It is not known how many there are.
@@ -432,7 +469,7 @@ impl Engine {
 
     /// Download those of `jobs` in bulk that this suits, and return the others. Whether all
     /// are known by then decides if they are worth it.
-    pub(in crate::s3::transfer) fn divide_downloads(
+    pub(in crate::s3::transfer) async fn divide_downloads(
         &self,
         downloading: &mut Option<Downloading>,
         jobs: Vec<Download>,
@@ -447,14 +484,17 @@ impl Engine {
                 && job.mapping.is_none()
                 && job.copy_source.is_none()
                 && job.source_object.is_none()
-                && job.etag.is_some()
+                && job.listed.is_some()
                 && !job.key.ends_with('/')
         };
         let least = few();
         let too_few = || jobs.iter().filter(|job| suits(job)).take(least).count() < least;
         if whole && bulk.files == 0 && too_few() {
-            *downloading = None;
             self.in_bulk.store(false, Relaxed);
+            if let Some(unused) = downloading.take() {
+                // Its connections are closed then, and leave their descriptors to others.
+                let _ = unused.end().await;
+            }
             return jobs;
         }
         let UnderWay { work, lanes, .. } = &bulk.under_way;
@@ -466,7 +506,7 @@ impl Engine {
             bulk.files += small.len();
             lanes.begin_with(bulk.files.min(FIRST), self.tuning.control_latency());
             let fetch = |mut job: Download| Fetch {
-                etag: job.etag.take().expect("it suits"),
+                listed: job.listed.take().expect("it suits"),
                 job,
             };
             work.jobs.add(small.into_iter().map(fetch).collect());
@@ -491,7 +531,9 @@ impl Engine {
         loop {
             match next_body_chunk(&mut body).await {
                 Ok(Some(_)) => {}
-                Ok(None) => return anyhow::anyhow!("the download failed"),
+                Ok(None) => {
+                    return anyhow::anyhow!("the connection ended before all of it had arrived");
+                }
                 Err(error) => return error,
             }
         }

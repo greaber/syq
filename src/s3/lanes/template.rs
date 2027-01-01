@@ -295,10 +295,13 @@ impl Template {
             .split(';')
             .filter(|name| !ABOUT_ITSELF.contains(name) && *name != "host")
         {
+            let puts = matches!(kind, Kind::Put { .. });
             let value = match name {
                 "x-amz-date" => Value::Time,
                 "content-length" => Value::Length,
-                "content-md5" => Value::Md5,
+                "content-md5" if matches!(kind, Kind::Put { md5: true, .. }) => Value::Md5,
+                // Whatever a user asks for.
+                _ if !puts => Value::Same(header(first, name)?),
                 "x-amz-meta-syq-kind" => Value::Kind,
                 "x-amz-meta-syq-mode" => Value::Mode,
                 "x-amz-meta-syq-uid" => Value::Owner,

@@ -789,7 +789,11 @@ pub(super) async fn connect_authorized(
             .build()
     } else {
         options.signed_with = Default::default();
-        options.signed_with.listens(local_config(options).await?)
+        let config = local_config(options).await?;
+        match super::transfer::Engine::may_need_lanes() {
+            true => options.signed_with.listens(config),
+            false => config,
+        }
     };
     connect_with(
         options,

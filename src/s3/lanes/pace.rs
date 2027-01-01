@@ -95,6 +95,8 @@ const TRY: f64 = 1.125;
 /// How long to wait before that, in seconds: at first, and at most after it failed often.
 const WAIT: f64 = 1.0;
 const LONGEST: f64 = 60.0;
+/// This share of the connections goes on after refusals, whatever that looks like.
+const LEAST: f64 = 0.25;
 /// Fewer refusals than this share cost less than staying further below the limit.
 const FEW: f64 = 0.002;
 /// Too few to tell a share from.
@@ -224,8 +226,9 @@ impl Pace {
             };
             self.refused_at = self.allowed;
             self.hold(wait, TRY);
+            // Refusals come back sooner than answers, so a moment can seem to have nothing else.
             let next = by_rate.clamp(by_share * 0.25, by_share) * 0.95;
-            self.change(next, &observed);
+            self.change(next.max(self.allowed * LEAST), &observed);
             return self.allowed();
         }
         if settling || observed.short {

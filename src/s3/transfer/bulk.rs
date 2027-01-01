@@ -98,8 +98,9 @@ struct Job<T, S> {
     again: Option<stall::Again>,
     /// How often nobody has even looked at its request.
     unread: u32,
-    /// The template of its last request, and what else is to know of that.
+    /// The template of its last request, when that was signed, and what else is to know of it.
     template: u32,
+    signed: Option<Instant>,
     sent: S,
 }
 impl<T, S> Job<T, S> {
@@ -125,6 +126,8 @@ trait Bulk: Work<Job = Job<Self::What, Self::Sent>> {
     fn went_wrong(&self, answer: Answer<Self::Job>, bytes: &[u8]) -> bool {
         // Nobody can have looked at one that often without something odd.
         const UNREAD: u32 = 100;
+        // Services refuse signatures after a quarter of an hour.
+        const OLD: Duration = Duration::from_secs(5 * 60);
         let (jobs, ending) = (self.jobs(), Ending::of(&answer, bytes));
         let mut job = answer.job;
         // Nothing is lost if something is read twice. But a service can have stored a file before
@@ -160,6 +163,10 @@ trait Bulk: Work<Job = Job<Self::What, Self::Sent>> {
                 jobs.try_again(job, ending, throttled, wait);
                 return false;
             }
+            // It waited here for long, or on a slow line. The next one states the time again.
+            Verdict::Disputed if job.signed.is_some_and(|at| at.elapsed() > OLD) => {
+                jobs.try_again(job, ending, false, None);
+            }
             Verdict::Disputed => jobs.dispute(job, ending),
             Verdict::TheUsualWay => jobs.does_not_suit(&job),
             Verdict::Final => jobs.fail(job, ending),
@@ -189,6 +196,8 @@ struct Jobs<T, S> {
     left: Mutex<Vec<T>>,
     failed: Mutex<Vec<(Job<T, S>, Ending)>>,
     disputed: Mutex<Vec<(Job<T, S>, Ending)>>,
+    /// Requests by this template to which the service said this fail for good.
+    settled: Mutex<Option<(u32, Option<String>)>>,
     /// Somebody should look at the last two.
     failures: tokio::sync::Notify,
     /// So many answers called for the usual way. After a few, everything takes that.
@@ -260,6 +269,7 @@ impl<T: Clone, S: Default> Jobs<T, S> {
             left: Mutex::default(),
             failed: Mutex::default(),
             disputed: Mutex::default(),
+            settled: Mutex::default(),
             failures: tokio::sync::Notify::new(),
             unsuited: AtomicUsize::new(0),
             gave_up: AtomicBool::new(false),
@@ -270,6 +280,11 @@ impl<T: Clone, S: Default> Jobs<T, S> {
         /// Few threads at a time deal with jobs of one group.
         const GROUP: usize = 256;
         let count = jobs.len();
+        self.begun.store(true, Relaxed);
+        self.expected.store(0, Relaxed);
+        if self.gave_up.load(Relaxed) {
+            return self.left.lock().unwrap().extend(jobs);
+        }
         let mut jobs = jobs.into_iter();
         let groups = (0..count.div_ceil(GROUP)).map(|_| jobs.by_ref().take(GROUP).collect());
         let groups: Vec<Arc<[T]>> = groups.collect();
@@ -278,8 +293,10 @@ impl<T: Clone, S: Default> Jobs<T, S> {
         self.count.fetch_add(count, Relaxed);
         waiting.groups.extend(groups);
         drop(waiting);
-        self.begun.store(true, Relaxed);
-        self.expected.store(0, Relaxed);
+        if self.gave_up.load(Relaxed) {
+            // That came in between, and has not seen these.
+            self.give_up();
+        }
     }
 
     /// Whether any have been added.
@@ -328,6 +345,7 @@ impl<T: Clone, S: Default> Jobs<T, S> {
                 again: None,
                 unread: 0,
                 template: 0,
+                signed: None,
                 sent: S::default(),
             }));
             waiting.next = end;
@@ -351,6 +369,10 @@ impl<T: Clone, S: Default> Jobs<T, S> {
 
     fn put_back(&self, job: Job<T, S>, after: Option<Duration>) {
         let mut waiting = self.waiting.lock().unwrap();
+        if self.gave_up.load(Relaxed) {
+            drop(waiting);
+            return self.leave(&job);
+        }
         match after {
             Some(after) => waiting.later.push((Instant::now() + after, job)),
             None => waiting.again.push(job),
@@ -419,7 +441,7 @@ impl<T: Clone, S: Default> Jobs<T, S> {
         // If it were not for a reason of its own, it would happen to all.
         const MANY: usize = 8;
         self.leave(job);
-        if self.unsuited.fetch_add(1, Relaxed) + 1 == MANY {
+        if self.unsuited.fetch_add(1, Relaxed) + 1 >= MANY {
             self.give_up();
         }
     }
@@ -465,7 +487,19 @@ impl Engine {
             Some(Asked::Many) => !fixed && self.options.automatic_concurrency,
             None => false,
         };
+        // Requests of syq's own say that they are from syq.
+        let names_another = || {
+            let methods = ["GET", "PUT"];
+            let mut headers = methods
+                .iter()
+                .flat_map(|it| self.options.headers_for(it, []));
+            headers.any(|header| {
+                let is = |name: &str| header.0.eq_ignore_ascii_case(name);
+                is("user-agent") || is("x-amz-user-agent")
+            })
+        };
         asked
+            && !names_another()
             && self.object_limit().is_none()
             && matches!(self.options.route, Route::Upload | Route::Download)
             && self.authorization.is_none()
@@ -476,6 +510,11 @@ impl Engine {
             && !self.paced_link()
             && !self.args.dry_run
             && !self.short_of_memory()
+    }
+
+    /// Whether anybody has asked for lanes. Otherwise nothing has to be kept for them.
+    pub(in crate::s3) fn may_need_lanes() -> bool {
+        lanes_asked_for().is_some()
     }
 
     /// Whether it is certain by now where the bucket is.
@@ -543,6 +582,12 @@ impl Engine {
     /// Send another if the SDK would now make a different one.
     async fn settle_dispute<W: Bulk>(&self, work: &W, job: W::Job, ending: Ending) {
         let (jobs, current) = (work.jobs(), work.template().read().unwrap().clone());
+        let settled = (current.number, ending.code().map(str::to_owned));
+        if jobs.settled.lock().unwrap().as_ref() == Some(&settled) {
+            // The same was the matter with another one, and nothing could be done.
+            work.failed(job.what(), work.error(job.what(), ending).await);
+            return jobs.done(1);
+        }
         let wants_checksum = ending.wants_checksum();
         // Otherwise, another job has led to a new form since.
         if job.template == current.number {
@@ -563,6 +608,7 @@ impl Engine {
                     *work.template().write().unwrap() = Arc::new(new);
                 }
                 _ => {
+                    *jobs.settled.lock().unwrap() = Some(settled);
                     work.failed(job.what(), error);
                     return jobs.done(1);
                 }

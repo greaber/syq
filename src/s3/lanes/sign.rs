@@ -110,17 +110,18 @@ impl Stamp {
 
     /// Add the signature of the request that `canonical` describes to `out`.
     pub(super) fn sign(&self, canonical: &[u8], out: &mut Vec<u8>) {
-        let mut text = Vec::with_capacity(160);
-        text.extend_from_slice(b"AWS4-HMAC-SHA256\n");
-        text.extend_from_slice(&self.time);
-        text.push(b'\n');
-        text.extend_from_slice(self.scope.as_bytes());
-        text.push(b'\n');
-        hex(
-            digest::digest(&digest::SHA256, canonical).as_ref(),
-            &mut text,
-        );
-        hex(hmac::sign(&self.key, &text).as_ref(), out);
+        // The hash is written to the end of `out` first, and the signature in its place.
+        let start = out.len();
+        hex(digest::digest(&digest::SHA256, canonical).as_ref(), out);
+        let mut signing = hmac::Context::with_key(&self.key);
+        signing.update(b"AWS4-HMAC-SHA256\n");
+        signing.update(&self.time);
+        signing.update(b"\n");
+        signing.update(self.scope.as_bytes());
+        signing.update(b"\n");
+        signing.update(&out[start..]);
+        out.truncate(start);
+        hex(signing.sign().as_ref(), out);
     }
 }
 

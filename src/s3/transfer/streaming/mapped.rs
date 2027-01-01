@@ -956,7 +956,7 @@ impl Mapping {
             key,
             path,
             size,
-            etag: None,
+            listed: None,
             mapping: (expected_hash.is_some() || metadata.is_some() || declared_size).then(|| {
                 Box::new(DownloadMapping {
                     expected_hash,

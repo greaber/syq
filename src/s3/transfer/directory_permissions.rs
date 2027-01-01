@@ -176,7 +176,7 @@ mod tests {
             key: path.into(),
             path: path.into(),
             size: 1,
-            etag: None,
+            listed: None,
             mapping: None,
             copy_source: None,
             source_object: None,

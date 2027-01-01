@@ -291,6 +291,12 @@ fn directory_key(path: &RelativePath) -> Vec<u8> {
     path.to_path_buf().as_os_str().as_bytes().to_vec()
 }
 
+/// What a listing says about the contents of an object.
+#[derive(Clone, Debug)]
+struct ListedContents {
+    etag: String,
+}
+
 pub(super) struct Engine {
     args: Arc<Args>,
     options: Options,
@@ -368,7 +374,7 @@ struct Download {
     path: String,
     size: u64,
     /// What the listing said about the contents, where that is kept.
-    etag: Option<String>,
+    listed: Option<Box<ListedContents>>,
     mapping: Option<Box<DownloadMapping>>,
     copy_source: Option<Box<(Object, aws_sdk_s3::operation::head_object::HeadObjectOutput)>>,
     source_object: Option<Box<Object>>,
@@ -935,6 +941,15 @@ impl Engine {
         }
     }
 
+    /// Where a copy of the source at `location` goes.
+    fn place_of(&self, location: &Location, destination_prefix: &str) -> Result<String> {
+        if self.args.native.placement == Placement::As || location.copies_contents() {
+            return Ok(destination_prefix.to_owned());
+        }
+        let name = crate::cli::native_basename(&location.path).context("source has no basename")?;
+        Ok(local::join(destination_prefix, &local::key_path(name)?))
+    }
+
     /// Whether most files of a `plan` are to be fetched, going by a few of them. Those that
     /// are there with the same size may only be looked up. With `--only-existing`, this does
     /// not tell.
@@ -987,7 +1002,7 @@ impl Engine {
             // Connections take a few round trips to open, and that is what the service needs to
             // say what it holds.
             let mut uploading = None;
-            let planned = if self.knows_region() {
+            let planned = if self.may_upload_in_bulk() && self.knows_region() {
                 self.expect_bulk(&mut uploading, &finding, planning).await
             } else {
                 planning.await
@@ -1039,7 +1054,7 @@ impl Engine {
             // Some may be on their way already.
             let (early_files, early_bytes) = finding.taken();
             let (mut files, mut bytes) = (0, 0);
-            if !listed && self.sends_at_once(&plan) {
+            if !listed && early_files == 0 && self.sends_at_once(&plan) {
                 (files, bytes) = (plan.len(), regular(&plan));
                 let all = (files + unchanged.len(), bytes + regular(&unchanged));
                 self.progress.files_total.store(all.0 as u64, Relaxed);
@@ -1073,7 +1088,7 @@ impl Engine {
             if uploading.is_none() && !self.knows_region() {
                 self.begin_bulk(&mut uploading, &plan).await;
             }
-            let (bulk, plan, places) = self.divide_uploads(plan, &mut uploading);
+            let (bulk, plan, places) = self.divide_uploads(plan, &mut uploading).await;
             let workers = if plan.is_empty() {
                 self.upload_workers(&unchanged, |_| None)?
             } else {
@@ -1268,11 +1283,13 @@ impl Engine {
                     .iter()
                     .any(Location::copies_contents);
             // Connections take a few round trips to open, and so does the first page of a listing.
+            let bulk = early && self.may_download_in_bulk(&destination);
+            self.in_bulk.store(bulk, Relaxed);
+            let begin_bulk =
+                || self.begin_bulk_downloads(&destination, &directories, fills_destination);
             let mut downloading = None;
-            if early && self.knows_region() {
-                let begin =
-                    self.begin_bulk_downloads(&destination, &directories, fills_destination);
-                downloading = begin.await;
+            if bulk && self.knows_region() {
+                downloading = begin_bulk().await;
             }
             // A plan in the making takes much state.
             let planning = self.download_plan(&destination.prefix, Some(&destination), start);
@@ -1296,11 +1313,15 @@ impl Engine {
                 }
                 directories.all_known();
             }
-            plan = self.divide_downloads(&mut downloading, plan, whole);
             // A copy that has begun already did so because nothing was there.
             let new = || !self.args.existing && (!whole || self.fetches_most(&destination, &plan));
             let workers = self.download_workers(plan.iter().map(|s| s.size), new)?;
             self.prepare_downloads(whole, &plan, workers.limit());
+            if bulk && downloading.is_none() {
+                // By now, the listing has shown where the bucket is.
+                downloading = begin_bulk().await;
+            }
+            plan = self.divide_downloads(&mut downloading, plan, whole).await;
             let overlaps = self.copies_during_lookups();
             if self.authorization.is_some() {
                 // Each object is looked up first, and shows its time itself.
@@ -1430,6 +1451,7 @@ impl Engine {
                     signing.and(copying)?;
                 } else if let Some(mut bulk) = downloading {
                     // Small files go their own way, and those that cannot come back here.
+                    let _interval = self.progress.copying_interval();
                     let (usual, jobs) =
                         tokio::sync::mpsc::channel(tokio::sync::Semaphore::MAX_PERMITS);
                     let planning = async {
@@ -1448,7 +1470,7 @@ impl Engine {
                             self.check_cancelled()?;
                             let jobs = more.drain(..).map(|(job, _)| job).collect();
                             let mut some = Some(bulk);
-                            for job in self.divide_downloads(&mut some, jobs, false) {
+                            for job in self.divide_downloads(&mut some, jobs, false).await {
                                 let _ = usual.try_send((job, None));
                             }
                             bulk = some.expect("it goes on");
@@ -3832,18 +3854,7 @@ impl Engine {
         }];
         let path_selectors = locations.iter().map(|location| {
             let key = local::join(&base, &local::key_path(&location.path)?);
-            let path = if self.args.native.placement == Placement::As || location.copies_contents()
-            {
-                destination_prefix.to_owned()
-            } else {
-                local::join(
-                    destination_prefix,
-                    &local::key_path(
-                        crate::cli::native_basename(&location.path)
-                            .context("source has no basename")?,
-                    )?,
-                )
-            };
+            let path = self.place_of(location, destination_prefix)?;
             Ok((key, path, location.selection, None, None, None))
         });
         let selectors = mapping_selectors.chain(path_selectors);
@@ -4271,7 +4282,7 @@ impl Engine {
                     key,
                     path,
                     size,
-                    etag,
+                    listed: etag.map(|etag| Box::new(ListedContents { etag })),
                     mapping: (expected_hash.is_some() || metadata.is_some()).then(|| {
                         Box::new(DownloadMapping {
                             expected_hash: expected_hash.clone(),
@@ -6958,7 +6969,7 @@ mod tests {
             size: object.size,
             source_object: Some(Box::new(object)),
             copy_source: None,
-            etag: None,
+            listed: None,
             mapping: None,
         };
         let initial = super::super::tuning::FAR_SMALL_REQUESTS;
@@ -7026,7 +7037,7 @@ mod tests {
             key: "p/file".into(),
             path: "file".into(),
             size: 4,
-            etag: None,
+            listed: None,
             mapping: None,
             copy_source: None,
             source_object: None,

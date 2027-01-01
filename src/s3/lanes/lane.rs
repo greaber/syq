@@ -63,6 +63,8 @@ const SLOWER: Duration = Duration::from_millis(90);
 /// time. Those to a service that is near are soon there, and then others follow.
 const OPENINGS: f64 = 3.0;
 const UNDER_WAY: f64 = 128.0;
+/// So many answers tell how long a service takes.
+const A_FEW: usize = 16;
 /// The most that an answer to anything but a successful read has to say.
 const EXPLANATION: usize = 256 << 10;
 /// What connections read into, one after another.
@@ -185,9 +187,9 @@ pub(super) struct Shared<W: Work> {
     round: Mean,
     answering: Mean,
     serving: Mean,
-    /// The shortest time that the service took for one, in microseconds. What makes others seem
-    /// longer can also be this machine, which has a lot to do at first.
-    shortest: AtomicU64,
+    /// How long the service took for each of the first ones, in microseconds, and how many those are.
+    first_times: [AtomicU64; A_FEW],
+    timed: AtomicUsize,
     /// Connections that could not be opened since one could.
     failed: AtomicU32,
     /// A thread has, so that its jobs are lost.
@@ -271,7 +273,6 @@ impl Openings {
 }
 
 /// What was counted at the last turn.
-#[derive(Default)]
 pub(super) struct Counted {
     answered: u64,
     warm_answered: u64,
@@ -314,7 +315,17 @@ impl<W: Work> Shared<W> {
             closed_after: AtomicUsize::new(0),
             allowed: pace.allowed().into(),
             to_open: pace.open().into(),
-            pace: Mutex::new((pace, Instant::now(), Counted::default())),
+            pace: Mutex::new((
+                pace,
+                Instant::now(),
+                Counted {
+                    answered: 0,
+                    warm_answered: 0,
+                    refused: 0,
+                    computed: processor_time(),
+                    computes: 0.0,
+                },
+            )),
             first: AtomicUsize::new(0),
             nearest: AtomicU64::new(u64::MAX),
             guess: bounds.guess.into(),
@@ -339,7 +350,8 @@ impl<W: Work> Shared<W> {
             round: Mean::default(),
             answering: Mean::default(),
             serving: Mean::default(),
-            shortest: AtomicU64::new(u64::MAX),
+            first_times: [const { AtomicU64::new(0) }; A_FEW],
+            timed: AtomicUsize::new(0),
             failed: AtomicU32::new(0),
             opened: AtomicU64::new(0),
             lost: AtomicU64::new(0),
@@ -405,8 +417,7 @@ impl<W: Work> Shared<W> {
             short,
             computes: now.computes,
         };
-        // A few tell.
-        if now.answered >= 16 && !self.has_answered.swap(true, SeqCst) {
+        if self.timed.load(SeqCst) >= A_FEW && !self.has_answered.swap(true, SeqCst) {
             self.begin(pace);
         }
         let (now_answered, now_refused) = (now.answered, now.refused);
@@ -455,7 +466,7 @@ impl<W: Work> Shared<W> {
     fn begin(&self, pace: &mut Pace) {
         let first = self.first.load(SeqCst);
         let serves = match self.has_answered.load(SeqCst) {
-            true => Duration::from_micros(self.shortest.load(Relaxed)),
+            true => self.served_first(),
             false => self.serves(),
         };
         let enough = match self.nearest.load(SeqCst) {
@@ -467,6 +478,25 @@ impl<W: Work> Shared<W> {
         };
         pace.begin_with(first.min(enough));
         self.follow(pace);
+    }
+
+    /// The service took so long for a request.
+    fn took(&self, time: Duration) {
+        if self.timed.load(Relaxed) < A_FEW {
+            let place = self.timed.fetch_add(1, SeqCst);
+            if let Some(first) = self.first_times.get(place) {
+                first.store(time.as_micros() as u64, SeqCst);
+            }
+        }
+    }
+
+    /// How long it took for the first ones. Some of them seem to take longer, as this machine has a
+    /// lot to do at first. And if the way to the service is not always the same, some seem to take
+    /// no time. So this is what a quarter of them took at most.
+    fn served_first(&self) -> Duration {
+        let mut times = self.first_times.each_ref().map(|time| time.load(SeqCst));
+        times.sort_unstable();
+        Duration::from_micros(times[A_FEW / 4])
     }
 
     /// About how long the service takes for a request, or nothing if that is not known.
@@ -778,8 +808,7 @@ impl<W: Work> Link<W> {
     fn measure(&mut self, answered: usize, first: Instant, last: Instant) {
         let took = worked(answered, self.last_answer, first, last, self.round);
         self.lane.shared.serving.add(took);
-        let micros = took.as_micros() as u64;
-        self.lane.shared.shortest.fetch_min(micros, Relaxed);
+        self.lane.shared.took(took);
         let took = took.as_secs_f64();
         let serves = self.serves.map_or(took, |old| old * 0.8 + took * 0.2);
         self.serves = Some(serves);
@@ -918,9 +947,13 @@ impl<W: Work> Link<W> {
             self.retire();
             return Ok(());
         }
-        // Another connection takes this long to get ready.
+        // Another connection takes this long to get ready. Meanwhile, this one can carry so many.
         let opening = shared.opening.get().unwrap_or_default().as_secs_f64();
-        let meanwhile = self.serves.map_or(0.0, |serves| opening / serves.max(1e-4));
+        let meanwhile = self.serves.map_or(0.0, |serves| {
+            let at_once = depth(self.round, serves) as f64;
+            let each = serves.max((self.round.as_secs_f64() + serves) / at_once);
+            opening / each.max(1e-4)
+        });
         if !self.retired && most - self.total <= meanwhile as usize {
             self.retire();
         }
@@ -1019,7 +1052,7 @@ impl<W: Work> Link<W> {
         let input = self.connection.unused();
         let head = http1::head(input).ok().flatten();
         let mut cut = head
-            .filter(|head| head.status == 200 && !self.refuses)
+            .filter(|head| W::READS && head.status == 200 && !self.refuses)
             .map(|head| {
                 let start = answers.bytes.len();
                 answers.bytes.extend_from_slice(input);
@@ -1146,8 +1179,9 @@ impl<W: Work> Lane<W> {
         };
         let (idle, ended) = forget(&self.idle);
         shared.idle.fetch_sub(ended, Relaxed);
+        let (spare, _) = forget(&self.spare);
         let more_may = || shared.busy.load(Relaxed) < shared.allowed.load(Relaxed);
-        idle > 0 || forget(&self.spare).0 > 0 && more_may()
+        idle > 0 || spare > 0 && more_may()
     }
 
     /// Open a connection and use it until it ends.
@@ -1259,7 +1293,8 @@ impl<W: Work> Lane<W> {
     fn look_after(&self) {
         let mut watched = self.watched.borrow_mut();
         watched.retain(|watch| {
-            let Some(watch) = watch.upgrade() else {
+            // The number of its socket can belong to another one once it has ended.
+            let Some(watch) = watch.upgrade().filter(|watch| !watch.ended.get()) else {
                 return false;
             };
             let silent = |since: &Instant| since.elapsed() >= LOOK;

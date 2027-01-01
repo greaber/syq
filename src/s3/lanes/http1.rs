@@ -229,10 +229,18 @@ pub(super) fn chunks(
         at += size + 2;
     }
     // Headers can follow, and then an empty line.
+    let end = at;
     loop {
+        let endless = Malformed("what follows its contents does not end");
+        if at - end > LONGEST_HEAD {
+            return Err(endless);
+        }
         let Some(text) = line(&input[at..])? else {
             out.truncate(before);
-            return Ok(None);
+            return match input.len() - end > LONGEST_HEAD {
+                true => Err(endless),
+                false => Ok(None),
+            };
         };
         at += text.len() + 2;
         if text.is_empty() {

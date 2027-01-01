@@ -121,7 +121,7 @@ impl Work for Uploads {
                 self.jobs.leave(&job);
                 continue;
             }
-            job.template = template.number;
+            (job.template, job.signed) = (template.number, Some(Instant::now()));
             let start = writing.text.len();
             let source = &job.group[job.index as usize];
             let (sent, held) = (&mut job.sent, &mut held);
@@ -291,6 +291,8 @@ impl Engine {
         let args = &self.args;
         // Which directories are empty shows once everything in them has been found.
         self.options.directory_markers != crate::s3::DirectoryMarkers::Empty
+            // If the source cannot be read to its end, a second attempt would find these.
+            && !args.protects_existing_contents()
             && args.native.locations.len() == 2
             && args.mapping.input.is_none()
             && args.native.target_existence == Existence::Any
@@ -364,7 +366,7 @@ impl Engine {
             && !self.args.protects_existing_contents()
             && work.template.read().unwrap().suits_markers();
         // What later copies go by, which this one has not opened yet.
-        self.open_notes(finding.so_far.load(Relaxed));
+        self.open_notes();
         drop(self.progress.copying_interval());
         let (engine, counts) = (self.clone(), Arc::downgrade(finding));
         let takes = move |sources: &mut Vec<Source>| {
@@ -392,18 +394,24 @@ impl Engine {
         let _ = finding.takes.set(Box::new(takes));
     }
 
-    /// Open the first connections for so many `files`, if these can be uploaded in bulk. There
-    /// may be so many in `all`. Nothing is sent yet.
-    async fn open_for_uploads(self: &Arc<Self>, files: usize, all: usize) -> Option<Uploading> {
-        let suits = self.suits_lanes()
-            && self.options.route == Route::Upload
+    /// Whether the small files of this upload may go their own way.
+    pub(in crate::s3::transfer) fn may_upload_in_bulk(&self) -> bool {
+        self.suits_lanes() && self.allows_bulk_uploads()
+    }
+    pub(super) fn allows_bulk_uploads(&self) -> bool {
+        self.options.route == Route::Upload
             // Whoever sets a condition wants it to be looked at, also if nothing is there.
             && self.args.selection.expressions.update.is_none()
             && !self.args.existing
             && !self.args.checksum
             && !self.args.hashing.transfer_integrity
-            && !self.args.copy_policy.moving;
-        if !suits {
+            && !self.args.copy_policy.moving
+    }
+
+    /// Open the first connections for so many `files`, if these can be uploaded in bulk. There
+    /// may be so many in `all`. Nothing is sent yet.
+    async fn open_for_uploads(self: &Arc<Self>, files: usize, all: usize) -> Option<Uploading> {
+        if !self.may_upload_in_bulk() {
             return None;
         }
         let must_be_new = self.args.ignore_existing
@@ -445,6 +453,15 @@ impl Engine {
         }))
     }
 
+    /// Have all files go the usual way, if nothing has gone another way yet. Connections are
+    /// closed then, and leave their descriptors to others.
+    async fn without_bulk(&self, uploading: &mut Option<Uploading>) {
+        self.in_bulk.store(false, Relaxed);
+        if let Some(Uploading(unused)) = uploading.take() {
+            let _ = unused.end().await;
+        }
+    }
+
     /// Get ready to upload the small files of `plan` in bulk, if that is possible and worth it.
     pub(in crate::s3::transfer) async fn begin_bulk(
         self: &Arc<Self>,
@@ -454,10 +471,7 @@ impl Engine {
         let files = plan.iter().filter(|source| self.suits_bulk(source)).count();
         match uploading {
             Some(Uploading(begun)) if begun.work.jobs.has_begun() => {}
-            _ if files < few() => {
-                self.in_bulk.store(false, Relaxed);
-                *uploading = None;
-            }
+            _ if files < few() => self.without_bulk(uploading).await,
             Some(Uploading(begun)) => {
                 begun.work.jobs.expect(files);
                 let latency = self.tuning.control_latency();
@@ -469,7 +483,7 @@ impl Engine {
 
     /// Divide `plan` into what can be uploaded in bulk and everything else. Files in bulk are those
     /// that the destination lacks.
-    pub(in crate::s3::transfer) fn divide_uploads(
+    pub(in crate::s3::transfer) async fn divide_uploads(
         &self,
         plan: Vec<Source>,
         uploading: &mut Option<Uploading>,
@@ -485,8 +499,7 @@ impl Engine {
         let least = few();
         let too_few = || plan.iter().enumerate().filter(absent).take(least).count() < least;
         if !has_begun && (uploading.is_none() || too_few()) {
-            *uploading = None;
-            self.in_bulk.store(false, Relaxed);
+            self.without_bulk(uploading).await;
             return (Vec::new(), plan, Places(None));
         }
         let (mut bulk, mut others, mut places) = (Vec::new(), Vec::new(), Vec::new());

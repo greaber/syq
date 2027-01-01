@@ -139,12 +139,17 @@ impl Ending {
         matches!(self, Self::Reply { status: 400, body, .. } if code(body) == Some("InvalidRequest"))
     }
 
-    /// The code if contents have arrived as something else than what was sent.
+    /// The code of the error that the service gives, if it gives any.
+    pub fn code(&self) -> Option<&str> {
+        match self {
+            Self::Reply { body, .. } => code(body),
+            Self::Lost(_) => None,
+        }
+    }
+
+    /// The same if contents have arrived as something else than what was sent.
     pub fn says_damaged(&self) -> Option<&str> {
-        let Self::Reply { body, .. } = self else {
-            return None;
-        };
-        code(body).filter(|code| DAMAGED.contains(code))
+        self.code().filter(|code| DAMAGED.contains(code))
     }
 
     /// A client that gives every request this answer.

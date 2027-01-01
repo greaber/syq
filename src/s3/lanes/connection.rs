@@ -12,6 +12,9 @@ use tokio::{
     net::TcpStream,
 };
 
+/// More than this is not kept for what comes next.
+const MUCH: usize = 16 << 10;
+
 pub(super) struct Connection {
     tcp: TcpStream,
     /// None for plain HTTP.
@@ -91,6 +94,10 @@ impl Connection {
             // Little is left here, if anything: the start of an answer.
             self.input.drain(..self.used);
             self.used = 0;
+            if self.input.capacity() > MUCH {
+                // There can be many connections, and few of them get something at a time.
+                self.input.shrink_to(MUCH);
+            }
         }
         if read.is_empty() {
             self.ended = true;

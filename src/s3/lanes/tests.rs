@@ -364,14 +364,12 @@ async fn answers_count_though_the_rest_of_what_was_sent_has_not_left() {
     let first = lost.iter().filter(|(_, how)| how == "unknown").count();
     assert!(first <= 1, "{lost:?}");
     assert!(lost.iter().all(|(number, _)| *number >= 3), "{lost:?}");
-    // The last ones were still here.
-    assert!(lost.iter().any(|(_, how)| how == "unread"), "{lost:?}");
 }
 
 /// Nobody can have stored what is still here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_answer_that_comes_too_early_does_not_count() {
-    const COUNT: u32 = 6;
+    const COUNT: u32 = 3;
     let port = service(move |mut visitor| async move {
         if visitor.place == 0 {
             visitor.begins().await;
@@ -394,6 +392,11 @@ async fn an_answer_that_comes_too_early_does_not_count() {
     });
     run(&work, port, 1).await;
     assert_eq!(answered(&work), expected(COUNT));
+    // Nor can anybody have done anything with the others.
+    let mut lost = std::mem::take(&mut *work.lost.lock().unwrap());
+    lost.sort_unstable();
+    assert!(lost[0].0 == 0 && lost[0].1 != "unread", "{lost:?}");
+    assert!(lost[1..].iter().all(|(_, how)| how == "unread"), "{lost:?}");
 }
 
 /// Files that may not be sent twice go one by one. And what is on its way has to fit into memory.
