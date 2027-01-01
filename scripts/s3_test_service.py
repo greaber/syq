@@ -37,10 +37,14 @@ ordered service.
 
 For GET, PUT and HEAD, give the wait in milliseconds as a number or a
 nonempty array. With "head_ms": [30, 30, 30, 400], every fourth HEAD waits
-400 ms. Each method repeats its sequence in the order requests reach the
-timer. A cancelled request can take a turn. Requests can finish out of
-order. Use service times, subtracting link delays that the fixture already
-adds. A fixed delay misses stalls behind slow requests.
+400 ms. This illustrates the syntax. For measurements, keep a long series
+in recorded order. Even spacing changes how often slow requests overlap.
+Subtract the link delays that the fixture already adds.
+
+Each method repeats its sequence in the order requests reach the timer.
+Requests can finish out of order. The sequence continues across copies
+in one run, including setup and any cancelled requests that got a turn.
+Compare builds in fresh fixture runs with the same setup.
 
 The wait comes before forwarding to the store. For PUT, the proxy first
 reads up to 1 MiB. Use objects smaller than that. A PUT can complete
@@ -129,7 +133,8 @@ class Profile:
             if field.type is float or field.type is Wait:
                 values = value if field.type is Wait and isinstance(value, list) else [value]
                 if not values or any(type(v) not in (int, float) or not 0 <= v <= 1_000_000 for v in values):
-                    raise ValueError(f"{field.name} needs values between 0 and 1000000")
+                    expected = "a number" if field.type is float else "a number or a nonempty array of numbers"
+                    raise ValueError(f"{field.name} needs {expected} between 0 and 1000000")
             elif type(value) is not field.type:
                 raise ValueError(f"wrong type for {field.name}")
         if not 1 <= self.queue_packets <= 10_000_000 or not 0 <= self.padding <= 4096:

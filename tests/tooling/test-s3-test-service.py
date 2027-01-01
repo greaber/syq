@@ -53,9 +53,9 @@ class Profiles(unittest.TestCase):
 
     def test_only_method_waits_accept_a_nonempty_list_of_durations(self):
         for ms in ([], [True], [1, -2], [1, 1_000_001], [1, float("nan")], [[1]], ["odd"]):
-            with self.subTest(ms=ms), self.assertRaises(ValueError):
+            with self.subTest(ms=ms), self.assertRaisesRegex(ValueError, "get_ms needs a number or a nonempty"):
                 dataclasses.replace(PROFILE, get_ms=ms)
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "list_ms needs a number between"):
             dataclasses.replace(PROFILE, list_ms=[1, 2])
         profile = dataclasses.replace(PROFILE, get_ms=[0, 0], put_ms=[0, 50])
         self.assertEqual(profile.waits(), {"PUT": [0, 50], "HEAD": 4})
@@ -262,17 +262,52 @@ class Listing(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stats, {"GET": 4, "HEAD": 3, "PUT": 2})
         self.assertEqual(next(profile.timers()["HEAD"].waits), 4)
 
+    async def test_overlapping_waits_keep_their_own_targets(self):
+        timers = {"HEAD": service.Timer([200, 10])}
+        stats = collections.Counter()
+        started = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def head(hold):
+            async def wait(_):
+                if hold:
+                    started.set()
+                    await resume.wait()
+                raise TimeoutError
+
+            reader = asyncio.StreamReader()
+            reader.feed_data(b"GET /HEAD HTTP/1.1\r\nX-Test-Start: 1000\r\n\r\n")
+            writer = mock.Mock(drain=mock.AsyncMock())
+            with mock.patch.object(reader, "read", wait):
+                await service.pause(reader, writer, timers, stats)
+
+        # Both delays overrun by 19 ms. Only the second exceeds 10%.
+        with mock.patch.object(service, "time") as clock:
+            clock.time.return_value = 1
+            clock.monotonic.side_effect = [0, 0, .029, .219]
+            async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+                group.create_task(head(True))
+                await started.wait()
+                await head(False)
+                self.assertEqual(timers["HEAD"].late, 1)
+                resume.set()
+        self.assertEqual(timers["HEAD"].late, 1)
+        self.assertEqual(timers["HEAD"].overruns, {19: 2})
+
     async def test_abandoned_delays_neither_wait_nor_count_requests(self):
         reader = asyncio.StreamReader()
         reader.feed_data(b"GET /HEAD HTTP/1.1\r\nX-Test-Start: 1000\r\n\r\n")
         reader.feed_eof()
         writer = mock.Mock(drain=mock.AsyncMock())
         stats = collections.Counter()
+        timer = service.Timer([60000, 50])
         with mock.patch.object(service.time, "time", return_value=1):
             async with asyncio.timeout(3):
-                await service.pause(reader, writer, {"HEAD": service.Timer(60000)}, stats)
+                await service.pause(reader, writer, {"HEAD": timer}, stats)
         writer.write.assert_not_called()
         self.assertEqual(stats, {"disconnects": 1})
+        self.assertEqual(next(timer.waits), 50)
+        self.assertFalse(timer.overruns)
 
     async def test_reject_a_store_request_on_the_delay_socket(self):
         reader = asyncio.StreamReader()
