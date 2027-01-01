@@ -207,8 +207,8 @@ struct Faults {
     change_after_get: Option<String>,
     /// Ranged GETs from this offset on are throttled, asking for a long wait.
     throttle_range_from: Option<usize>,
-    /// The body of a ranged GET from this offset stops halfway until this is
-    /// set.
+    /// The body of a GET from this offset, 0 for one of a whole object, stops
+    /// halfway until this is set.
     halt_range: Option<(usize, Arc<AtomicBool>)>,
     /// The next ranged GET from this offset is refused.
     refuse_range_once: Option<usize>,
@@ -1147,9 +1147,8 @@ fn serve_store(
                     return reply(&mut socket, 503, &[], error, false);
                 }
                 let whole = !headers.contains_key("range");
-                let wrong = faults
-                    .wrong_get_once
-                    .filter(|(offset, _)| from(*offset) || whole && *offset == 0);
+                let from = |offset| from(offset) || whole && offset == 0;
+                let wrong = faults.wrong_get_once.filter(|(offset, _)| from(*offset));
                 if wrong.is_some() {
                     faults.wrong_get_once = None;
                 }
