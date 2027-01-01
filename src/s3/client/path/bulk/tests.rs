@@ -343,6 +343,48 @@ async fn a_burst_uses_one_stream_per_full_group_and_a_final_short_group() {
     }
 }
 
+/// The helper knows the connection to the service, and ends a part for which nothing moves. It
+/// does not do so because its link is slow.
+#[tokio::test(start_paused = true)]
+async fn a_helper_gives_up_a_part_that_does_not_move() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (client, mut streams) = link().await;
+    let service = async {
+        let mut conn = BufReader::new(listener.accept().await.unwrap().0);
+        header(&mut conn).await;
+        // It has all of it, and does not answer.
+        conn.read_exact(&mut vec![0; 4 << 20]).await.unwrap();
+        std::future::pending::<()>().await;
+    };
+    let helper = async {
+        let (request, mut response) = streams.recv().await.unwrap();
+        let provider = provider(&endpoint, false);
+        let error = provider.single(request, &mut response).await.unwrap_err();
+        response.send_reset(failure(&error));
+        std::future::pending::<()>().await;
+    };
+    let pieces = futures_util::stream::unfold(0, |sent| async move {
+        tokio::time::sleep(std::time::Duration::from_secs(100)).await;
+        let piece = Frame::data(Bytes::from(vec![0; 1 << 20]));
+        (sent < 4).then_some((Ok::<_, std::io::Error>(piece), sent + 1))
+    });
+    let body = http_body_util::StreamBody::new(pieces);
+    let upload = Request::put(format!("{endpoint}/bucket/a?partNumber=1&uploadId=u"))
+        .header("content-length", 4 << 20)
+        .body(SdkBody::from_body_1_x(body))
+        .unwrap();
+    let began = tokio::time::Instant::now();
+    let sent = tokio::select! {
+        sent = individual(client, upload, Pool::Usual) => sent,
+        () = service => unreachable!(),
+        () = helper => unreachable!(),
+    };
+    assert!(sent.unwrap_err().is_timeout());
+    let seconds = began.elapsed().as_secs();
+    assert!((460..=475).contains(&seconds), "{seconds}");
+}
+
 #[tokio::test]
 async fn a_slow_reader_does_not_block_its_neighbor_or_reset_the_group() {
     // Drive the helper half explicitly. Send all of one request's initial

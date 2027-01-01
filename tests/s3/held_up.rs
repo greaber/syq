@@ -153,9 +153,9 @@ pub(super) fn serve(
             thread::sleep(if silent { Duration::from_secs(13) } else { moment });
             reply(socket, 200, &[("ETag".into(), "\"put\"".into())], b"", false);
         }
-        // The first request for one part arrives whole, and is not answered. The second one is,
-        // but the service has the first one in the end, or none.
-        "PUT" if matches!(fault, "held-up-answer" | "held-up-nameless") => {
+        // The first request for one part arrives whole, and is not answered, or its connection
+        // ends. The second one is answered, but the service has the first one in the end, or none.
+        "PUT" if matches!(fault, "held-up-answer" | "held-up-nameless" | "held-up-lost") => {
             let part = target.split("partNumber=").nth(1).unwrap();
             let part: usize = part.split('&').next().unwrap().parse().unwrap();
             let mut body = vec![0; headers["content-length"].parse().unwrap()];
@@ -163,6 +163,9 @@ pub(super) fn serve(
             assert!(body == data((part - 1) * PART, PART), "{target}");
             let third = part == STUCK && gate.1.load(Ordering::SeqCst);
             if stuck(part, gate) {
+                if fault == "held-up-lost" {
+                    return;
+                }
                 hold(gate);
                 // The second one has its answer long before this connection ends.
                 thread::sleep(Duration::from_secs(1));
@@ -286,7 +289,8 @@ pub(super) fn serve(
             let first = parts.contains("part-first");
             let answered = matches!(fault, "held-up-nameless" | "held-up-cut");
             assert_eq!(first, answered, "{parts}");
-            if matches!(fault, "held-up-answer" | "held-up-repair") && !parts.contains("-third") {
+            let lacks = ["held-up-answer", "held-up-repair", "held-up-lost"].contains(&fault);
+            if lacks && !parts.contains("-third") {
                 let error = b"<Error><Code>InvalidPart</Code><Message>none</Message></Error>";
                 return reply(socket, 400, &[], error, false);
             }
@@ -371,6 +375,29 @@ fn a_part_that_is_not_answered_goes_again() {
     let size = Some((PARTS * PART) as u64);
     let copied = |r: &serde_json::Value| r["bytes_transferred"].as_u64() == size;
     assert!(records.iter().any(copied), "{records:?}");
+}
+
+/// The service can store a part whose connection was lost, and do so after the next try.
+#[test]
+fn a_part_whose_answer_was_lost_goes_once_more_if_the_service_lacks_it() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let server = Server::start("held-up-lost");
+    std::fs::write(temp.path().join("file"), data(0, PARTS * PART)).unwrap();
+    let output = server
+        .command_with_part_size(temp.path(), 1, false)
+        .env("SYQ_S3_DIAGNOSTICS", "1")
+        .args(["--s3-endpoint", &server.address])
+        .args(["--performance-tuning", "s3-part-size=8M"])
+        .args(["file", "--to", "s3://bucket", "--as", "object"])
+        .capture_output()
+        .unwrap();
+    let text = output_text(&output);
+    assert!(output.status.success(), "{text}");
+    let answers: Vec<_> = events(&text)
+        .filter(|event| event["operation"] == "CompleteMultipartUpload")
+        .filter_map(|event| event["status"].as_u64())
+        .collect();
+    assert_eq!(answers, [400, 200], "{text}");
 }
 
 /// The second try is answered first, but without the ETag that completing the upload needs. So

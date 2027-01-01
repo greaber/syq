@@ -3174,6 +3174,11 @@ impl Engine {
                                                 .await;
                                             // If it failed, that may be why.
                                             read_first.store(slow(started.elapsed()), Relaxed);
+                                            // The service may store it all the same, and after the next try.
+                                            if matches!(&result, Err(error) if error.raw_response().is_none())
+                                            {
+                                                second_try.store(true, Relaxed);
+                                            }
                                             // This answer is of no use, but that to another try can be.
                                             if let Ok(output) = &result {
                                                 output.e_tag().context("S3 part omitted ETag")?;

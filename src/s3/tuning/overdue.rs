@@ -855,7 +855,8 @@ impl Permit {
 pub(in crate::s3) struct Part<'a> {
     /// One of them has failed.
     pub failed: &'a watch::Sender<bool>,
-    /// This one had a second try, so the service may get it twice.
+    /// This one had a second try, so the service may get it twice. That can also happen after a
+    /// try without an answer.
     pub second_try: &'a AtomicBool,
     /// It came twice before, and the service must not get it whole twice again.
     pub again: bool,

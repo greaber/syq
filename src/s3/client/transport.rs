@@ -6,13 +6,14 @@
 //!
 //! It bounds how long a connection takes, by `CONNECT_TIMEOUT` whatever a
 //! request asks for, since all share one pool. `cancel::client` wraps it, and
-//! bounds how long a response takes, except for that to an upload.
+//! bounds how long a response takes, except for that to an upload. Only parts of an
+//! upload have a limit as well, for how long nothing may move ([`stands_still`]).
 use super::{
     super::{
         dns::CoalescingDns,
         stall::{Line, UploadInFlight},
     },
-    continuations, CONNECT_TIMEOUT,
+    continuations, CONNECT_TIMEOUT, HEADER_TIMEOUT,
 };
 use aws_smithy_runtime_api::{
     box_error::BoxError,
@@ -309,8 +310,16 @@ fn say_empty(request: &mut http::Request<SdkBody>) {
 
 const CHUNK: u64 = crate::s3::file_body::CHUNK as u64;
 
-/// What a connection still has to take of an upload, and whether the answer came too early.
-struct Upload(AtomicU64, AtomicBool);
+/// What a connection takes of an upload.
+#[derive(Default)]
+struct Upload {
+    /// How much is left, unless that does not matter.
+    left: AtomicU64,
+    /// Whether the connection waits for more, which comes from a file or from another machine.
+    waits: AtomicBool,
+    /// Whether the answer came too early.
+    refused: AtomicBool,
+}
 struct Uploading {
     body: SdkBody,
     upload: Arc<Upload>,
@@ -323,15 +332,17 @@ impl Body for Uploading {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<http_body::Frame<Self::Data>, BoxError>>> {
-        if self.upload.1.load(Relaxed) {
+        if self.upload.refused.load(Relaxed) {
             // The connection would go on with the rest otherwise.
             return Poll::Ready(Some(Err("the upload has failed".into())));
         }
-        let frame = std::task::ready!(Pin::new(&mut self.body).poll_frame(cx));
+        let frame = Pin::new(&mut self.body).poll_frame(cx);
+        self.upload.waits.store(frame.is_pending(), Relaxed);
+        let frame = std::task::ready!(frame);
         if let Some(data) = frame.iter().flatten().find_map(http_body::Frame::data_ref) {
-            let left = self.upload.0.load(Relaxed);
+            let left = self.upload.left.load(Relaxed);
             let left = left.saturating_sub(data.len() as u64);
-            self.upload.0.store(left, Relaxed);
+            self.upload.left.store(left, Relaxed);
             if let Some(upload) = self.in_flight.as_ref().filter(|_| left == 0) {
                 upload.is_whole();
             }
@@ -343,6 +354,35 @@ impl Body for Uploading {
     }
     fn size_hint(&self) -> http_body::SizeHint {
         self.body.size_hint()
+    }
+}
+
+/// Whether this sends a part of an object, and not a copy of one that the service has. Parts
+/// are not stored before the upload is completed, so one of them may come twice.
+fn is_part(request: &http::request::Parts) -> bool {
+    let query = request.uri.query().unwrap_or_default();
+    let mut query = url::form_urlencoded::parse(query.as_bytes());
+    request.method == http::Method::PUT
+        && query.any(|(name, _)| name == "partNumber")
+        && !(request.headers.keys()).any(|name| name.as_str().ends_with("-copy-source"))
+}
+/// How often syq looks within [`HEADER_TIMEOUT`] whether a part moves.
+const LOOKS: u32 = 12;
+/// Completes once nothing has moved for a part for [`HEADER_TIMEOUT`]: the other end of the
+/// `connection` has confirmed no more of it, and has not answered. On a slow line, some of it is
+/// confirmed all the time. What syq itself waits for does not count.
+async fn stands_still(connection: &CaptureConnection, upload: &Upload) {
+    let (mut before, mut looks) = (None, 0);
+    // This counts looks, as the answer may be there if this process was paused.
+    while looks < LOOKS {
+        tokio::time::sleep(HEADER_TIMEOUT / LOOKS).await;
+        let connected = connection.connection_metadata();
+        let socket = connected.as_ref().and_then(Socket::of);
+        // There is none until the part has a connection.
+        let confirmed = socket.and_then(|socket| socket.confirmed());
+        let moves = confirmed.is_none() || confirmed != before || upload.waits.load(Relaxed);
+        looks = if moves { 0 } else { looks + 1 };
+        before = confirmed;
     }
 }
 
@@ -358,7 +398,7 @@ fn http1(
 }
 /// `connection` tells which one the request gets. With `patience` it waits for a port, and
 /// that tells while it does if somebody wants to know. An upload only succeeds once the
-/// connection has taken all of it.
+/// connection has taken all of it, and a part fails if it [stands still](stands_still).
 fn ask(
     pool: &legacy::Client<Connect, SdkBody>,
     request: http::Request<SdkBody>,
@@ -380,7 +420,13 @@ fn ask(
     if let Some(upload) = &in_flight {
         upload.goes_by(Line::Captured(connection.clone()), length.is_none());
     }
-    let upload = length.map(|length| Arc::new(Upload(length.into(), false.into())));
+    let part = is_part(&parts);
+    let upload = (part || length.is_some()).then(|| {
+        Arc::new(Upload {
+            left: length.unwrap_or_default().into(),
+            ..Default::default()
+        })
+    });
     let body = match upload.clone() {
         Some(upload) => SdkBody::from_body_1_x(Uploading {
             body,
@@ -393,35 +439,44 @@ fn ask(
     HttpConnectorFuture::new(async move {
         let follow = listing.then(Instant::now);
         let preview = (listing && continuations::previewing()).then(|| connection.clone());
+        let its = connection.clone();
+        let gets_stuck = async {
+            match upload.as_deref().filter(|_| part) {
+                Some(upload) => stands_still(&its, upload).await,
+                None => std::future::pending().await,
+            }
+        };
         let asks = pool::Asks {
             wait: reuse,
             capture: connection,
             patience: patience.map(|waits| (held.clone(), waits)),
         };
-        let mut response = asks
-            .request(async {
-                if let Some(connection) = preview {
-                    // Hyper checks the idle pool before asking Connect for a new
-                    // socket. A failed checkout, even a retry on a stale socket,
-                    // leaves this page for the ordinary request.
-                    let first = futures_util::poll!(&mut response);
-                    if connection.connection_metadata().is_none()
-                        || matches!(&first, Poll::Ready(Err(e)) if e.is_connect())
-                    {
-                        return std::future::pending().await;
-                    }
-                    continuations::submitted().await;
-                    if let Poll::Ready(result) = first {
-                        return result;
-                    }
+        let response = asks.request(async {
+            if let Some(connection) = preview {
+                // Hyper checks the idle pool before asking Connect for a new
+                // socket. A failed checkout, even a retry on a stale socket,
+                // leaves this page for the ordinary request.
+                let first = futures_util::poll!(&mut response);
+                if connection.connection_metadata().is_none()
+                    || matches!(&first, Poll::Ready(Err(e)) if e.is_connect())
+                {
+                    return std::future::pending().await;
                 }
-                response.await
-            })
-            .await
-            .map_err(classify)?;
-        if let Some(Upload(left, refused)) = upload.as_deref() {
-            if response.status().is_success() && left.load(Relaxed) > 0 {
-                refused.store(true, Relaxed);
+                continuations::submitted().await;
+                if let Poll::Ready(result) = first {
+                    return result;
+                }
+            }
+            response.await
+        });
+        let mut response = tokio::select! {
+            biased;
+            response = response => response.map_err(classify)?,
+            () = gets_stuck => return Err(ConnectorError::timeout(StoodStill.into())),
+        };
+        if let Some(upload) = upload.as_deref() {
+            if response.status().is_success() && upload.left.load(Relaxed) > 0 {
+                upload.refused.store(true, Relaxed);
                 return Err(AcceptedEarly::error());
             }
         }
@@ -502,6 +557,18 @@ impl std::fmt::Display for ConnectTimedOut {
     }
 }
 impl Error for ConnectTimedOut {}
+
+#[derive(Debug)]
+struct StoodStill;
+impl std::fmt::Display for StoodStill {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the service neither took more of a part nor answered for {HEADER_TIMEOUT:?}"
+        )
+    }
+}
+impl Error for StoodStill {}
 
 type Stream = MaybeHttpsStream<TokioIo<tcp::Listed>>;
 type Config = Arc<OnceLock<Arc<rustls::ClientConfig>>>;
