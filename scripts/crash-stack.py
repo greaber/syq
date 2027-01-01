@@ -6,6 +6,7 @@ symbols. SYQ has to be the same build with its symbols. Lines need an executable
 with line numbers, and the addr2line of a system that can read it."""
 import argparse
 from bisect import bisect_right
+import re
 import shutil
 import subprocess
 import sys
@@ -62,12 +63,26 @@ def places(stack, listing):
     return found
 
 
-def lines(syq, address):
-    """Return the functions at `address` with their lines, innermost first. What was
-    inlined has no symbol of its own."""
-    told = subprocess.run(["addr2line", "--demangle", "--functions", "--inlines", "-e", syq, hex(address)],
-                          capture_output=True, text=True).stdout.splitlines()
-    return [f"{name}  {line}" for name, line in zip(told[::2], told[1::2]) if not line.startswith("??")]
+def lines(syq, addresses):
+    """Return the functions at each address with their lines, innermost first. What
+    was inlined has no symbol of its own."""
+    told = subprocess.run(["addr2line", "--addresses", "--demangle", "--functions", "--inlines", "-e", syq,
+                           *map(hex, addresses)], capture_output=True, text=True).stdout
+    return inlined(told, len(addresses))
+
+
+def inlined(told, count):
+    """Read what addr2line says: an address, and then pairs of a function and a line."""
+    found = []
+    for line in told.splitlines():
+        if re.fullmatch("0x[0-9a-f]{8,16}", line):
+            found.append([])
+        elif found:
+            found[-1].append(line)
+    if len(found) != count:
+        return [[]] * count
+    return [[f"{name}  {line}" for name, line in zip(pairs[::2], pairs[1::2]) if not line.startswith("??")]
+            for pairs in found]
 
 
 def main():
@@ -76,9 +91,10 @@ def main():
     parser.add_argument("stack", help="the call stack of the report, after --, as it can start with a dash")
     args = parser.parse_args()
     listing = output("nm", "--demangle", "--defined-only", args.syq)
-    for address, name in places(args.stack, listing):
-        found = lines(args.syq, address) if shutil.which("addr2line") else []
-        print("\n    ".join(found or [name]))
+    calls = places(args.stack, listing)
+    found = lines(args.syq, [address for address, _ in calls]) if shutil.which("addr2line") else [[]] * len(calls)
+    for (_, name), told in zip(calls, found):
+        print("\n    ".join(told or [name]))
 
 
 if __name__ == "__main__":

@@ -33,6 +33,11 @@ class CrashStackTests(unittest.TestCase):
                               (0x200f, "syq::copy")])
         self.assertEqual(crash_stack.places("ggI", LISTING), [(0x3fff, "syq_crash_stack")])
 
+    def test_inlined_functions(self):
+        told = "0x0000000000001010\nunwrap\n/rustc/x/option.rs:5\nsyq::copy\nsrc/a.rs:7\n0x0000000000002000\n??\n??:0\n"
+        self.assertEqual(crash_stack.inlined(told, 2), [["unwrap  /rustc/x/option.rs:5", "syq::copy  src/a.rs:7"], []])
+        self.assertEqual(crash_stack.inlined("", 2), [[], []])
+
     def test_a_stack_can_start_like_an_option(self):
         self.assertEqual(crash_stack.distances("-B"), [31])
 
