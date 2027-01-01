@@ -15,7 +15,7 @@ use std::io::{IsTerminal, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::fsops::{PinnedSource, SourceSelector};
+use crate::fsops::{join, joined, PinnedSource, SourceSelector};
 use crate::proto::{Entry, Kind, OperatorSymlinkPolicy, PathBytes, SourceRootBase};
 use crate::rooted::{RelativePath, Root};
 use crate::scan::ahead::{Contents, Directory, Order, Reader, Reading, Selected, Selects, Wide};
@@ -313,23 +313,6 @@ fn utc(seconds: Option<i64>, terminal: bool) -> String {
                 )
             },
         )
-}
-
-/// The path output shows for `relative` beneath a root shown as `root`.
-pub(crate) fn join(root: &[u8], relative: &[u8]) -> Vec<u8> {
-    if root.is_empty() {
-        return relative.to_vec();
-    }
-    if relative.is_empty() {
-        return root.to_vec();
-    }
-    let mut joined = Vec::with_capacity(root.len() + 1 + relative.len());
-    joined.extend_from_slice(root);
-    if !root.ends_with(b"/") {
-        joined.push(b'/');
-    }
-    joined.extend_from_slice(relative);
-    joined
 }
 
 /// How output shows a root given as `path`: without trailing slashes,
@@ -675,14 +658,7 @@ impl<W: Sink> Walk<'_, W> {
             if !self.read_link_targets {
                 entry.link = None;
             }
-            return self.emit(
-                &selection.root,
-                &selection.relative,
-                &selection.display,
-                &entry,
-                None,
-                1,
-            );
+            return self.emit(&selection, &selection.display, &entry, None, 1);
         }
         let reading = Reading {
             bases: vec![(
@@ -706,6 +682,7 @@ impl<W: Sink> Walk<'_, W> {
             None => reading.start(0, b"", metadata),
         };
         let mut pending = vec![Work::Directory(start)];
+        let mut shown = Vec::new();
         self.retained = 0;
         while let Some(work) = pending.pop() {
             let Pending {
@@ -770,14 +747,8 @@ impl<W: Sink> Walk<'_, W> {
                     continue;
                 }
             };
-            self.emit(
-                &selection.root,
-                &join(&selection.relative, &entry.path),
-                &join(&selection.display, &entry.path),
-                &entry,
-                selected,
-                depth,
-            )?;
+            let path = joined(&selection.display, &entry.path, &mut shown);
+            self.emit(&selection, path, &entry, selected, depth)?;
             if self.matches.full() {
                 break;
             }
@@ -809,18 +780,21 @@ impl<W: Sink> Walk<'_, W> {
         };
         let start = pending.len();
         pending.reserve(entries.iter().map(Vec::len).sum());
-        for found in entries.into_iter().flatten() {
-            match found {
-                Ok((entry, below, selected, _)) => pending.push(Work::Entry(Pending {
-                    entry,
-                    directory: below,
-                    selected,
-                    depth: directory.level() + 1,
-                })),
-                Err((path, error)) => self.report_unreadable(format!(
-                    "cannot read {}: {error:#}",
-                    display(&join(&selection.display, &path))
-                ))?,
+        // Flattening the iterator can copy each large result several times.
+        for group in entries {
+            for found in group {
+                match found {
+                    Ok((entry, below, selected, _)) => pending.push(Work::Entry(Pending {
+                        entry,
+                        directory: below,
+                        selected,
+                        depth: directory.level() + 1,
+                    })),
+                    Err((path, error)) => self.report_unreadable(format!(
+                        "cannot read {}: {error:#}",
+                        display(&join(&selection.display, &path))
+                    ))?,
+                }
             }
         }
         pending[start..].reverse();
@@ -980,15 +954,20 @@ impl<W: Sink> Walk<'_, W> {
                 let opened = root.open_metadata_in_directory(directory, name);
                 opened.inspect_err(|_| unopened.set(true))
             };
-            let selected = match_xattrs(&policy, &join(&display, &entry.path), entry, open);
+            let mut shown = Vec::new();
+            let selected = match_xattrs(
+                &policy,
+                joined(&display, &entry.path, &mut shown),
+                entry,
+                open,
+            );
             selected.ok().filter(|_| !unopened.get())
         }))
     }
 
     fn emit(
         &mut self,
-        root: &Root,
-        relative: &[u8],
+        selection: &Selection,
         path: &[u8],
         entry: &Entry,
         selected: Selected,
@@ -998,7 +977,13 @@ impl<W: Sink> Walk<'_, W> {
             let selected = match selected {
                 Some(selected) => selected,
                 None if self.policy.requirements().needs_xattrs => {
-                    let open = || root.open_metadata(&RelativePath::new(relative)?);
+                    // A named file has an empty entry path. For a descendant
+                    // the path for opening can differ from the one we show.
+                    let open = || {
+                        let mut buf = Vec::new();
+                        let relative = joined(&selection.relative, &entry.path, &mut buf);
+                        selection.root.open_metadata(&RelativePath::new(relative)?)
+                    };
                     match_xattrs(&self.policy, path, entry, open)?
                 }
                 None => {

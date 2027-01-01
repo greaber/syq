@@ -5,10 +5,9 @@
 //! of streams on each one. An opening takes a request slot too. Don't queue
 //! a burst behind a stalled handshake or a peer's stream limit.
 use super::{
-    super::continuations::{self, listing},
-    ahead::Ready,
-    ask, connect_to, http1, pool, ports, CaptureSmithyConnection, Config, Connect, ConnectTimedOut,
-    ConnectionMetadata, ConnectorError, HttpResponse, SdkBody, Stream, TokioIo, CONNECT_TIMEOUT,
+    ahead::Ready, ask, connect_to, http1, pool, ports, CaptureSmithyConnection, Config, Connect,
+    ConnectTimedOut, ConnectionMetadata, ConnectorError, HttpResponse, SdkBody, Stream, TokioIo,
+    CONNECT_TIMEOUT,
 };
 use crate::s3::{
     client::BODY_IDLE_TIMEOUT,
@@ -86,6 +85,14 @@ pub(super) fn negotiated(uri: &Uri) -> Option<Stream> {
         })
         .ok()
         .flatten()
+}
+
+fn listing(request: &Request<SdkBody>) -> bool {
+    request.method() == Method::GET
+        && request
+            .uri()
+            .query()
+            .is_some_and(|query| query.split('&').any(|pair| pair == "list-type=2"))
 }
 
 /// SigV4 uses the host without the default port when the SDK leaves
@@ -390,10 +397,7 @@ impl Pools {
         // burst of objects it discovers. Never put a later page behind
         // data requests. Listings made apart bypass this pool altogether.
         let list = listing(request);
-        // This walk runs alone. Let its next page share the connection
-        // with the current one. Walks beside data use the apart pool.
-        let following = list && state.active == 1 && continuations::interested();
-        if state.http1 || (list && state.active != 0 && !following) {
+        if state.http1 || (list && state.active != 0) {
             return None;
         }
         if request.method() == Method::PUT {
@@ -464,7 +468,7 @@ impl Pools {
             } else {
                 (list || state.active > INDEPENDENT) && state.opening == 0
             }
-        } else if spread && !following && !replacement {
+        } else if spread && !replacement {
             true
         } else if let Some(limit) = limit {
             limit > 0 && (!opening || paths.saturating_mul(limit) < state.active)
@@ -559,10 +563,6 @@ impl Drop for Turn {
 }
 
 impl Turn {
-    pub(super) fn has_stream(&self) -> bool {
-        self.socket.is_some()
-    }
-
     async fn spare(
         &self,
         available: Arc<Available>,
@@ -770,11 +770,6 @@ impl Turn {
             if drained {
                 socket.retired.store(true, Relaxed);
             }
-            // The peer can withdraw the spare stream after selection.
-            // Discard the preview and let the listing ask again on demand.
-            if (drained || streams == 1) && continuations::previewing() {
-                return std::future::pending().await;
-            }
             if !drained {
                 break (socket, sender, streams);
             }
@@ -816,8 +811,6 @@ impl Turn {
             }
         }
         let upload = put_size(&request);
-        let follow =
-            (streams > 1 && continuations::interested() && listing(&request)).then(Instant::now);
         let metadata = request.method() == Method::HEAD;
         signed_authority(&mut request)?;
         self.pending = true;
@@ -827,9 +820,6 @@ impl Turn {
         let (response, mut stream) = sender
             .send_request(Request::from_parts(head, ()), upload.is_none())
             .map_err(failure)?;
-        if follow.is_some() {
-            continuations::submitted().await;
-        }
         let response = if let Some(size) = upload {
             put(&mut stream, body, response, size).await?
         } else {
@@ -858,24 +848,18 @@ impl Turn {
                 .get(http::header::CONTENT_LENGTH)
                 .and_then(|v| v.to_str().ok()?.parse().ok())
         };
-        let follow = continuations::can_watch(follow, &response);
         let mut response = response;
         if held {
             response.extensions_mut().insert(ports::Held);
         }
         HttpResponse::try_from(response.map(|body| {
-            let answer = Answer {
+            SdkBody::from_body_1_x(Answer {
                 body,
                 rejected,
                 remaining,
                 data_done: false,
                 turn: self,
-            };
-            if follow {
-                SdkBody::from_body_1_x(continuations::watch(answer))
-            } else {
-                SdkBody::from_body_1_x(answer)
-            }
+            })
         }))
         .map_err(|error| ConnectorError::other(error.into(), None))
     }
