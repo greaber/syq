@@ -179,6 +179,27 @@ impl Record {
             listed: false,
         }
     }
+    /// What to remember of an object that was uploaded within these times, if that is of use.
+    fn of_upload(
+        key: &str,
+        (size, etag): (u64, Option<&str>),
+        stored: &Metadata,
+        sent: std::ops::RangeInclusive<i64>,
+    ) -> Option<Self> {
+        let etag = etag.unwrap_or_default();
+        // No response has told the time yet.
+        if *sent.start() == i64::MIN || etag.trim_matches('"').is_empty() {
+            return None;
+        }
+        let span = sent
+            .end()
+            .saturating_sub(*sent.start())
+            .saturating_add(2 * SKEW);
+        // One that took longer is asked about once.
+        let span = u8::try_from(span).ok().filter(|span| *span <= 60)?;
+        let when = (sent.end() + SKEW, span);
+        Some(Self::new(key, (size, etag), when, Some(stored)))
+    }
     /// Whether a listed object is still the one recorded.
     fn shows(&self, entry: &Entry) -> bool {
         let (Some(etag), Some((modified, _))) = (&entry.etag, entry.last_modified) else {
@@ -453,6 +474,37 @@ pub(super) struct Seen {
     /// When this copy began to look at objects, at the latest, and what the
     /// clock said, in seconds.
     opened: (Instant, i64),
+}
+
+/// Notes of one thread, for all that ends when this is dropped. Threads that each put down what
+/// they learn of one object after another would wait for each other.
+pub(super) struct Learning<'a> {
+    seen: &'a Seen,
+    learned: Vec<Record>,
+}
+impl Learning<'_> {
+    /// Remember an object this copy has just uploaded, `sent` within these
+    /// times by the service's clock.
+    pub fn uploaded(
+        &mut self,
+        key: &str,
+        size: u64,
+        etag: Option<&str>,
+        stored: &Metadata,
+        sent: std::ops::RangeInclusive<i64>,
+    ) {
+        if let Some(record) = Record::of_upload(key, (size, etag), stored, sent) {
+            self.learned.extend(self.seen.to_put_down(record));
+        }
+    }
+}
+impl Drop for Learning<'_> {
+    fn drop(&mut self) {
+        if !self.learned.is_empty() {
+            let mut learned = self.seen.learned.lock().unwrap();
+            learned.append(&mut self.learned);
+        }
+    }
 }
 
 /// What a listing shows of an object, to compare with what is elsewhere.
@@ -799,8 +851,14 @@ impl Seen {
             }
         }
     }
-    /// Remember an object this copy has just uploaded, `sent` within these
-    /// times by the service's clock.
+    /// What one thread learns in a short time, which is put down together.
+    pub fn learning(&self) -> Learning<'_> {
+        Learning {
+            seen: self,
+            learned: Vec::new(),
+        }
+    }
+    /// As [`Learning::uploaded`], for one object.
     pub fn uploaded(
         &self,
         key: &str,
@@ -809,25 +867,18 @@ impl Seen {
         stored: &Metadata,
         sent: std::ops::RangeInclusive<i64>,
     ) {
-        let etag = etag.unwrap_or_default();
-        let span = sent
-            .end()
-            .saturating_sub(*sent.start())
-            .saturating_add(2 * SKEW);
-        // No response has told the time yet.
-        if *sent.start() == i64::MIN || etag.trim_matches('"').is_empty() {
-            return;
-        }
-        // One that took longer is asked about once.
-        if let Ok(span @ ..=60) = u8::try_from(span) {
-            let when = (sent.end() + SKEW, span);
-            self.add(Record::new(key, (size, etag), when, Some(stored)));
+        if let Some(record) = Record::of_upload(key, (size, etag), stored, sent) {
+            self.add(record);
         }
     }
-    fn add(&self, mut record: Record) {
-        if self.place.is_none() {
-            return;
+    fn add(&self, record: Record) {
+        if let Some(record) = self.to_put_down(record) {
+            self.learned.lock().unwrap().push(record);
         }
+    }
+    /// `record` as it is to be put down, unless nothing in it is new.
+    fn to_put_down(&self, mut record: Record) -> Option<Record> {
+        self.place.as_ref()?;
         let known = self
             .find_id(record.key)
             .map(|index| Record::decode(self.at(index)));
@@ -844,9 +895,7 @@ impl Seen {
             let day = record.day;
             !known.fading(day) && Record { day, ..known } == record
         });
-        if !same {
-            self.learned.lock().unwrap().push(record);
-        }
+        (!same).then_some(record)
     }
     /// Save what this copy learned. A failure costs only the next copy's time.
     pub fn save(&self) {

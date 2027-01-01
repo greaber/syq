@@ -199,10 +199,7 @@ impl Socket {
     pub fn is_confirmed(&self) -> bool {
         // Another connection can only get its number once this lets go of it.
         let socket = self.0.lock().unwrap();
-        // What the system has not sent yet is in there as well.
-        let mut left: libc::c_int = 0;
-        let told = |socket| unsafe { libc::ioctl(socket, libc::TIOCOUTQ, &raw mut left) == 0 };
-        cfg!(target_os = "linux") && socket.is_some_and(told) && left == 0
+        socket.as_ref().is_some_and(crate::conn::all_confirmed)
     }
 }
 

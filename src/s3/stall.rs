@@ -144,6 +144,8 @@ pub(super) fn waits_for_port() -> Counts {
 pub(super) struct UploadInFlight(Arc<Flying>);
 #[derive(Debug)]
 struct Flying {
+    /// It stands for so many.
+    count: usize,
     began: Instant,
     /// If it may have two tries.
     tries: Option<Tries>,
@@ -172,6 +174,8 @@ pub(super) enum Line {
     /// It may still be looked for, and can change if it breaks before it was used.
     Captured(CaptureConnection),
     Known(Socket),
+    /// Whoever sends it has seen that all of it was confirmed.
+    Confirmed,
 }
 impl UploadInFlight {
     /// It goes by this connection. `at_once` if that takes all of it with the request, which
@@ -193,6 +197,7 @@ impl UploadInFlight {
         let state = self.0.state.lock().unwrap();
         let whole = state.whole?;
         let socket = match state.line.as_ref()? {
+            Line::Confirmed => return Some(whole),
             Line::Known(socket) => socket.clone(),
             Line::Captured(connection) => {
                 let connected = connection.connection_metadata();
@@ -210,6 +215,11 @@ pub(super) enum InFlight {
     Other { _counts: Counts },
 }
 impl InFlight {
+    fn of(upload: UploadInFlight) -> Self {
+        let mut uploads = UPLOADS_IN_FLIGHT.lock().unwrap();
+        uploads.insert(Self::number(&upload), upload.clone());
+        Self::Upload(upload)
+    }
     fn number(upload: &UploadInFlight) -> usize {
         Arc::as_ptr(&upload.0).addr()
     }
@@ -240,14 +250,31 @@ pub(super) fn in_flight(request: &mut HttpRequest, tries: Option<Tries>) -> Opti
         return Some(InFlight::Other { _counts });
     }
     let upload = UploadInFlight(Arc::new(Flying {
+        count: 1,
         began: Instant::now(),
         tries,
         state: Mutex::default(),
     }));
     request.add_extension(upload.clone());
-    let mut uploads = UPLOADS_IN_FLIGHT.lock().unwrap();
-    uploads.insert(InFlight::number(&upload), upload.clone());
-    Some(InFlight::Upload(upload))
+    Some(InFlight::of(upload))
+}
+/// What a lane has in flight. Either these are so many uploads, and it has only waited for
+/// answers since then, or there is anything else.
+pub(super) fn on_a_lane(waits: Option<(usize, std::time::Instant)>) -> InFlight {
+    let Some((count, since)) = waits else {
+        let _counts = Counts::on(&OTHERS);
+        return InFlight::Other { _counts };
+    };
+    let since = Instant::from_std(since);
+    InFlight::of(UploadInFlight(Arc::new(Flying {
+        count,
+        began: since,
+        tries: None,
+        state: Mutex::new(Sending {
+            line: Some(Line::Confirmed),
+            whole: Some(since),
+        }),
+    })))
 }
 /// Whether it brings the contents of an object or of a part, and not a copy inside the service
 /// or settings.
@@ -273,18 +300,22 @@ fn only_unanswered() -> Option<(usize, Instant)> {
         return None;
     }
     let uploads = UPLOADS_IN_FLIGHT.lock().unwrap();
-    let mut waiting = BTreeMap::<_, Option<Instant>>::new();
+    let mut waiting = BTreeMap::<_, (usize, Option<Instant>)>::new();
     for (number, upload) in &*uploads {
         let (mut number, mut there) = (*number, upload.is_there());
         if let Some(tries) = &upload.0.tries {
             number = Arc::as_ptr(&tries.0).addr();
             there = there.map(|since| tries.wait(since));
         }
-        let since = waiting.entry(number).or_insert(there);
+        let (_, since) = waiting.entry(number).or_insert((upload.0.count, there));
         *since = (*since).into_iter().chain(there).min();
     }
-    let waiting: Vec<_> = waiting.into_values().collect::<Option<_>>()?;
-    Some((waiting.len(), waiting.into_iter().max()?))
+    let count = waiting.values().map(|(count, _)| count).sum();
+    let since: Vec<_> = waiting
+        .into_values()
+        .map(|(_, since)| since)
+        .collect::<Option<_>>()?;
+    Some((count, since.into_iter().max()?))
 }
 
 /// Syq itself ended an attempt, to send the request again or because another one will do.

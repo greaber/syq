@@ -19,6 +19,7 @@ mod dst;
 mod file_body;
 pub(crate) mod find;
 mod google;
+mod lanes;
 pub(crate) mod listing;
 mod local;
 mod lookups;
@@ -351,6 +352,8 @@ pub(crate) struct Options {
     // process connects to the provider.
     pub provider_rate: u64,
     pub source_rate: u64,
+    /// What this machine signed with last, for requests that the SDK does not make.
+    signed_with: client::Remembered,
 }
 impl Options {
     fn for_bucket(bucket: String, service: prefix::Service) -> Self {
@@ -378,6 +381,7 @@ impl Options {
             source_gateway: None,
             provider_rate: 0,
             source_rate: 0,
+            signed_with: Default::default(),
         }
     }
     /// Whether requests share a limited rate, here or at a helper.

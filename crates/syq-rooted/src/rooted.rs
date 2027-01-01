@@ -1166,6 +1166,19 @@ impl Root {
         self.open_regular(path, libc::O_RDONLY, false)
     }
 
+    /// The same, with `held` as for `open_metadata_held`, and with the file's metadata.
+    pub fn open_regular_read_held(
+        &self,
+        path: &RelativePath,
+        held: &mut Option<HeldParent>,
+    ) -> Result<(File, std::fs::Metadata)> {
+        let (parent, leaf) = self.hold_parent(path, held)?;
+        let (parent, leaf) = (parent.directory.as_raw_fd(), component_cstring(leaf));
+        let file = open_at(parent, &leaf, libc::O_RDONLY | UNKNOWN_LEAF, 0)
+            .with_context(|| format!("open confined regular file {}", path.label()))?;
+        verify_regular(file, path, libc::O_RDONLY)
+    }
+
     /// The same, with the metadata read through the file once it is open.
     pub fn open_regular_read_known(
         &self,
@@ -1263,6 +1276,13 @@ impl Root {
         .with_context(|| format!("stat confined path {}", path.label()))
     }
 
+    /// Whether `held` keeps open the directory that `path` is in.
+    pub fn holds_parent(&self, path: &RelativePath, held: &Option<HeldParent>) -> Result<bool> {
+        let (parents, _) = path.leaf()?;
+        let holds = |held: &HeldParent| held.root == self.instance && held.components == parents;
+        Ok(held.as_ref().is_some_and(holds))
+    }
+
     /// The directory `path` is in, which `held` keeps open for the next name
     /// in it.
     pub fn held_parent<'a>(
@@ -1317,22 +1337,9 @@ impl Root {
         access: libc::c_int,
     ) -> Result<(File, std::fs::Metadata)> {
         let file = self
-            .open_leaf(
-                path,
-                access | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC,
-                0,
-            )
+            .open_leaf(path, access | UNKNOWN_LEAF, 0)
             .with_context(|| format!("open confined regular file {}", path.label()))?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            bail!("confined path {} is not a regular file", path.label());
-        }
-        // Keep O_NONBLOCK cleared even after verifying S_ISREG: filesystems
-        // such as Lustre (HSM restore) and FUSE can honor O_NONBLOCK on
-        // regular files, and rooted paths can cross mounts onto them.
-        clear_nonblocking_after_open(&file, access, &path.bytes)
-            .with_context(|| format!("normalize confined file flags for {}", path.label()))?;
-        Ok((file, metadata))
+        verify_regular(file, path, access)
     }
 
     /// Create a new regular leaf. Existing leaves of every type are refused.
@@ -2089,15 +2096,11 @@ impl Root {
         held: &'a mut Option<HeldParent>,
     ) -> Result<(&'a mut HeldParent, &'p [u8])> {
         let (parents, leaf) = path.leaf()?;
-        let root = self.instance;
-        if !held
-            .as_ref()
-            .is_some_and(|parent| parent.root == root && parent.components == parents)
-        {
+        if !self.holds_parent(path, held)? {
             // One open parent at a time, whatever the number of threads.
             *held = None;
             *held = Some(HeldParent {
-                root,
+                root: self.instance,
                 components: parents.to_vec(),
                 directory: self.open_parent(path)?,
                 permitted: None,
@@ -3921,6 +3924,29 @@ impl std::ops::Deref for DirectoryHandle<'_> {
     }
 }
 
+/// For a name that may stand for anything: neither follow a symlink nor wait for a FIFO.
+const UNKNOWN_LEAF: libc::c_int =
+    libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
+
+/// Check that `file`, opened at `path` as an [`UNKNOWN_LEAF`], is a regular one. Returns it
+/// for ordinary use, with its metadata.
+fn verify_regular(
+    file: File,
+    path: &RelativePath,
+    access: libc::c_int,
+) -> Result<(File, std::fs::Metadata)> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        bail!("confined path {} is not a regular file", path.label());
+    }
+    // Keep O_NONBLOCK cleared even after verifying S_ISREG: filesystems
+    // such as Lustre (HSM restore) and FUSE can honor O_NONBLOCK on
+    // regular files, and rooted paths can cross mounts onto them.
+    clear_nonblocking_after_open(&file, access, &path.bytes)
+        .with_context(|| format!("normalize confined file flags for {}", path.label()))?;
+    Ok((file, metadata))
+}
+
 /// A directory that is kept open between names in it, as by
 /// `Root::receiver_file_mode`, with what has been read of it: the permissions
 /// its default ACL lets new entries have, its metadata, and what they inherit.
@@ -3955,14 +3981,42 @@ impl HeldParent {
     }
 
     fn creation_mode(&mut self, proposed: u32) -> Result<u32> {
-        let permitted = if let Some(permitted) = self.permitted {
-            permitted
-        } else {
-            *self
-                .permitted
-                .insert(crate::inode_metadata::default_permissions(&self.directory)?)
-        };
-        Ok(proposed & permitted & 0o777)
+        Ok(proposed & self.creation_permissions()? & 0o777)
+    }
+
+    /// As [`Root::creation_permissions`] for a file in it.
+    pub fn creation_permissions(&mut self) -> Result<u32> {
+        if self.permitted.is_none() {
+            self.permitted = Some(crate::inode_metadata::default_permissions(&self.directory)?);
+        }
+        Ok(self.permitted.expect("read above"))
+    }
+
+    /// Create a file in it that has no name yet. So nobody sees it before
+    /// [`Self::give_name`], and nothing is left of it without that. Few
+    /// filesystems cannot do this, but all of those on other machines.
+    #[cfg(target_os = "linux")]
+    pub fn create_unnamed(&self, mode: u32) -> io::Result<File> {
+        let flags = libc::O_WRONLY | libc::O_TMPFILE | libc::O_CLOEXEC;
+        open_at(self.directory.as_raw_fd(), c".", flags, mode & 0o777)
+    }
+
+    /// Give `file`, which was created here without one, the name `leaf`. It
+    /// fails if there is something of that name.
+    #[cfg(target_os = "linux")]
+    pub fn give_name(&self, file: &File, leaf: &[u8]) -> io::Result<()> {
+        let from = CString::new(crate::sys::proc_fd_path(file))?;
+        let leaf = component_cstring(leaf);
+        // SAFETY: both paths are NUL-terminated strings that outlive the call.
+        retry_zero(|| unsafe {
+            libc::linkat(
+                libc::AT_FDCWD,
+                from.as_ptr(),
+                self.directory.as_raw_fd(),
+                leaf.as_ptr(),
+                libc::AT_SYMLINK_FOLLOW,
+            )
+        })
     }
 }
 

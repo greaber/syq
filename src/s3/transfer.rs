@@ -1,6 +1,7 @@
 use super::Route;
 mod at_once;
 mod authorization;
+mod bulk;
 mod checkpoint;
 pub(in crate::s3) mod comparison;
 mod cross_copy;
@@ -290,6 +291,12 @@ fn directory_key(path: &RelativePath) -> Vec<u8> {
     path.to_path_buf().as_os_str().as_bytes().to_vec()
 }
 
+/// What a listing says about the contents of an object.
+#[derive(Clone, Debug)]
+struct ListedContents {
+    etag: String,
+}
+
 pub(super) struct Engine {
     args: Arc<Args>,
     options: Options,
@@ -330,6 +337,8 @@ pub(super) struct Engine {
     cancel_wake: tokio::sync::Notify,
     uploads: Arc<super::cancel::Cancellation>,
     authorization: Option<Arc<super::authorization::Authorization>>,
+    /// Small files have connections of their own (`bulk`).
+    in_bulk: std::sync::atomic::AtomicBool,
     /// The destination rejected an upload without a checksum; send Content-MD5.
     content_md5: std::sync::atomic::AtomicBool,
     /// What new downloaded files' directories let them have.
@@ -365,6 +374,8 @@ struct Download {
     key: String,
     path: String,
     size: u64,
+    /// What the listing said about the contents, where that is kept.
+    listed: Option<Box<ListedContents>>,
     mapping: Option<Box<DownloadMapping>>,
     copy_source: Option<Box<(Object, aws_sdk_s3::operation::head_object::HeadObjectOutput)>>,
     source_object: Option<Box<Object>>,
@@ -897,6 +908,7 @@ impl Engine {
             checksum_unsupported: Default::default(),
             first_upload_checksum_head: Default::default(),
             comparison_buffers: Default::default(),
+            in_bulk: Default::default(),
             content_md5: content_md5.into(),
             file_permissions: Default::default(),
             gathering: Default::default(),
@@ -1007,6 +1019,15 @@ impl Engine {
         }
     }
 
+    /// Where a copy of the source at `location` goes.
+    fn place_of(&self, location: &Location, destination_prefix: &str) -> Result<String> {
+        if self.args.native.placement == Placement::As || location.copies_contents() {
+            return Ok(destination_prefix.to_owned());
+        }
+        let name = crate::cli::native_basename(&location.path).context("source has no basename")?;
+        Ok(local::join(destination_prefix, &local::key_path(name)?))
+    }
+
     /// Whether most files of a `plan` are to be fetched, going by a few of them. Those that
     /// are there with the same size may only be looked up. With `--only-existing`, this does
     /// not tell.
@@ -1050,6 +1071,19 @@ impl Engine {
         if self.options.route == Route::Upload {
             let scanning = super::diagnostics::start();
             let args = self.args.clone();
+            let finding = Arc::new(bulk::Finding::default());
+            let found = finding.clone();
+            let planning = tokio::task::spawn_blocking(move || {
+                local::upload_plan_shown(&args, |sources| found.found(sources))
+            });
+            // Connections take a few round trips to open, and that is what the service needs to
+            // say what it holds.
+            let mut uploading = None;
+            let planned = if self.may_upload_in_bulk() && self.knows_region() {
+                self.expect_bulk(&mut uploading, &finding, planning).await
+            } else {
+                planning.await
+            };
             let local::UploadPlan {
                 sources: mut plan,
                 found,
@@ -1057,7 +1091,7 @@ impl Engine {
                 ignored,
                 excluded,
                 single_object,
-            } = tokio::task::spawn_blocking(move || local::upload_plan(&args)).await??;
+            } = planned??;
             let spelling = self.spelling;
             let files = plan.iter().filter(|s| s.kind() != ObjectKind::Dir);
             spelling.tell_apart(files.map(|source| source.key.as_str()))?;
@@ -1080,6 +1114,9 @@ impl Engine {
                 // the target is there.
                 self.expect_uploads(&plan);
             }
+            if self.knows_region() {
+                self.begin_bulk(&mut uploading, &plan).await;
+            }
             self.check_upload_placement(single_object).await?;
             let listed = self.recall_uploads(&plan).await?;
             let mut unchanged = Vec::new();
@@ -1091,8 +1128,10 @@ impl Engine {
                 files.map(|source| source.meta.len).sum()
             };
             let several = plan.len() > 1;
+            // Some may be on their way already.
+            let (early_files, early_bytes) = finding.taken();
             let (mut files, mut bytes) = (0, 0);
-            if !listed && self.sends_at_once(&plan) {
+            if !listed && early_files == 0 && self.sends_at_once(&plan) {
                 (files, bytes) = (plan.len(), regular(&plan));
                 let all = (files + unchanged.len(), bytes + regular(&unchanged));
                 self.progress.files_total.store(all.0 as u64, Relaxed);
@@ -1123,19 +1162,25 @@ impl Engine {
             }
             // With nothing left to copy, a worker count that the files would
             // not allow is still refused, before anything is pruned.
+            if uploading.is_none() && !self.knows_region() {
+                self.begin_bulk(&mut uploading, &plan).await;
+            }
+            let (bulk, plan, places) = self.divide_uploads(plan, &mut uploading).await;
             let workers = if plan.is_empty() {
                 self.upload_workers(&unchanged, |_| None)?
             } else {
-                self.upload_workers(&plan, self.probably(&plan))?
+                self.upload_workers(&plan, self.probably(&plan, &places))?
             };
-            self.progress
-                .files_total
-                .store((files + plan.len() + unchanged.len()) as u64, Relaxed);
+            files += early_files;
+            self.progress.files_total.store(
+                (files + bulk.len() + plan.len() + unchanged.len()) as u64,
+                Relaxed,
+            );
             // Only multipart sources can retain a file. Count them while
             // totaling bytes so small neighbors need no reserved slots.
             let mut largest = 0;
             let mut multipart_files = 0;
-            bytes += regular(&unchanged);
+            bytes += early_bytes + regular(&unchanged) + regular(&bulk);
             for source in &plan {
                 largest = largest.max(source.meta.len);
                 if source.kind() == ObjectKind::File {
@@ -1251,32 +1296,31 @@ impl Engine {
                 }
                 let mut position = 0..;
                 let copied = parallel(plan, workers, |source| {
-                    let index = position.next().unwrap();
+                    let index = places.of(position.next().unwrap());
                     let listed = self.listed(index, &source.key);
-                    let engine = self.clone();
-                    async move {
-                        let key = source.key.clone();
-                        let label = source.label.clone();
-                        let kind = source.kind();
-                        // Checked after the wait, which can outlast a
-                        // cancellation by one listing request.
-                        let listed = listed.await;
-                        engine.check_cancelled()?;
-                        let expected = source.expected_hash.as_ref().cloned();
-                        let result = engine.upload(source, listed, multipart_files, index).await;
-                        engine.settle(&label, &key, kind, &result, expected.as_ref());
-                        Ok(())
-                    }
+                    self.clone()
+                        .upload_one(source, listed, multipart_files, index)
                 });
                 let settled = self.settle_unchanged(unchanged);
-                if self.object_limit().is_some() {
+                let left = if self.object_limit().is_some() {
                     settled.await?;
                     copied.await?;
+                    bulk
                 } else {
                     // Changed files need not wait for the others to be opened.
-                    let (settled, copied) = tokio::join!(settled, copied);
+                    let bulk = self.upload_in_bulk(uploading, bulk);
+                    let (settled, copied, left) = tokio::join!(settled, copied, bulk);
                     settled?;
                     copied?;
+                    left?
+                };
+                if !left.is_empty() {
+                    let workers = self.upload_workers(&left, |_| Some(Listed::Absent))?;
+                    parallel(left, workers, |source| {
+                        let listed = std::future::ready(Listed::Absent);
+                        self.clone().upload_one(source, listed, 0, 0)
+                    })
+                    .await?;
                 }
             }
             self.progress.finish_transfer();
@@ -1310,6 +1354,20 @@ impl Engine {
             let (start, mut arriving) = early
                 .then(|| EarlyStart::new(&destination, &directories))
                 .unzip();
+            // A contents source fills the destination directory itself.
+            let fills_destination = self.args.mapping.input.is_none()
+                && self.args.native.locations[..self.args.native.locations.len() - 1]
+                    .iter()
+                    .any(Location::copies_contents);
+            // Connections take a few round trips to open, and so does the first page of a listing.
+            let bulk = early && self.may_download_in_bulk(&destination);
+            self.in_bulk.store(bulk, Relaxed);
+            let begin_bulk =
+                || self.begin_bulk_downloads(&destination, &directories, fills_destination);
+            let mut downloading = None;
+            if bulk && self.knows_region() {
+                downloading = begin_bulk().await;
+            }
             // A plan in the making takes much state.
             let planning = self.download_plan(&destination.prefix, Some(&destination), start);
             let mut planning = Box::pin(planning);
@@ -1332,6 +1390,15 @@ impl Engine {
                 }
                 directories.all_known();
             }
+            // A copy that has begun already did so because nothing was there.
+            let new = || !self.args.existing && (!whole || self.fetches_most(&destination, &plan));
+            let workers = self.download_workers(plan.iter().map(|s| s.size), new)?;
+            self.prepare_downloads(whole, &plan, workers.limit());
+            if bulk && downloading.is_none() {
+                // By now, the listing has shown where the bucket is.
+                downloading = begin_bulk().await;
+            }
+            plan = self.divide_downloads(&mut downloading, plan, whole).await;
             let overlaps = self.copies_during_lookups();
             if self.authorization.is_some() {
                 // Each object is looked up first, and shows its time itself.
@@ -1354,11 +1421,6 @@ impl Engine {
             // --if-exists=keep widens like any other policy; it only leaves
             // existing directory metadata alone. `rsync` widens the
             // destination itself only when a contents source fills it.
-            // A contents source fills the destination directory itself.
-            let fills_destination = self.args.mapping.input.is_none()
-                && self.args.native.locations[..self.args.native.locations.len() - 1]
-                    .iter()
-                    .any(Location::copies_contents);
             let mut directory_access = directory_permissions::TemporaryAccess::new(
                 widen,
                 fills_destination,
@@ -1413,33 +1475,7 @@ impl Engine {
                             Err(error) => Err(error),
                         }
                         .map_err(|error| {
-                            // Only `all` widens the directory the download
-                            // goes into without filling it.
-                            let into_outer = !(job.path.contains('/')
-                                || dst.prefix.is_empty() && fills_destination);
-                            let needed = if into_outer {
-                                WidenDirs::All
-                            } else {
-                                WidenDirs::Rsync
-                            };
-                            let suggestion =
-                                crate::transfer::mode_hint(engine.args.widen_dirs, needed, false);
-                            if let Some(suggestion) = suggestion.filter(|_| {
-                                error.chain().any(|cause| {
-                                    cause.downcast_ref::<std::io::Error>().is_some_and(|e| {
-                                        e.kind() == std::io::ErrorKind::PermissionDenied
-                                    })
-                                })
-                            }) {
-                                if let Ok(path) = RelativePath::new(job.path.as_bytes()) {
-                                    if let Some(hint) = crate::fsops::directory_permission_hint(
-                                        &dst.root, &path, 0o300,
-                                    ) {
-                                        return error.context(format!("{hint}; {suggestion}"));
-                                    }
-                                }
-                            }
-                            error
+                            engine.explain_download(&dst, &job, fills_destination, error)
                         });
                         if let (Err(_), Some(lost)) = (&result, dst.root.destination_lost()) {
                             // Nor can any other object be written.
@@ -1496,6 +1532,42 @@ impl Engine {
                     let copying = super::admission::parallel_stream(signed, none, workers, copy);
                     let (signing, copying) = tokio::join!(signing, copying);
                     signing.and(copying)?;
+                } else if let Some(mut bulk) = downloading {
+                    // Small files go their own way, and those that cannot come back here.
+                    let _interval = self.progress.copying_interval();
+                    let (usual, jobs) =
+                        tokio::sync::mpsc::channel(tokio::sync::Semaphore::MAX_PERMITS);
+                    let planning = async {
+                        match whole {
+                            true => Ok(()),
+                            false => end_if_failed(self.plan_rest(planning).await),
+                        }
+                    };
+                    let dividing = async {
+                        let mut arriving = arriving.filter(|_| !whole).map(|it| it.jobs);
+                        let mut more = Vec::new();
+                        while let Some(jobs) = &mut arriving {
+                            if bulk.meanwhile(jobs.recv_many(&mut more, 1000)).await == 0 {
+                                break;
+                            }
+                            self.check_cancelled()?;
+                            let jobs = more.drain(..).map(|(job, _)| job).collect();
+                            let mut some = Some(bulk);
+                            for job in self.divide_downloads(&mut some, jobs, false).await {
+                                let _ = usual.try_send((job, None));
+                            }
+                            bulk = some.expect("it goes on");
+                        }
+                        for job in bulk.end().await? {
+                            let _ = usual.try_send((job, None));
+                        }
+                        drop(usual);
+                        Ok::<_, anyhow::Error>(())
+                    };
+                    let first = queue(plan.into_iter().map(timed).collect());
+                    let copying = super::admission::parallel_stream(jobs, first, workers, copy);
+                    let (planning, divided, copying) = tokio::join!(planning, dividing, copying);
+                    early_start::ended(planning, divided.and(copying))?;
                 } else if let Some(arriving) = arriving.filter(|_| !whole) {
                     let planning = async { end_if_failed(self.plan_rest(planning).await) };
                     let first = queue(plan.into_iter().map(timed).collect());
@@ -1569,6 +1641,43 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// Add to an `error` of a download what would help, if that is known.
+    fn explain_download(
+        &self,
+        destination: &Destination,
+        job: &Download,
+        fills_destination: bool,
+        error: anyhow::Error,
+    ) -> anyhow::Error {
+        // Only `all` widens the directory the download
+        // goes into without filling it.
+        let into_outer =
+            !(job.path.contains('/') || destination.prefix.is_empty() && fills_destination);
+        let needed = if into_outer {
+            WidenDirs::All
+        } else {
+            WidenDirs::Rsync
+        };
+        let suggestion = crate::transfer::mode_hint(self.args.widen_dirs, needed, false);
+        let denied = || {
+            error.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+            })
+        };
+        if let Some(suggestion) = suggestion.filter(|_| denied()) {
+            if let Ok(path) = RelativePath::new(job.path.as_bytes()) {
+                if let Some(hint) =
+                    crate::fsops::directory_permission_hint(&destination.root, &path, 0o300)
+                {
+                    return error.context(format!("{hint}; {suggestion}"));
+                }
+            }
+        }
+        error
     }
 
     async fn finish_directories(
@@ -2251,12 +2360,16 @@ impl Engine {
     /// What is `known` of each file of `plan`, or else what is likely: that it is sent, as if
     /// nothing were there. That says how many to begin with, and not what becomes of it. Short
     /// of memory, only what is known counts, as buffers are set aside for what is sent.
-    fn probably<'a>(&'a self, plan: &'a [Source]) -> impl Fn(usize) -> Option<Listed> + 'a {
+    fn probably<'a>(
+        &'a self,
+        plan: &'a [Source],
+        places: &'a bulk::Places,
+    ) -> impl Fn(usize) -> Option<Listed> + 'a {
         let others = self.discovery.get().is_some_and(Discovery::shows_others);
         let guesses = !self.short_of_memory();
         move |i| {
             let source = &plan[i];
-            match self.known(i, &source.key) {
+            match self.known(places.of(i), &source.key) {
                 known if !guesses => known,
                 None if others => Some(Listed::Absent),
                 // What is remembered of the object shows whether to replace it, without asking.
@@ -3012,6 +3125,25 @@ impl Engine {
         self.execute_upload(prepared).await
     }
 
+    /// Upload `source`, the `index`th of the plan, and report what came of it.
+    async fn upload_one(
+        self: Arc<Self>,
+        source: Source,
+        listed: impl std::future::Future<Output = Listed>,
+        multipart_files: usize,
+        index: usize,
+    ) -> Result<()> {
+        let (key, label, kind) = (source.key.clone(), source.label.clone(), source.kind());
+        // Checked after the wait, which can outlast a cancellation by one
+        // listing request.
+        let listed = listed.await;
+        self.check_cancelled()?;
+        let expected = source.expected_hash.clone();
+        let result = self.upload(source, listed, multipart_files, index).await;
+        self.settle(&label, &key, kind, &result, expected.as_ref());
+        Ok(())
+    }
+
     async fn execute_upload(self: &Arc<Self>, prepared: UploadPreparation) -> Result<Outcome> {
         let prepared = match prepared {
             UploadPreparation::Finished(outcome) => return Ok(outcome),
@@ -3079,23 +3211,17 @@ impl Engine {
                                 let payload = request_payload(payload.as_ref(), source).await?;
                                 let body = report.on(upload_body(&payload, 0, size, None));
                                 self.pace(size).await?;
-                                let put = self
-                                    .client
-                                    .put_object()
-                                    .bucket(&self.options.bucket)
-                                    .key(&source.key)
-                                    .body(body)
-                                    .content_length(size as i64)
-                                    .set_checksum_sha256(
-                                        algorithm.header(Algorithm::Sha256, checksum),
-                                    )
-                                    .set_content_md5(content_md5)
-                                    .set_metadata(Some(metadata.encode()))
-                                    .set_if_none_match(must_be_new.then(|| "*".into()))
-                                    .customize()
-                                    .config_override(super::client::upload_config())
-                                    .disable_payload_signing()
-                                    .send();
+                                let put = client::Put {
+                                    bucket: &self.options.bucket,
+                                    key: &source.key,
+                                    body,
+                                    length: size,
+                                    sha256: algorithm.header(Algorithm::Sha256, checksum),
+                                    md5: content_md5,
+                                    metadata,
+                                    must_be_new,
+                                };
+                                let put = put.request(&self.client, client::upload_config()).send();
                                 // Keep local read failures on the streaming path.
                                 Ok(match payload {
                                     Payload::Held(_) => client::whole_object(size, put).await,
@@ -3740,6 +3866,7 @@ impl Engine {
             client::ListOptions {
                 matcher,
                 retain_times: self.args.selection.expressions.uses_source_s3_time(),
+                retain_etags: self.in_bulk.load(Relaxed),
                 slots: None,
                 requests,
                 first,
@@ -3866,18 +3993,7 @@ impl Engine {
         }];
         let path_selectors = locations.iter().map(|location| {
             let key = local::join(&base, &local::key_path(&location.path)?);
-            let path = if self.args.native.placement == Placement::As || location.copies_contents()
-            {
-                destination_prefix.to_owned()
-            } else {
-                local::join(
-                    destination_prefix,
-                    &local::key_path(
-                        crate::cli::native_basename(&location.path)
-                            .context("source has no basename")?,
-                    )?,
-                )
-            };
+            let path = self.place_of(location, destination_prefix)?;
             Ok((key, path, location.selection, None, None, None))
         });
         let selectors = mapping_selectors.chain(path_selectors);
@@ -4186,8 +4302,7 @@ impl Engine {
                         path.clone(),
                         kind,
                         directory,
-                        None,
-                        Some(exact),
+                        (None, Some(exact), None),
                     ))))
                 } else {
                     if selection == SourceSelection::File {
@@ -4229,7 +4344,7 @@ impl Engine {
                     }
                     let (found, prefix, listing) = (&mut found, &prefix, &listing);
                     Box::new(listed.into_entries().filter_map(
-                        move |(object, size, service_time)| {
+                        move |(object, size, service_time, etag)| {
                             // The prefix's own marker is not among its contents.
                             if tells_sources && !(contents && object == *prefix) {
                                 found.push(crate::native_rm::object_key(&object));
@@ -4241,7 +4356,8 @@ impl Engine {
                                 } else {
                                     ObjectKind::File
                                 };
-                                (object, size, path, kind, directory, service_time, None)
+                                let details = (service_time, None, etag);
+                                (object, size, path, kind, directory, details)
                             }))
                         },
                     ))
@@ -4253,7 +4369,8 @@ impl Engine {
                     .fetch_add(std::mem::take(&mut start.excluded), Relaxed);
             }
             for object in objects {
-                let (key, size, path, kind, directory, service_time, source_object) = object?;
+                let (key, size, path, kind, directory, details) = object?;
+                let (service_time, source_object, etag) = details;
                 if !from_listing && selection::ignores_named(matcher.as_deref(), &key, directory) {
                     self.progress.paths_ignored.fetch_add(1, Relaxed);
                     prune.protect(path.as_bytes());
@@ -4324,6 +4441,7 @@ impl Engine {
                     key,
                     path,
                     size,
+                    listed: etag.map(|etag| Box::new(ListedContents { etag })),
                     mapping: (expected_hash.is_some() || metadata.is_some()).then(|| {
                         Box::new(DownloadMapping {
                             expected_hash: expected_hash.clone(),
@@ -7036,6 +7154,7 @@ mod tests {
             checksum_unsupported: Default::default(),
             first_upload_checksum_head: Default::default(),
             comparison_buffers: Default::default(),
+            in_bulk: Default::default(),
             content_md5: Default::default(),
             file_permissions: Default::default(),
             gathering: Default::default(),
@@ -7073,6 +7192,7 @@ mod tests {
             size: object.size,
             source_object: Some(Box::new(object)),
             copy_source: None,
+            listed: None,
             mapping: None,
         };
         let initial = super::super::tuning::FAR_SMALL_REQUESTS;
@@ -7140,6 +7260,7 @@ mod tests {
             key: "p/file".into(),
             path: "file".into(),
             size: 4,
+            listed: None,
             mapping: None,
             copy_source: None,
             source_object: None,
@@ -7949,8 +8070,14 @@ mod tests {
             }));
         }
         assert!(engine.seen.set(seen.into()).is_ok());
-        assert_eq!(engine.probably(&plan)(0), Some(Listed::Unknown));
-        assert_eq!(engine.probably(&plan)(1), Some(Listed::Absent));
+        assert_eq!(
+            engine.probably(&plan, &bulk::Places::AS_THEY_ARE)(0),
+            Some(Listed::Unknown)
+        );
+        assert_eq!(
+            engine.probably(&plan, &bulk::Places::AS_THEY_ARE)(1),
+            Some(Listed::Absent)
+        );
         // That must not take buffers from files that turn out to need none.
         let tight = || (512 << 20) - 1;
         engine.tuning = super::super::tuning::Tuning::with_memory(
@@ -7959,7 +8086,10 @@ mod tests {
             Arc::default(),
             tight,
         );
-        assert_eq!(engine.probably(&plan)(1), Some(Listed::Unknown));
+        assert_eq!(
+            engine.probably(&plan, &bulk::Places::AS_THEY_ARE)(1),
+            Some(Listed::Unknown)
+        );
     }
 
     /// Files that only seem to have changed are asked about first. Those that another machine

@@ -32,6 +32,7 @@ async fn admit(
             key: String::new(),
             path: String::new(),
             size,
+            listed: None,
             mapping: None,
             copy_source: None,
             source_object: None,

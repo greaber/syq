@@ -188,6 +188,12 @@ impl EarlyStart {
             key: entry.key.clone(),
             path,
             size: entry.size,
+            listed: engine
+                .in_bulk
+                .load(Relaxed)
+                .then(|| entry.etag.clone())
+                .flatten()
+                .map(|etag| Box::new(ListedContents { etag })),
             mapping: None,
             copy_source: None,
             source_object: None,

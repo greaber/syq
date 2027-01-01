@@ -18,6 +18,7 @@ const EVENTS = {
   "s3-listing-fit": { what: "The parts of an S3 listing did not fit together", question: CHANGING },
   "s3-listing-missed": { what: "An S3 listing left out an object that is there", question: CHANGING },
   "s3-listing-order": { what: "An S3 service listed names in another order than syq relies on", question: CHANGING },
+  "s3-other-contents": { what: "An S3 service confirmed an upload with the checksum of other contents" },
   "s3-wrong-range": { what: "An S3 service sent another part of an object than syq had asked for" },
 };
 

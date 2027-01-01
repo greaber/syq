@@ -549,6 +549,10 @@ impl Tuning {
     pub fn service_clock(&self) -> i64 {
         self.control.clock.load(Relaxed)
     }
+    /// A response said that it was this late.
+    pub fn told_time(&self, time: i64) {
+        self.control.clock.fetch_max(time, Relaxed);
+    }
     /// Whether an object can keep its Last-Modified time when only its metadata is
     /// replaced, so that listings don't show that. Google Cloud Storage does so,
     /// unless the request names the version ([`super::metadata_copy`]).
