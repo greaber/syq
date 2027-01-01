@@ -898,16 +898,19 @@ fn a_service_that_turns_out_to_be_ceph_is_listed_in_ranges() {
         *store.state.server.lock().unwrap() = server;
         let after = || store.state.after_key.swap(0, Ordering::Relaxed);
         // A look whether the directory is there can tell, too.
-        for at in [&["--on", "s3://bucket", "d/"][..], &["--on", "s3://bucket"]] {
+        let whole: Vec<_> = ["d"].into_iter().chain(keys.iter().copied()).collect();
+        for (at, all) in [
+            (&["--on", "s3://bucket", "d/"][..], &keys),
+            (&["--on", "s3://bucket"], &whole),
+        ] {
             let output = store.command_of("find", at).capture_output().unwrap();
             assert!(output.status.success(), "{}", output_text(&output));
             let mut found: Vec<_> = std::str::from_utf8(&output.stdout)
                 .unwrap()
                 .lines()
-                .filter(|key| *key != "d")
                 .collect();
             found.sort_unstable();
-            assert_eq!((found, after() > 0), (keys.clone(), ceph), "{server}");
+            assert_eq!((&found, after() > 0), (all, ceph), "{server}");
         }
 
         let some = "--where=src.path glob '**/??00'";
