@@ -156,6 +156,12 @@ impl Flight {
         }
     }
 }
+#[cfg(test)]
+impl Flight {
+    pub fn is_whole(&self) -> bool {
+        matches!(*self.0.lock().unwrap(), Stage::Whole { .. })
+    }
+}
 /// Counts a request as in flight until its answer begins, or ends if it brings data.
 pub(super) struct InFlight(Flight);
 impl Drop for InFlight {

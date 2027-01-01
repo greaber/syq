@@ -261,6 +261,39 @@ mod tests {
         assert_eq!(sockets.sent(), 0);
     }
 
+    /// Of all clients, and it does not matter whether the system has sent it already.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn all_is_confirmed_once_the_other_ends_have_it() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let clients = [Arc::new(Sockets::default()), Arc::default()];
+        let mut ends = Vec::new();
+        for sockets in &clients {
+            add(sockets);
+            let stream = open(listener.local_addr().unwrap(), None).await.unwrap();
+            let stream = Listed::new(stream, sockets.clone());
+            ends.push((stream, listener.accept().await.unwrap().0));
+        }
+        let confirmed = || async {
+            while !all_confirmed() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        ends[0].0.write_all(&[1; 1000]).await.unwrap();
+        // Nobody has read it yet, but it has arrived.
+        confirmed().await;
+        let (stream, peer) = &mut ends[1];
+        let (piece, mut taken) = (vec![2; 1 << 20], 0);
+        let full = Duration::from_millis(300);
+        while let Ok(more) = tokio::time::timeout(full, stream.write(&piece)).await {
+            taken += more.unwrap();
+        }
+        assert!(!all_confirmed());
+        peer.read_exact(&mut vec![0; taken]).await.unwrap();
+        confirmed().await;
+    }
+
     /// A machine without IPv6 gets to know why it cannot connect over IPv4, in whatever
     /// order the addresses come.
     #[tokio::test]

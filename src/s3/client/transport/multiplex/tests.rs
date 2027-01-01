@@ -2207,3 +2207,42 @@ async fn small_objects_share_other_connections_while_there_is_no_port() {
     assert!(batch.iter().flatten().any(held));
     server.abort();
 }
+
+/// Only once the connection has taken all of it, which takes the service's consent.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn an_upload_is_whole_once_the_connection_has_it() {
+    use tokio::io::AsyncWriteExt;
+    let (wire, mut peer) = tokio::io::duplex(8192);
+    let (mut client, mut driver) = h2::client::Builder::new().handshake(wire).await.unwrap();
+    // The service takes two bytes for now.
+    peer.write_all(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 2])
+        .await
+        .unwrap();
+    assert!(futures_util::poll!(&mut driver).is_pending());
+    let mut upload = http::Request::put("https://example.test/a")
+        .body(SdkBody::from("body"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let _in_flight = crate::s3::stall::in_flight(&mut upload, false);
+    let upload = upload.try_into_http1x().unwrap();
+    let flight = upload.extensions().get::<Flight>().cloned().unwrap();
+    let request = Request::put("https://example.test/a").body(()).unwrap();
+    let (response, mut stream) = client.send_request(request, false).unwrap();
+    let body = SdkBody::from("body");
+    let send = put(&mut stream, body, response, (4, Some(flight.clone())));
+    tokio::pin!(send);
+    assert!(futures_util::poll!(&mut send).is_pending());
+    assert!(futures_util::poll!(&mut driver).is_pending());
+    assert!(!flight.is_whole());
+    // Two more, for the stream.
+    peer.write_all(&[0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0, 2])
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        assert!(futures_util::poll!(&mut driver).is_pending());
+        assert!(futures_util::poll!(&mut send).is_pending());
+    }
+    assert!(flight.is_whole());
+}
