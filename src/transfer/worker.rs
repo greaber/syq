@@ -2036,11 +2036,12 @@ impl Worker {
         batch.retain(|_| *keep.next().unwrap());
         let mut keep = owned.iter();
         jobs.retain(|_| *keep.next().unwrap());
-        let results: Vec<_> = results
+        let mut results: Vec<_> = results
             .into_iter()
             .zip(owned)
             .filter_map(|(result, own)| own.then_some(result))
             .collect();
+        let result = self.recheck_ended(&jobs, &mut results, result);
         let (credited, credited_files) = jobs
             .iter()
             .zip(&results)
@@ -2079,12 +2080,6 @@ impl Worker {
                 if destination && self.kept_by_policy(j, &e) {
                     self.skip_kept(*idx, j);
                     continue;
-                }
-                if !destination && crate::conn::source_ended(&e) {
-                    if let Some(now) = self.changed_source(j) {
-                        self.retry_changed_small(*idx, j, Some(now));
-                        continue;
-                    }
                 }
                 let failure = CopyFailure::of(&e, self.opts.failure_hint_at(&j.dst()));
                 let listing = if destination {
@@ -2138,6 +2133,48 @@ impl Worker {
             self.report_completion(j, None);
         }
         result
+    }
+
+    /// Look again at the sources of those of these small files that ended too early, unless the
+    /// batch failed: one that has changed is copied again. Without a connection, they wait for
+    /// the next worker.
+    fn recheck_ended(
+        &mut self,
+        jobs: &[WorkerJob],
+        results: &mut [Option<SmallPutOutcome>],
+        batch: Result<()>,
+    ) -> Result<()> {
+        let has_ended = |result: &Option<SmallPutOutcome>| {
+            matches!(result, Some(Err(error))
+                if !ChangeFailed::is(error) && crate::conn::source_ended(error))
+        };
+        let ended: Vec<usize> = (0..jobs.len())
+            .filter(|&i| has_ended(&results[i]))
+            .collect();
+        if ended.is_empty() || batch.is_err() && !self.transport_dead() {
+            return batch;
+        }
+        let asked: Vec<WorkerJob> = ended.iter().map(|&i| jobs[i].clone()).collect();
+        let reply = batch.and_then(|()| {
+            let request = super::publication::source_recheck_request(&asked);
+            super::publication::source_recheck_reply(self.src.call(request)?, asked.len())
+        });
+        match reply {
+            Ok(entries) => {
+                for (i, now) in ended.into_iter().zip(entries) {
+                    if self.opts.source_changed(&jobs[i].entry, now.as_ref()) {
+                        results[i] = Some(Ok(SmallPutResult::SourceChanged(Box::new(now))));
+                    }
+                }
+            }
+            Err(error) if self.transport_dead() => {
+                ended.into_iter().for_each(|i| results[i] = None);
+                return Err(error);
+            }
+            // They fail for the first reason.
+            Err(_) => {}
+        }
+        Ok(())
     }
 
     /// Update the next attempt while the caller still owns the file.
@@ -3544,9 +3581,13 @@ impl Worker {
     /// a retry uses as its block-diff basis. Without -p its mode is the
     /// source's proposal rather than the one the receiver chose; the retry's
     /// publication chooses again from the plan's scan (`scanned`), as the
-    /// first attempt did.
+    /// first attempt did. It is the file that was there before, if there was one.
     pub(super) fn published_entry(&self, job: &WorkerJob) -> Entry {
         let mut entry = job.entry.to_entry();
+        let there = job.dst_entry.as_deref();
+        (entry.dev, entry.ino, entry.ctime, entry.ctime_nsec) =
+            there.map(ScannedFile::identity).unwrap_or_default();
+        entry.nlink = there.map_or(1, Destination::nlink);
         let meta = self.opts.metadata_for(job.rel_bytes(), &job.entry);
         entry.mode = (entry.mode & !0o7777) | self.create_mode(job);
         entry.uid = meta.uid;
@@ -3893,20 +3934,13 @@ impl Worker {
     ) -> Result<Vec<ContentDigest>> {
         // A short hash is valid only at the source's current EOF. Another
         // size than the scan found invalidates the request, even for a file
-        // whose first block already differs. Nor can a source that got shorter be
-        // read where it has ended. Retry immediately if a change is
+        // whose first block already differs. Retry immediately if a change is
         // confirmed, also if the file has its old size again. The original
         // source might be back by the publication check, hiding the use of a
         // stale length.
-        let may_have_changed = match &response {
-            Response::Err(_) => !len.is_multiple_of(self.opts.block),
-            Response::EndpointError(error) => {
-                !len.is_multiple_of(self.opts.block)
-                    || error.io_kind == Some(WireIoKind::UnexpectedEof)
-            }
-            _ => false,
-        };
-        if may_have_changed {
+        if !len.is_multiple_of(self.opts.block)
+            && matches!(response, Response::Err(_) | Response::EndpointError(_))
+        {
             if let Some(now) = self.changed_source(job) {
                 return Err(anyhow::Error::msg(ComparedSourceChanged(now)));
             }
@@ -4963,10 +4997,6 @@ impl Worker {
         }
     }
 
-    /// Whether the source of the file at `idx` is unchanged, now `now`, so
-    /// that its copy can be published. A changed file is queued to be
-    /// copied again while it is still a regular file and has attempts left;
-    /// otherwise this fails.
     /// Whether another attempt at `job` can follow, as its source has changed.
     fn may_retry(&self, job: &WorkerJob, destination: &DestinationAtRecheck) -> bool {
         // It is held to the same condition, which a file that this attempt has written at the
@@ -4988,6 +5018,10 @@ impl Worker {
         jobs.set_destination(idx, published);
     }
 
+    /// Whether the source of the file at `idx` is unchanged, now `now`, so
+    /// that its copy can be published. A changed file is queued to be
+    /// copied again while it is still a regular file and has attempts left;
+    /// otherwise this fails.
     pub(super) fn source_unchanged(
         &mut self,
         idx: usize,
@@ -5129,9 +5163,9 @@ impl Worker {
         job: &WorkerJob,
     ) -> Result<Option<MetadataOutcome>> {
         // A file known to differ (`FileJobData::compared`) is not kept.
-        // On an in-place retry the block comparison uses a synthetic
-        // entry. Its inode belongs to the source, so it cannot authorize
-        // a metadata repair. Compare against the actual receiver file.
+        // On an in-place retry the entry says what was to be written. Not
+        // all of it need be there, so it cannot authorize a metadata repair.
+        // Compare against the actual receiver file.
         if job.replace || job.compared || job.wrote_in_place {
             return Ok(None);
         }

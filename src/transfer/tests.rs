@@ -15839,11 +15839,18 @@ fn a_file_that_ended_early_and_failed_leaves_nothing_to_the_next_one() {
 }
 
 /// The connection is lost as the last worker asks whether the source has changed. The next
-/// one asks again.
+/// one asks again. That is so as well if all of it had been read before it got shorter.
 #[test]
 fn a_file_that_ended_early_is_copied_again_after_a_lost_connection() {
+    for read in [0, 512, 1024] {
+        ended_early_and_lost_the_connection(read);
+    }
+}
+
+fn ended_early_and_lost_the_connection(read: u64) {
     let sched = Arc::new(Sched::new(512, 8192));
     sched.push_file(pipeline_job(b"a", 1024));
+    sched.jobs.lock().unwrap().done(0).store(read, Relaxed);
     sched.scan_done();
     assert!(matches!(sched.next(), Item::File(0)));
     let range = sched.ranges_ready(0, vec![(0, 1024)]).unwrap();
@@ -15873,4 +15880,85 @@ fn a_file_that_ended_early_is_copied_again_after_a_lost_connection() {
     assert!(!sched.is_failed(0) && !sched.is_given_up(0));
     assert!(matches!(sched.next(), Item::File(0)));
     assert_eq!(sched.jobs.lock().unwrap()[0].entry.size, 100);
+}
+
+/// Small files whose sources ended early are asked about together. If the connection is lost
+/// then, or was before, the next worker has them, rather than that they fail.
+#[test]
+fn small_files_that_ended_early_wait_for_another_connection() {
+    for lost in ["never", "then", "before"] {
+        let sched = Arc::new(Sched::new(512, 8192));
+        for name in ["a", "b", "c", "d"] {
+            sched.push_file(pipeline_job(name.as_bytes(), 300));
+        }
+        sched.scan_done();
+        assert!(matches!(sched.next(), Item::File(0)));
+        assert_eq!(sched.begin_fast_batch(1, 4), 4);
+        let mut batch = vec![0];
+        batch.extend(sched.take_small(1000, 3, u64::MAX));
+        sched.mark_fast(3);
+        let src = Arc::new(Mutex::new(PipelineState {
+            fail_receive: match lost {
+                "never" => None,
+                "then" => Some(2),
+                _ => Some(1),
+            },
+            ..Default::default()
+        }));
+        let jobs: Vec<_> = batch
+            .iter()
+            .map(|&idx| sched.jobs.lock().unwrap().snapshot(idx))
+            .collect();
+        let ended = || {
+            Err(WireError {
+                message: "failed to fill whole buffer".into(),
+                io_kind: Some(WireIoKind::UnexpectedEof),
+                raw_os_error: None,
+                condition_not_met: false,
+            })
+        };
+        // The second and the third ended early, and the third has not changed.
+        let block = |job: &WorkerJob| {
+            let data = vec![0; job.entry.size as usize];
+            Ok(SmallBlock {
+                source: Some(job.entry.to_entry()),
+                hash: content_digest(&data),
+                data,
+            })
+        };
+        let mut changed = jobs[1].entry.to_entry();
+        changed.size = 7;
+        src.lock().unwrap().replies.extend([
+            Response::SmallBlocks(vec![block(&jobs[0]), ended(), ended(), block(&jobs[3])]),
+            Response::Stats(vec![Some(changed), Some(jobs[2].entry.to_entry())]),
+        ]);
+        let dst = Arc::new(Mutex::new(PipelineState::default()));
+        let published = Response::Applied(vec![Ok(Applied::Done); 2]);
+        dst.lock().unwrap().replies.push_back(published);
+        let mut worker = pipeline_worker(&sched, &src, &dst, false);
+        let result = worker.fast_batch(&mut batch);
+        assert_eq!(result.is_ok(), lost == "never", "{lost}: {result:?}");
+        assert_eq!(worker.transport_dead(), lost != "never");
+        let failed: Vec<_> = (0..4).filter(|&idx| sched.is_failed(idx)).collect();
+        assert_eq!(
+            failed,
+            if lost == "never" {
+                vec![batch[2]]
+            } else {
+                vec![]
+            },
+            "{lost}"
+        );
+        let size = sched.jobs.lock().unwrap()[batch[1]].entry.size;
+        assert_eq!(
+            size,
+            if lost == "never" {
+                7
+            } else {
+                jobs[1].entry.size
+            },
+            "{lost}"
+        );
+        sched.complete_fast_batch(batch.len());
+    }
 }

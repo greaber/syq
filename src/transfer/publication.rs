@@ -183,17 +183,22 @@ impl Worker {
         };
         let earlier_partials =
             earlier_partials && !self.progress.partials_may_be_payload.load(Relaxed);
-        if job.done().load(Relaxed) != job.entry.size {
-            let has_ended = self.sched.has_ended(idx);
-            anyhow::ensure!(has_ended, "refusing to publish an incomplete file");
+        // A source that ended early can have been read in full all the same: by a worker that
+        // took over a range before, which another one still had asked for.
+        let missing = job.entry.size.saturating_sub(job.done().load(Relaxed));
+        let error = if self.sched.has_ended(idx) {
             // If the connection is lost now, the next worker asks again.
             let now = self.source_now(&job)?;
             let error = self.sched.take_ended(idx);
-            let missing = job.entry.size.saturating_sub(job.done().load(Relaxed));
             if !self.source_unchanged(idx, &job, DestinationAtRecheck::written(&job), now)? {
                 self.progress.bytes_total.fetch_sub(missing, Relaxed);
                 return Ok(None);
             }
+            error
+        } else {
+            None
+        };
+        if job.done().load(Relaxed) != job.entry.size {
             return Err(error.context("refusing to publish an incomplete file")?);
         }
         #[cfg(debug_assertions)]

@@ -484,8 +484,9 @@ fn a_source_that_keeps_getting_shorter_is_not_published() {
     let ranges = "--performance-tuning=copy-path=ranges,workers=1,request-size=4M";
     for (way, options) in [("local", &[ranges][..]), ("up", &[ranges])] {
         let t = Tmp::new();
-        let unit = if options.is_empty() { 1000 } else { 1 << 20 };
+        let unit = 1 << 20;
         write(&t.path("src/file"), &prng(4 * unit, 462));
+        write(&t.path("src/later"), b"a small file");
         write(&t.path("dst/file"), b"old");
         let mut copy = PausedCopy::start(&t, way, options);
         for left in [3, 2, 1] {
@@ -506,6 +507,55 @@ fn a_source_that_keeps_getting_shorter_is_not_published() {
             "{way} {options:?}: {said}"
         );
         assert_eq!(read(&t.path("dst/file")), b"old", "{way} {options:?}");
+        assert_eq!(read(&t.path("dst/later")), b"a small file", "{way}");
+    }
+}
+
+/// A copy in place that had to begin again removes its source all the same.
+#[cfg(debug_assertions)]
+#[test]
+fn a_source_that_gets_shorter_is_removed_after_a_copy_in_place() {
+    for is_update in [false, true] {
+        for late in [false, true] {
+            let case = format!("update={is_update} late={late}");
+            let t = Tmp::new();
+            let (src, dst) = (t.path("src"), t.path("dst"));
+            write(&src, &prng(8 << 20, 465));
+            if is_update {
+                write(&dst, &prng(3 << 20, 466));
+            }
+            let (ready, resume) = (t.path("ready"), t.path("resume"));
+            let moment = if late {
+                "SOURCE_RECHECK"
+            } else {
+                "SOURCE_READ"
+            };
+            let mut child = compat_command()
+                .args(["-t", "--no-progress", "--inplace", "--remove-source-files"])
+                .args([
+                    "--performance-tuning=copy-path=ranges",
+                    &t.s("src"),
+                    &t.s("dst"),
+                ])
+                .env(format!("SYQ_TEST_{moment}_READY_FILE"), &ready)
+                .env(format!("SYQ_TEST_{moment}_CONTINUE_FILE"), &resume)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .start()
+                .unwrap();
+            wait_for_confinement_marker(&mut child, &ready, moment);
+            let shorter = prng(1 << 20, 467);
+            write(&src, &shorter);
+            write(&resume, b"continue");
+            let out = child.wait_with_output().unwrap();
+            assert_output_ok(&out);
+            assert!(
+                stderr_of(&out).contains("changed during transfer"),
+                "{case}"
+            );
+            assert!(read(&dst) == shorter, "{case}");
+            assert!(!src.exists(), "{case}");
+        }
     }
 }
 
