@@ -4440,7 +4440,7 @@ impl FsOps {
         source: &RegisteredPath,
         size: u64,
         algorithm: crate::hashing::HashAlgorithm,
-        split: bool,
+        split: impl Fn() -> bool + Sync,
         scratch: &mut Option<Vec<u8>>,
         mut check: &mut dyn FnMut(&File, u64) -> Result<()>,
     ) -> Result<ContentDigest> {

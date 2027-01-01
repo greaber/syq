@@ -41,34 +41,52 @@ pub(crate) const LARGE_FILE: u64 = 8 << 20;
 pub(crate) fn large_file_hash(
     file: &std::fs::File,
     size: u64,
-    split: bool,
+    split: impl Fn() -> bool + Sync,
     scratch: &mut Option<Vec<u8>>,
     check: &mut impl FnMut(&std::fs::File, u64) -> anyhow::Result<()>,
 ) -> anyhow::Result<[u8; 32]> {
     use rayon::prelude::*;
+    use std::fs::File;
     use std::os::unix::fs::FileExt;
     const STRIPE: usize = 1 << 20;
     const BUFFER: usize = 8 * STRIPE;
     let pool = comparison_pool()?;
-    let mut read = |input: &std::fs::File, buffer: &mut [u8]| -> anyhow::Result<[u8; 32]> {
+    let mut read = |input: &File,
+                    mut aligned: Option<&mut [u8]>,
+                    scratch: &mut Option<Vec<u8>>|
+     -> anyhow::Result<_> {
         let mut hash = blake3::Hasher::new();
         let mut offset = 0;
+        let mut ranges = Vec::new();
         while offset < size {
             let n = (size - offset).min(BUFFER as u64) as usize;
             check(file, offset)?;
             pool.install(|| -> std::io::Result<()> {
-                if buffer.len() == STRIPE {
-                    // Finish the same amount of work per trip through the
-                    // pool, reusing a single stripe while there are enough
-                    // files to occupy the other threads.
-                    for start in (0..n).step_by(STRIPE) {
-                        let stripe = &mut buffer[..STRIPE.min(n - start)];
+                let mut start = 0;
+                if aligned.is_none() && ranges.is_empty() {
+                    // A slow file may outlive its peers. Split the unread
+                    // suffix when they finish, even in the first window.
+                    while size - offset - start as u64 <= STRIPE as u64 || !split() {
+                        let stripe = scratch.get_or_insert_with(Vec::new);
+                        if stripe.len() < STRIPE {
+                            stripe.reserve_exact(STRIPE - stripe.len());
+                            stripe.resize(STRIPE, 0);
+                        }
+                        let stripe = &mut stripe[..STRIPE.min(n - start)];
                         file.read_exact_at(stripe, offset + start as u64)?;
                         hash.update(stripe);
+                        start += stripe.len();
+                        if start == n {
+                            return Ok(());
+                        }
                     }
-                    return Ok(());
+                    *scratch = None;
+                    let left = size - offset - start as u64;
+                    ranges.resize(left.min(BUFFER as u64) as usize, 0);
                 }
-                buffer[..n]
+                let buffer = aligned.as_deref_mut().unwrap_or(&mut ranges);
+                let remaining = &mut buffer[..n - start];
+                remaining
                     .par_chunks_mut(STRIPE)
                     .enumerate()
                     .try_for_each(|(i, stripe)| {
@@ -78,9 +96,9 @@ pub(crate) fn large_file_hash(
                         } else {
                             file
                         };
-                        source.read_exact_at(stripe, offset + (i * STRIPE) as u64)
+                        source.read_exact_at(stripe, offset + (start + i * STRIPE) as u64)
                     })?;
-                hash.update_rayon(&buffer[..n]);
+                hash.update_rayon(remaining);
                 Ok(())
             })?;
             offset += n as u64;
@@ -91,18 +109,9 @@ pub(crate) fn large_file_hash(
     #[cfg(target_os = "linux")]
     if let Some(input) = direct::cold_input(file, size)? {
         *scratch = None;
-        return read(&input, direct::Buffer::new(BUFFER)?.as_mut());
+        return read(&input, Some(direct::Buffer::new(BUFFER)?.as_mut()), scratch);
     }
-    if split {
-        *scratch = None;
-        return read(file, &mut vec![0; BUFFER]);
-    }
-    let buffer = scratch.get_or_insert_with(Vec::new);
-    if buffer.len() < STRIPE {
-        buffer.reserve_exact(STRIPE - buffer.len());
-        buffer.resize(STRIPE, 0);
-    }
-    read(file, &mut buffer[..STRIPE])
+    read(file, None, scratch)
 }
 
 #[cfg(all(test, target_os = "linux"))]

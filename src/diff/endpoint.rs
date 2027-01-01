@@ -227,7 +227,7 @@ pub(crate) fn read(
             let unwanted = || queue.closed.load(Relaxed) || abandoned();
             batch.record(files, unwanted, |entry, check| {
                 let path = tree.source.join(&entry.path)?;
-                let split = batch.split_file(entry.size, threads);
+                let split = || batch.split_file(entry.size, threads);
                 ops.scanned_file_hash(&path, entry.size, algorithm, split, &mut scratch, check)
             });
         }
@@ -593,6 +593,8 @@ struct Batch {
     files: Vec<usize>,
     /// Bytes in this batch that can use the comparison pool.
     large_bytes: u64,
+    /// Large files still working or waiting for a reader.
+    large_left: AtomicUsize,
     /// Nobody has asked for them, so one that cannot be hashed is no failure. It
     /// has no digest then, and fails if somebody does ask.
     unasked: bool,
@@ -623,13 +625,16 @@ impl Batch {
 
     /// One of which just these `files` are hashed, if they can be.
     fn unasked(entries: Vec<Entry>, files: Vec<usize>) -> Self {
-        let large_bytes = files
+        let (large_bytes, large_files) = files
             .iter()
             .map(|&i| entries[i].size)
             .filter(|&size| size >= crate::hashing::LARGE_FILE)
-            .fold(0, u64::saturating_add);
+            .fold((0u64, 0), |(bytes, count), size| {
+                (bytes.saturating_add(size), count + 1)
+            });
         Self {
             large_bytes,
+            large_left: AtomicUsize::new(large_files),
             digests: Mutex::new(Digests {
                 of: vec![None; entries.len()],
                 missing: files.len(),
@@ -643,11 +648,15 @@ impl Batch {
         }
     }
 
-    /// Split a large file that would otherwise take more than one thread's
-    /// share of the work. For the rest, parallelize across files.
+    /// Split a large file that exceeds a thread's share of the work. Also
+    /// split when there are at least two readers for each remaining file.
+    /// A slow file can outlive its peers even if they are the same size.
     fn split_file(&self, size: u64, threads: usize) -> bool {
         let readers = threads.min(crate::hashing::COMPARISON_THREADS);
-        size >= crate::hashing::LARGE_FILE && size > self.large_bytes / readers as u64
+        readers > 1
+            && size >= crate::hashing::LARGE_FILE
+            && (size > self.large_bytes / readers as u64
+                || self.large_left.load(Relaxed) <= readers / 2)
     }
 
     /// The batch's files, by index, in the groups that share a job. Large
@@ -706,6 +715,9 @@ impl Batch {
                 }))
                 .unwrap_or_else(|_| Err(anyhow!("hashing thread panicked")))
                 .with_context(|| format!("hash {}", super::display(&entry.path)));
+                if entry.size >= crate::hashing::LARGE_FILE {
+                    self.large_left.fetch_sub(1, Relaxed);
+                }
                 let digest = match digest {
                     Ok(digest) => Ok(Some(digest)),
                     Err(_) if self.unasked => Ok(None),
@@ -1063,7 +1075,7 @@ mod tests {
     }
 
     #[test]
-    fn a_large_file_splits_only_when_it_exceeds_a_share_of_the_requested_work() {
+    fn large_files_split_as_their_peers_finish() {
         let root = crate::test_support::tempdir().unwrap();
         for (name, mib) in [("a", 16), ("b", 8), ("c", 8), ("d", 7), ("e", 7)] {
             fs::File::create(root.path().join(name))
@@ -1081,6 +1093,12 @@ mod tests {
         let one = Batch::unasked(all.entries.clone(), vec![2]);
         assert!(one.split_file(8 << 20, 2));
         assert!(!one.split_file(8 << 20, 1));
+        // Now two large files share four readers. The two small files
+        // left in this batch don't prevent the remaining large ones from
+        // using more than one reader each.
+        all.record(vec![1], || false, |_, _| Ok([0; 32]));
+        assert!(all.split_file(8 << 20, 4));
+        assert!(!all.split_file(8 << 20, 3));
     }
 
     /// The operand is checked before anything the selection could leave out.
