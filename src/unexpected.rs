@@ -245,10 +245,10 @@ pub(crate) fn surprise(
     crate::output::diagnostic!("syq: {kind}: {what}\n{}", asking(&why, &link));
 }
 
-/// Check what has to hold, where syq can go on without it: a released syq asks for a
-/// report once, and a development build fails. Where syq would copy the wrong thing,
-/// leave something out or delete too much, use `assert!`. That costs the copy, and
-/// asks for a report too.
+/// Check what has to hold, where syq can still copy everything right without it: a
+/// released syq asks for a report once, and a development build fails. Where it might
+/// copy the wrong thing, leave something out or delete too much, use `assert!`. That
+/// ends the copy, and asks for a report too.
 #[track_caller]
 pub(crate) fn check(holds: bool) {
     if holds {

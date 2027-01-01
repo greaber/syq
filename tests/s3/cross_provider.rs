@@ -3115,9 +3115,9 @@ fn a_symlink_that_reports_a_wrong_size_is_copied_right() {
     use std::process::Stdio;
     let temp = crate::test_support::tempdir().unwrap();
     let places = ["one", "two"].map(|name| temp.path().join(name));
-    places
-        .each_ref()
-        .map(|place| std::fs::create_dir(place).unwrap());
+    for place in &places {
+        std::fs::create_dir(place).unwrap();
+    }
     // A process that goes where it is told, which changes the link of its directory.
     let mut walker = Command::new("sh")
         .args(["-c", "while read -r place; do cd \"$place\"; echo; done"])
