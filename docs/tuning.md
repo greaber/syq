@@ -158,9 +158,10 @@ Files under 1 MiB start with no more than that. Larger ones start with 32
 uploads, and go on with that many as soon as the first ones show that the path
 is fast, which takes more than 1 Gbit/s. This needs Linux.
 
-Uploads of files of up to 2 MiB on average go on with 256 or more at once as
-soon as the path proves much faster than that, from about 20 Gbit/s on. This
-needs Linux, too. Where it doesn't apply, the number grows step by step.
+Right beside the service, where a round trip takes 2 ms or less, uploads of files
+of up to 2 MiB on average go on with 256 or more at once as soon as the path
+proves much faster than that, from about 20 Gbit/s on. This needs Linux, too.
+Where it doesn't apply, the number grows step by step.
 
 Downloads of files under 1 MiB on average start with at most 256 requests. With
 new files of 200 KiB or more on average, and a round trip of 8 ms or less, they
