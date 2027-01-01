@@ -910,10 +910,9 @@ impl Engine {
     /// Whether an earlier copy found objects under what this download names, or
     /// left files here, so that it lists there before it knows that no object
     /// has that name.
-    pub(super) fn expects_directory(&self, locations: &[Location], here: bool) -> bool {
+    pub(super) fn expects_directory(&self, here: bool) -> bool {
         let remembers = |seen: &Arc<Seen>| here || !seen.is_empty();
-        locations.len() == 1
-            && self.tuning.request_limit() > 1
+        self.tuning.request_limit() > 1
             && (self.sources.get().is_some_and(|seen| seen.knows_places())
                 || self.seen.get().is_some_and(remembers))
     }
