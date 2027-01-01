@@ -262,21 +262,27 @@ struct Taken {
     held: usize,
     all: usize,
 }
-/// How many ports closed connections hold in this network namespace, whatever they went to.
+/// The number with this `name` that the system has for a `protocol` in this network namespace.
 #[cfg(target_os = "linux")]
-fn held() -> Option<usize> {
-    // IPv6 is in there as well.
-    let all = std::fs::read_to_string("/proc/net/sockstat").ok()?;
-    let mut words = all.split_ascii_whitespace();
-    words.find(|word| *word == "tw")?;
-    words.next()?.parse().ok()
+fn sockets(table: &str, protocol: &str, name: &str) -> usize {
+    let number = || {
+        let all = std::fs::read_to_string(table).ok()?;
+        let mut line = all.lines().find_map(|line| line.strip_prefix(protocol))?;
+        line = line.split_once(&format!(" {name} "))?.1;
+        line.split(' ').next()?.parse().ok()
+    };
+    number().unwrap_or(0)
 }
 /// Whether closed connections hold ports towards one of these addresses, and more than a
 /// `quarter` of all are taken.
 #[cfg(target_os = "linux")]
 fn is_short(towards: &[&SocketAddr], quarter: usize) -> bool {
-    // The number for all addresses takes no time, and is often low enough.
-    if held().is_none_or(|held| held <= FEW) {
+    // The numbers for all addresses take no time, and are usually low enough. The connections
+    // themselves take 1 ms for each 1,000.
+    let held = sockets("/proc/net/sockstat", "TCP:", "tw");
+    let open = sockets("/proc/net/sockstat", "TCP:", "inuse")
+        + sockets("/proc/net/sockstat6", "TCP6:", "inuse");
+    if held <= FEW || held + open <= quarter {
         return false;
     }
     let all = towards.iter().map(|to| (in_table(to), Taken::default()));
@@ -668,6 +674,12 @@ mod tests {
             assert!(!pile_up(MANY, quarter));
             open.extend((0..2 * MORE).map(|_| connect()));
             assert!(pile_up(MANY, quarter));
+            let (table, protocol) = match to {
+                SocketAddr::V4(_) => ("/proc/net/sockstat", "TCP:"),
+                SocketAddr::V6(_) => ("/proc/net/sockstat6", "TCP6:"),
+            };
+            // Both ends of each.
+            assert!(sockets(table, protocol, "inuse") >= 4 * MORE);
         }
     }
 
