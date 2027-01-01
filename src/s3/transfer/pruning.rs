@@ -1,7 +1,6 @@
 use super::*;
 use crate::proto::NameVerdict;
 use crate::rooted::RootMetadata;
-use crate::s3::listing::engine::Order;
 use crate::s3::prune::{self, Plan};
 use crate::transfer::CopyFailure;
 use std::collections::BTreeSet;
@@ -130,8 +129,8 @@ impl Engine {
     pub(super) fn source_order_is_tested(&self) -> bool {
         let bucket = self.options.route.source_bucket();
         let bucket = bucket.unwrap_or(&self.options.bucket);
-        crate::s3::listing::order(self.source_endpoint(), bucket)
-            .is_some_and(|order| order != Order::Documented)
+        // An unknown one can show with the first page.
+        !crate::s3::listing::lists_in_byte_order(self.source_endpoint(), bucket)
     }
 
     /// Whether the requests to the source are signed on another machine.

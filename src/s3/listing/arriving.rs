@@ -19,7 +19,7 @@ use aws_smithy_runtime_api::{
         interceptors::{
             context::{
                 BeforeDeserializationInterceptorContextMut, BeforeTransmitInterceptorContextMut,
-                FinalizerInterceptorContextRef,
+                BeforeTransmitInterceptorContextRef, FinalizerInterceptorContextRef,
             },
             Intercept,
         },
@@ -492,6 +492,8 @@ struct Shared {
     begun: Option<UnboundedSender<Begun>>,
     /// Only if other pages follow.
     only_more: bool,
+    /// What was asked for.
+    uri: String,
 }
 
 /// Takes the place of the SDK in reading the response to ListObjectsV2.
@@ -505,6 +507,7 @@ impl Reader {
             listed: None,
             begun,
             only_more,
+            uri: String::new(),
         })))
     }
     /// What the response held, unless it was left to the SDK.
@@ -552,6 +555,18 @@ impl Intercept for Reader {
         }
         Ok(())
     }
+    fn read_before_transmit(
+        &self,
+        context: &BeforeTransmitInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        _: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        context
+            .request()
+            .uri()
+            .clone_into(&mut self.0.lock().unwrap().uri);
+        Ok(())
+    }
     fn modify_before_deserialization(
         &self,
         context: &mut BeforeDeserializationInterceptorContextMut<'_>,
@@ -562,6 +577,9 @@ impl Intercept for Reader {
         let mut shared = self.0.lock().unwrap();
         shared.listed = None;
         let response = context.response_mut();
+        if response.status().as_u16() == 200 {
+            super::note_service(&shared.uri, response.headers());
+        }
         if response.status().as_u16() == 200 && !response.headers().contains_key("content-encoding")
         {
             let length = response.headers().get("content-length");

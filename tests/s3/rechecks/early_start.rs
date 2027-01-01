@@ -590,17 +590,24 @@ fn a_download_waits_for_a_listing_in_another_order() {
 #[test]
 fn a_listing_that_starts_over_copies_nothing_twice() {
     for backwards in [true, false] {
-        starts_over(backwards);
+        for ceph in [false, true] {
+            starts_over(backwards, ceph);
+        }
     }
 }
-fn starts_over(backwards: bool) {
+fn starts_over(backwards: bool, ceph: bool) {
     let directories = (0..40).flat_map(|d| (0..80).map(move |f| format!("d/e{d:02}/{f:02}")));
     let keys: Vec<_> = ["d/a".into(), "d/b".into()]
         .into_iter()
         .chain(directories)
         .collect();
     let keys: Vec<_> = keys.iter().map(String::as_str).collect();
-    let store = listed(&keys, 0);
+    let mut store = listed(&keys, 0);
+    if ceph {
+        // Its order only shows with the first page.
+        store.ordered = "0";
+        *store.state.server.lock().unwrap() = "Ceph Object Gateway (squid)";
+    }
     let state = &store.state;
     state.backwards.store(backwards, Ordering::Relaxed);
     state.from_start_only.store(!backwards, Ordering::Relaxed);
@@ -966,6 +973,65 @@ fn a_download_begins_within_the_first_page_and_keeps_to_a_request_limit() {
         let counts = store.cp(&["--from", "s3://bucket", "d", some, limit, "--as", "out"]);
         assert_eq!(asked(&counts, "GET"), 100);
         assert_eq!(store.state.most.load(Ordering::Relaxed), 4);
+    }
+}
+
+/// Ceph, which many storage providers run, shows with the first page that it is that. Then
+/// the rest is listed in ranges. An earlier copy has noted it.
+#[test]
+fn a_service_that_turns_out_to_be_ceph_is_listed_in_ranges() {
+    let keys: Vec<_> = (0..6000).map(|f| format!("d/{f:04}")).collect();
+    let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+    for (server, ceph) in [
+        ("Ceph Object Gateway (squid)", true),
+        ("tx00000c10b4c2d9542a427-006b37d306-9b2a60e3-zone-1", true),
+        ("tx00000c10b4c2d9542a427-006b37d306", false),
+        ("MinIO", false),
+    ] {
+        let mut store = listed(&keys, 0);
+        store.ordered = "0";
+        *store.state.server.lock().unwrap() = server;
+        let after = || store.state.after_key.swap(0, Ordering::Relaxed);
+        // A look whether the directory is there can tell, too.
+        let whole: Vec<_> = ["d"].into_iter().chain(keys.iter().copied()).collect();
+        for (at, all) in [
+            (&["--on", "s3://bucket", "d/"][..], &keys),
+            (&["--on", "s3://bucket"], &whole),
+        ] {
+            let output = store.command_of("find", at).capture_output().unwrap();
+            assert!(output.status.success(), "{}", output_text(&output));
+            let mut found: Vec<_> = std::str::from_utf8(&output.stdout)
+                .unwrap()
+                .lines()
+                .collect();
+            found.sort_unstable();
+            assert_eq!((&found, after() > 0), (all, ceph), "{server}");
+        }
+
+        let some = "--where=src.path glob '**/??00'";
+        let args = ["--from", "s3://bucket", "d", some, "--as", "out"];
+        store.cp(&args);
+        assert_eq!(after() > 0, ceph, "{server}");
+        // All parts at once, without a look at the first page.
+        store.cp(&args);
+        let after = after();
+        assert_eq!(after > 20, ceph, "{server}: {after}");
+        // Before something is deleted, all is listed again, as the order is not documented.
+        std::fs::write(store.path("out/extra"), "x").unwrap();
+        store.state.starts.store(0, Ordering::Relaxed);
+        store.cp(&[&args[..], &["--prune"]].concat());
+        assert!(!store.path("out/extra").exists());
+        let listings = store.state.starts.load(Ordering::Relaxed);
+        assert_eq!(listings, 1 + usize::from(ceph), "{server}");
+        // Another service can be there later. Its first answers show that.
+        *store.state.server.lock().unwrap() = "MinIO";
+        store.put("d/x000", b"d/x000", &[]);
+        store.state.after_key.store(0, Ordering::Relaxed);
+        store.cp(&args);
+        assert!(store.path("out/x000").exists());
+        store.state.after_key.store(0, Ordering::Relaxed);
+        store.cp(&args);
+        assert_eq!(store.state.after_key.load(Ordering::Relaxed), 0);
     }
 }
 

@@ -151,7 +151,7 @@ impl Keys {
 }
 
 /// An order in which a service lists keys.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub(in crate::s3) enum Order {
     /// That of their bytes, as the service documents.
     Documented,
@@ -225,6 +225,11 @@ pub(in crate::s3) trait Store {
         None
     }
 
+    /// Whether [`Self::order`] can become known with the first page.
+    fn may_tell_order(&self) -> bool {
+        false
+    }
+
     /// Where ranges can start at once, if nothing goes on with keys before all are there.
     fn starts(&self) -> Starts {
         Starts::default()
@@ -252,6 +257,71 @@ pub(in crate::s3) trait Store {
         async move {
             let page = self.page(prefix, false, token, start_after).await?;
             Ok(page.into())
+        }
+    }
+}
+
+/// A store of which the first page of a prefix may be there already.
+struct First<'a, S> {
+    store: &'a S,
+    page: std::sync::Mutex<Option<(String, Page)>>,
+}
+impl<S> First<'_, S> {
+    fn take(&self, prefix: &str, other: bool) -> Option<Page> {
+        let mut page = self.page.lock().unwrap();
+        let first = page.take_if(|(of, _)| !other && of == prefix);
+        first.map(|(_, page)| page)
+    }
+}
+impl<S: Store> Store for First<'_, S> {
+    fn ordered(&self) -> bool {
+        self.store.ordered()
+    }
+    fn slash_only(&self) -> bool {
+        self.store.slash_only()
+    }
+    fn divides(&self) -> bool {
+        self.store.divides()
+    }
+    fn order(&self) -> Option<Order> {
+        self.store.order()
+    }
+    fn may_tell_order(&self) -> bool {
+        self.store.may_tell_order()
+    }
+    fn starts(&self) -> Starts {
+        self.store.starts()
+    }
+    async fn page(
+        &self,
+        prefix: &str,
+        delimiter: bool,
+        token: Option<&str>,
+        start_after: Option<&str>,
+    ) -> Result<Page> {
+        let other = delimiter || token.is_some() || start_after.is_some();
+        match self.take(prefix, other) {
+            Some(page) => Ok(page),
+            None => {
+                let page = self.store.page(prefix, delimiter, token, start_after);
+                page.await
+            }
+        }
+    }
+    async fn keys(
+        &self,
+        prefix: &str,
+        token: Option<&str>,
+        start_after: Option<&str>,
+        most: usize,
+        begun: UnboundedSender<Begun>,
+    ) -> Result<Keys> {
+        match self.take(prefix, token.is_some() || start_after.is_some()) {
+            Some(page) => Ok(page.into()),
+            None => {
+                let keys = self.store.keys(prefix, token, start_after, most, begun);
+                keys.await
+            }
         }
     }
 }
@@ -944,7 +1014,17 @@ pub(in crate::s3) async fn enumerate_prefix(
         (1..=256).contains(&concurrency),
         "concurrency must be between 1 and 256"
     );
-    if let Some(order) = store.order().filter(|_| concurrency > 1 && prune.is_none()) {
+    let store = &First {
+        store,
+        page: std::sync::Mutex::new(None),
+    };
+    let divides = concurrency > 1 && prune.is_none();
+    if divides && store.order().is_none() && store.may_tell_order() {
+        // Any listing begins with this page.
+        let page = store.store.page(prefix, false, None, None).await?;
+        *store.page.lock().unwrap() = Some((prefix.to_owned(), page));
+    }
+    if let Some(order) = store.order().filter(|_| divides) {
         let mut emit = |objects: Piece| {
             let mut objects = objects.iter();
             objects.try_for_each(|object| emit(object.entry()))

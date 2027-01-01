@@ -434,7 +434,9 @@ pub(in crate::s3) struct Expected {
     /// The directories in the last of them.
     children: Vec<String>,
     keys: usize,
-    /// Where to start ranges, if the order of the keys is known.
+    /// The order of the keys, and where to start ranges, if that is known.
+    #[serde(default)]
+    pub order: Option<Order>,
     #[serde(default)]
     starts: Starts,
 }
@@ -475,7 +477,11 @@ impl Expected {
             each: len.div_ceil(parts),
         };
         let place = directories.unwrap_or_else(|| Self::somewhere(prefix, len));
-        Some(Self { starts, ..place })
+        Some(Self {
+            order: Some(order),
+            starts,
+            ..place
+        })
     }
     /// Only in which directories they are.
     fn directories<'a>(
@@ -530,6 +536,7 @@ impl Expected {
                         levels,
                         children,
                         keys: len,
+                        order: None,
                         starts: Starts::default(),
                     });
                 }
@@ -542,6 +549,7 @@ impl Expected {
             levels: vec![prefix.to_owned()],
             children: Vec::new(),
             keys,
+            order: None,
             starts: Starts::default(),
         }
     }
@@ -576,6 +584,7 @@ impl Expected {
             levels: self.levels.iter().map(moved).collect(),
             children: self.children.iter().map(moved).collect(),
             keys: self.keys,
+            order: self.order,
             starts: Starts {
                 after: self.starts.after.iter().map(moved).collect(),
                 each: self.starts.each,
@@ -597,6 +606,7 @@ impl Expected {
             false => 16 * many <= 17 * few,
         };
         (&self.levels, &self.children) == (&other.levels, &other.children)
+            && self.order == other.order
             && self.starts.divide(&other.starts)
             && near
     }
@@ -739,6 +749,7 @@ pub(in crate::s3) async fn list_ahead(
             levels: vec![prefix.to_owned()],
             children: names,
             keys: target * EXPECTED_KEYS,
+            order: None,
             starts: Starts::default(),
         });
         let pages = first_pages(store, &groups).await?;

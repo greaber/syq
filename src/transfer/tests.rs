@@ -2950,6 +2950,8 @@ fn range_mismatch_aborts_worker_with_both_pipelines_outstanding() {
                 let error = worker.run(None).unwrap_err();
                 assert!(error.is::<RangeReplyMismatch>(), "{error:#}");
                 assert!(sched.is_aborted());
+                // That says all there is to say of what it leaves.
+                assert_eq!(sched.left_over(), None);
                 assert!(
                     !worker.transport_dead(),
                     "protocol failure, not a lost socket"
