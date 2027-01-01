@@ -4471,6 +4471,7 @@ fn nobody_leaves_while_a_file_is_put_in_place() {
 #[test]
 fn a_panic_with_the_lock_leaves_nobody_waiting() {
     let (sched, _works, waits) = file_in_hand();
+    sched.watch_worker_setups();
     let broken = sched.clone();
     let panicked = std::thread::spawn(move || {
         let _inner = broken.inner.lock().unwrap();
@@ -4480,6 +4481,8 @@ fn a_panic_with_the_lock_leaves_nobody_waiting() {
     sched.abort();
     // It finds the lock poisoned, which ends it as well.
     assert!(waits.join().is_err());
+    // And logins that are under way can still be ended.
+    assert!(sched.worker_setups().cancelled());
 }
 
 /// A worker that is not connected yet waits for the last files to be put in place, and
@@ -4488,6 +4491,7 @@ fn a_panic_with_the_lock_leaves_nobody_waiting() {
 fn a_connection_waits_for_the_last_publications() {
     for again in [false, true] {
         let sched = Arc::new(Sched::new(1 << 20, 2 << 20));
+        sched.watch_worker_setups();
         sched.push_file(test_job(b"a", 1));
         // Others can still be planned.
         let publication = sched.begin_publication(0);
@@ -4496,7 +4500,9 @@ fn a_connection_waits_for_the_last_publications() {
         // And this one is not copied yet.
         sched.wait_for_publications();
         assert!(matches!(sched.next(), Item::File(0)));
+        assert!(!sched.worker_setups().cancelled());
         assert!(sched.ranges_ready(0, Vec::new()).is_none());
+        assert!(sched.worker_setups().cancelled());
         let other = sched.clone();
         let waits = std::thread::spawn(move || {
             other.wait_for_publications();
@@ -4508,6 +4514,7 @@ fn a_connection_waits_for_the_last_publications() {
         if again {
             sched.requeue(0);
         }
+        assert_eq!(sched.worker_setups().cancelled(), !again);
         drop(publication);
         assert_eq!(waits.join().unwrap(), !again);
     }
