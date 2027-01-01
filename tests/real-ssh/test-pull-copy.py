@@ -166,17 +166,14 @@ def main():
                  lambda: probe("destination", "exited", processes=receivers))
         assert json.loads(remote("source", "syq persist status --json"))["authorized_ssh"] == []
 
-        print("case: approved downloads from far away share what they remember of the server", flush=True)
-        # Each login uses a key file of its own, which must not make it another server.
-        def far_servers():
-            return int(remote("source", "(grep -l afar ~/.cache/syq/tuning.memory/syq-* || true) | wc -l"))
-        known = far_servers()
-        for name in ("far-once", "far-again"):
-            with running(command(name, udp=True, far=True)) as (process, output):
-                decide()
-                finish(process, output)
-            copied(name)
-            assert far_servers() == known + 1, (name, known, far_servers())
+        print("case: an approved download from far away notes nothing that no other one finds", flush=True)
+        far = "! grep -l afar ~/.cache/syq/tuning.memory/syq-*"
+        remote("source", far)
+        with running(command("far", udp=True, far=True)) as (process, output):
+            decide()
+            finish(process, output)
+        copied("far")
+        remote("source", far)
 
         print("case: approving a dry run of a download allows a preview, which reads no contents", flush=True)
         # The existing file differs in time only, so the preview compares

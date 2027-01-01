@@ -403,7 +403,10 @@ impl Memory {
     /// Only how far the server was that `rsh` reaches as `host` at `port`. That is known
     /// before the server has said anything, but not from which network.
     pub(super) fn of_name(host: &str, port: Option<u16>, rsh: &[String]) -> Self {
-        Self::look_up(Directory::find(), &named(host, port, rsh))
+        Self::look_up(
+            Directory::find(),
+            &format!("name {host:?} {port:?} {rsh:?}"),
+        )
     }
 
     pub(super) fn was_near(&self) -> bool {
@@ -813,22 +816,6 @@ impl UdpMemory {
     }
 }
 
-/// What stands for the server that `rsh` reaches as `host` at `port`. Which keys it uses says
-/// nothing of that, and a copy to an enrolled receiver has them in a new directory each time.
-fn named(host: &str, port: Option<u16>, rsh: &[String]) -> String {
-    const OF_KEYS: [&str; 6] = [
-        "IdentityFile=",
-        "IdentityAgent=",
-        "CertificateFile=",
-        "UserKnownHostsFile=",
-        "GlobalKnownHostsFile=",
-        "KnownHostsCommand=",
-    ];
-    let is_of_keys = |it: &&String| OF_KEYS.iter().any(|name| it.starts_with(name));
-    let rsh: Vec<_> = rsh.iter().filter(|it| !is_of_keys(it)).collect();
-    format!("name {host:?} {port:?} {rsh:?}")
-}
-
 /// The second half of an IPv6 address may change every day.
 fn network(address: IpAddr) -> IpAddr {
     match address.to_canonical() {
@@ -976,27 +963,6 @@ mod tests {
 
     const fn seconds(time: Duration) -> i64 {
         time.as_secs() as i64
-    }
-
-    #[test]
-    fn the_keys_of_a_login_do_not_make_another_server() {
-        let named = |rsh: &[&str]| {
-            let rsh: Vec<_> = rsh.iter().map(|it| it.to_string()).collect();
-            named("box", Some(22), &rsh)
-        };
-        // As `remote_to_remote::ReceiverSsh` has it.
-        let enrolled = |directory: &str| {
-            let key = format!("IdentityFile={directory}/entry-key");
-            let hosts = format!("GlobalKnownHostsFile=/etc/ssh/ssh_known_hosts {directory}/hosts");
-            let command = format!("KnownHostsCommand=/usr/bin/env cat {directory}/hosts");
-            named(&["ssh", "-o", &key, "-o", &hosts, "-o", &command])
-        };
-        assert_eq!(enrolled("/tmp/a"), enrolled("/tmp/b"));
-        assert_ne!(named(&["ssh"]), named(&["ssh", "-J", "other"]));
-        assert_ne!(
-            named(&["ssh"]),
-            named(&["ssh", "-o", "ProxyCommand=nc %h %p"])
-        );
     }
 
     #[test]
