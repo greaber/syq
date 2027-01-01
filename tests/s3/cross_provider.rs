@@ -3286,6 +3286,9 @@ mod resume;
 #[path = "cross_provider/new_directory.rs"]
 mod new_directory;
 
+#[path = "cross_provider/open_files.rs"]
+mod open_files;
+
 #[path = "cross_provider/google.rs"]
 mod google;
 

@@ -4473,9 +4473,7 @@ impl FsOps {
             check(&file, read as u64)?;
             (read as u64, algorithm.hash(&contents[..read]))
         } else if size >= 8 << 20 && blake3 {
-            // The parallel reader has its own larger, possibly aligned buffer.
-            *scratch = None;
-            let hash = crate::hashing::parallel_file_hash(&file, size, &mut check)?;
+            let hash = crate::hashing::parallel_file_hash(&file, size, scratch, &mut check)?;
             (size, hash)
         } else {
             let mut hasher = algorithm.hasher();
