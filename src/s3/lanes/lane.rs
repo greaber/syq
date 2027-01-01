@@ -21,6 +21,7 @@ use super::{
 use crate::s3::{
     client::{connect_directly, is_shortage, CONNECT_TIMEOUT, HEADER_TIMEOUT},
     dns::CoalescingDns,
+    outage::transient_status,
     stall::{on_a_lane, unanswered, InFlight, Unanswered},
     surprises::{accepted_early, names_what_is_stored},
 };
@@ -1123,7 +1124,8 @@ impl<W: Work> Link<W> {
             };
             answers.each.push(Answer {
                 job: sent.job,
-                result: match good || !self.doubtful {
+                // Those that are tried again in any case can be believed: then they wait as they should.
+                result: match good || !self.doubtful || transient_status(head.status) {
                     true => Ok(reply),
                     false => Err(Lost::Unread),
                 },

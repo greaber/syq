@@ -130,8 +130,9 @@ impl Downloads {
             self.directories.create_missing_parents(root, path)?;
         }
         let parent = root.held_parent(path, held)?;
-        // Elsewhere it takes more to find out that all was written.
-        if root.close_reports_writes_on(parent.metadata()?.dev()) {
+        // Elsewhere it takes more to find out that all was written, or longer to give it a name.
+        let dev = parent.metadata()?.dev();
+        if root.close_reports_writes_on(dev) || !root.names_soon_on(dev) {
             return Ok(Put::NotSo);
         }
         let mut file = match parent.create_unnamed(0o600) {

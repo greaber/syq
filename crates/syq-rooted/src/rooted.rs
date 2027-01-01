@@ -767,6 +767,14 @@ impl Root {
         dev != self.identity.dev || !*self.quiet_close.get_or_init(|| self.close_is_quiet())
     }
 
+    /// Whether a file on device `dev` beneath this root that was made without
+    /// a name can get one without a wait (see `TypeFacts::names_soon`). As
+    /// for closing one, only the root's own device can be known to.
+    #[cfg(target_os = "linux")]
+    pub fn names_soon_on(&self, dev: u64) -> bool {
+        dev == self.identity.dev && self.type_facts().names_soon
+    }
+
     /// Whether a close on the root's filesystem reports no write error.
     /// Other systems have no filesystem known for it (macOS decides its
     /// own check from the file's filesystem).

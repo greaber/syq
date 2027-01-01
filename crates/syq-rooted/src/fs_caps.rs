@@ -279,6 +279,12 @@ pub struct TypeFacts {
     /// so its server moves each one later when that name goes, and with SMB
     /// servers it was not tested.
     pub stages_beside: bool,
+    /// A file that was made without a name (`O_TMPFILE`) can get one as soon
+    /// as another can be renamed (`Root::names_soon_on`). That takes as long
+    /// on tmpfs and XFS, and ext4 and Btrfs do no more for it. ZFS waits
+    /// until its next transaction is on disk, 8 ms for each small file
+    /// instead of 0.5.
+    pub names_soon: bool,
     /// Closing a descriptor reports no write error here, so a written file
     /// need not be checked by closing a duplicate of its descriptor
     /// (`Root::close_reports_writes_on`). `close` returns only what the
@@ -320,6 +326,7 @@ pub const UNKNOWN_TYPE: TypeFacts = TypeFacts {
     bounds_replacement: true,
     one_tree: false,
     stages_beside: false,
+    names_soon: false,
     quiet_close: false,
 };
 
@@ -412,6 +419,7 @@ const KNOWN_TYPES: [TypeFacts; 31] = [
         local_userspace_copy: true,
         measured_local_source: true,
         direct_io_tested: true,
+        names_soon: true,
         quiet_close: true,
         ..LOCAL_TYPE
     },
@@ -424,6 +432,7 @@ const KNOWN_TYPES: [TypeFacts; 31] = [
         measured_local_source: true,
         direct_io_tested: true,
         bounds_replacement: false,
+        names_soon: true,
         quiet_close: true,
         ..LOCAL_TYPE
     },
@@ -432,6 +441,7 @@ const KNOWN_TYPES: [TypeFacts; 31] = [
         magic: BTRFS_SUPER_MAGIC,
         kind: "btrfs",
         one_tree: true,
+        names_soon: true,
         quiet_close: true,
         ..LOCAL_TYPE
     },
@@ -440,6 +450,7 @@ const KNOWN_TYPES: [TypeFacts; 31] = [
         magic: TMPFS_MAGIC,
         kind: "tmpfs",
         local_userspace_copy: true,
+        names_soon: true,
         quiet_close: true,
         ..LOCAL_TYPE
     },
@@ -1507,6 +1518,8 @@ mod tests {
             let bit = |value: bool| u8::from(value);
             let read = profile_of_type(facts, |_| false);
             assert_eq!(facts.one_tree, kind == "btrfs", "{kind}");
+            let names_soon = matches!(kind, "ext" | "xfs" | "btrfs" | "tmpfs");
+            assert_eq!(facts.names_soon, names_soon, "{kind}");
             // What a coordinator takes a source of this kind for.
             assert_eq!(
                 kind_numbers_files(facts.kind),
