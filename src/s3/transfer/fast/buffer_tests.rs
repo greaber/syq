@@ -1124,7 +1124,7 @@ async fn uploads_start_by_how_long_each_takes() {
         // Files that are mostly sent in the first round trips.
         (example, 25, 255, "", (1028, false, None)),
         (example, 25, 256, "", (288, true, None)),
-        (example, 25, 512, "", (169, true, Some(256))),
+        (example, 25, 512, "", (169, true, None)),
         (example, 100, 512, "", (512, true, None)),
         // As many would be too much for some paths.
         (example, 100, 2 << 10, "", (usual, false, Some(169))),
@@ -1202,23 +1202,27 @@ async fn uploads_start_by_how_long_each_takes() {
     }
 }
 
-/// Small files to a service nearby start with no more than they pay for.
+/// Small files to a service nearby start with no more than they pay for. They may go on with
+/// more only right beside it.
 #[tokio::test]
 async fn small_uploads_nearby_start_with_fewer() {
     crate::raise_nofile();
     let usual = tuning::INITIAL_REQUESTS;
     for (ms, round, kib, start) in [
-        (36, 6, 32, (468, true)),
-        (36, 6, 100, (234, true)),
-        (36, 6, 200, (180, true)),
-        (36, 6, 512, (146, true)),
-        (36, 6, 1023, (135, true)),
-        (90, 6, 32, (1096, true)),
-        (90, 8, 100, (512, true)),
+        (36, 6, 16, (516, true, None)),
+        (36, 6, 32, (395, true, None)),
+        (36, 6, 100, (241, true, None)),
+        (36, 6, 200, (188, true, None)),
+        (36, 6, 512, (151, true, None)),
+        (36, 3, 512, (151, true, None)),
+        (36, 2, 512, (151, true, Some(256))),
+        (36, 6, 1023, (134, true, None)),
+        (90, 6, 32, (912, true, None)),
+        (90, 8, 100, (528, true, None)),
         // Over a longer round trip, and for larger files, as before.
-        (36, 9, 512, (221, true)),
-        (36, 9, 255, (1028, false)),
-        (36, 6, 2 << 10, (usual, false)),
+        (36, 9, 512, (221, true, None)),
+        (36, 9, 255, (1028, false, None)),
+        (36, 6, 2 << 10, (usual, false, Some(92))),
     ] {
         let (engine, _temp) = route_engine("upload", &[]);
         engine.tuning.observe_control(Duration::from_millis(ms));
@@ -1227,7 +1231,7 @@ async fn small_uploads_nearby_start_with_fewer() {
         let files = std::iter::repeat_n(kib << 10, 4000);
         engine.batch_workers(files, new).unwrap();
         let requests = &engine.tuning.requests;
-        let found = (requests.limit(), requests.gradual());
+        let found = (requests.limit(), requests.gradual(), requests.widens_to());
         assert_eq!(found, start, "{ms} and {round:?}, {kib} KiB");
     }
     // A file that may be there gets a question first, which may be all it needs.
@@ -1245,7 +1249,7 @@ async fn small_uploads_nearby_start_with_fewer() {
             };
             engine.batch_workers(files, listed).unwrap();
             let limit = engine.tuning.request_limit();
-            assert_eq!(limit == 234, fewer, "{others} {other:?}");
+            assert_eq!(limit == 241, fewer, "{others} {other:?}");
         }
     }
 }
@@ -1870,6 +1874,38 @@ async fn far_small_downloads_start_at_256_requests_within_their_ceiling() {
     assert_eq!(concurrency.limit(), 1024);
     assert!(concurrency.requests.is_none());
     assert_eq!(fixed.tuning.request_limit(), 128);
+}
+
+/// As many objects are in progress as a fixed number of requests needs, if each takes one. They
+/// can be more than fit in memory at once. Otherwise, the usual number stays.
+#[test]
+fn a_fixed_number_of_requests_gets_as_many_objects() {
+    crate::raise_nofile();
+    const MIB: u64 = 1 << 20;
+    let inside = Route::ServerCopy {
+        source_bucket: "source".into(),
+    };
+    let files = tuning::small_object_capacity(0).unwrap();
+    for route in [Route::Upload, Route::Download, inside] {
+        for size in [300 << 10, MIB, 4 * MIB] {
+            let objects = |fixed: &[&str]| {
+                let mut engine = planning_engine(fixed);
+                engine.options.route = route.clone();
+                let sizes = std::iter::repeat_n(size, 5000);
+                engine.object_workers(sizes).unwrap().objects
+            };
+            let usual = objects(&[]);
+            let case = format!("{route:?}, {size} bytes");
+            for (fixed, requests) in [("s3-requests=20", 20), ("s3-requests=900", 900)] {
+                let most = usual.max(requests.min(files));
+                let fixed = objects(&["--performance-tuning", fixed]);
+                assert_eq!(fixed, most, "{case}, {requests}");
+            }
+            // A number that the user has fixed for them, too, stays.
+            let both = "s3-requests=900,s3-objects=40";
+            assert_eq!(objects(&["--performance-tuning", both]), 40, "{case}");
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]

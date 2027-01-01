@@ -286,6 +286,17 @@ fn spread(times: &[Option<Instant>]) -> Option<Duration> {
     let later = middle(last)?.saturating_duration_since(middle(first)?);
     Some(2 * later / times.len() as u32)
 }
+/// How much later each was than the one before where a quarter of them came closest together.
+/// Whatever holds them up does not let them through any sooner, if none of them got lost.
+fn closest(times: &[Option<Instant>]) -> Duration {
+    let mut known: Vec<_> = times.iter().flatten().collect();
+    known.sort_unstable();
+    let quarter = (times.len() / 4).max(1);
+    let together = known
+        .windows(quarter + 1)
+        .map(|some| *some[quarter] - *some[0]);
+    together.min().unwrap_or_default() / quarter as u32
+}
 
 /// A connection that is being opened for as long as this is kept. `None` if that failed.
 pub(super) struct Opening(JoinHandle<Result<Ready, BoxError>>, Turn);
@@ -387,6 +398,16 @@ impl Ahead {
     /// One plan for this copy, known only once all the lookups have finished.
     pub fn named_downloads(&self, files: usize) {
         let _ = self.named.set(files);
+        // When the checks have already established HTTP/1.1, the reads
+        // can grow straight onto the ordinary pool. Reuse connections
+        // opening in the background before starting another wave of
+        // handshakes that may finish after the last read.
+        if files > super::multiplex::KEEP_LOOKUP_CONNECTIONS {
+            let mut state = self.state.lock().unwrap();
+            if state.http1 {
+                state.wait_for_pool = true;
+            }
+        }
     }
     pub fn named_files(&self) -> Option<usize> {
         self.named.get().copied()
@@ -443,15 +464,43 @@ impl Ahead {
             let few = seen.failed.iter().take(together.go_on.few);
             few.filter(|failed| !**failed).count()
         };
+        let mut started = vec![None; seen.ready.len()];
+        for (place, at) in &seen.started {
+            started[*place] = Some(*at);
+        }
+        // When each was ready, and when it would have been without its way.
+        let times = |place: usize| {
+            let ready = seen.ready[place];
+            let way = seen.there[place].zip(started[place]);
+            let without_way = way.zip(ready).and_then(|((there, started), ready)| {
+                // With TLS 1.3, the handshake takes one more round trip after the one to connect.
+                // If the first attempt to connect got lost, it was repeated after whole seconds.
+                let way = there.saturating_duration_since(started).subsec_nanos();
+                ready.checked_sub(2 * Duration::from_nanos(way.into()))
+            });
+            (ready, without_way)
+        };
         let went_on = seen.went_on.iter().map(Some);
         let went_on = went_on.chain(std::iter::repeat(None)).take(at_once);
-        let ready = went_on
+        let (ready, without_way): (Vec<_>, Vec<_>) = went_on
             .filter(|place| place.is_none_or(|place| !seen.replaced.contains(place)))
-            .map(|place| seen.ready[*place?]);
-        let all = spread(&ready.collect::<Vec<_>>());
+            .map(|place| place.map_or((None, None), |place| times(*place)))
+            .unzip();
+        let (path, spaced) = (HANDSHAKE * seen.each, seen.spaced);
+        // The connections need it to go on.
+        drop(seen);
+        let all = spread(&ready).map(|each| {
+            // The network can send connections to the same address to places at different
+            // distances. The nearest are ready first, so the later half may only have had a
+            // longer way.
+            let least = spread(&without_way).unwrap_or(each);
+            // On a slow path, those with a longer way find the nearest still in line, and that hides
+            // some of the cost. But then none come closer together than it takes.
+            each.min(least.max(closest(&ready)))
+        });
         Some(Cost {
-            path: (HANDSHAKE * seen.each).as_secs_f64(),
-            spaced: seen.spaced,
+            path: path.as_secs_f64(),
+            spaced,
             all: all.map(|all| all.as_secs_f64()),
         })
     }

@@ -60,7 +60,9 @@ mod ports;
 mod tcp;
 use ahead::Turn;
 pub(in crate::s3) use ahead::{Ahead, Cost};
-pub(in crate::s3) use multiplex::{callback_request, shares_header, shares_upload, whole_object};
+pub(in crate::s3) use multiplex::{
+    callback_request, shares_header, shares_upload, source_metadata, whole_object,
+};
 pub(super) use multiplex::{shareable, short_object};
 pub(in crate::s3) use ports::{is_shortage, pile_up, used, Held, Waited};
 #[cfg(test)]

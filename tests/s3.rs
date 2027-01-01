@@ -2521,8 +2521,12 @@ fn serve(
             if fault.starts_with("prefix-recovery") {
                 probes.fetch_add(1, Ordering::Relaxed);
             }
-            // Hold HEAD until LIST arrives: sequential discovery cannot pass.
-            let in_turn = fault == "prefix-recovery-all-in-turn";
+            // Require overlapping discovery except in the serial fixtures.
+            // The balanced retry has a single request slot on both runs.
+            let in_turn = matches!(
+                fault,
+                "prefix-recovery-all-in-turn" | "prefix-recovery-balanced"
+            );
             gate.1.fetch_or(in_turn, Ordering::AcqRel);
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             let mut report = std::time::Instant::now() + Duration::from_secs(1);

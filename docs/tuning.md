@@ -107,21 +107,48 @@ streams on each one. A copy can negotiate HTTP/2 on its first listing.
 When downloading small objects, syq can use those connections to
 check the metadata of objects whose files already exist.
 
-When you name each source, syq checks the objects individually. On a
-direct download from a distant service, it can reuse the connections
-from those checks for the reads. With up to 2,560 small objects, syq
-keeps using HTTP/1.1. With more, it can try HTTP/2 after reusing up
-to 64 connections for the first reads. The number of simultaneous
-attempts grows with the work left, up to 64. When replacing an existing
-file, a range request starting at the first byte can use a free stream
-on one of those connections. If syq runs out of local ports, it can also
-use a stream that becomes free while the request waits for a port.
+When you name more than 2,560 objects on the command line, syq can try
+HTTP/2 while checking their metadata. This applies to direct downloads
+that syq signs locally. Explicit directories and names in mappings don't
+count. With ignore patterns or selection expressions, syq waits until
+more than 2,560 named objects have entered the download plan.
 
-This choice requires a complete plan with no object over 14,600 bytes,
-room for at least 512 objects and requests at once, automatic request
-tuning, retries enabled and no bandwidth limit. An HTTP/1.1 service
-may still see extra connections. More reads in flight can increase
-peak memory.
+Syq keeps the first checks on ordinary connections until the request
+limit reaches the most checks it can run at once. This keeps the cost
+of trying a new protocol out of the first speed measurements. When syq
+adds a named object larger than 14,600 bytes to the download plan, it
+starts new checks over HTTP/1.1 so connections are ready for larger reads.
+Checks already scheduled and dry runs can keep sharing.
+
+If a connection offering HTTP/2 for those checks or the reads that
+follow fails to open, syq can use a spare stream or an ordinary HTTPS
+connection. It stops making new offers to that endpoint for the rest
+of the download. A silent endpoint can cost one connection timeout.
+
+Small reads can reuse those connections even if a filter leaves only
+a few files to download. When all the shared connections are busy,
+checks and short lists of small reads can use the HTTP/1.1 connections
+from earlier checks.
+
+On a distant service, if the checks left the protocol undecided,
+syq can also try HTTP/2 when it starts reading more than 2,560 small
+objects. It first reuses up to 64 connections from the checks. The number
+of simultaneous attempts grows with the work left, up to 64. This way of
+starting the reads requires a complete plan with no object over 14,600
+bytes, room for at least 512 objects and requests at once, automatic
+request tuning, retries enabled and no bandwidth limit.
+
+If the checks already negotiated HTTP/1.1, a long list of small reads
+can wait up to one round trip (at most one second) for a connection
+that syq has already started opening. This can save opening connections
+that would only become ready after the last few reads.
+
+On the same kind of distant download, even a few replacements can use
+free streams on existing shared connections. This applies to range
+requests starting at the first byte. If syq runs out of local ports,
+it can also use a stream that becomes free while the request waits for
+a port. An HTTP/1.1 service may still see extra connections. More reads
+in flight can increase peak memory.
 
 In a batch of [stream callbacks](stream-mappings.md), syq can also share
 connections for small buffered uploads and the first read of each object
@@ -158,9 +185,10 @@ Files under 1 MiB start with no more than that. Larger ones start with 32
 uploads, and go on with that many as soon as the first ones show that the path
 is fast, which takes more than 1 Gbit/s. This needs Linux.
 
-Uploads of files of up to 2 MiB on average go on with 256 or more at once as
-soon as the path proves much faster than that, from about 20 Gbit/s on. This
-needs Linux, too. Where it doesn't apply, the number grows step by step.
+Right beside the service, where a round trip takes 2 ms or less, such uploads of
+up to 2 MiB on average go on with at least 256 at once as soon as the path
+proves much faster than 10 Gbit/s, from about 20 Gbit/s on. This needs Linux,
+too. Otherwise, the number grows step by step from there.
 
 Downloads of files under 1 MiB on average start with at most 256 requests. With
 new files of 200 KiB or more on average, and a round trip of 8 ms or less, they
@@ -190,6 +218,13 @@ With two services, `--performance-tuning s3-requests=N` sets a count for
 each service. Use `--resource-limits s3-requests=N` for a single ceiling
 across both.
 
+If you fix `s3-requests` but not `s3-objects`, syq has as many objects in
+progress as these requests need, if each takes one. That can be up to 4,096, or
+fewer if the limit on open files is low. More at once take more memory: an
+upload keeps up to 256 MiB of its files there, and reads the others while it
+sends them, which can take about 2 MiB each. A download can need more space for
+unfinished files.
+
 Fixed counts can leave slots idle. Automatic counts can drop when memory
 or open files are scarce, when a service throttles requests (HTTP 429 or
 503), or when uploads [get stuck](object-storage.md#retries). On Linux,
@@ -210,10 +245,10 @@ all the larger files' extra bytes, even if they come together. If just
 one file needs a multipart upload, syq can count its full size against
 available memory separately, leaving that budget for the other files.
 
-When copying within one service, syq can also try more than 256 requests
-for small objects. Objects over 64 KiB can total up to 16 MiB if each
-takes a single copy request. If a later page exceeds either limit, syq
-goes back to 256. Copies from a mapping keep their usual limits.
+When copying within one service, syq by itself can also try more than 256
+requests for small objects. Objects over 64 KiB can total up to 16 MiB if each
+takes a single copy request. If a later page exceeds either limit, syq goes back
+to 256. Copies from a mapping keep their usual limits.
 
 In both cases, syq adds requests gradually and cuts back if they do
 little. For small uploads it can also use the time it took to open

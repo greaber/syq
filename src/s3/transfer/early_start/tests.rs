@@ -125,6 +125,31 @@ fn limits_follow_what_is_listed() {
     }
 }
 
+/// As many objects stay in progress as a fixed number of requests needs while pages arrive,
+/// until one shows an object that takes several.
+#[test]
+fn a_fixed_number_of_requests_stays_as_pages_arrive() {
+    crate::raise_nofile();
+    for (later, options) in [
+        (MIB, "s3-requests=900"),
+        (MIB, "s3-requests=20"),
+        (100 * MIB, "s3-requests=900"),
+        (MIB, "s3-requests=900,s3-objects=40"),
+    ] {
+        let options = ["--performance-tuning", options];
+        let sizes = [vec![MIB; 1000], vec![later; 1000]].concat();
+        let known = download(&options).object_workers(sizes.iter().copied());
+        let follows = download(&options);
+        let workers = follows.object_workers(sizes[..1000].iter().copied());
+        let (mut start, _arriving, _directory) = start(&follows);
+        for size in &sizes {
+            start.send(&follows, job(*size)).unwrap();
+        }
+        let case = format!("{later} {options:?}");
+        assert_eq!(workers.unwrap().limit(), known.unwrap().limit(), "{case}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn later_pages_give_a_download_room_to_grow_in_small_steps() {
     crate::raise_nofile();

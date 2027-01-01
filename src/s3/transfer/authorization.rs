@@ -212,10 +212,14 @@ impl Engine {
         ready: mpsc::Sender<Download>,
     ) -> Result<()> {
         type LookedUp = (Download, Result<()>);
-        let (fixed, ceiling) = self.request_limits();
-        let requests = Budget::new(fixed, ceiling).retries(self.options.retries);
+        // With a limit, even the last request of the listing counts. Only
+        // automatic lookups have their own budget beside the downloads.
+        let requests = if self.request_limits() != (None, None) {
+            self.source_requests().clone()
+        } else {
+            Arc::new(Budget::new(None, None).retries(self.options.retries))
+        };
         requests.configure_lookups(self.tuning.far());
-        let requests = Arc::new(requests);
         // Each step ends when the one after it has.
         let (known, mut to_look_up) = mpsc::unbounded_channel::<Download>();
         let (found, looked_up) = mpsc::unbounded_channel::<LookedUp>();

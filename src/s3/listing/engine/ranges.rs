@@ -1592,60 +1592,49 @@ pub(super) async fn enumerate(
         let keys = store.keys(prefix, token, after, most, begun).await?;
         check_keys(keys, prefix, token)
     };
-    let listed = async {
-        while !ranges.done() {
-            for request in ranges.requests() {
-                active.push(match &request.directory {
-                    Some(_) => Either::Left(async move {
-                        let directory = request.directory.as_deref().unwrap_or_default();
-                        let page = read(store, directory, true, request.token.as_deref()).await;
-                        Answer::Directories(request, page)
-                    }),
-                    None => {
-                        let (begun, told) = unbounded_channel();
-                        let (after, token) = (request.after.clone(), request.token.clone());
-                        let page = page(after, token, request.most, begun);
-                        let arriving = Arriving {
-                            request,
-                            told,
-                            page: Box::pin(page),
-                            done: None,
-                        };
-                        Either::Right(Box::new(arriving).next())
-                    }
-                });
-            }
-            let Some(answer) = active.next().await else {
-                break;
-            };
-            match answer {
-                Answer::Begun(begun, arriving) => {
-                    let turn = (arriving.request.id, arriving.request.turn);
-                    active.push(Either::Right(arriving.next()));
-                    ranges.begun(turn, begun, &mut found)?;
+    while !ranges.done() {
+        for request in ranges.requests() {
+            active.push(match &request.directory {
+                Some(_) => Either::Left(async move {
+                    let directory = request.directory.as_deref().unwrap_or_default();
+                    let page = read(store, directory, true, request.token.as_deref()).await;
+                    Answer::Directories(request, page)
+                }),
+                None => {
+                    let (begun, told) = unbounded_channel();
+                    let (after, token) = (request.after.clone(), request.token.clone());
+                    let page = page(after, token, request.most, begun);
+                    let arriving = Arriving {
+                        request,
+                        told,
+                        page: Box::pin(page),
+                        done: None,
+                    };
+                    Either::Right(Box::new(arriving).next())
                 }
-                // A policy can refuse these, and nothing depends on them.
-                Answer::Directories(request, page) => ranges.named(request.id, page.ok()),
-                Answer::Page(request, Ok(page)) => ranges.page(request.id, page, &mut found)?,
-                Answer::Page(request, Err(error)) => ranges.failed(request.id, error)?,
-            }
-            ranges.resume(&mut found)?;
-            for objects in found.drain(..) {
-                emit(objects)?;
-            }
+            });
         }
-        ensure!(ranges.done(), "S3 listing ended early");
-        Ok(())
-    };
-    let listed = listed.await;
-    while store.waits() {
-        match active.next().await {
-            Some(Answer::Begun(_, arriving)) => active.push(Either::Right(arriving.next())),
-            Some(_) => {}
-            None => break,
+        let Some(answer) = active.next().await else {
+            break;
+        };
+        match answer {
+            Answer::Begun(begun, arriving) => {
+                let turn = (arriving.request.id, arriving.request.turn);
+                active.push(Either::Right(arriving.next()));
+                ranges.begun(turn, begun, &mut found)?;
+            }
+            // A policy can refuse these, and nothing depends on them.
+            Answer::Directories(request, page) => ranges.named(request.id, page.ok()),
+            Answer::Page(request, Ok(page)) => ranges.page(request.id, page, &mut found)?,
+            Answer::Page(request, Err(error)) => ranges.failed(request.id, error)?,
+        }
+        ranges.resume(&mut found)?;
+        for objects in found.drain(..) {
+            emit(objects)?;
         }
     }
-    listed
+    ensure!(ranges.done(), "S3 listing ended early");
+    Ok(())
 }
 
 #[cfg(test)]

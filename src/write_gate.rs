@@ -554,7 +554,7 @@ impl CachedFile {
         _inplace: bool,
         whole_units: bool,
     ) -> io::Result<u64> {
-        debug_assert!(!(sparse && whole_units));
+        assert!(!(sparse && whole_units));
         offset
             .checked_add(len)
             .filter(|end| *end <= i64::MAX as u64)

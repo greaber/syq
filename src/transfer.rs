@@ -3286,7 +3286,7 @@ fn run_transfer(
         // Delegated operands are base64 in the remote argv, so every
         // non-relay remote-to-remote copy took the direct return above; the
         // only way here is the operator's explicit --coordinate-at local.
-        debug_assert!(args.route.relay);
+        assert!(args.route.relay, "nobody asked for this route");
         if !args.quiet {
             crate::output::diagnostic!(
                 "syq: remote-to-remote transfer: relaying data through this machine"
@@ -4030,8 +4030,9 @@ fn run_transfer(
                         "first worker connection",
                     )?;
                 }
-                // Planner wait is not connection setup. Start once here so
-                // subsequent connection attempts still include retry backoff.
+                sched.wait_for_publications();
+                // Planner wait is not connection setup, nor is this. Start once here
+                // so subsequent connection attempts still include retry backoff.
                 let mut setup = Some(progress.clock.setup.begin());
                 gate.mark_warming(id);
                 let mut failures = 0u32;
@@ -4040,6 +4041,7 @@ fn run_transfer(
                 let mut next = NextConnections::default();
                 let mut allow_planned_sharing = true;
                 loop {
+                    sched.wait_for_publications();
                     // Once every file is finished or the copy has failed, a
                     // connection, or a retry, would have nothing to do.
                     if !gate.connection_needed(id) || sched.finished() || sched.is_aborted() {
@@ -4124,10 +4126,13 @@ fn run_transfer(
                         // The copy no longer needs this connection, so its
                         // failure cannot fail the copy, and a retry would
                         // only delay its end. A failed copy has reported
-                        // its own error.
-                        Err(_) if sched.finished() || sched.is_aborted() => {
-                            gate.mark_absent(id);
-                            return Ok(());
+                        // its own error. The loop returns, unless a file has
+                        // to be copied again.
+                        Err(error)
+                            if error.is::<crate::conn::SetupCancelled>()
+                                || sched.needs_no_connection() =>
+                        {
+                            continue;
                         }
                         Err(error)
                             if crate::conn::is_tcp_congestion_error(&error)
@@ -7753,6 +7758,15 @@ fn run_transfer(
         );
     }
 
+    if let Some(left) = sched.left_over() {
+        report_left_over(left);
+        progress.error(&format!(
+            "syq: the copy is incomplete, since some files were never finished. {}",
+            rerun_advice(&args)
+        ));
+        sched.abort();
+    }
+
     st.recover_control(&mut src_ctl);
     progress.finish_transfer();
     let finalization = progress.clock.finalization.begin();
@@ -8207,6 +8221,25 @@ fn stopped_copy_footer(errors: u64) -> &'static str {
         1 => "syq: copy failed; see the error above",
         _ => "syq: copy failed; see the errors above",
     }
+}
+
+/// Ask for a report of a copy whose workers have left something unfinished.
+fn report_left_over(left: crate::sched::LeftOver) {
+    use crate::unexpected::Detail::Number;
+    let number = |n: usize| Number(n as u64);
+    crate::unexpected::surprise(
+        "copy-stuck",
+        &[
+            ("queued", number(left.queued)),
+            ("files", number(left.files)),
+            ("ranges", number(left.ranges)),
+            ("publications", number(left.publications)),
+            ("patches", number(left.patches)),
+            ("workers", number(left.workers)),
+        ],
+        format_args!("syq lost track of some files, and nothing works on them any more."),
+        None,
+    );
 }
 
 /// The message a panic was raised with, when it has one.

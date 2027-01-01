@@ -1280,6 +1280,275 @@ async fn reversed_replies(method: Method) {
 }
 
 #[tokio::test]
+async fn only_many_source_heads_can_offer_http2_without_a_listing() {
+    let pools = Arc::new(Pools::new(Connect::new(Arc::default(), None, false)));
+    let url = "https://example.test/a";
+    let head = Request::head(url).body(SdkBody::empty()).unwrap();
+    for names in [0, 1, 2560] {
+        source_metadata(names, async {
+            assert!(pools.choose(&head).is_none());
+        })
+        .await;
+    }
+    source_metadata(2561, async {
+        let turns = (0..256)
+            .map(|_| pools.choose(&head).unwrap())
+            .collect::<Vec<_>>();
+        assert!(turns[INDEPENDENT].opening.is_some());
+        assert_eq!(
+            turns.iter().filter(|turn| turn.opening.is_some()).count(),
+            1
+        );
+        for request in [
+            Request::get(url),
+            Request::put(url).header("content-length", "4"),
+            Request::head("http://example.test/a"),
+            Request::head(url).header("range", "bytes=0-9"),
+            Request::head(url).header("connection", "keep-alive"),
+        ] {
+            assert!(pools
+                .choose(&request.body(SdkBody::empty()).unwrap())
+                .is_none());
+        }
+    })
+    .await;
+    assert!(pools.choose(&head).is_none());
+}
+
+async fn negotiate_on_source_check(connector: &SharedHttpConnector, url: &str) -> HttpResponse {
+    let check = || {
+        let request = Request::head(url).body(SdkBody::empty()).unwrap();
+        connector.call(HttpRequest::try_from(request).unwrap())
+    };
+    source_metadata(8192, async {
+        // As in start_sharing, hold the initial requests without polling
+        // them so that the next one is the first TLS handshake.
+        let pending: Vec<_> = (0..INDEPENDENT).map(|_| check()).collect();
+        let response = check().await.unwrap();
+        drop(pending);
+        response
+    })
+    .await
+}
+
+#[tokio::test]
+async fn source_heads_can_negotiate_a_connection_for_the_files_to_follow() {
+    let peer = Peer::start(8).await;
+    peer.bodies.add_permits(3);
+    let head = negotiate_on_source_check(&peer.connector(), &peer.url).await;
+    assert_eq!(head.headers().get("socket"), Some("0"));
+    let body = ByteStream::new(head.into_body()).collect().await.unwrap();
+    assert!(body.into_bytes().is_empty());
+    // At most eight streams here. Even another whole connection
+    // couldn't serve more checks than the ordinary ones we started with.
+    source_metadata(8192, async {
+        let next = Request::head(&peer.url).body(SdkBody::empty()).unwrap();
+        let first = peer.pools.choose(&next).unwrap();
+        let second = peer.pools.choose(&next).unwrap();
+        let socket = first.socket.as_ref().unwrap();
+        assert!(Arc::ptr_eq(socket, second.socket.as_ref().unwrap()));
+    })
+    .await;
+    // A filter can leave fewer reads than would justify probing for HTTP/2.
+    // The checks have already negotiated it.
+    peer.ahead.named_downloads(640);
+    // A second read still fits. Growing the pool for it would add two
+    // round trips to the last few reads of a filtered copy.
+    whole_object(4096, async {
+        let get = Request::get(&peer.url).body(SdkBody::empty()).unwrap();
+        let first = peer.pools.choose(&get).unwrap();
+        let second = peer.pools.choose(&get).unwrap();
+        let socket = first.socket.as_ref().expect("reuse the lookup connection");
+        let next = second.socket.as_ref().expect("reuse its spare stream");
+        assert!(Arc::ptr_eq(socket, next));
+    })
+    .await;
+    let read = peer.get().await;
+    assert_eq!(read.headers().get("socket"), Some("0"));
+    ByteStream::new(read.into_body()).collect().await.unwrap();
+
+    // A replacement in the same plan may ask for the first range
+    // without the whole_object scope around an ordinary small read.
+    let range = Request::get(&peer.url)
+        .header("range", "bytes=0-16383")
+        .body(SdkBody::empty())
+        .unwrap();
+    let read = peer
+        .connector()
+        .call(HttpRequest::try_from(range).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(read.headers().get("socket"), Some("0"));
+    assert_eq!(read.status().as_u16(), 206);
+    let body = ByteStream::new(read.into_body()).collect().await.unwrap();
+    assert_eq!(body.into_bytes().as_ref(), b"read");
+}
+
+#[tokio::test]
+async fn many_named_reads_can_wait_for_spare_connections_after_choosing_http1() {
+    let uri = "https://objects.example/bucket/name".parse().unwrap();
+    for (http1, files, wait) in [
+        (false, KEEP_LOOKUP_CONNECTIONS + 1, false),
+        (true, KEEP_LOOKUP_CONNECTIONS, false),
+        (true, KEEP_LOOKUP_CONNECTIONS + 1, true),
+    ] {
+        let ahead = Arc::new(Ahead::default());
+        assert!(ahead.asked(&uri).is_none());
+        ahead.connected(&uri, Duration::from_millis(150));
+        if http1 {
+            ahead.http1(&uri);
+        }
+        assert!(ahead.asked(&uri).is_none());
+        ahead.named_downloads(files);
+        assert_eq!(ahead.asked(&uri).is_some(), wait);
+    }
+}
+
+#[tokio::test]
+async fn a_full_lookup_connection_leaves_checks_and_a_short_read_plan_to_the_usual_pool() {
+    let peer = Peer::start(1).await;
+    peer.bodies.add_permits(1);
+    let response = negotiate_on_source_check(&peer.connector(), &peer.url).await;
+    ByteStream::new(response.into_body())
+        .collect()
+        .await
+        .unwrap();
+
+    // Hold the only stream. A new handshake for the next check or one
+    // of the few remaining reads would leave lookup connections idle.
+    let check = Request::head(&peer.url).body(SdkBody::empty()).unwrap();
+    let busy = source_metadata(8192, async { peer.pools.choose(&check) })
+        .await
+        .unwrap();
+    assert!(busy.socket.is_some());
+    let next = source_metadata(8192, async { peer.pools.choose(&check) }).await;
+    peer.ahead.named_downloads(640);
+    let get = Request::get(&peer.url).body(SdkBody::empty()).unwrap();
+    let read = whole_object(4096, async { peer.pools.choose(&get) }).await;
+    for turn in [next.unwrap(), read.unwrap()] {
+        assert!(turn.socket.is_none());
+        assert!(turn.opening.is_none());
+        assert!(turn.wait.is_none());
+    }
+
+    drop(busy);
+    let read = whole_object(4096, async { peer.pools.choose(&get) }).await;
+    assert!(read.unwrap().socket.is_some());
+}
+
+#[tokio::test]
+async fn a_source_check_can_use_an_open_stream_if_another_connection_fails() {
+    let mut peer = Peer::start(100).await;
+    peer.bodies.add_permits(2);
+    let connector = peer.connector();
+    let first = negotiate_on_source_check(&connector, &peer.url).await;
+    assert_eq!(first.headers().get("socket"), Some("0"));
+    ByteStream::new(first.into_body()).collect().await.unwrap();
+    // Keep serving the established connection but refuse new ones.
+    peer.listener.abort();
+    assert!((&mut peer.listener).await.unwrap_err().is_cancelled());
+    source_metadata(8192, async {
+        let head = Request::head(&peer.url).body(SdkBody::empty()).unwrap();
+        let _busy = peer.pools.choose(&head).unwrap();
+        // Two checks at once would normally grow the pool.
+        assert!(peer.pools.choose(&head).unwrap().opening.is_some());
+        let response = connector
+            .call(HttpRequest::try_from(head).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.headers().get("socket"), Some("0"));
+        ByteStream::new(response.into_body())
+            .collect()
+            .await
+            .unwrap();
+        // The rejected connection was optional. Keep the spare streams
+        // without trying a new handshake on every subsequent check.
+        let next = Request::head(&peer.url).body(SdkBody::empty()).unwrap();
+        let turn = peer.pools.choose(&next).unwrap();
+        assert!(turn.opening.is_none());
+        assert!(turn.socket.is_some());
+    })
+    .await;
+    // The read plan need not have qualified for a wider probe. Even
+    // two reads together must remember that the extra handshake failed.
+    read_twice_on_the_existing_connection(&peer).await;
+}
+
+#[tokio::test]
+async fn two_filtered_reads_need_no_more_connections_after_checks() {
+    let mut peer = Peer::start(8).await;
+    peer.bodies.add_permits(1);
+    let first = negotiate_on_source_check(&peer.connector(), &peer.url).await;
+    ByteStream::new(first.into_body()).collect().await.unwrap();
+    peer.listener.abort();
+    assert!((&mut peer.listener).await.unwrap_err().is_cancelled());
+    read_twice_on_the_existing_connection(&peer).await;
+}
+
+#[tokio::test]
+async fn the_first_failed_offer_can_come_after_all_the_checks() {
+    let mut peer = Peer::start(100).await;
+    peer.bodies.add_permits(1);
+    let first = negotiate_on_source_check(&peer.connector(), &peer.url).await;
+    ByteStream::new(first.into_body()).collect().await.unwrap();
+    peer.listener.abort();
+    assert!((&mut peer.listener).await.unwrap_err().is_cancelled());
+    // Let enough reads overlap that another connection would help.
+    let mut reads = Vec::new();
+    for _ in 0..INDEPENDENT + 2 {
+        reads.push(peer.get().await);
+    }
+    peer.bodies.add_permits(reads.len());
+    for read in reads {
+        assert_eq!(read.headers().get("socket"), Some("0"));
+        let body = ByteStream::new(read.into_body()).collect().await.unwrap();
+        assert!(body.into_bytes().is_empty());
+    }
+}
+
+async fn read_twice_on_the_existing_connection(peer: &Peer) {
+    let first = peer.get().await;
+    let next = Request::get(&peer.url).body(SdkBody::empty()).unwrap();
+    let turn = OBJECT_SIZE.sync_scope(4096, || peer.pools.choose(&next).unwrap());
+    assert!(turn.opening.is_none());
+    drop(turn);
+    let second = peer.get().await;
+    peer.bodies.add_permits(2);
+    for read in [first, second] {
+        assert_eq!(read.headers().get("socket"), Some("0"));
+        let body = ByteStream::new(read.into_body()).collect().await.unwrap();
+        assert!(body.into_bytes().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn shared_source_checks_do_not_count_as_shared_reads() {
+    let budget = Arc::new(crate::s3::tuning::Budget::new(None, None));
+    let peer = Peer::start(8).await;
+    let first = peer.start_sharing().await;
+    let second = peer.get().await;
+    let connector = peer.connector();
+    let request = Request::head(&peer.url).body(SdkBody::empty()).unwrap();
+    let permit = budget.acquire().await;
+    let check = permit
+        .run(source_metadata(8192, async {
+            connector
+                .call(HttpRequest::try_from(request).unwrap())
+                .await
+                .unwrap()
+        }))
+        .await;
+    assert!(!permit.shared_read());
+    peer.bodies.add_permits(3);
+    for response in [first, second, check] {
+        ByteStream::new(response.into_body())
+            .collect()
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn comparison_heads_reuse_the_listing_connection_without_reading_object_bytes() {
     let (config, trust) = certified();
     let client = for_copy(trust);
@@ -1370,35 +1639,154 @@ async fn the_first_listing_tells_whether_uploads_can_share_connections() {
     }
 }
 
+async fn accept_offer(
+    listener: &TcpListener,
+    http2: bool,
+) -> tokio_rustls::StartHandshake<tokio::net::TcpStream> {
+    let (socket, _) = listener.accept().await.unwrap();
+    let offered =
+        tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), socket)
+            .await
+            .unwrap();
+    let hello = offered.client_hello();
+    assert!(hello.alpn().unwrap().any(|p| p == b"http/1.1"));
+    assert_eq!(hello.alpn().unwrap().any(|p| p == b"h2"), http2);
+    offered
+}
+
+async fn answer_on_one_connection(
+    listener: TcpListener,
+    config: rustls::ServerConfig,
+    http2: bool,
+    lines: &[&str],
+) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let offered = accept_offer(&listener, http2).await;
+    let mut socket = BufReader::new(offered.into_stream(Arc::new(config)).await.unwrap());
+    for expected in lines {
+        let mut line = String::new();
+        socket.read_line(&mut line).await.unwrap();
+        assert_eq!(line, format!("{expected} HTTP/1.1\r\n"));
+        while line != "\r\n" {
+            line.clear();
+            assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+        }
+        socket
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        socket.get_mut().flush().await.unwrap();
+    }
+}
+
+enum Offer {
+    SelectHttp1,
+    Reject,
+    Ignore,
+}
+
+#[tokio::test]
+async fn source_checks_hand_an_http1_connection_back_for_the_reads() {
+    check_then_read_http1(Offer::SelectHttp1).await;
+}
+
+#[tokio::test]
+async fn a_refused_offer_on_a_source_check_leaves_the_http1_pool_usable() {
+    check_then_read_http1(Offer::Reject).await;
+}
+
+#[tokio::test]
+async fn a_source_check_can_use_http1_when_the_offer_times_out() {
+    check_then_read_http1(Offer::Ignore).await;
+}
+
+async fn check_then_read_http1(offer: Offer) {
+    let (mut config, trust) = certified();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let ahead = Arc::<Ahead>::default();
+    ahead.copying();
+    let transport = super::super::transport(ahead.clone(), Some(trust), false);
+    let pools = transport.small.clone();
+    let client = SharedHttpClient::new(transport);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}/file", listener.local_addr().unwrap());
+    let server = async {
+        let mut stalled = Vec::new();
+        let http2 = matches!(offer, Offer::SelectHttp1);
+        if !http2 {
+            let first = accept_offer(&listener, true).await;
+            if matches!(offer, Offer::Ignore) {
+                // The connector tries a second socket beside a late
+                // handshake. Neither answers the HTTP/2 offer.
+                stalled.push(first);
+                tokio::time::pause();
+                tokio::time::advance(super::super::LATE + Duration::from_millis(1)).await;
+                tokio::time::resume();
+                stalled.push(accept_offer(&listener, true).await);
+                tokio::time::pause();
+                tokio::time::advance(CONNECT_TIMEOUT).await;
+                tokio::time::resume();
+            }
+        }
+        answer_on_one_connection(listener, config, http2, &["HEAD /file", "GET /file"]).await;
+        drop(stalled);
+    };
+    let requests = async {
+        let connector = client.http_connector(
+            &HttpConnectorSettings::builder().build(),
+            &RuntimeComponentsBuilder::for_tests().build().unwrap(),
+        );
+        // A request waiting for a shared stream must learn that the
+        // last opening didn't produce one, even on a failed offer.
+        let uri: http::Uri = url.parse().unwrap();
+        let origin = pools
+            .origins
+            .lock()
+            .unwrap()
+            .entry(uri.authority().unwrap().clone())
+            .or_default()
+            .clone();
+        let available = origin.lock().unwrap().available.clone();
+        let waiting = available.reads.notified();
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        negotiate_on_source_check(&connector, &url).await;
+        assert!(futures_util::poll!(&mut waiting).is_ready());
+        ahead.named_downloads(8192);
+        assert!(ahead.asked(&uri).is_some());
+        let read = Request::get(&url).body(SdkBody::empty()).unwrap();
+        whole_object(4096, async {
+            assert!(pools.choose(&read).is_none());
+            get(&client, &url).await.unwrap();
+        })
+        .await;
+    };
+    tokio::time::timeout(CONNECT_TIMEOUT + Duration::from_secs(5), async {
+        tokio::join!(server, requests);
+    })
+    .await
+    .expect("the read must reuse the connection from the source check");
+}
+
 #[tokio::test]
 async fn first_listing_hands_an_http1_connection_back_for_reuse() {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     for alpn in [vec![b"http/1.1".to_vec()], vec![]] {
         let (mut config, trust) = certified();
         config.alpn_protocols = alpn;
         let client = for_copy(trust);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("https://{}/bucket", listener.local_addr().unwrap());
-        let server = async {
-            let (socket, _) = listener.accept().await.unwrap();
-            let tls = TlsAcceptor::from(Arc::new(config));
-            let mut socket = BufReader::new(tls.accept(socket).await.unwrap());
-            for path in ["?list-type=2", "/file", "?list-type=2"] {
-                let mut line = String::new();
-                socket.read_line(&mut line).await.unwrap();
-                assert_eq!(line, format!("GET /bucket{path} HTTP/1.1\r\n"));
-                while line != "\r\n" {
-                    line.clear();
-                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
-                }
-                socket
-                    .get_mut()
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-                    .await
-                    .unwrap();
-                socket.get_mut().flush().await.unwrap();
-            }
-        };
+        let server = answer_on_one_connection(
+            listener,
+            config,
+            true,
+            &[
+                "GET /bucket?list-type=2",
+                "GET /bucket/file",
+                "GET /bucket?list-type=2",
+            ],
+        );
         let requests = async {
             let list = format!("{base}?list-type=2");
             get(&client, &list).await.unwrap();

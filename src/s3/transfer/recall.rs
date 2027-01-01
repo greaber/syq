@@ -684,10 +684,13 @@ impl Engine {
             self.listing.notified().await;
             // A few keys show whether there is anything.
             let store = self.destination_pages(discovery::SAMPLE);
-            let slot = self.tuning.requests.acquire().await;
             let page = listing::engine::read(&store, &prefix, false, None);
-            let page = slot.run(page).await?;
-            drop(slot);
+            // This sample runs alongside source requests even in automatic
+            // mode. With an explicit limit Pages already takes a slot.
+            let page = match store.limit {
+                Some(_) => page.await?,
+                None => self.tuning.requests.acquire().await.run(page).await?,
+            };
             if page.complete && page.entries.len() <= discovery::SAMPLE {
                 page.entries.iter().for_each(|entry| {
                     seen.listed(entry);
@@ -726,6 +729,7 @@ impl Engine {
             .max(1);
         let options = client::ListOptions {
             requests: Some(&self.tuning.requests),
+            pending: (self.request_limits() != (None, None)).then_some(&self.pending_listings),
             seen: Some(seen),
             again: !seen.knows_places(),
             beside: true,
@@ -905,13 +909,14 @@ impl Engine {
     pub(super) fn keeps_directory(&self, job: &Download) -> bool {
         self.remembers() && job.mapping.is_none() && !self.matches_metadata(None)
     }
-    fn destination_pages(&self, most: usize) -> Pages {
+    fn destination_pages(&self, most: usize) -> Pages<'_> {
         let store = listing::S3 {
             client: self.client.clone(),
             bucket: self.options.bucket.as_str().into(),
             divides: false,
         };
-        Pages { store, most }
+        let limit = (self.request_limits() != (None, None)).then_some(self);
+        Pages { store, most, limit }
     }
     pub(super) async fn settle_unchanged(self: &Arc<Self>, sources: Vec<Source>) -> Result<()> {
         let objects = self.object_limit().map_or(CHECKS, |most| most.min(CHECKS));
@@ -1131,11 +1136,14 @@ pub(super) fn holds_files(destination: Option<&Arc<super::Destination>>, path: &
 }
 
 /// Pages of at most so many keys.
-struct Pages {
+struct Pages<'a> {
     store: listing::S3,
     most: usize,
+    // A discarded source or destination listing can still have a request
+    // in flight when the next pages are read.
+    limit: Option<&'a Engine>,
 }
-impl Store for Pages {
+impl Store for Pages<'_> {
     fn slash_only(&self) -> bool {
         self.store.slash_only()
     }
@@ -1146,9 +1154,14 @@ impl Store for Pages {
         token: Option<&str>,
         start_after: Option<&str>,
     ) -> Result<Page> {
-        self.store
-            .request(prefix, delimiter, token, start_after, self.most as i32)
-            .await
+        let page = self
+            .store
+            .request(prefix, delimiter, token, start_after, self.most as i32);
+        let Some(engine) = self.limit else {
+            return page.await;
+        };
+        let slot = engine.tuning.requests.acquire().await;
+        engine.pending_listings.run(slot, Box::pin(page)).await
     }
 }
 

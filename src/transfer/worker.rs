@@ -362,18 +362,20 @@ impl Worker {
             }
             Ok(())
         })();
-        if r.as_ref()
-            .is_err_and(|error| error.is::<RangeReplyMismatch>() || !self.transport_dead())
-        {
+        if let Err(error) = &r {
+            self.leave_after(error);
+        }
+        self.job_access = None;
+        r
+    }
+
+    fn leave_after(&mut self, error: &anyhow::Error) {
+        if error.is::<RangeReplyMismatch>() || !self.transport_dead() {
             // Fatal local/protocol failures cannot be healed by reopening a
             // transport. Wake peers so the whole transfer unwinds.
             self.sched.abort();
         }
-        if let Err(error) = &r {
-            self.abandon_publications(error);
-        }
-        self.job_access = None;
-        r
+        self.abandon_publications(error);
     }
 
     /// Take the first latency allowance from the hashing configuration's
@@ -501,6 +503,16 @@ impl Worker {
     }
 
     pub(super) fn run_inner(&mut self) -> Result<()> {
+        let mut works = self.sched.works();
+        let result = self.work(&mut works);
+        if let Err(error) = &result {
+            // Before others could find what it has left.
+            self.leave_after(error);
+        }
+        result
+    }
+
+    fn work(&mut self, works: &mut crate::sched::Works) -> Result<()> {
         let mut first_item = true;
         let upload_only = self.lent.and_then(|_| self.sched.upload_with_companions());
         loop {
@@ -520,12 +532,14 @@ impl Worker {
                     .map(|a| a.span(crate::transfer_observations::Stage::Parked));
                 // Parked by the tuner: keep the connections, take no work.
                 let sched = self.sched.clone();
+                works.park();
                 if !self
                     .gate
                     .park(self.id, || sched.is_aborted() || sched.finished())
                 {
                     return Ok(());
                 }
+                works.unpark();
             }
             if !self.publications.is_empty() {
                 // Take further work while publications are in flight, but
@@ -849,7 +863,14 @@ impl Worker {
                 return Ok(());
             }
             Item::File(idx) => {
-                // Tests make a worker fail unexpectedly while it holds a file.
+                // Tests make a worker forget that it has taken a file.
+                #[cfg(debug_assertions)]
+                if std::env::var_os("SYQ_TEST_WORKER_FORGETS")
+                    .is_some_and(|name| name.as_encoded_bytes() == self.job(idx).dst().as_slice())
+                {
+                    return Ok(());
+                }
+                // And fail unexpectedly while it holds one.
                 #[cfg(debug_assertions)]
                 if std::env::var_os("SYQ_TEST_WORKER_PANIC")
                     .is_some_and(|name| name.as_encoded_bytes() == self.job(idx).dst().as_slice())
@@ -4310,7 +4331,7 @@ impl Worker {
             // The primary share remains owned by our caller until the whole
             // pipeline drains. Acknowledged extras can retire immediately.
             let done = sched.range_done(&flight.handle);
-            debug_assert!(!done);
+            assert!(!done, "nobody would put the file in place");
             flights[slot] = None;
         }
     }
@@ -4647,7 +4668,7 @@ impl Worker {
                 self.sched.retry_range(&flight.handle, written);
             } else {
                 let done = self.sched.range_done(&flight.handle);
-                debug_assert!(!done);
+                assert!(!done, "nobody would put the file in place");
             }
         }
         result
