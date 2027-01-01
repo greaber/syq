@@ -169,7 +169,7 @@ impl Request {
         }
         for (name, value) in &self.acl {
             anyhow::ensure!(
-                (name == "x-amz-acl" || name.starts_with("x-amz-grant-"))
+                is_acl(name)
                     && http::HeaderName::from_bytes(name.as_bytes()).is_ok()
                     && http::HeaderValue::from_str(value).is_ok(),
                 "invalid approved storage ACL header"
@@ -384,8 +384,7 @@ impl Request {
             !request
                 .headers
                 .keys()
-                .any(|h| (h.starts_with("x-amz-grant-") || h == "x-amz-acl")
-                    && self.acl.get(h) != request.headers.get(h)),
+                .any(|h| is_acl(h) && self.acl.get(h) != request.headers.get(h)),
             "storage ACL or copy headers are outside the approved permissions"
         );
         if let Some(encoded) = request.headers.get("x-amz-copy-source") {
@@ -743,7 +742,7 @@ impl Signer {
             .filter(|s| *s > 0)
             .context("storage authorization expired; rerun the copy for fresh approval")?;
         let url = request_url(&self.configuration.endpoint, &self.request.bucket, request)?;
-        if self.request.is_google() && super::google::has_condition(request) {
+        if self.request.is_google() && super::google::needs_own_form(request) {
             let region = &self.configuration.region;
             let lasts = (now, remaining);
             return super::google::link(&url, request, lasts, region, &self.credentials);
@@ -1451,12 +1450,17 @@ pub(crate) fn upload_roots(
     Ok(roots.into_iter().collect())
 }
 
+/// Whether a header says who may read an object.
+fn is_acl(name: &str) -> bool {
+    matches!(name, "x-amz-acl" | "x-goog-acl") || name.starts_with("x-amz-grant-")
+}
+
 pub(super) fn acl_headers(options: &super::Options) -> BTreeMap<String, String> {
     options
         .headers
         .iter()
         .chain(&options.write_headers)
-        .filter(|super::Header(name, _)| name == "x-amz-acl" || name.starts_with("x-amz-grant-"))
+        .filter(|super::Header(name, _)| is_acl(name))
         .map(|super::Header(name, value)| (name.clone(), value.clone()))
         .collect()
 }

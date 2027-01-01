@@ -31,13 +31,14 @@ pub(super) fn listings_fit(sources: &[Location]) -> bool {
 }
 
 /// What to ask for along with the listing of `sources`, if anything. `bytes` is
-/// the most that one worker would receive over the same connection anyway.
+/// the most that one worker would receive over the same connection anyway, and
+/// `after_pause` if its TCP begins anew after one (`ContentsAhead`).
 pub(super) fn wanted(
     args: &Args,
     opts: &Opts,
     (sources, dst): (&[Location], &Location),
     last: Option<&last_listing::LastListing>,
-    bytes: u64,
+    (bytes, after_pause): (u64, u64),
 ) -> Option<ContentsAhead> {
     let mut nothing = true;
     for source in sources {
@@ -61,6 +62,7 @@ pub(super) fn wanted(
             // It may be needless.
             false => bytes.min(FIRST_FLIGHT as u64),
         } as u32,
+        after_pause: after_pause as u32,
         since,
         // The blocks of a larger file are compared.
         largest: match !nothing && opts.reuses_blocks() {

@@ -2344,3 +2344,27 @@ mod signed {
         assert_eq!(engine.upload_keys.get().unwrap().keys.len(), 10_060);
     }
 }
+
+/// The first few objects of a destination show whether it has other files than the plan's.
+#[test]
+fn files_beside_others_are_probably_new() {
+    for (shown, planned, others) in [
+        (40, 0, true),
+        (40, 19, true),
+        (40, 20, false),
+        (2, 1, false),
+        (2, 0, true),
+        (0, 0, false),
+    ] {
+        let discovery = Discovery {
+            listed: Vec::new(),
+            decisions: Arc::new(Decisions::new(planned)),
+            reach: Vec::new(),
+            waits: false,
+            tasks: Mutex::default(),
+            later: Mutex::default(),
+            sample: (shown, (0..planned).collect()),
+        };
+        assert_eq!(discovery.shows_others(), others, "{planned} of {shown}");
+    }
+}

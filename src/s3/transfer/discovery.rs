@@ -910,6 +910,12 @@ impl Discovery {
         let waits = self.later.lock().unwrap().is_some();
         waits.then_some((self.sample.0, &self.sample.1))
     }
+    /// Whether the first few objects of the destination are mostly others than the plan's.
+    /// Then its files are probably new.
+    pub(super) fn shows_others(&self) -> bool {
+        let (shown, planned) = &self.sample;
+        2 * planned.len() < *shown
+    }
     /// End the wait of a listing, if there is one: it goes on if that takes
     /// `more` keys than their requests would.
     pub(super) fn follow(&self, more: bool) {

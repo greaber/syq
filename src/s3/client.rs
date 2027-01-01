@@ -986,7 +986,17 @@ async fn connect_with(
         .interceptor(Headers {
             every: options.headers.clone(),
             write: options.write_headers.clone(),
-        })
+        });
+    if options.is_google() {
+        let method = match options.route {
+            super::Route::Download => "GET",
+            _ => "PUT",
+        };
+        super::google::check_headers(options.headers_for(method, []))?;
+        // Before the next one, which looks at what this has renamed.
+        config = config.interceptor(super::google::Answers);
+    }
+    config = config
         .interceptor(ChecksumsOfRanges)
         .interceptor(ControlLatency::new(control));
     if let Some(outage) = outage {

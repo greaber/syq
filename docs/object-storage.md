@@ -48,9 +48,11 @@ applies to that prefix's buckets only, and has a matching `SYQ_S3_*`
 variable; see [Other storage services](#other-storage-services).
 
 Pass customer-provided encryption key headers
-(`x-amz-server-side-encryption-customer-*`) with `--s3-header`, since reads
-need them too. See [S3 copies](tuning.md#s3-copies) for concurrency and part
-sizes.
+(`x-amz-server-side-encryption-customer-*`, or `x-goog-encryption-*` for Google
+Cloud Storage) with `--s3-header`, since reads need them too. Google also takes
+other headers of its own, such as `--s3-header 'x-goog-user-project: PROJECT'`
+for a bucket whose readers pay. See [S3 copies](tuning.md#s3-copies) for
+concurrency and part sizes.
 
 Syq needs a service that accepts HTTP/1.1. Over HTTPS it can also
 [share HTTP/2 connections](tuning.md#s3-copies) for small objects.
@@ -698,7 +700,9 @@ lifecycle rule.
 The destination keeps the source's user metadata and content headers; tags
 and storage class are copied only when selected with `--copy-metadata`.
 Backblaze B2 doesn't store tags, so with `tags` selected, copying an object
-that has tags to B2 fails. Syq also stores its own metadata with each object:
+that has tags to B2 fails. Google Cloud Storage stores neither tags nor website
+redirects, so syq refuses to copy there with `tags` or `website-redirect`
+selected. Syq also stores its own metadata with each object:
 the source's, or for an object without it, the source's Last-Modified time as
 its modification time. It checks the data against a hash the source stores,
 and with `--integrity-checking transfer=ALGORITHM` each request also sends a

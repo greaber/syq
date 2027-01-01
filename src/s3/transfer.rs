@@ -742,6 +742,7 @@ impl Engine {
         .await?;
         options
             .ensure_replaces_nothing(args.copy_policy.if_exists, args.native.target_existence)?;
+        options.ensure_stores(&args.storage.metadata)?;
         anyhow::ensure!(
             authorization.is_none()
                 || args.storage.signing.is_some()
@@ -1034,9 +1035,7 @@ impl Engine {
             let workers = if plan.is_empty() {
                 self.batch_workers(unchanged.iter().map(|s| s.meta.len), |_| None)?
             } else {
-                self.batch_workers(plan.iter().map(|s| s.meta.len), |i| {
-                    self.known(i, &plan[i].key)
-                })?
+                self.batch_workers(plan.iter().map(|s| s.meta.len), self.probably(&plan))?
             };
             self.progress
                 .files_total
@@ -1127,7 +1126,8 @@ impl Engine {
                 }
                 let workers = match early {
                     Some(workers) => workers,
-                    None => self.object_workers(sizes())?,
+                    // The questions have been asked. What is left is sent.
+                    None => self.batch_workers(sizes(), |_| Some(Listed::Absent))?,
                 };
                 parallel(prepared, workers, |(key, label, kind, expected, work)| {
                     let engine = self.clone();
@@ -2123,6 +2123,23 @@ impl Engine {
             position,
             key,
         )
+    }
+    /// What is `known` of each file of `plan`, or else what is likely: that it is sent, as if
+    /// nothing were there. That says how many to begin with, and not what becomes of it. Short
+    /// of memory, only what is known counts, as buffers are set aside for what is sent.
+    fn probably<'a>(&'a self, plan: &'a [Source]) -> impl Fn(usize) -> Option<Listed> + 'a {
+        let others = self.discovery.get().is_some_and(Discovery::shows_others);
+        let guesses = !self.short_of_memory();
+        move |i| {
+            let source = &plan[i];
+            match self.known(i, &source.key) {
+                known if !guesses => known,
+                None if others => Some(Listed::Absent),
+                // What is remembered of the object shows whether to replace it, without asking.
+                _ if self.remembered_upload(source).is_some() => Some(Listed::Absent),
+                known => known,
+            }
+        }
     }
     async fn check_upload_placement(&self, single_object: Option<bool>) -> Result<()> {
         if self.args.native.target_existence == Existence::Any {
@@ -7158,6 +7175,49 @@ mod tests {
         assert!(hides("https://storage.googleapis.com"));
         assert!(hides("https://storage.me-central2.rep.googleapis.com"));
         assert!(!hides("https://storage.example.com"));
+    }
+
+    /// A file that has changed since this machine sent it is sent again without a question.
+    #[test]
+    fn changed_files_are_known_to_be_sent() {
+        let temp = crate::test_support::tempdir().unwrap();
+        // Of a few files, nothing is remembered.
+        for name in 0..100 {
+            std::fs::write(temp.path().join(name.to_string()), b"contents").unwrap();
+        }
+        let source = temp.path().to_str().unwrap();
+        let mut engine = engine(&["cp", "--srcs-in", source, "--to", "s3://bucket"]);
+        let mut plan = local::upload_plan(&engine.args).unwrap().sources;
+        plan.retain(|source| source.kind() == ObjectKind::File);
+        let open = || super::super::seen::Seen::open_in(&temp.path().join("seen"), "bucket");
+        let seen = open();
+        for source in &plan[1..] {
+            let stored = source.metadata(None);
+            seen.uploaded(&source.key, 1, Some("etag"), &stored, 1000..=1001);
+        }
+        seen.save();
+        let seen = open();
+        for source in &plan[1..] {
+            assert!(seen.listed(&super::super::listing::engine::Entry {
+                key: source.key.clone(),
+                size: 1,
+                last_modified: Some((1000, 0)),
+                etag: Some("etag".into()),
+                storage_class: None,
+            }));
+        }
+        assert!(engine.seen.set(seen.into()).is_ok());
+        assert_eq!(engine.probably(&plan)(0), Some(Listed::Unknown));
+        assert_eq!(engine.probably(&plan)(1), Some(Listed::Absent));
+        // That must not take buffers from files that turn out to need none.
+        let tight = || (512 << 20) - 1;
+        engine.tuning = super::super::tuning::Tuning::with_memory(
+            &engine.options,
+            &engine.args,
+            Arc::default(),
+            tight,
+        );
+        assert_eq!(engine.probably(&plan)(1), Some(Listed::Unknown));
     }
 
     /// There is one for each file that is sent at once, as far as the copy can tell

@@ -12,6 +12,9 @@ its server and syq in the same COMMAND, or uses the server that --s3 starts:
     sysctl -qw net.ipv4.ip_local_port_range="30000 30999"
     syq cp --srcs-in data --to s3://$SYQ_TEST_BUCKET --into copy'
 
+For HTTPS, separate rates in each direction and delays by S3 operation on
+Linux, see scripts/s3_test_service.py.
+
 Every invocation gets a new network with Linux's default port range and all
 ports free. To see how copies affect the next ones, run them in one COMMAND.
 The --s3 server keeps its files in memory and ends with COMMAND.

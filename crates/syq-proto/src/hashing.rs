@@ -6,6 +6,12 @@ use sha2::Digest as _;
 use std::io::Read;
 use std::str::FromStr;
 
+// Use runtime SIMD selection where it speeds up file comparisons.
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+use xxhash_rust::xxh3;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use zenhash as xxh3;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 pub enum HashAlgorithm {
@@ -43,7 +49,7 @@ impl HashAlgorithm {
             Self::Blake3 => Hasher::Blake3(Box::new(blake3::Hasher::new())),
             Self::Sha256 => Hasher::Sha256(sha2::Sha256::new()),
             Self::Md5 => Hasher::Md5(md5::Md5::new()),
-            Self::Xxh3 => Hasher::Xxh3(Box::new(xxhash_rust::xxh3::Xxh3::new())),
+            Self::Xxh3 => Hasher::Xxh3(Box::new(xxh3::Xxh3::new())),
         }
     }
 
@@ -55,9 +61,7 @@ impl HashAlgorithm {
             Self::Blake3 => result.copy_from_slice(blake3::hash(bytes).as_bytes()),
             Self::Sha256 => result.copy_from_slice(&sha2::Sha256::digest(bytes)),
             Self::Md5 => result[..16].copy_from_slice(&md5::Md5::digest(bytes)),
-            Self::Xxh3 => {
-                result[..16].copy_from_slice(&xxhash_rust::xxh3::xxh3_128(bytes).to_be_bytes())
-            }
+            Self::Xxh3 => result[..16].copy_from_slice(&xxh3::xxh3_128(bytes).to_be_bytes()),
         }
         result
     }
@@ -159,7 +163,7 @@ pub enum Hasher {
     Blake3(Box<blake3::Hasher>),
     Sha256(sha2::Sha256),
     Md5(md5::Md5),
-    Xxh3(Box<xxhash_rust::xxh3::Xxh3>),
+    Xxh3(Box<xxh3::Xxh3>),
 }
 
 impl Hasher {
@@ -468,6 +472,40 @@ mod tests {
             assert!(digest.verify(&algorithm.hash(b"abd")).is_err());
             let encoded = postcard::to_allocvec(&digest).unwrap();
             assert_eq!(postcard::from_bytes::<Digest>(&encoded).unwrap(), digest);
+        }
+    }
+
+    #[test]
+    fn xxh3_retains_the_same_digest_across_block_boundaries() {
+        // The released xxhash-rust implementation on input[i] = i % 251.
+        // Include the short-input cases, both sides of the 240-byte
+        // cutoff, full blocks, and tails.
+        let data: Vec<_> = (0..=65536).map(|i| (i % 251) as u8).collect();
+        for (len, value) in [
+            (0, 0x99aa06d3014798d86001c324468d497fu128),
+            (5, 0x9434532106a7c141c920d2347a85929b),
+            (12, 0x38f92247a7f73cc57780eb31198f13ca),
+            (20, 0x21773a7052c02d6ccd7648afa6f388d9),
+            (48, 0xd750a7889a2e7adaf6b46e1097bd1836),
+            (80, 0x7de95cdb06ac1f15ba4b0991a200273d),
+            (128, 0x14792fc3af88dc6c05321a0b64d67b41),
+            (240, 0x65b5be86da5540e7c92b68e16f83bbb6),
+            (241, 0x1da1cb61bcb8a2a102e8cd95421c6d02),
+            (1024, 0xd0ac1f7b93bf57b9e5d78bafa45b2aa5),
+            (1025, 0x2882ebca04ec915ce95c42288f28186e),
+            (65537, 0x0924e7a3a30e818770331d53d92bbc56),
+        ] {
+            let bytes = &data[..len];
+            let mut expected = [0; 32];
+            expected[..16].copy_from_slice(&value.to_be_bytes());
+            assert_eq!(HashAlgorithm::Xxh3.hash(bytes), expected);
+            for width in [1, 63, 64, 241, 1024, 4096] {
+                let mut stream = HashAlgorithm::Xxh3.hasher();
+                for piece in bytes.chunks(width) {
+                    stream.update(piece);
+                }
+                assert_eq!(stream.finalize(), expected, "len={len}, width={width}");
+            }
         }
     }
 

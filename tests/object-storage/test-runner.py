@@ -75,6 +75,7 @@ class ContainerTests(unittest.TestCase):
 EXPECTED_SCRIPTS = {
     'fast', 'check', 'selection', 'expressions', 'remove', 'prune', 'directories',
     'fast-provider', 'streams', 'server-copy', 'listing', 'enumeration', 'mv', 'outage',
+    'network-mount', 'small-objects',
 }
 
 
