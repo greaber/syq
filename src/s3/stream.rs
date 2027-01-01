@@ -61,6 +61,7 @@ impl Session {
         authorization: Option<Arc<super::authorization::Authorization>>,
     ) -> Result<Self> {
         super::stall::watch(controls.quiet());
+        let setup = super::diagnostics::start();
         let cancellation = Arc::new(super::cancel::Cancellation::default());
         let streams = streams.min(controls.s3_objects);
         options.short_of_memory = window::short_of_memory(streams);
@@ -87,6 +88,7 @@ impl Session {
             }
             Some(room.min(controls.s3_request_limit.unwrap_or(usize::MAX)))
         };
+        super::diagnostics::elapsed(setup, "client_setup", 0);
         Ok(Self {
             source_version: SourceVersion::new(&options, authorization.is_some()),
             client,
@@ -269,7 +271,9 @@ impl Session {
         // separate full multipart window. The permit travels with the bytes.
         let room = share.room(size).await?;
         let size = usize::try_from(size)?;
+        let started = super::diagnostics::start();
         let (input, bytes) = input.read_chunk_reusing(size, room.buffer()?).await?;
+        super::diagnostics::elapsed(started, "stream_read", bytes.len() as u64);
         Ok((input, room.fill(bytes)))
     }
 }
@@ -404,6 +408,7 @@ pub(crate) fn run(
     // This entry point is CLI-only: main exits immediately after reporting the
     // result. Finish multipart cleanup above, then let process exit stop I/O.
     runtime.shutdown_background();
+    super::diagnostics::finish();
     result.map(|()| 0)
 }
 

@@ -672,6 +672,20 @@ with tempfile.TemporaryDirectory(prefix='syq-stream-') as temp, Server(('127.0.0
                 result = run(put + ['--src-fd', str(source.fileno())], env=env, pass_fds=(source.fileno(),))
                 success(result)
                 assert STATE['published'] == DATA
+        elif CASE == 'diagnostics':
+            result = run(put, input=DATA, env={**env, 'SYQ_S3_DIAGNOSTICS': '1'})
+            success(result)
+            assert STATE['published'] == DATA
+            reports = [line for line in result.stderr.splitlines() if line.startswith(b'S3_DIAGNOSTICS ')]
+            assert len(reports) == 1, result.stderr
+            events = json.loads(reports[0].removeprefix(b'S3_DIAGNOSTICS '))['events']
+            parts = [event for event in events if event.get('operation') == 'UploadPart']
+            assert sorted(part['request_bytes'] for part in parts) == [len(DATA) - PART, PART], parts
+            assert all(part['status'] == 200 for part in parts), parts
+            assert sum(event.get('operation') == 'CompleteMultipartUpload' for event in events) == 1, events
+            # How long the input took to fill each part.
+            read = [event for event in events if event.get('phase') == 'stream_read']
+            assert [event['bytes'] for event in read] == [PART, len(DATA) - PART], events
         elif CASE == 'object-lock':
             for data in (b'binary\x00\xff', DATA):
                 STATE.update(parts={}, completed=False, rejected=0)

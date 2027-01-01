@@ -415,9 +415,11 @@ pub(super) fn planning(control: Option<Duration>, workers: usize, request_limit:
         );
     }
 }
-pub(super) fn finish() {
+/// Report the events since the last report. The files and the streams of a mapping have one
+/// each.
+pub(crate) fn finish() {
     if let Some(trace) = trace() {
-        let events = trace.events.lock().unwrap();
+        let events = std::mem::take(&mut *trace.events.lock().unwrap());
         let (events, left_out) = events.report();
         crate::output::diagnostic!(
             "S3_DIAGNOSTICS {}",
