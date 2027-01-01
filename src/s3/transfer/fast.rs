@@ -703,6 +703,17 @@ impl Engine {
             }
         }
         self.tuning.ahead().wait_for_pool(wait_for_pool);
+        if *route == Route::Download
+            && copying
+            && !self.args.dry_run
+            && self.request_limits() == (None, None)
+            && fixed_workers.is_none()
+        {
+            // Each can need as many open files as any other small object.
+            let room = tuning::small_object_capacity_reserving(1, reserve).unwrap_or(0);
+            let most = room.min(tuning::WITH_ARRIVED);
+            self.tuning.requests.count_arrived(most);
+        }
         self.divide(&mix, objects);
         // Bound preparation by the usual pool. The smaller memory budget
         // above limits active objects separately, including preparation.

@@ -39,6 +39,41 @@ fn resource_ceilings_bound_initial_and_adaptive_s3_concurrency() {
 }
 
 #[test]
+fn arrived_files_make_room_only_in_downloads_and_within_the_open_files() {
+    if !in_own_process("arrived_files_make_room_only_in_downloads_and_within_the_open_files") {
+        return;
+    }
+    const MIB: u64 = 1 << 20;
+    let most = |route, extra: &[&str]| {
+        let mut engine = planning_engine(extra);
+        engine.options.route = route;
+        // Mostly small files, a larger one and one in parts.
+        let sizes = std::iter::repeat_n(1024, 1000).chain([2 * MIB, 64 * MIB]);
+        engine.object_workers(sizes).unwrap();
+        engine.tuning.requests.most_with_arrived()
+    };
+    crate::raise_nofile();
+    assert_eq!(most(Route::Download, &[]), tuning::WITH_ARRIVED);
+    assert_eq!(most(Route::Upload, &[]), 0);
+    assert_eq!(most(Route::Download, &["--dry-run"]), 0);
+    // A count that the user chose keeps its meaning.
+    for option in ["--performance-tuning", "--resource-limits"] {
+        assert_eq!(most(Route::Download, &[option, "s3-requests=64"]), 0);
+    }
+    let fixed = ["--performance-tuning", "s3-objects=64"];
+    assert_eq!(most(Route::Download, &fixed), 0);
+
+    let mut limits = crate::fsops::nofile_limits().unwrap();
+    for allowed in [208, 112, 64] {
+        limits.rlim_cur = allowed;
+        crate::fsops::set_nofile_limits(&limits).unwrap();
+        let open = crate::fsops::current_open_descriptor_count(allowed).unwrap();
+        let room = (allowed as usize).saturating_sub(open + 64) / 4;
+        assert_eq!(most(Route::Download, &[]), room, "{allowed}");
+    }
+}
+
+#[test]
 fn explicit_small_uploads_can_fit_as_a_whole() {
     // At 257 slots, assuming every file is the largest would exceed
     // the 256 MiB budget. The actual batch fits exactly, counting one
