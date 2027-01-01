@@ -2041,6 +2041,10 @@ fn serve(
         let query = url
             .query_pairs()
             .collect::<std::collections::HashMap<_, _>>();
+        if fault == "listing-exists" && method == "HEAD" {
+            // Only the listing can establish that this directory exists.
+            assert_eq!(url.path(), "/bucket/data");
+        }
         if method == "HEAD"
             && (url.path() == "/bucket/data"
                 || fault.starts_with("listing-budget")
@@ -2096,6 +2100,7 @@ fn serve(
                 ),
                 "listing-exists" => {
                     assert_eq!(query.get("max-keys").map(|s| s.as_ref()), Some("2"));
+                    assert!(!query.contains_key("continuation-token"));
                     (object("data/other"), true)
                 }
                 "listing-budget" | "listing-budget-many" => {
@@ -6325,11 +6330,19 @@ fn s3_upload_destination_discovery_is_bounded() {
             "{fault}: {}",
             output_text(&output)
         );
-        assert_eq!(
-            server.requests.load(Ordering::Relaxed),
-            expected_requests,
-            "{fault}"
-        );
+        let requests = server.requests.load(Ordering::Relaxed);
+        if fault == "listing-exists" {
+            // The listing proves the directory exists. Its answer can cancel
+            // the concurrent HEAD before the server sees that request.
+            let text = output_text(&output);
+            assert!(text.contains("existence condition failed"), "{text}");
+            assert!(
+                (1..=expected_requests).contains(&requests),
+                "{fault}: {requests}"
+            );
+        } else {
+            assert_eq!(requests, expected_requests, "{fault}");
+        }
     }
 }
 
