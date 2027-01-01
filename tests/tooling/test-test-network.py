@@ -87,6 +87,101 @@ assert changed == (os.environ["ADMIN"] == "yes")
                 subprocess.run(isolated([sys.executable, "-c", probe], rtt=25, net_admin=admin),
                                env=dict(os.environ, ADMIN="yes" if admin else "no"), check=True, timeout=15)
 
+    def test_script_cannot_silently_change_the_measured_login(self):
+        with tempfile.TemporaryDirectory() as work:
+            wrapper = Path(work) / "ssh"
+            wrapper.write_text("#!/bin/sh\n# OpenSSH_10.0\nexit 0\n")
+            wrapper.chmod(0o700)
+            if os.getuid() == 0:
+                self.skipTest("SSH fixture runs without root")
+            result = subprocess.run([sys.executable, SCRIPTS / "test_network.py", "--ssh", "true"],
+                                    env=dict(os.environ, PATH=work + ":" + os.environ["PATH"]),
+                                    text=True, capture_output=True, timeout=15)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("OpenSSH itself", result.stderr)
+
+    def test_require_an_explicit_link(self):
+        for options in (["--up-mbit", "1"], ["--ssh", "--s3"], ["--block", "udp"],
+                        ["--ssh", "--queue-packets", "500"], ["--ssh", "--up-mbit", "nan"],
+                        ["--ssh", "--down-mbit", "-1"]):
+            with self.subTest(options=options):
+                result = subprocess.run([sys.executable, SCRIPTS / "test_network.py", *options, "true"],
+                                        capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 2, result.stderr)
+
+    def test_link_buffers_are_separate_from_packets_in_flight(self):
+        import ssh_network
+
+        with patch.object(ssh_network, "run") as run:
+            ssh_network.link(106, 1000, 250, 128, "direct")
+        rules = {}
+        for call in run.call_args_list:
+            args = call.args
+            if "qdisc" in args:
+                self.assertEqual(args[0], "nsenter")
+                router = args[1].split("/")[-1]
+                device = args[args.index("dev") + 1]
+                rules[router, device] = args[args.index("netem") + 1:]
+        self.assertEqual(rules, {
+            ("a", "east"): ("rate", "1000000000bit", "24", "limit", "128"),
+            ("b", "west"): ("rate", "250000000bit", "24", "limit", "128"),
+            ("b", "east"): ("delay", "53.000000ms", "limit", "1000000"),
+            ("a", "west"): ("delay", "53.000000ms", "limit", "1000000"),
+        })
+        firewall = run.call_args.kwargs["input"]
+        self.assertIn("udp counter drop", firewall)
+        self.assertIn("tcp dport != 2222 counter drop", firewall)
+
+    def test_ssh_link_reaches_a_private_peer_and_returns_the_command_status(self):
+        import shutil
+
+        for tool in ("sshd", "ssh", "ssh-keygen", "ethtool", "ss", "nft", "tc", "nsenter"):
+            if not shutil.which(tool):
+                self.skipTest(f"SSH fixture needs {tool}")
+        if os.getuid() == 0:
+            self.skipTest("SSH fixture runs without root")
+        if subprocess.run(["unshare", "-rn", "tc", "qdisc", "add", "dev", "lo", "root", "netem"],
+                          stderr=subprocess.DEVNULL).returncode:
+            self.skipTest("this kernel has no netem")
+        probe = """
+from pathlib import Path
+import os, pwd, subprocess
+assert os.environ["HOME"] == pwd.getpwuid(os.getuid()).pw_dir == "/run/home"
+assert not subprocess.check_output(["ip", "route", "show", "default"])
+assert "east" in subprocess.check_output(["ip", "route", "get", "10.99.2.2"], text=True)
+remote = subprocess.check_output(["ssh", "far", "readlink /proc/self/ns/net; grep CapEff /proc/self/status"],
+                                 text=True).splitlines()
+assert remote[0] != os.readlink("/proc/self/ns/net")
+assert int(remote[1].split()[1], 16) == 0
+assert int(Path("/proc/self/status").read_text().split("CapEff:")[1].split()[0], 16) == 0
+raise SystemExit(7)
+"""
+        result = subprocess.run([sys.executable, SCRIPTS / "test_network.py", "--ssh", "--rtt", ".5",
+                                 "--up-mbit", "100", "--block", "udp", sys.executable, "-c", probe],
+                                text=True, capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 7, result.stderr)
+        stats = json.loads(result.stderr.split("SSH network ")[-1])
+        for queue in ("up_rate", "up_delay", "down_delay"):
+            self.assertGreater(stats[queue]["bytes"], 0)
+        self.assertNotIn("down_rate", stats)
+
+    def test_replay_checks_differences_even_when_each_time_is_close(self):
+        import contextlib
+        import io
+        import runpy
+
+        replay = runpy.run_path(str(SCRIPTS / "check-network-replay.py"))
+
+        def measure(ms, route="udp", udp=323):
+            return [dict(ms=ms, udp=udp, transport=route, login=True)]
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(replay["compare"]({"udp-auto": measure(3596), "udp-four": measure(3108, udp=267)}))
+            self.assertEqual(replay["compare"]({"udp-auto": measure(3160), "udp-four": measure(3108, udp=267)}),
+                             ["udp"])
+            self.assertIn("udp-auto", replay["compare"]({"udp-auto": measure(3596, "tcp")}))
+            self.assertIn("udp-auto", replay["compare"]({"udp-auto": measure(3596, udp=263)}))
+
     def storage(self, *command, server=None, **kwargs):
         """Start test_network.py --s3 with a stand-in for the server that Docker provides."""
         work = tempfile.TemporaryDirectory()
