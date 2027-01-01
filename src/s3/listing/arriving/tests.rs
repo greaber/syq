@@ -118,7 +118,7 @@ async fn reads_what_the_sdk_reads() {
         page("<EncodingType>url</EncodingType>", "<Contents><Key>p/%C3%A9%F0%9F%98%80</Key><Size>1</Size></Contents>", LAST),
         page("", "<Contents><Key>p/é&amp;&lt;&gt;&apos;&#x1F600;&#233;</Key><Size>1</Size></Contents>", LAST),
         page(MORE, "<CommonPrefixes><Prefix>p/a/</Prefix></CommonPrefixes><CommonPrefixes><Prefix>p/b/</Prefix></CommonPrefixes>", ""),
-        page("<Prefix/><Delimiter/>", "<Contents><Owner><ID>1</ID><DisplayName>me</DisplayName></Owner><Key>k</Key><RestoreStatus><IsRestoreInProgress>false</IsRestoreInProgress></RestoreStatus><Size>18446744073709551</Size><StorageClass>GLACIER</StorageClass></Contents>", LAST),
+        page("<Prefix/><Delimiter/>", "<Contents><Owner><ID>1</ID><DisplayName>me</DisplayName></Owner><Key>k</Key><Size>18446744073709551</Size><StorageClass>GLACIER</StorageClass></Contents>", LAST),
         // Neither truncated nor not.
         page("", OBJECT, ""),
         page("", "<Contents><Key>k</Key><Size>1</Size><LastModified>1999-12-31T23:59:59Z</LastModified></Contents><Contents><Key>l</Key><Size>1</Size><LastModified>2024-02-29T00:00:00.123456789Z</LastModified></Contents>", LAST),
@@ -161,6 +161,10 @@ async fn leaves_to_the_sdk_what_it_does_not_know() {
         page("<EncodingType>&#117;rl</EncodingType>", &OBJECT.replace("p/a", "p/a%20b"), LAST),
         page("", &OBJECT.replace("<Size>", "<A><B></A></B><Size>"), LAST),
         page("", &OBJECT.replace("2018-07-09", "2018-02-29"), LAST),
+        page("", OBJECT, LAST).replace("<ListBucketResult ", "<ListBucketResult broken "),
+        page("", OBJECT, LAST).replace("<ListBucketResult ", "<ListBucketResult a=\"&b;\" "),
+        page("<MaxKeys>many</MaxKeys>", OBJECT, LAST),
+        page("", &OBJECT.replace("<Size>", "<RestoreStatus><IsRestoreInProgress>so</IsRestoreInProgress></RestoreStatus><Size>"), LAST),
         String::new(),
     ];
     for document in &left {

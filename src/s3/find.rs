@@ -115,7 +115,9 @@ pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Resul
             }
             let finder = Finder {
                 store: &store,
-                known: listing::known(storage.endpoint.as_deref(), &storage.bucket),
+                // What is printed cannot be taken back, so the order has to be certain.
+                order: listing::order(storage.endpoint.as_deref(), &storage.bucket)
+                    .filter(|order| *order == engine::Order::Bytes),
                 matches: RefCell::new(Matches::new(options, true)),
                 found: Cell::new(false),
                 policy,
@@ -242,7 +244,7 @@ pub(super) fn denied(error: &anyhow::Error) -> bool {
 
 struct Finder<'a, W> {
     store: &'a listing::S3,
-    known: listing::Known,
+    order: Option<engine::Order>,
     matches: RefCell<Matches>,
     found: Cell<bool>,
     policy: Policy,
@@ -334,10 +336,10 @@ impl<W: Write> Finder<'_, W> {
         }
         let mut pattern = pattern;
         let mut concurrency = self.concurrency;
-        let mut joins = true;
+        let mut ordered = true;
         loop {
             let state = State::new(self, prefix.clone(), display.clone());
-            let paced = state.paced(&prefix, joins);
+            let paced = state.paced(&prefix, ordered);
             let result = match &pattern {
                 Some(pattern) => {
                     state
@@ -413,9 +415,9 @@ impl<W: Write> Finder<'_, W> {
                 }
                 return Err(error);
             }
-            // Where ranges do not join, it can still list by directory.
-            if joins && !denied && pattern.is_none() && self.ignore.is_none() {
-                joins = false;
+            // Without ranges, it can still list by directory.
+            if ordered && !denied && pattern.is_none() && self.ignore.is_none() {
+                ordered = false;
                 continue;
             }
             pattern = None;
@@ -555,11 +557,11 @@ impl<'a, 'f, W: Write> State<'a, 'f, W> {
         }
     }
 
-    fn paced<'s>(&'s self, root: &'s str, joins: bool) -> Paced<'s, 'a, 'f, W> {
+    fn paced<'s>(&'s self, root: &'s str, ordered: bool) -> Paced<'s, 'a, 'f, W> {
         Paced {
             state: self,
             root,
-            joins,
+            ordered,
         }
     }
 
@@ -1003,7 +1005,7 @@ impl std::error::Error for LimitReached {}
 struct Paced<'s, 'a, 'f, W> {
     state: &'s State<'a, 'f, W>,
     root: &'s str,
-    joins: bool,
+    ordered: bool,
 }
 
 impl<W: Write> Store for Paced<'_, '_, '_, W> {
@@ -1019,8 +1021,8 @@ impl<W: Write> Store for Paced<'_, '_, '_, W> {
         self.state.finder.store.divides()
     }
 
-    fn joins(&self) -> bool {
-        self.joins
+    fn order(&self) -> Option<engine::Order> {
+        self.state.finder.order.filter(|_| self.ordered)
     }
 
     async fn page(
@@ -1045,10 +1047,6 @@ impl<W: Write> Store for Paced<'_, '_, '_, W> {
         start_after: Option<&str>,
         begun: oneshot::Sender<Vec<Entry>>,
     ) -> Result<Page> {
-        // What is printed cannot be taken back if the rest is out of order.
-        if self.state.finder.known != listing::Known::ByteOrder {
-            return self.page(prefix, false, token, start_after).await;
-        }
         let page = self
             .state
             .finder

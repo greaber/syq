@@ -10,8 +10,6 @@ struct Memory {
     calls: RefCell<Vec<(String, bool)>>,
     active: Cell<usize>,
     peak: Cell<usize>,
-    /// Whether a listing can be in ranges.
-    ranges: bool,
 }
 impl Memory {
     fn new(keys: impl IntoIterator<Item = String>) -> Self {
@@ -20,7 +18,6 @@ impl Memory {
             calls: RefCell::default(),
             active: Cell::new(0),
             peak: Cell::new(0),
-            ranges: false,
         }
     }
 }
@@ -32,7 +29,7 @@ impl Store for Memory {
         token: Option<&str>,
         start_after: Option<&str>,
     ) -> Result<Page> {
-        assert!(start_after.is_none() || self.ranges);
+        assert!(start_after.is_none());
         self.calls.borrow_mut().push((prefix.into(), delimiter));
         self.active.set(self.active.get() + 1);
         self.peak.set(self.peak.get().max(self.active.get()));
@@ -56,10 +53,7 @@ impl Store for Memory {
                 items.insert(key.clone(), false);
             }
         }
-        let start = token_start.unwrap_or_else(|| {
-            let passed = |item: &String| start_after.is_some_and(|after| item.as_str() <= after);
-            items.keys().take_while(|item| passed(item)).count()
-        });
+        let start = token_start.unwrap_or(0);
         let next = (items.len() > start + 1000)
             .then(|| format!("{}:{prefix}:{}", u8::from(delimiter), start + 1000));
         let mut page = Page {
@@ -285,8 +279,7 @@ async fn literal_prefix_enumeration_preserves_metacharacters_and_overlap() {
         "literal-other/file".into(),
         "literal*?**[x]-other/file".into(),
     ]);
-    let mut store = Memory::new(keys);
-    store.ranges = true;
+    let store = Memory::new(keys);
     let expected: Vec<_> = store
         .keys
         .iter()
@@ -741,13 +734,12 @@ impl Store for R2Order {
 #[tokio::test]
 async fn listings_from_a_store_not_in_byte_order_miss_no_key() {
     // Two pages end at `c03/k199`; R2 returns `c03/k19` first on the third.
-    let mut store = R2Order(Memory::new(
+    let store = R2Order(Memory::new(
         ["c00", "c01", "c02", "c03"]
             .into_iter()
             .flat_map(|d| (0..600).map(move |i| format!("trap/{d}/k{i:03}")))
             .chain(["trap/c03/k19".into()]),
     ));
-    store.0.ranges = true;
     let expected: Vec<_> = store.0.keys.iter().cloned().collect();
     for concurrency in [1, 32] {
         let mut keys = Vec::new();
@@ -1189,6 +1181,23 @@ async fn a_response_that_does_not_say_whether_it_goes_on_is_an_error() {
     assert_eq!(format!("{error:#}"), "another failure");
 }
 
+/// Can be listed in ranges.
+struct ByteOrderKnown<'a>(&'a S3);
+impl Store for ByteOrderKnown<'_> {
+    fn order(&self) -> Option<engine::Order> {
+        Some(engine::Order::Bytes)
+    }
+    async fn page(
+        &self,
+        prefix: &str,
+        delimiter: bool,
+        token: Option<&str>,
+        start_after: Option<&str>,
+    ) -> Result<Page> {
+        self.0.page(prefix, delimiter, token, start_after).await
+    }
+}
+
 /// The same for each page of a listing that is large enough to be divided, in
 /// all ways of dividing it. Requests that only help to divide it can do
 /// without an answer.
@@ -1217,8 +1226,11 @@ async fn a_divided_listing_is_whole_or_fails_whichever_page_does_not_say_that_it
                 Ok(())
             };
             let listed = match ranges {
-                true => engine::enumerate_prefix(&store, "p/", 8, None, &mut emit).await,
-                false => engine::by_directory(&store, "p/", 8, None, &mut emit).await,
+                true => {
+                    let store = ByteOrderKnown(&store);
+                    engine::enumerate_prefix(&store, "p/", 8, None, &mut emit).await
+                }
+                false => engine::enumerate_prefix(&store, "p/", 8, None, &mut emit).await,
             };
             match listed {
                 Ok(_) => {

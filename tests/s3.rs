@@ -9252,6 +9252,10 @@ fn serve_unordered_parts(
     if part && !delimiter && fault == "parts-unordered" {
         page.reverse();
     }
+    if !part && start == 1000 {
+        // The parts are there first.
+        thread::sleep(Duration::from_millis(200));
+    }
     let body = page
         .iter()
         .map(|item| {
@@ -9316,6 +9320,9 @@ fn find_lists_a_prefix_only_its_own_listing_may_list() {
     for divide in [true, false] {
         let output = find(divide, &[]);
         assert!(output.status.success(), "{}", output_text(&output));
+        let found = String::from_utf8_lossy(&output.stdout);
+        let found: std::collections::BTreeSet<_> = found.lines().collect();
+        assert_eq!(found.len(), complete);
         let output = find(divide, &["--ignore", "none/"]);
         if output.status.success() {
             assert_eq!(

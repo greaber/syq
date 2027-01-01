@@ -507,40 +507,40 @@ fn starts_over(backwards: bool) {
     assert!(said.contains("3,191"), "{said}");
 }
 
-/// What a listing leaves out is deleted by a copy that prunes. So it is in ranges only
-/// where those are known to join.
+/// Ranges rely on the order of the keys, so they are for services that are known to
+/// keep to one. What `syq find` has printed cannot be taken back, so there it has to
+/// be certain.
 #[test]
-fn a_copy_that_prunes_relies_on_ranges_only_of_known_services() {
+fn listings_are_in_ranges_only_where_the_order_is_known() {
     let keys: Vec<_> = (0..3000).map(|f| format!("d/{f:04}")).collect();
-    let keys: Vec<_> = keys.iter().map(String::as_str).collect();
-    let store = listed(&keys, 0);
+    let store = listed(&keys.iter().map(String::as_str).collect::<Vec<_>>(), 0);
     store.state.slow.store(20, Ordering::Relaxed);
-    let some = "--where=src.path glob '**/0000'";
-    for (service, prunes, ranges) in [
-        ("s3.example.com", false, true),
-        ("s3.example.com", true, false),
+    for (service, copies, finds) in [
+        ("s3.example.com", false, false),
         ("storage.googleapis.com", true, true),
-        ("account.r2.cloudflarestorage.com", true, true),
-        ("bucket.r2.cloudflarestorage.com.example.com", true, false),
+        ("t3.storage.dev", true, true),
+        ("s3.eu-central-003.backblazeb2.com", true, true),
+        ("account.r2.cloudflarestorage.com", true, false),
+        ("r2.cloudflarestorage.com.example.com", false, false),
+        ("notgoogleapis.com", false, false),
     ] {
-        store.state.after_key.store(0, Ordering::Relaxed);
-        let args = [
-            "--dry-run",
-            "--from",
-            "s3://bucket",
-            "d",
-            some,
-            "--as",
-            "out",
-        ];
-        let args = [&args[..], if prunes { &["--prune"] } else { &[] }].concat();
-        let mut command = store.command(&args);
-        let known = format!("{}={service}", store.address);
-        command.env("SYQ_TEST_S3_KNOWN_AS", known);
-        let output = command.capture_output().unwrap();
-        assert!(output.status.success(), "{}", output_text(&output));
-        let asked = store.state.after_key.load(Ordering::Relaxed);
-        assert_eq!(asked > 0, ranges, "{service} {prunes}: {asked}");
+        let copy = ["--dry-run", "--from", "s3://bucket", "d", "--as", "out"];
+        let find = ["--on", "s3://bucket", "d"];
+        for (name, args, ranges) in [("cp", &copy[..], copies), ("find", &find, finds)] {
+            store.state.after_key.store(0, Ordering::Relaxed);
+            let mut command = store.command_of(name, args);
+            let known = format!("{}={service}", store.address);
+            command.env("SYQ_TEST_S3_KNOWN_AS", known);
+            let output = command.capture_output().unwrap();
+            assert!(output.status.success(), "{}", output_text(&output));
+            let asked = store.state.after_key.load(Ordering::Relaxed);
+            assert_eq!(asked > 0, ranges, "{name} {service}: {asked}");
+            if name == "find" {
+                let printed = String::from_utf8_lossy(&output.stdout);
+                let printed: std::collections::BTreeSet<_> = printed.lines().collect();
+                assert!(printed.iter().eq(&keys), "{service}: {}", printed.len());
+            }
+        }
     }
 }
 
@@ -554,10 +554,21 @@ fn a_request_limit_holds_for_a_listing_in_ranges_beside_copies() {
     let store = listed(&keys, 0);
     store.state.slow.store(10, Ordering::Relaxed);
     // All pages but the first take long, until some of that one is copied.
-    store.hold_all(|state, request, from| {
+    // The listing ends without the answers that it no longer needs. The server can still
+    // count those, so this looks at the most while no later page is answered.
+    let most = Arc::new(AtomicUsize::new(0));
+    let until_then = most.clone();
+    store.hold_all(move |state, request, from| {
+        if request != "LIST d/*" || from.is_none() {
+            return true;
+        }
+        let now = state.most.load(Ordering::Relaxed);
         let log = state.log.lock().unwrap();
         let reads = log.iter().filter(|entry| entry.starts_with("GET")).count();
-        request != "LIST d/*" || from.is_none() || reads >= 8
+        if reads < 8 {
+            until_then.fetch_max(now, Ordering::Relaxed);
+        }
+        reads >= 8
     });
     // The first few of each directory.
     let some = "--where=src.path glob '**/0[0-7]'";
@@ -567,7 +578,8 @@ fn a_request_limit_holds_for_a_listing_in_ranges_beside_copies() {
     let log = store.log();
     let lists = log.iter().filter(|entry| *entry == "LIST d/*").count();
     assert!(lists > 4, "not in ranges: {lists}");
-    assert_eq!(store.state.most.load(Ordering::Relaxed), 4);
+    assert!(most.load(Ordering::Relaxed) <= 4);
+    assert!(store.state.most.load(Ordering::Relaxed) >= 4);
 }
 
 /// A copy that knows its directories from an earlier one begins before it has

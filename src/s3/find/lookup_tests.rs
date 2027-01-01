@@ -175,7 +175,7 @@ async fn find(
     let (start, mut out) = (Instant::now(), Vec::new());
     let result = Finder {
         store: &store,
-        known: listing::Known::ByteOrder,
+        order: Some(engine::Order::Bytes),
         matches: RefCell::new(Matches::new(&options, true)),
         found: Cell::new(false),
         policy,

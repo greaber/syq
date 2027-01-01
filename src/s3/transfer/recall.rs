@@ -676,7 +676,6 @@ impl Engine {
             again: !seen.knows_places(),
             beside: true,
             decided: true,
-            deletes: true,
             ..Default::default()
         };
         let endpoint = self.options.endpoint.as_deref();

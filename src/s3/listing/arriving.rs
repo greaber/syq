@@ -108,11 +108,15 @@ impl<'a> Rest<'a> {
             rest = declaration.split_once("?>")?.1.trim_ascii_start();
         }
         let (tag, rest) = rest.split_once('>')?;
-        let attributes = tag.strip_prefix('<')?.strip_prefix(name)?;
-        let separate = attributes.is_empty() || attributes.starts_with(' ');
-        // A quoted value can hold anything but the quote.
-        let whole = attributes.matches('"').count() % 2 == 0 && !attributes.contains('\'');
-        (separate && whole && !attributes.ends_with('/')).then_some(())?;
+        let mut attributes = tag.strip_prefix('<')?.strip_prefix(name)?;
+        while !attributes.is_empty() {
+            let (name, value) = attributes.strip_prefix(' ')?.split_once("=\"")?;
+            let plain = |byte: u8| byte.is_ascii_alphanumeric() || byte == b':';
+            let (value, more) = value.split_once('"')?;
+            let known = !name.is_empty() && name.bytes().all(plain) && !value.contains('&');
+            known.then_some(())?;
+            attributes = more;
+        }
         self.0 = rest;
         Some(())
     }
@@ -233,6 +237,8 @@ fn object(rest: &mut Rest) -> Option<Entry> {
             Tag::Start("StorageClass") => {
                 storage_class = Some(unescaped(rest.text("StorageClass")?)?.as_str().into());
             }
+            // This is only there if asked for.
+            Tag::Start("RestoreStatus") => return None,
             Tag::Start(other) => rest.skip(other)?,
             // The SDK takes an empty element for an empty value. Leave that to it.
             Tag::Empty(_) | Tag::End(_) => return None,
@@ -320,6 +326,10 @@ impl Parser {
             }
             Tag::Start(name @ "EncodingType") => {
                 listed.encoded = rest.text(name)?.eq("url").then_some(true)?;
+            }
+            // The SDK refuses what is not a number there.
+            Tag::Start(name @ ("MaxKeys" | "KeyCount")) => {
+                rest.text(name)?.parse::<i32>().ok()?;
             }
             Tag::Start(other) => rest.skip(other)?,
             Tag::Empty("Prefix" | "Delimiter" | "StartAfter" | "ContinuationToken" | "Marker") => {}

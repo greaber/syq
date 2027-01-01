@@ -600,8 +600,9 @@ impl Store {
     fn command_of(&self, name: &str, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
         command
-            .args([name, "--no-progress", "--s3-region", "us-east-1"])
-            .args(["--s3-endpoint", &self.address])
+            .arg(name)
+            .args((name != "find").then_some("--no-progress"))
+            .args(["--s3-region", "us-east-1", "--s3-endpoint", &self.address])
             .args(args)
             .env("AWS_ACCESS_KEY_ID", "test-access")
             .env("AWS_SECRET_ACCESS_KEY", "test-secret")
@@ -2554,7 +2555,8 @@ fn a_few_objects_in_directories_take_a_page_of_each_side() {
     copy();
     let again = copy();
     assert_eq!((asked(&again, "HEAD"), asked(&again, "COPY")), (1, 0));
-    assert!(asked(&again, "LIST") <= 7, "{again:?}");
+    // It has 31 pages. Some requests are on their way when the limit is reached.
+    assert!(asked(&again, "LIST") <= 24, "{again:?}");
     // And what comes before them hides them.
     let mut objects = store.state.objects.lock().unwrap();
     objects.retain(|key, _| !key.starts_with("copy/"));

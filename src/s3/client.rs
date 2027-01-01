@@ -1855,7 +1855,6 @@ pub(super) async fn list_sharing(
         ListOptions {
             slots: Some(slots),
             seen,
-            deletes: true,
             ..Default::default()
         },
     )
@@ -1883,9 +1882,6 @@ pub(super) struct ListOptions<'a> {
     /// last page has to show that it is the last beyond doubt
     /// ([`super::listing::engine::Page::ensure_decided`]).
     pub decided: bool,
-    /// Whether the copy deletes what the listing leaves out, or writes over it. Then
-    /// it is in ranges only where those are known to join ([`super::listing::known`]).
-    pub deletes: bool,
     /// Given each object as its page arrives, if more pages follow the first.
     /// The listing then returns only the others.
     ///
@@ -1999,7 +1995,6 @@ pub(super) async fn list_limited(
         again,
         beside,
         decided,
-        deletes,
         each,
         beside_copies,
     } = options;
@@ -2026,8 +2021,9 @@ pub(super) async fn list_limited(
         inner: listing::S3,
         root: &'a str,
         discovery_denied: AtomicBool,
-        known: listing::Known,
-        joins: AtomicBool,
+        order: Option<engine::Order>,
+        /// Whether its listings have kept to that.
+        ordered: AtomicBool,
         first: std::sync::Mutex<Option<Page>>,
         /// Shared with listings that run at the same time.
         slots: Option<&'a tokio::sync::Semaphore>,
@@ -2086,8 +2082,8 @@ pub(super) async fn list_limited(
         fn divides(&self) -> bool {
             self.inner.divides()
         }
-        fn joins(&self) -> bool {
-            self.joins.load(Relaxed)
+        fn order(&self) -> Option<engine::Order> {
+            self.order.filter(|_| self.ordered.load(Relaxed))
         }
         async fn page(
             &self,
@@ -2107,7 +2103,7 @@ pub(super) async fn list_limited(
             begun: oneshot::Sender<Vec<engine::Entry>>,
         ) -> Result<Page> {
             // Copies can begin with these, so the markers have to come first.
-            let begun = Some(begun).filter(|_| self.known == listing::Known::ByteOrder);
+            let begun = Some(begun).filter(|_| self.order == Some(engine::Order::Bytes));
             self.ask(prefix, false, token, start_after, begun).await
         }
     }
@@ -2193,7 +2189,6 @@ pub(super) async fn list_limited(
         bucket: bucket.into(),
         divides: listing::lists_in_byte_order(endpoint, bucket),
     };
-    let known = listing::known(endpoint, bucket);
     // A listing of a directory bucket can reach what is in a directory before its
     // marker.
     let each = each.filter(|_| !inner.slash_only());
@@ -2201,8 +2196,8 @@ pub(super) async fn list_limited(
         inner,
         root: prefix,
         discovery_denied: AtomicBool::new(false),
-        known,
-        joins: AtomicBool::new(!deletes || known != listing::Known::Nothing),
+        order: listing::order(endpoint, bucket),
+        ordered: AtomicBool::new(true),
         first: std::sync::Mutex::new(first),
         slots,
         requests,
@@ -2223,7 +2218,8 @@ pub(super) async fn list_limited(
         before: Vec::new(),
         direct: 0,
         forgotten: false,
-        starts_over: store.inner.divides || (matcher.is_none() && concurrency > 1 && store.joins()),
+        starts_over: store.inner.divides
+            || (matcher.is_none() && concurrency > 1 && store.order.is_some()),
     };
     let subtree = |key: &str, directory: bool| match exclusion(
         matcher,
@@ -2390,7 +2386,7 @@ pub(super) async fn list_limited(
             // List by directory instead. That relies on key order only when it lists
             // a prefix in parts. Then list it whole.
             Err(error) if !fallback && error.is::<engine::Unordered>() => {
-                fallback = matcher.is_some() || !store.joins.swap(false, Relaxed);
+                fallback = matcher.is_some() || !store.ordered.swap(false, Relaxed);
                 forget();
             }
             Err(error) => return Err(error),

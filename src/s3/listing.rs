@@ -9,7 +9,7 @@ mod tests;
 
 use anyhow::{Context, Result};
 use arriving::{Listed, Reader};
-use engine::{Entry, Page, Store};
+use engine::{Entry, Order, Page, Store};
 #[cfg(test)]
 use pattern::Pattern;
 use tokio::sync::oneshot;
@@ -56,41 +56,30 @@ pub(super) fn lists_in_byte_order(endpoint: Option<&str>, bucket: &str) -> bool 
         || general_purpose_bucket(bucket) && endpoint.is_some_and(test_divides_at)
 }
 
-/// What is known of the listings of a bucket, from documentation or from tests of
-/// the service with many kinds of names. Any other service has to show that its
-/// listings are in an order that makes sense, which cannot show all.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Known {
-    Nothing,
-    /// One that starts after a string returns the rest of the whole listing.
-    Joins,
-    /// That, and keys come in byte order, so a directory's marker comes before
-    /// anything in it.
-    ByteOrder,
-}
-
-/// What is known of the listings of `bucket` at `endpoint`.
-pub(super) fn known(endpoint: Option<&str>, bucket: &str) -> Known {
+/// The order of listings of `bucket` at `endpoint`, if it is known well enough to list
+/// in ranges ([`engine::Store::order`]). AWS documents it. I have seen the others
+/// keep to it, and start after any string, with thousands of names of all kinds.
+pub(super) fn order(endpoint: Option<&str>, bucket: &str) -> Option<Order> {
     if aws_bucket(endpoint, bucket) {
-        return Known::ByteOrder;
+        return Some(Order::Bytes);
     }
-    let host = endpoint.and_then(super::endpoint_host).unwrap_or_default();
+    let host = super::endpoint_host(endpoint?)?;
     let of = |name: &str| {
-        host.strip_suffix(name)
-            .is_some_and(|sub| sub.is_empty() || sub.ends_with('.'))
+        let sub = host.strip_suffix(name);
+        sub.is_some_and(|sub| sub.is_empty() || sub.ends_with('.'))
     };
-    if of("googleapis.com") || of("tigris.dev") || of("t3.storage.dev") || of("backblazeb2.com") {
-        return Known::ByteOrder;
-    }
-    if of("r2.cloudflarestorage.com") {
-        return Known::Joins;
-    }
+    let bytes = [
+        "googleapis.com",
+        "tigris.dev",
+        "t3.storage.dev",
+        "backblazeb2.com",
+    ];
     // Unless a test says what service it stands for.
     let test = cfg!(debug_assertions) && ["127.0.0.1", "localhost", "[::1]"].contains(&&*host);
-    match test {
-        true => Known::ByteOrder,
-        false => Known::Nothing,
+    if bytes.into_iter().any(of) || (test && general_purpose_bucket(bucket)) {
+        return Some(Order::Bytes);
     }
+    of("r2.cloudflarestorage.com").then_some(Order::Composed)
 }
 
 /// Whether `bucket` is a general purpose bucket of AWS. `None` is the AWS endpoint

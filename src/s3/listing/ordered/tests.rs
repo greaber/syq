@@ -494,7 +494,7 @@ async fn large_trees_are_listed_ahead_within_a_share_of_extra_requests() {
 async fn in_parts(store: &Memory, prefix: &str, concurrency: usize) -> u128 {
     let started = tokio::time::Instant::now();
     let mut keys = 0;
-    crate::s3::listing::engine::by_directory(store, prefix, concurrency, None, &mut |_| {
+    crate::s3::listing::engine::enumerate_prefix(store, prefix, concurrency, None, |_| {
         keys += 1;
         Ok(())
     })

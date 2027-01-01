@@ -13,9 +13,24 @@ type Rank = fn(&str) -> Vec<u8>;
 fn bytes(key: &str) -> Vec<u8> {
     key.into()
 }
-/// As measured on Cloudflare R2: as if every key ended in a byte just above `9`.
-fn r2(key: &str) -> Vec<u8> {
+/// As Cloudflare R2 lists.
+fn composed(key: &str) -> Vec<u8> {
+    engine::composed(key).as_bytes().to_vec()
+}
+/// As it did before: as if every key ended in a byte just above `9`.
+fn once_r2(key: &str) -> Vec<u8> {
     key.bytes().chain([b'9', 0xff]).collect()
+}
+/// As if each accent were a character after its letter.
+fn decomposed(key: &str) -> Vec<u8> {
+    let apart = key.replace('é', "e\u{301}").replace('ö', "o\u{308}");
+    apart.into_bytes()
+}
+/// Directory by directory.
+fn by_directory(key: &str) -> Vec<u8> {
+    key.bytes()
+        .map(|byte| if byte == b'/' { 1 } else { byte })
+        .collect()
 }
 fn reversed(key: &str) -> Vec<u8> {
     key.bytes().map(|byte| !byte).chain([0xff]).collect()
@@ -72,6 +87,8 @@ enum Mistake {
 
 struct Service {
     rank: Rank,
+    /// What it is taken for.
+    order: Order,
     /// In the service's order.
     keys: RefCell<Vec<String>>,
     mistake: Option<Mistake>,
@@ -80,8 +97,9 @@ struct Service {
     /// Answers without keys although more follow, and with a few.
     blanks: bool,
     short: bool,
-    /// Keys to remove and to add, one of each for every page.
+    /// Keys to remove and to add, so many of each for every page.
     changes: RefCell<(Vec<String>, Vec<String>)>,
+    many: usize,
     random: RefCell<Random>,
     /// Whether the time of an answer varies.
     uneven: bool,
@@ -103,12 +121,17 @@ impl Service {
         keys.sort_by_cached_key(|key| rank(key));
         Self {
             rank,
+            order: match rank("é") == rank("e\u{301}") {
+                true => Order::Composed,
+                false => Order::Bytes,
+            },
             keys: RefCell::new(keys),
             mistake: None,
             only: None,
             blanks: false,
             short: false,
             changes: RefCell::default(),
+            many: 1,
             random: RefCell::new(Random(1)),
             uneven: false,
             begins: false,
@@ -122,8 +145,10 @@ impl Service {
     fn change(&self) {
         let (removed, added) = &mut *self.changes.borrow_mut();
         let mut keys = self.keys.borrow_mut();
-        if let Some(key) = removed.pop() {
-            keys.retain(|other| *other != key);
+        let left = removed.len().saturating_sub(self.many);
+        let gone = removed.split_off(left);
+        if !gone.is_empty() {
+            keys.retain(|other| !gone.contains(other));
         }
         if let Some(key) = added.pop() {
             let at = keys.partition_point(|other| (self.rank)(other) < (self.rank)(&key));
@@ -291,8 +316,8 @@ async fn list(service: &Service, prefix: &str, most: usize) -> Result<Vec<String
         keys.push(entry.key);
         Ok(())
     };
-    let pruned = engine::enumerate_prefix(service, prefix, most, None, emit).await?;
-    assert!(pruned.is_empty());
+    let mut emit = emit;
+    enumerate(service, prefix, service.order, most, &mut emit).await?;
     assert!(service.peak.get() <= most, "{} at once", service.peak.get());
     Ok(keys)
 }
@@ -335,6 +360,12 @@ fn names(kind: &str, count: usize) -> Vec<String> {
         "small directories" => format!("p/user-{}/{}", i / 4, ["a", "b", "c", "d"][i % 4]),
         "pairs" => format!("p/{:06}{}", i / 2, ["", ".txt"][i % 2]),
         "starts of others" => format!("p/{}", i * 7),
+        // Each can be written in two ways. A service with both has to tell them apart.
+        "accents" => {
+            let letters = ["é", "e\u{301}", "ö", "o\u{308}", "e", "f", "o", "z", "1"];
+            let mut letter = || letters[random.below(letters.len())];
+            format!("p/{}{}{}{i}", letter(), letter(), letter())
+        }
         "one large directory" if i.is_multiple_of(10) => format!("p/{:x}/x", random.next()),
         "one large directory" => format!("p/batch/{i:07}"),
         "letters" => {
@@ -350,7 +381,7 @@ fn names(kind: &str, count: usize) -> Vec<String> {
     });
     names.collect()
 }
-const KINDS: [&str; 10] = [
+const KINDS: [&str; 11] = [
     "hexadecimal",
     "numbers",
     "short numbers",
@@ -359,6 +390,7 @@ const KINDS: [&str; 10] = [
     "small directories",
     "pairs",
     "starts of others",
+    "accents",
     "one large directory",
     "letters",
 ];
@@ -367,7 +399,7 @@ const KINDS: [&str; 10] = [
 async fn lists_every_key_once() {
     for kind in KINDS {
         for count in [0, 1, 999, 1000, 1001, 2500, 30_000] {
-            for (rank, order) in [(bytes as Rank, "bytes"), (r2, "R2")] {
+            for (rank, order) in [(bytes as Rank, "bytes"), (composed, "composed")] {
                 for most in [2, 32] {
                     let mut service = Service::new(names(kind, count.max(1)), rank);
                     if count == 0 {
@@ -390,23 +422,32 @@ async fn lists_every_key_once_or_fails_in_any_order() {
         (reversed as Rank, "reversed"),
         (ignoring_case, "ignoring case"),
         (scrambled, "scrambled"),
+        (once_r2, "once R2"),
+        (decomposed, "decomposed"),
+        (by_directory, "by directory"),
     ];
-    let mut listed_all = 0;
     for (rank, order) in orders {
+        let mut listed_all = 0;
         for kind in KINDS {
-            let mut service = Service::new(names(kind, 12_000), rank);
-            service.uneven = true;
-            service.begins = true;
-            match list(&service, "p/", 8).await {
-                Ok(listed) => {
-                    exact(&service, "p/", listed, &format!("{kind}, {order}"));
-                    listed_all += 1;
+            for seed in 0..10 {
+                let mut service = Service::new(names(kind, 12_000), rank);
+                // R2 has had another order, so it is not to be relied on.
+                service.order = Order::Composed;
+                service.uneven = true;
+                service.random = RefCell::new(Random(seed));
+                match list(&service, "p/", 8).await {
+                    Ok(listed) => {
+                        exact(&service, "p/", listed, &format!("{kind}, {order}"));
+                        listed_all += 1;
+                    }
+                    Err(error) => assert!(error.is::<Unordered>(), "{kind}, {order}: {error:#}"),
                 }
-                Err(error) => assert!(error.is::<Unordered>(), "{kind}, {order}: {error:#}"),
             }
         }
+        // Names of some kinds are in the same order as ever.
+        let same = !["reversed", "scrambled"].contains(&order);
+        assert_eq!(listed_all > 0, same, "{order}: {listed_all}");
     }
-    assert!(listed_all > 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -545,22 +586,32 @@ async fn keys_that_stay_are_listed_once_whatever_comes_together() {
             all.extend(markers);
         }
         let (mut go, mut come) = (Vec::new(), Vec::new());
-        let changing = random.below(3);
+        let changing = random.below(4);
+        // Many that are next to each other can go, as where a program cleans up.
+        let cleaned = match changing == 3 {
+            true => random.below(all.len())..all.len().min(random.below(all.len()) + 300),
+            false => 0..0,
+        };
         let mut stay: Vec<String> = Vec::new();
-        for key in all {
+        for (at, key) in all.into_iter().enumerate() {
             match random.below(50) {
+                _ if cleaned.contains(&at) => go.push(key),
                 0 if changing > 0 => go.push(key),
                 1 if changing > 0 => come.push(key),
                 _ => stay.push(key),
             }
         }
         let other: HashSet<String> = go.iter().chain(&come).cloned().collect();
-        go.sort_by_cached_key(|_| random.next());
+        if changing < 3 {
+            go.sort_by_cached_key(|_| random.next());
+        }
+        let many = if changing == 3 { 10 } else { 1 };
         if changing == 1 {
             come.sort_by_cached_key(|_| random.next());
         }
-        let order: Rank = [bytes, r2][random.below(2)];
+        let order: Rank = [bytes, composed][random.below(2)];
         let mut service = Service::new(stay.iter().chain(&go).cloned(), order);
+        service.many = many;
         service.changes = RefCell::new((go, come));
         service.uneven = random.below(4) > 0;
         service.begins = random.below(3) > 0;
@@ -572,9 +623,11 @@ async fn keys_that_stay_are_listed_once_whatever_comes_together() {
         let listed = list(&service, prefix, 2 + random.below(31)).await;
         let mut listed = match listed {
             Ok(listed) => listed,
-            // Where a range begins, all keys by which to know it can go at once.
+            // Where a range begins, all keys by which to know it can go at once. In byte
+            // order, they are not needed.
             Err(error) => {
                 assert!(changing > 0 && error.is::<Unordered>(), "{seed}: {error:#}");
+                assert_eq!(service.order, Order::Composed, "{seed}");
                 continue;
             }
         };

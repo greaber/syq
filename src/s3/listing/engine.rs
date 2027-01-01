@@ -3,6 +3,7 @@
 //! This implementation uses bounded page-sized work and the listing command's
 //! own pattern semantics; no upstream source is copied.
 use super::pattern::Pattern;
+use crate::s3::spelling::composed;
 use anyhow::{ensure, Context, Result};
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use serde::Serialize;
@@ -104,6 +105,32 @@ impl Page {
     }
 }
 
+/// An order in which a service lists keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::s3) enum Order {
+    /// That of their bytes.
+    Bytes,
+    /// That of their bytes once accents are composed. Cloudflare R2 lists like this, but
+    /// has had another order, so a listing has to show that it keeps to this.
+    Composed,
+}
+
+impl Order {
+    /// Whether `key` comes after `other`.
+    fn follows(self, key: &str, other: &str) -> bool {
+        match self {
+            Self::Bytes => key > other,
+            Self::Composed => composed(key) > composed(other),
+        }
+    }
+    /// Whether `entries` are in this order, and after `start`.
+    fn sorted(self, start: &str, entries: &[Entry]) -> bool {
+        let mut keys = entries.iter().map(|entry| entry.key.as_str());
+        keys.try_fold(start, |last, key| self.follows(key, last).then_some(key))
+            .is_some()
+    }
+}
+
 pub(in crate::s3) trait Store {
     fn ordered(&self) -> bool {
         true
@@ -128,11 +155,11 @@ pub(in crate::s3) trait Store {
         false
     }
 
-    /// Whether a listing that starts after a string returns the rest of the whole
-    /// listing. If not, or if it is not certain enough for the purpose, a prefix is
-    /// listed by directory.
-    fn joins(&self) -> bool {
-        true
+    /// The order of the keys, if the store is known to keep to it, and to return the
+    /// rest of the whole listing from any string on. Only then is a prefix listed in
+    /// ranges.
+    fn order(&self) -> Option<Order> {
+        None
     }
 
     fn page(
@@ -821,15 +848,14 @@ pub(in crate::s3) async fn enumerate_prefix(
         (1..=256).contains(&concurrency),
         "concurrency must be between 1 and 256"
     );
-    if concurrency > 1 && prune.is_none() && !store.slash_only() && store.joins() {
-        ranges::enumerate(store, prefix, concurrency, &mut emit).await?;
+    if let Some(order) = store.order().filter(|_| concurrency > 1 && prune.is_none()) {
+        ranges::enumerate(store, prefix, order, concurrency, &mut emit).await?;
         return Ok(Vec::new());
     }
     by_directory(store, prefix, concurrency, prune, &mut emit).await
 }
 
-/// [`enumerate_prefix`] for directory buckets, with directories to skip, and where
-/// ranges would not join.
+/// [`enumerate_prefix`] with directories to skip, and where the order is not known.
 ///
 /// A listing in parts fails with [`Unordered`] when keys arrive out of order
 /// after part of it was handed to others; with a concurrency of one, or a

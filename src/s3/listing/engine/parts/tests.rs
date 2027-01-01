@@ -178,7 +178,7 @@ async fn walked(
     store.peak.set(0);
     let started = tokio::time::Instant::now();
     let mut keys = Vec::new();
-    engine::by_directory(store, prefix, concurrency, prune, &mut |entry| {
+    engine::enumerate_prefix(store, prefix, concurrency, prune, |entry| {
         keys.push(entry.key);
         Ok(())
     })
@@ -415,7 +415,7 @@ async fn literal_prefix_enumeration_preserves_metacharacters_and_overlap() {
         .collect();
     for concurrency in [1, 4] {
         let mut actual = Vec::new();
-        engine::by_directory(&store, prefix, concurrency, None, &mut |entry| {
+        engine::enumerate_prefix(&store, prefix, concurrency, None, |entry| {
             actual.push(entry.key);
             Ok(())
         })
@@ -527,7 +527,7 @@ async fn directory_markers_do_not_stop_pruning_an_ignored_first_page() {
             probes: 4.into(),
         };
         let mut keys = Vec::new();
-        let pruned = engine::by_directory(&store, "tree/", 8, Some(&prune), &mut |entry| {
+        let pruned = engine::enumerate_prefix(&store, "tree/", 8, Some(&prune), |entry| {
             keys.push(entry.key);
             Ok(())
         })
@@ -774,7 +774,7 @@ async fn a_children_listing_that_misses_a_directory_ahead_loses_nothing() {
     // ones over, and stops only where the first of those begins.
     let store = Incomplete(Memory::new(tree(8, 2000)));
     let mut keys = Vec::new();
-    engine::by_directory(&store, "t/", 32, None, &mut |entry| {
+    engine::enumerate_prefix(&store, "t/", 32, None, |entry| {
         keys.push(entry.key);
         Ok(())
     })
@@ -824,7 +824,7 @@ async fn keys_out_of_order_stop_a_listing_in_parts() {
             pages: Cell::new(0),
         };
         let mut keys = BTreeSet::new();
-        let outcome = engine::by_directory(&store, "t/", concurrency, None, &mut |entry| {
+        let outcome = engine::enumerate_prefix(&store, "t/", concurrency, None, |entry| {
             assert!(keys.insert(entry.key));
             Ok(())
         })
@@ -871,7 +871,7 @@ async fn stores_without_key_order_are_listed_whole() {
     }
     let store = Unordered(Memory::new(tree(100, 300)));
     let mut keys = 0;
-    engine::by_directory(&store, "t/", 32, None, &mut |_| {
+    engine::enumerate_prefix(&store, "t/", 32, None, |_| {
         keys += 1;
         Ok(())
     })
@@ -900,7 +900,7 @@ async fn filtered_listings_leave_out_pruned_directories_at_the_end() {
     };
     let store = Memory::new(tree(8, 5000).chain(["t/d0007.txt".to_owned(), "t/zz".to_owned()]));
     let mut keys = Vec::new();
-    let mut pruned = engine::by_directory(&store, "t/", 32, Some(&prune), &mut |entry| {
+    let mut pruned = engine::enumerate_prefix(&store, "t/", 32, Some(&prune), |entry| {
         keys.push(entry.key);
         Ok(())
     })
@@ -936,7 +936,7 @@ async fn a_part_never_covers_a_pruned_directory_that_starts_like_it() {
         .chain((0..20_000).map(|i| format!("t/build/f{i:05}")));
     let store = Memory::new(keys);
     let mut keys = Vec::new();
-    let pruned = engine::by_directory(&store, "t/", 32, Some(&prune), &mut |entry| {
+    let pruned = engine::enumerate_prefix(&store, "t/", 32, Some(&prune), |entry| {
         keys.push(entry.key);
         Ok(())
     })
@@ -991,7 +991,7 @@ async fn keys_out_of_order_in_any_part_fail_a_divided_listing() {
         }
     }
     let store = Reversed(Memory::new(tree(100, 300)));
-    let outcome = engine::by_directory(&store, "t/", 32, None, &mut |_| Ok(())).await;
+    let outcome = engine::enumerate_prefix(&store, "t/", 32, None, |_| Ok(())).await;
     // The first listing stopped where it handed keys over, so a part out of
     // order may hide keys the first listing would have reached.
     assert!(outcome.unwrap_err().is::<engine::Unordered>());
@@ -1021,7 +1021,7 @@ async fn a_refused_request_for_children_leaves_the_listing_whole() {
     for keys in [flat.collect::<Vec<_>>(), tree(100, 300).collect()] {
         let store = Refusing(Memory::new(keys));
         let mut listed = BTreeSet::new();
-        engine::by_directory(&store, "t/", 32, None, &mut |entry| {
+        engine::enumerate_prefix(&store, "t/", 32, None, |entry| {
             assert!(listed.insert(entry.key));
             Ok(())
         })
@@ -1062,7 +1062,7 @@ async fn objects_out_of_order_beside_children_stop_dividing() {
     let keys = tree(100, 300).chain(["t/a.txt".to_owned(), "t/b.txt".to_owned()]);
     let store = Reversed(Memory::new(keys));
     let mut listed = BTreeSet::new();
-    engine::by_directory(&store, "t/", 32, None, &mut |entry| {
+    engine::enumerate_prefix(&store, "t/", 32, None, |entry| {
         assert!(listed.insert(entry.key));
         Ok(())
     })
@@ -1597,7 +1597,7 @@ async fn markers_come_before_what_is_in_their_directories() {
         };
         // Without ignored directories, a listing can hand all of them over at once.
         let prune = (ignored != "none").then_some(&prune);
-        engine::by_directory(&store, "d/", concurrency, prune, &mut |entry| {
+        engine::enumerate_prefix(&store, "d/", concurrency, prune, |entry| {
             for (slash, _) in entry.key.match_indices('/') {
                 let marker = &entry.key[..=slash];
                 let early = store.keys.contains(marker) && !reported.contains(marker);

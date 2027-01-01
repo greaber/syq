@@ -3,20 +3,16 @@
 //! A page of a listing names a thousand keys and the token of the next page,
 //! so one listing of a large directory takes a round trip for every thousand
 //! keys. Here several listings of the same prefix run at once. Each starts
-//! after another string (`StartAfter`), goes on with its tokens, and ends at
-//! the key that the next one started with.
+//! after another string (`StartAfter`), goes on with its tokens, and ends before
+//! the first key of the next one. If it comes there before that one has answered,
+//! it goes on, and that one is dropped.
 //!
-//! This relies on one thing: a listing that starts after a string returns the
-//! rest of what the whole listing returns, from some key on. A range ends where
-//! it has seen a key that the next range began with, so what the two return
-//! joins without a gap. If it comes there before the next one has answered, it
-//! goes on, and that one is dropped. Backblaze B2, Cloudflare R2, Google Cloud
-//! Storage, Tigris and AWS all behave like that, though R2 lists `a-1` before
-//! `a`. A service could also list in an order of its own, but compare bytes to
-//! find where to start. Such a listing would leave keys out. So where keys come
-//! in neither of the two orders ([`follows`]), or two ranges do not join even if
-//! the listing is asked once more, this fails with [`Unordered`], and the caller
-//! lists the prefix in another way.
+//! This relies on two things: a listing that starts after a string returns the
+//! rest of what the whole listing returns, and the keys come in a known order
+//! ([`Order`]). So only services are listed like this that have been seen to do
+//! both, with many kinds of names ([`crate::s3::listing::order`]). If keys come in
+//! another order after all, this fails with [`Unordered`], and the caller lists the
+//! prefix in another way.
 //!
 //! Where to start ranges is guessed from the names listed so far
 //! ([`Ranges::ahead`]), and from pages that name directories. The first names of
@@ -31,13 +27,11 @@
 //! directory before the listing has passed its marker: a guess only goes on
 //! from directories around a key that is reported, and one from the name of a
 //! directory starts before that name, so that its range has the marker.
-//! In an order other than bytes that can fail. The caller sees from the pages
-//! that they are out of order.
-use super::{check_page, read, Entry, Page, Store, Unordered};
+use super::{check_page, read, Entry, Order, Page, Store, Unordered};
 use anyhow::{ensure, Result};
 use futures_util::{future::Either, stream::FuturesUnordered, StreamExt};
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap},
     ops::Bound::{Excluded, Unbounded},
     ops::RangeInclusive,
 };
@@ -120,26 +114,11 @@ fn name_start(key: &str, end: usize) -> usize {
     slash.map_or(0, |slash| slash + 1)
 }
 
-/// Whether a listing can go on from the key `last` to `key`. Most list in the order
-/// of bytes, and Cloudflare R2 as if a byte just above `9` ended each key, so that
-/// `a` comes after `a1`. R2 also takes some names with accents for the same, and
-/// sorts them as if they were written the other way.
-fn follows(last: &str, key: &str) -> bool {
-    reaches(key, last) || !last.is_ascii() || !key.is_ascii()
-}
-
-/// Whether a listing that starts after `start` can have `key`, in either order.
-fn reaches(key: &str, start: &str) -> bool {
-    let rest = start.strip_prefix(key).map(str::as_bytes);
-    key > start || rest.is_some_and(|rest| rest.first().is_some_and(|&byte| byte <= b'9'))
-}
-
 /// A string that comes after names less than `start`, and before `start` and
 /// everything that begins with it, or as good as that.
 ///
-/// `start` itself would not do. R2 lists `a` after `a1`, so a listing that
-/// starts after `a` leaves that out there. A slash in place of the last
-/// character would make this a name in a directory, whose marker comes before.
+/// A slash in place of the last character would make this a name in a directory,
+/// whose marker comes before.
 fn just_before(start: &str) -> Option<String> {
     let last = start
         .bytes()
@@ -379,14 +358,10 @@ struct Range {
     /// what it starts after.
     last: String,
     passed: String,
-    /// Whether it asks once more what comes after its last key.
-    again: bool,
     /// The latest page that reported any, and how many did.
     sample: Option<Sample>,
     pages: usize,
-    /// Keys reported from the page on its way, and how many it should still bring.
-    /// Other ranges start after those.
-    told: HashSet<String>,
+    /// How many keys the page on its way should still bring. Others start after those.
     coming: f64,
     /// How often it has asked for a page.
     turn: usize,
@@ -408,10 +383,8 @@ impl Range {
             first: None,
             passed: last.clone(),
             last,
-            again: false,
             sample: None,
             pages: 0,
-            told: HashSet::new(),
             coming: 0.0,
             turn: 0,
             left: 0.0,
@@ -430,20 +403,18 @@ impl Range {
     fn divisible(&self) -> bool {
         matches!(self.state, State::Asked | State::Ready) && self.sample.is_some()
     }
-    /// Report these keys, which are not in byte order if `calm` is false.
-    fn report(&mut self, entries: Vec<Entry>, calm: bool, found: &mut Vec<Entry>) {
+    /// Report these keys, which come after all that it has reported.
+    fn report(&mut self, entries: Vec<Entry>, found: &mut Vec<Entry>) {
         let Some(last) = entries.last() else {
             return;
         };
-        if !calm || last.key > self.last {
-            self.last.clone_from(&last.key);
-        }
-        let mut keys: Vec<&str> = entries.iter().map(|entry| entry.key.as_str()).collect();
-        if !calm {
-            keys.sort_unstable();
-        }
+        self.last.clone_from(&last.key);
         // Few say less than those before them.
-        if self.sample.is_none() || keys.len() >= FEW as usize {
+        if self.sample.is_none() || entries.len() >= FEW as usize {
+            let mut keys: Vec<&str> = entries.iter().map(|entry| entry.key.as_str()).collect();
+            if !keys.is_sorted() {
+                keys.sort_unstable();
+            }
             self.sample = Some(Sample::new(&keys));
         }
         found.extend(entries);
@@ -471,6 +442,7 @@ struct Request {
 
 struct Ranges {
     prefix: String,
+    order: Order,
     /// The most requests at a time.
     most: usize,
     /// In the order of what they start after.
@@ -504,11 +476,12 @@ struct Ranges {
 }
 
 impl Ranges {
-    fn new(prefix: &str, most: usize) -> Self {
+    fn new(prefix: &str, order: Order, most: usize) -> Self {
         let mut all = Range::new(0, None, 0.0);
         all.state = State::Ready;
         Self {
             prefix: prefix.to_owned(),
+            order,
             most,
             ranges: vec![all],
             ids: 1,
@@ -559,23 +532,14 @@ impl Ranges {
     /// Note the first keys of a range. Returns whether they come after what it was to
     /// start after.
     fn starts_with(&mut self, at: usize, entries: &[Entry]) -> bool {
-        let of_all = self.ranges[0]
-            .first
-            .as_ref()
-            .and_then(|first| first.first());
-        let again = at > 0 && entries.first().map(|first| &first.key) == of_all;
         let range = &mut self.ranges[at];
-        let after = range.after.as_deref().unwrap_or_default();
-        let later = entries.first().is_some_and(|first| *first.key > *after);
-        if let Some(first) = entries.first().filter(|_| !later && at > 0) {
-            if again || !reaches(&first.key, after) {
-                // R2 sorts some names with accents as if they were written otherwise.
-                self.refused |= first.key.is_ascii() && after.is_ascii();
+        if let (Some(first), Some(after)) = (entries.first(), &range.after) {
+            if !self.order.follows(&first.key, after) {
+                self.refused = true;
                 return false;
             }
         }
-        // The range before can have reported the ones after that.
-        let first = entries.iter().take(if later { FIRST_KEYS } else { 1 });
+        let first = entries.iter().take(FIRST_KEYS);
         range.first = Some(first.map(|entry| entry.key.clone()).collect());
         if let Some(first) = entries.first() {
             for (place, &byte) in first.key.as_bytes().iter().enumerate() {
@@ -609,21 +573,17 @@ impl Ranges {
         let Some(at) = self.ranges.iter().position(asked) else {
             return Ok(());
         };
-        let calm = entries.is_sorted_by(|a, b| a.key < b.key)
-            && entries
-                .first()
-                .is_some_and(|first| first.key > self.ranges[at].last)
+        let range = &self.ranges[at];
+        let fits = !entries.is_empty()
+            && self.order.sorted(&range.last, &entries)
             && entries
                 .iter()
                 .all(|entry| entry.key.starts_with(&self.prefix));
-        if !calm {
+        if !fits || (range.first.is_none() && !self.starts_with(at, &entries)) {
             // The whole page will show what to make of it.
             return Ok(());
         }
-        if self.ranges[at].first.is_none() {
-            self.starts_with(at, &entries);
-        }
-        let (own, over) = self.own(at, &entries, true)?;
+        let (own, over) = self.own(at, &entries)?;
         entries.truncate(own);
         self.proved(at, own, !over);
         if over && own == 0 && at > 0 && self.ranges[at].bare() {
@@ -631,10 +591,7 @@ impl Ranges {
             return Ok(());
         }
         let range = &mut self.ranges[at];
-        range
-            .told
-            .extend(entries.iter().map(|entry| entry.key.clone()));
-        range.report(entries, true, found);
+        range.report(entries, found);
         if over {
             // The rest of the page is the next range's.
             range.state = State::Ending;
@@ -646,12 +603,13 @@ impl Ranges {
     }
 
     /// How many of a range's next keys are its own, and whether the next range
-    /// begins after them. `calm` tells whether they are in byte order.
-    fn own(&mut self, at: usize, entries: &[Entry], calm: bool) -> Result<(usize, bool)> {
+    /// begins after them.
+    fn own(&mut self, at: usize, entries: &[Entry]) -> Result<(usize, bool)> {
         while let Some(next) = self.ranges.get(at + 1) {
-            let stop = next.after.as_deref().unwrap_or_default();
+            let after = next.after.as_deref().unwrap_or_default();
             let Some(first) = &next.first else {
-                if calm && !entries.iter().any(|entry| reaches(&entry.key, stop)) {
+                let last = entries.last();
+                if !last.is_some_and(|last| self.order.follows(&last.key, after)) {
                     break;
                 }
                 // This range is there before the next one has shown anything. That
@@ -660,26 +618,15 @@ impl Ranges {
                 self.ranges.remove(at + 1);
                 continue;
             };
-            let least = first.iter().min().filter(|_| calm);
-            let from = least.map_or(0, |least| {
-                entries.partition_point(|entry| entry.key < *least)
-            });
-            let mut later = entries[from..].iter();
-            if let Some(more) = later.position(|entry| first.contains(&entry.key)) {
-                return Ok((from + more, true));
-            }
-            // It goes on if the next one's keys can still come.
-            let last = first.last().map_or("", |last| last.as_str());
-            let past = |entry: &Entry| entry.key.as_str() > last && !entry.key.starts_with(last);
-            if !entries[from..].iter().any(past) {
+            let start = first.first().map_or(after, |first| first.as_str());
+            let own = entries.partition_point(|entry| self.order.follows(start, &entry.key));
+            let Some(beyond) = entries.get(own) else {
                 break;
-            }
-            // All of those are gone. The next one has any others that come after what it
-            // started after. R2 has some of these before that.
-            let before = |entry: &Entry| entry.key.starts_with(stop);
-            ensure!(calm && !entries.iter().any(before), Unordered);
-            let own = entries.iter().position(|entry| reaches(&entry.key, stop));
-            return Ok((own.unwrap_or(entries.len()), true));
+            };
+            // Its first key can be gone by now, but hardly all that were noted.
+            let sure = self.order == Order::Bytes || first.contains(&beyond.key);
+            ensure!(sure, Unordered);
+            return Ok((own, true));
         }
         Ok((entries.len(), false))
     }
@@ -707,6 +654,7 @@ impl Ranges {
             return Ok(());
         };
         let mut entries = page.entries;
+        let one = self.ranges.len() == 1;
         let range = &mut self.ranges[at];
         if range.state == State::Done {
             return Ok(());
@@ -716,6 +664,12 @@ impl Ranges {
         if entries.is_empty() && range.token.is_some() {
             // If some of its keys are reported, those can be on the next one.
             range.state = State::Ready;
+            return Ok(());
+        }
+        if one && range.token.is_none() && range.bare() {
+            // This is all, in whatever order.
+            range.state = State::Done;
+            found.append(&mut entries);
             return Ok(());
         }
         if range.first.is_none() {
@@ -728,40 +682,17 @@ impl Ranges {
                 return Ok(());
             }
         }
-        // The order does not matter where this is all.
-        let all = self.ranges.len() == 1 && self.ranges[at].token.is_none();
         let range = &mut self.ranges[at];
-        let mut last = &range.passed;
-        let calm = entries
-            .iter()
-            .all(|entry| &entry.key > std::mem::replace(&mut last, &entry.key));
-        ensure!(calm || !range.again, Unordered);
-        for entry in &entries {
-            ensure!(all || follows(&range.passed, &entry.key), Unordered);
-            range.passed.clone_from(&entry.key);
+        ensure!(self.order.sorted(&range.passed, &entries), Unordered);
+        if let Some(last) = entries.last() {
+            range.passed.clone_from(&last.key);
         }
-        // Without those that came first. If the page had to be asked for again, some of
-        // those can be gone, and it can end before others.
-        let told = entries
-            .iter()
-            .rposition(|entry| range.told.contains(&entry.key));
-        let told = told.map_or(0, |last| last + 1);
-        for entry in entries.drain(..told) {
-            range.told.remove(&entry.key);
-        }
-        if !range.told.is_empty() {
-            // Any others before the last of those are new, and the range before can
-            // have them. Names with accents do not always show whether they are.
-            let last = &range.last;
-            let known = |key: &str| key.is_ascii() && last.is_ascii();
-            let clear = |entry: &Entry| reaches(&entry.key, last) || known(&entry.key);
-            ensure!(entries.iter().all(clear), Unordered);
-            entries.retain(|entry| reaches(&entry.key, last));
-            if !entries.is_empty() {
-                range.told.clear();
-            }
-        }
-        let (own, over) = self.own(at, &entries, calm)?;
+        // Without those that came first. If the page had to be asked for again, it can
+        // have others between them, which are new, or end before the last of them.
+        let reported = |entry: &Entry| !self.order.follows(&entry.key, &range.last);
+        let told = entries.partition_point(reported);
+        entries.drain(..told);
+        let (own, over) = self.own(at, &entries)?;
         entries.truncate(own);
         self.proved(at, own + told, !over);
         self.pages += 1;
@@ -771,21 +702,16 @@ impl Ranges {
         }
         let range = &mut self.ranges[at];
         range.pages += 1;
-        range.report(entries, calm, found);
-        if over {
-            range.state = State::Done;
-        } else if range.token.is_some() {
-            range.state = State::Ready;
-        } else {
-            // The listing ends here.
+        range.report(entries, found);
+        range.state = match (over, &range.token) {
+            (false, Some(_)) => State::Ready,
+            _ => State::Done,
+        };
+        if !over && self.ranges[at].token.is_none() {
+            // The listing ends here. If a later range has keys, they are new.
             self.nothing_after(at + 1);
             let more = self.ranges.len() > at + 1;
-            let range = &mut self.ranges[at];
-            // If a later range has keys, they are new. Then this listing shows them,
-            // too, if asked once more.
-            ensure!(!more || !range.again, Unordered);
-            range.again = more;
-            range.state = if more { State::Ready } else { State::Done };
+            ensure!(!more || self.order == Order::Bytes, Unordered);
         }
         self.expect_around(at);
         Ok(())
@@ -798,16 +724,12 @@ impl Ranges {
         let Some(at) = self.ranges.iter().position(|range| range.id == id) else {
             return Ok(());
         };
-        let turned_down = super::turned_down(&error);
         if at > 0 && self.ranges[at].first.is_none() {
-            self.refused |= turned_down;
+            self.refused |= super::turned_down(&error);
             self.drop_guess(at);
             return Ok(());
         }
-        Err(match self.ranges[at].again && turned_down {
-            true => error.context(Unordered),
-            false => error,
-        })
+        Err(error)
     }
 
     /// A listing has shown that no key is after what the range `at` starts after.
@@ -1089,14 +1011,12 @@ impl Ranges {
                 range.coming = PAGE as f64;
                 range.turn += 1;
                 self.active += 1;
-                let token = range.token.take();
-                let again = range.again && token.is_none();
                 requests.push(Request {
                     id: range.id,
                     turn: range.turn,
                     directory: None,
-                    after: again.then(|| range.last.clone()),
-                    token,
+                    after: None,
+                    token: range.token.take(),
                 });
                 self.expect(at);
             }
@@ -1104,16 +1024,19 @@ impl Ranges {
         self.ask_for_directories(false, &mut requests);
         // From the last one, so that each comes right after the range it was made for.
         for (after, hoped, directory) in self.guesses(self.most - self.active).into_iter().rev() {
-            let starts_before = |range: &Range| range.after.as_ref().is_none_or(|it| *it < after);
+            let follows = |start: &str| self.order.follows(&after, start);
+            let starts_before = |range: &Range| range.after.as_deref().is_none_or(follows);
             let at = self.ranges.partition_point(starts_before);
             let before = &self.ranges[at - 1];
             // Only directories are known to come after what has not been seen. The last
             // key need not be in the sample.
             let sampled = before.sample.as_ref().map(|sample| &sample.last);
             let fits = (before.divisible() || (before.unseen() && directory))
-                && !reaches(&before.last, &after)
+                && follows(&before.last)
                 && sampled.is_none_or(|last| *last < after)
-                && self.stop(at - 1).is_none_or(|stop| *after < *stop);
+                && self
+                    .stop(at - 1)
+                    .is_none_or(|stop| self.order.follows(stop, &after));
             if !fits {
                 continue;
             }
@@ -1261,10 +1184,11 @@ enum Answer {
 pub(super) async fn enumerate(
     store: &impl Store,
     prefix: &str,
+    order: Order,
     most: usize,
     emit: &mut impl FnMut(Entry) -> Result<()>,
 ) -> Result<()> {
-    let mut ranges = Ranges::new(prefix, most);
+    let mut ranges = Ranges::new(prefix, order, most);
     let mut active = FuturesUnordered::new();
     let mut found = Vec::new();
     #[cfg(debug_assertions)]
