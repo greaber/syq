@@ -315,6 +315,51 @@ fn expensive_connections_do_not_hold_the_uploads_back() {
     assert!(slow.is_empty(), "{slow:#?}");
 }
 
+/// Connections that take a service milliseconds each do not hold back uploads that can share
+/// them, also if a slow path holds the uploads up.
+#[test]
+fn uploads_that_share_connections_start_whatever_these_cost() {
+    let far = Service {
+        round: 0.033,
+        answer: 0.15,
+        ..FREE
+    };
+    let varies = Service {
+        varies: true,
+        ..far
+    };
+    // 20 Mbit/s. A shared connection drops nothing that waits in line.
+    let slow = Service {
+        request: 0.0022,
+        ..far
+    };
+    let mut times = Vec::new();
+    for (files, service, most) in [
+        (2000, far, 1.4),
+        (8192, far, 1.4),
+        (8192, varies, 1.2),
+        (4000, slow, 1.1),
+    ] {
+        let best = [256, 1024, 2048, 4096]
+            .map(|requests| simulate(fixed(requests, files, service)))
+            .into_iter()
+            .fold(f64::INFINITY, f64::min);
+        for seems in [COST, 0.0088] {
+            let took = simulate(async {
+                let budget = new_budget(None, None);
+                let round = Duration::from_secs_f64(service.round);
+                let opening = Opening::new(files, SIZE, round).sharing(true);
+                budget.open(opening, 4096, move || told(seems, seems));
+                upload(&budget, files, service).await
+            });
+            if took > most * best {
+                times.push(format!("{took:.2} s, not {best:.2}: {files}, {service:?}"));
+            }
+        }
+    }
+    assert!(times.is_empty(), "{times:#?}");
+}
+
 /// The connections that were opened ahead may have been held up by something else. A
 /// few files take longer then, but many do not take as much longer.
 #[test]

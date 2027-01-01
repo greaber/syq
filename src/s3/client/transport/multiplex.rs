@@ -722,7 +722,11 @@ impl Turn {
         } else if let (Some(opened), Some(pools)) = (opened, &self.opening) {
             let (ready, setup) = opened?;
             let socket = match ready {
-                Ready::Shared(socket) => socket,
+                Ready::Shared(socket) => {
+                    let ahead = &pools.connect.ahead;
+                    ahead.http2(request.uri(), Socket::streams(&socket));
+                    socket
+                }
                 Ready::Single(stream) => {
                     pools.connect.ahead.http1(request.uri());
                     {
@@ -965,6 +969,15 @@ async fn put(
 }
 
 impl Socket {
+    /// Tells how many requests the peer allows at once now, as long as this is open.
+    fn streams(this: &Arc<Self>) -> impl Fn() -> usize + Send + use<> {
+        let socket = Arc::downgrade(this);
+        move || {
+            let open = socket.upgrade();
+            let open = open.filter(|socket| !socket.retired.load(Relaxed));
+            open.map_or(0, |socket| socket.sender.current_max_send_streams())
+        }
+    }
     pub(super) async fn start(stream: Stream) -> Result<Arc<Self>, ConnectorError> {
         let (sender, mut driver) = h2::client::Builder::new()
             .enable_push(false)

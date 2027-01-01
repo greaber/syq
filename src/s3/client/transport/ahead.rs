@@ -98,6 +98,9 @@ struct State {
     moved: bool,
     /// The small-object pool has chosen HTTP/1.1 for this destination.
     http1: bool,
+    /// Or it has opened a connection for HTTP/2. This tells how many requests the service
+    /// allows on that at once now, which is none if it has closed.
+    streams: Option<Streams>,
     round: Option<Duration>,
     /// Hyper pools connections by scheme and authority. The source and
     /// destination buckets can have different hostnames on the same service.
@@ -110,6 +113,10 @@ struct State {
     /// The last ones that were opened together.
     together: Option<Arc<Together>>,
 }
+
+type Streams = Box<dyn Fn() -> usize + Send>;
+/// The fewest requests on each connection for which these no longer count.
+const MANY: usize = 8;
 
 /// What it takes to open one of many connections, in seconds.
 #[derive(Clone, Copy, Debug)]
@@ -471,6 +478,25 @@ impl Ahead {
             state.round = Some(round);
             self.open(&mut state);
         }
+    }
+    /// Whether the service is known to let many small requests share each connection. What a
+    /// connection costs says nothing about such a request then.
+    pub fn shares(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        !state.http1 && state.streams.as_ref().is_some_and(|now| now() >= MANY)
+    }
+    /// A connection to `to` uses HTTP/2. The first one that stays open tells for all, as later
+    /// ones do not know yet how many `streams` they may have.
+    pub(super) fn http2(&self, to: &http::Uri, streams: impl Fn() -> usize + Send + 'static) {
+        let mut state = self.state.lock().unwrap();
+        if state.leads(to) && state.streams.as_ref().is_none_or(|now| now() == 0) {
+            state.streams = Some(Box::new(streams));
+        }
+    }
+    /// As if the first one had so many.
+    #[cfg(test)]
+    pub fn sharing(&self, streams: usize) {
+        self.state.lock().unwrap().streams = Some(Box::new(move || streams));
     }
     pub(super) fn http1(&self, to: &http::Uri) {
         let mut state = self.state.lock().unwrap();

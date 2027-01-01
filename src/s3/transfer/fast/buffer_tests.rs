@@ -1573,6 +1573,36 @@ async fn tiny_uploads_start_by_what_their_connections_cost() {
     assert_eq!(first, most);
 }
 
+/// A service can take far longer for a connection than for an upload. That does not hold back
+/// uploads that share connections.
+#[tokio::test(start_paused = true)]
+async fn tiny_uploads_that_share_connections_do_not_go_by_what_these_cost() {
+    crate::raise_nofile();
+    let limit = |streams, files, larger: Option<u64>| {
+        let (engine, _temp) = route_engine("upload", &[]);
+        engine.tuning.observe_control(Duration::from_millis(300));
+        let ahead = engine.tuning.ahead();
+        ahead.opened(256, Duration::from_millis(33), Duration::from_micros(4400));
+        if let Some(streams) = streams {
+            ahead.sharing(streams);
+        }
+        let files = std::iter::repeat_n(4096, files).chain(larger);
+        let most = engine.object_workers(files).unwrap().objects;
+        (engine.tuning.request_limit(), most)
+    };
+    let (shared, most) = limit(Some(100), 8192, None);
+    assert_eq!(shared, most.min(1024));
+    // A few requests for each connection, or a connection that has closed, change nothing.
+    for streams in [None, Some(7), Some(0)] {
+        assert_eq!(limit(streams, 8192, None).0, 32, "{streams:?}");
+    }
+    // Beside a file of a megabyte, they start with as many as if nothing told what one costs.
+    let larger = Some(1 << 20);
+    assert_eq!(limit(None, 70_000, larger).0, 32);
+    let (shared, most) = limit(Some(100), 70_000, larger);
+    assert_eq!(shared, most.min(tuning::small_object_room(1 << 20)));
+}
+
 #[test]
 fn far_small_uploads_start_with_at_most_2048_requests_below_32_ms() {
     // Only a capacity above 2,048 shows the lower start; raise the soft

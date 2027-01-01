@@ -472,9 +472,8 @@ impl Tuning {
     /// Keep a slower start that the connections opened ahead already suggest.
     pub fn opens_fewer(&self, files: usize, size: u64) -> bool {
         let ahead = &self.control.ahead;
-        ahead
-            .tells()
-            .is_some_and(|round| Opening::new(files, size, round).starts_below_usual(ahead.cost()))
+        let round = ahead.tells().filter(|_| !ahead.shares());
+        round.is_some_and(|round| Opening::new(files, size, round).starts_below_usual(ahead.cost()))
     }
     /// Start a batch of `files` tiny uploads of `size` bytes on average, whose memory
     /// and descriptors allow `ceiling` requests in flight at once. Returns whether
@@ -484,7 +483,7 @@ impl Tuning {
         let Some(round) = ahead.tells() else {
             return false;
         };
-        let opening = Opening::new(files, size, round);
+        let opening = Opening::new(files, size, round).sharing(ahead.shares());
         self.requests.open(opening, ceiling, move || ahead.cost());
         true
     }

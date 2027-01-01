@@ -1240,6 +1240,25 @@ async fn comparison_heads_reuse_the_listing_connection_without_reading_object_by
 }
 
 #[tokio::test]
+async fn the_first_listing_tells_whether_uploads_can_share_connections() {
+    for (streams, shares) in [(100, true), (1, false)] {
+        let peer = Peer::start(streams).await;
+        assert!(!peer.ahead.shares());
+        let list = peer.url.replace("/one%20two?versionId=x", "?list-type=2");
+        let response = get(&peer.client, &list).await.unwrap();
+        assert_eq!(peer.ahead.shares(), shares, "{streams}");
+        // Not once it has closed.
+        for origin in peer.pools.origins.lock().unwrap().values() {
+            for socket in &origin.lock().unwrap().ready {
+                socket.retired.store(true, Relaxed);
+            }
+        }
+        assert!(!peer.ahead.shares());
+        drop(response);
+    }
+}
+
+#[tokio::test]
 async fn first_listing_hands_an_http1_connection_back_for_reuse() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     for alpn in [vec![b"http/1.1".to_vec()], vec![]] {
