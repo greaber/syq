@@ -181,6 +181,24 @@ async fn open(address: SocketAddr, lowest: Option<u16>) -> io::Result<TcpStream>
     Ok(stream)
 }
 
+/// An address that refuses connections, as long as the connection that it is one end of is
+/// there. If the port had only been free a moment ago, others could listen on it now. Its
+/// own socket is bound first, or one that connects to it could be given the same port, and
+/// Linux would connect it to itself. And macOS does not answer for a socket that is bound,
+/// but neither connected nor listening.
+#[cfg(test)]
+pub(in crate::s3) async fn closed_port() -> ([TcpStream; 2], SocketAddr) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let here = socket
+        .connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (there, address) = listener.accept().await.unwrap();
+    ([here, there], address)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,10 +244,7 @@ mod tests {
     /// order the addresses come.
     #[tokio::test]
     async fn an_address_that_can_be_reached_tells_more_than_one_that_cannot() {
-        let closed = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.local_addr().unwrap()
-        };
+        let (_held, closed) = closed_port().await;
         // Linux and macOS refuse to connect to it over TCP before they send anything.
         let nowhere: SocketAddr = "[ff02::1]:443".parse().unwrap();
         let alone = connect(vec![nowhere], None).await.unwrap_err();
