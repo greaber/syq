@@ -849,7 +849,7 @@ pub struct FsOps {
     comparison_window: Option<ComparisonWindow>,
     /// How long the next small-file read may take (`Conn::limit_small_read`).
     pub(crate) small_read_limit: Option<std::time::Duration>,
-    /// Scratch space for range reads and block comparisons on this connection.
+    /// Scratch space for range reads and for hashing blocks and whole files.
     /// A served range can give its allocation back once sent (`reuse_read_buffer`).
     read_buffer: Option<Vec<u8>>,
     /// A local source can lend its range buffer to the outgoing compressor.

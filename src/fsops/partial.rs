@@ -3693,7 +3693,7 @@ impl FsOps {
         Ok((data, hash))
     }
 
-    /// Keep a sent range's allocation for another range or block comparison.
+    /// Keep a sent range's allocation for another range or for hashing.
     /// Keep at most one, no larger than a read may be.
     pub(crate) fn reuse_read_buffer(&mut self, buffer: Vec<u8>) {
         if self.read_buffer.is_none() && buffer.capacity() as u64 <= MAX_READ_BYTES {
