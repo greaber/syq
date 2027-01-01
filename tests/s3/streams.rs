@@ -111,3 +111,18 @@ fn file_descriptors_preserve_metadata_and_skip_newer_objects() {
 fn existing_stream_destinations_obey_policy() {
     scenario("existing-policy");
 }
+
+/// Also while syq waits for the service to close the connections of a big copy.
+#[test]
+fn a_copy_ends_as_it_has_reported_whenever_a_signal_comes() {
+    // Its output shows how far it got, even if it is ended for taking too long.
+    let ended = Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/object-storage/goodbye.py"
+        ))
+        .args([env!("CARGO_BIN_EXE_syq"), "signals"])
+        .status()
+        .expect("run local goodbye fixture");
+    assert!(ended.success(), "{ended}");
+}

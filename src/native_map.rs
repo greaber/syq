@@ -19,7 +19,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::cli::{native_basename, Args, SourceSelection};
-use crate::fsops::{PinnedSource, SourceSelector};
+use crate::fsops::{joined, PinnedSource, SourceSelector};
 use crate::proto::{Entry, Kind, OperatorSymlinkPolicy, SourceLeafIdentity, SourceRootBase};
 use crate::rooted::{PinnedPath, Root, OPERATOR_SYMLINK_FOLLOW_ADVICE};
 use crate::scan::ahead::{Directory, Order, Reader, Reading};
@@ -121,10 +121,16 @@ impl<W: Write> Emitter<'_, W> {
         s3_last_modified: Option<i64>,
     ) -> Result<()> {
         crate::mapping::validate_manifest_path(src, "src")?;
-        crate::mapping::validate_manifest_path(dst, "dst")?;
+        let (src, dst) = if src == dst {
+            let path = utf8(src)?;
+            (path, path)
+        } else {
+            crate::mapping::validate_manifest_path(dst, "dst")?;
+            (utf8(src)?, utf8(dst)?)
+        };
         let record = MapRecord {
-            src: tagged(utf8(src)?),
-            dst: tagged(utf8(dst)?),
+            src: tagged(src),
+            dst: tagged(dst),
             kind: kind.filter(|_| self.fields.contains(&Field::Kind)),
             size: size.filter(|_| self.fields.contains(&Field::Size)),
             mtime: mtime.filter(|_| self.fields.contains(&Field::Mtime)),
@@ -342,10 +348,9 @@ fn emit_selection(
     destination_prefix: &[u8],
     out: &mut Emitter<'_, impl Write>,
 ) -> Result<()> {
-    let contents = location.selection == SourceSelection::Contents;
     let (metadata, root_entry) = selected_root(&selection)?;
     check_selected_root(location, root_entry.kind)?;
-    if !contents {
+    if location.selection != SourceSelection::Contents {
         emit(
             out,
             &selection.emitted_source,
@@ -361,7 +366,6 @@ fn emit_selection(
         metadata,
         &selection.emitted_source,
         destination_prefix,
-        contents,
         out,
     )
 }
@@ -376,31 +380,34 @@ fn walk_directory(
     metadata: crate::rooted::RootMetadata,
     source_prefix: &[u8],
     destination_prefix: &[u8],
-    contents: bool,
     out: &mut Emitter<'_, impl Write>,
 ) -> Result<()> {
     let mut reader = Reader::new(Reading {
         bases: vec![(root, relative, Some(metadata.dev))],
         ignore: None,
         report_ignored: false,
-        link_targets: out.policy.selection.is_some(),
+        link_targets: out.policy.uses_source_link_target(),
         depth: None,
         selects: None,
         order: Order::Nested,
         hold: None,
     });
+    // Both prefixes are empty with --srcs-in. A named source may also
+    // have the same path on both sides.
+    let same = source_prefix == destination_prefix;
+    let (mut src, mut dst) = (Vec::new(), Vec::new());
     let mut pending = vec![Work::Directory(reader.start(b"", metadata))];
     while let Some(work) = pending.pop() {
         match work {
             Work::Entry(entry, directory) => {
                 let relative = &entry.path;
-                if contents {
-                    emit(out, relative, relative, &entry)?;
+                let source = joined(source_prefix, relative, &mut src);
+                let destination = if same {
+                    source
                 } else {
-                    let source = join_rel(source_prefix, relative);
-                    let destination = join_rel(destination_prefix, relative);
-                    emit(out, &source, &destination, &entry)?;
-                }
+                    joined(destination_prefix, relative, &mut dst)
+                };
+                emit(out, source, destination, &entry)?;
                 pending.extend(directory.map(Work::Directory));
             }
             Work::Directory(directory) => {
@@ -475,17 +482,6 @@ fn utf8(path: &[u8]) -> Result<&str> {
     })
 }
 
-fn join_rel(prefix: &[u8], name: &[u8]) -> Vec<u8> {
-    if prefix.is_empty() {
-        return name.to_vec();
-    }
-    let mut joined = Vec::with_capacity(prefix.len() + 1 + name.len());
-    joined.extend_from_slice(prefix);
-    joined.push(b'/');
-    joined.extend_from_slice(name);
-    joined
-}
-
 fn display(path: &[u8]) -> String {
     Path::new(OsStr::from_bytes(path)).display().to_string()
 }
@@ -493,6 +489,26 @@ fn display(path: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_both_paths_before_encoding_a_mapping() {
+        let mut bytes = Vec::new();
+        let mut emitter = Emitter {
+            out: &mut bytes,
+            fields: &[],
+            policy: crate::expression::Policy::default(),
+        };
+        for (src, dst, message) in [
+            (b"/bad".as_slice(), b"/bad".as_slice(), "src path"),
+            (b"\xff", b"\xff", "not valid UTF-8"),
+            (b"\xff", b"../bad", "dst path"),
+            (b"good", b"\xfe", "not valid UTF-8"),
+        ] {
+            let error = emitter.entry(src, dst, None, None, None, None).unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+        }
+        assert!(bytes.is_empty());
+    }
 
     /// Everything in a directory has been read before any of it is printed, also
     /// in one that is read in parts, so an entry that goes missing meanwhile

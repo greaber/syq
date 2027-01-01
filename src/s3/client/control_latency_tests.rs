@@ -6,6 +6,7 @@ use aws_smithy_runtime_api::client::{
 };
 use aws_smithy_types::body::SdkBody;
 use std::sync::Arc;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 #[derive(Debug, Clone)]
 struct Responses;
@@ -262,4 +263,50 @@ async fn latency_leaves_out_the_wait_for_a_signature() {
     let sample = Duration::from_nanos(control.fastest());
     assert!(sample >= STORAGE && sample < SIGNING / 2, "{sample:?}");
     authorizer.join().unwrap();
+}
+
+/// The time until a stuck connection is replaced says nothing of how soon the service answers.
+/// A copy can ask for HTTP/2 with its first listing, which then goes another way.
+#[tokio::test]
+async fn a_replaced_connection_does_not_make_the_service_look_far_away() {
+    for copies in [false, true] {
+        let (mut config, trust) = transport::certified();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let tls = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}", listener.local_addr().unwrap());
+        let ahead = Arc::<transport::Ahead>::default();
+        if copies {
+            ahead.copying();
+        }
+        let control = Arc::<ControlSamples>::default();
+        let trusting = transport::http_client_for(ahead, Some(trust), false);
+        let client = client(control.clone());
+        let config = client.config().to_builder();
+        let config = config.http_client(trusting).endpoint_url(url);
+        let client = Client::from_conf(config.force_path_style(true).build());
+        let service = async {
+            let _silent = listener.accept().await.unwrap();
+            let socket = listener.accept().await.unwrap().0;
+            let mut connection = tls.accept(socket).await.unwrap();
+            for _ in 0..2 {
+                let mut head = [0; 4096];
+                assert!(connection.read(&mut head).await.unwrap() > 0);
+                let body = "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
+                let length = body.len();
+                let answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n{body}");
+                connection.write_all(answer.as_bytes()).await.unwrap();
+                connection.flush().await.unwrap();
+            }
+        };
+        let listings = async {
+            for known in [false, true] {
+                let listing = client.list_objects_v2().bucket("bucket").send();
+                listing.await.unwrap();
+                assert_eq!(control.fastest() != u64::MAX, known, "{copies}");
+            }
+        };
+        tokio::join!(service, listings);
+        assert!(Duration::from_nanos(control.fastest()) < Duration::from_secs(1));
+    }
 }

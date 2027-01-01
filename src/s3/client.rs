@@ -42,13 +42,13 @@ use std::{collections::HashMap, sync::atomic::AtomicBool, time::Duration};
 pub(super) mod for_tests {
     pub(in crate::s3) use super::transport::{certified, http_client_for};
 }
-#[cfg(test)]
-pub(super) use transport::http_client;
 use transport::http_client_for;
 pub(super) use transport::{
-    callback_request, is_shortage, shares_header, shares_upload, whole_object, Ahead, Cost, Socket,
-    Waited,
+    callback_request, is_shortage, let_close, open_to, pile_up, shares_header, shares_upload, used,
+    whole_object, Ahead, Cost, Socket, Waited,
 };
+#[cfg(test)]
+pub(super) use transport::{client_with, http_client, left};
 
 // The SDK retries throttling only by known error codes in an XML body. HEAD
 // responses have no body, and some providers send HTTP 429 with other codes,
@@ -201,8 +201,9 @@ pub(super) fn long_response_timeouts() -> aws_sdk_s3::config::Builder {
 }
 
 /// Time HEAD and LIST responses to their headers, less any wait for a
-/// signature. One that had to wait for a local port tells nothing. Each is one
-/// small exchange, unlike data requests, whose duration follows their bodies.
+/// signature. One that had to wait for a local port tells nothing, nor does one
+/// while a stuck connection was replaced. Each is one small exchange, unlike
+/// data requests, whose duration follows their bodies.
 /// Only an answer about the object or listing counts: errors and throttling
 /// describe the service, and a redirect comes from a region that does not hold
 /// the bucket.
@@ -220,9 +221,10 @@ impl ControlLatency {
         }
     }
 }
-/// When a request was sent, and whether it is sure to open a connection.
+/// When a request was sent, whether it is sure to open a connection, and how many had been
+/// replaced by then.
 #[derive(Debug)]
-struct ControlStart(tokio::time::Instant, bool);
+struct ControlStart(tokio::time::Instant, bool, u64);
 impl aws_smithy_types::config_bag::Storable for ControlStart {
     type Storer = aws_smithy_types::config_bag::StoreReplace<Self>;
 }
@@ -372,8 +374,9 @@ impl Intercept for ControlLatency {
                 .seen_response
                 .load(std::sync::atomic::Ordering::Relaxed);
             let connects = !answered && TOGETHER.try_with(|()| ()).is_ok();
+            let now = tokio::time::Instant::now();
             cfg.interceptor_state()
-                .store_put(ControlStart(tokio::time::Instant::now(), connects));
+                .store_put(ControlStart(now, connects, transport::replaced()));
         }
         Ok(())
     }
@@ -394,8 +397,9 @@ impl Intercept for ControlLatency {
                 self.samples.observe_google();
             }
         }
-        if let Some(&ControlStart(start, connects)) = cfg.load::<ControlStart>() {
-            let held = response.extension::<transport::Held>().is_some();
+        if let Some(&ControlStart(start, connects, replaced)) = cfg.load::<ControlStart>() {
+            let held = response.extension::<transport::Held>().is_some()
+                || transport::replaced() != replaced;
             if !held && ((200..300).contains(&status) || status == 404) {
                 let signing = response
                     .extension::<super::authorization::SigningWait>()
