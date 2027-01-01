@@ -170,6 +170,28 @@ fn generation(object: &Stored) -> String {
     u64::from_str_radix(&digest[..15], 16).unwrap().to_string()
 }
 
+/// The name of the object that Cloudflare takes for `key`. Two names are one if they only
+/// differ in how letters with accents are encoded. If a request `renames` the object, it
+/// has this one from then on.
+fn at_cloudflare(state: &mut State, bucket: &str, key: &str, renames: bool) -> String {
+    let name = |key: &str| {
+        let form = icu_normalizer::ComposingNormalizerBorrowed::new_nfc();
+        form.normalize(key).into_owned()
+    };
+    let mut ids = state.objects.keys();
+    let there = ids.find(|(within, there)| within == bucket && name(there) == name(key));
+    let Some(there) = there.cloned() else {
+        return key.to_owned();
+    };
+    if !renames {
+        return there.1;
+    }
+    let object = state.objects.remove(&there).unwrap();
+    let id = (bucket.to_owned(), key.to_owned());
+    state.objects.insert(id, object);
+    key.to_owned()
+}
+
 /// What other clients do to the objects.
 type Change = fn(&mut State);
 
@@ -667,6 +689,17 @@ fn serve_store(
     let headers = match google {
         true => from_google(headers, &body),
         false => headers,
+    };
+    let cloudflare = service.ends_with(".cloudflarestorage.com");
+    let key = match cloudflare {
+        true => {
+            let renames = match method.as_str() {
+                "PUT" => !query.contains_key("uploadId") && !headers.contains_key("if-none-match"),
+                method => method == "POST" && query.contains_key("uploadId"),
+            };
+            at_cloudflare(&mut state.lock().unwrap(), &bucket, &key, renames)
+        }
+        false => key,
     };
     if method == "PUT"
         && faults.lock().unwrap().require_content_md5
@@ -1262,6 +1295,13 @@ fn serve_store(
                 None => (source.as_str(), None),
             };
             let (source_bucket, source_key) = source.split_once('/').unwrap();
+            let source_key = match cloudflare {
+                true => {
+                    let mut state = state.lock().unwrap();
+                    &*at_cloudflare(&mut state, source_bucket, source_key, false)
+                }
+                false => source_key,
+            };
             let held = faults.lock().unwrap().hold_copy.clone();
             if held.is_some() {
                 wait_for_release(held);
@@ -1284,7 +1324,7 @@ fn serve_store(
                 return reply(&mut socket, 400, &[], error, false);
             }
             // Cloudflare ignores the usual condition for a copy.
-            let must_be_new = match service.ends_with(".cloudflarestorage.com") {
+            let must_be_new = match cloudflare {
                 true => {
                     let condition = headers.get("cf-copy-destination-if-none-match");
                     condition.is_some_and(|v| v == "*")
@@ -1501,6 +1541,10 @@ fn serve_store(
             let mut state = state.lock().unwrap();
             for rest in xml.split("<Key>").skip(1) {
                 let key = rest.split("</Key>").next().unwrap().replace("&amp;", "&");
+                let key = match cloudflare {
+                    true => at_cloudflare(&mut state, &bucket, &key, false),
+                    false => key,
+                };
                 state.objects.remove(&(bucket.clone(), key.clone()));
                 response.push_str(&format!(
                     "<Deleted><Key>{}</Key></Deleted>",
@@ -3258,6 +3302,10 @@ mod unreadable_versions;
 #[cfg(debug_assertions)]
 #[path = "cross_provider/provider_copies.rs"]
 mod provider_copies;
+
+#[cfg(debug_assertions)]
+#[path = "cross_provider/spellings.rs"]
+mod spellings;
 
 // Only a debug build takes this store for one that speaks HTTPS.
 #[cfg(debug_assertions)]

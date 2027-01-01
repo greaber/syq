@@ -495,6 +495,9 @@ pub struct Jobs {
     /// One bit for each job whose first preparation found partials earlier
     /// copies left for it (`found_earlier_partials`).
     earlier_partials: Vec<u64>,
+    /// One bit for each destination checked in a group that needs
+    /// whole-file repair on the first attempt.
+    failed_digests: Vec<u64>,
     /// One bit for each job that has no snapshot file to link
     /// (`looked_up_snapshot`).
     snapshots_looked_up: Vec<u64>,
@@ -652,6 +655,16 @@ impl Jobs {
     /// left for it.
     pub fn has_earlier_partials(&self, idx: usize) -> bool {
         is_marked(&self.earlier_partials, idx)
+    }
+
+    pub fn failed_digest(&mut self, idx: usize) {
+        mark(&mut self.failed_digests, idx);
+    }
+
+    /// A grouped check saves the per-file check for this attempt only.
+    /// If the source changes, the next attempt checks for itself.
+    pub fn needs_digest_repair(&self, idx: usize) -> bool {
+        is_marked(&self.failed_digests, idx) && self[idx].attempt == 0
     }
 
     /// Record that job `idx` has no snapshot file to link: none matched, or
@@ -2374,6 +2387,30 @@ impl Sched {
             return PublicationGuard(None);
         }
         self.inner.lock().unwrap().large_publishing += 1;
+        PublicationGuard(Some(self.clone()))
+    }
+
+    /// A grouped check can finish a large file without starting any
+    /// ranges. Keep the work visible until the group ends, but release
+    /// its probe indices before another worker can take a requeued file.
+    pub fn begin_digest_checks(
+        self: &Arc<Self>,
+        first: usize,
+        peers: &[usize],
+    ) -> PublicationGuard {
+        if self.mixed_small_limit.load(Acquire) == u64::MAX {
+            return PublicationGuard(None);
+        }
+        let mut g = self.inner.lock().unwrap();
+        let before = g.large_probing.len();
+        g.large_probing.remove(&first);
+        for idx in peers {
+            g.large_probing.remove(idx);
+        }
+        if g.large_probing.len() == before {
+            return PublicationGuard(None);
+        }
+        g.large_publishing += 1;
         PublicationGuard(Some(self.clone()))
     }
 

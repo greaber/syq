@@ -5182,6 +5182,11 @@ impl Worker {
             return Ok(None);
         }
         if let Some(expected) = expected {
+            if self.compares_whole_here()
+                && self.sched.jobs.lock().unwrap().needs_digest_repair(idx)
+            {
+                return Ok(None);
+            }
             match self.dst.call(Request::ValidateDigest {
                 path: job.dst(),
                 expected,

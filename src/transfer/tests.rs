@@ -6839,6 +6839,221 @@ fn mixed_files_with_expected_hashes_all_go_in_groups() {
     }
 }
 
+fn local_digest_worker(size: u64) -> Worker {
+    use crate::hashing::{Digest, HashAlgorithm};
+    let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+    sched.set_small_file_limit(64 << 10);
+    sched.read_in_portions(true);
+    let mut expectations = std::collections::HashMap::new();
+    for name in [b"held", b"copy"] {
+        let mut job = pipeline_job(name, size);
+        let mut entry = job.entry.to_entry();
+        entry.ino += 1;
+        job.dst_entry = Some(entry);
+        expectations.insert(
+            name.to_vec(),
+            Digest::hash_bytes(HashAlgorithm::Sha256, b"contents"),
+        );
+        sched.push_file(job);
+    }
+    sched.scan_done();
+    let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+    worker.fast_batch_files = 64;
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.same_host = true;
+    opts.same_machine = true;
+    opts.dst_remote = false;
+    opts.local_devices.set([1].into()).unwrap();
+    opts.flags = flags::TIMES;
+    opts.matching_flags = flags::TIMES;
+    opts.mapping_expected_hashes = expectations;
+    worker.progress.files_total.store(2, Relaxed);
+    worker.progress.bytes_total.store(2 * size, Relaxed);
+    worker
+}
+
+#[test]
+fn local_expected_hashes_release_large_files_for_slow_read_tuning() {
+    use std::time::Instant;
+
+    const SIZE: u64 = 128 << 10;
+    let mut worker = local_digest_worker(SIZE);
+    worker.dst = Box::new(AnsweringConn {
+        answer: |request| match request {
+            Request::ValidateDigestBatch(files) => {
+                assert_eq!(files.len(), 2);
+                Response::DigestsValidated(vec![Ok(()), Ok(())])
+            }
+            Request::Apply { ops } => {
+                assert_eq!(ops.len(), 2);
+                Response::Applied(
+                    ops.iter()
+                        .map(|_| Ok(Applied::Metadata(MetadataOutcome::default())))
+                        .collect(),
+                )
+            }
+            other => panic!("unexpected destination request {other:?}"),
+        },
+        replies: Default::default(),
+    });
+    worker.src = Box::new(AnsweringConn {
+        answer: |request| {
+            let Request::StatMany { paths, .. } = request else {
+                panic!("unexpected source request {request:?}")
+            };
+            Response::Stats(
+                paths
+                    .iter()
+                    .map(|p| Some(pipeline_job(p, SIZE).entry.to_entry()))
+                    .collect(),
+            )
+        },
+        replies: Default::default(),
+    });
+    let sched = worker.sched.clone();
+    sched.note_slow_read(Instant::now(), (0, 0), 1);
+    assert_eq!(sched.slow_reads(), None);
+    worker.process_item(sched.next()).unwrap();
+    assert_eq!(worker.progress.files_unchanged.load(Relaxed), 2);
+    sched.note_slow_read(Instant::now(), (4096, 1), 1);
+    assert!(sched.slow_reads().is_some());
+}
+
+#[test]
+fn local_expected_hashes_recheck_each_file_after_a_group_refusal() {
+    let mut worker = local_digest_worker(8);
+    worker.dst = Box::new(AnsweringConn {
+        answer: |request| {
+            assert!(matches!(request, Request::ValidateDigestBatch(files) if files.len() == 2));
+            Response::Err("group refused".into())
+        },
+        replies: Default::default(),
+    });
+    worker.process_item(worker.sched.next()).unwrap();
+    for _ in 0..2 {
+        let Item::File(retry) = worker.sched.next() else {
+            panic!("expected retry")
+        };
+        assert!(worker.job(retry).compare_per_file);
+        assert!(!worker.job(retry).compared);
+        assert!(!worker.sched.jobs.lock().unwrap().needs_digest_repair(retry));
+        assert!(!worker.digest_candidate(retry));
+    }
+}
+
+#[test]
+fn local_expected_hashes_leave_slow_reads_and_block_reuse_on_the_per_file_path() {
+    let mut worker = local_digest_worker(8);
+    assert!(worker.digest_candidate(0));
+    worker.sched.jobs.lock().unwrap()[0].entry.dev = 2;
+    assert!(!worker.digest_candidate(0));
+    worker.sched.jobs.lock().unwrap()[0].entry.dev = 1;
+    let mut existing = worker.job(0).entry.to_entry();
+    existing.dev = 2;
+    worker
+        .sched
+        .jobs
+        .lock()
+        .unwrap()
+        .set_destination(0, existing.clone());
+    assert!(!worker.digest_candidate(0));
+    existing.dev = 1;
+    worker
+        .sched
+        .jobs
+        .lock()
+        .unwrap()
+        .set_destination(0, existing);
+    assert!(worker.digest_candidate(0));
+    Arc::get_mut(&mut worker.opts).unwrap().transfer_strategy =
+        crate::cli::TransferStrategy::AlignedBlock;
+    assert!(!worker.digest_candidate(0));
+}
+
+#[test]
+fn local_expected_hashes_group_matches_and_retry_only_the_mismatch() {
+    let mut worker = local_digest_worker(8);
+    Arc::get_mut(&mut worker.opts).unwrap().size_only = true;
+    let sched = worker.sched.clone();
+    worker.dst = Box::new(AnsweringConn {
+        answer: |request| match request {
+            Request::ValidateDigestBatch(files) => {
+                assert_eq!(files.len(), 2);
+                Response::DigestsValidated(
+                    files
+                        .iter()
+                        .map(|(path, _)| {
+                            if path == b"held-dst" {
+                                Ok(())
+                            } else {
+                                Err("different".into())
+                            }
+                        })
+                        .collect(),
+                )
+            }
+            Request::Apply { ops } => {
+                assert!(
+                    matches!(ops.as_slice(), [Op::SetFileMetaIfSame {path, ..}] if path == b"held-dst")
+                );
+                Response::Applied(vec![Ok(Applied::Metadata(MetadataOutcome::default()))])
+            }
+            other => panic!("unexpected destination request {other:?}"),
+        },
+        replies: Default::default(),
+    });
+    worker.src = Box::new(AnsweringConn {
+        answer: |request| {
+            let Request::StatMany { paths, .. } = request else {
+                panic!("unexpected source request {request:?}")
+            };
+            assert_eq!(paths, [b"held".to_vec()]);
+            Response::Stats(vec![Some(pipeline_job(b"held", 8).entry.to_entry())])
+        },
+        replies: Default::default(),
+    });
+    let Item::File(first) = sched.next() else {
+        panic!("expected work")
+    };
+    worker.process_item(Item::File(first)).unwrap();
+    assert_eq!(worker.progress.files_unchanged.load(Relaxed), 1);
+    let Item::File(retry) = sched.next() else {
+        panic!("expected repair")
+    };
+    assert_eq!(worker.job(retry).src(), b"copy");
+    assert!(!worker.digest_candidate(retry));
+    assert!(!worker.fast_eligible(retry));
+    assert!(sched.jobs.lock().unwrap().needs_digest_repair(retry));
+    let job = worker.job(retry);
+    assert!(worker.try_expected_match(retry, &job).unwrap().is_none());
+    // The source changed during the repair. With --compare size its new
+    // time still permits keeping a destination that now has the right hash.
+    let mut now = job.entry.to_entry();
+    now.mtime += 1;
+    sched.ranges_ready(retry, vec![]);
+    assert!(!worker
+        .source_unchanged(retry, &job, DestinationAtRecheck::Unpublished, Some(now))
+        .unwrap());
+    let Item::File(next) = sched.next() else {
+        panic!("expected new attempt")
+    };
+    assert_eq!(next, retry);
+    worker.dst = Box::new(AnsweringConn {
+        answer: |request| match request {
+            Request::ValidateDigest { path, .. } if path == b"copy-dst" => Response::Ok,
+            Request::Apply { ops } if ops.len() == 1 => {
+                Response::Applied(vec![Ok(Applied::Metadata(MetadataOutcome::default()))])
+            }
+            other => panic!("unexpected destination request {other:?}"),
+        },
+        replies: Default::default(),
+    });
+    assert!(worker
+        .try_expected_match(next, &worker.job(next))
+        .unwrap()
+        .is_some());
+}
+
 /// Files kept by their expected hashes carry their extended attributes in the
 /// request that sets their metadata, which must stay within a frame. When the
 /// check of a group's sources fails, each source is checked on its own.
