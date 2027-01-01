@@ -6,10 +6,8 @@
 //! reads too: it alone is enough for a small tree on fast storage, and the
 //! other threads start once it has spent `PATIENCE` reading.
 
-use super::{
-    inspect_descriptor_entries, inspection_takes_calls, sorted_directory_entries, Batching,
-};
-use crate::fsops::join;
+use super::{sorted_directory_entries, Batching};
+use crate::fsops::{join, rooted_entry_in_directory};
 use crate::proto::{Entry, Kind, PathBytes};
 use crate::rooted::{Listing, RelativePath, Root, RootDirectoryEntry, RootMetadata};
 use crate::sys::MODE_DIRECTORY;
@@ -37,6 +35,8 @@ const PATIENCE: Duration = Duration::from_micros(500);
 /// what else is open.
 const LOCAL_THREADS: usize = 8;
 const NETWORK_THREADS: usize = 32;
+const STAT_THREADS: usize = 8;
+const STAT_PAR_MIN: usize = 32;
 /// With a limit of so many descriptors, it does not matter how many are open.
 /// A copy of many named directories has two for each and scans each by itself,
 /// so counting them for every scan would take longer than small ones do.
@@ -295,6 +295,33 @@ struct Names {
     left_out: Vec<PathBytes>,
 }
 
+/// Whether inspecting an entry needs system calls. Entries with macOS bulk
+/// metadata skip the stat. A symlink may still need its target read and checked.
+fn inspection_takes_calls(entry: &RootDirectoryEntry, read_symlink_target: bool) -> bool {
+    entry
+        .metadata()
+        .is_none_or(|metadata| read_symlink_target && metadata.is_symlink())
+}
+
+/// Only share a batch if enough entries need system calls or a filter.
+fn stat_pool(
+    entries: &[RootDirectoryEntry],
+    link_targets: bool,
+    selects: bool,
+) -> Option<&'static rayon::ThreadPool> {
+    let calls = entries
+        .iter()
+        .filter(|entry| selects || inspection_takes_calls(entry, link_targets))
+        .take(STAT_PAR_MIN)
+        .count();
+    if calls < STAT_PAR_MIN {
+        return None;
+    }
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    let start = || crate::resources::optional_pool("syq-scan-stat", STAT_THREADS);
+    POOL.get_or_init(start).as_ref()
+}
+
 impl Reading {
     /// The start with that number, at `path` beneath its base.
     pub fn start(&self, number: u32, path: &[u8], seen: RootMetadata) -> Arc<Directory> {
@@ -368,8 +395,10 @@ impl Reading {
         })
     }
 
-    /// Inspect `names` in `directory`, which is open as `file` and has `path`, and
-    /// ask `selects` if this `asks`.
+    /// Inspect `names` in order in the directory open as `file` at `path`.
+    /// When `asks`, also run the filter on entries that are not ignored.
+    /// A parallel walk with a limit can stop within a batch. For batches
+    /// that do not enter the pool, it asks as it reaches each entry.
     pub fn entries(
         &self,
         file: &Arc<File>,
@@ -382,30 +411,52 @@ impl Reading {
         let level = directory.level + 1;
         let enters = self.depth.is_none_or(|most| level < most);
         let root = self.root(directory);
-        let asked = |name: &RootDirectoryEntry, entry: &Entry| {
-            let selects = self.selects.as_ref()?;
-            let ignored = self.ignores_found(name, entry);
-            (!ignored).then(|| selects(root, file, &name.name, entry))?
+        let selects = self.selects.as_ref().filter(|_| asks);
+        let pool = if parallel {
+            stat_pool(names, self.link_targets, selects.is_some())
+        } else {
+            None
         };
-        let selects = (asks && self.selects.is_some()).then_some(&asked as _);
-        let links = self.link_targets;
-        inspect_descriptor_entries(root, file, path, names, parallel, links, selects)
-            .into_iter()
-            .map(|(path, found)| match found {
-                Ok((entry, seen, selected)) => {
-                    let below = (enters && entry.kind == Kind::Dir).then(|| {
-                        Arc::new(Directory {
-                            place: self.order.place(start, &path),
-                            seen,
-                            level,
-                            parent: Arc::downgrade(file),
-                        })
-                    });
-                    Ok((entry, below, selected, seen.len))
-                }
-                Err(error) => Err((path, error)),
-            })
-            .collect()
+        let selects = selects.filter(|_| pool.is_some() || !parallel);
+
+        let inspect = |listed: &RootDirectoryEntry| {
+            let name = &listed.name;
+            // Keep the path in the entry. Only rebuild it if inspection fails.
+            let failed = |error| (join(path, name), error);
+            let seen = match listed.metadata() {
+                Some(metadata) => metadata,
+                None => root.metadata_in_directory(file, name).map_err(failed)?,
+            };
+            let entry = rooted_entry_in_directory(
+                root,
+                file,
+                name,
+                join(path, name),
+                seen,
+                self.link_targets,
+            )
+            .map_err(failed)?;
+            let selected = selects
+                .filter(|_| !self.ignores_found(listed, &entry))
+                .and_then(|selects| selects(root, file, name, &entry));
+            let below = (enters && entry.kind == Kind::Dir).then(|| {
+                Arc::new(Directory {
+                    place: self.order.place(start, &entry.path),
+                    seen,
+                    level,
+                    parent: Arc::downgrade(file),
+                })
+            });
+            Ok((entry, below, selected, seen.len))
+        };
+        let Some(pool) = pool else {
+            return names.iter().map(inspect).collect();
+        };
+        // An indexed iterator lets each worker fill its part of one output
+        // vector. Aim for one part per worker.
+        let chunk = (names.len() / STAT_THREADS).max(1);
+        use rayon::prelude::*;
+        pool.install(|| names.par_iter().with_min_len(chunk).map(inspect).collect())
     }
 
     /// Remove names in the directory at `parent` that the patterns leave out,
@@ -1669,6 +1720,82 @@ mod tests {
                     assert_eq!(shared, alone, "{threads} threads");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_small_batch_keeps_failed_paths_in_order_and_can_defer_the_filter() {
+        let tree = crate::test_support::tempdir().unwrap();
+        fs::create_dir_all(tree.path().join("d/below")).unwrap();
+        fs::write(tree.path().join("d/skip.tmp"), b"").unwrap();
+        fs::write(tree.path().join("d/last"), b"abc").unwrap();
+        let selects = |_: &Root, _: &File, _: &[u8], entry: &Entry| {
+            assert_ne!(entry.path, b"d/skip.tmp");
+            Some(Ok(entry.kind == Kind::File))
+        };
+        let reading = Reading {
+            ignore: super::super::build_ignore(&["*.tmp".into()])
+                .unwrap()
+                .map(Arc::new),
+            selects: Some(Arc::new(selects)),
+            ..reading(tree.path())
+        };
+        let start = reader(reading.clone(), 0, Duration::MAX).start_at("d");
+        let file = reading.open(&start).unwrap();
+        let names = ["below", "gone", "skip.tmp", "last"]
+            .map(|name| RootDirectoryEntry::from_name(name.as_bytes().to_vec(), None));
+
+        for (parallel, asks) in [(true, true), (false, true), (false, false)] {
+            let entries = reading.entries(&file, (&start, b"d"), &names, parallel, asks);
+            let mut entries = entries.into_iter();
+            let (entry, below, selected, _) = entries.next().unwrap().unwrap();
+            assert_eq!(entry.path, b"d/below");
+            assert_eq!(reading.path(&below.unwrap()), b"d/below");
+            assert_eq!(
+                selected.transpose().unwrap(),
+                (!parallel && asks).then_some(false)
+            );
+            let (path, _) = entries.next().unwrap().err().unwrap();
+            assert_eq!(path, b"d/gone");
+            let (ignored, _, selected, _) = entries.next().unwrap().unwrap();
+            assert_eq!(ignored.path, b"d/skip.tmp");
+            assert!(selected.is_none());
+            let (entry, _, selected, size) = entries.next().unwrap().unwrap();
+            assert_eq!(entry.path, b"d/last");
+            assert_eq!(size, 3);
+            assert_eq!(
+                selected.transpose().unwrap(),
+                (!parallel && asks).then_some(true)
+            );
+            assert!(entries.next().is_none());
+        }
+    }
+
+    #[test]
+    fn a_batch_large_enough_to_share_keeps_each_error_in_place() {
+        let tree = crate::test_support::tempdir().unwrap();
+        let parent = tree.path().join("d");
+        fs::create_dir(&parent).unwrap();
+        let mut names = Vec::new();
+        for i in 0..2 * STAT_PAR_MIN + 1 {
+            let name = format!("f{i:04}");
+            if i % 3 != 1 {
+                fs::write(parent.join(&name), b"").unwrap();
+            }
+            names.push(RootDirectoryEntry::from_name(name.into_bytes(), None));
+        }
+        let reading = reading(tree.path());
+        let start = reader(reading.clone(), 0, Duration::MAX).start_at("d");
+        let file = reading.open(&start).unwrap();
+        let entries = reading.entries(&file, (&start, b"d"), &names, true, false);
+        assert_eq!(entries.len(), names.len());
+        for (i, entry) in entries.into_iter().enumerate() {
+            assert_eq!(entry.is_err(), i % 3 == 1);
+            let path = match entry {
+                Ok((entry, ..)) => entry.path,
+                Err((path, _)) => path,
+            };
+            assert_eq!(path, format!("d/f{i:04}").as_bytes());
         }
     }
 
