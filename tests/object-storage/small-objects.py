@@ -276,6 +276,7 @@ class Service:
                         next_method, next_url, _ = pending.split(b'\r\n', 1)[0].decode('ascii').split()
                         other = unquote(urlsplit(next_url).path)
                         if (next_method == method and other != unquote(urlsplit(url).path)
+                                and other.startswith(f'/{BUCKET}/')
                                 and other.removeprefix(f'/{BUCKET}/') in self.files):
                             self.overlap.add(event or 'ordinary')
                     except (TimeoutError, asyncio.IncompleteReadError):
@@ -312,6 +313,14 @@ class Service:
                     writer.write(data)
                 await writer.drain()
                 if event == 'close':
+                    # A full close with unread requests can reset TCP and lose
+                    # the final reply. Discard queued requests after sending FIN.
+                    if writer.can_write_eof():
+                        writer.write_eof()
+                        try:
+                            await asyncio.wait_for(reader.read(), 1)
+                        except TimeoutError:
+                            pass
                     return
         except (asyncio.IncompleteReadError, ConnectionError):
             pass
