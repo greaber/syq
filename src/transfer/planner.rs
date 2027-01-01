@@ -927,12 +927,22 @@ pub(super) struct Planned {
     pub(super) source: RegisteredPath,
     pub(super) dst: PathBytes,
     pub(super) dst_rel: PathBytes,
-    pub(super) rel: String,
     pub(super) e: Entry,
     /// Another source already claimed `dst` as a regular file. Resolved once
     /// the destination is stat'ed: fine if that file *is* this file (a copy
     /// onto itself), a collision otherwise.
     pub(super) contested: bool,
+}
+
+/// Use the relative path the planner already built. When it is empty the
+/// entry is the source root itself, as mapping entries have nonempty paths.
+/// Wait until a message or queued job needs the name to escape its bytes.
+pub(super) fn relative_name(src: &[u8], dst_rel: &[u8]) -> String {
+    if dst_rel.is_empty() {
+        display(src.rsplit(|&c| c == b'/').next().unwrap_or(src))
+    } else {
+        display(dst_rel)
+    }
 }
 
 /// A directory that passed the filters, with what the destination held at
@@ -2872,7 +2882,6 @@ impl Planner<'_> {
                 continue;
             }
             let dst = join(dst_root, &dst_rel);
-            let rel = self.rel_name(src_root, sub, &e.path);
             // Every source entry claims its destination here, before any
             // decision about it: that blocks two sources from mapping onto one
             // path, and it is what makes --delete safe — whatever happens
@@ -2891,6 +2900,7 @@ impl Planner<'_> {
                 ClaimResult::Existing => (false, false),
                 ClaimResult::Contested => (true, false),
                 ClaimResult::Conflict => {
+                    let rel = relative_name(src_root, &dst_rel);
                     self.report_collision(&format!(
                         "syq: {rel}: two sources map to the same destination {} with conflicting types — refusing to clobber it",
                         display(&dst)
@@ -2907,10 +2917,6 @@ impl Planner<'_> {
                 }
             }
             self.record_fresh_entry(&dst, &dst_rel, src_root, &e, new_capacity_object)?;
-            let src = match self.src_overrides.get(&e.path) {
-                Some(actual) => join(src_root, actual),
-                None => join(src_root, &e.path),
-            };
             let source_relative = self
                 .src_overrides
                 .get(&e.path)
@@ -2945,11 +2951,13 @@ impl Planner<'_> {
                         ) =>
                 {
                     self.progress.eprintln(&format!(
-                        "syq: skipping socket \"{rel}\": macOS cannot create socket nodes through a confined destination"
+                        "syq: skipping socket \"{}\": macOS cannot create socket nodes through a confined destination",
+                        relative_name(src_root, &dst_rel)
                     ));
                     self.progress.files_excluded.fetch_add(1, Relaxed);
                 }
                 Claim::Weak => {
+                    let rel = relative_name(src_root, &dst_rel);
                     // Symlink without -l, special without -D. Like rsync,
                     // `syq rsync` says so on stdout unless -q.
                     if !opts.quiet && opts.rsync_creation {
@@ -2962,11 +2970,10 @@ impl Planner<'_> {
                     self.progress.files_excluded.fetch_add(1, Relaxed);
                 }
                 Claim::File { .. } | Claim::Leaf => others.push(Planned {
-                    src,
+                    src: join(src_root, source_relative),
                     source,
                     dst,
                     dst_rel,
-                    rel,
                     e,
                     contested,
                 }),
@@ -3045,7 +3052,7 @@ impl Planner<'_> {
                     Some(Claim::File { dev, ino }) => vec![(*dev, *ino)],
                     _ => Vec::new(),
                 };
-                (p.rel.clone(), first)
+                (relative_name(&p.src, &p.dst_rel), first)
             });
             g.1.push((p.e.dev, p.e.ino));
         }
@@ -3809,7 +3816,7 @@ impl Planner<'_> {
                     &destination,
                     crate::expression::source_path(&p.dst, &p.dst_rel),
                 )
-                .with_context(|| format!("entry {}", p.rel))?
+                .with_context(|| format!("entry {}", relative_name(&p.src, &p.dst_rel)))?
             {
                 self.progress.files_excluded.fetch_add(1, Relaxed);
                 self.progress.filtered.fetch_add(1, Relaxed);
@@ -3868,7 +3875,6 @@ impl Planner<'_> {
             source,
             dst: dst_path,
             dst_rel,
-            rel,
             e,
             contested,
         } = leaf;
@@ -3885,7 +3891,7 @@ impl Planner<'_> {
             return;
         }
         if let Some(found) = same_file {
-            self.skip_itself(&rel, &e, found);
+            self.skip_itself(&relative_name(&src_path, &dst_rel), &e, found);
             // --remove-source-files keeps the file and reports it, as it
             // does a file reached through another machine.
             opts.settled_source_file(&src_path, &source, &e, dst_entry.as_ref());
@@ -3896,6 +3902,7 @@ impl Planner<'_> {
             return;
         }
         if contested {
+            let rel = relative_name(&src_path, &dst_rel);
             self.report_collision(&format!(
                 "syq: {rel}: two sources map to the same destination {} — refusing to clobber it",
                 display(&dst_path)
@@ -3951,7 +3958,6 @@ impl Planner<'_> {
                     source,
                     dst: dst_path,
                     dst_rel,
-                    rel,
                     e,
                     contested,
                 },
@@ -4018,7 +4024,6 @@ impl Planner<'_> {
                             inode_changed: changes.other,
                             source: (src_path, source),
                             dst: dst_path,
-                            rel,
                             dst_rel,
                             entry: e,
                             destination: d.clone(),
@@ -4047,21 +4052,14 @@ impl Planner<'_> {
             // Equal-size files need a real comparison, as the copy would make
             // one. Hash them through the workers so large trees do not
             // serialize all reads in the planner.
-            self.enqueue((src_path, source), dst_path, rel, dst_rel, e, dst_entry);
+            self.enqueue((src_path, source), dst_path, dst_rel, e, dst_entry);
         } else if opts.dry_run {
             self.preview_changed_file((&dst_path, &dst_rel), &e, dst_entry.as_ref(), replace);
         } else {
             if opts.changes_directory_certainly(&e, dst_entry.as_ref()) {
                 self.note_directory_change(&dst_path, true);
             }
-            self.enqueue(
-                (src_path, source),
-                dst_path,
-                rel,
-                dst_rel.clone(),
-                e.clone(),
-                dst_entry,
-            );
+            self.enqueue((src_path, source), dst_path, dst_rel, e, dst_entry);
         }
     }
 
@@ -4334,9 +4332,9 @@ impl Planner<'_> {
     ) {
         let opts = self.opts;
         let Planned {
+            src,
             dst: dst_path,
             dst_rel,
-            rel,
             e,
             ..
         } = leaf;
@@ -4350,7 +4348,7 @@ impl Planner<'_> {
             opts.moving && (opts.is_itself(&e, found) || opts.is_itself_relinked(&e, found))
         };
         if let Some(found) = dst_entry.as_ref().filter(itself) {
-            self.skip_itself(&rel, &e, found);
+            self.skip_itself(&relative_name(&src, &dst_rel), &e, found);
             return;
         }
         if self.skip_existing(&dst_entry) {
@@ -4474,9 +4472,9 @@ impl Planner<'_> {
             name: if opts.verbose > 0 && !opts.rsync_creation {
                 format!("{}{}", opts.display_target(&dst_path), arrow())
             } else if symlink {
-                rel + &arrow()
+                relative_name(&src, &dst_rel) + &arrow()
             } else {
-                rel
+                relative_name(&src, &dst_rel)
             },
             kept_itemized: None,
             atime_differs: false,
@@ -5706,7 +5704,6 @@ impl Planner<'_> {
                     let Replacement {
                         source,
                         dst,
-                        rel,
                         dst_rel,
                         entry,
                         destination,
@@ -5720,7 +5717,6 @@ impl Planner<'_> {
                     self.enqueue_with(
                         source,
                         dst,
-                        rel,
                         dst_rel,
                         entry,
                         Some(destination),
@@ -6232,15 +6228,6 @@ impl Planner<'_> {
         }
     }
 
-    pub(super) fn rel_name(&self, src_root: &[u8], sub_b: &[u8], path: &[u8]) -> String {
-        let r = join(sub_b, path);
-        if r.is_empty() {
-            display(src_root.rsplit(|&c| c == b'/').next().unwrap_or(src_root))
-        } else {
-            display(&r)
-        }
-    }
-
     /// --existing: is some directory between the destination root and `dst`
     /// one we decided not to create?
     pub(super) fn under_missing_dir(&self, dst: &[u8], dst_root: &[u8]) -> bool {
@@ -6307,7 +6294,6 @@ impl Planner<'_> {
         &mut self,
         source_path: (PathBytes, RegisteredPath),
         dst: PathBytes,
-        rel: String,
         rel_bytes: PathBytes,
         entry: Entry,
         dst_entry: Option<Entry>,
@@ -6315,7 +6301,6 @@ impl Planner<'_> {
         self.enqueue_with(
             source_path,
             dst,
-            rel,
             rel_bytes,
             entry,
             dst_entry,
@@ -6342,12 +6327,10 @@ impl Planner<'_> {
     /// is copied whole, where it is when `--in-place=update` allows, without
     /// a comparison. `retry` queues it as a worker queues a file whose
     /// source changed: as its second attempt.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn enqueue_with(
         &mut self,
         source_path: (PathBytes, RegisteredPath),
         dst: PathBytes,
-        rel: String,
         rel_bytes: PathBytes,
         entry: Entry,
         dst_entry: Option<Entry>,
@@ -6399,10 +6382,10 @@ impl Planner<'_> {
         let paths = JobPaths::new(
             &mut self.job_roots,
             JobPathSpellings {
+                rel: relative_name(&src, &rel_bytes),
                 src,
                 source,
                 dst,
-                rel,
                 rel_bytes,
                 src_rel,
             },
@@ -8977,7 +8960,6 @@ struct Replacement {
     inode_changed: bool,
     source: (PathBytes, RegisteredPath),
     dst: PathBytes,
-    rel: String,
     dst_rel: PathBytes,
     entry: Entry,
     destination: Entry,
@@ -9605,6 +9587,17 @@ mod directory_metadata_tests {
 mod joined_source_tests {
     use super::*;
 
+    #[test]
+    fn relative_names_show_the_mapped_path_or_the_source_root_basename() {
+        assert_eq!(relative_name(b"src/one", b"mapped/two"), "mapped/two");
+        assert_eq!(relative_name(b"src/one", b""), "one");
+        assert_eq!(relative_name(b"src/a\nb", b""), r#""a\nb""#);
+        assert_eq!(
+            relative_name(b"src/one", b"mapped/\xff"),
+            r#""mapped/\xFF""#
+        );
+    }
+
     fn entry(kind: Kind, ino: u64) -> Entry {
         Entry {
             path: Vec::new(),
@@ -9655,7 +9648,6 @@ mod joined_source_tests {
                 source: RegisteredPath::new(root, name.into()).unwrap(),
                 dst,
                 dst_rel,
-                rel: name.into(),
                 e: entry(kind, 0),
                 contested: false,
             });
