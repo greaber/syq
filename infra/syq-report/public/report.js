@@ -11,6 +11,7 @@
 // not here is shown by its name.
 const CHANGING = "Was anything writing to or deleting from the bucket at the time?";
 const EVENTS = {
+  "check-failed": { what: "syq found a mistake of its own, and went on" },
   "copy-stuck": { what: "A copy had files left that nothing worked on any more" },
   crash: { what: "syq crashed" },
   "s3-accepted-early": { what: "An S3 service said that it had stored an upload before syq had sent all of it" },

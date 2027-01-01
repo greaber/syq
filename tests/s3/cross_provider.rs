@@ -3106,6 +3106,122 @@ fn copied_symlinks_report_their_kind() {
     );
 }
 
+/// A symlink in `/proc` reports a size of 0. It is uploaded, compared and reported as
+/// one of its real size.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_symlink_that_reports_a_wrong_size_is_copied_right() {
+    use std::io::{BufRead as _, Write as _};
+    use std::process::Stdio;
+    let temp = crate::test_support::tempdir().unwrap();
+    let places = ["one", "two"].map(|name| temp.path().join(name));
+    for place in &places {
+        std::fs::create_dir(place).unwrap();
+    }
+    // A process that goes where it is told, which changes the link of its directory.
+    let mut walker = Command::new("sh")
+        .args(["-c", "while read -r place; do cd \"$place\"; echo; done"])
+        .current_dir(&places[0])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn_guarded()
+        .unwrap();
+    let link = std::path::PathBuf::from(format!("/proc/{}/cwd", walker.id()));
+    assert_eq!(link.symlink_metadata().unwrap().len(), 0);
+    let store = Store::start("destination-key", &[]);
+    let copy = |options: &[&str]| {
+        let mut command = syq(temp.path());
+        configure(&mut command, &store, &store);
+        command.args(["cp", "--no-progress", "--src-non-dir"]);
+        command.arg(&link).args(["--to", "dst://backup"]);
+        let output = command.args(options).capture_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{options:?}: {}",
+            output_text(&output)
+        );
+        output_text(&output)
+    };
+    let uploads = || {
+        let log = store.log();
+        log.iter().filter(|request| request.method == "PUT").count()
+    };
+    let stored = || store.object("backup", "cwd").unwrap();
+    let target = |place: usize| places[place].as_os_str().as_encoded_bytes();
+
+    let planned = copy(&["--dry-run"]);
+    let size = format!("{} B", target(0).len());
+    assert!(planned.contains(&size), "{planned}");
+    copy(&[]);
+    assert_eq!(stored().body, target(0));
+    assert_eq!(syq_metadata(&stored())["kind"], "symlink");
+    for options in [
+        &[][..],
+        &["--if-exists=error-if-different"],
+        &["--compare", "hash"],
+    ] {
+        copy(options);
+        assert_eq!(uploads(), 1, "{options:?}");
+    }
+    // Another target of the same length, which only its contents tell.
+    writeln!(walker.stdin.as_mut().unwrap(), "{}", places[1].display()).unwrap();
+    let mut moved = String::new();
+    let mut answers = std::io::BufReader::new(walker.stdout.take().unwrap());
+    answers.read_line(&mut moved).unwrap();
+    copy(&["--compare", "hash"]);
+    assert_eq!(stored().body, target(1));
+    // What earlier versions uploaded.
+    let key = ("backup".to_owned(), "cwd".to_owned());
+    let mut empty = stored();
+    (empty.body, empty.etag) = (Vec::new(), format!("\"{}\"", md5_hex(b"")));
+    store.state.lock().unwrap().objects.insert(key, empty);
+    copy(&[]);
+    assert_eq!(stored().body, target(1));
+    walker.kill().unwrap();
+    walker.wait().unwrap();
+}
+
+/// One in `/proc/PID/fd` reports a size of 64. Nothing tells when its target changes, so
+/// it is refused, even if the object has the size that it reports.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_symlink_that_reports_the_size_of_another_target_is_refused() {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::MetadataExt as _;
+    let temp = crate::test_support::tempdir().unwrap();
+    let path = temp.path().join("open");
+    let open = std::fs::File::create(&path).unwrap();
+    let link = format!("/proc/{}/fd/{}", std::process::id(), open.as_raw_fd());
+    let reported = std::fs::symlink_metadata(&link).unwrap();
+    assert!(![0, path.as_os_str().len() as u64].contains(&reported.len()));
+    let store = Store::start("destination-key", &[]);
+    for stored in [false, true] {
+        if stored {
+            store.put("backup", "link", &vec![b'x'; reported.len() as usize]);
+            let (seconds, nanoseconds) = (reported.mtime(), reported.mtime_nsec());
+            for (name, value) in [
+                ("format", "1".to_owned()),
+                ("kind", "symlink".to_owned()),
+                ("mode", "511".to_owned()),
+                ("uid", reported.uid().to_string()),
+                ("gid", reported.gid().to_string()),
+                ("mtime", seconds.to_string()),
+                ("mtime-nsec", nanoseconds.to_string()),
+            ] {
+                store.set_header("backup", "link", &format!("x-amz-meta-syq-{name}"), &value);
+            }
+        }
+        let mut command = syq(temp.path());
+        configure(&mut command, &store, &store);
+        command.args(["cp", "--no-progress", "--src-non-dir", &link]);
+        command.args(["--to", "dst://backup", "--as", "link"]);
+        let output = command.capture_output().unwrap();
+        let text = output_text(&output);
+        assert_eq!(output.status.code(), Some(23), "{stored}: {text}");
+        assert!(text.contains("reports a wrong size"), "{stored}: {text}");
+    }
+}
+
 #[test]
 fn parts_beyond_the_memory_budget_are_refused() {
     let temp = crate::test_support::tempdir().unwrap();
