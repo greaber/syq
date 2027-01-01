@@ -233,6 +233,20 @@ pub(crate) fn emit_diagnostic(args: Arguments<'_>) {
         .diagnostic(&mut stderr().lock(), args);
 }
 
+/// A diagnostic from the panic hook. The thread that panicked can hold the lock,
+/// so this does not wait for it.
+pub(crate) fn emit_from_panic(args: Arguments<'_>) {
+    let _ = match TERMINAL.try_lock() {
+        Ok(mut terminal) => terminal.diagnostic(&mut stderr().lock(), args),
+        Err(std::sync::TryLockError::Poisoned(terminal)) => {
+            terminal.into_inner().diagnostic(&mut stderr().lock(), args)
+        }
+        Err(std::sync::TryLockError::WouldBlock) => {
+            writeln!(stderr().lock(), "{}", safe_message(args))
+        }
+    };
+}
+
 // Set in the invoking process before starting any workers. Helpers still
 // use their own stdout for protocol traffic or tagged relay lines.
 static RESULTS_ON_STDOUT: AtomicBool = AtomicBool::new(false);
@@ -491,6 +505,13 @@ pub(crate) use human_stdout;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The panic hook runs on the thread that panicked, whatever that holds.
+    #[test]
+    fn a_crash_is_told_while_its_thread_holds_the_terminal() {
+        let _held = TERMINAL.lock().unwrap();
+        emit_from_panic(format_args!("told"));
+    }
 
     #[test]
     fn a_displayed_name_cannot_change_lines_or_imitate_an_escape() {

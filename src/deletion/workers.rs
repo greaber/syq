@@ -330,7 +330,7 @@ impl<T: Work> Executor<T> {
                             let _ = pool.events.send(Err(()));
                         }
                     })
-                    .expect("start removal worker"),
+                    .expect("failed to spawn thread"),
             );
         }
         self.pool

@@ -74,6 +74,7 @@ def positive_int(value):
 # Aim for 30 seconds total with pinned tools already installed. Re-measure before
 # adding tests; the budget guides selection, never skips tests during a run.
 QUICK_TESTS = (
+    "tests/tooling/test-crash-stack.py",
     "tests/tooling/test-dispatched-checks-status.py",
     "tests/tooling/test-doc-selector.cjs",
     "tests/tooling/test-doc-site.py",
@@ -117,7 +118,7 @@ GROUPS = {
     "focused": ("test-run-focused-check.py",),
     "branch": ("test-dispatched-checks-status.py",),
     # ci.yml also checks workflow syntax and script references for this group.
-    "workflows": ("test-doc-selector.cjs", "test-doc-site.py", "test-doc-tools.py",
+    "workflows": ("test-crash-stack.py", "test-doc-selector.cjs", "test-doc-site.py", "test-doc-tools.py",
                   "test-real-ssh-scenarios.py", "test-storage-fixture.py", "test-tool-examples.py"),
     "setup": ("test-rust-test-timeouts.py", "test-setup.sh", "test-test-network.py"),
 }
