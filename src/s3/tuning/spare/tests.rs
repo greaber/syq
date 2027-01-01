@@ -300,10 +300,10 @@ async fn more_go_while_the_processors_have_time() {
     busy(&budget);
     tokio::time::sleep(STEP / 2).await;
     // None can be answered within a round trip.
-    assert_eq!(limits(&budget, &[0, 32, 31]).await, [635, 635, 1270]);
-    // They have worked for 80% of 40 ms, or less.
+    assert_eq!(limits(&budget, &[0, 28, 27]).await, [635, 635, 1270]);
+    // They have worked for 70% of 40 ms, or less.
     assert_eq!(
-        limits(&budget, &[40, 33, 32, 31, 0]).await,
+        limits(&budget, &[40, 29, 28, 27, 0]).await,
         [1270, 1270, 1270, 1905, 2540]
     );
     assert_eq!(limits(&budget, &[0; 20]).await.last(), Some(&4096));

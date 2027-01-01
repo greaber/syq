@@ -37,8 +37,10 @@ const PROCESSOR: f64 = 0.00025;
 const MARGIN: f64 = 2.0;
 /// The bytes that a request sends besides the file.
 const HEADERS: f64 = 1500.0;
-/// The processors are busy if they work for this part of the time.
-const BUSY: f64 = 0.8;
+/// The processors are busy if they work for this part of the time. While they held an upload
+/// up, they were seen to work for 75 to 98% of it. If only a slow service holds it up, they work
+/// for less now and then, also if it is more on average.
+const BUSY: f64 = 0.7;
 
 /// The processors that there are, and how long they have worked for this process.
 #[derive(Clone, Copy, Debug)]
