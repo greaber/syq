@@ -48,6 +48,9 @@ const SLOW_ANSWER: Duration = Duration::from_millis(8);
 const FASTER_REQUESTS: usize = 256;
 const BESIDE: Duration = Duration::from_millis(2);
 const FASTER_AVERAGE: u64 = 2 << 20;
+/// From this average size on, uploads that wait for their answers make room for others.
+/// Smaller ones are sent in a moment. More of them would mostly open more connections.
+const LEAST_WAITING: u64 = 1 << 20;
 /// At least so many tiny files at once at first [right beside a service that takes its time](
 /// Engine::beside_but_slow), for each processor and in all. Opening a connection takes a
 /// processor about as long as all else that there is to do for such a file.
@@ -840,6 +843,14 @@ impl Engine {
                     let most = suits.max(faster.unwrap_or(0));
                     if most.min(objects) > initial {
                         self.tuning.widen_if_fast(fast, most);
+                    }
+                    let as_it_likes = fixed_workers.is_none()
+                        && object_limit == usize::MAX
+                        && self.request_limits() == (None, None);
+                    if average >= LEAST_WAITING && single_request && as_it_likes {
+                        let files = tuning::small_object_capacity_reserving(0, reserve);
+                        let more = files.unwrap_or(0).saturating_sub(objects);
+                        self.tuning.leave_out_waiting(more);
                     }
                 }
                 _ => {}

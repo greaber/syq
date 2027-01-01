@@ -3073,10 +3073,12 @@ impl Engine {
             if once {
                 (request.retries, request.outage) = (0, None);
             }
+            let makes_room = source.kind() == ObjectKind::File && self.tuning.leaves_out_waiting();
+            let payload = Attempts::new(payload, makes_room);
             let sent = request
                 .send(
                     async {
-                        let body = request_payload(payload.as_ref(), &source).await?;
+                        let body = request_payload(payload.look().as_ref(), &source).await?;
                         content_md5(&body, 0, size, self.go_on(None)).await
                     },
                     |content_md5: Option<String>| {
@@ -3086,8 +3088,14 @@ impl Engine {
                             async move {
                                 self.check_cancelled()?;
                                 // A streamed PUT must still name the selected file on every attempt.
-                                let payload = request_payload(payload.as_ref(), source).await?;
-                                let body = report.on(upload_body(&payload, 0, size, None));
+                                let payload = payload.next(source, metadata).await?;
+                                let in_memory = matches!(payload, Payload::Held(_));
+                                let body = report.on(match payload {
+                                    Payload::Held(held) if makes_room => {
+                                        ByteStream::new(held.once())
+                                    }
+                                    payload => upload_body(&payload, 0, size, None),
+                                });
                                 self.pace(size).await?;
                                 let put = self
                                     .client
@@ -3107,9 +3115,9 @@ impl Engine {
                                     .disable_payload_signing()
                                     .send();
                                 // Keep local read failures on the streaming path.
-                                Ok(match payload {
-                                    Payload::Held(_) => client::whole_object(size, put).await,
-                                    Payload::File(_) => put.await,
+                                Ok(match in_memory {
+                                    true => client::whole_object(size, put).await,
+                                    false => put.await,
                                 })
                             }
                         })
@@ -6591,6 +6599,56 @@ async fn open_source(
         )))
     })
     .await?
+}
+/// Files that are [read again](Attempts::next) can take so much memory beside the usual buffers.
+/// A file takes its share while its request holds a slot, and until it is sent.
+static READ_AGAIN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64 << 20);
+
+/// What the attempts at an upload send.
+struct Attempts {
+    payload: std::sync::Mutex<Option<Payload>>,
+    /// The first one takes the file along, if that is in memory. So it only stays there until it
+    /// is sent, and not until the service has answered.
+    releases: bool,
+}
+impl Attempts {
+    /// Uploads that make room for others while they wait must not keep their files, or the
+    /// others would find no memory. They are rarely sent again.
+    fn new(payload: Option<Payload>, makes_room: bool) -> Self {
+        let in_memory = matches!(payload, Some(Payload::Held(_)));
+        Self {
+            payload: std::sync::Mutex::new(payload),
+            releases: makes_room && in_memory,
+        }
+    }
+    fn look(&self) -> Option<Payload> {
+        self.payload.lock().unwrap().clone()
+    }
+    /// For the next attempt. One after the first reads a file that has left memory again, and
+    /// makes sure that it still has the contents whose hash is stored with it.
+    async fn next(&self, source: &Source, metadata: &Metadata) -> Result<Payload> {
+        if !self.releases {
+            return request_payload(self.look().as_ref(), source).await;
+        }
+        if let Some(payload) = self.payload.lock().unwrap().take() {
+            return Ok(payload);
+        }
+        let (source, stored) = (source.clone(), metadata.clone());
+        let size = super::file_body::held_size(source.meta.len);
+        let room = READ_AGAIN.acquire_many(size).await?;
+        tokio::task::spawn_blocking(move || {
+            let file = source.open()?;
+            let held = super::file_body::Held::read(&file, source.meta.len, room)?;
+            source.check(&file)?;
+            let whole = stored.hash_algorithm;
+            let hashes = upload_hashes::bytes(held.chunks(), Algorithm::None, whole, None);
+            match stored.hash {
+                Some(stored) if stored != hashes.whole => Err(source.changed()),
+                _ => Ok(Payload::Held(held)),
+            }
+        })
+        .await?
+    }
 }
 /// An unretained file is open only while its request holds a slot, or one of
 /// `PART_CHECKS` reads it.
