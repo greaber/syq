@@ -27,6 +27,8 @@ pub(crate) struct Zfs {
     clones: Option<bool>,
     /// `zfs_dmu_offset_next_sync`.
     syncs: Option<bool>,
+    /// Cloning accounts for pending frees and waits for dirty blocks itself.
+    can_skip_wait: bool,
 }
 impl Zfs {
     /// A sandbox can hide this, so it is looked up before one is applied, too.
@@ -43,13 +45,25 @@ impl Zfs {
         };
         // There is always this one.
         let visible = modules.join("kernel").is_dir();
+        let clones = set("zfs_bclone_enabled");
         Self {
             loaded: match modules.join("zfs").try_exists() {
                 Ok(false) => visible.then_some(false),
                 found => found.ok(),
             },
-            clones: set("zfs_bclone_enabled"),
+            clones,
             syncs: set("zfs_dmu_offset_next_sync"),
+            // Check for the pending-free fix before adding a release here.
+            // Development builds (including 2.3.99 and 2.4.99) can sort
+            // after a fix they do not contain.
+            can_skip_wait: clones == Some(true)
+                && matches!(
+                    std::fs::read_to_string(modules.join("zfs/version")).as_deref(),
+                    Ok("2.3.10-1\n" | "2.4.5-1\n")
+                )
+                // Without this wait a new file can get copied byte by byte
+                // even where the pool has room only for a clone.
+                && set("zfs_bclone_wait_dirty") == Some(true),
         }
     }
     /// Both files are on filesystems with these types.
@@ -62,16 +76,20 @@ impl Zfs {
             || (self.loaded == Some(false) && !is)
         {
             Before::Nothing
-        } else if self.syncs == Some(true) {
-            Before::Ask
-        } else {
+        } else if self.syncs != Some(true) {
+            // Don't enable cloning where we copy through a buffer today.
+            // The pending-free fix doesn't cover parallel writes to a clone.
             Before::Refuse
+        } else if self.can_skip_wait {
+            Before::Nothing
+        } else {
+            Before::Ask
         }
     }
 }
 
 /// Let ZFS write out what was cut out of `source` shortly before, by a
-/// truncation or as a hole. Before 2.3.10 and 2.4.5, OpenZFS clones those blocks
+/// truncation or as a hole. Before 2.3.10 and 2.4.5, OpenZFS can clone those blocks
 /// as they were, so that the copy has old data where `source` has zeros, and it
 /// can free them twice (openzfs/zfs#18853). `copy_file_range` clones there too.
 /// To say where the next hole is, ZFS first writes out changes of the file. That
@@ -423,6 +441,59 @@ mod tests {
     }
 
     #[test]
+    fn only_a_known_zfs_fix_skips_settling_a_source() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let modules = temp.path();
+        let parameters = modules.join("zfs/parameters");
+        std::fs::create_dir_all(&parameters).unwrap();
+        let version = modules.join("zfs/version");
+        let pair = [ZFS_SUPER_MAGIC; 2];
+        let sync = parameters.join("zfs_dmu_offset_next_sync");
+        let wait = parameters.join("zfs_bclone_wait_dirty");
+        let clones = parameters.join("zfs_bclone_enabled");
+        for (setting, fallback, fixed) in [
+            (None, Before::Refuse, Before::Refuse),
+            (Some("0"), Before::Refuse, Before::Refuse),
+            (Some("1"), Before::Ask, Before::Nothing),
+        ] {
+            if let Some(value) = setting {
+                std::fs::write(&sync, value).unwrap();
+            }
+            std::fs::write(&clones, "1\n").unwrap();
+            std::fs::write(&wait, "1\n").unwrap();
+            assert_eq!(Zfs::among(modules).before(pair), fallback);
+            for value in [
+                "",
+                "2.3.9-1\n",
+                "2.3.99-1\n",
+                "2.4.0-1\n",
+                "2.4.4-1\n",
+                "2.4.99-1\n",
+                "2.4.5-rc1\n",
+                "2.4.5-1-custom\n",
+                "2.4.5-1",
+                "2.4.5-1\nextra",
+                "unknown",
+            ] {
+                std::fs::write(&version, value).unwrap();
+                assert_eq!(Zfs::among(modules).before(pair), fallback, "{value}");
+            }
+            for value in ["2.3.10-1\n", "2.4.5-1\n"] {
+                std::fs::write(&version, value).unwrap();
+                assert_eq!(Zfs::among(modules).before(pair), fixed, "{value}");
+            }
+            std::fs::remove_file(&clones).unwrap();
+            assert_eq!(Zfs::among(modules).before(pair), fallback);
+            std::fs::write(&clones, "1\n").unwrap();
+            std::fs::write(&wait, "0\n").unwrap();
+            assert_eq!(Zfs::among(modules).before(pair), fallback);
+            std::fs::remove_file(&wait).unwrap();
+            assert_eq!(Zfs::among(modules).before(pair), fallback);
+            std::fs::remove_file(&version).unwrap();
+        }
+    }
+
+    #[test]
     fn zfs_is_asked_before_it_clones() {
         let (zfs, xfs) = (ZFS_SUPER_MAGIC, XFS_SUPER_MAGIC);
         let overlay = libc::OVERLAYFS_SUPER_MAGIC as u32;
@@ -459,6 +530,7 @@ mod tests {
                 loaded,
                 clones,
                 syncs,
+                can_skip_wait: false,
             };
             assert_eq!(here.before(types), expected, "{types:x?} {here:?}");
         }

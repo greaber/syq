@@ -96,6 +96,7 @@ impl std::str::FromStr for Header {
             || name.starts_with("x-amz-checksum-")
             || name.starts_with("x-amz-meta-syq-")
             // The same in the form of Google Cloud Storage.
+            || matches!(name, "x-goog-content-sha256" | "x-goog-date")
             || matches!(name, "x-goog-if-generation-match" | "x-goog-metadata-directive")
             || name.starts_with("x-goog-copy-source")
             || name.starts_with("x-goog-meta-syq-")
@@ -509,6 +510,20 @@ impl Options {
         Ok(())
     }
 
+    /// Refuse to copy settings of objects that the service ignores without a word.
+    fn ensure_stores(&self, selected: &metadata_fields::Selection) -> Result<()> {
+        for (name, selected) in [
+            ("tags", selected.tags),
+            ("website-redirect", selected.website_redirect),
+        ] {
+            anyhow::ensure!(
+                !(selected && self.is_google()),
+                "cannot use --copy-metadata={name} with Google Cloud Storage: it stores none for objects"
+            );
+        }
+        Ok(())
+    }
+
     pub fn is_google(&self) -> bool {
         self.endpoint.as_deref().is_some_and(is_google)
     }
@@ -729,6 +744,7 @@ impl Options {
             );
             for (flag, Header(name, _)) in headers {
                 if name.starts_with("x-amz-meta-")
+                    || name.starts_with("x-goog-meta-")
                     || matches!(
                         name.as_str(),
                         "content-type"
@@ -739,6 +755,7 @@ impl Options {
                             | "expires"
                             | "x-amz-tagging"
                             | "x-amz-website-redirect-location"
+                            | "x-goog-custom-time"
                     )
                 {
                     bail!("{flag} {name} (or its SYQ_S3_* variable) is not supported for S3-to-S3 copies: metadata and tag overrides behave differently for single-request and multipart copies");

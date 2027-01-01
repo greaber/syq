@@ -176,7 +176,7 @@ async fn versions(
 // Removal only needs the response status. Scope this to its existence probe:
 // HEAD and GET requests that copy metadata must still reject unreadable values.
 #[derive(Debug)]
-struct SkipUnusedHeaders;
+pub(super) struct SkipUnusedHeaders;
 impl Intercept for SkipUnusedHeaders {
     fn name(&self) -> &'static str {
         "SkipUnusedHeaders"

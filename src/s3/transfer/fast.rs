@@ -12,7 +12,7 @@ use crate::s3::{
 /// Maximum file size for the small-upload worker calculation.
 const SMALL_UPLOAD: u64 = 1 << 20;
 /// From this average size on, sending an upload takes long enough to count
-/// ([`in_flight`]).
+/// ([`in_flight`]) also where a round trip takes longer than [`SHORT_ROUND`].
 const LARGER_UPLOAD: u64 = 256 << 10;
 /// The objects in progress when each of them has many parts, which already
 /// keep the request limit busy.
@@ -32,8 +32,8 @@ pub(super) const SMALL_PAYLOAD: u64 = 64 << 10;
 /// client memory per added request. This is an estimate, not a bound.
 const REQUEST_MEMORY: u64 = 256 << 10;
 
-/// The longest round trip over which too many small downloads at once were slower, and the
-/// average size from which on they were.
+/// The longest round trip over which too many small files at once were slower, and the
+/// average size of downloads from which on they were.
 const SHORT_ROUND: Duration = Duration::from_millis(8);
 /// The longest first answer for that. A service can accept connections nearby for a bucket
 /// that is far away, and each request then takes longer than the rule expects.
@@ -45,18 +45,25 @@ const FIRST_FILES: u64 = 1000;
 /// Bytes per second that a fast path is taken to have, and one of its connections.
 const PATH: f64 = 1.25e9;
 const CONNECTION: f64 = 25e6;
-/// How many files of `size` bytes in flight keep a fast path busy, if the service answers
-/// the first request without contents after `answer`. With fewer the path is idle in part.
-/// More lose packets, or wait for each other. Different services were fastest with about
-/// this many, though their own numbers were far apart.
-fn in_flight(route: &Route, size: u64, answer: Duration) -> usize {
-    // An upload waits about twice as long, and a download half as long, as its connection
-    // is mostly there already. And both take what that needs to move the file.
-    let answers = if *route == Route::Upload { 2.0 } else { 0.5 };
+/// How many files of `size` bytes in flight keep a fast path busy, if each waits `answers`
+/// times as long as the service took for its first `answer`, which had no contents. With
+/// fewer the path is idle in part. More lose packets, or wait for each other. Different
+/// services were fastest with about this many, though their own numbers were far apart.
+fn in_flight(size: u64, answers: f64, answer: Duration) -> usize {
     let size = size.max(1) as f64;
     let takes = answers * answer.as_secs_f64() + size / CONNECTION;
     (PATH * takes / size) as usize
 }
+/// `answers` for an upload over a short round trip, fitted to what was fastest on several
+/// services. With [`UPLOAD_WAITS`], files under a megabyte would start with so many at once
+/// that they lose packets.
+fn upload_waits(size: u64) -> f64 {
+    (0.25 + 1.75 * size as f64 / SMALL_UPLOAD as f64).min(UPLOAD_WAITS)
+}
+/// The same over a longer round trip.
+const UPLOAD_WAITS: f64 = 2.0;
+/// The same for a download, whose connection is mostly there already.
+const DOWNLOAD_WAITS: f64 = 0.5;
 
 /// About how many files of `average` size are sent at once at first if the service is
 /// some way off.
@@ -479,16 +486,18 @@ impl Engine {
         let mut kept = 0u64;
         let mut multipart = BTreeMap::<usize, usize>::new();
         self.tuning.usual_parts();
-        // How many of the first files seem to be there already.
-        let mut there = 0u64;
+        // How many of the first files seem to be there already, and how many are surely sent.
+        let (mut there, mut lacking) = (0u64, 0u64);
         for (i, size) in sizes.enumerate() {
             self.count(&mut mix, size);
             if mix.count <= FIRST_FILES {
                 let same = |n| n == size || self.args.ignore_existing;
-                let listed = listed(i);
-                there += u64::from(
-                    matches!(listed, Some(Listed::Present(n) | Listed::Copied(n)) if same(n)),
-                );
+                match listed(i) {
+                    Some(Listed::Present(n) | Listed::Copied(n)) if same(n) => there += 1,
+                    Some(Listed::Unknown) | None => {}
+                    Some(Listed::Absent) if self.args.existing => {}
+                    _ => lacking += 1,
+                }
             }
             if size <= kept_limit {
                 kept = kept.saturating_add(u64::from(crate::s3::file_body::held_size(size)));
@@ -555,12 +564,13 @@ impl Engine {
         // For small objects allow payloads within 256 MiB and four
         // descriptors per object. Only small uploads require that much
         // room to proceed at all.
+        let room = tuning::DownloadRoom::current;
         let small_capacity = |largest| {
             let capacity = tuning::small_object_capacity_reserving(largest, reserve);
             if small_upload {
                 capacity
             } else {
-                Ok(capacity.unwrap_or(256))
+                Ok(capacity.unwrap_or_else(|_| room().streamed(&self.args)))
             }
         };
         let neighbors = if copying {
@@ -572,8 +582,11 @@ impl Engine {
         };
         let capacity = if let Some(room) = neighbors {
             room
-        } else if !single_request || route.is_server_copy() {
-            256
+        } else if route.is_server_copy() {
+            // These requests need no files, only a connection.
+            tuning::usual_ceiling(tuning::connection_room(0, 1), &self.args)
+        } else if !single_request {
+            room().streamed(&self.args)
         } else if *route == Route::Upload {
             // Keep the measured Tigris ceiling for files of 1 to 16 MiB. The
             // upload buffer budget bounds memory separately.
@@ -584,11 +597,11 @@ impl Engine {
             };
             small_capacity(largest.min(buffer_size))?
         } else if *route == Route::Download && copying && !self.args.dry_run {
-            tuning::DownloadRoom::current().capacity(largest, &self.args)
+            room().capacity(largest, &self.args)
         } else if largest < 1024 * 1024 {
             small_capacity(largest)?
         } else {
-            256
+            room().streamed(&self.args)
         };
         if let Some(requested) = fixed_workers.filter(|&n| small_upload && n > capacity) {
             // If the whole batch fits (one byte for an empty file), only
@@ -618,7 +631,7 @@ impl Engine {
         let objects = fixed_workers.unwrap_or(if single_request || neighbors.is_some() {
             capacity
         } else {
-            self.objects_in_parts(&mix, more_objects)
+            self.objects_in_parts(&mix, more_objects, capacity)
         });
         let objects = objects.min(object_limit).min(buffered);
         let capacity = if held == 0 {
@@ -669,8 +682,13 @@ impl Engine {
         } else {
             self.initial_requests(tiny, small_upload, single_request, capacity)
         };
-        // For files that are there already, an upload mostly takes a question.
-        let are_new = 2 * there <= count.min(FIRST_FILES);
+        // For files that are there already, an upload mostly takes a question. Many small ones
+        // can be asked about at once, so most of these have to be known to be sent.
+        let first = count.min(FIRST_FILES);
+        let are_new = match average < SMALL_UPLOAD {
+            true => 2 * lacking >= first,
+            false => 2 * there <= first,
+        };
         let suits = match route {
             _ if !copying => None,
             Route::Upload if single_request && are_new => self.first_uploads(average),
@@ -824,9 +842,10 @@ impl Engine {
             }
     }
 
-    /// How many objects to have in progress where some take several parts.
-    fn objects_in_parts(&self, mix: &Mix, more_objects: bool) -> usize {
-        if mix.tiny() {
+    /// How many objects to have in progress where some take several parts, beside up
+    /// to `capacity` requests.
+    fn objects_in_parts(&self, mix: &Mix, more_objects: bool, capacity: usize) -> usize {
+        let objects = if mix.tiny() {
             // Mostly small objects, with a few in parts.
             256
         } else if more_objects {
@@ -834,6 +853,15 @@ impl Engine {
             MULTIPART_OBJECTS.max(objects as usize)
         } else {
             MULTIPART_OBJECTS
+        };
+        // An upload in parts holds its file, the record of its parts, the lock of that
+        // and their directory open.
+        let uploads = (capacity / 4).max(1);
+        match self.options.route {
+            _ if capacity >= PARTS_IN_PROGRESS => objects,
+            Route::Upload if mix.divided.0 > uploads => objects.min(uploads),
+            Route::Download => objects.min(capacity),
+            _ => objects,
         }
     }
 
@@ -856,16 +884,12 @@ impl Engine {
         let single = self.single_requests(mix.largest);
         let neighbors = self.small_neighbors(mix, || room.small);
         self.tuning.ahead().wait_for_pool(neighbors.is_some());
-        let capacity = match neighbors {
-            Some(room) => room,
-            None if single => room.capacity(mix.largest, &self.args),
-            _ => 256,
-        };
+        let capacity = neighbors.unwrap_or_else(|| room.capacity(mix.largest, &self.args));
         let objects = if single || neighbors.is_some() {
             capacity
         } else {
             let roomy = room.small.is_some_and(|room| room >= PARTS_IN_PROGRESS);
-            self.objects_in_parts(mix, self.more_objects(mix) && roomy)
+            self.objects_in_parts(mix, self.more_objects(mix) && roomy, capacity)
         };
         let options = self.args.transfer.tuning_options;
         let fixed = options.and_then(|options| options.s3_object_workers);
@@ -911,10 +935,14 @@ impl Engine {
     /// known for files of this size, and the service and this machine allow it. Each may
     /// take memory to hash, beside what is set aside for uploads.
     fn first_uploads(&self, average: u64) -> Option<usize> {
-        let applies = (LARGER_UPLOAD..=tuning::WHOLE_UPLOAD).contains(&average)
+        let (least, waits) = match self.short_round() {
+            true => (FIRST_TRIP + 1, upload_waits(average)),
+            false => (LARGER_UPLOAD, UPLOAD_WAITS),
+        };
+        let applies = (least..=tuning::WHOLE_UPLOAD).contains(&average)
             && !self.tuning.tigris()
             && !self.short_of_memory();
-        self.suits(average).filter(|_| applies)
+        self.suits(average, waits).filter(|_| applies)
     }
     /// The same for a download of small files, if most of it is in files that take one
     /// request each. Larger ones start with fewer anyway, and tiny ones hardly fill a path.
@@ -922,24 +950,27 @@ impl Engine {
     /// make up for that.
     fn first_downloads(&self, mix: &Mix) -> Option<usize> {
         let average = mix.bytes / mix.count;
-        let round = self.tuning.ahead().round();
         let applies = (SMALL_DOWNLOAD..1 << 20).contains(&average)
             && mix.divided.1 <= mix.bytes / 2
             && self.options.gateway.is_none()
             && self.tuning.far()
-            && round.is_some_and(|round| round <= SHORT_ROUND)
+            && self.short_round()
             && self.tuning.first_answer() <= Some(SHORT_ANSWER);
-        self.suits(average).filter(|_| applies)
+        self.suits(average, DOWNLOAD_WAITS).filter(|_| applies)
     }
-    fn suits(&self, average: u64) -> Option<usize> {
+    fn short_round(&self) -> bool {
+        let round = self.tuning.ahead().round();
+        round.is_some_and(|round| round <= SHORT_ROUND)
+    }
+    fn suits(&self, average: u64, waits: f64) -> Option<usize> {
         if self.args.dry_run || self.bandwidth.is_some() || self.paced_link() {
             return None;
         }
         let answer = self.tuning.first_answer()?;
-        (answer >= tuning::HIGH_LATENCY).then(|| in_flight(&self.options.route, average, answer))
+        (answer >= tuning::HIGH_LATENCY).then(|| in_flight(average, waits, answer))
     }
 
-    fn short_of_memory(&self) -> bool {
+    pub(super) fn short_of_memory(&self) -> bool {
         self.tuning.upload_buffer_bytes < tuning::UPLOAD_BUFFER_BYTES
     }
 

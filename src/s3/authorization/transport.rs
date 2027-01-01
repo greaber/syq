@@ -102,7 +102,7 @@ impl HttpConnector for Connector {
             let unsigned = describe(&mut request, &authorization).map_err(Permanent::connector)?;
             let payload = unsigned.payload_sha256().map_err(Permanent::connector)?;
             let google = crate::s3::is_google(&authorization.configuration.endpoint)
-                && crate::s3::google::has_condition(&unsigned);
+                && crate::s3::google::needs_own_form(&unsigned);
             let signing = tokio::time::Instant::now();
             let signed = sign(authorization, unsigned).await?;
             let signing = SigningWait(signing.elapsed());
@@ -222,7 +222,7 @@ pub(in crate::s3) fn signed_header(name: &str, method: &str) -> bool {
                 | "x-amz-user-agent"
         ))
         // Google Cloud Storage refuses those that a signature does not cover.
-        || name.starts_with("x-goog-")
+        || crate::s3::google::is_own(name)
         || matches!(
             name,
             "content-md5" | "if-match" | "if-none-match" | "cf-copy-destination-if-none-match"

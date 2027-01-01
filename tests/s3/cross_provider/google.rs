@@ -152,6 +152,12 @@ impl Google {
         self.store.object("backup", TARGET).unwrap()
     }
 
+    /// The source in the same service has this class.
+    fn source_is(&self, class: &str) {
+        let name = "x-amz-storage-class";
+        self.store.set_header("data", "file", name, class);
+    }
+
     /// Nothing is left but the object: no other one, and no unfinished upload.
     fn assert_only_target(&self, case: &str) {
         let keys = self.store.keys("backup");
@@ -673,21 +679,177 @@ fn a_server_updates_only_the_metadata_of_what_is_there() {
     }
 }
 
-/// Google refuses headers of its own that a signature does not cover.
+/// Google takes headers of its own only in requests of its own form, and refuses those
+/// that a signature does not cover.
 #[test]
-fn a_header_of_google_goes_with_a_protected_copy() {
-    for from in [From::File, From::Server] {
+fn headers_of_google_go_with_every_copy() {
+    const PROJECT: (&str, &str) = ("x-goog-user-project", "mine");
+    const CLASS: (&str, &str) = ("x-goog-storage-class", "NEARLINE");
+    const TIME: (&str, &str) = ("x-goog-custom-time", "2027-01-01T00:00:00Z");
+    for size in [10, BIG] {
+        let ours = contents(size);
+        for (from, policy) in ALL.into_iter().zip(POLICIES.into_iter().cycle()) {
+            for policy in [policy, &["--as"]] {
+                let google = Google::holding(&ours);
+                // Google cannot change that of a large object.
+                google.source_is(CLASS.1);
+                let named = [PROJECT, CLASS, TIME].map(|(n, v)| format!("src={n}: {v}"));
+                let [every, write, time] = named;
+                let mut given = vec!["--s3-header", &every, "--s3-write-header", &write];
+                let between_buckets = [From::OtherService, From::SameService, From::Helper];
+                let times = !between_buckets.contains(&from);
+                if times {
+                    given.extend(["--s3-write-header", &time]);
+                }
+                // One of them is enough.
+                let only_writes = google.copy(from, &[&given[2..], policy].concat());
+                let case = format!("{size} {from:?}\n{}", output_text(&only_writes));
+                assert!(only_writes.status.success(), "{case}");
+                assert!(google.target().body == ours, "{case}");
+                let class = &google.target().headers["x-amz-storage-class"];
+                assert_eq!(class, CLASS.1, "{case}");
+                google.store.remove("backup", TARGET);
+                let output = google.copy(from, &[&given, policy].concat());
+                let case = format!("{size} {from:?} {policy:?}\n{}", output_text(&output));
+                assert!(output.status.success(), "{case}");
+                assert!(google.target().body == ours, "{case}");
+                google.assert_only_target(&case);
+                let log = google.store.log();
+                let mut wrote = 0;
+                for request in &log {
+                    let has = |(name, value)| {
+                        request.headers.get(name).map(String::as_str) == Some(value)
+                    };
+                    assert!(has(PROJECT), "{case}{request:?}");
+                    let creates = request.method == "PUT" && request.query.len() <= 1
+                        || request.query.contains_key("uploads");
+                    assert!(!creates || has(CLASS), "{case}{request:?}");
+                    assert!(!(creates && times) || has(TIME), "{case}{request:?}");
+                    wrote += usize::from(creates);
+                }
+                assert!(wrote > 0, "{case}{log:?}");
+
+                // Back again, with its time, and then away.
+                google.store.clear_log();
+                let run = |args: &[&str]| {
+                    let mut command = syq(google.temp.path());
+                    configure(&mut command, &google.store, &google.other);
+                    let command = command.env("SYQ_TEST_S3_KNOWN_AS", &google.known_as);
+                    let output = command.args(args).args(&given[..2]).capture_output();
+                    let output = output.unwrap();
+                    assert!(output.status.success(), "{case}{}", output_text(&output));
+                };
+                run(&["cp", "--from", "src://backup", TARGET, "--as", "back"]);
+                let path = |name: &str| google.temp.path().join(name);
+                assert!(std::fs::read(path("back")).unwrap() == ours, "{case}");
+                if from == From::File {
+                    let time = |name: &str| std::fs::metadata(path(name)).unwrap().modified();
+                    assert_eq!(time("back").unwrap(), time("file").unwrap(), "{case}");
+                }
+                run(&["rm", "--on", "src://backup", "--src-dir", "to"]);
+                assert!(google.store.keys("backup").is_empty(), "{case}");
+                let log = google.store.log();
+                let all = log.iter().all(|r| r.headers.contains_key(PROJECT.0));
+                assert!(all, "{case}{log:?}");
+            }
+        }
+    }
+}
+
+/// Nothing is sent without a setting that the user asked for.
+#[test]
+fn a_header_that_google_would_ignore_is_refused() {
+    for from in [From::File, From::SameService] {
         let google = Google::holding(b"ours");
-        let header = [
-            "--s3-write-header",
-            "src=x-goog-custom-time: 2027-01-01T00:00:00Z",
-        ];
-        let output = google.copy(from, &[&header, POLICIES[3]].concat());
+        let header = "src=x-amz-server-side-encryption-customer-key: c2VjcmV0";
+        let output = google.copy(from, &["--s3-header", header, "--as"]);
         let case = format!("{from:?}\n{}", output_text(&output));
-        assert!(output.status.success(), "{case}");
-        let log = google.store.log();
-        let sent = log.iter().find(|request| request.writes()).unwrap();
-        let time = &sent.headers["x-goog-custom-time"];
-        assert_eq!(time, "2027-01-01T00:00:00Z", "{case}");
+        assert!(!output.status.success(), "{case}");
+        assert!(case.contains("would not apply the header"), "{case}");
+        assert!(google.store.log().is_empty(), "{case}");
+    }
+    // One for writes only matters for those.
+    let google = Google::holding(b"ours");
+    let mut list = syq(google.temp.path());
+    configure(&mut list, &google.store, &google.other);
+    let key = "src=x-amz-server-side-encryption-aws-kms-key-id: mine";
+    let list = list
+        .env("SYQ_TEST_S3_KNOWN_AS", &google.known_as)
+        .env("SYQ_S3_WRITE_HEADER", key)
+        .args(["ls", "--on", "src://data"])
+        .capture_output()
+        .unwrap();
+    assert!(list.status.success(), "{}", output_text(&list));
+}
+
+/// Nor is a setting of objects that the command says to copy. This does not depend on
+/// what is there already.
+#[test]
+fn a_setting_that_google_cannot_store_is_refused() {
+    for selected in ["tags", "website-redirect"] {
+        for from in [From::OtherService, From::SameService, From::Helper] {
+            let google = Google::holding(b"ours");
+            let option = format!("--copy-metadata={selected}");
+            let output = google.copy(from, &[&option, "--as"]);
+            let case = format!("{from:?} {selected}\n{}", output_text(&output));
+            assert!(!output.status.success(), "{case}");
+            assert!(case.contains("it stores none"), "{case}");
+            assert!(google.store.log().is_empty(), "{case}");
+        }
+    }
+    // Copies take a redirect along where they can, and go on where they cannot.
+    let google = Google::holding(b"ours");
+    let name = "x-amz-website-redirect-location";
+    google.other.set_header("data", "file", name, "/other");
+    let output = google.copy(From::OtherService, &["--as"]);
+    assert!(output.status.success(), "{}", output_text(&output));
+}
+
+/// Google has a name of its own for the class of an object in any answer.
+#[test]
+fn a_copy_takes_the_class_along_if_it_is_to() {
+    const OURS: &str = "src=x-goog-storage-class: COLDLINE";
+    for (given, expected) in [
+        (&[][..], "NEARLINE"),
+        // What the command says goes first, also for a second copy.
+        (&["src=x-amz-storage-class: COLDLINE"], "COLDLINE"),
+        (&[OURS], "COLDLINE"),
+        // Google's own name for it does in any order.
+        (&[OURS, "src=x-amz-storage-class: STANDARD"], "COLDLINE"),
+        (&["src=x-amz-storage-class: STANDARD", OURS], "COLDLINE"),
+    ] {
+        let google = Google::holding(b"ours");
+        google.source_is("NEARLINE");
+        let mut options = vec!["--copy-metadata=storage-class"];
+        for header in given {
+            options.extend(["--s3-write-header", header]);
+        }
+        options.push("--as");
+        for written in [1, 0] {
+            let output = google.copy(From::SameService, &options);
+            let case = format!("{given:?} {written}\n{}", output_text(&output));
+            assert!(output.status.success(), "{case}");
+            let class = &google.target().headers["x-amz-storage-class"];
+            assert_eq!(class, expected, "{case}");
+            let log = google.store.log();
+            let writes = log.iter().filter(|request| request.writes()).count();
+            assert_eq!(writes, written, "{case}{log:?}");
+        }
+    }
+}
+
+/// A copy inside a bucket would leave these out, as it does with the same for S3.
+#[test]
+fn metadata_of_google_is_refused_for_copies_between_buckets() {
+    for header in [
+        "src=x-goog-meta-a: c",
+        "src=x-goog-custom-time: 2027-01-01T00:00:00Z",
+    ] {
+        let google = Google::holding(b"ours");
+        let output = google.copy(From::SameService, &["--s3-write-header", header, "--as"]);
+        let case = output_text(&output);
+        assert!(!output.status.success(), "{case}");
+        assert!(case.contains("not supported for S3-to-S3 copies"), "{case}");
+        assert!(google.store.log().is_empty(), "{case}");
     }
 }

@@ -710,6 +710,9 @@ pub(crate) struct SmallBlock {
 pub(crate) struct ContentsAhead {
     /// None if they take more than this together with their attributes.
     pub bytes: u32,
+    /// Nor if they take more than this as they are sent, compressed. But that does not matter
+    /// if TCP sends as much at once after a pause as before.
+    pub after_pause: u32,
     /// Only those of files with a later status change.
     pub since: Option<(i64, u32)>,
     /// Only those of files that are no larger.
@@ -3834,6 +3837,22 @@ impl<W: Write> FrameWriter<W> {
         self.write_serialized(frame)
     }
 
+    /// As `write_owned`, but only if that takes no more than `most` bytes on the way. Tells
+    /// whether it did.
+    pub(crate) fn write_owned_within<T: Serialize + SizeHint>(
+        &mut self,
+        msg: T,
+        most: usize,
+    ) -> io::Result<bool> {
+        self.write_preamble()?;
+        self.compression.set_content(msg.content());
+        let frame = Self::serialize_frame(&msg)?;
+        drop(msg);
+        let is_written = self.write_frame_within(frame, most)?;
+        self.compression.finish_frame();
+        Ok(is_written)
+    }
+
     /// Return a local range's allocation to its producer after writing.
     /// Its contents are scratch once the frame has been serialized.
     pub(crate) fn write_request(&mut self, req: Request) -> io::Result<Option<Vec<u8>>> {
@@ -3883,7 +3902,12 @@ impl<W: Write> FrameWriter<W> {
         Ok(())
     }
 
-    fn write_frame(&mut self, mut frame: Vec<u8>) -> io::Result<()> {
+    fn write_frame(&mut self, frame: Vec<u8>) -> io::Result<()> {
+        self.write_frame_within(frame, usize::MAX).map(drop)
+    }
+
+    /// See `write_owned_within`.
+    fn write_frame_within(&mut self, mut frame: Vec<u8>, most: usize) -> io::Result<bool> {
         let payload = &frame[FRAME_HEADER_LEN..];
         let encoded = if self.compress && payload.len() > COMPRESS_MIN {
             self.compression.encode(payload).ok().flatten()
@@ -3891,6 +3915,9 @@ impl<W: Write> FrameWriter<W> {
             None
         };
         let (flag, len) = encoded.unwrap_or((0, payload.len()));
+        if len > most {
+            return Ok(false);
+        }
         // Time only the write and flush, excluding serialization/compression.
         // Tiny messages do not provide useful bandwidth evidence.
         let start = (self.compress && payload.len() >= 64 << 10).then(std::time::Instant::now);
@@ -3928,7 +3955,7 @@ impl<W: Write> FrameWriter<W> {
                 self.compression.name()
             ));
         }
-        Ok(())
+        Ok(true)
     }
 }
 

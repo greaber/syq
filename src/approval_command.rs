@@ -269,6 +269,8 @@ pub(crate) fn display(command: &[Vec<u8>]) -> Vec<String> {
 
 fn secret_header(header: &[u8]) -> bool {
     let name = header.split(|b| *b == b':').next().unwrap_or_default();
+    // Perhaps after the `PREFIX=` of the buckets that it is for.
+    let name = name.rsplit(|b| *b == b'=').next().unwrap_or_default();
     let name = name.trim_ascii().to_ascii_lowercase();
     name.ends_with(b"server-side-encryption-customer-key") || name == b"x-goog-encryption-key"
 }

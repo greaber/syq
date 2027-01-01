@@ -343,7 +343,15 @@ impl Conn for LocalConn {
         listed: &[(&RegisteredPath, &Entry)],
         wanted: &crate::proto::ContentsAhead,
     ) -> Result<Vec<(usize, Option<crate::proto::SmallBlock>)>> {
-        self.ops.read_listed(listed, wanted)
+        let files = self.ops.read_listed(listed, wanted)?;
+        #[cfg(debug_assertions)]
+        if !files.is_empty() {
+            crate::fsops::record_test_event(
+                "SYQ_TEST_LISTED_CONTENTS",
+                format_args!("sent {}", files.iter().flat_map(|(_, it)| it).count()),
+            )?;
+        }
+        Ok(files)
     }
 
     fn scan(
