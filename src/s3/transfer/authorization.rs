@@ -217,10 +217,9 @@ impl Engine {
         let requests = if self.request_limits() != (None, None) {
             self.source_requests().clone()
         } else {
-            let requests = Budget::new(None, None).retries(self.options.retries);
-            requests.configure_lookups(self.tuning.far());
-            Arc::new(requests)
+            Arc::new(Budget::new(None, None).retries(self.options.retries))
         };
+        requests.configure_lookups(self.tuning.far());
         // Each step ends when the one after it has.
         let (known, mut to_look_up) = mpsc::unbounded_channel::<Download>();
         let (found, looked_up) = mpsc::unbounded_channel::<LookedUp>();

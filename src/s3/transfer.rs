@@ -1256,10 +1256,6 @@ impl Engine {
                 mut service_times,
                 ..
             } = plan;
-            // A copy that has begun already did so because nothing was there.
-            let new = || !self.args.existing && (!whole || self.fetches_most(&destination, &plan));
-            let workers = self.download_workers(plan.iter().map(|s| s.size), new)?;
-            self.prepare_downloads(whole, &plan, workers.limit());
             self.progress.files_total.store(plan.len() as u64, Relaxed);
             self.progress
                 .bytes_total
@@ -1284,6 +1280,12 @@ impl Engine {
                     plan.push(job);
                 }
             }
+            // Start the downloads with their own request count, after any
+            // lookups that shared their budget. A copy that has begun
+            // already did so because nothing was there.
+            let new = || !self.args.existing && (!whole || self.fetches_most(&destination, &plan));
+            let workers = self.download_workers(plan.iter().map(|s| s.size), new)?;
+            self.prepare_downloads(whole, &plan, workers.limit());
             // --if-exists=keep widens like any other policy; it only leaves
             // existing directory metadata alone. `rsync` widens the
             // destination itself only when a contents source fills it.

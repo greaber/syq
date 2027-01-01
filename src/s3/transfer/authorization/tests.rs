@@ -361,6 +361,74 @@ async fn signed_lookups_share_the_limit_with_an_outstanding_listing() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_discarded_signed_listing_keeps_its_slot_until_the_answer() {
+    use crate::s3::listing::{engine::Store as _, S3};
+    use std::{future::Future as _, task::Poll};
+
+    let bucket = Arc::new(Bucket::holding(1));
+    let argv = [
+        "cp",
+        "--from",
+        "s3://fixture",
+        "--srcs-in",
+        "tree",
+        "--performance-tuning=s3-requests=1",
+        "--into",
+        "d",
+    ];
+    let (engine, _authorization) = prepare(&bucket, &argv, Signs);
+    let store = S3 {
+        client: engine.client.clone(),
+        bucket: "fixture".into(),
+        divides: false,
+    };
+    let slot = engine.source_requests().acquire().await;
+    let page = store.page("tree/", false, None, None);
+    let mut listing = Box::pin(engine.pending_listings.run(slot, page));
+    std::future::poll_fn(|cx| {
+        assert!(listing.as_mut().poll(cx).is_pending());
+        if bucket.in_flight.load(Relaxed) == 1 {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    drop(listing);
+    assert_eq!(engine.source_requests().in_flight(), 1);
+    let _next = tokio::time::timeout(SECOND, engine.source_requests().acquire())
+        .await
+        .unwrap();
+    assert_eq!(bucket.in_flight.load(Relaxed), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn signed_lookups_start_with_their_own_request_count() {
+    // A previous batch may have needed only one slot. Lookups start
+    // with room for their own batch, within the user's ceiling.
+    let temp = crate::test_support::tempdir().unwrap();
+    let into = temp.path().join("into");
+    let argv = [
+        "cp",
+        "--from",
+        "s3://fixture",
+        "--srcs-in",
+        "tree",
+        "--resource-limits=s3-requests=12",
+        "--into",
+        into.to_str().unwrap(),
+    ];
+    let bucket = Arc::new(Bucket::holding(24));
+    let (engine, _authorization) = prepare(&bucket, &argv, Signs);
+    let plan = engine.download_plan("", None, None).await.unwrap();
+    let (ready, signed) = mpsc::channel(plan.jobs.len());
+    engine.tuning.configure(1, 1, false);
+    engine.authorize_downloads(plan.jobs, ready).await.unwrap();
+    assert_eq!(signed.len(), 24);
+    assert_eq!(bucket.most.load(Relaxed), 12);
+}
+
 /// The user can fix more requests than files can be open.
 #[tokio::test(start_paused = true)]
 async fn lookups_leave_room_for_other_files() {
