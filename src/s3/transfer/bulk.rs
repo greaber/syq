@@ -269,8 +269,8 @@ struct Waiting<T, S> {
 }
 struct Later<T, S> {
     at: Instant,
-    /// The service has asked for that time.
-    told: bool,
+    /// The service has asked not to hear of it before.
+    told: Option<Instant>,
     job: Job<T, S>,
 }
 
@@ -394,11 +394,11 @@ impl<T: Clone, S: Default> Jobs<T, S> {
     }
 
     fn put_back(&self, job: Job<T, S>, after: Option<Duration>) {
-        self.put_back_until(job, after, false);
+        self.put_back_until(job, after, None);
     }
 
-    /// As [`Self::put_back`]. If the service has `told` the time, nothing makes that shorter.
-    fn put_back_until(&self, job: Job<T, S>, after: Option<Duration>, told: bool) {
+    /// As [`Self::put_back`], where the service has `told` how long to wait at least.
+    fn put_back_until(&self, job: Job<T, S>, after: Option<Duration>, told: Option<Duration>) {
         let mut waiting = self.waiting.lock().unwrap();
         if self.has_to_leave(&job) {
             drop(waiting);
@@ -406,7 +406,8 @@ impl<T: Clone, S: Default> Jobs<T, S> {
         }
         match after {
             Some(after) => {
-                let at = Instant::now() + after;
+                let now = Instant::now();
+                let (at, told) = (now + after, told.map(|told| now + told));
                 waiting.later.push(Later { at, told, job });
             }
             None => waiting.again.push(job),
@@ -428,13 +429,12 @@ impl<T: Clone, S: Default> Jobs<T, S> {
         }
     }
 
-    /// Have those go on that wait, unless the service has asked for a time. The lanes see to it that
-    /// not too many are on their way at once.
+    /// Have those go on that wait, if the service has not asked for a later time. The lanes see to it
+    /// that not too many are on their way at once.
     fn go_on(&self) {
         let now = Instant::now();
-        let mut waiting = self.waiting.lock().unwrap();
-        for later in waiting.later.iter_mut().filter(|later| !later.told) {
-            later.at = later.at.min(now);
+        for later in &mut self.waiting.lock().unwrap().later {
+            later.at = later.at.min(later.told.unwrap_or(now));
         }
     }
 
@@ -500,7 +500,7 @@ impl<T: Clone, S: Default> Jobs<T, S> {
         job.tries += 1;
         job.again.get_or_insert_with(stall::again);
         let after = wait.unwrap_or_default().max(usual);
-        self.put_back_until(job, Some(after), wait.is_some());
+        self.put_back_until(job, Some(after), wait);
     }
 
     /// The same for one that was lost with others, which says no more about the service than that

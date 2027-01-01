@@ -147,6 +147,10 @@ impl Receipts {
         }
     }
 
+    pub fn may_repeat(&self) -> bool {
+        self.may_repeat
+    }
+
     /// The checksums of each of these `contents`.
     pub fn sums(&self, contents: &[&[u8]]) -> Vec<Sums> {
         let mut md5 = match self.by.load(Relaxed) {

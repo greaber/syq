@@ -162,15 +162,19 @@ impl Work for Uploads {
         for answer in each.drain(..) {
             match &answer.result {
                 Ok(reply) if (200..300).contains(&reply.status) => {
-                    responded = true;
                     let head = &bytes[reply.head.clone()];
                     let receipt = self.receipts.look_at(head, &answer.job.sent.sums);
                     let mut job = answer.job;
                     job.damaged |= receipt == Receipt::OtherContents;
                     if job.damaged && receipt != Receipt::Fits {
-                        self.try_again(job, Ending::OtherContents, false, None);
+                        // Where it must be new, a second one would only meet the first.
+                        match self.receipts.may_repeat() {
+                            true => self.try_again(job, Ending::OtherContents, false, None),
+                            false => self.jobs.fail(job, Ending::OtherContents),
+                        }
                         continue;
                     }
+                    responded = true;
                     if receipt == Receipt::Unclear {
                         if !job.alone {
                             // This time nobody can mistake the answer.

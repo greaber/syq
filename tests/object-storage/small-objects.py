@@ -449,7 +449,7 @@ async def run(binary, case, root, require_pipeline=False, lanes=None):
     if case.event == 'refresh':
         assert service.first_get_expiry is not None and service.first_get_expiry < time.time()
     attempts = 2 if case.event in ('create', 'require-md5', 'skew') else 1
-    if case.event in ('busy', 'cut', 'cut-header', 'lost', 'long', 'bad-digest'):
+    if case.event in ('busy', 'cut', 'cut-header', 'lost', 'bad-digest'):
         attempts += case.retries
     if case.event == 'forbidden':
         assert ('GET', 'data/000') not in service.trace
@@ -537,8 +537,8 @@ async def main():
         Case('GET', 'session', 8), Case('GET', 'refresh', 3), Case('PUT', 'session', 8),
         Case('PUT', 'http'), Case('PUT', 'headers'), Case('PUT', 'require-md5'),
         Case('PUT', 'bad-digest', retries=1), Case('PUT', 'lost', 16, retries=1),
-        Case('PUT', 'lost', success=False), Case('PUT', 'long', retries=1),
-        Case('PUT', 'long', success=False), Case('PUT', 'create', retries=1, success=False),
+        Case('PUT', 'lost', success=False), Case('PUT', 'long', success=False),
+        Case('PUT', 'create', retries=1, success=False),
         Case('GET', 'forbidden', success=False), Case('GET', 'grew', success=False),
         Case('GET', 'version'), Case('GET', 'unchecked'), Case('GET', 'checksum'),
         Case('GET', 'wrong-sum', success=False), Case('GET', 'skew', retries=1),

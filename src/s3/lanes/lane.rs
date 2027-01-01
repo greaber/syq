@@ -164,9 +164,9 @@ pub(super) struct Shared<W: Work> {
     pub names: CoalescingDns,
     bounds: Bounds,
     /// If it is not known how many requests the service takes on a connection, some that it closed
-    /// after the same number tell: the number, and how many in a row.
+    /// after the same number tell: the number, how many in a row, and when the last one was closed.
     most_requests: AtomicUsize,
-    closed_after: Mutex<(usize, u32)>,
+    closed_after: Mutex<(usize, u32, Option<Instant>)>,
     /// As in [`Bounds`], but one if the service does not go on to the next request that is there.
     /// It does if it has answered one that was sent while others were on their way.
     deepest: AtomicUsize,
@@ -216,7 +216,7 @@ pub(super) struct Shared<W: Work> {
     /// How long the service took for each of the first ones, in microseconds, and how many those are.
     first_times: [AtomicU64; A_FEW],
     timed: AtomicUsize,
-    /// Connections that could not be opened since one could.
+    /// Connections that could not be opened, or were closed without an answer, since there was one.
     failed: AtomicU32,
     /// A thread has, so that its jobs are lost.
     pub panicked: AtomicBool,
@@ -503,14 +503,19 @@ impl<W: Work> Shared<W> {
         self.this_round.store(pace.round(), Relaxed);
     }
 
-    /// The service has closed a connection after so many answers.
-    fn closes_after(&self, served: usize) {
-        /// So many in a row are no chance, as when a machine of the service goes out of use.
-        const TIMES: u32 = 4;
+    /// The service has closed a connection that was opened at this time, after so many answers.
+    fn closes_after(&self, served: usize, opened: Instant) {
+        /// So many in a row are no chance.
+        const TIMES: u32 = 3;
         let mut closed = self.closed_after.lock().unwrap();
-        let (number, times) = &mut *closed;
+        let (number, times, last) = &mut *closed;
+        // When a machine of the service goes out of use, many are closed that have had about as many
+        // since they were opened together. That is one event, which tells nothing.
+        if last.is_some_and(|last| opened < last) {
+            return;
+        }
         *times = if *number == served { *times + 1 } else { 1 };
-        *number = served;
+        (*number, *last) = (served, Some(Instant::now()));
         if *times >= TIMES {
             self.most_requests.fetch_min(served, Relaxed);
         }
@@ -845,7 +850,7 @@ struct Link<W: Work> {
     /// It gets no more, and the service has said that it takes none.
     closing: bool,
     refuses: bool,
-    /// The last answer was no success.
+    /// An answer was no success. Then that can be why it ends.
     denied: bool,
     /// Nothing more can be sent, for this reason.
     broken: Option<io::Error>,
@@ -854,6 +859,7 @@ struct Link<W: Work> {
     counts_as_ready: bool,
     busy: bool,
     waits: bool,
+    opened: Instant,
     /// Since when it has carried requests, and whether that is long enough to be warm.
     began: Option<Instant>,
     warm: bool,
@@ -983,7 +989,6 @@ impl<W: Work> Link<W> {
         if !self.counts_as_ready && !self.retired && self.connection.is_ready() {
             self.counts_as_ready = true;
             self.lane.shared.ready.fetch_add(1, Relaxed);
-            self.lane.shared.failed.store(0, Relaxed);
         }
     }
 
@@ -1084,6 +1089,9 @@ impl<W: Work> Link<W> {
                     }
                 }
             };
+            if shared.failed.load(Relaxed) > 0 {
+                shared.failed.store(0, Relaxed);
+            }
             let now = Instant::now();
             shared.answering.add(now - sent.at);
             self.last_answer = now;
@@ -1106,7 +1114,7 @@ impl<W: Work> Link<W> {
             drop(answers);
             self.lane.answered(many, bytes);
             self.connection.uses(used);
-            self.denied = !good;
+            self.denied |= !good;
             let came = shared.of_round(sent.round);
             if matches!(head.status, 429 | 503) {
                 came.refused.fetch_add(1, Relaxed);
@@ -1132,8 +1140,8 @@ impl<W: Work> Link<W> {
             }
             if head.closes {
                 // It takes this many on a connection, or has had enough for another reason.
-                if good {
-                    shared.closes_after(self.total - self.sent.len());
+                if !self.denied {
+                    shared.closes_after(self.total - self.sent.len(), self.opened);
                 }
                 self.closing = true;
                 self.refuses = true;
@@ -1233,10 +1241,10 @@ impl<W: Work> Link<W> {
                 self.waits = true;
                 break;
             }
-            let most = if alone { 1 } else { wanted };
+            let next = if alone { 1 } else { wanted };
             let length = |request: &Request<_>| request.head.len() + request.body.len();
             let mut all = 0;
-            let fit = each.iter().take(most).take_while(|request| {
+            let fit = each.iter().take(next).take_while(|request| {
                 let fits = all < SOME && request.alone == alone;
                 all += if fits { length(request) } else { 0 };
                 fits
@@ -1273,8 +1281,14 @@ impl<W: Work> Link<W> {
                 .sent
                 .fetch_add(count as u64, Relaxed);
             shared.exchange.sent(count);
+            drop(requests);
             result?;
-            if alone {
+            if self.total >= most {
+                // Another can take its place while this one waits for the last answers.
+                self.closing = true;
+                self.retire();
+            }
+            if alone || self.closing {
                 return Ok(false);
             }
             wanted -= count;
@@ -1291,9 +1305,10 @@ impl<W: Work> Link<W> {
         let shared = self.lane.shared.clone();
         let served = self.total - self.sent.len();
         let silent = !self.refuses && self.connection.has_ended();
-        if served > 0 && silent && !self.denied {
+        let orderly = silent && error.kind() != io::ErrorKind::InvalidData;
+        if served > 0 && orderly && !self.denied {
             // It might have said so in the last answer.
-            shared.closes_after(served);
+            shared.closes_after(served, self.opened);
         }
         shared.sent.fetch_sub(self.sent.len(), Relaxed);
         let bytes = self.sent.iter().map(|sent| sent.bytes).sum();
@@ -1318,9 +1333,11 @@ impl<W: Work> Link<W> {
                 })
             });
         for (place, sent) in self.sent.drain(..).enumerate() {
-            // Those of old rounds were never counted there, but nobody reads that.
             let came = shared.of_round(sent.round);
-            came.sent.fetch_sub(1, Relaxed);
+            if !std::ptr::eq(came, &shared.rounds[OLD_ROUNDS]) {
+                // Those of old rounds were never counted there.
+                came.sent.fetch_sub(1, Relaxed);
+            }
             let unread = self.refuses || !self.connection.has_left(sent.place);
             let lost = cut.take().unwrap_or_else(|| match place {
                 _ if unread => Lost::Unread,
@@ -1468,6 +1485,7 @@ impl<W: Work> Lane<W> {
             counts_as_ready: false,
             busy: false,
             waits: false,
+            opened: started,
             began: None,
             warm: false,
             round,
@@ -1478,48 +1496,54 @@ impl<W: Work> Lane<W> {
             Poll::Pending if link.connection.is_ready() => Poll::Ready(Ok(())),
             result => result,
         });
-        match tokio::time::timeout(CONNECT_TIMEOUT, handshake).await {
-            Ok(Ok(())) if link.connection.is_ready() && !link.connection.has_ended() => {}
-            Ok(Ok(())) => return self.failed_link(link, io::ErrorKind::UnexpectedEof.into()),
-            Ok(Err(error)) => return self.failed_link(link, error),
-            Err(_) => return self.failed_link(link, io::ErrorKind::TimedOut.into()),
-        }
-        if let Some(round) = crate::conn::round_trip(&socket) {
-            link.round = link.round.min(round);
-        }
-        shared.round.add(link.round);
-        shared.opening.add(started.elapsed());
-        shared.has_opened(Some(started.elapsed()));
-        shared.opened.fetch_add(1, Relaxed);
-        shared
-            .most_open
-            .fetch_max(shared.open.load(Relaxed), Relaxed);
-        let ended = std::future::poll_fn(|cx| link.poll(cx)).await;
-        link.end(ended.err());
-    }
-
-    /// Something is wrong with a connection before its first answer.
-    fn failed_link(&self, mut link: Link<W>, error: io::Error) {
-        if link.total > 0 {
-            // That came after the handshake, like any other loss.
-            self.shared.has_opened(None);
-            return link.end(Some(error));
-        }
-        // Without TLS, one that the service closes at once looks as if it had been opened.
+        let opened = match tokio::time::timeout(CONNECT_TIMEOUT, handshake).await {
+            Ok(Ok(())) if link.connection.is_ready() && !link.connection.has_ended() => Ok(()),
+            Ok(Ok(())) => Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(io::ErrorKind::TimedOut.into()),
+        };
+        shared.has_opened(opened.is_ok().then(|| started.elapsed()));
+        let ended = match opened {
+            Ok(()) => {
+                if let Some(round) = crate::conn::round_trip(&socket) {
+                    link.round = link.round.min(round);
+                }
+                shared.round.add(link.round);
+                shared.opening.add(started.elapsed());
+                shared.opened.fetch_add(1, Relaxed);
+                let open = shared.open.load(Relaxed);
+                shared.most_open.fetch_max(open, Relaxed);
+                std::future::poll_fn(|cx| link.poll(cx)).await
+            }
+            failed => failed,
+        };
+        // A load balancer can take connections although nothing is behind it.
+        let was_no_use = link.total == link.sent.len() && !link.closing;
+        let ended = ended.err();
+        let why = ended
+            .as_ref()
+            .map_or(io::ErrorKind::UnexpectedEof, io::Error::kind);
+        let why = match ended.as_ref().and_then(io::Error::raw_os_error) {
+            Some(code) => io::Error::from_raw_os_error(code),
+            None => why.into(),
+        };
+        link.end(ended);
         drop(link);
-        self.could_not_open(error);
+        if was_no_use {
+            self.was_no_use(why);
+        }
     }
 
     /// There is no connection.
     fn failed(&self, error: io::Error) {
+        self.shared.has_opened(None);
         self.shared.open.fetch_sub(1, Relaxed);
-        self.could_not_open(error);
+        self.was_no_use(error);
     }
 
-    /// One that no longer counts could not be opened.
-    fn could_not_open(&self, error: io::Error) {
+    /// One that no longer counts could not be opened, or ended before its first answer.
+    fn was_no_use(&self, error: io::Error) {
         let shared = &self.shared;
-        shared.has_opened(None);
         let others = shared.open.load(Relaxed);
         if is_shortage(&error) || matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
         {
