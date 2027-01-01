@@ -1008,7 +1008,11 @@ impl Engine {
         let applies = (least..=tuning::WHOLE_UPLOAD).contains(&average)
             && !self.tuning.tigris()
             && !self.short_of_memory();
-        self.suits(average + OPENING, waits).filter(|_| applies)
+        let opening = match crate::s3::checksum::plain_http(self.options.endpoint.as_deref()) {
+            true => 0,
+            false => OPENING,
+        };
+        self.suits(average + opening, waits).filter(|_| applies)
     }
     /// The same for a download of small files, if most of it is in files that take one
     /// request each. Larger ones start with fewer anyway, and tiny ones hardly fill a path.

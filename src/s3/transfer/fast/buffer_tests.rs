@@ -1234,6 +1234,14 @@ async fn small_uploads_nearby_start_with_fewer() {
         let found = (requests.limit(), requests.gradual(), requests.widens_to());
         assert_eq!(found, start, "{ms} and {round:?}, {kib} KiB");
     }
+    // Without TLS, a connection takes hardly anything besides the file.
+    let (plain, _temp) = route_engine("upload", &["--s3-endpoint", "http://storage.example"]);
+    plain.tuning.observe_control(Duration::from_millis(36));
+    plain.tuning.ahead().set_round(Duration::from_millis(6));
+    let files = std::iter::repeat_n(16 << 10, 4000);
+    plain.batch_workers(files, new).unwrap();
+    assert_eq!(plain.tuning.request_limit(), 811);
+
     // A file that may be there gets a question first, which may be all it needs.
     let (engine, _temp) = route_engine("upload", &[]);
     engine.tuning.observe_control(Duration::from_millis(36));
