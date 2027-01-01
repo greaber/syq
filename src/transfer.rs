@@ -5676,12 +5676,14 @@ fn run_transfer(
         let sources = source_roots.get().into_iter().flatten();
         // A ZFS source can report too few blocks until a transaction
         // commits. If the kernel cannot copy it we need the individual
-        // path to deal with possible holes. On different filesystems
-        // avoid staging such files twice in the first place.
+        // path to deal with possible holes. Avoid staging them twice:
+        // only group copies from ZFS to its own device, under a new
+        // or empty destination without other filesystems mounted below it.
         if local_digests
             && sources.clone().all(|root| {
                 root.filesystem.as_ref().is_some_and(|fs| {
-                    fs.kind != "zfs" || opts.numbered_destination.get() == Some(&fs.device)
+                    fs.kind != "zfs"
+                        || (fresh_destination && opts.numbered_destination.get() == Some(&fs.device))
                 })
             })
         {
