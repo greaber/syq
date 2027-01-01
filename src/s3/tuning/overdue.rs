@@ -40,7 +40,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{watch, Notify},
+    sync::{watch, Notify, OwnedSemaphorePermit, Semaphore},
     time::Instant,
 };
 
@@ -127,6 +127,8 @@ pub(super) struct Overdue {
 struct Pace {
     now: f64,
     round: f64,
+    /// A round trip to open a connection, which can be known before `round` is.
+    connect: f64,
     /// The time over which a request's speed counts.
     span: f64,
     /// What all requests together have moved, and what is left.
@@ -221,6 +223,9 @@ struct Moved {
     /// It has a second try, which must not send all any more.
     second_try: bool,
     alone: bool,
+    /// Where it has one of few connections, and the one for its second try.
+    helper: Option<Arc<Semaphore>>,
+    connection: Option<OwnedSemaphorePermit>,
 }
 impl Moved {
     fn add(&mut self, bytes: usize, size: u64) {
@@ -327,7 +332,7 @@ impl Moving {
         let moved = self.progress();
         let taken = moved.taken.filter(|_| self.part && !moved.second_try)?;
         let waited = now.saturating_duration_since(taken).as_secs_f64();
-        let next = (CONNECT + RAMP) * pace.round + self.size as f64 / path + usual;
+        let next = (CONNECT + RAMP) * pace.connect + self.size as f64 / path + usual;
         (waited > next.max(WAITS * usual).max(LEAST)).then_some(waited)
     }
 }
@@ -405,7 +410,13 @@ impl Overdue {
     /// Have requests go again that hold the copy up, which has `left` bytes to
     /// move, all those of the requests in flight included. `slots` are those in
     /// use and all.
-    fn look(&mut self, at: Instant, round: f64, left: u64, (active, limit): (usize, usize)) {
+    fn look(
+        &mut self,
+        at: Instant,
+        (round, connect): (f64, f64),
+        left: u64,
+        (active, limit): (usize, usize),
+    ) {
         let began = *self.began.get_or_insert(at);
         let now = at.saturating_duration_since(began).as_secs_f64();
         // Short parts are only followed for their answers. They do not fill the path.
@@ -462,6 +473,7 @@ impl Overdue {
         let pace = Pace {
             now,
             round,
+            connect,
             span,
             total,
             left,
@@ -514,8 +526,15 @@ impl Overdue {
         let Some((left, moving)) = late.filter(|_| room) else {
             return;
         };
-        self.vain += moving.size;
         let mut progress = moving.progress();
+        if let Some(helper) = &progress.helper {
+            // The others may need those that they have for as long as this one.
+            let Ok(connection) = helper.clone().try_acquire_owned() else {
+                return;
+            };
+            progress.connection = Some(connection);
+        }
+        self.vain += moving.size;
         progress.second_try = true;
         moving.late.notify_one();
         crate::s3::diagnostics::record(serde_json::json!({
@@ -556,6 +575,13 @@ impl Job {
     pub fn round(&self) -> Duration {
         self.control.round_trip().unwrap_or(UNKNOWN_ROUND)
     }
+    /// The same for a new connection. An upload of a stream may send nothing that shows how long
+    /// a round trip takes, except that it opens the first one.
+    fn round_to_connect(&self) -> Duration {
+        let shown = self.control.round_trip();
+        let shown = shown.or_else(|| self.control.ahead.round());
+        shown.unwrap_or(UNKNOWN_ROUND)
+    }
     /// A round trip, as opening the first connection has shown, or about one if none was opened.
     /// The other estimate can be twice as long.
     pub fn exact_round(&self) -> Duration {
@@ -568,13 +594,18 @@ impl Budget {
     /// Do not let the copy wait for a few slow requests. `left` returns the bytes
     /// and the files that it has to move, or the most there can be where that is
     /// not known.
-    pub(super) fn follow(
+    pub(in crate::s3) fn follow(
         &self,
         control: Arc<ControlSamples>,
         left: impl Fn() -> (u64, u64) + Send + Sync + 'static,
     ) {
         let left = Box::new(left);
         let _ = self.job.set(Job { control, left });
+    }
+    /// Whether a request could go again.
+    #[cfg(test)]
+    pub fn is_followed(&self) -> bool {
+        self.job.get().is_some() && self.state.lock().unwrap().control.is_some()
     }
     /// Whether more requests at once would come too late to help, if nearly all are
     /// `long`, which holds when they were sent and their size: those that are still to
@@ -628,8 +659,8 @@ impl Budget {
         // While the service refuses requests, how many it takes sets the pace.
         if state.pressure.is_none() {
             let (left, slots) = ((job.left)().0, (state.active, state.limit));
-            let round = round.as_secs_f64();
-            state.overdue.look(now, round, left, slots);
+            let rounds = (round.as_secs_f64(), job.round_to_connect().as_secs_f64());
+            state.overdue.look(now, rounds, left, slots);
         }
         Some(round.clamp(OFTEN, SELDOM))
     }
@@ -688,7 +719,10 @@ impl Permit {
         F: Future<Output = anyhow::Result<Result<O, SdkError<E, R>>>>,
     {
         loop {
-            let attempt = self.attempt(length, part.is_some());
+            let attempt = match part {
+                Some(Part { again, helper, .. }) => self.attempt(length, !again).through(helper),
+                None => self.attempt(length, false),
+            };
             let sent = self.send_once(&attempt, &send).await;
             if let Some(part) = part.filter(|_| attempt.had_second_try()) {
                 part.second_try.store(true, Relaxed);
@@ -817,6 +851,10 @@ pub(in crate::s3) struct Part<'a> {
     pub failed: &'a watch::Sender<bool>,
     /// This one had a second try, so the service may get it twice.
     pub second_try: &'a AtomicBool,
+    /// It came twice before, and the service must not get it whole twice again.
+    pub again: bool,
+    /// Uploads share these connections of a helper, and this one has one of them.
+    pub helper: Option<&'a Arc<Semaphore>>,
 }
 
 tokio::task_local! {
@@ -841,12 +879,21 @@ struct Followed {
 impl Drop for Followed {
     fn drop(&mut self) {
         // A connection may still hold a body.
-        self.moving.progress().long_wait = None;
+        let mut progress = self.moving.progress();
+        (progress.long_wait, progress.connection) = (None, None);
+        drop(progress);
         let mut state = self.budget.state.lock().unwrap();
         state.overdue.ended(&self.moving, self.speed);
     }
 }
 impl Attempt {
+    /// It has one of the connections of a `helper`.
+    fn through(self, helper: Option<&Arc<Semaphore>>) -> Self {
+        if let Some(followed) = &self.0 {
+            followed.moving.progress().helper = helper.cloned();
+        }
+        self
+    }
     fn report(&self) -> Report {
         let moving = self.0.as_ref().map(|followed| followed.moving.clone());
         Report { moving, sent: None }
@@ -862,7 +909,11 @@ impl Attempt {
     /// This one of its tries has an answer, or has failed.
     fn over(&self, which: usize) {
         if let Some(followed) = &self.0 {
-            followed.moving.progress().with_service[which] = false;
+            let mut progress = followed.moving.progress();
+            progress.with_service[which] = false;
+            if which == 1 {
+                progress.connection = None;
+            }
         }
     }
     fn is_part(&self) -> bool {

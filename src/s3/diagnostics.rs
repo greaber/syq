@@ -415,7 +415,7 @@ pub(super) fn planning(control: Option<Duration>, workers: usize, request_limit:
         );
     }
 }
-pub(super) fn finish() {
+pub(crate) fn finish() {
     if let Some(trace) = trace() {
         let events = trace.events.lock().unwrap();
         let (events, left_out) = events.report();

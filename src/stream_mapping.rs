@@ -215,6 +215,9 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
             run_callback_phase(args, &runtime, manifest.callbacks, callbacks, totals)
         })();
         runtime.block_on(sessions.cleanup_storage(args));
+        if args.storage.options.is_some() {
+            crate::s3::finish_diagnostics();
+        }
         result
     })();
     // Interrupting a blocked batch write can leave a partial frame.
