@@ -114,6 +114,8 @@ struct Service {
     fails: bool,
     /// What an earlier listing has noted.
     starts: Starts,
+    /// How long a round trip is said to take. A page takes 100 ms.
+    round: Option<Duration>,
     calls: RefCell<Vec<(bool, Option<String>)>>,
     active: Cell<usize>,
     peak: Cell<usize>,
@@ -143,6 +145,7 @@ impl Service {
             breaks: usize::MAX,
             fails: false,
             starts: Starts::default(),
+            round: None,
             calls: RefCell::default(),
             active: Cell::new(0),
             peak: Cell::new(0),
@@ -334,6 +337,9 @@ impl Service {
 impl Store for Service {
     fn starts(&self) -> Starts {
         self.starts.clone()
+    }
+    fn round_trip(&self) -> Option<Duration> {
+        self.round
     }
     async fn page(
         &self,
@@ -776,6 +782,7 @@ async fn keys_that_stay_are_listed_once_whatever_comes_together() {
         service.blanks = random.below(4) == 0;
         service.short = random.below(4) == 0;
         service.random = RefCell::new(Random(seed));
+        service.round = [None, Some(1), Some(40)][seed as usize % 3].map(Duration::from_millis);
         let prefix = ["p/", "", "p/1"][random.below(8).saturating_sub(5)];
         if random.below(2) == 0 {
             // Some of these are there, and some are not.
@@ -1049,7 +1056,7 @@ async fn the_next_requests_do_not_wait_for_a_whole_page() {
                 took[usize::from(begins)] = start.elapsed().as_millis();
             }
             // A guess from fewer names can be worse.
-            assert!(took[1] <= took[0] + 200, "{count} {kind}: {took:?} ms");
+            assert!(took[1] <= took[0] + 100, "{count} {kind}: {took:?} ms");
             total = [total[0] + took[0], total[1] + took[1]];
         }
         assert!(total[1] * 100 <= total[0] * share, "{count}: {total:?} ms");
@@ -1061,21 +1068,28 @@ async fn short_listings_take_few_requests_and_long_ones_few_rounds() {
     for kind in KINDS {
         // The pages needed, the most requests, and the most rounds of 100 ms.
         for (count, requests, rounds) in [
-            (900, 1, 1),
-            (1900, 14, 2),
-            (8000, 50, 8),
-            (200_000, 600, 45),
+            (900, [1, 1], 1),
+            (1900, [12, 14], 2),
+            (8000, [45, 50], 8),
+            (200_000, [480, 600], 45),
         ] {
-            let service = Service::new(names(kind, count), bytes);
-            let start = tokio::time::Instant::now();
-            let listed = list(&service, "p/", 32).await.unwrap();
-            exact(&service, "p/", listed, kind);
-            let took = start.elapsed().as_millis() / 100;
-            let calls = service.calls.borrow().len();
-            assert!(
-                calls <= requests && took <= rounds,
-                "{count} {kind}: {calls} requests, {took} rounds"
-            );
+            // Where new connections are known to cost little, there can be more.
+            for (round, requests) in [None, Some(Duration::from_millis(1))]
+                .into_iter()
+                .zip(requests)
+            {
+                let mut service = Service::new(names(kind, count), bytes);
+                service.round = round;
+                let start = tokio::time::Instant::now();
+                let listed = list(&service, "p/", 32).await.unwrap();
+                exact(&service, "p/", listed, kind);
+                let took = start.elapsed().as_millis() / 100;
+                let calls = service.calls.borrow().len();
+                assert!(
+                    calls <= requests && took <= rounds,
+                    "{count} {kind} {round:?}: {calls} requests, {took} rounds"
+                );
+            }
         }
     }
 }
@@ -1091,6 +1105,9 @@ async fn a_large_listing_can_be_wider_than_others() {
         }
         fn most_ranges(&self) -> Option<usize> {
             self.1
+        }
+        fn round_trip(&self) -> Option<Duration> {
+            self.0.round
         }
         async fn page(
             &self,
@@ -1120,6 +1137,7 @@ async fn a_large_listing_can_be_wider_than_others() {
         ] {
             let mut service = Service::new(names(kind, 120_000), bytes);
             (service.begins, service.uneven) = (true, true);
+            service.round = Some(Duration::from_millis(1));
             let store = Wide(service, wide);
             let mut listed = Vec::new();
             let all = engine::enumerate_prefix(&store, "p/", concurrency, None, |entry| {
@@ -1138,23 +1156,35 @@ async fn a_large_listing_can_be_wider_than_others() {
 #[test]
 fn new_connections_are_weighed_by_what_was_measured() {
     let ms = Duration::from_millis;
-    for (round, took, cold, part) in [
-        (None, 200, 500, 500),
-        // Whether or not a connection was opened for the page.
-        (Some(160), 220, 4000, 1500),
-        (Some(160), 700, 4000, 1500),
-        (Some(33), 260, 1127, 500),
-        (Some(55), 950, 500, 500),
-        (Some(1), 30, 500, 500),
-        // It was there already.
-        (Some(160), 1, 500, 500),
-    ] {
+    let weighed = |round: Option<u64>, pages: &[(u64, bool)]| {
         let mut ranges = Ranges::new("", Order::Bytes, 64, Starts::default());
-        ranges.weigh(round.map(ms), ms(took));
-        let found = [ranges.cold, ranges.part].map(|keys| keys.round() as i64);
-        assert_eq!(found, [cold, part], "{round:?} {took}");
-        // A slower page does not change that.
-        ranges.weigh(round.map(ms), ms(took * 3));
-        assert_eq!(ranges.cold.round() as i64, cold);
+        for (took, opened) in pages {
+            ranges.weigh(round.map(ms), ms(*took), *opened);
+        }
+        [ranges.cold, ranges.part].map(|keys| keys.round() as i64)
+    };
+    let most = [4000, 1500];
+    for (round, took, found) in [
+        // Nothing is known, or the page was there already.
+        (None, 200, most),
+        (Some(160), 1, most),
+        (Some(160), 220, most),
+        (Some(160), 650, [1354, 508]),
+        (Some(33), 260, [698, 500]),
+        (Some(55), 950, [500, 500]),
+        (Some(1), 30, [500, 500]),
+    ] {
+        assert_eq!(weighed(round, &[(took, false)]), found, "{round:?} {took}");
+        // It makes no difference if a connection was opened first, or if a later page
+        // takes longer.
+        let opened = (took + 3 * round.unwrap_or(0), true);
+        assert_eq!(weighed(round, &[opened]), found, "{round:?} {took}");
+        for later in [took + 30, 3 * took] {
+            let pages = [(took, false), (later, false)];
+            assert_eq!(weighed(round, &pages), found, "{round:?} {took} {later}");
+        }
     }
+    // A page over an open connection tells more.
+    let pages = [(4 * 55, true), (950, false), (300, true)];
+    assert_eq!(weighed(Some(55), &pages), [500, 500]);
 }

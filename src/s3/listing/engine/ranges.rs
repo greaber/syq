@@ -589,11 +589,13 @@ struct Ranges {
     /// Keys that guesses should have brought lately, and those that came.
     hoped: f64,
     came: f64,
-    /// See [`PART`] and [`COLD`], in keys.
+    /// See [`PART`] and [`COLD`], in keys. Until they are known, new connections are
+    /// taken to cost much.
     part: f64,
     cold: f64,
-    /// The shortest time it took until a page began to arrive, in seconds.
-    begins: f64,
+    /// The shortest time it took until a page began to arrive, in seconds, over a
+    /// connection in use, and without the time to open it over a new one.
+    begins: [f64; 2],
 }
 
 impl Ranges {
@@ -643,25 +645,27 @@ impl Ranges {
             places: Vec::new(),
             hoped: 0.0,
             came: 0.0,
-            part: PART.start() * PAGE as f64,
-            cold: COLD.start() * PAGE as f64,
-            begins: f64::INFINITY,
+            part: PART.end() * PAGE as f64,
+            cold: COLD.end() * PAGE as f64,
+            begins: [f64::INFINITY; 2],
         }
     }
 
     /// Weigh new connections by how long a round trip takes, and how long the service took
-    /// to begin a page, whether or not a connection was opened for that.
-    fn weigh(&mut self, round: Option<Duration>, took: Duration) {
+    /// to begin a page, for which a connection may have been `opened`.
+    fn weigh(&mut self, round: Option<Duration>, took: Duration, opened: bool) {
         let (round, mut took) = (round.map(|round| round.as_secs_f64()), took.as_secs_f64());
         // A page that was there already says nothing.
         let Some(round) = round.filter(|round| took >= *round) else {
             return;
         };
-        if took > (OPENS + 1.0) * round {
-            took -= OPENS * round;
+        if opened {
+            took = (took - OPENS * round).max(round);
         }
-        self.begins = self.begins.min(took);
-        let pages = (OPENS + SPEEDS_UP) * round / self.begins.max(1e-3);
+        let shortest = &mut self.begins[usize::from(opened)];
+        *shortest = shortest.min(took);
+        let begins = self.begins.into_iter().find(|begins| begins.is_finite());
+        let pages = (OPENS + SPEEDS_UP) * round / begins.unwrap_or(took).max(1e-3);
         let cold = pages.clamp(*COLD.start(), *COLD.end());
         self.cold = cold * PAGE as f64;
         self.part =
@@ -1589,7 +1593,7 @@ enum Answer<F> {
     /// Objects of a page, and the rest of it, which is on its way.
     Begun(Begun, Box<Arriving<F>>),
     /// And when it was asked for, if nothing of it came before.
-    Page(Request, Option<Instant>, Result<Keys>),
+    Page(Request, Option<(Instant, bool)>, Result<Keys>),
     Directories(Request, Result<Page>),
 }
 
@@ -1598,8 +1602,8 @@ struct Arriving<F> {
     request: Request,
     told: UnboundedReceiver<Begun>,
     page: Pin<Box<F>>,
-    /// When, until some of it has come.
-    asked: Option<Instant>,
+    /// When, and whether a connection was opened for it, until some of it has come.
+    asked: Option<(Instant, bool)>,
     /// What came of it, if objects that were told before have yet to be taken.
     done: Option<Result<Keys>>,
 }
@@ -1664,11 +1668,16 @@ pub(super) async fn enumerate(
                     let (begun, told) = unbounded_channel();
                     let (after, token) = (request.after.clone(), request.token.clone());
                     let page = page(after, token, request.most, begun);
+                    // The first one may find the connection of an earlier request.
+                    let opened = match store.round_trip() {
+                        Some(_) => active.len() >= ranges.connections.max(1),
+                        None => true,
+                    };
                     let arriving = Arriving {
                         request,
                         told,
                         page: Box::pin(page),
-                        asked: Some(Instant::now()),
+                        asked: Some((Instant::now(), opened)),
                         done: None,
                     };
                     Either::Right(Box::new(arriving).next())
@@ -1683,8 +1692,8 @@ pub(super) async fn enumerate(
             Answer::Page(_, asked, Ok(_)) => asked.take(),
             _ => None,
         };
-        if let Some(asked) = asked {
-            ranges.weigh(store.round_trip(), asked.elapsed());
+        if let Some((asked, opened)) = asked {
+            ranges.weigh(store.round_trip(), asked.elapsed(), opened);
         }
         changed |= !matches!(answer, Answer::Begun(..));
         match answer {
