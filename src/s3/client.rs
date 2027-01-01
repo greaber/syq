@@ -1886,6 +1886,9 @@ pub(super) struct ListOptions<'a> {
     pub slots: Option<&'a tokio::sync::Semaphore>,
     /// The request limit its pages count against, if any.
     pub requests: Option<&'a std::sync::Arc<super::tuning::Budget>>,
+    /// With an explicit limit the next listing or copy can only reuse a
+    /// request slot once the service has answered, even for an unused page.
+    pub wait_for_requests: bool,
     /// The first recursive page of this prefix, read ahead of its turn.
     pub first: Option<super::listing::engine::Page>,
     /// Told of each listed object, and tells where a listing found them.
@@ -2014,6 +2017,7 @@ pub(super) async fn list_limited(
         retain_times,
         slots,
         requests,
+        wait_for_requests,
         first,
         seen,
         again,
@@ -2054,6 +2058,7 @@ pub(super) async fn list_limited(
         /// Shared with listings that run at the same time.
         slots: Option<&'a tokio::sync::Semaphore>,
         requests: Option<&'a std::sync::Arc<super::tuning::Budget>>,
+        wait_for_requests: bool,
         beside_copies: Option<&'a std::sync::Arc<super::tuning::Budget>>,
         decided: bool,
         /// Whether a page has shown that more follow, or has come in pieces, and whether
@@ -2109,8 +2114,7 @@ pub(super) async fn list_limited(
             self.inner.divides()
         }
         fn waits(&self) -> bool {
-            // The user limits the requests.
-            self.beside_copies.is_some()
+            self.wait_for_requests
         }
         fn order(&self) -> Option<engine::Order> {
             self.order.filter(|_| self.ordered.load(Relaxed))
@@ -2286,6 +2290,7 @@ pub(super) async fn list_limited(
         first: std::sync::Mutex::new(first),
         slots,
         requests,
+        wait_for_requests,
         beside_copies,
         decided,
         goes_on: AtomicBool::new(false),

@@ -795,6 +795,52 @@ fn a_request_limit_holds_for_a_listing_in_ranges_beside_copies() {
     assert_eq!(store.state.most.load(Ordering::Relaxed), 4);
 }
 
+/// The service can still be working on a request to learn the directory
+/// names when the last page has shown all the objects under the first name.
+#[test]
+fn a_late_directory_answer_still_counts_against_the_request_limit() {
+    let store = Store::new();
+    for root in ["one", "two"] {
+        for dir in ["a", "b"] {
+            for i in 0..700 {
+                store.put(&format!("{root}/{dir}/{i:05}"), b"x", &[]);
+            }
+        }
+    }
+    store.put("small/file", b"x", &[]);
+    store.wait(10);
+    let args = [
+        "--from",
+        "s3://bucket",
+        "--src-dirs",
+        "one",
+        "two",
+        "small",
+        "--into",
+        "copies",
+    ];
+    store.setup_copy(&args);
+    store.state.slow.store(25, Ordering::Relaxed);
+    for limit in [
+        "--performance-tuning=s3-requests=3",
+        "--resource-limits=s3-requests=3",
+    ] {
+        // Delay the delimiter request, leaving the recursive pages free to
+        // finish. Three more requests can be ready as soon as they do.
+        let started = std::sync::OnceLock::new();
+        store.hold_all(move |_, request, _| {
+            request != "LIST one/"
+                || started.get_or_init(std::time::Instant::now).elapsed()
+                    >= Duration::from_millis(200)
+        });
+        store.state.most.store(0, Ordering::Relaxed);
+        let counts = store.cp(&[&args[..], &[limit]].concat());
+        assert_eq!(asked(&counts, "GET"), 0);
+        let most = store.state.most.load(Ordering::Relaxed);
+        assert!(most <= 3, "{limit}: {most}, {:?}", store.log());
+    }
+}
+
 /// A copy that knows its directories from an earlier one begins before it has
 /// listed them all, too.
 #[test]

@@ -3649,7 +3649,8 @@ impl Engine {
         let requests = (sources.len() > 1 || both).then(|| self.source_requests());
         // Copies that begin meanwhile need not make room, unless the user limits
         // the requests.
-        let limited = each.is_some() && self.request_limits() != (None, None);
+        let limited = self.request_limits() != (None, None);
+        let beside_copies = (each.is_some() && limited).then(|| self.source_requests());
         if each.is_some() {
             self.expect_downloads();
         }
@@ -3687,7 +3688,8 @@ impl Engine {
                     && self.signs_source()
                     && self.source_order_is_tested(),
                 each: each.map(|each| each as _),
-                beside_copies: limited.then(|| self.source_requests()),
+                beside_copies,
+                wait_for_requests: limited,
             },
         )
         .await
