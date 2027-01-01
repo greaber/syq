@@ -310,9 +310,10 @@ where
 /// A slow lookup at the front can leave nearly all the places occupied
 /// by finished files. Give them another round of places to wait in.
 /// Keep at most `most` lookups that could still use a connection or
-/// hold a directory's first page.
+/// hold a directory's first page. Stop admitting names at the first
+/// observed error, which ends the caller's scan when its turn comes.
 pub(super) fn source_lookups<T, F>(
-    lookups: impl Iterator<Item = F>,
+    mut lookups: impl Iterator<Item = F>,
     requests: Arc<super::tuning::Budget>,
     most: usize,
     is_file: fn(&T) -> bool,
@@ -321,19 +322,21 @@ where
     F: Future<Output = Result<T>> + Send + 'static,
     T: Send + 'static,
 {
-    let mut lookups = lookups.fuse();
+    let mut open = true;
     let mut running = stream::FuturesUnordered::new();
     let mut results = VecDeque::new();
     let mut first = 0;
     let mut held = 0;
     stream::poll_fn(move |cx| {
-        let ahead = requests.room().saturating_mul(OBJECTS_PER_REQUEST);
-        let places = ahead.min(most).max(1);
         loop {
+            let ahead = requests.room().saturating_mul(OBJECTS_PER_REQUEST);
+            let places = ahead.min(most).max(1);
             // Reserve in source order. A later directory must never take
             // the place that an earlier lookup still needs.
-            while running.len() + held < places && results.len() < places.saturating_mul(2) {
+            while open && running.len() + held < places && results.len() < places.saturating_mul(2)
+            {
                 let Some(lookup) = lookups.next() else {
+                    open = false;
                     break;
                 };
                 let index = first + results.len();
@@ -351,6 +354,9 @@ where
             let Some((index, result)) = ready!(running.poll_next_unpin(cx)) else {
                 return Poll::Ready(None);
             };
+            if result.is_err() {
+                open = false;
+            }
             let keeps_place = !result.as_ref().is_ok_and(is_file);
             held += usize::from(keeps_place);
             results[index - first] = Some((result, keeps_place));

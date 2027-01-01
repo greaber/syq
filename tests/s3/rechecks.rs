@@ -1866,10 +1866,21 @@ fn objects_named_one_by_one_leave_no_records() {
 #[test]
 fn named_downloads_keep_directories_among_the_files() {
     let store = Store::new();
-    let names: Vec<_> = (0..300).map(|i| format!("backup/{i}")).collect();
+    let names: Vec<_> = (0..100).map(|i| format!("backup/{i}")).collect();
+    // At four requests only eight lookups fit at once. The tenth name
+    // can start only when a completed file has made room for it.
+    *store.state.held.lock().unwrap() = Some(Arc::new(|state, request, _| {
+        request != "HEAD backup/0"
+            || state
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|entry| entry == "HEAD backup/9")
+    }));
     let key = |i: usize| {
         let name = &names[i];
-        if i.is_multiple_of(70) {
+        if i.is_multiple_of(30) {
             format!("{name}/note")
         } else {
             name.clone()

@@ -679,6 +679,27 @@ async fn directories_and_failures_keep_their_places_until_their_turn() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_failure_behind_a_slow_lookup_stops_new_lookups() {
+    let requests = Arc::new(Budget::new(Some(2), None));
+    let started = Arc::new(AtomicUsize::new(0));
+    let lookups = (0..20).map(|n| {
+        let started = started.clone();
+        async move {
+            started.fetch_add(1, SeqCst);
+            anyhow::ensure!(n != 1, "second name");
+            tokio::time::sleep(Duration::from_millis(if n == 0 { 100 } else { 1 })).await;
+            Ok(n)
+        }
+    });
+    let mut results = std::pin::pin!(source_lookups(lookups, requests, 16, |_| true));
+    assert_eq!(results.next().await.unwrap().unwrap(), 0);
+    let error = results.next().await.unwrap().unwrap_err();
+    assert_eq!(error.to_string(), "second name");
+    // Nothing beyond the initial four, even as the last two finish.
+    assert_eq!(started.load(SeqCst), 4);
+}
+
+#[tokio::test(start_paused = true)]
 async fn dropping_a_source_scan_stops_later_lookups() {
     let requests = Arc::new(Budget::new(Some(1), None));
     let (active, mut started) = mpsc::unbounded_channel();
