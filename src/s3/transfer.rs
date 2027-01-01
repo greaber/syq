@@ -4186,6 +4186,7 @@ impl Engine {
                 });
             }
         }
+        let mut overlap = server_copy::check_overlap(&copy_sources, &copy_targets);
         let spelling = self.options.spelling();
         let mut respelled = false;
         for (key, _) in copy_sources.iter_mut().chain(&mut copy_targets) {
@@ -4194,9 +4195,8 @@ impl Engine {
                 respelled = true;
             }
         }
-        let mut overlap = server_copy::check_overlap(&copy_sources, &copy_targets);
-        if respelled {
-            overlap = overlap.context("Cloudflare R2 takes two names for one if they only differ in how Unicode encodes a letter with an accent");
+        if respelled && overlap.is_ok() {
+            overlap = server_copy::check_overlap(&copy_sources, &copy_targets).context("Cloudflare R2 takes two names for one if they only differ in how Unicode encodes a letter with an accent");
         }
         if same_bucket {
             overlap?;

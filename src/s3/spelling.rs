@@ -66,7 +66,7 @@ impl Spelling {
         if respelled.is_empty() {
             return Ok(());
         }
-        for name in names.filter(|name| !name.is_ascii()) {
+        for name in names {
             if let Some(other) = respelled.get(name) {
                 return refuse(other, name);
             }
@@ -87,6 +87,10 @@ mod tests {
             (["a\u{323}\u{302}", "a\u{302}\u{323}"], true),
             (["\u{ac01}", "\u{1100}\u{1161}\u{11a8}"], true),
             (["\u{c5}", "\u{212b}"], true),
+            // The sign for Kelvin, and two that are Greek: they become ASCII.
+            (["300K", "300\u{212a}"], true),
+            ([";", "\u{37e}"], true),
+            (["`", "\u{1fef}"], true),
             (["cafe", "caf\u{e9}"], false),
             (["CAF\u{c9}", "caf\u{e9}"], false),
             (["\u{fb01}", "fi"], false),
