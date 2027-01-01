@@ -1,15 +1,14 @@
 //! Uploads that only wait for their answers make room for others.
 //!
 //! Some services take a tenth of a second and more to answer an upload once they have all
-//! of it. If most of the requests in flight wait for that, the path is idle in part. With
-//! more requests, all of them would start to send at the same time and lose packets. So the
-//! limit is for those that send. An upload that the service has confirmed all of does not
-//! count, for up to as many as the limit. The others start no faster than a fast path can take
-//! them, as many uploads can be there at the same time.
+//! of it. If most of the requests in flight wait for that, the path is idle in part. A higher
+//! limit does not help: all of them would send at the same time, and lose packets. So at least
+//! [`SENDING`] uploads may send, which is enough for a fast path, however many others wait for
+//! their answers.
 //!
 //! Another upload needs another connection then. That only pays if most uploads have to wait
 //! for longer than one takes to come up to speed ([`OPENS`], [`LEAST`]). Where the service
-//! answers most of them sooner, all of them count. So they do for the rest of a batch once the
+//! answers most of them sooner, nothing changes. Nor does it for the rest of a batch once the
 //! service has refused a request, as it may take no more at once.
 use super::{Budget, Place, State, Turn, CURRENT};
 use crate::s3::stall::UploadInFlight;
@@ -25,6 +24,10 @@ use tokio::{task::AbortHandle, time::Instant};
 /// more of them. Cloudflare takes 170 ms.
 const OPENS: u32 = 8;
 const LEAST: Duration = Duration::from_millis(80);
+/// So many uploads at the same time keep a path of 10 Gbit/s busy. With 64 or 128, copies took
+/// as long. With 256, they took a third longer over a path that loses packets, and long ones
+/// more than twice as long.
+const SENDING: usize = 96;
 /// So many have to have waited for that long before it says anything.
 const ENOUGH: usize = 16;
 /// After so many answers, earlier ones count for half.
@@ -57,11 +60,8 @@ pub(super) struct Waits {
     /// How many had their answers sooner than after a `long` wait, and how many did not.
     soon: usize,
     late: usize,
-    /// How many of those that wait make room, at how many more in a second, and when that was
-    /// last looked at.
-    room: f64,
-    each_second: f64,
-    looked: Instant,
+    /// Whether they make room.
+    makes_room: bool,
     watch: AbortHandle,
 }
 struct Sending {
@@ -98,12 +98,7 @@ impl Waits {
     fn judge(&mut self, now: Instant) {
         let waits = |since: &Instant| now - *since >= self.long;
         let late = self.late + self.there.partition_point(waits);
-        let more = self.each_second * (now - self.looked).as_secs_f64();
-        self.looked = now;
-        self.room = match late >= ENOUGH && late > self.soon {
-            true => (self.room + more).min(self.there.len() as f64),
-            false => 0.0,
-        };
+        self.makes_room = late >= ENOUGH && late > self.soon;
     }
     /// An upload has its answer, or failed.
     fn count(&mut self, late: bool) {
@@ -157,16 +152,23 @@ impl State {
     /// How many do not.
     pub(super) fn waiting(&self) -> usize {
         match &self.waits {
-            Some(waits) => (waits.room as usize).min(self.limit).min(waits.most),
-            None => 0,
+            Some(waits) if waits.makes_room => {
+                // The others within the limit may send as well.
+                let others = self.limit.saturating_sub(SENDING);
+                let room = waits.there.len().saturating_sub(others);
+                room.min(self.limit).min(waits.most)
+            }
+            _ => 0,
         }
     }
     /// The request at `place` is no longer in flight, and nor is its upload.
     pub(super) fn upload_leaves(&mut self, place: &mut Place, now: Instant) {
-        let makes_room = self.waiting() > 0;
+        let waits = self.waits.as_ref().map_or(0, |waits| waits.there.len());
+        // Only some of those that wait make room. Each has its share in that.
+        let share = self.waiting() as f64 / waits.max(1) as f64;
         let was = self.forget_upload(place);
         place.made_room = match was {
-            Upload::There(since) if makes_room => now - since,
+            Upload::There(since) => (now - since).mul_f64(share),
             _ => Duration::ZERO,
         };
         if let Some(waits) = &mut self.waits {
@@ -184,7 +186,6 @@ impl State {
             // An earlier batch has its own.
             if let Ok(at) = waits.there.binary_search(since) {
                 waits.there.remove(at);
-                waits.room = waits.room.min(waits.there.len() as f64);
             }
         }
         was
@@ -192,12 +193,12 @@ impl State {
 }
 impl Budget {
     /// Let the uploads of the batch that has just been configured make room for others while
-    /// they wait, up to `most` of them and `each_second`. The service is a `round` trip away,
-    /// and `is_there` tells whether it has all of an upload.
+    /// they wait, up to `most` of them. The service is a `round` trip away, and `is_there`
+    /// tells whether it has all of an upload.
     pub(super) fn leave_out(
         self: &Arc<Self>,
         round: Duration,
-        (most, each_second): (usize, f64),
+        most: usize,
         is_there: impl Fn(&UploadInFlight) -> bool + Send + 'static,
     ) {
         let mut state = self.state.lock().unwrap();
@@ -219,9 +220,7 @@ impl Budget {
             there: VecDeque::new(),
             soon: 0,
             late: 0,
-            room: 0.0,
-            each_second,
-            looked: Instant::now(),
+            makes_room: false,
             watch: watch.abort_handle(),
         });
     }

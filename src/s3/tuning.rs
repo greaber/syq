@@ -455,13 +455,12 @@ impl Tuning {
         let most = widening::Most { fast, faster };
         self.requests.widen_if(widening::speed(plenty, moved), most);
     }
-    /// Uploads that wait for their answers make room for others, up to `most` of them and
-    /// `each_second`, if most have to wait for long. Only Linux tells what the service has.
-    pub fn leave_out_waiting(&self, most: usize, each_second: f64) {
+    /// Uploads that wait for their answers make room for others, up to `most` of them, if most
+    /// have to wait for long. Only Linux tells what the service has.
+    pub fn leave_out_waiting(&self, most: usize) {
         let round = self.control.ahead.round();
         if let (Some(round), true) = (round, self.upload && most > 0 && cfg!(target_os = "linux")) {
             let is_there = |upload: &super::stall::UploadInFlight| upload.is_there().is_some();
-            let most = (most, each_second);
             self.requests.leave_out(round, most, is_there);
         }
     }

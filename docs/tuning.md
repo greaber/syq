@@ -192,8 +192,8 @@ too. Otherwise, the number grows step by step from there.
 
 Some services take long to answer an upload once they have the whole file. If
 most uploads wait for that for 80 ms or more, or for eight round trips if that
-is longer, they make room for others, until twice as many are in progress. So
-the line stays busy. The others start at up to 10 Gbit/s. That needs Linux,
+is longer, syq goes on with others meanwhile, so that 96 can send at any time.
+There can be up to twice as many uploads in progress then. That needs Linux,
 files of up to 24 MiB each and of 1 MiB or more on average, and no number or
 limit of your own for requests, objects or the bandwidth. It ends if the service
 refuses requests. Uploads to Tigris and through a storage helper don't do this.

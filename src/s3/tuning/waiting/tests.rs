@@ -13,8 +13,6 @@ const MS: Duration = Duration::from_millis(1);
 struct Service {
     budget: Arc<Budget>,
     has: Arc<Mutex<Vec<UploadInFlight>>>,
-    /// How many uploads a fast path takes.
-    each_second: f64,
 }
 /// An upload in flight.
 struct Sent {
@@ -27,7 +25,6 @@ impl Service {
         let service = Self {
             budget: Arc::new(Budget::new(None, None)),
             has: Arc::default(),
-            each_second: f64::INFINITY,
         };
         service.begin(most);
         service
@@ -35,13 +32,15 @@ impl Service {
     /// A batch of uploads, of which up to `most` may make room.
     fn begin(&self, most: usize) {
         self.budget.configure(LIMIT, LIMIT, false);
+        self.leave_out(most);
+    }
+    fn leave_out(&self, most: usize) {
         let has = self.has.clone();
         let is_there = move |upload: &UploadInFlight| {
             let has = has.lock().unwrap();
             has.iter().any(|one| one.is(upload))
         };
-        self.budget
-            .leave_out(5 * MS, (most, self.each_second), is_there);
+        self.budget.leave_out(5 * MS, most, is_there);
     }
     /// Send one if there is a slot.
     fn send(&self) -> Option<Sent> {
@@ -122,22 +121,20 @@ async fn an_answer_does_not_make_room_twice() {
     assert_eq!(service.fill().len(), LIMIT);
 }
 
-/// Many uploads can be there at the same time. The others start no faster than the path can take
-/// them.
+/// Under a higher limit, only so many may send at the same time as a fast path needs.
 #[tokio::test(start_paused = true)]
-async fn room_grows_as_fast_as_the_path_is() {
-    let mut service = Service::new(99);
-    service.each_second = 1000.0;
-    service.begin(99);
-    let sent = service.fill();
-    service.gets(&sent);
-    tokio::time::sleep(90 * MS).await;
-    let before = service.budget.waiting();
-    tokio::time::sleep(9 * MS).await;
-    let after = service.budget.waiting();
-    assert!((8..=10).contains(&(after - before)), "{before} {after}");
-    tokio::time::sleep(40 * MS).await;
-    assert_eq!(service.budget.waiting(), LIMIT);
+async fn no_more_send_than_a_fast_path_needs() {
+    const HIGHER: usize = 128;
+    for (waiting, more) in [(HIGHER - SENDING, 0), (HIGHER - SENDING + 5, 5)] {
+        let service = Service::new(999);
+        service.budget.configure(HIGHER, HIGHER, false);
+        service.leave_out(999);
+        let sent = service.fill();
+        assert_eq!(sent.len(), HIGHER);
+        service.gets(&sent[..waiting]);
+        tokio::time::sleep(90 * MS).await;
+        assert_eq!(service.fill().len(), more, "{waiting}");
+    }
 }
 
 /// Only what most uploads have to wait for makes room. Otherwise, those are stragglers.
@@ -175,17 +172,13 @@ fn earlier_answers_count_for_less() {
         there: VecDeque::new(),
         soon: 0,
         late: 0,
-        room: 0.0,
-        each_second: f64::INFINITY,
-        looked: Instant::now(),
+        makes_room: false,
         watch: task.abort_handle(),
     };
     let mut makes_room = |late, answers| {
         (0..answers).for_each(|_| waits.count(late));
-        let now = waits.looked + LOOK;
-        waits.there = [now].into();
-        waits.judge(now);
-        waits.room > 0.0
+        waits.judge(Instant::now());
+        waits.makes_room
     };
     assert!(makes_room(true, 10_000));
     assert!(!makes_room(false, RECENT));
