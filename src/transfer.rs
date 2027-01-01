@@ -823,9 +823,10 @@ fn has_batch_replacement(jobs: &crate::sched::Jobs, from: usize) -> bool {
 }
 
 /// Which small files the receiver can take directly from their source.
-enum SmallFileClones {
-    All,
-    Checked,
+struct SmallFileClones {
+    all: bool,
+    /// Only files on this source device qualify by their expected hash.
+    checked_from: Option<u64>,
 }
 
 pub struct Opts {
@@ -5660,9 +5661,7 @@ fn run_transfer(
         Ok(_) => true,
         Err(_) => clones_small,
     };
-    if clones_small {
-        let _ = opts.clones_small_files.set(SmallFileClones::All);
-    }
+    let mut checked_from = None;
     let local_digests = !opts.mapping_expected_hashes.is_empty()
         && initial_destination_filesystem
             .as_ref()
@@ -5674,22 +5673,6 @@ fn run_transfer(
         });
     if opts.same_host && (opts.moving || local_digests) {
         let sources = source_roots.get().into_iter().flatten();
-        // A ZFS source can report too few blocks until a transaction
-        // commits. If the kernel cannot copy it we need the individual
-        // path to deal with possible holes. Avoid staging them twice:
-        // only group copies from ZFS to its own device, under a new
-        // or empty destination without other filesystems mounted below it.
-        if local_digests
-            && sources.clone().all(|root| {
-                root.filesystem.as_ref().is_some_and(|fs| {
-                    fs.kind != "zfs"
-                        || (fresh_destination
-                            && opts.numbered_destination.get() == Some(&fs.device))
-                })
-            })
-        {
-            let _ = opts.clones_small_files.set(SmallFileClones::Checked);
-        }
         let filesystems = sources
             .filter_map(|root| root.filesystem.as_ref())
             .chain(destination_filesystem.as_ref());
@@ -5698,10 +5681,31 @@ fn run_transfer(
         let local = filesystems.filter(|it| {
             !it.network && it.kind != "overlay" && crate::fsops::kind_numbers_files(&it.kind)
         });
-        let devices = local.map(|filesystem| filesystem.device).collect();
+        let devices: std::collections::HashSet<_> = local.map(|fs| fs.device).collect();
+        if let (Some(source), Some(&dst)) =
+            (source_filesystem.as_ref(), opts.numbered_destination.get())
+        {
+            // A ZFS source can report too few blocks until a transaction
+            // commits. A refused kernel copy then needs the individual
+            // path to deal with possible holes. Avoid staging files twice
+            // even if another filesystem is mounted below either root.
+            if local_digests
+                && devices.contains(&source.device)
+                && devices.contains(&dst)
+                && (source.kind != "zfs" || (fresh_destination && source.device == dst))
+            {
+                checked_from = Some(source.device);
+            }
+        }
         opts.local_devices
             .set(devices)
             .expect("devices of both ends set once");
+    }
+    if clones_small || checked_from.is_some() {
+        let _ = opts.clones_small_files.set(SmallFileClones {
+            all: clones_small,
+            checked_from,
+        });
     }
     #[cfg(debug_assertions)]
     let test_two_second_mtimes = std::env::var_os("SYQ_TEST_TWO_SECOND_MTIMES").is_some();

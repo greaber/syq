@@ -1358,15 +1358,11 @@ impl Worker {
             return existing.is_none()
                 && !self.opts.sparse
                 && !job.not_cloned
-                && self.opts.clones_small_files.get().is_some()
-                && self.opts.local_devices.get().is_some_and(|devices| {
-                    devices.contains(&job.entry.dev)
-                        && self
-                            .opts
-                            .numbered_destination
-                            .get()
-                            .is_some_and(|dev| devices.contains(dev))
-                })
+                && self
+                    .opts
+                    .clones_small_files
+                    .get()
+                    .is_some_and(|which| which.checked_from == Some(job.entry.dev))
                 && self
                     .opts
                     .copy_policy(self.bwlimit.is_some())
@@ -1906,18 +1902,18 @@ impl Worker {
         else {
             return vec![false; jobs.len()];
         };
-        let all = matches!(which, SmallFileClones::All);
-        let checked = self.opts.same_host && !self.opts.mapping_expected_hashes.is_empty();
         let policy = self.opts.copy_policy(self.bwlimit.is_some());
-        let unclonable = self.opts.unclonable_devices.lock().unwrap();
+        let unclonable = which
+            .all
+            .then(|| self.opts.unclonable_devices.lock().unwrap());
         let clones = |job: &WorkerJob| {
             policy.file_operation(job.entry.size) == crate::copy_policy::FileOperation::ReceiverCopy
                 && !job.inplace
                 && !job.not_cloned
                 // A checked file can still use copy_file_range when an
                 // ordinary one has failed to clone from the same device.
-                && ((all && !unclonable.contains(&job.entry.dev))
-                    || (checked && self.opts.has_expected_for(job)))
+                && (unclonable.as_ref().is_some_and(|devices| !devices.contains(&job.entry.dev))
+                    || (which.checked_from == Some(job.entry.dev) && self.opts.has_expected_for(job)))
         };
         jobs.iter().map(clones).collect()
     }
