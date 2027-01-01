@@ -131,7 +131,11 @@ impl Upload<'_> {
                 }
                 Err(e) if attempt < self.retries && super::transfer::retryable(&e) => {
                     self.wait(super::retry::error_delay(attempt, &e)).await;
-                    attempt += 1;
+                    // One more is worth it, as just this one may be lost.
+                    attempt = match super::client::waited_longest(&e) {
+                        true => self.retries,
+                        false => attempt + 1,
+                    };
                 }
                 Err(e) => {
                     // A failure that never reached the service says nothing
@@ -205,12 +209,18 @@ pub(super) mod tests {
     /// A part has longer each time, and the last time as long as any.
     #[tokio::test(start_paused = true)]
     async fn each_try_at_a_part_knows_how_many_have_failed() {
-        use crate::s3::client::for_tests::Doubled;
+        use crate::s3::client::for_tests::{Doubled, NoAnswer};
+        use aws_smithy_runtime_api::client::result::ConnectorError;
+        use std::time::Duration;
         let (flag, outage) = (AtomicBool::new(false), Default::default());
-        for (part, retries, known) in [
-            (Some(1), 2, &[Some(0), Some(1), Some(u32::MAX)][..]),
-            (Some(1), 0, &[Some(u32::MAX)]),
-            (None, 1, &[None, None]),
+        // Or they end after so many seconds without an answer.
+        for (part, retries, seconds, known) in [
+            (Some(1), 2, None, &[Some(0), Some(1), Some(u32::MAX)][..]),
+            (Some(1), 2, Some(300), &[Some(0), Some(1), Some(u32::MAX)]),
+            // After the longest time, there is only one more.
+            (Some(1), 10, Some(1200), &[Some(0), Some(u32::MAX)]),
+            (Some(1), 0, None, &[Some(u32::MAX)]),
+            (None, 1, None, &[None, None]),
         ] {
             let upload = Upload {
                 part,
@@ -221,7 +231,13 @@ pub(super) mod tests {
             let send = |_| async {
                 let doubled = Doubled::current().map(|Doubled(doubled)| doubled);
                 tries.lock().unwrap().push(doubled);
-                Ok(Err::<(), _>(error(500, "InternalError")))
+                Ok(Err::<(), _>(seconds.map_or_else(
+                    || error(500, "InternalError"),
+                    |seconds| {
+                        let waited = NoAnswer::After(Duration::from_secs(seconds));
+                        SdkError::dispatch_failure(ConnectorError::timeout(waited.into()))
+                    },
+                )))
             };
             let sent = upload.send(async { unreachable!() }, send).await.unwrap();
             assert!(sent.is_err());

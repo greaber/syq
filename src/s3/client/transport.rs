@@ -25,7 +25,7 @@ use aws_smithy_runtime_api::{
             SharedHttpClient, SharedHttpConnector,
         },
         orchestrator::{HttpRequest, HttpResponse},
-        result::ConnectorError,
+        result::{ConnectorError, SdkError},
         runtime_components::RuntimeComponents,
     },
 };
@@ -655,7 +655,7 @@ impl Error for ConnectTimedOut {}
 
 /// Why a part has [ended](Patience::ends) without an answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum NoAnswer {
+pub(in crate::s3) enum NoAnswer {
     /// The other end had all of it for so long.
     After(Duration),
     /// Nothing of it moved for [`STUCK_TIMEOUT`].
@@ -682,6 +682,14 @@ impl std::fmt::Display for NoAnswer {
     }
 }
 impl Error for NoAnswer {}
+/// Whether an upload had the longest time there is for its answer, and got none.
+pub(in crate::s3) fn waited_longest<E>(error: &SdkError<E, HttpResponse>) -> bool {
+    let SdkError::DispatchFailure(failure) = error else {
+        return false;
+    };
+    let why = failure.as_connector_error().and_then(|error| source(error));
+    matches!(why, Some(NoAnswer::After(time)) if *time >= LONGEST_TIMEOUT)
+}
 
 type Stream = MaybeHttpsStream<TokioIo<tcp::Listed>>;
 type Config = Arc<OnceLock<Arc<rustls::ClientConfig>>>;

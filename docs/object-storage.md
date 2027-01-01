@@ -117,15 +117,16 @@ Only `s3://` buckets work with `--auth-from` and in
 ### Retries
 
 With the default of 10, one request can keep retrying for several minutes if the
-service stops answering, and a part of a large upload for hours. A request other
-than an upload counts as failed, and is retried, when the service sends nothing
-for 60 seconds; a copy inside the service, or the request that completes a
-multipart upload, may take 10 minutes to answer. A part of a multipart upload
-counts as failed when the other end of the connection has confirmed all of its
-data, but the service doesn't answer for four times as long as usual, or for 30
-seconds if that's longer. Later tries wait longer, and none more than 20
-minutes. syq also waits 20 minutes if it doesn't know yet what's usual, or if it
-was the last try, such as the only one with `--s3-retries 0`. A part also counts
+service stops answering, and a part of a large upload for about an hour. A
+request other than an upload counts as failed, and is retried, when the service
+sends nothing for 60 seconds; a copy inside the service, or the request that
+completes a multipart upload, may take 10 minutes to answer. A part of a
+multipart upload counts as failed when the other end of the connection has
+confirmed all of its data, but the service doesn't answer for four times as long
+as usual, or for 30 seconds if that's longer. Later tries wait longer, and none
+more than 20 minutes. syq also waits 20 minutes if it doesn't know yet what's
+usual, or for the last try, such as the only one with `--s3-retries 0`. After
+one that got no answer for 20 minutes, only one more follows. A part also counts
 as failed if none of its data moves for 5 minutes. The service may take any time
 to answer an upload in a single request. That one is retried if its connection
 is dead, for example because your computer changed networks. That can take a
