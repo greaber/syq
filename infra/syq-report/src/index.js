@@ -2,26 +2,39 @@
 // Cloudflare serves without calling this. It stores what the form shows and
 // the day, and nothing else about the sender.
 
-const MAX_BODY = 16 * 1024;
+const MAX_BODY = 64 * 1024;
 const MAX_REPORTS_PER_DAY = 1000;
 const MAX_MAILS_PER_DAY = 20;
 
-// What a report can hold, with the most characters and, for what syq knows
-// and people cannot edit, the characters that it uses.
+// What a report can hold, with the most characters. The page lets through no
+// link that has more. The patterns are for the subject of an email. Anybody
+// can write the rest, whatever syq and the page put there.
 const FIELDS = {
   event: [40, /^[a-z][a-z0-9-]*$/],
-  place: [200, /^[\w./:@+-]*$/],
-  details: [1000, /^[\w.,:/@+ -]*$/],
+  place: [200, /^[\w./@+:-]*$/],
+  details: [5000],
   version: [100, /^[\w.+-]*$/],
-  command: [1000, /^[\w.,:/@+= -]*$/],
-  system: [40, /^[\w-]*$/],
-  variables: [1000, /^[\w ,]*$/],
-  message: [2000],
-  stack: [1000, /^[\w-]*$/],
+  command: [5000],
+  system: [5000],
+  variables: [8000],
+  message: [5000],
+  stack: [5000],
   answer: [300],
   comment: [8000],
   contact: [200],
 };
+const NAMES = Object.keys(FIELDS);
+
+// One statement, so that reports that come at once count each other. An email
+// is due for an event that none told of yet, and when somebody wrote something.
+const STORE = `
+  INSERT INTO reports (day, mailed, ${NAMES.join(", ")})
+  SELECT :day, today.mails < ${MAX_MAILS_PER_DAY} AND (:comment IS NOT NULL OR :contact IS NOT NULL OR NOT EXISTS (
+      SELECT 1 FROM reports WHERE event = :event AND version IS :version AND place IS :place AND mailed)),
+    ${NAMES.map((name) => `:${name}`).join(", ")}
+  FROM (SELECT COUNT(*) AS reports, COALESCE(SUM(mailed), 0) AS mails FROM reports WHERE day = :day) AS today
+  WHERE today.reports < ${MAX_REPORTS_PER_DAY}
+  RETURNING id, mailed`;
 
 export default {
   async fetch(request, env, ctx) {
@@ -37,32 +50,33 @@ export default {
     const report = check(await body(request));
     if (!report) return say(400, "not a report");
     const day = new Date().toISOString().slice(0, 10);
-    const today = await env.DB.prepare(
-      "SELECT COUNT(*) AS reports, COALESCE(SUM(mailed), 0) AS mails FROM reports WHERE day = ?1",
-    ).bind(day).first();
-    if (today.reports >= MAX_REPORTS_PER_DAY) return say(503, "too many reports today");
-    const same = await env.DB.prepare(
-      "SELECT COUNT(*) AS reports FROM reports WHERE event = ?1 AND version IS ?2 AND place IS ?3",
-    ).bind(report.event, report.version, report.place).first();
-    const news = same.reports === 0 || report.comment || report.contact;
-    const mail = Boolean(news) && today.mails < MAX_MAILS_PER_DAY;
-
-    const names = Object.keys(FIELDS);
-    await env.DB.prepare(
-      `INSERT INTO reports (day, mailed, ${names.join(", ")})
-       VALUES (?1, ?2, ${names.map((_, i) => `?${i + 3}`).join(", ")})`,
-    ).bind(day, mail ? 1 : 0, ...names.map((name) => report[name])).run();
-    if (mail) {
-      // The report is stored, so the sender need not know if this fails.
-      ctx.waitUntil(
-        env.EMAIL.send(message(report, same.reports + 1, env)).catch((error) =>
-          console.error("cannot send mail about a report:", error.message),
-        ),
-      );
-    }
+    const stored = await query(env, STORE, { ...report, day }).first();
+    if (!stored) return say(503, "too many reports today");
+    if (stored.mailed) ctx.waitUntil(tell(env, stored.id, report));
     return say(200, "thank you");
   },
 };
+
+// D1 knows parameters only by number.
+function query(env, sql, values) {
+  const used = [];
+  const numbered = sql.replace(/:(\w+)/g, (_, name) => {
+    if (!used.includes(name)) used.push(name);
+    return `?${used.indexOf(name) + 1}`;
+  });
+  return env.DB.prepare(numbered).bind(...used.map((name) => values[name]));
+}
+
+// The report is stored, so the sender need not know if this fails. The next
+// report of the event then sends an email.
+async function tell(env, id, report) {
+  try {
+    await env.EMAIL.send(message(id, report, env));
+  } catch (error) {
+    console.error(`cannot send mail about report ${id}:`, String(error));
+    await query(env, "UPDATE reports SET mailed = 0 WHERE id = :id", { id }).run();
+  }
+}
 
 function say(status, text) {
   return new Response(text, { status, headers: { "cache-control": "no-store" } });
@@ -95,23 +109,23 @@ export function check(text) {
   if (Object.keys(sent).some((name) => !Object.hasOwn(FIELDS, name))) return null;
   const report = {};
   for (const [name, [most, allowed]] of Object.entries(FIELDS)) {
-    const value = sent[name] ?? "";
-    if (typeof value !== "string" || value.length > most) return null;
-    if (allowed && value && !allowed.test(value)) return null;
+    if (typeof (sent[name] ?? "") !== "string") return null;
+    // A terminal that shows a report would obey control characters.
+    const value = (sent[name] ?? "").replace(/[^\P{Cc}\n\t]/gu, " ");
+    if (value.length > most || (allowed && value && !allowed.test(value))) return null;
     report[name] = value.trim() || null;
   }
   return report;
 }
 
-function message(report, number, env) {
-  const where = (report.place ? ` at ${report.place}` : "") + (report.version ? ` in ${report.version}` : "");
-  const lines = Object.keys(FIELDS)
-    .filter((name) => report[name])
-    .map((name) => `${name}: ${report[name]}`);
+function message(id, report, env) {
+  const place = report.place ? ` at ${report.place}` : "";
+  const version = report.version ? ` in ${report.version}` : "";
+  const lines = NAMES.filter((name) => report[name]).map((name) => `${name}: ${report[name]}`);
   return {
     from: { name: "syq reports", email: env.MAIL_FROM },
     to: env.MAIL_TO,
-    subject: `syq: ${report.event}${where}`,
-    text: `${lines.join("\n")}\n\nReport ${number} of this.\n`,
+    subject: `syq: ${report.event}${place}${version}`,
+    text: `${lines.join("\n")}\n\nReport ${id}\n`,
   };
 }

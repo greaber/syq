@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Report something unexpected in syq</title>
+<link rel="icon" href="favicon.svg">
 <link rel="stylesheet" href="report.css">
 <script type="module" src="report.js"></script>
 </head>
@@ -13,15 +14,15 @@
 <noscript><p>This page needs JavaScript to read the link that syq printed.</p></noscript>
 <p id="no-report" hidden>This address doesn't hold a report. Open the whole link that syq printed, or <a href="https://github.com/greaber/syq/issues">describe the problem on GitHub</a>, where it will be public.</p>
 <form id="report" hidden>
-  <p>This is what syq knows about it. <strong>Nothing has been sent yet.</strong></p>
+  <p>This is what syq knows about it. <strong>Nothing is sent until you press Send report.</strong></p>
   <dl>
     <div><dt>What happened</dt><dd data-text="what"></dd></div>
     <div data-show="place"><dt>Place in syq's code</dt><dd><code data-text="place"></code></dd></div>
     <div data-show="details"><dt>Details</dt><dd data-text="details"></dd></div>
     <div data-show="version"><dt>syq version</dt><dd data-text="version"></dd></div>
-    <div data-show="command"><dt>Command</dt><dd><code>syq <span data-text="command"></span></code><small>Names are left out.</small></dd></div>
-    <div data-show="stack"><dt>Call stack</dt><dd><code data-text="stack"></code><small>Positions in syq's code.</small></dd></div>
-    <div data-show="message"><dt>Error text</dt><dd><code data-text="message"></code></dd></div>
+    <div data-show="command"><dt>Command</dt><dd><code>syq <span data-text="command"></span></code><small>“_” stands for names, which are left out.</small></dd></div>
+    <div data-show="stack"><dt>Call stack</dt><dd><code data-text="stack"></code><small>Encoded positions in syq's code.</small></dd></div>
+    <div data-show="message" id="message"><dt>Error text</dt><dd><code data-text="message"></code></dd></div>
   </dl>
   <fieldset data-show="question">
     <legend data-text="question"></legend>
@@ -37,7 +38,7 @@
   <label id="setup-line" class="choice"><input id="setup" type="checkbox" checked> <span>Include my system<span data-show="system"> (<span data-text="system"></span>)</span><span data-show="variables"> and that these environment variables are set: <span data-text="variables"></span></span></span></label>
   <div class="end">
     <button>Send report</button>
-    <p class="note">Goes privately to the people who make syq. We keep what you see here and the date, not your IP address.</p>
+    <p class="note">Goes privately to the people who make syq. We keep what you see here and the date, without your IP address. Cloudflare, which runs this page for us, logs visits for a while.</p>
   </div>
   <p id="failed" role="alert" hidden></p>
 </form>

@@ -18,30 +18,36 @@ const EVENTS = {
 };
 
 const OWN = {
-  event: "event",
-  at: "place",
-  syq: "version",
-  sys: "system",
-  run: "command",
-  env: "variables",
-  said: "message",
-  stack: "stack",
+  event: ["event", /^[a-z][a-z0-9-]{0,39}$/],
+  at: ["place", /^[\w./@+:-]{0,200}$/],
+  syq: ["version", /^[\w.+-]{0,100}$/],
+  sys: ["system", /^[\w.-]*$/],
+  run: ["command", /^[\w.,:=@+/ -]*$/],
+  env: ["variables", /^[\w,]*$/],
+  stack: ["stack", /^[\w-]*$/],
+  said: ["message", /^/],
 };
+const DETAIL = [/^[a-z][a-z0-9-]*$/, /^[\w.,:-]*$/];
 
-// What a link says, or null if syq did not print it like this. Only the
-// message can be free text, so that is all that somebody else's link could
-// make this page say, as the error text of a crash.
+// What a link says, or null if syq did not print it like this. The command and
+// the message can hold words, so these are all that somebody else's link could
+// make this page say.
 export function parse(hash) {
   if (hash.length > 4000) return null;
   const report = {};
   const details = [];
   for (const [name, value] of new URLSearchParams(hash.replace(/^#/, ""))) {
-    if (name !== "said" && !/^[\w.,:/@+= -]*$/.test(value)) return null;
-    if (Object.hasOwn(OWN, name)) report[OWN[name]] = value;
-    else if (/^[a-z][a-z0-9-]*$/.test(name)) details.push(`${name} ${value}`);
-    else return null;
+    if (Object.hasOwn(OWN, name)) {
+      const [field, allowed] = OWN[name];
+      if (!allowed.test(value)) return null;
+      report[field] = value;
+    } else if (DETAIL[0].test(name) && DETAIL[1].test(value)) {
+      details.push(`${name} ${value}`);
+    } else {
+      return null;
+    }
   }
-  if (!/^[a-z][a-z0-9-]*$/.test(report.event ?? "")) return null;
+  if (!report.event) return null;
   const known = Object.hasOwn(EVENTS, report.event) ? EVENTS[report.event] : {};
   return {
     ...report,
@@ -60,10 +66,16 @@ export function outgoing(report, { withMessage, setup, answer, comment, contact 
   const { system, variables } = setup ? report : {};
   return {
     event, place, details, version, command, system, variables, message, stack,
-    answer: answer ? `${report.question} ${answer}` : undefined,
+    answer: report.question && answer ? `${report.question} ${answer}` : undefined,
     comment, contact,
   };
 }
+
+const PROBLEMS = {
+  400: "Our side didn't accept this report. Please tell us about it on GitHub instead, where it will be public.",
+  429: "Too many reports came from your network. Please try again in a minute.",
+  503: "We can't take more reports today. Please try again tomorrow.",
+};
 
 function start() {
   const find = (id) => document.getElementById(id);
@@ -96,7 +108,7 @@ function start() {
     const button = form.querySelector("button");
     button.disabled = true;
     find("failed").hidden = true;
-    let problem = "We couldn't be reached.";
+    let problem = "We couldn't be reached, or our answer got lost. Please try again in a minute.";
     try {
       const response = await fetch("/send", {
         method: "POST",
@@ -109,12 +121,11 @@ function start() {
         find("sent").focus();
         return;
       }
-      if (response.status === 429) problem = "Too many reports came from your network.";
-      else problem = "Something went wrong on our side.";
+      problem = PROBLEMS[response.status] ?? "Something went wrong on our side. Please try again in a minute.";
     } catch {
-      // The browser could not send it.
+      // The browser got no answer.
     }
-    find("failed").textContent = `Your report was not sent. ${problem} Please try again in a minute.`;
+    find("failed").textContent = problem;
     find("failed").hidden = false;
     button.disabled = false;
   });

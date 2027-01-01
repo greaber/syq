@@ -12,7 +12,7 @@ const CRASH = '#event=crash&at=tokio-1.48.0/src/runtime/park.rs:12&syq=0.12.0%2B
   + '&said=cannot+open+%22/home/me/a%26b%3Bc%22:+%3Cb%3E&stack=mrxqiB-w1_wCzmB9z4B';
 
 // The part of D1 that the worker uses, on a database with the real schema.
-function service({ mailFails = false, limited = false } = {}) {
+function service({ limited = false } = {}) {
   const db = new DatabaseSync(':memory:');
   for (const name of fs.readdirSync(path.join(infra, 'migrations')).sort()) {
     db.exec(fs.readFileSync(path.join(infra, 'migrations', name), 'utf8'));
@@ -23,12 +23,13 @@ function service({ mailFails = false, limited = false } = {}) {
   const env = {
     MAIL_FROM: 'report@example.org',
     MAIL_TO: 'me@example.org',
+    // Reports that come at once take turns between statements, as at Cloudflare.
     DB: { prepare: sql => ({ bind: (...values) => ({
-      first: async () => db.prepare(sql).get(...values),
-      run: async () => db.prepare(sql).run(...values),
+      first: async () => { await null; return db.prepare(sql).get(...values) ?? null; },
+      run: async () => { await null; return db.prepare(sql).run(...values); },
     }) }) },
     LIMITER: { limit: async ({ key }) => { limits.push(key); return { success: !limited }; } },
-    EMAIL: { send: async mail => { if (mailFails) throw new Error('no mail'); mails.push(mail); } },
+    EMAIL: { send: async mail => { if (mails.fail) throw new Error('no mail'); mails.push(mail); } },
   };
   const post = async (report, { origin = SITE, method = 'POST', at = '/send' } = {}) => {
     const { default: worker } = await import(path.join(infra, 'src/index.js'));
@@ -73,12 +74,26 @@ test('a newer syq can link to an event that the page does not know', async () =>
   }
 });
 
-test('a link cannot put its own text on the page, but for the error text', async () => {
+test('a link can put words of its own only into the command and the error text', async () => {
   const { parse } = await import(path.join(infra, 'public/report.js'));
-  for (const hash of ['', '#', '#crash', '#syq=0.12.0&sys=linux-x86_64', '#event=Call+us', '#event=crash&at=<b>',
-    '#event=crash&call+this+number=1', '#event=crash&page=1%0A2', `#event=crash&said=${'x'.repeat(4000)}`]) {
-    assert.equal(parse(hash), null, hash.slice(0, 60));
+  for (const part of ['event=Call+us', 'event=crash&call+this+number=1', 'event=crash&page=1%0A2', 'event=crash&page=call+us',
+    ...['at', 'syq', 'sys', 'env', 'stack'].map(name => `event=crash&${name}=call+us`), 'event=crash&run=a%0Ab',
+    '', 'crash', 'syq=0.12.0&sys=linux-x86_64', `event=crash&said=${'x'.repeat(4000)}`]) {
+    assert.equal(parse(`#${part}`), null, part.slice(0, 60));
   }
+});
+
+test('the service takes the longest links and comments that the page lets through', async () => {
+  const { outgoing, parse } = await import(path.join(infra, 'public/report.js'));
+  const written = { withMessage: true, setup: true, answer: '', comment: '', contact: '' };
+  const { post, rows } = service();
+  const long = name => `#event=crash&${name}=`.padEnd(4000, 'x');
+  const names = ['said', 'run', 'env', 'stack', 'sys', 'mode'];
+  for (const name of names) assert.equal(await post(outgoing(parse(long(name)), written)), 200, name);
+  const commas = `#event=crash&env=${','.repeat(3980)}`;
+  assert.equal(await post(outgoing(parse(commas), written)), 200);
+  assert.equal(await post(outgoing(parse('#event=crash&a=1.2,3:4-5'), { ...written, comment: '\u8a9e'.repeat(8000) })), 200);
+  assert.equal(rows().length, names.length + 2);
 });
 
 test('people can leave out what may be private, and the service takes what the page sends', async () => {
@@ -119,7 +134,7 @@ test('an email tells of a new event, a new version and a comment, and not of rep
   await post({ event, place, version, contact: 'someone@example.org' });
   await post({ event, place: 'src/a.rs:2', version });
   assert.equal(mails.length, 5);
-  assert.match(mails[2].text, /It stops\neach time[^]*Report 3 of this/);
+  assert.match(mails[2].text, /It stops\neach time[^]*Report 4\n$/);
   const counts = db.prepare('SELECT version, place, reports, comments FROM report_counts ORDER BY version, place').all();
   assert.deepEqual(counts.map(row => Object.values(row)), [
     ['0.12.0', 'src/a.rs:1', 4, 1], ['0.12.0', 'src/a.rs:2', 1, 0], ['0.13.0', 'src/a.rs:1', 1, 0]]);
@@ -135,21 +150,52 @@ test('a flood of reports neither fills the inbox nor the database', async () => 
   assert.equal(await service({ limited: true }).post({ event: 'crash' }), 429);
 });
 
-test('a report arrives when the email cannot be sent', async t => {
+test('reports that come at once count each other', async () => {
+  const { mails, post, rows } = service();
+  const several = (count, report) => Promise.all(Array.from({ length: count }, () => post(report)));
+  assert.deepEqual(await several(3, { event: 'crash' }), [200, 200, 200]);
+  assert.equal(mails.length, 1);
+  await several(30, { event: 'crash', comment: 'again' });
+  assert.equal(mails.length, 20);
+  assert.equal(rows().length, 33);
+});
+
+test('a report arrives when the email cannot be sent, and the next one tells of the event', async t => {
   t.mock.method(console, 'error', () => {});
-  const { post, rows } = service({ mailFails: true });
-  assert.equal(await post({ event: 'crash', comment: 'private words' }), 200);
-  assert.equal(rows().length, 1);
+  const { mails, post, rows } = service();
+  mails.fail = true;
+  assert.equal(await post({ event: 'crash', message: 'private words' }), 200);
+  assert.deepEqual(rows().map(row => row.mailed), [0]);
   assert.equal(console.error.mock.callCount(), 1);
   assert.ok(!console.error.mock.calls[0].arguments.join(' ').includes('private words'));
+  mails.fail = false;
+  await post({ event: 'crash' });
+  await post({ event: 'crash' });
+  assert.equal(mails.length, 1);
+});
+
+test('an event that came after the last email of a day is told of later', async () => {
+  const { db, mails, post } = service();
+  for (let i = 0; i < 20; i += 1) await post({ event: 'crash', comment: `${i}` });
+  await post({ event: 'later' });
+  assert.equal(mails.length, 20);
+  db.exec("UPDATE reports SET day = '2020-01-01'");
+  await post({ event: 'later' });
+  assert.equal(mails.at(-1).subject, 'syq: later');
+});
+
+test('text cannot control a terminal that shows it', async () => {
+  const { post, rows } = service();
+  await post({ event: 'crash', message: 'a\u001b[2Jb\u009bc\r\n\td é' });
+  assert.equal(rows()[0].message, 'a [2Jb c \n\td é');
 });
 
 test('anything else is refused and not stored', async () => {
   const { post, rows } = service();
   const event = 'crash';
   for (const report of ['', 'null', '[]', '{', {}, { event: '' }, { event: 7 }, { event: 'Two words' }, { event, extra: 'x' },
-    { event, details: 'a\nb' }, { event, version: ['1'] }, { event, system: 'x'.repeat(41) }, { event, place: 'a b' }, { event, message: 'x'.repeat(2001) },
-    { event, comment: 'x'.repeat(8001) }, { event, comment: 'é'.repeat(8193) }]) {
+    { event, place: 'a\nb' }, { event, place: 'a b' }, { event, version: ['1'] }, { event, version: '1 2' },
+    { event, contact: 'x'.repeat(201) }, { event, comment: 'x'.repeat(8001) }, { event, comment: 'é'.repeat(33000) }]) {
     assert.equal(await post(report), 400, JSON.stringify(report).slice(0, 60));
   }
   assert.equal(await post({ event }, { origin: 'https://elsewhere.example' }), 403);
