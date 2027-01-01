@@ -31,7 +31,7 @@ serde.workspace = true
 serde_bytes.workspace = true
 sha2.workspace = true
 socket2.workspace = true
-xxhash-rust.workspace = true
+zenhash.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]

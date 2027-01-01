@@ -43,7 +43,7 @@ impl HashAlgorithm {
             Self::Blake3 => Hasher::Blake3(Box::new(blake3::Hasher::new())),
             Self::Sha256 => Hasher::Sha256(sha2::Sha256::new()),
             Self::Md5 => Hasher::Md5(md5::Md5::new()),
-            Self::Xxh3 => Hasher::Xxh3(Box::new(xxhash_rust::xxh3::Xxh3::new())),
+            Self::Xxh3 => Hasher::Xxh3(Box::new(zenhash::Xxh3::new())),
         }
     }
 
@@ -55,9 +55,7 @@ impl HashAlgorithm {
             Self::Blake3 => result.copy_from_slice(blake3::hash(bytes).as_bytes()),
             Self::Sha256 => result.copy_from_slice(&sha2::Sha256::digest(bytes)),
             Self::Md5 => result[..16].copy_from_slice(&md5::Md5::digest(bytes)),
-            Self::Xxh3 => {
-                result[..16].copy_from_slice(&xxhash_rust::xxh3::xxh3_128(bytes).to_be_bytes())
-            }
+            Self::Xxh3 => result[..16].copy_from_slice(&zenhash::xxh3_128(bytes).to_be_bytes()),
         }
         result
     }
@@ -159,7 +157,7 @@ pub enum Hasher {
     Blake3(Box<blake3::Hasher>),
     Sha256(sha2::Sha256),
     Md5(md5::Md5),
-    Xxh3(Box<xxhash_rust::xxh3::Xxh3>),
+    Xxh3(Box<zenhash::Xxh3>),
 }
 
 impl Hasher {
@@ -468,6 +466,34 @@ mod tests {
             assert!(digest.verify(&algorithm.hash(b"abd")).is_err());
             let encoded = postcard::to_allocvec(&digest).unwrap();
             assert_eq!(postcard::from_bytes::<Digest>(&encoded).unwrap(), digest);
+        }
+    }
+
+    #[test]
+    fn xxh3_retains_the_same_digest_across_block_boundaries() {
+        // The released xxhash-rust implementation on input[i] = i % 251.
+        // Exercise both sides of the short-input cutoff, a full block
+        // with and without a tail, and a multi-block input.
+        let data: Vec<_> = (0..=65536).map(|i| (i % 251) as u8).collect();
+        for (len, value) in [
+            (0, 0x99aa06d3014798d86001c324468d497fu128),
+            (240, 0x65b5be86da5540e7c92b68e16f83bbb6),
+            (241, 0x1da1cb61bcb8a2a102e8cd95421c6d02),
+            (1024, 0xd0ac1f7b93bf57b9e5d78bafa45b2aa5),
+            (1025, 0x2882ebca04ec915ce95c42288f28186e),
+            (65537, 0x0924e7a3a30e818770331d53d92bbc56),
+        ] {
+            let bytes = &data[..len];
+            let mut expected = [0; 32];
+            expected[..16].copy_from_slice(&value.to_be_bytes());
+            assert_eq!(HashAlgorithm::Xxh3.hash(bytes), expected);
+            for width in [1, 63, 64, 241, 1024, 4096] {
+                let mut stream = HashAlgorithm::Xxh3.hasher();
+                for piece in bytes.chunks(width) {
+                    stream.update(piece);
+                }
+                assert_eq!(stream.finalize(), expected, "len={len}, width={width}");
+            }
         }
     }
 

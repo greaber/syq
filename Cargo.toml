@@ -50,7 +50,7 @@ sha2 = "0.11"
 socket2 = { version = "0.6", features = ["all"] }
 tempfile = "3"
 time = { version = "0.3", features = ["parsing"] }
-xxhash-rust = { version = "0.8.15", features = ["xxh3"] }
+zenhash = { version = "0.1.0", features = ["xxh3"] }
 # Without `legacy`: old-format frames size their own window, past the
 # limit the frame reader sets. Neither `arrays` nor dictionary building is
 # used.
@@ -134,7 +134,6 @@ globset.workspace = true
 regex.workspace = true
 time.workspace = true
 blake3 = { workspace = true, features = ["rayon"] }
-xxhash-rust.workspace = true
 zstd.workspace = true
 libc.workspace = true
 shell-words = "1"
@@ -212,7 +211,7 @@ codegen-units = 1
 [profile.dist.package]
 "*".opt-level = "z"
 blake3.opt-level = 3
-xxhash-rust.opt-level = 3
+zenhash.opt-level = 3
 zstd.opt-level = 3
 zstd-safe.opt-level = 3
 zstd-sys.opt-level = 3
@@ -274,7 +273,7 @@ num-bigint-dig = { opt-level = 3, debug-assertions = false, overflow-checks = fa
 poly1305.opt-level = 3
 rsa = { opt-level = 3, debug-assertions = false, overflow-checks = false }
 sha2.opt-level = 3
-xxhash-rust.opt-level = 3
+zenhash.opt-level = 3
 
 [lints]
 workspace = true
