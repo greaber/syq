@@ -1111,10 +1111,19 @@ pub(crate) fn require_source_leaf_identity(
 /// decisive check: once it matches, the descriptor itself pins that object for
 /// the whole read even if its name is replaced concurrently.
 fn open_registered_source(target: &RegisteredSourceTarget, noatime: bool) -> Result<File> {
-    let file = target.root.open_regular_read(&target.relative)?;
+    open_registered_source_known(target, noatime).map(|(file, _)| file)
+}
+
+/// Keep the snapshot used to check the file type. A caller that checks for
+/// changes after reading still needs fresh metadata then.
+fn open_registered_source_known(
+    target: &RegisteredSourceTarget,
+    noatime: bool,
+) -> Result<(File, fs::Metadata)> {
+    let (file, metadata) = target.root.open_regular_read_known(&target.relative)?;
     match (&target.expected_leaf, &target.leaf_object) {
         (Some(expected), Some(object)) => {
-            let opened = root_metadata_from_std(&file.metadata()?)?;
+            let opened = root_metadata_from_std(&metadata)?;
             let retained = root_metadata_from_std(&object.metadata()?)?;
             require_source_leaf_identity(expected, retained)?;
             require_source_leaf_identity(expected, opened)?;
@@ -1123,7 +1132,7 @@ fn open_registered_source(target: &RegisteredSourceTarget, noatime: bool) -> Res
         _ => bail!("registered source leaf identity and retained object disagree"),
     }
     crate::inode_metadata::prepare_read(&file, noatime);
-    Ok(file)
+    Ok((file, metadata))
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
