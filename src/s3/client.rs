@@ -45,7 +45,7 @@ pub(super) mod for_tests {
 use transport::http_client_for;
 pub(super) use transport::{
     callback_request, is_shortage, let_close, open_to, part_try, pile_up, shares_header,
-    shares_upload, used, whole_object, Ahead, Cost, Socket, Waited,
+    shares_upload, source_metadata, used, whole_object, Ahead, Cost, Socket, Waited,
 };
 #[cfg(test)]
 pub(super) use transport::{client_with, http_client, left};

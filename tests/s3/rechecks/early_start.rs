@@ -805,9 +805,14 @@ fn a_request_limit_holds_for_a_listing_in_ranges_beside_copies() {
 /// Checking the name and requesting the first page take a slot each.
 #[test]
 fn a_request_limit_of_one_includes_the_check_of_a_directory_name() {
+    check_one_slot("--src-dir=one", "--as");
+    check_one_slot("--srcs-in=one", "--into");
+}
+
+fn check_one_slot(source: &str, placement: &str) {
     let store = Store::new();
     store.put("one/file", b"x", &[]);
-    let args = ["--from", "s3://bucket", "--src-dir=one", "--as", "copies"];
+    let args = ["--from", "s3://bucket", source, placement, "copies"];
     store.setup_copy(&args);
     store.state.slow.store(25, Ordering::Relaxed);
     for limit in [
@@ -822,7 +827,7 @@ fn a_request_limit_of_one_includes_the_check_of_a_directory_name() {
         assert_eq!(
             store.state.most.load(Ordering::Relaxed),
             1,
-            "{limit}: {log:?}"
+            "{source} {limit}: {log:?}"
         );
     }
 }
