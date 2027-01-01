@@ -710,7 +710,7 @@ async fn two_stream_socket() -> (Arc<Socket>, impl std::future::Future<Output = 
 }
 
 #[tokio::test]
-async fn named_replacements_can_only_take_a_ready_stream() {
+async fn named_replacements_do_not_open_connections_or_queue_for_a_stream() {
     let ahead = Arc::new(Ahead::default());
     let pools = Arc::new(Pools::new(Connect::new(ahead.clone(), None, false)));
     let url = "https://example.test/a";
@@ -743,7 +743,11 @@ async fn named_replacements_can_only_take_a_ready_stream() {
         assert!(Arc::ptr_eq(turn.socket.as_ref().unwrap(), &socket));
         assert!(turn.opening.is_none());
     }
-    assert!(pools.choose(&replace).is_none());
+    let overflow = pools.choose(&replace).unwrap();
+    assert!(overflow.socket.is_none());
+    assert!(overflow.opening.is_none());
+    assert!(overflow.wait.is_none());
+    drop(overflow);
     drop(second);
     assert!(pools.choose(&replace).unwrap().socket.is_some());
     drop(first);
@@ -784,6 +788,40 @@ async fn a_replacement_keeps_its_port_wait_if_the_chosen_stream_closes() {
     assert!(waited.0.load(Relaxed));
     assert_eq!(socket.busy.load(Relaxed), 0);
     assert_eq!(origin.lock().unwrap().active, 0);
+}
+
+#[tokio::test]
+async fn a_replacement_can_use_a_freed_stream_when_there_are_no_ports() {
+    let peer = Peer::serve(1, Duration::ZERO, ports::Ports::with_room(1)).await;
+    let first = peer.start_sharing().await;
+    peer.ahead.named_downloads(8192);
+    let get = Request::get(&peer.url)
+        .header("range", "bytes=0-16383")
+        .body(SdkBody::empty())
+        .unwrap();
+    let mut request = HttpRequest::try_from(get).unwrap();
+    let waited = ports::Waited::default();
+    request.add_extension(waited.clone());
+    let mut answer = peer.connector().call(request);
+    tokio::time::pause();
+    let waiting = tokio::time::timeout(Duration::from_secs(1), &mut answer).await;
+    tokio::time::resume();
+    assert!(waiting.is_err());
+    assert!(waited.0.load(Relaxed));
+
+    peer.bodies.add_permits(2);
+    ByteStream::new(first.into_body()).collect().await.unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(3), answer)
+        .await
+        .expect("the free stream should suffice")
+        .unwrap();
+    assert!(response.extension::<ports::Held>().is_some());
+    assert_eq!(response.status().as_u16(), 206);
+    let body = ByteStream::new(response.into_body())
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(body.to_vec(), b"read");
 }
 
 #[tokio::test]

@@ -394,15 +394,10 @@ impl Pools {
             state.spread_uploads(|| self.prepared(request.uri()));
         }
         let best = state.best(request.method() == Method::PUT);
-        // A replacement may take a spare stream but must never wait for
-        // one or open a new connection just to negotiate the protocol.
-        if replacement && !matches!(best, Choice::Ready(_)) {
-            return None;
-        }
         // A copy may switch from fetching missing files to checking many
-        // existing ones. Use the same pool without making a metadata
-        // request probe a new destination for protocol support.
-        if request.method() == Method::HEAD && state.ready.is_empty() {
+        // existing ones. Neither metadata nor replacements should probe
+        // a new destination for protocol support.
+        if (replacement || request.method() == Method::HEAD) && state.ready.is_empty() {
             return None;
         }
         if list && matches!(best, Choice::Full) && !self.connect.ahead.first_of_copy(request.uri())
@@ -418,6 +413,12 @@ impl Pools {
             replacement,
             pending: false,
         };
+        // Don't open a connection or queue a replacement for a stream.
+        // Try the usual pool now. If no port is free, first_free can
+        // still give it a stream as soon as one is available.
+        if replacement && !matches!(best, Choice::Ready(_)) {
+            return Some(turn);
+        }
         // A square pool gives 16 paths for 256 requests and 64 for 4096.
         // When the peer allows fewer streams, open enough for its limit.
         let paths = state.ready.len() + state.opening;

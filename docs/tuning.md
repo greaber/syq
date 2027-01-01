@@ -122,7 +122,8 @@ keeps using HTTP/1.1. With more, it can try HTTP/2 after reusing up
 to 64 connections for the first reads. The number of simultaneous
 attempts grows with the work left, up to 64. When replacing an existing
 file, a range request starting at the first byte can use a free stream
-on one of those connections.
+on one of those connections. If syq runs out of local ports, it can also
+use a stream that becomes free while the request waits for a port.
 
 This choice requires a complete plan with no object over 14,600 bytes,
 room for at least 512 objects and requests at once, automatic request
