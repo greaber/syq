@@ -910,6 +910,18 @@ mod tests {
         assert_eq!(u32::from(provider_error(&unrelated)), PROVIDER_REJECTED);
     }
 
+    #[test]
+    fn the_link_tells_why_a_part_has_ended() {
+        let after = |seconds| NoAnswer::After(std::time::Duration::from_secs(seconds));
+        for why in [NoAnswer::Stuck, after(30), after(300)] {
+            let error = provider_error(&ConnectorError::timeout(why.into()));
+            let error = reset_error(error);
+            assert!(error.is_timeout(), "{error:?}");
+            let told = retry::causes(&error).find_map(|cause| cause.downcast_ref::<NoAnswer>());
+            assert_eq!(told, Some(&why));
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn an_early_success_stays_permanent_when_the_sender_sees_the_reset_first() {
         let (client, server) = tokio::io::duplex(8192);
