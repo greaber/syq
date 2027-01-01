@@ -515,6 +515,8 @@ fn scanned_file_hash_stays_within_the_registered_selection() {
     let chosen = directory.path().join("chosen");
     fs::write(&chosen, b"here").unwrap();
     fs::write(directory.path().join("other"), b"also").unwrap();
+    fs::create_dir(directory.path().join("dir")).unwrap();
+    fs::write(directory.path().join("dir/other"), b"more").unwrap();
     let (worker, selections, _control) = registered_source_worker(&[directory.path(), &chosen]);
     let algorithm = HashAlgorithm::Blake3;
     let hash = |source: &RegisteredPath, name: &[u8]| {
@@ -523,6 +525,9 @@ fn scanned_file_hash_stays_within_the_registered_selection() {
     let (tree, leaf) = (&selections[0], &selections[1]);
     assert_eq!(hash(tree, b"other").unwrap(), algorithm.hash(b"also"));
     assert_eq!(hash(leaf, b"").unwrap(), algorithm.hash(b"here"));
+    let nested = tree.join(b"dir").unwrap();
+    assert_eq!(hash(&nested, b"other").unwrap(), algorithm.hash(b"more"));
+    assert!(hash(&nested, b"../other").is_err());
     for path in [
         b"../other".as_slice(),
         b"/other",
@@ -530,7 +535,8 @@ fn scanned_file_hash_stays_within_the_registered_selection() {
         b"./other",
         b"other\0",
     ] {
-        assert!(hash(tree, path).is_err());
+        let error = hash(tree, path).unwrap_err();
+        assert!(error.to_string().contains("confined path"), "{error:#}");
     }
     // An empty base cannot turn a leaf registration into a directory.
     let base = RegisteredPath::new(leaf.root(), Vec::new()).unwrap();

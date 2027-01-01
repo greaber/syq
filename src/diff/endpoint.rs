@@ -339,7 +339,7 @@ fn pieces(entries: Vec<Entry>, size: usize) -> Vec<Vec<Entry>> {
 /// Once a row has been sent, only this much is needed to hash it.
 #[derive(Clone)]
 struct FileToHash {
-    path: PathBytes,
+    path: Box<[u8]>,
     size: u64,
 }
 
@@ -347,7 +347,8 @@ struct FileToHash {
 enum Sent {
     /// Its digest came along, unasked, for contents of this size.
     Hashed(u64),
-    File(FileToHash),
+    // Keep the slots small for files sent with a digest and for non-files.
+    File(Box<FileToHash>),
     Other,
 }
 
@@ -410,10 +411,10 @@ impl Undecided {
                 (Kind::File, Some(_)) => Sent::Hashed(entry.size),
                 (Kind::File, None) => {
                     missing += 1;
-                    Sent::File(FileToHash {
-                        path: entry.path.clone(),
+                    Sent::File(Box::new(FileToHash {
+                        path: entry.path.as_slice().into(),
                         size: entry.size,
-                    })
+                    }))
                 }
                 _ => Sent::Other,
             };
@@ -434,7 +435,7 @@ impl Undecided {
             match sent {
                 Sent::File(entry) if wanted => {
                     size += room;
-                    files.push(entry);
+                    files.push(*entry);
                     continue;
                 }
                 Sent::File(_) => skipped += 1,
@@ -565,8 +566,11 @@ fn hash_on_request(
                     let _ = digests.send(Event::End);
                     break;
                 };
-                // The reader has the entries already.
-                let hashed = batch.digests(&ended)?.into_iter().flatten();
+                // Every requested file has a digest unless the batch failed.
+                let hashed = batch
+                    .digests(&ended)?
+                    .into_iter()
+                    .map(|digest| digest.expect("requested file was hashed"));
                 reply(&digests, Reply::Digests(hashed.collect()), size)?;
             }
             Ok(())
@@ -1342,7 +1346,7 @@ mod tests {
         assert_eq!(pending.missing.load(Relaxed), 2);
         let (files, size) = pending.decide(wanted).unwrap();
         assert_eq!(files.len(), 1);
-        assert_eq!(files[0].path, b"asked");
+        assert_eq!(files[0].path.as_ref(), b"asked");
         assert_eq!(files[0].size, 5);
         assert_eq!(pending.missing.load(Relaxed), 1);
         assert_eq!(*pending.unasked.lock().unwrap(), UNASKED_FILE);
