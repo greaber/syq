@@ -179,7 +179,7 @@ impl Serves {
         let (mut left, mut piece) = (size, vec![0; PIECE]);
         while left > 0 {
             let most = left.min(PIECE);
-            left -= connection.read(&mut piece[..most]).await.unwrap();
+            left -= connection.read_exact(&mut piece[..most]).await.unwrap();
             match self {
                 Self::Answers(_) | Self::Works(_) => {}
                 Self::Stuck => std::future::pending().await,
@@ -314,7 +314,7 @@ async fn put(
     }
     // It lets go of the port right after the reset, which may be seen before that.
     let mut looks = 0;
-    while is_held(port, service_address) && looks < 100 {
+    while sent.is_err() && is_held(port, service_address) && looks < 100 {
         tokio::time::sleep(Duration::from_millis(10)).await;
         looks += 1;
     }
