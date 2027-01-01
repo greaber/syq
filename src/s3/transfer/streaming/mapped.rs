@@ -476,7 +476,10 @@ impl Engine {
                 // A path that cannot be a key is the plan's to report.
                 || self
                     .mapping_roots()
-                    .is_ok_and(|(base, target)| apart(&base, &target)))
+                    .is_ok_and(|(base, target)| {
+                        let spelling = self.spelling;
+                        apart(&spelling.of(&base), &spelling.of(&target))
+                    }))
     }
 
     /// Whether the copy reads and writes one bucket of one service. Two

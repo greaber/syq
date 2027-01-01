@@ -341,6 +341,10 @@ impl Engine {
             discard_uploads,
             ..
         } = planned;
+        let spelling = self.spelling;
+        let files = plan.iter().filter(|job| job.kind != ObjectKind::Dir);
+        spelling.tell_apart(files.map(|job| job.path.as_str()))?;
+        prune.spell(spelling);
         self.check_upload_placement(single_object).await?;
         let mut copied = false;
         if self.destination_unordered.load(Relaxed)
