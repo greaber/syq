@@ -797,7 +797,7 @@ pub(crate) fn limits_requests(limit: usize) -> bool {
     limit < tuning::small_object_room(1)
 }
 
-fn content_length(headers: &http::HeaderMap) -> Option<u64> {
+pub(super) fn content_length(headers: &http::HeaderMap) -> Option<u64> {
     headers
         .get(http::header::CONTENT_LENGTH)?
         .to_str()

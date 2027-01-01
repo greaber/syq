@@ -60,6 +60,53 @@ pub(super) fn certified() -> (ServerConfig, rustls::ClientConfig) {
     (config, trust)
 }
 
+/// A service cannot have stored an upload before all of it was sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_succeeds_only_once_all_of_it_was_sent() {
+    // Far more than the sockets between them can hold.
+    const LARGE: usize = 128 << 20;
+    for (size, reads, whole) in [(3 << 20, 3 << 20, true), (LARGE, 64 << 10, false)] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/bucket/object", listener.local_addr().unwrap());
+        let answered = Arc::new((Mutex::new(false), Condvar::new()));
+        let done = answered.clone();
+        let server = thread::spawn(move || {
+            let (mut connection, _) = listener.accept().unwrap();
+            request(&mut connection).unwrap();
+            connection.read_exact(&mut vec![0; reads]).unwrap();
+            let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+            connection.write_all(reply).unwrap();
+            // Closing it now could overtake the answer.
+            let (done, changed) = &*done;
+            drop(changed.wait_while(done.lock().unwrap(), |done| !*done));
+        });
+        // It does not know how long it is, as one whose rate is limited.
+        let piece = bytes::Bytes::from(vec![0; 1 << 20]);
+        let pieces = (0..size >> 20).map(move |_| {
+            let piece = http_body::Frame::data(piece.clone());
+            Ok::<_, std::io::Error>(piece)
+        });
+        let body = http_body_util::StreamBody::new(futures_util::stream::iter(pieces));
+        let upload = http::Request::put(url)
+            .header("content-length", size)
+            .body(SdkBody::from_body_1_x(body))
+            .unwrap();
+        let client = http_client();
+        let sent = connector(&client).call(HttpRequest::try_from(upload).unwrap());
+        let sent = sent.await;
+        *answered.0.lock().unwrap() = true;
+        answered.1.notify_all();
+        server.join().unwrap();
+        match sent {
+            Ok(_) => assert!(whole, "{size}"),
+            Err(error) => {
+                assert!(!whole, "{error:?}");
+                assert!(crate::s3::retry::marked_permanent(&error), "{error:?}");
+            }
+        }
+    }
+}
+
 /// Many services offer HTTP/2 and prefer it. A request must get a connection of
 /// its own all the same, and leave it to a later one.
 #[tokio::test(flavor = "multi_thread")]

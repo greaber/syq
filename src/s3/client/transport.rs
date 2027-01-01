@@ -329,11 +329,12 @@ fn ask(
     let Waited(held) = request.extensions().get().cloned().unwrap_or_default();
     let listing = continuations::interested() && on_spare(&request);
     let (parts, body) = request.into_parts();
-    let length = body.content_length();
-    // The connection takes a smaller one at once, before there can be an answer.
+    // A body whose rate is limited does not know its length. The connection takes a small
+    // one at once, before there can be an answer.
+    let length = super::path::content_length(&parts.headers).filter(|length| *length > CHUNK);
     let (body, sent) = match length {
-        Some(..=CHUNK) => (body, None),
-        _ => super::path::outgoing(body, length),
+        Some(_) => super::path::outgoing(body, length),
+        None => (body, None),
     };
     let mut response = pool.request(http::Request::from_parts(parts, body));
     HttpConnectorFuture::new(async move {
