@@ -36,6 +36,10 @@ use tokio::{sync::Notify, time::Instant};
 
 // Don't pay for a separate pool when a handful of warm connections suffice.
 const INDEPENDENT: usize = 8;
+// Lookup connections can carry two rounds of reads while new ones establish
+// TCP and TLS. Keep those connections for short lists of names, where too
+// little work would remain for the read window to grow from sharing.
+const KEEP_LOOKUP_CONNECTIONS: usize = (SHARED_ROUNDS + 2) * FAR_SMALL_REQUESTS;
 // The pool size for 4,096 requests once the protocol is known.
 const MAX_PROBES: usize = 64;
 // As in the usual pool, free connections that have been idle for 90 s.
@@ -45,6 +49,7 @@ const SPARE: Duration = Duration::from_secs(1);
 
 tokio::task_local! {
     static OBJECT_SIZE: u64;
+    static NAMED_LOOKUP: bool;
     static CALLBACK: bool;
     // If the service chose HTTP/1.1, give the connection to hyper's usual
     // pool for this request. A connection already idle there may win.
@@ -62,6 +67,19 @@ pub(in crate::s3) fn whole_object<F: Future>(
 
 pub(super) fn small_object() -> bool {
     OBJECT_SIZE.try_with(|&size| size <= SMALL).unwrap_or(false)
+}
+
+/// A long list of names can share connections for the source checks alone,
+/// even before the sizes of the objects are known.
+pub(in crate::s3) fn source_metadata<F: Future>(
+    names: usize,
+    check: F,
+) -> impl Future<Output = F::Output> {
+    NAMED_LOOKUP.scope(names > KEEP_LOOKUP_CONNECTIONS, check)
+}
+
+fn named_lookup() -> bool {
+    NAMED_LOOKUP.try_with(|&many| many).unwrap_or(false)
 }
 
 /// A batch can share connections for a buffered PUT or a bounded first
@@ -139,7 +157,11 @@ fn put_size<B>(request: &Request<B>) -> Option<usize> {
 
 fn can_share(request: &Request<SdkBody>, replacement: bool) -> bool {
     request.uri().scheme_str() == Some("https")
-        && (short_object(request, small_object(), callback() || replacement) || listing(request))
+        && (short_object(
+            request,
+            small_object() || request.method() == Method::HEAD && named_lookup(),
+            callback() || replacement,
+        ) || listing(request))
         && shareable(request.headers())
 }
 
@@ -378,14 +400,10 @@ impl Pools {
     pub(super) fn choose(self: &Arc<Self>, request: &Request<SdkBody>) -> Option<Turn> {
         let extra_reads = match self.connect.ahead.named_files() {
             Some(files) if request.method() == Method::GET && !callback() && !listing(request) => {
-                // The lookup connections can carry two rounds of reads
-                // while a new one establishes TCP and TLS. Keep using them
-                // if too little work would remain to grow by sharing.
-                let threshold = (SHARED_ROUNDS + 2) * FAR_SMALL_REQUESTS;
-                if files <= threshold {
+                if files <= KEEP_LOOKUP_CONNECTIONS {
                     return None;
                 }
-                Some(files - threshold)
+                Some(files - KEEP_LOOKUP_CONNECTIONS)
             }
             _ => None,
         };
@@ -417,10 +435,11 @@ impl Pools {
             state.spread_uploads(|| self.prepared(request.uri()));
         }
         let best = state.best(request.method() == Method::PUT);
-        // A copy may switch from fetching missing files to checking many
-        // existing ones. Neither metadata nor replacements should probe
-        // a new destination for protocol support.
-        if (replacement || request.method() == Method::HEAD) && state.ready.is_empty() {
+        // A batch of named sources begins with HEADs instead of a listing.
+        // Comparison HEADs and replacements still need an established pool.
+        if (replacement || request.method() == Method::HEAD && !named_lookup())
+            && state.ready.is_empty()
+        {
             return None;
         }
         if list && matches!(best, Choice::Full) && !self.connect.ahead.first_of_copy(request.uri())
@@ -859,7 +878,7 @@ impl Turn {
             crate::s3::tuning::shared_read();
         }
         socket.responded.store(true, Relaxed);
-        // For HEAD, Content-Length describes the object to compare.
+        // For HEAD, Content-Length describes the object.
         // Preserve the header but report an empty body to the SDK.
         let remaining = if metadata {
             Some(0)

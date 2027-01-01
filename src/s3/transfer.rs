@@ -629,7 +629,7 @@ impl DestinationListing {
 const DIRECTORIES_AHEAD: usize = 256;
 
 /// The most sources that the open files leave room to look up at once. Each
-/// lookup takes a connection.
+/// lookup may need its own connection.
 fn lookup_room() -> usize {
     super::tuning::small_object_capacity(1).unwrap_or(super::tuning::INITIAL_REQUESTS)
 }
@@ -956,10 +956,9 @@ impl Engine {
             .tuning
             .requests
             .planned_downloads(whole, plan.iter().map(|job| job.size));
-        // Named files have no initial listing on which to negotiate HTTP/2.
-        // Leave the lookup connections alone until we know no large download
-        // will need them for its ranges. With only a few workers we
-        // might never get past the first 64 reads to try HTTP/2.
+        // Named files have no initial listing. If the lookups have not
+        // established a shared pool, offer HTTP/2 on several reads at once
+        // only when there is enough work and no large download needs ranges.
         if small
             && self.options.gateway.is_none()
             && self.authorization.is_none()
@@ -3840,9 +3839,22 @@ impl Engine {
         let mapped = self.args.mapping.input.is_some();
         let several = locations.len() > 1 && self.options.source_version.is_none();
         let download = self.options.route == Route::Download;
+        // Explicit directories skip the HEAD. Mappings have their own
+        // selectors and leave locations empty.
+        let names = if download {
+            locations.iter().filter(|l| !directory(l.selection)).count()
+        } else {
+            0
+        };
+        let direct_names =
+            if several && self.options.gateway.is_none() && self.authorization.is_none() {
+                names
+            } else {
+                0
+            };
         let most = if mapped {
             lookup_room()
-        } else if download && locations.iter().all(|l| directory(l.selection)) {
+        } else if download && names == 0 {
             // Keep at least two rounds so the tuner can measure a response on
             // a warm connection. Counting only new TLS handshakes can turn a
             // local download into many more, smaller range requests.
@@ -3893,7 +3905,10 @@ impl Engine {
                     // file; a server copy reads its checksums later if needed.
                     let ask_checksums =
                         !engine.options.route.between_buckets() && engine.uses_provider_checksums();
-                    let head = engine.source_head(key, ask_checksums);
+                    let head = client::source_metadata(
+                        direct_names,
+                        engine.source_head(key, ask_checksums),
+                    );
                     // We only list a prefix alongside its own HEAD for a
                     // single source. Avoid opening a directory for each name.
                     let try_directory = maybe && sources.len() == 1;
@@ -3969,8 +3984,7 @@ impl Engine {
             stream::iter(lookups).then(Box::pin).left_stream()
         } else {
             let requests = self.source_requests().clone();
-            let named = download && several && locations.iter().any(|l| !directory(l.selection));
-            let ordered = if named {
+            let ordered = if several && names > 0 {
                 super::admission::source_lookups(lookups, requests, most, |(_, exact, ..)| {
                     exact.is_some()
                 })

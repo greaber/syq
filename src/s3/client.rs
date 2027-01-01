@@ -46,8 +46,8 @@ pub(super) mod for_tests {
 pub(super) use transport::http_client;
 use transport::http_client_for;
 pub(super) use transport::{
-    callback_request, is_shortage, shares_header, shares_upload, whole_object, Ahead, Cost, Socket,
-    Waited,
+    callback_request, is_shortage, shares_header, shares_upload, source_metadata, whole_object,
+    Ahead, Cost, Socket, Waited,
 };
 
 // The SDK retries throttling only by known error codes in an XML body. HEAD

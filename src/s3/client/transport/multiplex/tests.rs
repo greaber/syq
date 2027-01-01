@@ -1173,6 +1173,68 @@ fn comparison_heads_do_not_probe_for_http2() {
 }
 
 #[tokio::test]
+async fn only_many_source_heads_can_offer_http2_without_a_listing() {
+    let pools = Arc::new(Pools::new(Connect::new(Arc::default(), None, false)));
+    let url = "https://example.test/a";
+    let head = Request::head(url).body(SdkBody::empty()).unwrap();
+    for names in [0, 1, 2560] {
+        source_metadata(names, async {
+            assert!(pools.choose(&head).is_none());
+        })
+        .await;
+    }
+    source_metadata(2561, async {
+        let turns = (0..256)
+            .map(|_| pools.choose(&head).unwrap())
+            .collect::<Vec<_>>();
+        assert!(turns[INDEPENDENT].opening.is_some());
+        assert_eq!(
+            turns.iter().filter(|turn| turn.opening.is_some()).count(),
+            1
+        );
+        for request in [
+            Request::get(url),
+            Request::put(url).header("content-length", "4"),
+            Request::head("http://example.test/a"),
+            Request::head(url).header("range", "bytes=0-9"),
+            Request::head(url).header("connection", "keep-alive"),
+        ] {
+            assert!(pools
+                .choose(&request.body(SdkBody::empty()).unwrap())
+                .is_none());
+        }
+    })
+    .await;
+    assert!(pools.choose(&head).is_none());
+}
+
+#[tokio::test]
+async fn source_heads_can_negotiate_a_connection_for_the_files_to_follow() {
+    let peer = Peer::start(8).await;
+    peer.bodies.add_permits(2);
+    let connector = peer.connector();
+    let check = || {
+        let request = Request::head(&peer.url).body(SdkBody::empty()).unwrap();
+        connector.call(HttpRequest::try_from(request).unwrap())
+    };
+    let head = source_metadata(8192, async {
+        // As in start_sharing, hold the initial requests without polling
+        // them so that the next one is the first TLS handshake.
+        let pending: Vec<_> = (0..INDEPENDENT).map(|_| check()).collect();
+        let response = check().await.unwrap();
+        drop(pending);
+        response
+    })
+    .await;
+    assert_eq!(head.headers().get("socket"), Some("0"));
+    let body = ByteStream::new(head.into_body()).collect().await.unwrap();
+    assert!(body.into_bytes().is_empty());
+    let read = peer.get().await;
+    assert_eq!(read.headers().get("socket"), Some("0"));
+    ByteStream::new(read.into_body()).collect().await.unwrap();
+}
+
+#[tokio::test]
 async fn comparison_heads_reuse_the_listing_connection_without_reading_object_bytes() {
     let (config, trust) = certified();
     let client = for_copy(trust);
