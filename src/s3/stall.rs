@@ -203,6 +203,14 @@ impl UploadInFlight {
     }
 }
 static UPLOADS_IN_FLIGHT: Mutex<BTreeMap<usize, UploadInFlight>> = Mutex::new(BTreeMap::new());
+/// How many uploads only wait for the service, which has confirmed all of them.
+pub(super) fn uploads_there() -> usize {
+    let uploads = UPLOADS_IN_FLIGHT.lock().unwrap();
+    let there = uploads
+        .values()
+        .filter(|upload| upload.is_there().is_some());
+    there.count()
+}
 
 /// Counts a request as in flight until its answer begins.
 pub(super) enum InFlight {

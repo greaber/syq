@@ -97,6 +97,7 @@ mod overdue;
 mod peers;
 mod pressure;
 mod relief;
+mod waiting;
 mod widening;
 
 /// The bytes that a new connection usually sends in its first round trip.
@@ -452,6 +453,12 @@ impl Tuning {
         };
         let most = widening::Most { fast, faster };
         self.requests.widen_if(widening::speed(plenty, moved), most);
+    }
+    /// Uploads that only wait for their answers make room for others, up to `most` of them.
+    pub fn leave_out_waiting(&self, most: usize) {
+        if most > 0 && self.upload && cfg!(target_os = "linux") {
+            self.requests.leave_out(super::stall::uploads_there, most);
+        }
     }
     /// Do that now, as later files are others than the start was for.
     pub fn widen_now(&self) {
@@ -1013,6 +1020,8 @@ struct State {
     /// The long uploads in flight, and the downloads.
     overdue: Overdue,
     relief: Relief,
+    /// The uploads in flight that do not count.
+    waits: Option<waiting::Waits>,
 }
 impl State {
     fn advance(&mut self, now: Instant) {
@@ -1265,7 +1274,7 @@ impl State {
     fn next(&self, now: Instant) -> Next {
         match &self.pressure {
             Some(pressure) => pressure.next(self.active, now),
-            None if self.active < self.limit => Next::Anyone,
+            None if self.active < self.limit + self.waiting() => Next::Anyone,
             None => Next::Nobody,
         }
     }
@@ -1273,7 +1282,7 @@ impl State {
     /// free slots to the refused requests, which go first.
     fn admits(&self, now: Instant) -> bool {
         let turn = self.next(now) == Next::Anyone || self.starved(now);
-        turn && self.active + self.refused < self.most()
+        turn && self.active + self.refused < self.most() + self.waiting()
     }
     /// Whether requests that were refused time and again have had every turn for a
     /// while, and none was accepted. The service may refuse these for good and
@@ -1702,6 +1711,7 @@ impl Budget {
                 early: Early::default(),
                 overdue: Overdue::default(),
                 relief: Relief::default(),
+                waits: None,
             }),
             changed: Notify::new(),
             room: watch::Sender::new(limit),
@@ -1810,6 +1820,7 @@ impl Budget {
         *control = Control::new(max, control.ceiling, now);
         with(control);
         state.pressure = None;
+        state.waits = None;
         state.apart.restart(max, now);
         state.early.restart();
         state.overdue.restart();
@@ -1904,7 +1915,7 @@ impl Budget {
         } else {
             self.pass_on(state, now);
         }
-        let room = state.limit + state.refused;
+        let room = state.limit + state.waiting() + state.refused;
         if state.room != room {
             state.room = room;
             self.room.send_replace(room);
@@ -1931,7 +1942,8 @@ impl Budget {
         self.state.lock().unwrap().limit
     }
     /// How many requests objects in progress may have: those the limit
-    /// allows in flight, and refused ones, which wait outside of it.
+    /// allows in flight, and refused ones and uploads that wait for their
+    /// answers, both of which are outside of it.
     pub fn room(&self) -> usize {
         *self.room.borrow()
     }
