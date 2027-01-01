@@ -399,6 +399,10 @@ with one HEAD request for the bucket itself.
   bandwidth limit, or any `--if-exists` other than `update` always ask first. So
   do `syq mv`, and copies to Google with headers of your own.
 
+  The upload of a single large file, in parts, begins while syq asks what is
+  there, under the same conditions. Its parts wait for the answer. If the file is
+  there already, syq ends that upload again, and no part is sent.
+
   Since it goes by the listing, a repeated copy doesn't notice an object that
   someone else replaces after syq has listed it, or that the listing doesn't
   show as replaced yet; the next copy does. If someone else stores the same

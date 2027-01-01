@@ -60,7 +60,7 @@ shell itself, run `eval "$(tmux show-environment -s SSH_AUTH_SOCK)"`.
 | `~/.cache/syq/s3/` | Records of interrupted [object storage](object-storage.md#filesystem-differences) uploads, downloads and bucket copies, which a rerun resumes from |
 | `~/.cache/syq/http/` | Records of interrupted [downloads from a URL](copy-files.md#download-a-url), which a rerun resumes from |
 | `~/.cache/syq/s3-seen/` | What the last copies saw of objects in [object storage](object-storage.md#filesystem-differences), so that a rerun needn't ask about unchanged ones |
-| `~/.cache/syq/s3-sent/` | Which names small uploads to [object storage](object-storage.md#filesystem-differences) have sent, as short hashes. New ones need no question what is there |
+| `~/.cache/syq/s3-sent/` | Which names some uploads to [object storage](object-storage.md#filesystem-differences) have sent, as short hashes. New ones needn't wait for an answer what is there |
 | `~/.config/syq/persistence.json`, `receive.json` | Persistence setting and receiving profiles |
 | `~/.config/syq/auth-from.json` | Choices saved with [`syq persist auth-from`](commands/persist.md#syq-persist-auth-from) |
 | `~/.config/syq/account-permissions-v1.json` | [Account permissions](persistence-reference.md#account-permissions) you chose to remember |
