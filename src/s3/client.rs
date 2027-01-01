@@ -3219,7 +3219,7 @@ mod tests {
 
     #[tokio::test]
     async fn bucket_region_reports_why_there_was_no_answer() {
-        let (_held, address) = transport::tcp::closed_port();
+        let (_held, address) = transport::closed_port();
         let endpoint = format!("http://{address}");
         let config = aws_sdk_s3::config::Builder::new()
             .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
