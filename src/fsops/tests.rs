@@ -437,6 +437,7 @@ fn whole_file_hash_reads_past_an_outdated_length() {
             })
             .unwrap();
         assert!(grew);
+        assert_eq!(ops.read_buffer.as_ref().unwrap().len(), 1 << 20);
         assert_eq!(last, contents.len() as u64);
         assert_eq!(result, (last, ops.hash_policy.algorithm.hash(&contents)));
     }
