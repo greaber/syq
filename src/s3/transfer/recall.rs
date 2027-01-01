@@ -409,41 +409,56 @@ impl Engine {
         Some(Outcome::Matched(basis))
     }
     /// The same for a download to the file at `path`.
-    pub(super) fn listed_download(
+    pub(super) async fn listed_download(
         &self,
         job: &Download,
-        root: &Root,
+        root: &Arc<Root>,
         path: &RelativePath,
         existing: Option<crate::rooted::RootMetadata>,
-    ) -> Option<Outcome> {
+    ) -> Result<Option<Outcome>> {
         // What a request has shown of an object counts for more.
         if job.kind != ObjectKind::File || job.source_object.is_some() {
-            return None;
+            return Ok(None);
         }
-        let seen = self.seen.get()?;
-        let existing = existing.filter(|m| m.is_file() && job.mapping.is_none())?;
-        let nothing = local::MetadataChange::None;
+        let existing = existing.filter(|m| m.is_file() && job.mapping.is_none());
+        let Some((seen, existing)) = self.seen.get().zip(existing) else {
+            return Ok(None);
+        };
         let same = seen.same_contents(&job.key, &existing, true);
         if same && self.compares_contents(None) && existing.len == job.size {
-            return Some(self.kept(job.size, nothing, MatchBasis::StoredHash));
+            let nothing = local::MetadataChange::None;
+            return Ok(Some(self.kept(job.size, nothing, MatchBasis::StoredHash)));
         }
-        let listed = seen.unknown(&job.key)?;
+        let Some(listed) = seen.unknown(&job.key) else {
+            return Ok(None);
+        };
         let sizes = (existing.len, job.size);
         if sizes != (listed.size(), listed.size()) || self.matches_metadata(None) {
-            return None;
+            return Ok(None);
         }
-        let file = root.open_regular_read(path).ok()?;
-        let remember = self.can_remember()(&file, &existing);
-        if !is_copy(seen, &file, &listed)? {
-            return None;
+        let turn = self.turn_to_look(root).await?;
+        // Others may have shown meanwhile that comparing does not help.
+        if turn.is_some() && seen.unknown(&job.key).is_none() {
+            return Ok(None);
         }
-        // It could be another file than the one seen before.
-        if remember
-            && super::FileState::of(&file.metadata().ok()?) == super::FileState::from(&existing)
-        {
-            self.found_listed(&job.key, listed, &existing);
-        }
-        Some(self.kept(listed.size(), nothing, MatchBasis::StoredHash))
+        let file = self.look(turn, root, path, Root::open_regular_read);
+        // The next one sees what this one shows.
+        let (file, _turn) = file.await?;
+        let same = file.ok().and_then(|file| {
+            let remember = self.can_remember()(&file, &existing);
+            let same = is_copy(seen, &file, &listed)?;
+            // It could be another file than the one seen before.
+            if same
+                && remember
+                && super::FileState::of(&file.metadata().ok()?) == super::FileState::from(&existing)
+            {
+                self.found_listed(&job.key, listed, &existing);
+            }
+            Some(same)
+        });
+        let nothing = local::MetadataChange::None;
+        let kept = || self.kept(listed.size(), nothing, MatchBasis::StoredHash);
+        Ok((same == Some(true)).then(kept))
     }
     /// List where the objects of `plan`, which is in key order, would be, if
     /// the first few that the destination showed are copies of what is planned:
