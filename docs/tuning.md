@@ -183,8 +183,8 @@ with as many as keep a path of 10 Gbit/s busy if that is fewer. On Linux they go
 with 256 if the path is faster than that.
 
 Each connection needs a local port, and a closed one can hold its port for a
-minute. After a copy with more than 300 connections over HTTPS, syq lets the
-service close them before it exits. That takes about one round trip, and half a
+minute. At the end of a copy with more than 300 connections over HTTPS, syq
+lets the service close them first. That takes about one round trip, and half a
 second at most, and usually frees the ports at once. On Linux 6.3 or later,
 connections to S3 services leave about a quarter of the ports to other
 programs. If several such uploads in a row use up the ports that syq can take,
