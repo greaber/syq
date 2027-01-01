@@ -366,20 +366,21 @@ pub(crate) fn add_directory_entries(
     if REFUSE_PARTS.load(std::sync::atomic::Ordering::Relaxed) {
         return Ok(None);
     }
-    let mut buffer = vec![0u8; DIRECTORY_READ_BUFFER];
-    while entries.len() < most {
-        let more = read_directory_step(directory, &mut buffer, &mut |name, file_type| {
-            entries.push(DirectoryEntry {
-                name: name.to_vec(),
-                file_type,
-            });
-            true
-        })?;
-        if !more {
-            return Ok(Some(false));
+    with_directory_buffer(DIRECTORY_READ_BUFFER, |buffer| {
+        while entries.len() < most {
+            let more = read_directory_step(directory, buffer, &mut |name, file_type| {
+                entries.push(DirectoryEntry {
+                    name: name.to_vec(),
+                    file_type,
+                });
+                true
+            })?;
+            if !more {
+                return Ok(Some(false));
+            }
         }
-    }
-    Ok(Some(true))
+        Ok(Some(true))
+    })
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -827,6 +828,30 @@ pub fn walk_directory_entries(directory: File, limit: usize) -> io::Result<bool>
     }
 }
 
+/// A thread keeps one buffer for successive directory reads. The kernel
+/// fills only the prefix it reports, which is all read_directory_step uses.
+/// A visitor may list another directory, so take the buffer out of the
+/// slot until the visit is over.
+#[cfg(target_os = "linux")]
+fn with_directory_buffer<T>(
+    step: usize,
+    read: impl FnOnce(&mut [u8]) -> io::Result<T>,
+) -> io::Result<T> {
+    use std::cell::Cell;
+
+    thread_local! {
+        static BUFFER: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+    }
+    // Leave the cache optional even during thread-local teardown.
+    let mut buffer = BUFFER.try_with(Cell::take).unwrap_or_default();
+    if buffer.len() < step {
+        buffer = vec![0; step];
+    }
+    let result = read(&mut buffer[..step])?;
+    let _ = BUFFER.try_with(|slot| slot.set(buffer));
+    Ok(result)
+}
+
 /// Call `each` with every entry but `.` and `..` and its optional `d_type`
 /// mode bits, stopping when it returns false, reading `step` bytes of entries
 /// at a time. The C library reads a directory in buffers as large as the
@@ -839,9 +864,10 @@ fn read_directory_in_steps(
     step: usize,
     mut each: impl FnMut(&[u8], Option<u32>) -> bool,
 ) -> io::Result<()> {
-    let mut buffer = vec![0u8; step];
-    while read_directory_step(directory, &mut buffer, &mut each)? {}
-    Ok(())
+    with_directory_buffer(step, |buffer| {
+        while read_directory_step(directory, buffer, &mut each)? {}
+        Ok(())
+    })
 }
 
 /// Read one buffer of entries and call `each` with every entry but `.` and
@@ -1015,6 +1041,52 @@ mod tests {
                 .unwrap()
         });
         assert_eq!(read.unwrap(), b"held");
+    }
+
+    #[test]
+    fn interleaved_listings_keep_their_own_names_and_offsets() {
+        let large = crate::test_support::tempdir().unwrap();
+        let mut expected = Vec::new();
+        // These names and their records need more than one getdents64 call.
+        for n in 0..400 {
+            let name = format!("{n:0180}");
+            File::create(large.path().join(&name)).unwrap();
+            expected.push(name.into_bytes());
+        }
+        let directory = File::open(large.path()).unwrap();
+        let root = crate::rooted::Root::open(large.path()).unwrap();
+        let listing = root.start_listing(&directory, 1).unwrap();
+        assert!(!listing.is_finished());
+        assert!(listing.count() < expected.len());
+
+        let small = crate::test_support::tempdir().unwrap();
+        File::create(small.path().join("short")).unwrap();
+        let one = directory_names(File::open(small.path()).unwrap()).unwrap();
+        let entries = root.finish_listing(listing).unwrap();
+        assert_eq!(one, [b"short"]);
+        let mut names: Vec<_> = entries.into_iter().map(|entry| entry.name).collect();
+        names.sort_unstable();
+        assert_eq!(names, expected);
+    }
+
+    #[test]
+    fn a_directory_visitor_can_read_another_directory_even_after_an_error() {
+        let outer = crate::test_support::tempdir().unwrap();
+        let inner = crate::test_support::tempdir().unwrap();
+        let file = outer.path().join("first");
+        File::create(&file).unwrap();
+        File::create(inner.path().join("second")).unwrap();
+
+        let mut seen = Vec::new();
+        visit_directory_entries(File::open(outer.path()).unwrap(), |name, _| {
+            let error = directory_names(File::open(&file).unwrap()).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::ENOTDIR));
+            let names = directory_names(File::open(inner.path()).unwrap()).unwrap();
+            assert_eq!(names, [b"second"]);
+            seen.push(name.to_vec());
+        })
+        .unwrap();
+        assert_eq!(seen, [b"first"]);
     }
 
     #[test]
