@@ -113,6 +113,218 @@ async fn an_upload_succeeds_only_once_all_of_it_was_sent() {
     }
 }
 
+/// What a service does with an upload, in a clock that jumps whenever all wait.
+#[derive(Clone, Copy, Debug)]
+enum Serves {
+    /// It answers so many seconds after it has all.
+    Answers(u64),
+    /// It reads the first bytes and no more.
+    Stuck,
+    /// It reads a little every 10 seconds.
+    Slow,
+    /// It says for so many seconds that it is at work.
+    Works(u64),
+}
+impl Serves {
+    async fn serve(
+        self,
+        connection: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+        size: usize,
+    ) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let sleep = |seconds| tokio::time::sleep(Duration::from_secs(seconds));
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(connection.read_u8().await.unwrap());
+        }
+        let (mut left, mut piece) = (size, vec![0; PIECE]);
+        while left > 0 {
+            let most = left.min(PIECE);
+            left -= connection.read(&mut piece[..most]).await.unwrap();
+            match self {
+                Self::Answers(_) | Self::Works(_) => {}
+                Self::Stuck => std::future::pending().await,
+                Self::Slow => {
+                    // What the system does in real time takes none in this clock.
+                    thread::sleep(Duration::from_millis(50));
+                    sleep(10).await;
+                }
+            }
+        }
+        match self {
+            Self::Answers(seconds) => sleep(seconds).await,
+            Self::Works(seconds) => {
+                for _ in 0..seconds / 20 {
+                    sleep(20).await;
+                    let works = b"HTTP/1.1 102 Processing\r\n\r\n";
+                    connection.write_all(works).await.unwrap();
+                }
+            }
+            Self::Stuck | Self::Slow => {}
+        }
+        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        connection.write_all(answer).await.unwrap();
+    }
+}
+/// What a service reads at once, and about what it takes before that.
+const PIECE: usize = 64 << 10;
+
+/// How an upload went.
+struct Went {
+    sent: Result<HttpResponse, ConnectorError>,
+    seconds: u64,
+    /// How many bytes the service could read after that, and whether the connection ended with
+    /// a reset.
+    after: usize,
+    reset: bool,
+    /// Whether the system keeps the port of the connection.
+    holds_port: bool,
+}
+/// Send `body` as what `query` says, over TLS or not. Then let go of the connection.
+async fn put(query: &str, (size, body): (usize, SdkBody), service: Serves, tls: bool) -> Went {
+    use tokio::io::AsyncReadExt as _;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // Otherwise, all of the upload may fit in the buffers.
+    let small = socket2::SockRef::from(&listener);
+    small.set_recv_buffer_size(PIECE).unwrap();
+    if cfg!(target_os = "linux") {
+        small.set_tcp_mss(1460).unwrap();
+    }
+    let (mut config, trust) = certified();
+    config.alpn_protocols = Vec::new();
+    let scheme = if tls { "https" } else { "http" };
+    let url = format!("{scheme}://{}/b/k{query}", listener.local_addr().unwrap());
+    let over = Arc::new(tokio::sync::Notify::new());
+    let is_over = over.clone();
+    let server = tokio::spawn(async move {
+        let (connection, client) = listener.accept().await.unwrap();
+        let mut connection: Box<dyn Wire> = if tls {
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+            Box::new(acceptor.accept(connection).await.unwrap())
+        } else {
+            Box::new(connection)
+        };
+        tokio::select! {
+            () = async {
+                service.serve(&mut connection, size).await;
+                std::future::pending().await
+            } => {}
+            () = is_over.notified() => {}
+        }
+        let (mut after, mut piece) = (0, vec![0; PIECE]);
+        loop {
+            match connection.read(&mut piece).await {
+                Ok(0) => return (after, false, client),
+                Ok(read) => after += read,
+                Err(error) => {
+                    let reset = error.kind() == std::io::ErrorKind::ConnectionReset;
+                    return (after, reset, client);
+                }
+            }
+        }
+    });
+    let mut upload = http::Request::put(url).header("content-length", size);
+    if query.contains("copies") {
+        upload = upload.header("x-amz-copy-source", "b/other");
+    }
+    let upload = HttpRequest::try_from(upload.body(body).unwrap()).unwrap();
+    let client = with_trust(trust);
+    let began = Instant::now();
+    let sent = connector(&client).call(upload).await;
+    let seconds = began.elapsed().as_secs();
+    drop(client);
+    over.notify_one();
+    let (after, reset, port) = server.await.unwrap();
+    let holds_port = tokio::net::TcpSocket::new_v4().unwrap().bind(port).is_err();
+    Went {
+        sent,
+        seconds,
+        after,
+        reset,
+        holds_port,
+    }
+}
+trait Wire: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Wire for T {}
+const PART: &str = "?partNumber=1&uploadId=u";
+fn zeros(size: usize) -> (usize, SdkBody) {
+    (size, SdkBody::from(vec![0; size]))
+}
+
+/// A part comes again if nothing moves for 30 seconds. What the service does not have by then, it
+/// never gets.
+#[tokio::test(start_paused = true)]
+async fn a_part_ends_once_nothing_moves_for_it() {
+    for tls in [false, true] {
+        for (size, service) in [
+            (2 << 20, Serves::Answers(3600)),
+            (1000, Serves::Answers(3600)),
+            (4 << 20, Serves::Stuck),
+        ] {
+            let went = put(PART, zeros(size), service, tls).await;
+            let error = went.sent.unwrap_err();
+            assert!(error.is_timeout(), "{error:?}");
+            let text = format!("{:?}", anyhow::Error::from(error));
+            assert!(text.contains("did not answer for 30 s"), "{text}");
+            // The clock can jump while the system is at work.
+            assert!((30..60).contains(&went.seconds), "{}", went.seconds);
+            assert!(went.reset, "{tls} {size} {service:?}");
+            assert!(went.after <= size / 2, "{tls} {size} {}", went.after);
+            assert!(!went.holds_port, "{tls} {size} {service:?}");
+        }
+    }
+}
+
+/// A service may need that long for each of them.
+#[tokio::test(start_paused = true)]
+async fn another_try_has_longer() {
+    let budget = Arc::new(crate::s3::tuning::Budget::new(None, None));
+    let slot = budget.acquire().await;
+    let tries = || slot.run(put(PART, zeros(1000), Serves::Answers(50), false));
+    assert!(tries().await.sent.is_err());
+    slot.back_off(Duration::ZERO).await;
+    let went = tries().await;
+    assert!(went.sent.is_ok(), "{:?}", went.sent);
+    assert!(went.seconds >= 50, "{}", went.seconds);
+}
+
+/// It can take any time as long as something moves, or as syq has nothing to send. Other
+/// requests have no such limit, and no connection with an answer ends with a reset.
+#[tokio::test(start_paused = true)]
+async fn what_moves_goes_on() {
+    // As the file gives it, it takes longer than that.
+    let waits = futures_util::stream::iter(0..4);
+    let waits = futures_util::StreamExt::then(waits, |_| async {
+        tokio::time::sleep(Duration::from_secs(200)).await;
+        let piece = bytes::Bytes::from(vec![0; 1 << 20]);
+        Ok::<_, std::io::Error>(http_body::Frame::data(piece))
+    });
+    let waits = http_body_util::StreamBody::new(waits);
+    let waits = (4 << 20, SdkBody::from_body_1_x(waits));
+    for (query, body, service, least) in [
+        (PART, zeros(2 << 20), Serves::Answers(25), 25),
+        (PART, zeros(2 << 20), Serves::Works(300), 300),
+        (PART, zeros(2 << 20), Serves::Slow, 300),
+        (PART, waits, Serves::Answers(1), 800),
+        ("", zeros(2 << 20), Serves::Answers(3600), 3600),
+        (
+            "?partNumber=1&uploadId=u&copies",
+            zeros(0),
+            Serves::Answers(300),
+            300,
+        ),
+    ] {
+        let went = put(query, body, service, false).await;
+        assert!(went.sent.is_ok(), "{query} {service:?} {:?}", went.sent);
+        assert!(
+            went.seconds >= least,
+            "{query} {service:?} {}",
+            went.seconds
+        );
+        assert!(!went.reset, "{query} {service:?}");
+    }
+}
+
 /// A small upload can come in pieces as well, as with a limited rate. The service has it once it
 /// has the last one.
 #[cfg(target_os = "linux")]

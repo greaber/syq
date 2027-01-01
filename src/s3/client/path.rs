@@ -221,11 +221,15 @@ const PROVIDER_TLS: u32 = 0x53590003;
 const PROVIDER_DNS: u32 = 0x53590004;
 const PROVIDER_REJECTED: u32 = 0x53590005;
 const ACCEPTED_EARLY: u32 = 0x53590006;
+const NO_ANSWER: u32 = 0x53590007;
 
 fn provider_error(error: &ConnectorError) -> h2::Reason {
     for cause in retry::causes(error) {
         if cause.is::<super::transport::AcceptedEarly>() {
             return ACCEPTED_EARLY.into();
+        }
+        if cause.is::<super::transport::NoAnswer>() {
+            return NO_ANSWER.into();
         }
         if cause.is::<rustls::Error>()
             || cause
@@ -270,6 +274,9 @@ fn reset_error(reason: h2::Reason) -> ConnectorError {
         }
         PROVIDER_TIMEOUT => {
             ConnectorError::timeout("the storage helper timed out contacting the service".into())
+        }
+        NO_ANSWER => {
+            ConnectorError::timeout(super::transport::NoAnswer(super::HEADER_TIMEOUT).into())
         }
         PROVIDER_IO => ConnectorError::io(
             "the storage helper lost its connection to the service or could not connect".into(),

@@ -119,8 +119,13 @@ impl Intercept for OwnRetries {
 /// Establishing a TCP/TLS connection must complete within this limit.
 pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Waiting for S3 response headers must not stall indefinitely. Uploads and
-/// long server-side operations override this per request.
+/// long server-side operations override this per request. After a try that failed,
+/// this is also how long nothing may move for a part of an upload.
 pub(super) const HEADER_TIMEOUT: Duration = Duration::from_secs(60);
+/// The same for its first try. Services almost always answer a part within seconds. One that
+/// does not may take minutes, or never answer, and then another try usually does not have to
+/// wait. But some services and slow lines need longer every time.
+pub(super) const PART_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum silence while actively awaiting response-body bytes.
 pub(super) const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Server-side copies (up to 5 GiB) and large multipart completions can work on
@@ -175,7 +180,8 @@ pub(super) fn request_timeouts() -> TimeoutConfig {
 /// Uploads stream a request body whose transmission time grows with object or
 /// part size and link bandwidth. Because the HTTP client's `read_timeout`
 /// covers sending the full request body plus awaiting response headers, uploads
-/// disable it while keeping connection setup and response-body idle limits.
+/// disable it while keeping connection setup and response-body idle limits. The
+/// transport ends parts for which nothing moves any more.
 pub(super) fn upload_config() -> aws_sdk_s3::config::Builder {
     without_sdk_retries().timeout_config(
         TimeoutConfig::builder()

@@ -3,10 +3,11 @@ use super::*;
 use aws_smithy_runtime_api::client::{
     http::{HttpConnector, HttpConnectorFuture},
     orchestrator::{HttpRequest, HttpResponse},
+    result::ConnectorError,
 };
 use aws_smithy_types::body::SdkBody;
 use http_body_util::BodyExt as _;
-use std::future::{pending, Future};
+use std::future::Future;
 
 const PART: usize = 4 << 20;
 /// Enough for two second tries.
@@ -19,13 +20,20 @@ const LATE: usize = 19;
 enum Try {
     /// An answer comes so many seconds after all of it.
     Answer(u64),
-    /// None does.
+    /// None does, so the client gives it up in the end.
     Silent,
-    /// The connection takes no more than its first megabytes.
+    /// The connection takes no more than its first megabytes. The client gives it up as well.
     Stuck,
     /// The service refuses it so many seconds after all of it, for good or with a 500.
     Refused(u64),
     Fails(u64),
+    /// It is refused at once, as there are too many.
+    Busy,
+}
+/// As the client does with a part for which nothing moves any more.
+async fn given_up() -> Result<HttpResponse, ConnectorError> {
+    tokio::time::sleep(client::HEADER_TIMEOUT).await;
+    Err(ConnectorError::timeout("given up".into()))
 }
 
 /// A service with one upload. Each part that comes to it whole replaces the one before,
@@ -69,7 +77,7 @@ impl Seen {
     }
 }
 impl Store {
-    async fn part(self, number: usize, mut body: SdkBody) -> HttpResponse {
+    async fn part(self, number: usize, mut body: SdkBody) -> Result<HttpResponse, ConnectorError> {
         // An object in a single request is none of its parts.
         let _sending = (number > 0).then(|| {
             let sending = self.seen.sending.fetch_add(1, Relaxed) + 1;
@@ -89,7 +97,7 @@ impl Store {
             // Each connection is as fast as the others.
             tokio::time::sleep(Duration::from_millis(100)).await;
             if matches!(script, Try::Stuck) && data.len() > PART / 2 {
-                pending::<()>().await;
+                return given_up().await;
             }
         }
         let refusal = match script {
@@ -99,11 +107,14 @@ impl Store {
             Try::Fails(seconds) => {
                 Some((seconds, 500, "<Error><Code>InternalError</Code></Error>"))
             }
+            Try::Busy => Some((0, 503, "<Error><Code>SlowDown</Code></Error>")),
             _ => None,
         };
         if let Some((seconds, status, body)) = refusal {
             tokio::time::sleep(Duration::from_secs(seconds)).await;
-            return reply(status, body);
+            // As the interceptor of a real client does.
+            tuning::attempted(Some(status), Duration::ZERO);
+            return Ok(reply(status, body));
         }
         let etag = |attempt| match self.encrypts {
             true => format!("\"{number}-{attempt}\""),
@@ -115,11 +126,11 @@ impl Store {
         }
         match script {
             Try::Answer(seconds) => tokio::time::sleep(Duration::from_secs(seconds)).await,
-            _ => pending().await,
+            _ => return given_up().await,
         }
         let mut reply = reply(200, "");
         reply.headers_mut().insert("etag", etag(attempt));
-        reply
+        Ok(reply)
     }
     fn complete(&self, body: &SdkBody) -> HttpResponse {
         self.seen.completes.fetch_add(1, Relaxed);
@@ -176,7 +187,7 @@ impl HttpConnector for Store {
                 }
                 "PUT" => {
                     let number = query.get("partNumber").map_or(0, |n| n.parse().unwrap());
-                    store.part(number, request.into_body()).await
+                    store.part(number, request.into_body()).await?
                 }
                 method => panic!("unexpected {method} {uri}"),
             })
@@ -605,5 +616,80 @@ async fn opening_a_connection_shows_when_a_part_is_late() {
             .await
             .unwrap();
         assert_eq!(store.seen.tries(LATE), tries, "{round:?}");
+    }
+}
+
+/// Whatever becomes of second tries, nothing waits for a part without an end.
+#[tokio::test(start_paused = true)]
+async fn a_part_that_never_ends_goes_again() {
+    let second_is_refused = |part, attempt: usize| match (part, attempt) {
+        (LATE, 1) => Try::Silent,
+        (LATE, 2) => Try::Busy,
+        _ => Try::Answer(0),
+    };
+    let both_get_stuck = |part, attempt| match (part, attempt) {
+        (LATE, 1 | 2) => Try::Stuck,
+        _ => Try::Answer(0),
+    };
+    // With so few at once, syq can't tell that the others are done.
+    let gets_stuck = |part, attempt| match (part, attempt) {
+        (LATE, 1) => Try::Stuck,
+        _ => Try::Answer(0),
+    };
+    let repair = |part, attempt| match (part, attempt) {
+        (LATE, 1 | 3) => Try::Silent,
+        (LATE, 4) => Try::Fails(0),
+        _ => Try::Answer(0),
+    };
+    let data = data();
+    for (case, script, most, tries) in [
+        (
+            "second is refused",
+            second_is_refused as fn(usize, usize) -> Try,
+            None,
+            3,
+        ),
+        ("both get stuck", both_get_stuck, None, 3),
+        ("few", gets_stuck, Some(2), 2),
+        ("repair", repair, None, 5),
+    ] {
+        let (store, _) = upload(script, 1);
+        let store = Store {
+            encrypts: case == "repair",
+            ..store
+        };
+        let mut session = connect(&store, 1);
+        let window = Window::new(&session.options, 1, 1, None, most);
+        window.follow(Arc::default());
+        session.window = Arc::new(window);
+        let copied = copy(&session, "object", input(&data), true, None);
+        let copied = tokio::time::timeout(Duration::from_secs(90), copied).await;
+        copied.expect(case).unwrap();
+        assert!(store.seen.object.lock().unwrap().as_ref() == Some(&data));
+        assert_eq!(store.seen.tries(LATE), tries, "{case}");
+    }
+}
+
+/// The same with a fixed request count, for which there are no second tries. If the service
+/// answers none, the copy fails.
+#[tokio::test(start_paused = true)]
+async fn a_part_goes_again_without_second_tries_until_there_are_no_retries_left() {
+    let never = |part, _| match part {
+        LATE => Try::Silent,
+        _ => Try::Answer(0),
+    };
+    let data = data();
+    for (script, tries) in [(silent as fn(usize, usize) -> Try, 2), (never, 3)] {
+        let (store, mut session) = upload(script, 1);
+        session.window = Arc::new(Window::new(&session.options, 1, 1, None, None));
+        session.options.retries = 2;
+        let began = tokio::time::Instant::now();
+        let copied = copy(&session, "object", input(&data), true, None).await;
+        assert_eq!(copied.is_ok(), tries == 2, "{copied:?}");
+        assert_eq!(store.seen.tries(LATE), tries);
+        // With the pauses before the retries.
+        let limit = client::HEADER_TIMEOUT * (tries as u32) + Duration::from_secs(10);
+        assert!(began.elapsed() < limit, "{:?}", began.elapsed());
+        assert_eq!(store.seen.ends(), if tries == 2 { (1, 0) } else { (0, 1) });
     }
 }
