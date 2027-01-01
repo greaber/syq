@@ -23,6 +23,9 @@ pub(in crate::s3) struct Request<J> {
     pub job: J,
     pub head: Range<usize>,
     pub body: Range<usize>,
+    /// Nothing else is on its way on its connection until it has an answer. So that is surely for
+    /// this one.
+    pub alone: bool,
 }
 
 /// Requests that are ready to be sent.

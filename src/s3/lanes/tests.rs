@@ -19,6 +19,8 @@ struct Numbers {
     waiting: Mutex<VecDeque<u32>>,
     /// Bytes to send with each request.
     contents: usize,
+    /// Each of so many goes alone, if that is not zero.
+    alone: u32,
     /// Those that have yet to be answered.
     left: AtomicUsize,
     answers: Mutex<Vec<(u32, u16, String)>>,
@@ -57,7 +59,12 @@ impl Work for Numbers {
             let end = requests.bytes.len();
             requests.bytes.resize(end + length, b'.');
             let (head, body) = (start..end, end..end + length);
-            requests.each.push_back(Request { job, head, body });
+            requests.each.push_back(Request {
+                job,
+                head,
+                body,
+                alone: self.alone > 0 && job % self.alone == 0,
+            });
         }
         match waiting.is_empty() {
             true => Prepared::None(None),
@@ -506,6 +513,47 @@ async fn a_connection_with_something_odd_is_given_up() {
     }
 }
 
+/// The answer to one that goes alone cannot be meant for another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_that_goes_alone_has_its_connection_for_itself() {
+    const COUNT: u32 = 600;
+    const EACH: u32 = 7;
+    let together = Arc::new(Mutex::new(Vec::new()));
+    let seen = together.clone();
+    let port = service(move |mut visitor| {
+        let seen = seen.clone();
+        async move {
+            let mut next = visitor.asks().await;
+            while let Some(asked) = next {
+                // What comes before the answer was sent along with it.
+                let soon = tokio::time::timeout(Duration::from_millis(2), visitor.asks()).await;
+                if let Ok(Some(other)) = &soon {
+                    seen.lock().unwrap().push((asked.number, other.number));
+                }
+                visitor.answers(&asked, "").await;
+                next = match soon {
+                    Ok(next) => next,
+                    Err(_) => visitor.asks().await,
+                };
+            }
+        }
+    })
+    .await;
+    let mut work = Arc::into_inner(numbers(COUNT)).unwrap();
+    work.alone = EACH;
+    let work = Arc::new(work);
+    run(&work, port, 4).await;
+    assert_eq!(answered(&work), expected(COUNT));
+    let together = together.lock().unwrap();
+    assert!(together.len() > 50, "others share: {together:?}");
+    let is_alone = |number: u32| number.is_multiple_of(EACH);
+    let broken: Vec<_> = together
+        .iter()
+        .filter(|(a, b)| is_alone(*a) || is_alone(*b))
+        .collect();
+    assert!(broken.is_empty(), "{broken:?}");
+}
+
 /// What is far larger than it was said to be is something else, and its head tells the rest.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn contents_that_are_too_long_are_left_out() {
@@ -529,6 +577,41 @@ async fn contents_that_are_too_long_are_left_out() {
     // Others were behind it on the same connection.
     let lost = work.lost.lock().unwrap();
     assert!(lost.iter().all(|(number, _)| *number > 3), "{lost:?}");
+}
+
+/// A service can end connections along with a refusal. That says nothing about how many requests it
+/// takes on one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refusals_do_not_tell_how_long_connections_last() {
+    let (refused, opened) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let seen = opened.clone();
+    let port = service(move |mut visitor| {
+        let refused = refused.clone();
+        opened.fetch_max(visitor.place + 1, Relaxed);
+        async move {
+            while let Some(asked) = visitor.asks().await {
+                if refused.fetch_add(1, Relaxed) < 20 {
+                    visitor
+                        .says("HTTP/1.1 503 Slow Down\r\ncontent-length: 0\r\n\r\n")
+                        .await;
+                    let _ = visitor.stream.shutdown().await;
+                    while visitor.asks().await.is_some() {}
+                    return;
+                }
+                visitor.answers(&asked, "").await;
+            }
+        }
+    })
+    .await;
+    let work = numbers(2_000);
+    run(&work, port, 2).await;
+    let good = answered(&work)
+        .iter()
+        .filter(|(_, status, _)| *status == 200)
+        .count();
+    assert_eq!(good, 1_980);
+    let opened = seen.load(Relaxed);
+    assert!(opened < 60, "{opened} connections");
 }
 
 /// Some services end each connection after a few answers, and do not say so before.

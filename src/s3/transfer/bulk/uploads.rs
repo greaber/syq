@@ -120,7 +120,7 @@ impl Work for Uploads {
             }
             if job.what().kind() == ObjectKind::Dir && !template.suits_markers() {
                 // That was possible when it was found, with other credentials.
-                self.jobs.leave(&job);
+                self.jobs.leave(job);
                 continue;
             }
             (job.template, job.signed) = (template.number, Some(SystemTime::now()));
@@ -128,7 +128,12 @@ impl Work for Uploads {
             let source = &job.group[job.index as usize];
             let (sent, held) = (&mut job.sent, &mut held);
             match self.request(held, source, sent, &template, &stamp, &mut writing) {
-                Ok((head, body)) => requests.each.push_back(Request { job, head, body }),
+                Ok((head, body)) => requests.each.push_back(Request {
+                    alone: job.alone,
+                    job,
+                    head,
+                    body,
+                }),
                 Err(error) => {
                     writing.text.truncate(start);
                     self.settle(source, &Err(error));
@@ -158,18 +163,25 @@ impl Work for Uploads {
             match &answer.result {
                 Ok(reply) if (200..300).contains(&reply.status) => {
                     responded = true;
-                    let (job, head) = (&answer.job, &bytes[reply.head.clone()]);
-                    match self.receipts.look_at(head, &job.sent.sums) {
-                        Receipt::Fits => {}
-                        Receipt::OtherContents => {
-                            self.try_again(answer.job, Ending::OtherContents, false, None);
-                            continue;
-                        }
-                        Receipt::Unclear => {
-                            self.jobs.does_not_suit(job);
-                            continue;
-                        }
+                    let head = &bytes[reply.head.clone()];
+                    let receipt = self.receipts.look_at(head, &answer.job.sent.sums);
+                    let mut job = answer.job;
+                    job.damaged |= receipt == Receipt::OtherContents;
+                    if job.damaged && receipt != Receipt::Fits {
+                        self.try_again(job, Ending::OtherContents, false, None);
+                        continue;
                     }
+                    if receipt == Receipt::Unclear {
+                        if !job.alone {
+                            // This time nobody can mistake the answer.
+                            job.alone = true;
+                            self.jobs.put_back(job, None);
+                            continue;
+                        }
+                        // So the service just does not show it for this one.
+                        self.jobs.is_odd();
+                    }
+                    let job = &job;
                     let result = self.stored(&mut held, &mut learning, job, head);
                     self.settle(job.what(), &result);
                     done += 1;
@@ -198,7 +210,7 @@ impl Work for Uploads {
 
     fn unreachable(&self, _: io::Error) {
         // The usual way tells the user what is wrong, if it does not get through either.
-        self.jobs.give_up();
+        self.jobs.give_up(ALL);
     }
 }
 

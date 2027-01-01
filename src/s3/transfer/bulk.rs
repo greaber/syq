@@ -19,7 +19,7 @@ use std::{
     io,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize},
         Mutex, RwLock,
     },
     time::{Instant, SystemTime},
@@ -98,6 +98,11 @@ struct Job<T, S> {
     again: Option<stall::Again>,
     /// How often nobody has even looked at its request.
     unread: u32,
+    /// The service has confirmed it with the checksum of something else. So it is not there before
+    /// another answer shows that.
+    damaged: bool,
+    /// An answer may have been for another one, so the next has to be for this one beyond doubt.
+    alone: bool,
     /// The template of its last request, when that was signed, and what else is to know of it. The
     /// machine can have slept since.
     template: u32,
@@ -163,7 +168,7 @@ trait Bulk: Work<Job = Job<Self::What, Self::Sent>> {
                 jobs.try_again(job, ending, false, None);
             }
             Verdict::Disputed => jobs.dispute(job, ending),
-            Verdict::TheUsualWay => jobs.does_not_suit(&job),
+            Verdict::TheUsualWay => jobs.does_not_suit(job),
             Verdict::Final => jobs.fail(job, ending),
         }
         true
@@ -207,10 +212,16 @@ struct Jobs<T, S> {
     settled: Mutex<Option<(u32, Option<String>)>>,
     /// Somebody should look at the last two.
     failures: tokio::sync::Notify,
-    /// So many answers called for the usual way. After a few, everything takes that.
+    /// So many answers called for the usual way. After a few, everything new takes that.
     unsuited: AtomicUsize,
-    gave_up: AtomicBool,
+    /// What takes the usual way from now on, whatever comes of it: nothing, [`NEW`] or [`ALL`].
+    gave_up: AtomicU8,
 }
+/// Jobs that were not tried yet. The others have only so many tries left, and may have to wait for
+/// a time that the service asked for. Nobody else knows that.
+const NEW: u8 = 1;
+/// All, as nothing goes this way any more.
+const ALL: u8 = 2;
 
 /// Work that lanes have begun with, or are about to.
 struct UnderWay<W: Work> {
@@ -285,7 +296,7 @@ impl<T: Clone, S: Default> Jobs<T, S> {
             settled: Mutex::default(),
             failures: tokio::sync::Notify::new(),
             unsuited: AtomicUsize::new(0),
-            gave_up: AtomicBool::new(false),
+            gave_up: AtomicU8::new(0),
         }
     }
 
@@ -295,7 +306,7 @@ impl<T: Clone, S: Default> Jobs<T, S> {
         let count = jobs.len();
         self.begun.store(true, Relaxed);
         self.expected.store(0, Relaxed);
-        if self.gave_up.load(Relaxed) {
+        if self.gave_up.load(Relaxed) != 0 {
             return self.left.lock().unwrap().extend(jobs);
         }
         let mut jobs = jobs.into_iter();
@@ -306,9 +317,9 @@ impl<T: Clone, S: Default> Jobs<T, S> {
         self.count.fetch_add(count, Relaxed);
         waiting.groups.extend(groups);
         drop(waiting);
-        if self.gave_up.load(Relaxed) {
+        if self.gave_up.load(Relaxed) != 0 {
             // That came in between, and has not seen these.
-            self.give_up();
+            self.give_up(NEW);
         }
     }
 
@@ -357,6 +368,8 @@ impl<T: Clone, S: Default> Jobs<T, S> {
                 tries: 0,
                 again: None,
                 unread: 0,
+                damaged: false,
+                alone: false,
                 template: 0,
                 signed: None,
                 sent: S::default(),
@@ -387,9 +400,9 @@ impl<T: Clone, S: Default> Jobs<T, S> {
     /// As [`Self::put_back`]. If the service has `told` the time, nothing makes that shorter.
     fn put_back_until(&self, job: Job<T, S>, after: Option<Duration>, told: bool) {
         let mut waiting = self.waiting.lock().unwrap();
-        if self.gave_up.load(Relaxed) {
+        if self.has_to_leave(&job) {
             drop(waiting);
-            return self.leave(&job);
+            return self.leave(job);
         }
         match after {
             Some(after) => {
@@ -425,24 +438,43 @@ impl<T: Clone, S: Default> Jobs<T, S> {
         }
     }
 
-    fn leave(&self, job: &Job<T, S>) {
+    fn has_to_leave(&self, job: &Job<T, S>) -> bool {
+        match self.gave_up.load(Relaxed) {
+            0 => false,
+            NEW => job.tries == 0 && !job.alone,
+            _ => true,
+        }
+    }
+
+    /// The usual way sees to this one.
+    fn leave(&self, job: Job<T, S>) {
+        if job.damaged {
+            // It would not look at checksums, and say that all is well.
+            return self.fail(job, Ending::OtherContents);
+        }
         self.left.lock().unwrap().push(job.what().clone());
         self.done(1);
     }
 
-    /// Have everything that waits go the usual way.
-    fn give_up(&self) {
-        self.gave_up.store(true, Relaxed);
-        loop {
-            let (jobs, _) = self.take(1000);
-            if jobs.is_empty() {
-                break;
-            }
-            jobs.iter().for_each(|job| self.leave(job));
-        }
-        let later = std::mem::take(&mut self.waiting.lock().unwrap().later);
-        self.count.fetch_sub(later.len(), Relaxed);
-        later.iter().for_each(|later| self.leave(&later.job));
+    /// Have what waits go the usual way, or as much of it as is [`NEW`].
+    fn give_up(&self, what: u8) {
+        self.gave_up.fetch_max(what, Relaxed);
+        let mut waiting = self.waiting.lock().unwrap();
+        let groups = std::mem::take(&mut waiting.groups);
+        let next = std::mem::take(&mut waiting.next);
+        let new = groups.iter().flat_map(|group| group.iter()).skip(next);
+        let new: Vec<T> = new.cloned().collect();
+        let again = waiting.again.extract_if(.., |job| self.has_to_leave(job));
+        let mut old: Vec<_> = again.collect();
+        let leaves = |later: &mut Later<_, _>| self.has_to_leave(&later.job);
+        let later = waiting.later.extract_if(.., leaves);
+        old.extend(later.map(|later| later.job));
+        drop(waiting);
+        self.count.fetch_sub(new.len() + old.len(), Relaxed);
+        let count = new.len();
+        self.left.lock().unwrap().extend(new);
+        self.done(count);
+        old.into_iter().for_each(|job| self.leave(job));
     }
 
     /// Send the request for `job` again, unless that was done often enough. Then it failed for
@@ -483,12 +515,17 @@ impl<T: Clone, S: Default> Jobs<T, S> {
     }
 
     /// The usual way has to find out what is the matter with this one.
-    fn does_not_suit(&self, job: &Job<T, S>) {
-        // If it were not for a reason of its own, it would happen to all.
-        const MANY: usize = 8;
+    fn does_not_suit(&self, job: Job<T, S>) {
         self.leave(job);
+        self.is_odd();
+    }
+
+    /// Something was the matter with one of them. If that is not for a reason of its own, it would
+    /// happen to all.
+    fn is_odd(&self) {
+        const MANY: usize = 8;
         if self.unsuited.fetch_add(1, Relaxed) + 1 >= MANY {
-            self.give_up();
+            self.give_up(NEW);
         }
     }
 
@@ -619,7 +656,7 @@ impl Engine {
                 Event::Expires => match self.template(kind).await {
                     Some(new) => *template.write().unwrap() = Arc::new(new),
                     None => {
-                        jobs.give_up();
+                        jobs.give_up(ALL);
                         caller.arrived();
                     }
                 },

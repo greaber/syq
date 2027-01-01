@@ -88,14 +88,15 @@ impl Downloads {
     /// The object that the service has sent, if it is the right one and undamaged.
     fn judge(&self, fetch: &Fetch, head: &[u8], contents: &[u8]) -> Result<Object, Odd> {
         let job = &fetch.job;
-        let etag = lanes::headers(head).find(|(name, _)| name.eq_ignore_ascii_case(b"etag"));
+        let etags = lanes::headers(head).filter(|(name, _)| name.eq_ignore_ascii_case(b"etag"));
         let listed = fetch.listed.etag.trim_matches('"').as_bytes();
         let is_listed = |(_, etag): (_, &[u8])| {
             let etag = etag.strip_prefix(b"\"").unwrap_or(etag);
             etag.strip_suffix(b"\"").unwrap_or(etag) == listed
         };
-        // It may also have another size, or be about something else altogether.
-        if etag.is_some_and(|etag| !is_listed(etag)) {
+        // It may also have another size, or be about something else altogether. With two of them,
+        // nobody knows.
+        if !etags.into_iter().all(is_listed) {
             return Err(Odd::Another);
         }
         let object = client::from_headers(&job.key, job.size, lanes::headers(head));
@@ -275,7 +276,7 @@ impl Work for Downloads {
                 continue;
             }
             if taken {
-                self.jobs.leave(&job);
+                self.jobs.leave(job);
                 continue;
             }
             (job.template, job.signed) = (template.number, Some(signed));
@@ -288,6 +289,7 @@ impl Work for Downloads {
                 job,
                 head: start..end,
                 body: end..end,
+                alone: false,
             });
         }
         requests.bytes = writing.text;
@@ -311,15 +313,15 @@ impl Work for Downloads {
                             let asked = &answer.job.sent;
                             match self.store(&mut held, (fetch, asked), &object, contents) {
                                 true => done += 1,
-                                false => self.jobs.leave(&answer.job),
+                                false => self.jobs.leave(answer.job),
                             }
                         }
                         Err(Odd::Damaged) => {
                             let ending = Ending::of(&answer, bytes);
                             self.jobs.try_again(answer.job, ending, false, None);
                         }
-                        Err(Odd::Another) => self.jobs.does_not_suit(&answer.job),
-                        Err(Odd::NoFile) => self.jobs.leave(&answer.job),
+                        Err(Odd::Another) => self.jobs.does_not_suit(answer.job),
+                        Err(Odd::NoFile) => self.jobs.leave(answer.job),
                         Err(Odd::Fails(error)) => {
                             self.settle(&fetch.job, &Err(error));
                             done += 1;
@@ -349,7 +351,7 @@ impl Work for Downloads {
 
     fn unreachable(&self, _: io::Error) {
         // The usual way tells the user what is wrong, if it does not get through either.
-        self.jobs.give_up();
+        self.jobs.give_up(ALL);
     }
 }
 
@@ -509,7 +511,7 @@ impl Engine {
             return jobs;
         }
         let UnderWay { work, lanes, .. } = &bulk.under_way;
-        if work.jobs.gave_up.load(Relaxed) {
+        if work.jobs.gave_up.load(Relaxed) != 0 {
             return jobs;
         }
         let (small, others): (Vec<_>, Vec<_>) = jobs.into_iter().partition(suits);

@@ -450,7 +450,8 @@ impl<W: Work> Shared<W> {
         // their number decides how fast it goes.
         let busy = self.busy.load(Relaxed);
         let depth = serves.map_or(1, |serves| depth(round, serves.as_secs_f64()));
-        let depth = depth.min(self.deepest.load(Relaxed));
+        let most = self.most_requests.load(Relaxed);
+        let depth = depth.min(self.deepest.load(Relaxed)).min(most);
         let sent = self.sent.load(Relaxed);
         let short = 2 * sent < busy * depth;
         let observed = Observed {
@@ -823,8 +824,9 @@ struct Sent<J> {
     at: Instant,
     /// The round in which it was sent, for [`Shared::rounds`].
     round: usize,
-    /// Others were on their way then.
+    /// Others were on their way then. And none may follow before it has its answer.
     behind: bool,
+    alone: bool,
     /// Where it ends in what the connection sends ([`Connection::has_left`]).
     place: u64,
     /// As in [`Shared::bytes`].
@@ -843,6 +845,8 @@ struct Link<W: Work> {
     /// It gets no more, and the service has said that it takes none.
     closing: bool,
     refuses: bool,
+    /// The last answer was no success.
+    denied: bool,
     /// Nothing more can be sent, for this reason.
     broken: Option<io::Error>,
     /// It no longer counts as open, so that another can take its place.
@@ -1046,12 +1050,16 @@ impl<W: Work> Link<W> {
                 200 => shared.bounds.largest.max(EXPLANATION),
                 _ => EXPLANATION,
             };
+            const TOO_LONG: http1::Malformed = http1::Malformed("its contents are too long");
             let mut answers = self.lane.answers.borrow_mut();
             let start = answers.bytes.len();
             let mut too_long = false;
             let used = match head.body {
-                // Nobody wants so much, and the head tells that.
+                // Nobody wants so much. If something was to be read, the head tells all about it.
                 Body::Length(length) if length > most as u64 => {
+                    if !W::READS {
+                        return Err(malformed(TOO_LONG));
+                    }
                     answers.bytes.extend_from_slice(&input[..head.length]);
                     too_long = true;
                     head.length
@@ -1098,6 +1106,7 @@ impl<W: Work> Link<W> {
             drop(answers);
             self.lane.answered(many, bytes);
             self.connection.uses(used);
+            self.denied = !good;
             let came = shared.of_round(sent.round);
             if matches!(head.status, 429 | 503) {
                 came.refused.fetch_add(1, Relaxed);
@@ -1119,7 +1128,7 @@ impl<W: Work> Link<W> {
             }
             if too_long {
                 // The rest would come before the next answer.
-                return Err(malformed(http1::Malformed("its contents are too long")));
+                return Err(malformed(TOO_LONG));
             }
             if head.closes {
                 // It takes this many on a connection, or has had enough for another reason.
@@ -1145,7 +1154,8 @@ impl<W: Work> Link<W> {
     /// may be others for it once these have left.
     fn send_more(&mut self) -> io::Result<bool> {
         let shared = self.lane.shared.clone();
-        if self.closing || !self.connection.is_ready() || !self.connection.is_sent() {
+        let alone = self.sent.back().is_some_and(|sent| sent.alone);
+        if self.closing || alone || !self.connection.is_ready() || !self.connection.is_sent() {
             return Ok(false);
         }
         let most = shared.most_requests.load(Relaxed);
@@ -1217,10 +1227,17 @@ impl<W: Work> Link<W> {
                 break;
             }
             let Requests { bytes, each } = &mut *requests;
+            let alone = each.front().is_some_and(|request| request.alone);
+            if alone && !self.sent.is_empty() {
+                // The first connection that has nothing on its way takes it. That can be this one.
+                self.waits = true;
+                break;
+            }
+            let most = if alone { 1 } else { wanted };
             let length = |request: &Request<_>| request.head.len() + request.body.len();
             let mut all = 0;
-            let fit = each.iter().take(wanted).take_while(|request| {
-                let fits = all < SOME;
+            let fit = each.iter().take(most).take_while(|request| {
+                let fits = all < SOME && request.alone == alone;
                 all += if fits { length(request) } else { 0 };
                 fits
             });
@@ -1243,6 +1260,7 @@ impl<W: Work> Link<W> {
                     at,
                     round,
                     behind: !self.sent.is_empty(),
+                    alone,
                     place: *result.as_ref().unwrap_or(&u64::MAX),
                     bytes: on_its_way,
                 });
@@ -1256,6 +1274,9 @@ impl<W: Work> Link<W> {
                 .fetch_add(count as u64, Relaxed);
             shared.exchange.sent(count);
             result?;
+            if alone {
+                return Ok(false);
+            }
             wanted -= count;
         }
         Ok(wanted > 0 && !self.waits)
@@ -1269,7 +1290,8 @@ impl<W: Work> Link<W> {
         let error = Arc::new(error.unwrap_or_else(|| io::ErrorKind::ConnectionAborted.into()));
         let shared = self.lane.shared.clone();
         let served = self.total - self.sent.len();
-        if served > 0 && !self.refuses && self.connection.has_ended() {
+        let silent = !self.refuses && self.connection.has_ended();
+        if served > 0 && silent && !self.denied {
             // It might have said so in the last answer.
             shared.closes_after(served);
         }
@@ -1440,6 +1462,7 @@ impl<W: Work> Lane<W> {
             refused: 0,
             closing: false,
             refuses: false,
+            denied: false,
             broken: None,
             retired: false,
             counts_as_ready: false,

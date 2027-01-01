@@ -141,13 +141,14 @@ fn everything_goes_the_usual_way_after_a_few_that_must() {
         taken.into_iter().next().unwrap(),
         Some(Duration::from_secs(60)),
     );
-    let (taken, _) = jobs.take(8);
-    for job in &taken[..7] {
+    let (mut taken, _) = jobs.take(8);
+    let last = taken.pop().unwrap();
+    for job in taken {
         jobs.does_not_suit(job);
     }
-    assert!(!jobs.gave_up.load(Relaxed));
-    jobs.does_not_suit(&taken[7]);
-    assert!(jobs.gave_up.load(Relaxed));
+    assert_eq!(jobs.gave_up.load(Relaxed), 0);
+    jobs.does_not_suit(last);
+    assert_eq!(jobs.gave_up.load(Relaxed), NEW);
     // All but the 19 that somebody still has.
     assert_eq!(jobs.left.lock().unwrap().len(), 481);
     assert_eq!(
@@ -326,12 +327,55 @@ fn requests_that_were_lost_together_are_no_outage() {
     }
 }
 
+/// Nobody else knows how often one may still be tried, and when.
+#[test]
+fn what_was_tried_goes_on_here_when_the_others_take_the_usual_way() {
+    let jobs = jobs(3, 0);
+    jobs.add(names(0..5));
+    let (mut taken, _) = jobs.take(3);
+    let mut next = || taken.remove(0);
+    jobs.try_again(next(), refused(), true, Some(Duration::from_secs(9)));
+    let mut doubtful = next();
+    doubtful.alone = true;
+    jobs.put_back(doubtful, None);
+    jobs.give_up(NEW);
+    assert_eq!(*jobs.left.lock().unwrap(), names(3..5));
+    // One that somebody had then.
+    jobs.put_back(next(), None);
+    assert_eq!(jobs.left.lock().unwrap().pop().unwrap(), "00002");
+    let (again, prepared) = jobs.take(5);
+    assert_eq!((again.len(), again[0].what().as_str()), (1, "00001"));
+    let Prepared::None(Some(at)) = prepared else {
+        panic!("{prepared:?}, though one waits");
+    };
+    assert!(at > Instant::now() + Duration::from_secs(8));
+    assert_eq!(jobs.count.load(Relaxed), 1);
+    // Unless nothing goes this way at all.
+    jobs.give_up(ALL);
+    assert_eq!(jobs.left.lock().unwrap().pop().unwrap(), "00000");
+    assert_eq!(jobs.count.load(Relaxed), 0);
+}
+
+/// The usual way would store it again and not look whether that went well.
+#[test]
+fn one_with_a_wrong_checksum_is_not_left_to_others() {
+    let jobs = jobs(3, 0);
+    jobs.add(names(0..1));
+    let mut job = jobs.take(1).0.pop().unwrap();
+    job.damaged = true;
+    jobs.try_again(job, Ending::OtherContents, false, None);
+    jobs.give_up(ALL);
+    assert!(jobs.left.lock().unwrap().is_empty());
+    let failed = jobs.failed.lock().unwrap();
+    assert!(matches!(failed[..], [(_, Ending::OtherContents)]));
+}
+
 #[test]
 fn nothing_waits_for_lanes_that_have_been_given_up() {
     let jobs = jobs(1, 0);
     jobs.add(names(0..4));
     let (mut taken, _) = jobs.take(2);
-    jobs.give_up();
+    jobs.give_up(ALL);
     assert_eq!(*jobs.left.lock().unwrap(), names(2..4));
     jobs.add(names(4..6));
     jobs.put_back(taken.pop().unwrap(), None);
