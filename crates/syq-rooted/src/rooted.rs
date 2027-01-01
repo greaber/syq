@@ -39,8 +39,9 @@ use crate::sys::{
 use crate::CopyLocalOutcome;
 use crate::OperatorSymlinkPolicy;
 use anyhow::{bail, Context, Result};
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
-use std::ffi::{CStr, CString, OsStr};
+use std::ffi::{CStr, CString, NulError, OsStr};
 use std::fs::{File, OpenOptions};
 use std::io;
 #[cfg(target_os = "linux")]
@@ -1151,8 +1152,8 @@ impl Root {
         name: &[u8],
         expected: RootMetadata,
     ) -> Result<File> {
-        directory_entry_cstring(name)?;
-        let directory = open_directory_at(parent, name).context("open confined child directory")?;
+        let directory = open_directory_named(parent, &PathBuffer::new().entry(name)?)
+            .context("open confined child directory")?;
         require_metadata_identity(
             expected,
             root_metadata_from_std(&directory.metadata()?)?,
@@ -1243,7 +1244,7 @@ impl Root {
         } else {
             &self.hold_parent(path, held)?.0.directory
         };
-        open_metadata_at(directory, &component_cstring(leaf))
+        open_metadata_at(directory, &PathBuffer::new().relative(leaf))
             .with_context(|| format!("open confined metadata handle {}", path.label()))
     }
 
@@ -1255,8 +1256,11 @@ impl Root {
         held: &mut Option<HeldParent>,
     ) -> Result<RootMetadata> {
         let (parent, leaf) = self.hold_parent(path, held)?;
-        metadata_at(parent.directory.as_raw_fd(), &component_cstring(leaf))
-            .with_context(|| format!("stat confined path {}", path.label()))
+        metadata_at(
+            parent.directory.as_raw_fd(),
+            &PathBuffer::new().relative(leaf),
+        )
+        .with_context(|| format!("stat confined path {}", path.label()))
     }
 
     /// The directory `path` is in, which `held` keeps open for the next name
@@ -1692,9 +1696,8 @@ impl Root {
             // empty directory when umask cleared any. If umask also removed
             // search access, opening can fail; cleanup below still removes it
             // before byte copying begins.
-            let directory =
-                open_directory_at(&parent.directory, temporary.as_ref().unwrap().as_bytes())
-                    .context("open private clone directory")?;
+            let directory = open_directory_named(&parent.directory, temporary.as_ref().unwrap())
+                .context("open private clone directory")?;
             let metadata = directory.metadata()?;
             if metadata.uid() != euid {
                 return Ok(false);
@@ -1937,7 +1940,7 @@ impl Root {
         let parent = self.resolve_parent_creating_with(path, &mut |_| mode, true)?;
         let create = || -> Result<File> {
             parent.create_directory(mode)?;
-            let directory = open_directory_at(parent.directory(), parent.leaf.as_bytes())?;
+            let directory = open_directory_named(parent.directory(), &parent.leaf)?;
             check_created_directory(parent.directory(), &directory)?;
             Ok(directory)
         };
@@ -2021,15 +2024,15 @@ impl Root {
     /// Inspect a name relative to an already-open directory without following
     /// a symlink in that name.
     pub fn metadata_in_directory(&self, directory: &File, name: &[u8]) -> Result<RootMetadata> {
-        let name = directory_entry_cstring(name)?;
-        metadata_at(directory.as_raw_fd(), &name).context("stat confined directory entry")
+        metadata_at(directory.as_raw_fd(), &PathBuffer::new().entry(name)?)
+            .context("stat confined directory entry")
     }
 
     /// Open a name relative to an already-open directory to read its metadata,
     /// whatever its type, without following a symlink in that name.
     pub fn open_metadata_in_directory(&self, directory: &File, name: &[u8]) -> Result<File> {
-        let name = directory_entry_cstring(name)?;
-        open_metadata_at(directory, &name).context("open confined directory entry")
+        open_metadata_at(directory, &PathBuffer::new().entry(name)?)
+            .context("open confined directory entry")
     }
 
     /// The mode a regular file published at `path` takes when the receiver
@@ -2046,7 +2049,10 @@ impl Root {
         held: &mut Option<HeldParent>,
     ) -> Result<(u32, Option<RootMetadata>)> {
         let (parent, leaf) = self.hold_parent(path, held)?;
-        match metadata_at(parent.directory.as_raw_fd(), &component_cstring(leaf)) {
+        match metadata_at(
+            parent.directory.as_raw_fd(),
+            &PathBuffer::new().relative(leaf),
+        ) {
             Ok(metadata) if metadata.is_file() => Ok((metadata.mode & 0o7777, Some(metadata))),
             Ok(_) => Ok((parent.creation_mode(proposed)?, None)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -2435,7 +2441,8 @@ impl Root {
     }
 
     pub fn read_link_in_directory(&self, directory: &File, name: &[u8]) -> Result<Vec<u8>> {
-        let name = directory_entry_cstring(name)?;
+        let mut path = PathBuffer::new();
+        let name = path.entry(name)?;
         let mut buffer = vec![0u8; 256];
         loop {
             let read = loop {
@@ -4461,14 +4468,46 @@ fn is_entry_name(name: &[u8]) -> bool {
     !(name.is_empty() || name == b"." || name == b".." || name.contains(&b'/'))
 }
 
-fn directory_entry_cstring(name: &[u8]) -> Result<CString> {
-    if !is_entry_name(name) {
-        bail!("confined directory entry must be one non-dot component");
+/// Temporary C strings for filesystem calls. A typical name and its NUL
+/// fit on the stack. Longer names and paths still work as before.
+struct PathBuffer([u8; COMMON_NAME_MAX + 1]);
+
+impl PathBuffer {
+    fn new() -> Self {
+        Self([0; COMMON_NAME_MAX + 1])
     }
-    CString::new(name).context("confined directory entry contains NUL")
+
+    fn cstring(&mut self, path: &[u8]) -> Result<Cow<'_, CStr>, NulError> {
+        if path.len() < self.0.len() {
+            self.0[..path.len()].copy_from_slice(path);
+            self.0[path.len()] = 0;
+            if let Ok(name) = CStr::from_bytes_with_nul(&self.0[..=path.len()]) {
+                return Ok(Cow::Borrowed(name));
+            }
+        }
+        // Also preserve the original error for an embedded NUL.
+        CString::new(path).map(Cow::Owned)
+    }
+
+    fn relative(&mut self, path: &[u8]) -> Cow<'_, CStr> {
+        self.cstring(path)
+            .expect("RelativePath already rejected NUL")
+    }
+
+    fn entry(&mut self, name: &[u8]) -> Result<Cow<'_, CStr>> {
+        if !is_entry_name(name) {
+            bail!("confined directory entry must be one non-dot component");
+        }
+        self.cstring(name)
+            .context("confined directory entry contains NUL")
+    }
 }
 
 fn open_directory_at(parent: &File, component: &[u8]) -> io::Result<File> {
+    open_directory_named(parent, &PathBuffer::new().relative(component))
+}
+
+fn open_directory_named(parent: &File, name: &CStr) -> io::Result<File> {
     #[cfg(target_os = "linux")]
     let access = libc::O_PATH;
     #[cfg(target_os = "macos")]
@@ -4477,7 +4516,7 @@ fn open_directory_at(parent: &File, component: &[u8]) -> io::Result<File> {
     let access = libc::O_RDONLY;
     open_at(
         parent.as_raw_fd(),
-        &component_cstring(component),
+        name,
         access | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NOCTTY | libc::O_CLOEXEC,
         0,
     )
@@ -4562,7 +4601,9 @@ fn create_components(
     for component in rest.split(|&b| b == b'/').filter(|name| !name.is_empty()) {
         end += component.len() + usize::from(end != 0 && path[end - 1] != b'/');
         created = false;
-        match open_directory_at(&directory, component) {
+        let mut buffer = PathBuffer::new();
+        let name = buffer.relative(component);
+        match open_directory_named(&directory, &name) {
             Ok(child) => {
                 directory = child;
                 continue;
@@ -4571,7 +4612,6 @@ fn create_components(
             Err(error) => return Err(error).context("open a directory on the way"),
         }
         let mode = mode_for(&path[..end]);
-        let name = component_cstring(component);
         match retry_zero(|| unsafe {
             libc::mkdirat(
                 directory.as_raw_fd(),
@@ -4588,7 +4628,7 @@ fn create_components(
         if created {
             crate::hold_created_directory_for_test(&path[..end])?;
         }
-        let child = open_directory_at(&directory, component).context("open a new directory")?;
+        let child = open_directory_named(&directory, &name).context("open a new directory")?;
         if created && check {
             check_created_directory(&directory, &child)?;
         }
@@ -4652,7 +4692,8 @@ fn open_components_openat2(
     const RESOLVE_NO_SYMLINKS: u64 = 0x04;
     const RESOLVE_BENEATH: u64 = 0x08;
 
-    let path = CString::new(path).expect("RelativePath already rejected NUL");
+    let mut buffer = PathBuffer::new();
+    let path = buffer.relative(path);
     let how = OpenHow {
         flags: flags as u64,
         mode: mode as u64,
@@ -4681,7 +4722,7 @@ fn open_components_openat2(
 fn open_readable_directory_at(parent: &File, component: &[u8]) -> io::Result<File> {
     open_at(
         parent.as_raw_fd(),
-        &component_cstring(component),
+        &PathBuffer::new().relative(component),
         libc::O_RDONLY
             | libc::O_DIRECTORY
             | libc::O_NOFOLLOW

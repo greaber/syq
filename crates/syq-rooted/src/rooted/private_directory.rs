@@ -4,7 +4,8 @@
 //! that was created here, whatever its name leads to by then. The directory
 //! is removed when it is dropped, by when it has to be empty.
 use super::{
-    component_cstring, open_directory_at, own_uid, unlink_at, RelativePath, Root, SiblingDirectory,
+    component_cstring, open_directory_named, own_uid, unlink_at, RelativePath, Root,
+    SiblingDirectory,
 };
 use crate::sys::{open_at, proc_fd_path, retry_zero};
 use anyhow::{bail, ensure, Result};
@@ -61,7 +62,7 @@ impl Root {
 
 impl PrivateDirectory {
     fn open(entry: Entry, account: u32) -> Result<Self> {
-        let directory = open_directory_at(&entry.parent, entry.name.as_bytes())?;
+        let directory = open_directory_named(&entry.parent, &entry.name)?;
         let metadata = directory.metadata()?;
         ensure!(
             metadata.mode() & 0o077 == 0,

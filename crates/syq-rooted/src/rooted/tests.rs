@@ -1798,6 +1798,28 @@ fn validates_raw_relative_components() {
 }
 
 #[test]
+fn temporary_paths_keep_every_byte_and_reject_nul_at_any_length() {
+    let mut buffer = PathBuffer::new();
+    for len in [COMMON_NAME_MAX, 1, 0, COMMON_NAME_MAX + 1, 4096] {
+        let mut path = vec![0xff; len];
+        let name = buffer.cstring(&path).unwrap();
+        assert_eq!(name.to_bytes(), path);
+        assert_eq!(matches!(name, Cow::Borrowed(_)), len <= COMMON_NAME_MAX);
+        drop(name);
+
+        if len != 0 {
+            for position in [len - 1, len / 2, 0] {
+                path[position] = 0;
+                let error = buffer.entry(&path).unwrap_err();
+                let nul = error.downcast_ref::<NulError>().unwrap();
+                assert_eq!(nul.nul_position(), position);
+                path[position] = 0xff;
+            }
+        }
+    }
+}
+
+#[test]
 fn opened_directory_apis_reject_non_component_names() {
     let tree = TestDir::new("opened-directory-name");
     let root = Root::open(tree.path()).unwrap();
