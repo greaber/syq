@@ -317,6 +317,7 @@ pub(super) struct Engine {
     /// Told once a copy between buckets lists its source.
     listing: tokio::sync::Notify,
     listed_source: std::sync::atomic::AtomicBool,
+    pending_listings: super::listing::Pending,
     /// The first few keys of the destination, under this prefix.
     sampled: std::sync::Mutex<Option<(String, super::listing::engine::Page)>>,
     checksum_unsupported: std::sync::atomic::AtomicBool,
@@ -825,6 +826,7 @@ impl Engine {
             sources: OnceLock::new(),
             listing: Default::default(),
             listed_source: Default::default(),
+            pending_listings: Default::default(),
             sampled: Default::default(),
             checksum_unsupported: Default::default(),
             first_upload_checksum_head: Default::default(),
@@ -3643,14 +3645,12 @@ impl Engine {
             self.compare(seen);
         }
         let bucket = self.options.route.source_bucket();
-        // The names after this one are looked up meanwhile, or the destination
-        // is listed.
+        // Share slots with lookups of other names and the destination.
+        // With a limit, even the first page of a single source shares a
+        // slot with a check of the name and any copies that start early.
         let both = self.lists_both();
-        let requests = (sources.len() > 1 || both).then(|| self.source_requests());
-        // Copies that begin meanwhile need not make room, unless the user limits
-        // the requests.
         let limited = self.request_limits() != (None, None);
-        let beside_copies = (each.is_some() && limited).then(|| self.source_requests());
+        let requests = (sources.len() > 1 || both || limited).then(|| self.source_requests());
         if each.is_some() {
             self.expect_downloads();
         }
@@ -3688,8 +3688,7 @@ impl Engine {
                     && self.signs_source()
                     && self.source_order_is_tested(),
                 each: each.map(|each| each as _),
-                beside_copies,
-                wait_for_requests: limited,
+                pending: limited.then_some(&self.pending_listings),
             },
         )
         .await
@@ -6934,6 +6933,7 @@ mod tests {
             sources: OnceLock::new(),
             listing: Default::default(),
             listed_source: Default::default(),
+            pending_listings: Default::default(),
             sampled: Default::default(),
             authorization: None,
             checksum_unsupported: Default::default(),

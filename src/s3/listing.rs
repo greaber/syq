@@ -9,6 +9,7 @@ pub(super) mod pattern;
 mod tests;
 
 use anyhow::{Context, Result};
+pub(super) use arriving::Pending;
 use arriving::{Listed, Reader};
 use block::Block;
 use engine::{Begun, Entry, Keys, Order, Page, Store};
@@ -388,7 +389,7 @@ impl S3 {
         // Tigris returns nothing for a delimiter listing that starts after a
         // key ending in '/'; syq never sends StartAfter with a delimiter.
         debug_assert!(!(delimiter && start_after.is_some()));
-        let response = self
+        let request = self
             .client
             .list_objects_v2()
             .bucket(&*self.bucket)
@@ -400,7 +401,12 @@ impl S3 {
             .set_start_after(start_after.map(str::to_owned))
             .customize()
             .interceptor(reader.clone())
-            .send()
+            .send();
+        // Keep a listing future from holding another copy of the large SDK
+        // call for every way a page can run.
+        let request = Box::pin(request);
+        let response = reader
+            .request(request)
             .await
             .map_err(super::client::listing_failure)?;
         let mut listed = match reader.listed() {

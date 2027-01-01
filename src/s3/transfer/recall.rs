@@ -686,7 +686,7 @@ impl Engine {
             .max(1);
         let options = client::ListOptions {
             requests: Some(&self.tuning.requests),
-            wait_for_requests: self.request_limits() != (None, None),
+            pending: (self.request_limits() != (None, None)).then_some(&self.pending_listings),
             seen: Some(seen),
             again: !seen.knows_places(),
             beside: true,

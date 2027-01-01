@@ -208,12 +208,6 @@ pub(in crate::s3) trait Store {
         false
     }
 
-    /// Whether requests whose answers are not needed any more have to end, as others
-    /// count with them.
-    fn waits(&self) -> bool {
-        false
-    }
-
     /// The order of the keys, if the store is known to keep to it, and to return the
     /// rest of the whole listing from any string on. Only then is a prefix listed in
     /// ranges.

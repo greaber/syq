@@ -16,7 +16,13 @@ use anyhow::{Context as _, Result};
 use aws_smithy_runtime_api::{
     box_error::BoxError,
     client::{
-        interceptors::{context::BeforeDeserializationInterceptorContextMut, Intercept},
+        interceptors::{
+            context::{
+                BeforeDeserializationInterceptorContextMut, BeforeTransmitInterceptorContextRef,
+                FinalizerInterceptorContextRef,
+            },
+            Intercept,
+        },
         runtime_components::RuntimeComponents,
     },
 };
@@ -30,7 +36,85 @@ use std::{
     sync::{Arc, Mutex},
     task::{ready, Context, Poll},
 };
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::{mpsc::UnboundedSender, oneshot};
+
+/// A copy can start on the next source while a request for the previous one
+/// still holds a slot. Dropping the copy aborts any that are left.
+#[derive(Default, Clone)]
+pub(in crate::s3) struct Pending(Arc<Mutex<tokio::task::JoinSet<()>>>);
+
+tokio::task_local! {
+    /// The slot lent to the next SDK call by a limited copy.
+    static SLOT: (Pending, Arc<super::super::tuning::Permit>);
+}
+
+impl Pending {
+    pub fn run<F: std::future::Future>(
+        &self,
+        slot: super::super::tuning::Permit,
+        page: F,
+    ) -> impl std::future::Future<Output = F::Output> + use<F> {
+        SLOT.scope((self.clone(), Arc::new(slot)), page)
+    }
+}
+
+/// A page can wait for admission or a retry without a request outstanding.
+/// If it is discarded during an attempt, tell the task keeping its slot
+/// when that attempt ends. The SDK must not start another one.
+#[derive(Debug, Default)]
+enum Attempt {
+    #[default]
+    Idle,
+    Sent,
+    Last(Option<oneshot::Sender<()>>),
+}
+
+impl Reader {
+    pub async fn request<T: Send + 'static>(
+        &self,
+        page: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> T {
+        let Ok((pending, slot)) = SLOT.try_with(Clone::clone) else {
+            return page.await;
+        };
+        // The SDK future owns its arguments, unlike the rest of the listing.
+        struct Asking<'a, T: Send + 'static> {
+            reader: &'a Reader,
+            pending: Pending,
+            page: Option<futures_util::future::BoxFuture<'static, T>>,
+        }
+        impl<T: Send + 'static> Drop for Asking<'_, T> {
+            fn drop(&mut self) {
+                let Some(page) = self.page.take() else { return };
+                let mut shared = self.reader.0.lock().unwrap();
+                if !matches!(shared.attempt, Attempt::Sent) {
+                    return;
+                }
+                let (tell, told) = oneshot::channel();
+                shared.attempt = Attempt::Last(Some(tell));
+                drop(shared);
+                let mut tasks = self.pending.0.lock().unwrap();
+                while tasks.try_join_next().is_some() {}
+                tasks.spawn(async move {
+                    tokio::select! {
+                        biased;
+                        _ = told => {}
+                        _ = page => {}
+                    }
+                });
+            }
+        }
+
+        let mut asking = Asking {
+            reader: self,
+            pending,
+            page: Some(Box::pin(async move { slot.run(page).await })),
+        };
+        let answer = asking.page.as_mut().unwrap().await;
+        asking.page = None;
+        answer
+    }
+}
 
 /// What a response to ListObjectsV2 holds.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -410,6 +494,7 @@ const ENOUGH: usize = 16;
 
 #[derive(Debug, Default)]
 struct Shared {
+    attempt: Attempt,
     listed: Option<Listed>,
     /// Told of the objects of the first response as they come.
     begun: Option<UnboundedSender<Begun>>,
@@ -424,6 +509,7 @@ pub(super) struct Reader(Arc<Mutex<Shared>>);
 impl Reader {
     pub fn new(begun: Option<UnboundedSender<Begun>>, only_more: bool) -> Self {
         Self(Arc::new(Mutex::new(Shared {
+            attempt: Attempt::Idle,
             listed: None,
             begun,
             only_more,
@@ -438,6 +524,34 @@ impl Reader {
 impl Intercept for Reader {
     fn name(&self) -> &'static str {
         "SyqS3ListingReader"
+    }
+    fn read_before_transmit(
+        &self,
+        _: &BeforeTransmitInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        _: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        let mut shared = self.0.lock().unwrap();
+        if matches!(shared.attempt, Attempt::Last(_)) {
+            return Err("listing already finished".into());
+        }
+        shared.attempt = Attempt::Sent;
+        Ok(())
+    }
+    fn read_after_attempt(
+        &self,
+        _: &FinalizerInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        _: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        let mut shared = self.0.lock().unwrap();
+        if let Attempt::Last(tell) = &mut shared.attempt {
+            // A retry can start in this same poll, so keep the Last state.
+            drop(tell.take());
+        } else {
+            shared.attempt = Attempt::Idle;
+        }
+        Ok(())
     }
     fn modify_before_deserialization(
         &self,

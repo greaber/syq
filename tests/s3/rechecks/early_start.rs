@@ -795,49 +795,107 @@ fn a_request_limit_holds_for_a_listing_in_ranges_beside_copies() {
     assert_eq!(store.state.most.load(Ordering::Relaxed), 4);
 }
 
+/// Checking the name and requesting the first page take a slot each.
+#[test]
+fn a_request_limit_of_one_includes_the_check_of_a_directory_name() {
+    let store = Store::new();
+    store.put("one/file", b"x", &[]);
+    let args = ["--from", "s3://bucket", "--src-dir=one", "--as", "copies"];
+    store.setup_copy(&args);
+    store.state.slow.store(25, Ordering::Relaxed);
+    for limit in [
+        "--resource-limits=s3-requests=1",
+        "--performance-tuning=s3-requests=1",
+    ] {
+        store.state.most.store(0, Ordering::Relaxed);
+        store.cp(&[&args[..], &[limit]].concat());
+        let log = store.log();
+        assert!(log.iter().any(|name| name == "HEAD one"), "{log:?}");
+        assert!(log.iter().any(|name| name == "LIST one/*"), "{log:?}");
+        assert_eq!(
+            store.state.most.load(Ordering::Relaxed),
+            1,
+            "{limit}: {log:?}"
+        );
+    }
+}
+
 /// The service can still be working on a request to learn the directory
 /// names when the last page has shown all the objects under the first name.
 #[test]
 fn a_late_directory_answer_still_counts_against_the_request_limit() {
-    let store = Store::new();
-    for root in ["one", "two"] {
-        for dir in ["a", "b"] {
-            for i in 0..700 {
-                store.put(&format!("{root}/{dir}/{i:05}"), b"x", &[]);
-            }
-        }
-    }
-    store.put("small/file", b"x", &[]);
-    store.wait(10);
-    let args = [
-        "--from",
-        "s3://bucket",
-        "--src-dirs",
-        "one",
-        "two",
-        "small",
-        "--into",
-        "copies",
-    ];
-    store.setup_copy(&args);
-    store.state.slow.store(25, Ordering::Relaxed);
     for limit in [
         "--performance-tuning=s3-requests=3",
         "--resource-limits=s3-requests=3",
     ] {
+        let store = Store::new();
+        for root in ["one", "two"] {
+            for dir in ["a", "b"] {
+                for i in 0..700 {
+                    store.put(&format!("{root}/{dir}/{i:05}"), b"x", &[]);
+                }
+            }
+        }
+        store.put("small/file", b"x", &[]);
+        store.wait(10);
+        let args = [
+            "--from",
+            "s3://bucket",
+            "--src-dirs",
+            "one",
+            "two",
+            "small",
+            "--into",
+            "copies",
+        ];
+        store.setup_copy(&args);
+        store.state.slow.store(25, Ordering::Relaxed);
         // Delay the delimiter request, leaving the recursive pages free to
         // finish. Three more requests can be ready as soon as they do.
         let started = std::sync::OnceLock::new();
-        store.hold_all(move |_, request, _| {
-            request != "LIST one/"
-                || started.get_or_init(std::time::Instant::now).elapsed()
-                    >= Duration::from_millis(200)
+        store.hold_all(move |state, request, from| {
+            // Arrange for the last recursive page to arrive first, even
+            // if the mock service accepted the two requests out of order.
+            if request == "LIST one/*" && from.is_some() {
+                return started.get().is_some();
+            }
+            if request != "LIST one/" {
+                return true;
+            }
+            let elapsed = started.get_or_init(std::time::Instant::now).elapsed();
+            elapsed >= Duration::from_millis(200)
+                && state
+                    .log
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|name| *name == "LIST one/*")
+                    .count()
+                    >= 2
         });
         store.state.most.store(0, Ordering::Relaxed);
         let counts = store.cp(&[&args[..], &[limit]].concat());
         assert_eq!(asked(&counts, "GET"), 0);
+        // The copy can finish before the service writes its last answer.
+        // This service logs a request after releasing the hold.
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        while !store.log().iter().any(|name| name == "LIST one/")
+            && std::time::Instant::now() < until
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let most = store.state.most.load(Ordering::Relaxed);
         assert!(most <= 3, "{limit}: {most}, {:?}", store.log());
+        assert_eq!(
+            store
+                .log()
+                .iter()
+                .filter(|name| *name == "LIST one/")
+                .count(),
+            1,
+            "{limit}: {:?}",
+            store.log()
+        );
     }
 }
 

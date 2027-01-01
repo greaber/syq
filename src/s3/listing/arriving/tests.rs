@@ -362,6 +362,78 @@ async fn a_page_that_was_refused_at_first_is_told_as_it_comes() {
     assert!(told.len() > 20 && rest.told > 900 && rest.told + rest.objects.len() == 1000);
 }
 
+/// Let a discarded request have its answer before its slot is taken again,
+/// but never retry it, even when the answer asks for a retry.
+#[tokio::test]
+async fn only_the_outstanding_attempt_has_to_finish() {
+    use tokio::sync::Notify;
+
+    #[derive(Debug, Clone, Default)]
+    struct Hold {
+        sent: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+    #[derive(Debug, Clone)]
+    struct Service(Answers, Hold);
+    impl HttpConnector for Service {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            let reply = self.0.call(request);
+            let held = self.1.clone();
+            HttpConnectorFuture::new(async move {
+                held.sent.notify_one();
+                held.release.notified().await;
+                reply.await
+            })
+        }
+    }
+
+    for refused in [false, true] {
+        let response = page("", OBJECT, LAST);
+        let first = if refused {
+            REFUSED.to_owned()
+        } else {
+            response.clone()
+        };
+        let documents = VecDeque::from([(first, true), (response, true)]);
+        let answers = Answers(Arc::new(Mutex::new(documents)), 64);
+        let held = Hold::default();
+        let service = Service(answers.clone(), held.clone());
+        let store = S3 {
+            client: crate::s3::client::throttling_tests::client(service),
+            bucket: "bucket".into(),
+            divides: false,
+        };
+        let budget = Arc::new(crate::s3::tuning::Budget::new(Some(1), None));
+        let pending = Pending::default();
+        let request = store.page("p/", false, None, None);
+        let mut listing = Box::pin(pending.run(budget.acquire().await, request));
+        tokio::select! {
+            _ = &mut listing => panic!("finished before the service answered"),
+            () = held.sent.notified() => {}
+        }
+        drop(listing);
+        assert_eq!(budget.in_flight(), 1);
+        let mut finishing = std::mem::take(&mut *pending.0.lock().unwrap());
+        held.release.notify_one();
+        finishing.join_next().await.unwrap().unwrap();
+        assert_eq!(budget.in_flight(), 0);
+        assert_eq!(answers.0.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_discarded_page_skips_an_attempt_it_has_not_sent() {
+    let budget = Arc::new(crate::s3::tuning::Budget::new(Some(1), None));
+    let pending = Pending::default();
+    let reader = Reader::new(None, false);
+    let unsent = reader.request(std::future::pending::<()>());
+    let mut listing = Box::pin(pending.run(budget.acquire().await, unsent));
+    assert!(futures_util::poll!(&mut listing).is_pending());
+    drop(listing);
+    assert_eq!(budget.in_flight(), 0);
+    assert!(pending.0.lock().unwrap().is_empty());
+}
+
 /// What the reader cannot read is left to the SDK with all that was told.
 #[tokio::test]
 async fn a_page_that_turns_out_unusual_is_whole() {
