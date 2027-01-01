@@ -100,27 +100,56 @@ class RandomCopiesTests(unittest.TestCase):
                 self.assertEqual(sorted(model.final), [b"d"])
                 self.assertEqual(bool(model.fails), fails)
 
-    def test_a_file_of_a_snapshot_may_take_the_place_of_a_link(self):
-        src, snapshot = self.seen("src", a=b"new"), self.seen("snapshot", a=b"old")
-        root = str(self.root / "link").encode()
-        write_tree(root, {b"a": Node("link", b"missing", mtime=T0 - 9 * 10**9)})
-        link, newer = look(root), self.seen("newer", a=(b"kept", -9))
-        other_time = self.seen("other-time", a=(b"old", 9))
+    def test_a_file_of_a_snapshot_may_take_the_place_of_an_older_link(self):
+        def one(name, node):
+            write_tree(str(self.root / name).encode(), {b"a": node})
+            return look(str(self.root / name).encode())
+        src = self.seen("src", a=b"new")
+        donor, late = Node("file", b"old"), T0 + 9 * 10**9
+        link = one("link", Node("link", b"missing", mtime=T0 - 9 * 10**9))
+        newer_link = one("newer-link", Node("link", b"missing", mtime=late))
+        newer_file = one("newer-file", Node("file", b"kept", mtime=late))
+        snapshot = one("snapshot", donor)
+        other_time = one("other-time", donor.copy(mtime=T0 - 1000))
+        other_mode = one("other-mode", donor.copy(mode=0o600))
         for policy in ("update", "update-if-older"):
-            for dst, donor, compare, allowed in [
-                (link, snapshot, "size", True),
-                (link, snapshot, "metadata", True),
-                (link, snapshot, "hash", False),
-                (link, other_time, "size", False),
-                (newer, snapshot, "size", policy == "update"),
+            replaces_newer = policy == "update"
+            for what, dst, old, after, options, allowed in [
+                ("linked by size", link, snapshot, snapshot, {"compare": "size"}, True),
+                ("linked by time", link, snapshot, snapshot, {}, True),
+                ("copied", link, snapshot, src, {}, True),
+                ("kept", link, snapshot, link, {}, False),
+                ("other contents", link, snapshot, snapshot, {"compare": "hash"}, False),
+                ("other time", link, other_time, other_time, {}, False),
+                ("other time, coarse", link, other_time, other_time, {"coarse": True}, False),
+                ("other mode", link, other_mode, other_mode, {"permissions": True}, False),
+                ("newer link", newer_link, snapshot, snapshot, {}, replaces_newer),
+                ("newer link copied", newer_link, snapshot, src, {}, replaces_newer),
+                ("newer link kept", newer_link, snapshot, newer_link, {}, not replaces_newer),
+                ("newer file", newer_file, snapshot, snapshot, {}, replaces_newer),
             ]:
-                with self.subTest(policy, dst=dst, donor=donor, compare=compare):
-                    op = self.copy(exists=policy, compare=compare, snapshots=[donor])
-                    wrong = self.judged(op, src, dst, donor)
+                with self.subTest(what, policy=policy):
+                    op = self.copy(exists=policy, snapshots=[old], **options)
+                    wrong = self.judged(op, src, dst, after)
                     if allowed:
                         self.assertEqual(wrong, [])
                     else:
                         self.assert_found("b'a' is", wrong)
+
+    def test_a_newer_file_is_kept_whatever_its_hard_links_become(self):
+        def tree(name, a, b):
+            write_tree(str(self.root / name).encode(), {b"a": a, b"b": b})
+            return look(str(self.root / name).encode())
+        new, old = Node("file", b"new", group="g"), Node("file", b"old", group="g")
+        newer = Node("file", b"kept", mtime=T0 + 9 * 10**9)
+        src, snapshot = tree("src", new, new), tree("snapshot", old, old)
+        dst = tree("dst", Node("link", b"missing", mtime=T0 - 9 * 10**9), newer)
+        op = self.copy(exists="update-if-older", hardlinks=True, snapshots=[snapshot])
+        for name, a, right in [("new", new, True), ("old", old, True), ("taken", newer, False)]:
+            with self.subTest(name):
+                wrong = self.judged(op, src, dst, tree("after-" + name, a, newer))
+                self.assertEqual(wrong == [], right, wrong)
+        self.assert_found("b'b' is", self.judged(op, src, dst, snapshot))
 
     def test_a_move_may_not_lose_or_change_a_file(self):
         src = self.seen("src", a=b"a", b=b"b")
