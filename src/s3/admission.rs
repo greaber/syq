@@ -23,7 +23,7 @@ use tokio::sync::watch;
 /// beyond the limit get ready meanwhile (read, hash or check local files)
 /// and then wait for a permit, so requests never wait for preparation, and
 /// that waiting shows the request limit there is demand for more.
-const OBJECTS_PER_REQUEST: usize = 2;
+pub(super) const OBJECTS_PER_REQUEST: usize = 2;
 
 pub(super) struct Concurrency {
     /// The most objects in progress: what the batch's memory and

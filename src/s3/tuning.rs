@@ -66,7 +66,7 @@
 //! transfers. A released slot that needed no request contributes only to
 //! that accounting. It adds no work or completed request. Requests that
 //! stay in flight only bound that wait, to at most `UNCOVERED_WAIT`.
-use super::{Options, Route};
+use super::{admission::OBJECTS_PER_REQUEST, Options, Route};
 use apart::Apart;
 use early::Early;
 use opening::Opening;
@@ -1795,13 +1795,16 @@ impl Budget {
     /// gives their limit no reason to grow. If such files counted towards it, the
     /// destination could run out of files to write.
     pub fn arrived(self: &Arc<Self>) -> Option<Arrived> {
-        if self.with_arrived.load(Relaxed) == 0 {
+        let most = self.with_arrived.load(Relaxed);
+        if most == 0 {
             return None;
         }
         self.arrived.fetch_add(1, Relaxed);
         let arrived = Arrived(self.clone());
-        // Admission looks again.
-        self.room.send_modify(|_| {});
+        if self.room().saturating_mul(OBJECTS_PER_REQUEST) < most {
+            // There may be room for another one now, so admission looks again.
+            self.room.send_modify(|_| {});
+        }
         Some(arrived)
     }
     /// The most objects in progress if `objects` may be that have yet to arrive.
