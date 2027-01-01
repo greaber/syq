@@ -68,6 +68,9 @@ pub(super) async fn nothing_can_happen(progress: impl Fn() -> u64) {
 
 /// Whether all threads of the runtime sleep at one moment. The timer has just woken one, which
 /// may take a while to go back to sleep where the processors are busy.
+///
+/// This holds up the task that gives the threads their work, so they can all run out of it in a
+/// healthy copy as well. But that task was then woken since the last look.
 fn all_sleep(runtime: &tokio::runtime::RuntimeMetrics) -> bool {
     // A thread is awake while this is even.
     let counts = || (0..runtime.num_workers()).map(|n| runtime.worker_park_unpark_count(n));

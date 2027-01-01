@@ -168,7 +168,10 @@ impl Drop for TemporaryAccess {
     fn drop(&mut self) {
         // What is beneath a directory first, since that may be closed again.
         for (path, saved) in std::mem::take(&mut self.widened).into_iter().rev() {
-            let label = Path::new(OsStr::from_bytes(&path));
+            let label = match &*path {
+                b"" => Path::new("."),
+                path => Path::new(OsStr::from_bytes(path)),
+            };
             let restored = RelativePath::new(&path).and_then(|path| {
                 crate::fsops::restore_directory_mode(&self.root, &path, saved, label)
             });

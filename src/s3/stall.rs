@@ -56,6 +56,8 @@ static OTHER_TRY: AtomicBool = AtomicBool::new(false);
 static ANY_FAILED: AtomicBool = AtomicBool::new(false);
 static LAST: Mutex<Option<Failure>> = Mutex::new(None);
 static AGAIN: AtomicUsize = AtomicUsize::new(0);
+/// Those of them that are in flight again.
+static AGAIN_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static UPLOADS: AtomicUsize = AtomicUsize::new(0);
 static PORTS: AtomicUsize = AtomicUsize::new(0);
 /// The requests in flight that are no uploads, and answers that still arrive.
@@ -132,6 +134,17 @@ pub(super) fn again() -> Again {
     ANY_FAILED.store(true, Relaxed);
     Counts::on(&AGAIN)
 }
+/// The same while it is in flight, until its answer brings data.
+pub(super) struct SentAgain {
+    _again: Again,
+    _in_flight: Counts,
+}
+pub(super) fn sent_again() -> SentAgain {
+    SentAgain {
+        _again: again(),
+        _in_flight: Counts::on(&AGAIN_IN_FLIGHT),
+    }
+}
 /// An upload that has waited for [`UNANSWERED`].
 pub(super) type Unanswered = Counts;
 pub(super) fn unanswered() -> Unanswered {
@@ -159,9 +172,12 @@ pub(super) fn requests() -> usize {
 }
 /// Whether anything is under way that can set the copy going again.
 pub(super) fn waits() -> bool {
-    let counts = [&AGAIN, &PORTS, &ON_PURPOSE];
-    counts.iter().any(|count| count.load(Relaxed) > 0)
-        || OTHERS.load(Relaxed) > UNREAD.load(Relaxed)
+    let more = |count: &AtomicUsize, than: &AtomicUsize| count.load(Relaxed) > than.load(Relaxed);
+    [&PORTS, &ON_PURPOSE]
+        .iter()
+        .any(|count| count.load(Relaxed) > 0)
+        || more(&AGAIN, &AGAIN_IN_FLIGHT)
+        || more(&OTHERS, &UNREAD)
         || !UPLOADS_IN_FLIGHT.lock().unwrap().is_empty()
 }
 

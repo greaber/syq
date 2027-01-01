@@ -328,6 +328,8 @@ pub(super) struct Engine {
     tuning: super::tuning::Tuning,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
     cancel_wake: tokio::sync::Notify,
+    /// While the copy awaits the next line of a mapping from whoever writes it.
+    awaits_mapping: Arc<std::sync::Mutex<Option<super::stall::Counts>>>,
     uploads: Arc<super::cancel::Cancellation>,
     authorization: Option<Arc<super::authorization::Authorization>>,
     /// The destination rejected an upload without a checksum; send Content-MD5.
@@ -874,6 +876,7 @@ impl Engine {
             tuning,
             cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cancel_wake: tokio::sync::Notify::new(),
+            awaits_mapping: Default::default(),
             uploads,
             authorization,
             bandwidth: (args.transfer.bwlimit_bytes != 0)
@@ -931,7 +934,6 @@ impl Engine {
         let mut hang_up = crate::process::signals::hang_up()?;
         tokio::pin!(work);
         let stuck = super::stuck::nothing_can_happen(|| self.progress.kept());
-        tokio::pin!(stuck);
         let outage = self.outage.clone();
         let source_outage = self.source.as_ref().map(|source| source.outage.clone());
         let source_stopped = async {
@@ -951,25 +953,25 @@ impl Engine {
             _ = hang_up.recv() => Some("terminated by a hang-up"),
             _ = outage.stopped() => None,
             _ = source_stopped => None,
-            () = &mut stuck => {
-                self.report_stuck();
+            () = stuck => {
+                let lost_track = self.lost_track();
                 self.cancel();
                 // That ends most waits, and aborts uploads.
                 let enough = super::cancel::ABORT_GRACE + std::time::Duration::from_secs(1);
                 let _ = tokio::time::timeout(enough, work).await;
-                bail!(
-                    "the copy is incomplete, since some files were never finished. {}",
-                    crate::transfer::rerun_advice(&self.args)
-                );
+                return Err(lost_track);
             }
         };
         // Its requests fail together where the copy has ended by itself.
         let ended = self.cancelled.load(Relaxed);
         self.cancel();
         // Drain started requests before exit.
+        let stuck = super::stuck::nothing_can_happen(|| self.progress.kept());
         let result = tokio::select! {
+            // It has to hear of the end first.
+            biased;
             result = work => result,
-            () = stuck => Err(anyhow::anyhow!("nothing ended the copy")),
+            () = stuck => Err(self.lost_track()),
         };
         match interrupted {
             None if ended && result.is_err() => result,
@@ -977,8 +979,8 @@ impl Engine {
             None => bail!("{}", super::outage::Outage::message()),
         }
     }
-    /// Ask for a report of a copy that waits for nothing.
-    fn report_stuck(&self) {
+    /// Ask for a report of a copy that waits for nothing, and say what to do.
+    fn lost_track(&self) -> anyhow::Error {
         use crate::unexpected::Detail::{Number, Word};
         let route = match self.options.route {
             Route::Upload => "upload",
@@ -1000,6 +1002,8 @@ impl Engine {
             format_args!("syq lost track of some files, and nothing works on them any more."),
             None,
         );
+        let advice = crate::transfer::rerun_advice(&self.args);
+        anyhow::anyhow!("the copy is incomplete, since some files were never finished. {advice}")
     }
     /// Whether files go to the directories beneath `root` in the order and in
     /// the way that suits those best, as on a network filesystem files for one
@@ -1018,6 +1022,7 @@ impl Engine {
     fn cancel(&self) {
         self.cancelled.store(true, Relaxed);
         self.cancel_wake.notify_waiters();
+        *self.awaits_mapping.lock().unwrap() = None;
         self.uploads.cancel();
         self.gathering.runs.stop();
     }
@@ -7095,6 +7100,7 @@ mod tests {
             checkpoints_left: Default::default(),
             cancelled: Default::default(),
             cancel_wake: Default::default(),
+            awaits_mapping: Default::default(),
             uploads: Default::default(),
         }
     }

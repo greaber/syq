@@ -1473,7 +1473,12 @@ impl Engine {
                 };
                 checked = answer.is_checked();
                 #[cfg(debug_assertions)]
-                super::super::stuck::forgets(&format!("the answer for {}", object.key)).await;
+                {
+                    let refused = super::super::stall::any_failed();
+                    let after = if refused { " after a refusal" } else { "" };
+                    let answer = format!("the answer for {}{after}", object.key);
+                    super::super::stuck::forgets(&answer).await;
+                }
                 let shares = |flight: &&Arc<tuning::Flight>| flight.answered(answer.whole);
                 let body = match flight.as_ref().filter(shares) {
                     Some(flight) => {

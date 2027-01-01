@@ -162,7 +162,7 @@ impl Cancellation {
         // Look closer only once any request has failed.
         let again = super::stall::any_failed()
             && (super::tuning::is_sent_again() || sdk_sends_again(&request));
-        let again = again.then(super::stall::again);
+        let again = again.then(super::stall::sent_again);
         let in_flight = super::stall::in_flight(&mut request, super::tuning::tries());
         if get {
             super::listing::sent(&request);
@@ -300,7 +300,7 @@ struct ResponseBody {
     /// Whether what comes is what the request was for, and not an error or nothing.
     brings_data: bool,
     /// Until then, one that failed before.
-    _again: Option<super::stall::Again>,
+    _again: Option<super::stall::SentAgain>,
     /// While more of it can come.
     _in_flight: Option<super::stall::Counts>,
     /// In that time, while nobody waits for more.
@@ -338,7 +338,9 @@ impl http_body::Body for ResponseBody {
                     self.armed = false;
                     self.progresses();
                 }
-                self.unread.get_or_insert_with(super::stall::unread);
+                if self._in_flight.is_some() {
+                    self.unread.get_or_insert_with(super::stall::unread);
+                }
                 Poll::Ready(Some(Ok(frame)))
             }
             Poll::Ready(None) => {

@@ -582,22 +582,29 @@ impl Engine {
         // does not wait for: a read of standard input cannot be stopped.
         let (lines, entries) = mpsc::channel(READ_AHEAD);
         let (args, cancelled) = (self.args.clone(), self.cancelled.clone());
+        let awaited = self.awaits_mapping.clone();
         std::thread::Builder::new()
             .name("syq-mapping".into())
             .spawn(move || {
                 // Whoever writes the mapping may take any time for the next line. But it is
-                // the copy's turn while that has all it takes ahead.
-                let mut waits = Some(crate::s3::stall::waits_on_purpose());
+                // the copy's turn while that has all it takes ahead, and it awaits no more
+                // once it is cancelled.
+                let waits = |on| {
+                    let waits = &mut *awaited.lock().unwrap();
+                    *waits =
+                        (on && !cancelled.load(Relaxed)).then(crate::s3::stall::waits_on_purpose);
+                };
+                waits(true);
                 let send = |read| {
-                    waits = None;
+                    waits(false);
                     let sent = lines.blocking_send(Ok(read));
-                    waits = Some(crate::s3::stall::waits_on_purpose());
+                    waits(true);
                     sent.map_err(|_| anyhow::anyhow!("S3 copy cancelled"))
                 };
                 // The plan takes a mapping that just stops for one that
                 // was cut short, never for one that ended.
                 let ended = read(&args, &cancelled, send).map(|()| Read::End);
-                drop(waits);
+                waits(false);
                 let _ = lines.blocking_send(ended);
             })
             .context("start the mapping reader")?;
