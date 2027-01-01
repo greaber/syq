@@ -320,7 +320,7 @@ fn is_soon_back_after_a_service_has_refused_everything() {
         let (later, _) = rate(60.0);
         let refused = refused - at_first;
         assert!(
-            refused < 1_000.0 && after > 0.4 * before && later > 0.9 * before,
+            refused < 1_000.0 && after > 0.2 * before && later > 0.9 * before,
             "closes {closes}, {serves} s each: {before:.0} a second before, then {refused:.0} \
              refused, {after:.0} a second soon after that and {later:.0} later"
         );

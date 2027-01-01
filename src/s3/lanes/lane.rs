@@ -85,6 +85,9 @@ const BUFFER: usize = 256 << 10;
 /// An upload has all the time. If it were sent again, and the service got to the first one after
 /// that, it could replace something that is newer than both.
 const LOST: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
+/// Services close connections that have had nothing to do for some seconds. If they do that sooner,
+/// there is no use in opening others right away.
+const SHORT: Duration = Duration::from_secs(1);
 /// How often lanes look at things that nobody tells them.
 const TICK: Duration = Duration::from_millis(10);
 /// And how often at connections on which nothing has come for that long.
@@ -216,8 +219,10 @@ pub(super) struct Shared<W: Work> {
     /// How long the service took for each of the first ones, in microseconds, and how many those are.
     first_times: [AtomicU64; A_FEW],
     timed: AtomicUsize,
-    /// Connections that could not be opened, or were closed without an answer, since there was one.
+    /// Connections that could not be opened, or that got requests and gave no answer, since there was
+    /// one. And those that were closed soon without having got any.
     failed: AtomicU32,
+    unused: AtomicU32,
     /// A thread has, so that its jobs are lost.
     pub panicked: AtomicBool,
     /// For the log.
@@ -389,6 +394,7 @@ impl<W: Work> Shared<W> {
             first_times: [const { AtomicU64::new(0) }; A_FEW],
             timed: AtomicUsize::new(0),
             failed: AtomicU32::new(0),
+            unused: AtomicU32::new(0),
             opened: AtomicU64::new(0),
             lost: AtomicU64::new(0),
             most_open: AtomicUsize::new(0),
@@ -1091,14 +1097,18 @@ impl<W: Work> Link<W> {
                     }
                 }
             };
-            if shared.failed.load(Relaxed) > 0 {
-                shared.failed.store(0, Relaxed);
+            for count in [&shared.failed, &shared.unused] {
+                if count.load(Relaxed) > 0 {
+                    count.store(0, Relaxed);
+                }
             }
             let now = Instant::now();
             shared.answering.add(now - sent.at);
             self.last_answer = now;
             let end = answers.bytes.len();
-            let sent = self.sent.pop_front().expect("it is there");
+            let mut sent = self.sent.pop_front().expect("it is there");
+            let work = &shared.exchange.work;
+            let fits = work.fits(&mut sent.job, head.status, &input[..head.length]);
             if sent.behind && !shared.goes_on.load(Relaxed) {
                 shared.goes_on.store(true, Relaxed);
             }
@@ -1139,6 +1149,10 @@ impl<W: Work> Link<W> {
             if too_long {
                 // The rest would come before the next answer.
                 return Err(malformed(TOO_LONG));
+            }
+            if !fits {
+                let other = http1::Malformed("the one before it was about something else");
+                return Err(malformed(other));
             }
             if head.closes {
                 // It takes this many on a connection, or has had enough for another reason.
@@ -1239,9 +1253,8 @@ impl<W: Work> Link<W> {
             let Requests { bytes, each } = &mut *requests;
             let alone = each.front().is_some_and(|request| request.alone);
             if alone && !self.sent.is_empty() {
-                // The first connection that has nothing on its way takes it. That can be this one.
-                self.waits = true;
-                break;
+                // One that has nothing on its way takes it. This one looks again with each answer.
+                return Ok(false);
             }
             let next = if alone { 1 } else { wanted };
             let length = |request: &Request<_>| request.head.len() + request.body.len();
@@ -1283,14 +1296,8 @@ impl<W: Work> Link<W> {
                 .sent
                 .fetch_add(count as u64, Relaxed);
             shared.exchange.sent(count);
-            drop(requests);
             result?;
-            if self.total >= most {
-                // Another can take its place while this one waits for the last answers.
-                self.closing = true;
-                self.retire();
-            }
-            if alone || self.closing {
+            if alone {
                 return Ok(false);
             }
             wanted -= count;
@@ -1417,7 +1424,12 @@ impl<W: Work> Lane<W> {
             true => 4 * BATCH,
             false => 0,
         };
-        let most = (requests.each.len() + more).min(room);
+        let alone = requests.each.front().is_some_and(|request| request.alone);
+        let most = match alone {
+            // Not every one of them can take it.
+            true => usize::MAX,
+            false => (requests.each.len() + more).min(room),
+        };
         drop(requests);
         self.wake_idle(most);
     }
@@ -1504,7 +1516,8 @@ impl<W: Work> Lane<W> {
             Ok(Err(error)) => Err(error),
             Err(_) => Err(io::ErrorKind::TimedOut.into()),
         };
-        shared.has_opened(opened.is_ok().then(|| started.elapsed()));
+        let is_open = opened.is_ok().then(Instant::now);
+        shared.has_opened(is_open.map(|at| at - started));
         let ended = match opened {
             Ok(()) => {
                 if let Some(round) = crate::conn::round_trip(&socket) {
@@ -1519,8 +1532,14 @@ impl<W: Work> Lane<W> {
             }
             failed => failed,
         };
-        // A load balancer can take connections although nothing is behind it.
-        let was_no_use = link.total == link.sent.len() && !link.closing;
+        // A load balancer can take connections although nothing is behind it. But one that had nothing
+        // to do for a while was closed for that.
+        let (used, answered) = (link.total > 0, link.total > link.sent.len());
+        let was_no_use = is_open.is_none() || used && !answered;
+        let was_short = is_open.is_some_and(|at: Instant| at.elapsed() < SHORT);
+        if !used && was_short && !link.closing {
+            shared.unused.fetch_add(1, Relaxed);
+        }
         let ended = ended.err();
         let why = ended
             .as_ref()
@@ -1659,7 +1678,7 @@ pub(super) async fn run<W: Work>(shared: Arc<Shared<W>>, number: usize, stop: &A
         let now = Instant::now();
         // Where one could not be opened, others are only tried one at a time, and less and less
         // often.
-        let failed = shared.failed.load(Relaxed);
+        let failed = shared.failed.load(Relaxed) + shared.unused.load(Relaxed);
         let lacks = wanted.saturating_sub(shared.open.load(Relaxed)).min(64);
         let mut may_open = 0;
         if failed == 0 {

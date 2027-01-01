@@ -21,6 +21,8 @@ struct Numbers {
     contents: usize,
     /// Each of so many goes alone, if that is not zero.
     alone: u32,
+    /// How many may come besides those that wait.
+    expected: AtomicUsize,
     /// Those that have yet to be answered.
     left: AtomicUsize,
     answers: Mutex<Vec<(u32, u16, String)>>,
@@ -71,6 +73,11 @@ impl Work for Numbers {
             false => Prepared::Some,
         }
     }
+    fn fits(&self, job: &mut u32, _: u16, head: &[u8]) -> bool {
+        // Services do not send that to others.
+        let other = format!("x-not-for: {job}\r\n");
+        !String::from_utf8_lossy(head).contains(&other)
+    }
     fn finish(&self, answers: &mut Answers<u32>) {
         assert!(!self.panics, "as it should");
         let Answers { bytes, each } = answers;
@@ -96,7 +103,7 @@ impl Work for Numbers {
         self.waiting.lock().unwrap().len()
     }
     fn expected(&self) -> usize {
-        0
+        self.expected.load(Relaxed)
     }
     fn is_over(&self) -> bool {
         // Somebody else can only deal with what has come back.
@@ -511,6 +518,80 @@ async fn a_connection_with_something_odd_is_given_up() {
         run(&work, port, 1).await;
         assert_eq!(answered(&work), expected(20), "{odd:?}");
     }
+}
+
+/// If an answer is about something else, those after it can be as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_counts_that_comes_after_an_answer_to_something_else() {
+    const COUNT: u32 = 200;
+    let port = service(|mut visitor| async move {
+        while let Some(asked) = visitor.asks().await {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            if asked.number % 50 == 7 && asked.others > 0 {
+                let header = format!("x-not-for: {}\r\n", asked.number);
+                visitor.answers(&asked, &header).await;
+                // What others get from now on would be wrong.
+                while let Some(asked) = visitor.asks().await {
+                    let wrong = Asked {
+                        number: 1_000,
+                        ..asked
+                    };
+                    visitor.answers(&wrong, "").await;
+                }
+                return;
+            }
+            visitor.answers(&asked, "").await;
+        }
+    })
+    .await;
+    let work = numbers(COUNT);
+    run(&work, port, 2).await;
+    // Whoever has the jobs decides what to do about the first one. Here, that is enough.
+    assert_eq!(answered(&work), expected(COUNT));
+    assert!(
+        !work.lost.lock().unwrap().is_empty(),
+        "others were behind them"
+    );
+}
+
+/// Files can take a while to come, and connections are there before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unused_connections_that_end_at_once_are_opened_less_and_less_often() {
+    const COUNT: u32 = 50;
+    let (opened, closes) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(true)),
+    );
+    let (seen, accepts) = (opened.clone(), closes.clone());
+    let port = service(move |mut visitor| {
+        opened.fetch_add(1, Relaxed);
+        let closes = closes.clone();
+        async move {
+            if closes.load(Relaxed) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                return;
+            }
+            while let Some(asked) = visitor.asks().await {
+                visitor.answers(&asked, "").await;
+            }
+        }
+    })
+    .await;
+    let work = numbers(COUNT);
+    let jobs = std::mem::take(&mut *work.waiting.lock().unwrap());
+    work.expected.store(COUNT as usize, Relaxed);
+    let arrive = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let opened = seen.load(Relaxed);
+        assert!((10..200).contains(&opened), "{opened} connections");
+        accepts.store(false, Relaxed);
+        work.expected.store(0, Relaxed);
+        *work.waiting.lock().unwrap() = jobs;
+    };
+    tokio::join!(run(&work, port, 50), arrive);
+    // That was no reason to give up.
+    assert!(!work.unreachable.load(Relaxed));
+    assert_eq!(answered(&work), expected(COUNT));
 }
 
 /// The answer to one that goes alone cannot be meant for another.

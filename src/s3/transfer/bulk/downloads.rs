@@ -296,6 +296,11 @@ impl Work for Downloads {
         prepared
     }
 
+    /// The listing tells, once what has arrived is looked at.
+    fn fits(&self, _: &mut Self::Job, _: u16, _: &[u8]) -> bool {
+        true
+    }
+
     fn finish(&self, answers: &mut Answers<Self::Job>) {
         self.engine.note_time(answers);
         let Answers { bytes, each } = answers;
@@ -305,10 +310,11 @@ impl Work for Downloads {
         for answer in each.drain(..) {
             match &answer.result {
                 Ok(reply) if reply.status == 200 => {
-                    responded = true;
                     let fetch = answer.job.what();
                     let contents = &bytes[reply.body.clone()];
-                    match self.judge(fetch, &bytes[reply.head.clone()], contents) {
+                    let found = self.judge(fetch, &bytes[reply.head.clone()], contents);
+                    responded |= !matches!(found, Err(Odd::Damaged));
+                    match found {
                         Ok(object) => {
                             let asked = &answer.job.sent;
                             match self.store(&mut held, (fetch, asked), &object, contents) {

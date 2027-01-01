@@ -113,13 +113,14 @@ struct Limit {
     since: f64,
     /// Seconds in which twice as many would be reached from there.
     patience: f64,
-    /// Nothing at all was accepted. There is no use in more until something is.
-    waits: bool,
+    /// Nothing at all was accepted. There is no use in more until something is that was sent in this
+    /// round or later.
+    waits: Option<usize>,
 }
 impl Limit {
     /// How many requests may be on their way at this time.
     fn at(&self, now: f64) -> f64 {
-        if self.waits {
+        if self.waits.is_some() {
             return LOWEST;
         }
         let time = (now - self.since) / self.patience - self.lacked.cbrt();
@@ -210,8 +211,6 @@ pub(super) struct Pace {
     /// So many on their way went well, or half as many after each time that they did not. That is
     /// what the service took of them until then, too, whether or not it refused others.
     good: f64,
-    /// Nothing has gone well since the limit was lowered.
-    suffers: bool,
 }
 
 /// Ports of closed connections come back after a minute, and others may close theirs. So many seconds
@@ -307,7 +306,6 @@ impl Pace {
             in_vain: 0,
             others: 0.0,
             good: 0.0,
-            suffers: false,
         }
     }
 
@@ -487,19 +485,24 @@ impl Pace {
     /// on their way.
     fn keep_to_limit(&mut self, took: Duration, observed: &Observed) -> bool {
         let (on_the_way, most) = (observed.on_the_way as f64, self.in_force);
-        if let Some(limit) = &mut self.limit {
-            limit.waits &= totals(&observed.rounds).0 == self.last;
-            // It goes on until it is well out of the way. There is nothing to learn from one that
-            // nobody comes close to, but a few more do no harm in any case.
-            if limit.waits || on_the_way < 0.5 * most && most > HARMLESS {
-                limit.since += took.as_secs_f64();
-            }
-        }
         let (this, last) = (self.round % ROUNDS, (self.round - 1) % ROUNDS);
         let sent = on_the_way.min(most);
         let before = self.now - took.as_secs_f64();
         for (round, now) in self.rounds.iter_mut().zip(&observed.rounds) {
             round.turn(now.since(round.before), sent, before);
+        }
+        if let Some(limit) = &mut self.limit {
+            // What was sent before can be answered late, which says nothing about now.
+            let accepts = |since: usize| {
+                let mut rounds = [self.round - 1, self.round].into_iter();
+                rounds.any(|n| n >= since && self.rounds[n % ROUNDS].answers.answered > 0)
+            };
+            limit.waits = limit.waits.filter(|since| !accepts(*since));
+            // It goes on until it is well out of the way. There is nothing to learn from one that
+            // nobody comes close to, but a few more do no harm in any case.
+            if limit.waits.is_some() || on_the_way < 0.5 * most && most > HARMLESS {
+                limit.since += took.as_secs_f64();
+            }
         }
         let (answers, counts) = (self.rounds[last].answers, self.round > self.first);
         if self.limit.is_none()
@@ -513,7 +516,7 @@ impl Pace {
                 lacked: LESS,
                 since: self.now,
                 patience: self.first_patience(observed.answer),
-                waits: false,
+                waits: None,
             });
         }
         let tells = answers.all() as f64 >= ENOUGH_OF_THEM * answers.sent as f64
@@ -538,19 +541,14 @@ impl Pace {
 
     /// The service takes so many requests at a time by now.
     fn limit_to(&mut self, takes: f64, patience: f64, waits: bool) {
-        // While everything is refused, that says no more each time about how many would go well
-        // once this is over.
-        if !(waits && self.suffers) {
-            self.good = (self.good / 2.0).max(takes);
-        }
-        self.suffers = true;
+        self.good = (self.good / 2.0).max(takes);
         let right = self.good.max(LOWEST);
         self.limit = Some(Limit {
             right,
             lacked: 1.0 - takes * (1.0 - LESS) / right,
             since: self.now,
             patience,
-            waits,
+            waits: waits.then_some(self.round),
         });
     }
 
@@ -562,7 +560,7 @@ impl Pace {
     fn judge(&mut self, round: Round, answer: Duration) {
         let answers = round.answers;
         let sent = round.beside / round.sent.max(1.0);
-        if self.limit.is_some_and(|limit| limit.waits) {
+        if self.limit.is_some_and(|limit| limit.waits.is_some()) {
             // There is still nothing to learn.
             self.first = self.round;
             return;
@@ -590,7 +588,6 @@ impl Pace {
         let (all, refused) = self.lately;
         if refused < SOME || refused <= (FEW + MORE * self.others) * all {
             self.good = self.good.max(sent);
-            self.suffers = false;
             return;
         }
         let share = 1.0 - refused / all;

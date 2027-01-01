@@ -102,6 +102,9 @@ pub(in crate::s3) trait Work: Send + Sync + 'static {
     fn expects(&self, job: &Self::Job) -> usize;
     /// Make requests for the next jobs, about `most` of them.
     fn prepare(&self, most: usize, requests: &mut Requests<Self::Job>) -> Prepared;
+    /// Look at the `head` of an answer to a job. Returns false if it is about something else. Then
+    /// those that come after it on its connection can be as well.
+    fn fits(&self, job: &mut Self::Job, status: u16, head: &[u8]) -> bool;
     /// Do what is left to do for jobs once their answers are there.
     fn finish(&self, answers: &mut Answers<Self::Job>);
     /// How many jobs have yet to be prepared, as far as that is known.
@@ -122,6 +125,9 @@ impl<W: Work> Work for Arc<W> {
     }
     fn prepare(&self, most: usize, requests: &mut Requests<Self::Job>) -> Prepared {
         (**self).prepare(most, requests)
+    }
+    fn fits(&self, job: &mut Self::Job, status: u16, head: &[u8]) -> bool {
+        (**self).fits(job, status, head)
     }
     fn finish(&self, answers: &mut Answers<Self::Job>) {
         (**self).finish(answers);

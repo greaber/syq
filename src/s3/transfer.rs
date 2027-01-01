@@ -1390,15 +1390,6 @@ impl Engine {
                 }
                 directories.all_known();
             }
-            // A copy that has begun already did so because nothing was there.
-            let new = || !self.args.existing && (!whole || self.fetches_most(&destination, &plan));
-            let workers = self.download_workers(plan.iter().map(|s| s.size), new)?;
-            self.prepare_downloads(whole, &plan, workers.limit());
-            if bulk && downloading.is_none() {
-                // By now, the listing has shown where the bucket is.
-                downloading = begin_bulk().await;
-            }
-            plan = self.divide_downloads(&mut downloading, plan, whole).await;
             let overlaps = self.copies_during_lookups();
             if self.authorization.is_some() {
                 // Each object is looked up first, and shows its time itself.
@@ -1418,6 +1409,11 @@ impl Engine {
             let new = || !self.args.existing && (!whole || self.fetches_most(&destination, &plan));
             let workers = self.download_workers(plan.iter().map(|s| s.size), new)?;
             self.prepare_downloads(whole, &plan, workers.limit());
+            if bulk && downloading.is_none() {
+                // By now, the listing has shown where the bucket is.
+                downloading = begin_bulk().await;
+            }
+            plan = self.divide_downloads(&mut downloading, plan, whole).await;
             // --if-exists=keep widens like any other policy; it only leaves
             // existing directory metadata alone. `rsync` widens the
             // destination itself only when a contents source fills it.

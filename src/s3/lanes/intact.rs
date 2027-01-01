@@ -100,7 +100,7 @@ impl Sums {
 }
 
 /// What the answer to an upload says of what was stored.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::s3) enum Receipt {
     /// It is what was sent.
     Fits,
@@ -109,7 +109,10 @@ pub(in crate::s3) enum Receipt {
     /// It has a checksum for which one has to look at the contents again ([`Receipts::compare`]). No
     /// service is known to send one of those without being asked for it.
     AnotherSum,
+    /// Its ETag is that of something else, or the service has another kind of ETag for this one.
+    OtherEtag,
     /// It does not show which, and nor do the answers to others.
+    #[default]
     Silent,
     /// It does not show which, though the answers to others did, by their checksum or their ETag. So
     /// this is about something else, or the service does not treat all objects the same.
@@ -223,12 +226,11 @@ impl Receipts {
                 learn(ETAG);
                 Receipt::Fits
             }
-            (ETAG, _) => {
-                if same.is_some() {
-                    confirmed_other_contents("etag");
-                }
-                Receipt::Unclear
+            (ETAG, Some(false)) => {
+                confirmed_other_contents("etag");
+                Receipt::OtherEtag
             }
+            (ETAG, None) => Receipt::Unclear,
             // If the service encrypts, its ETags can be hashes of something else. Then all are.
             _ => {
                 if by == 0 && self.without.fetch_add(1, Relaxed) + 1 == SOME {
@@ -320,8 +322,10 @@ mod tests {
             (Receipt::OtherContents, &|text| {
                 format!("x-goog-hash: crc32c={}", base64(CRC32C, text))
             }),
-            (Receipt::Unclear, &|text| format!("ETag: \"{}\"", hex(text))),
-            (Receipt::Unclear, &|text| {
+            (Receipt::OtherEtag, &|text| {
+                format!("ETag: \"{}\"", hex(text))
+            }),
+            (Receipt::OtherEtag, &|text| {
                 format!("etag: {}", hex(text).to_uppercase())
             }),
         ];
@@ -348,7 +352,7 @@ mod tests {
                 }
             }
             let sums = receipts.sums(&files[..1])[0];
-            assert_eq!(sums.md5.is_some(), other == Receipt::Unclear);
+            assert_eq!(sums.md5.is_some(), other == Receipt::OtherEtag);
             assert_eq!(look(files[1], &sums), other);
             // A service can have several kinds of machines.
             let wrong = answer(&crc32c(files[1]));
@@ -369,7 +373,7 @@ mod tests {
             }
             // If nothing may be sent again, only a checksum is reason enough.
             let receipts = Receipts::new(false);
-            let by_etag = other == Receipt::Unclear;
+            let by_etag = other == Receipt::OtherEtag;
             for (file, sums) in files.iter().zip(receipts.sums(&files)) {
                 let expected = if by_etag {
                     Receipt::Silent

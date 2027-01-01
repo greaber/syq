@@ -3,15 +3,21 @@
 use super::*;
 use crate::s3::{lanes::Receipt, seen::Learning};
 
-/// What is to know of the last request for a file: the hash of its contents and what the service
-/// may say of them, and when it was made by the service's clock and by this machine's.
+/// What is to know of the last request for a file: the hash of its contents, what the service may say
+/// of them and whether it has, and when it was made by the service's clock and by this machine's.
 #[derive(Default)]
 pub(super) struct Sent {
     hash: Option<blake3::Hash>,
     sums: lanes::Sums,
+    receipt: Receipt,
     sending: i64,
     started: Option<Instant>,
 }
+
+/// Backblaze takes 0.4 s to store a small file, and as many at a time as there are connections, which
+/// is 2,150 a second with these. With 4,000 connections, it refused everything for 10 to 20 s each
+/// time that it had taken 13,000 files within 3 s. Others with the same account may notice that, too.
+const BACKBLAZE: usize = 1_000;
 
 struct Uploads {
     engine: Arc<Engine>,
@@ -162,6 +168,19 @@ impl Work for Uploads {
         prepared
     }
 
+    fn fits(&self, job: &mut Self::Job, status: u16, head: &[u8]) -> bool {
+        if !(200..300).contains(&status) {
+            return true;
+        }
+        job.sent.receipt = self.receipts.look_at(head, &job.sent.sums);
+        match job.sent.receipt {
+            Receipt::Fits | Receipt::Silent | Receipt::AnotherSum => true,
+            // Nobody can mistake the answer to one that went alone.
+            Receipt::Unclear => job.alone,
+            Receipt::OtherEtag | Receipt::OtherContents => false,
+        }
+    }
+
     fn finish(&self, answers: &mut Answers<Self::Job>) {
         self.engine.note_time(answers);
         let Answers { bytes, each } = answers;
@@ -175,7 +194,7 @@ impl Work for Uploads {
                 Ok(reply) if (200..300).contains(&reply.status) => {
                     let head = &bytes[reply.head.clone()];
                     let mut job = answer.job;
-                    let mut receipt = self.receipts.look_at(head, &job.sent.sums);
+                    let mut receipt = job.sent.receipt;
                     if receipt == Receipt::AnotherSum {
                         receipt = match Self::contents(&mut held, job.what()) {
                             Ok(contents) => self.receipts.compare(head, &contents),
@@ -196,15 +215,19 @@ impl Work for Uploads {
                         continue;
                     }
                     responded = true;
-                    if receipt == Receipt::Unclear {
-                        if !job.alone {
-                            // This time nobody can mistake the answer.
+                    match receipt {
+                        Receipt::Unclear | Receipt::OtherEtag if !job.alone => {
                             job.alone = true;
                             self.jobs.put_back(job, None);
                             continue;
                         }
                         // So the service just does not show it for this one.
-                        self.jobs.is_odd();
+                        Receipt::Unclear => self.jobs.is_odd(),
+                        Receipt::OtherEtag => {
+                            self.jobs.does_not_suit(job);
+                            continue;
+                        }
+                        _ => {}
                     }
                     let job = &job;
                     let result = self.stored(&mut held, &mut learning, job, head);
@@ -487,7 +510,10 @@ impl Engine {
             jobs: all,
             first: files.min(FIRST),
             guess: false,
-            most: self.room_for_lanes(),
+            most: match self.options.is_backblaze() {
+                true => self.room_for_lanes().min(BACKBLAZE),
+                false => self.room_for_lanes(),
+            },
             largest: SMALL as usize,
             // If a connection ends, nobody knows which of its requests the service has dealt with.
             // Files that may not be sent twice are on their way one by one, as with the SDK.
