@@ -80,6 +80,15 @@ pub(super) fn order(endpoint: Option<&str>, bucket: &str) -> Option<Order> {
     (bytes.into_iter().any(of) || test_is_ordered(endpoint?)).then_some(Order::Bytes)
 }
 
+/// Warn of a listing in ranges that did not fit together, once for each way it can fail.
+pub(super) fn warn(misfit: &engine::Misfit) {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    static WARNED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+    if !WARNED[usize::from(misfit.disorder)].swap(true, Relaxed) {
+        crate::output::diagnostic!("syq: warning: {}", misfit.warning());
+    }
+}
+
 /// Whether `bucket` is a general purpose bucket of AWS. `None` is the AWS endpoint
 /// the SDK chooses.
 pub(super) fn aws_bucket(endpoint: Option<&str>, bucket: &str) -> bool {

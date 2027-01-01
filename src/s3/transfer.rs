@@ -4062,6 +4062,9 @@ impl Engine {
                     }
                     if self.args.delete {
                         prune.scope(path.as_bytes());
+                        if matcher.is_none() && self.source_order_is_tested() {
+                            prune.relies_on(&prefix, path.as_bytes());
+                        }
                     }
                     let (found, prefix, listing) = (&mut found, &prefix, &listing);
                     Box::new(listed.into_entries().filter_map(

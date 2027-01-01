@@ -535,6 +535,10 @@ fn starts_over(backwards: bool) {
     state.from_start_only.store(!backwards, Ordering::Relaxed);
     let some = "--where=src.name = 'a' or src.path glob '**/e0?/79'";
     let counts = store.cp(&["--from", "s3://bucket", "d", some, "--as", "out"]);
+    // The user hears of it, once.
+    let said = store.said.lock().unwrap().clone();
+    let warned = said.matches("in another order than syq relies on").count();
+    assert_eq!(warned, usize::from(backwards), "{said}");
     let log = store.log();
     let whole = log.iter().filter(|entry| *entry == "LIST d/*").count();
     let starts = store.state.starts.load(Ordering::Relaxed);
@@ -598,6 +602,74 @@ fn a_request_limit_holds_for_a_listing_that_starts_over_beside_copies() {
     assert_eq!(asked(&counts, "GET"), 400);
     assert!(store.state.starts.load(Ordering::Relaxed) > 1);
     assert_eq!(store.state.most.load(Ordering::Relaxed), 4);
+}
+
+/// A listing in ranges relies on the order of keys, which most services do not document.
+/// So before pruning deletes the copy of an object that was not listed, the source is
+/// asked for it by name. If that is there after all, nothing is deleted.
+#[test]
+fn pruning_deletes_nothing_that_the_source_still_has() {
+    for (documented, ask) in [("0", true), ("1", false)] {
+        let keys: Vec<_> = (0..1500).map(|f| format!("d/{f:04}")).collect();
+        let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+        let store = listed_in(documented, &keys, 0);
+        store.cp(&["--from", "s3://bucket", "d", "--as", "out"]);
+        std::fs::create_dir(store.path("out/old")).unwrap();
+        for extra in ["out/extra", "out/old/extra"] {
+            std::fs::write(store.path(extra), "x").unwrap();
+        }
+        // The service leaves one out.
+        *store.state.unlisted_key.lock().unwrap() = Some("d/0700");
+        let prune = ["--from", "s3://bucket", "d", "--as", "out", "--prune"];
+        for more in [&["--dry-run"][..], &[]] {
+            store.state.log.lock().unwrap().clear();
+            let output = store.run(&[&prune[..], more].concat());
+            let text = output_text(&output);
+            assert_eq!(output.status.success(), !ask, "{text}");
+            let left = ask || more.contains(&"--dry-run");
+            assert_eq!(store.path("out/0700").exists(), left, "{text}");
+            assert_eq!(store.path("out/extra").exists(), left, "{text}");
+            let asks = store.log().iter().filter(|it| *it == "HEAD d/0700").count();
+            assert_eq!(asks, usize::from(ask));
+            if ask {
+                let said = ["nothing was deleted", "\"d/0700\"", "report"];
+                assert!(said.iter().all(|said| text.contains(said)), "{text}");
+            }
+        }
+        // What is really gone is deleted. Each file is asked for, and no directory.
+        *store.state.unlisted_key.lock().unwrap() = None;
+        store.cp(&prune);
+        assert!(!store.path("out/old").exists() && !store.path("out/extra").exists());
+        assert!(store.path("out/0700").exists());
+        if ask {
+            let log = store.log();
+            let asked = log.iter().filter(|it| it.contains("extra")).count();
+            assert_eq!(asked, 2, "{log:?}");
+        }
+    }
+}
+
+/// The same for a copy between buckets.
+#[test]
+fn pruning_a_bucket_deletes_nothing_that_the_source_still_has() {
+    let keys: Vec<_> = (0..1200).map(|f| format!("backup/tree/{f:04}")).collect();
+    let store = listed(&keys.iter().map(String::as_str).collect::<Vec<_>>(), 0);
+    let prune = ["--srcs-in", "backup/tree", "--prune"];
+    store.between(&prune);
+    store.put("copy/extra", b"x", &[]);
+    let there = |key: &str| store.state.objects.lock().unwrap().contains_key(key);
+    *store.state.unlisted_key.lock().unwrap() = Some("backup/tree/0700");
+    let places = ["--into", "copy", "--to", "s3://bucket"];
+    let output = store.run(&[&["--from", "s3://bucket"][..], &prune, &places].concat());
+    let text = output_text(&output);
+    let refused = !output.status.success() && text.contains("nothing was deleted");
+    assert!(refused, "{text}");
+    assert!(there("copy/0700") && there("copy/extra"), "{text}");
+    // What is really gone would be deleted.
+    *store.state.unlisted_key.lock().unwrap() = None;
+    store.between(&[&prune[..], &["--dry-run"]].concat());
+    let said = store.said.lock().unwrap().clone();
+    assert!(said.contains("1 deletion planned"), "{said}");
 }
 
 /// So does a listing in ranges, those included that began before the first object

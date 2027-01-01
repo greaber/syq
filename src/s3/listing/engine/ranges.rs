@@ -578,7 +578,7 @@ impl Ranges {
             // The whole page will show what to make of it.
             return;
         }
-        let Ok((own, over)) = self.own(at, &entries) else {
+        let Some((own, over)) = self.own(at, &entries) else {
             return;
         };
         entries.truncate(own);
@@ -599,8 +599,8 @@ impl Ranges {
     }
 
     /// How many of a range's next keys are its own, and whether the next range
-    /// begins after them.
-    fn own(&mut self, at: usize, entries: &[Entry]) -> Result<(usize, bool)> {
+    /// begins after them. `None` if they do not fit that one.
+    fn own(&mut self, at: usize, entries: &[Entry]) -> Option<(usize, bool)> {
         while let Some(next) = self.ranges.get(at + 1) {
             let after = next.after.as_deref().unwrap_or_default();
             let Some(first) = &next.first else {
@@ -621,10 +621,9 @@ impl Ranges {
             };
             // Its first key can be gone by now, but hardly all that were noted.
             let sure = self.order == Order::Documented || first.contains(&beyond.key);
-            ensure!(sure, Unordered);
-            return Ok((own, true));
+            return sure.then_some((own, true));
         }
-        Ok((entries.len(), false))
+        Some((entries.len(), false))
     }
 
     /// Note whether a guess brought `own` keys and maybe more.
@@ -680,7 +679,7 @@ impl Ranges {
         }
         let range = &mut self.ranges[at];
         if !self.order.sorted(&range.passed, &entries) {
-            return Err(LateMarkers::of(entries, Unordered.into()));
+            return Err(Misfit::of(entries, true));
         }
         if let Some(last) = entries.last() {
             range.passed.clone_from(&last.key);
@@ -690,9 +689,8 @@ impl Ranges {
         let reported = |entry: &Entry| !self.order.follows(&entry.key, &range.last);
         let told = entries.partition_point(reported);
         entries.drain(..told);
-        let (own, over) = match self.own(at, &entries) {
-            Ok(own) => own,
-            Err(error) => return Err(LateMarkers::of(entries, error)),
+        let Some((own, over)) = self.own(at, &entries) else {
+            return Err(Misfit::of(entries, false));
         };
         let ends = !over && self.ranges[at].token.is_none();
         if ends {
@@ -700,7 +698,7 @@ impl Ranges {
             self.nothing_after(at + 1);
             let more = self.ranges.len() > at + 1;
             if more && self.order != Order::Documented {
-                return Err(LateMarkers::of(entries, Unordered.into()));
+                return Err(Misfit::of(entries, false));
             }
         }
         entries.truncate(own);
@@ -1179,22 +1177,53 @@ impl Ranges {
     }
 }
 
-/// The context of a listing that fails because of a page with these markers. Copies can
-/// have begun, and need them whatever comes of the listing.
+/// Where users report what syq cannot know by itself.
+macro_rules! issues {
+    () => {
+        "https://github.com/greaber/syq/issues"
+    };
+}
+
+/// The context of a listing that fails because a page does not fit what came before it.
 #[derive(Debug)]
-pub(in crate::s3) struct LateMarkers(pub Vec<Entry>);
-impl LateMarkers {
-    fn of(mut entries: Vec<Entry>, error: anyhow::Error) -> anyhow::Error {
+pub(in crate::s3) struct Misfit {
+    /// Whether the page itself is out of order. Otherwise it does not fit another range.
+    pub disorder: bool,
+    /// The markers on it. Copies can have begun, and need them whatever comes of the
+    /// listing.
+    pub markers: Vec<Entry>,
+}
+impl Misfit {
+    fn of(mut entries: Vec<Entry>, disorder: bool) -> anyhow::Error {
         entries.retain(|entry| entry.size == 0 && entry.key.ends_with('/'));
-        match entries.is_empty() {
-            true => error,
-            false => error.context(Self(entries)),
+        anyhow::Error::new(Unordered).context(Self {
+            disorder,
+            markers: entries,
+        })
+    }
+    /// What the user should know, given that the prefix is listed again.
+    pub fn warning(&self) -> &'static str {
+        match self.disorder {
+            true => concat!(
+                "this S3 service lists names in another order than syq relies on. syq lists them again in a slower way that does not depend on it, so this run misses nothing. Other runs could. Please report this at ",
+                issues!()
+            ),
+            false => concat!(
+                "the parts of an S3 listing did not fit together, so syq lists again in a slower way. That can happen while many objects are being deleted. If nobody changes the bucket, please report this at ",
+                issues!()
+            ),
         }
     }
 }
-impl std::fmt::Display for LateMarkers {
+impl std::fmt::Display for Misfit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a page of the S3 listing did not fit the others")
+        f.write_str(match self.disorder {
+            true => concat!(
+                "this S3 service lists names in another order than syq relies on. Please report this at ",
+                issues!()
+            ),
+            false => "the parts of an S3 listing did not fit together",
+        })
     }
 }
 

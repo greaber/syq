@@ -418,6 +418,9 @@ impl<W: Write> Finder<'_, W> {
             }
             // Without ranges, it can still list by directory.
             if ordered && !denied && pattern.is_none() && self.ignore.is_none() {
+                if let Some(misfit) = error.downcast_ref() {
+                    listing::warn(misfit);
+                }
                 ordered = false;
                 continue;
             }

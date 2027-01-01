@@ -8,6 +8,9 @@ pub(super) struct Plan {
     pub claims: BTreeSet<Vec<u8>>,
     protected: BTreeSet<Vec<u8>>,
     files: BTreeSet<Vec<u8>>,
+    /// Source prefixes whose listing could leave something out if the service changed,
+    /// and the scopes that they are copied to.
+    listed: Vec<(String, Vec<u8>)>,
     /// How the destination tells the paths above apart.
     spelling: Spelling,
 }
@@ -44,6 +47,18 @@ impl Plan {
     pub fn scope(&mut self, destination: &[u8]) {
         self.scopes.push(destination.to_vec());
         self.claim(destination);
+    }
+    /// Note that what is in `destination` comes from a listing of `prefix` that relies
+    /// on more than the service documents.
+    pub fn relies_on(&mut self, prefix: &str, destination: &[u8]) {
+        self.listed.push((prefix.into(), destination.to_vec()));
+    }
+    /// The keys that would be copied to `path` if such a listing had shown them.
+    pub fn sources<'a>(&'a self, path: &'a [u8]) -> impl Iterator<Item = String> + 'a {
+        self.listed.iter().filter_map(move |(prefix, root)| {
+            let rest = std::str::from_utf8(beneath(path, root)?).ok()?;
+            (!rest.is_empty()).then(|| format!("{prefix}{rest}"))
+        })
     }
     pub fn claim(&mut self, path: &[u8]) {
         self.claims.insert(self.spelling.of_path(path).into());

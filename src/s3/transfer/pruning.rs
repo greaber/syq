@@ -7,6 +7,9 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 
+/// How many objects are looked up at once at most, within the limits for requests.
+const LOOKUPS: usize = 256;
+
 pub(super) struct Candidate {
     depth: usize,
     size: u64,
@@ -125,6 +128,36 @@ impl Engine {
         self.delete_objects(&found).await
     }
 
+    /// Whether the source is listed in an order that the service does not document.
+    pub(super) fn source_order_is_tested(&self) -> bool {
+        let bucket = self.options.route.source_bucket();
+        let bucket = bucket.unwrap_or(&self.options.bucket);
+        let order = crate::s3::listing::order(self.source_endpoint(), bucket);
+        order.is_some_and(|order| order != crate::s3::listing::engine::Order::Documented)
+    }
+
+    /// Ask the source for each object whose copy is about to be deleted because it was
+    /// not listed. A listing that relies on the order of keys could leave it out, if the
+    /// service has changed that. Asking by name does not depend on it.
+    async fn look_for_sources(&self, plan: &Plan, found: &[Candidate]) -> Result<()> {
+        let files = found.iter().filter(|candidate| candidate.kind != "dir");
+        let keys = files.flat_map(|candidate| plan.sources(&candidate.path));
+        let lookups = keys.map(|key| async {
+            let object = self.source_head(&key, false).await?;
+            anyhow::Ok(object.map(|_| key))
+        });
+        let mut lookups = stream::iter(lookups).buffer_unordered(LOOKUPS);
+        while let Some(there) = lookups.try_next().await? {
+            self.check_cancelled()?;
+            if let Some(key) = there {
+                bail!(
+                    "nothing was deleted: the source has {key:?}, but its listing left it out. If it has just been written, run the copy again. Otherwise the listing of this S3 service cannot be relied on. Please report this at https://github.com/greaber/syq/issues"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Count the planned deletions and hold them to `--max-delete`. Returns
     /// whether to go on and delete: more than the limit are all recorded as
     /// blocked, which fails the copy unless it prunes before copying.
@@ -203,6 +236,7 @@ impl Engine {
             return Ok(());
         }
         self.refuse_deleting_sources(&found).await?;
+        self.look_for_sources(&plan, &found).await?;
         if destination.is_none() && !self.args.dry_run {
             self.delete_objects(&found).await?;
         } else if self.args.dry_run {

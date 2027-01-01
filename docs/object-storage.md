@@ -199,14 +199,20 @@ stops with an error and keeps the files it has copied. Other downloads list
 everything before they copy anything, as do those from directory buckets of AWS
 or with `--prune` or `--auth-from`, and `syq mv`.
 
-With `--ignore`, for a pattern in `syq find`, and for directory buckets of AWS,
-syq divides the listing by directory instead. Ranges rely on the order in which a
-service lists keys, so it does the same for services other than AWS, Backblaze
-B2, Cloudflare R2, Google Cloud Storage and Tigris, and for `syq find` with
-`--limit` or on Cloudflare R2. When a bucket policy allows listing only the requested
-prefix and denies narrower prefixes, copies and removals then list one page
-after another. `syq find` does the same if nothing has printed yet; otherwise it
-fails and tells you to rerun with `--performance-tuning s3-requests=1`.
+Ranges rely on the order in which a service lists keys. So syq uses them only
+for AWS, Backblaze B2, Cloudflare R2, Google Cloud Storage and Tigris, and
+checks the order as it goes. If keys come in another order, it warns you and
+lists the prefix again by directory. Only AWS documents the order. For the
+others, `--prune` also asks the source for each file by name before deleting its
+copy. If the source still has one of them, syq deletes nothing and the copy
+fails.
+
+Listings are divided by directory for other services, with `--ignore`, for
+directory buckets of AWS, and for `syq find` with a pattern, with `--limit` or on
+Cloudflare R2. When a bucket policy allows listing only the requested prefix and
+denies narrower prefixes, copies and removals then list one page after another.
+`syq find` does the same if nothing has printed yet; otherwise it fails and tells
+you to rerun with `--performance-tuning s3-requests=1`.
 
 Each answer to a listing says whether more keys follow. If a service leaves
 that out, syq can't tell whether it has seen every key. Unless it can find out
