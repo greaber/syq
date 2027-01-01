@@ -581,8 +581,15 @@ async fn a_connection_in_doubt_gets_nothing_new_and_loses_nothing() {
                     rest.push(asked);
                 }
                 others.fetch_add(rest.len(), Relaxed);
-                for asked in rest {
-                    visitor.answers(&asked, "").await;
+                for (place, asked) in rest.iter().enumerate() {
+                    match place {
+                        // Maybe that was for somebody else.
+                        0 => {
+                            let no = "HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n";
+                            visitor.says(no).await;
+                        }
+                        _ => visitor.answers(asked, "").await,
+                    }
                 }
                 while visitor.asks().await.is_some() {
                     new.fetch_add(1, Relaxed);
@@ -595,7 +602,11 @@ async fn a_connection_in_doubt_gets_nothing_new_and_loses_nothing() {
     let work = numbers(COUNT);
     run(&work, port, 2).await;
     assert_eq!(answered(&work), expected(COUNT));
-    assert!(work.lost.lock().unwrap().is_empty());
+    let lost = work.lost.lock().unwrap();
+    assert!(
+        lost.iter().all(|(_, how)| how == "unread") && lost.len() < 30,
+        "{lost:?}"
+    );
     assert!(behind.load(Relaxed) > 10, "others were behind them");
     assert_eq!(seen.load(Relaxed), 0);
 }

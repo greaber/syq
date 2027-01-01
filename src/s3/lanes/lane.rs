@@ -860,6 +860,8 @@ struct Link<W: Work> {
     refuses: bool,
     /// An answer was no success. Then that can be why it ends.
     denied: bool,
+    /// [`Order::Doubtful`].
+    doubtful: bool,
     /// Nothing more can be sent, for this reason.
     broken: Option<io::Error>,
     /// It no longer counts as open, so that another can take its place.
@@ -1114,13 +1116,17 @@ impl<W: Work> Link<W> {
             }
             shared.sent.fetch_sub(1, Relaxed);
             shared.bytes.fetch_sub(sent.bytes, Relaxed);
+            let reply = Reply {
+                status: head.status,
+                head: start..start + head.length,
+                body: start + head.length..end,
+            };
             answers.each.push(Answer {
                 job: sent.job,
-                result: Ok(Reply {
-                    status: head.status,
-                    head: start..start + head.length,
-                    body: start + head.length..end,
-                }),
+                result: match good || !self.doubtful {
+                    true => Ok(reply),
+                    false => Err(Lost::Unread),
+                },
             });
             let (many, bytes) = (answers.each.len(), answers.bytes.len());
             drop(answers);
@@ -1153,7 +1159,7 @@ impl<W: Work> Link<W> {
             match order {
                 Order::Kept => {}
                 Order::Doubtful => {
-                    self.closing = true;
+                    (self.doubtful, self.closing) = (true, true);
                     self.retire();
                 }
                 Order::Broken => {
@@ -1501,6 +1507,7 @@ impl<W: Work> Lane<W> {
             closing: false,
             refuses: false,
             denied: false,
+            doubtful: false,
             broken: None,
             retired: false,
             counts_as_ready: false,

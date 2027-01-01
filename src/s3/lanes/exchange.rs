@@ -98,8 +98,9 @@ pub(in crate::s3) enum Prepared {
 pub(in crate::s3) enum Order {
     /// Nothing speaks against it.
     Kept,
-    /// It may not be kept. So the connection gets no other requests. But what is on its way has its
-    /// answers, each of which shows for itself whether it can be believed.
+    /// It may not be kept. So the connection gets no other requests. What is on its way still has its
+    /// answers, and each success shows for itself whether it can be believed. Errors do not, so those
+    /// requests are sent again.
     Doubtful,
     /// This one was for another request.
     Broken,
