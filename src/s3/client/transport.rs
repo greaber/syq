@@ -146,7 +146,10 @@ fn over(connect: Connect) -> Transport {
             .build(connect.clone())
     };
     Transport {
-        _ends: Arc::new(tcp::Ends(connect.tcp.end.clone())),
+        _ends: Arc::new(tcp::Ends {
+            end: connect.tcp.end.clone(),
+            ports: connect.tcp.ports.clone(),
+        }),
         usual: pool(usize::MAX),
         apart: pool(usize::MAX),
         fresh: pool(0),

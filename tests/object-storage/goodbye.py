@@ -4,6 +4,7 @@
 goodbye.py SYQ CASE. The mapping cases need the Python SDK. Makes a certificate with openssl.
 """
 from concurrent.futures import ThreadPoolExecutor
+import collections
 import faulthandler
 import http.server
 import json
@@ -21,8 +22,9 @@ import threading
 import time
 
 SYQ, CASE = sys.argv[1:]
-# Syq only waits for services if it has more than 300 connections at the end. To see to that, the
-# first answer waits for so many requests.
+# Syq only lets a service close first if it has more than 300 connections to it at the end, and if
+# ports have piled up. To see to that, the first answer waits for so many requests, and `pile_up`
+# leaves ports held as earlier copies would have done.
 FILES, REQUESTS, TOGETHER = 400, 340, 310
 # Shells can have SIGINT ignored in the background.
 SIGNAL = signal.SIGTERM
@@ -107,8 +109,35 @@ def environment(temp):
             'HOME': str(temp / 'home'), 'XDG_CACHE_HOME': str(temp / 'cache')}
 
 
-def serve(keeps_open=False, together=TOGETHER):
+def mac(*names):
+    return [int(n) for n in subprocess.run(['sysctl', '-n', *names], check=True, capture_output=True).stdout.split()]
+
+
+def held(port):
+    """How many ports closed connections to this server hold. A Mac only tells how many it is for all servers."""
+    if sys.platform != 'linux':
+        return mac('net.inet.tcp.tw_pcbcount')[0]
+    server = f'0100007F:{port:04X}'
+    return sum(line.split()[2:4] == [server, '06'] for line in Path('/proc/net/tcp').read_text().splitlines())
+
+
+def pile_up(listener):
+    """Leave more than a quarter of the ports held towards this server."""
+    if sys.platform == 'linux':
+        low, high = map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split())
+    else:
+        low, high = mac('net.inet.ip.portrange.first', 'net.inet.ip.portrange.last')
+    # New connections take a few of them again, as Linux allows that within a machine.
+    for _ in range((high - low + 1) // 4 + 300 - held(listener.getsockname()[1])):
+        with socket.create_connection(listener.getsockname()):
+            there, _ = listener.accept()
+        there.close()
+
+
+def serve(keeps_open=False, together=TOGETHER, piled_up=True):
     server = Server(('127.0.0.1', 0), Storage)
+    if piled_up:
+        pile_up(server.socket)
     server.keeps_open = keeps_open
     server.stored, server.endings = set(), []
     server.together, server.all_there = together, threading.Event()
@@ -121,8 +150,8 @@ def serve(keeps_open=False, together=TOGETHER):
 def check_endings(server):
     # Syq does not wait for the last 30.
     endings = list(server.endings)
-    others = [ending for ending in endings if ending != 'goodbye']
-    assert len(endings) > 300 and len(others) <= 30, (len(endings), others)
+    goodbyes = endings.count('goodbye')
+    assert goodbyes > 270 and len(endings) - goodbyes <= 30, collections.Counter(endings)
 
 
 def mapping(source, env):
@@ -223,11 +252,11 @@ def signals(temp, source, env):
 
     def copy(source, since=None, after=0):
         """Returns how syq ended and what it reported, how long it took, whether the signal found it, and the server."""
-        began, sent = time.monotonic(), False
         print(len(list(source.iterdir())), 'files, signal after', since, after, flush=True)
         together = TOGETHER if source != few else 0
-        with serve(since == 'goodbye', together) as server, ThreadPoolExecutor(1) as pool, \
+        with serve(since == 'goodbye', together, source != few) as server, ThreadPoolExecutor(1) as pool, \
                 subprocess.Popen(command(source, server), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+            began, sent = time.monotonic(), False
             try:
                 reading = pool.submit(read, child)
                 while since == 'goodbye' and not server.goodbye.wait(0.005):

@@ -1,10 +1,11 @@
 //! Which local ports connections take, and what requests do while there is none for another.
 //!
 //! Each connection to a service takes a local port, and Linux keeps that of a closed one
-//! for a minute, unless the service closes it first (see `tcp`). So a few large batches of
-//! small files soon after each other can use up all that syq may take. It leaves some to
-//! other programs where it can, as those fail without one. A request then waits until a
-//! connection that is open has nothing else to do, or until there is a port again.
+//! for a minute, unless the service closes it first. So large batches of small files soon
+//! after each other could use up all that syq may take. Once they begin to pile up, syq lets
+//! the service close first (see `tcp`). It leaves some to other programs where it can, as
+//! those fail without one. If there is none left, a request waits until a connection that is
+//! open has nothing else to do, or until there is a port again.
 //!
 //! It must not fail and try again later instead. Before a connection fails for this
 //! reason, the kernel has looked at every port, which takes long enough for another
@@ -20,7 +21,7 @@ use std::{
     collections::HashMap,
     error::Error,
     future::Future,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
         Arc, Mutex,
@@ -126,6 +127,11 @@ pub(super) async fn within_time<T>(
     }
 }
 
+/// So few connections to an address have no part in using up the ports towards it: that would
+/// take dozens of such copies in a minute. An upload can open 256 and a few more before it knows
+/// how many it needs.
+const FEW: usize = 300;
+
 /// The ports for connections to each service. One that is taken towards one of them can
 /// still be free towards another.
 #[derive(Debug, Default)]
@@ -134,9 +140,14 @@ pub(super) struct Ports {
     said: AtomicBool,
     /// Connections take this one or one above it. Any that the system chooses without it.
     pub lowest: Option<u16>,
+    /// How many of the system's ports are a quarter.
+    quarter: Option<usize>,
     /// So many connections can be made, as if there were no port for others.
     #[cfg(test)]
     room: Option<std::sync::atomic::AtomicUsize>,
+    /// As if they had piled up towards every address.
+    #[cfg(test)]
+    piled_up: bool,
 }
 #[derive(Debug, Default)]
 struct Towards {
@@ -196,10 +207,11 @@ fn has_route(address: IpAddr) -> bool {
     !connected.is_err_and(|error| lacks_route(&error))
 }
 
-/// The lowest port that connections to services take, which is the same for all syq
+/// How many of the system's ports are a quarter, and the lowest port that connections to
+/// services take, which leaves that quarter to other programs. Both are the same for all syq
 /// processes. Linux takes ports from there up to the end of its own range.
 #[cfg(target_os = "linux")]
-fn lowest() -> Option<u16> {
+fn shares() -> (Option<usize>, Option<u16>) {
     let read = |name: &str| {
         // The kernel gives as much as fits into the first read, and nothing after that. The
         // longest list, of every other port, takes 191 kB.
@@ -212,18 +224,18 @@ fn lowest() -> Option<u16> {
             .strip_suffix('\n')
             .map(str::to_owned)
     };
-    lowest_of(
-        &read("ip_local_port_range")?,
-        &read("ip_local_reserved_ports")?,
-    )
+    read("ip_local_port_range")
+        .zip(read("ip_local_reserved_ports"))
+        .and_then(|(range, reserved)| shares_of(&range, &reserved))
+        .unzip()
 }
-/// This leaves a quarter of the ports in the system's `range` to other programs. Those that
+/// A quarter of the ports in the system's `range`, and the lowest port above it. Those that
 /// are `reserved` don't count, as the system gives them to nobody.
 ///
 /// It is the lower quarter, since Linux looks there first for programs that listen on any
 /// free port with `SO_REUSEADDR`, as most servers do.
 #[cfg(target_os = "linux")]
-fn lowest_of(range: &str, reserved: &str) -> Option<u16> {
+fn shares_of(range: &str, reserved: &str) -> Option<(usize, u16)> {
     let port = |text: &str| text.parse::<u16>().ok();
     let (low, high) = range.split_once('\t')?;
     let mut free = vec![true; 1 << 16];
@@ -234,12 +246,114 @@ fn lowest_of(range: &str, reserved: &str) -> Option<u16> {
     }
     let ports = port(low)?..=port(high)?;
     let ports = || ports.clone().filter(|port| free[usize::from(*port)]);
-    ports().nth(ports().count() / 4)
+    let quarter = ports().count() / 4;
+    Some((quarter, ports().nth(quarter)?))
+}
+/// Here syq cannot choose which ports it takes.
+#[cfg(not(target_os = "linux"))]
+fn shares() -> (Option<usize>, Option<u16>) {
+    let port = |name| system(name).filter(|port| *port <= u16::MAX.into());
+    let (low, high) = (
+        port(c"net.inet.ip.portrange.first"),
+        port(c"net.inet.ip.portrange.last"),
+    );
+    let ports = low.zip(high).map(|(low, high)| low.abs_diff(high) + 1);
+    (ports.map(|ports| ports / 4), None)
 }
 #[cfg(not(target_os = "linux"))]
-fn lowest() -> Option<u16> {
-    None
+fn system(name: &std::ffi::CStr) -> Option<usize> {
+    let mut value: libc::c_int = 0;
+    let mut length = size_of_val(&value);
+    // SAFETY: this writes at most `length` bytes into `value` and sets nothing.
+    let result = unsafe {
+        let value = (&raw mut value).cast();
+        libc::sysctlbyname(
+            name.as_ptr(),
+            value,
+            &raw mut length,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let known = result == 0 && length == size_of_val(&value);
+    known.then(|| usize::try_from(value).ok()).flatten()
 }
+
+/// How many connections take a port towards an address.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Taken {
+    /// Those that this end closed first, and the service too by now.
+    held: usize,
+    all: usize,
+}
+/// How many ports closed connections hold in this network namespace, whatever they went to.
+#[cfg(target_os = "linux")]
+fn held() -> Option<usize> {
+    // IPv6 is in there as well.
+    let all = std::fs::read_to_string("/proc/net/sockstat").ok()?;
+    let mut words = all.split_ascii_whitespace();
+    words.find(|word| *word == "tw")?;
+    words.next()?.parse().ok()
+}
+/// What is taken towards each of these addresses in the same namespace.
+#[cfg(target_os = "linux")]
+fn taken<'a>(towards: impl Iterator<Item = &'a SocketAddr>) -> Vec<Taken> {
+    let mut all = towards.map(|to| (in_table(to), Taken::default())).collect();
+    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        // What it says so far counts if the rest cannot be read.
+        if let Ok(table) = std::fs::File::open(table) {
+            let _ = count(std::io::BufReader::new(table), &mut all);
+        }
+    }
+    all.into_values().collect()
+}
+/// Add what a table of the system has to what is taken `towards` each of these addresses.
+#[cfg(target_os = "linux")]
+fn count(
+    mut table: impl std::io::BufRead,
+    towards: &mut HashMap<String, Taken>,
+) -> std::io::Result<()> {
+    // The table can have tens of thousands of lines, so only one is in memory at a time.
+    let mut line = String::new();
+    while table.read_line(&mut line)? > 0 {
+        let mut fields = line.split_ascii_whitespace().skip(2);
+        if let Some(taken) = fields.next().and_then(|to| towards.get_mut(to)) {
+            taken.all += 1;
+            // `TCP_TIME_WAIT`
+            taken.held += usize::from(fields.next() == Some("06"));
+        }
+        line.clear();
+    }
+    Ok(())
+}
+#[cfg(not(target_os = "linux"))]
+fn held() -> Option<usize> {
+    system(c"net.inet.tcp.tw_pcbcount")
+}
+/// This system only tells the numbers for all addresses. They can be too high, and then a copy
+/// takes a round trip longer than it had to.
+#[cfg(not(target_os = "linux"))]
+fn taken<'a>(_: impl Iterator<Item = &'a SocketAddr>) -> Vec<Taken> {
+    let all = held().zip(system(c"net.inet.tcp.pcbcount"));
+    all.map(|(held, all)| Taken { held, all })
+        .into_iter()
+        .collect()
+}
+/// The address as the kernel's table has it: words of the network's bytes, each as a number of
+/// this machine.
+#[cfg(target_os = "linux")]
+fn in_table(address: &SocketAddr) -> String {
+    let word = |bytes: &[u8]| {
+        let bytes = bytes.try_into().expect("four bytes");
+        format!("{:08X}", u32::from_ne_bytes(bytes))
+    };
+    let ip: String = match address.ip() {
+        IpAddr::V4(ip) => word(&ip.octets()),
+        IpAddr::V6(ip) => ip.octets().chunks(4).map(word).collect(),
+    };
+    format!("{ip}:{:04X}", address.port())
+}
+
 /// Have the system take the port for this connection from the `lowest` one or above. If the
 /// system has changed its range so that this is no longer in there, or if it is older than
 /// Linux 6.3, it takes any.
@@ -265,10 +379,40 @@ pub(super) fn stay_above(socket: &tokio::net::TcpSocket, lowest: u16) {
 impl Ports {
     /// Those that syq takes, which leaves some to other programs.
     pub fn of_syq() -> Self {
+        let (quarter, lowest) = shares();
         Self {
-            lowest: lowest(),
+            lowest,
+            quarter,
             ..Self::default()
         }
+    }
+
+    /// Whether ports pile up towards one of the addresses to which a client has so many `open`
+    /// connections: closed ones hold some, and with those that are open, from whatever
+    /// program, they take more than syq leaves to others.
+    ///
+    /// This shows what a service does, so syq needs no list of them. Measured in January 2027:
+    /// if syq closes first, AWS, Backblaze B2, DigitalOcean, Hetzner and sometimes Scaleway
+    /// still send something, which frees the port at once. So they never hold many, and to wait
+    /// for them would only cost a round trip. Cloudflare R2, Google, Wasabi and Tigris send
+    /// nothing more, and each connection holds its port for a minute.
+    ///
+    /// Linux takes the same port again for a connection to another address, so each address
+    /// counts by itself.
+    pub fn pile_up(&self, open: &HashMap<SocketAddr, usize>) -> bool {
+        #[cfg(test)]
+        if self.piled_up {
+            return true;
+        }
+        let many = || open.iter().filter(|(_, open)| **open > FEW);
+        let Some(quarter) = self.quarter.filter(|_| many().next().is_some()) else {
+            return false;
+        };
+        // The number for all addresses takes no time, and is often low enough.
+        held().is_some_and(|held| held > FEW)
+            && taken(many().map(|(to, _)| to))
+                .iter()
+                .any(|taken| taken.held > FEW && taken.all > quarter)
     }
 
     /// Make a TCP connection to `to` with `connect`, and with `patience` wait for a port if
@@ -345,6 +489,13 @@ impl Ports {
     pub fn with_room(connections: usize) -> Self {
         Self {
             room: Some(connections.into()),
+            ..Self::default()
+        }
+    }
+    #[cfg(test)]
+    pub fn piled_up() -> Self {
+        Self {
+            piled_up: true,
             ..Self::default()
         }
     }
@@ -469,7 +620,85 @@ mod tests {
             ("30000\t30099", "all", None),
             ("30000\t30099", "30050-30010", None),
         ] {
-            assert_eq!(lowest_of(range, reserved), lowest, "{range} {reserved}");
+            let (quarter, above) = shares_of(range, reserved).unzip();
+            assert_eq!(above, lowest, "{range} {reserved}");
+            if (range, reserved) == ("32768\t60999", "") {
+                assert_eq!(quarter, Some(7058));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_ports_taken_towards_an_address_are_counted() {
+        let table = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:2328 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1 1
+   1: 0100007F:9C40 0100007F:2328 06 00000000:00000000 03:00001771 00000000     0        0 0 3
+   2: 0100007F:9C41 0100007F:2328 06 00000000:00000000 03:00001771 00000000     0        0 0 3
+   3: 0100007F:9C42 0100007F:2328 01 00000000:00000000 00:00000000 00000000  1000        0 2 1
+   4: 0100007F:2328 0100007F:9C43 06 00000000:00000000 03:00001771 00000000     0        0 0 3
+   5: 0100007F:9C44 0100007F:2329 06 00000000:00000000 03:00001771 00000000     0        0 0 3
+   6: 0100007F:9C45 0200007F:2328 06 00000000:00000000 03:00001771 00000000     0        0 0 3
+   7:";
+        let (here, other) = ("0100007F:2328", "0100007F:01BB");
+        let mut all = [here, other]
+            .map(|to| (to.to_owned(), Taken::default()))
+            .into();
+        count(table.as_bytes(), &mut all).unwrap();
+        assert_eq!(all[here], Taken { held: 2, all: 3 });
+        assert_eq!(all[other], Taken::default());
+    }
+
+    /// Syq looks at the addresses that it has many connections to. Connections that the service
+    /// has closed first hold no port, so they don't show that others will.
+    #[test]
+    fn ports_pile_up_towards_an_address() {
+        use std::net::{TcpListener, TcpStream};
+        // Linux can take a few of the ports again within this machine.
+        const MANY: usize = FEW + 50;
+        for host in ["127.0.0.1:0", "[::1]:0"] {
+            let Ok(listener) = TcpListener::bind(host) else {
+                eprintln!("skipped: this system has no IPv6");
+                continue;
+            };
+            let to = listener.local_addr().unwrap();
+            let pile_up = |open: usize, quarter: usize| {
+                let ports = Ports {
+                    quarter: Some(quarter),
+                    ..Ports::default()
+                };
+                ports.pile_up(&HashMap::from([(to, open)]))
+            };
+            let connect = || {
+                let here = TcpStream::connect(to).unwrap();
+                (here, listener.accept().unwrap().0)
+            };
+            for _ in 0..MANY {
+                let (here, there) = connect();
+                drop(there);
+                drop(here);
+            }
+            // Elsewhere, syq only knows the numbers for all addresses.
+            let linux = cfg!(target_os = "linux");
+            let one = connect();
+            assert!(!linux || !pile_up(FEW + 1, 0));
+            drop(one);
+            for _ in 0..MANY {
+                let (here, there) = connect();
+                drop(here);
+                drop(there);
+            }
+            let began = std::time::Instant::now();
+            while !pile_up(FEW + 1, FEW) {
+                assert!(began.elapsed() < Duration::from_secs(20), "{host}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!pile_up(FEW, FEW));
+            assert!(!linux || !pile_up(FEW + 1, MANY));
+            let _open: Vec<_> = (0..100).map(|_| connect()).collect();
+            assert!(pile_up(FEW + 1, MANY));
+            assert!(!pile_up(FEW + 1, shares().0.unwrap()));
         }
     }
 
@@ -490,6 +719,6 @@ mod tests {
             .split_whitespace()
             .map(|n| n.parse().unwrap())
             .collect();
-        assert!((ports[0]..=ports[1]).contains(&lowest().unwrap()));
+        assert!((ports[0]..=ports[1]).contains(&shares().1.unwrap()));
     }
 }

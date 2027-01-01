@@ -841,9 +841,9 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
         .build()?)
 }
 
-/// What ran on `runtime` has gone through and has let go of its connections. If there are
-/// many, let services close most of them first, which frees their ports. A signal ends this
-/// wait, and nobody waits after one.
+/// What ran on `runtime` has gone through and has let go of its connections. If services get
+/// to close them first, wait until they have closed most, which frees their ports. A signal
+/// ends this wait, and nobody waits after one.
 pub(crate) fn let_close(runtime: &tokio::runtime::Runtime) {
     use crate::process::signals;
     let Some(closed) = client::let_close() else {

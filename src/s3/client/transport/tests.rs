@@ -382,6 +382,7 @@ async fn the_service_closes_a_connection_first() {
             this && fields.nth(1) == Some("06")
         })
     };
+    let piled_up = || Arc::new(ports::Ports::piled_up());
     for http2 in [false, true] {
         let closed_first = async || {
             let (config, trust) = certified();
@@ -402,14 +403,20 @@ async fn the_service_closes_a_connection_first() {
             });
             if http2 {
                 let Connect { tcp, https, .. } = Connect::new(Arc::default(), Some(trust), false);
-                let ends = tcp::Ends(tcp.end.clone());
+                let ends = tcp::Ends {
+                    end: tcp.end.clone(),
+                    ports: piled_up(),
+                };
                 let stream = connect_to(url.parse().unwrap(), tcp, https, Some(Config::default()));
                 let stream = stream.await.unwrap();
                 assert!(uses_http2(&stream));
                 let socket = multiplex::Socket::start(stream).await.unwrap();
                 drop((ends, socket));
             } else {
-                get(&with_trust(trust), &url).await.unwrap();
+                let mut connect = Connect::new(Arc::default(), Some(trust), false);
+                connect.tcp.ports = piled_up();
+                let client = SharedHttpClient::new(over(connect));
+                get(&client, &url).await.unwrap();
             }
             let port = service.await.unwrap();
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -451,7 +458,9 @@ async fn a_connection_that_is_still_being_opened_holds_up_no_goodbye() {
     let (config, trust) = certified();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("https://{}/", listener.local_addr().unwrap());
-    let client = with_trust(trust);
+    let mut connect = Connect::new(Arc::default(), Some(trust), false);
+    connect.tcp.ports = Arc::new(ports::Ports::piled_up());
+    let client = SharedHttpClient::new(over(connect));
     let (asked, first_asked) = tokio::sync::oneshot::channel::<()>();
     let service = tokio::spawn(async move {
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
