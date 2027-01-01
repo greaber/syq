@@ -1092,6 +1092,9 @@ pub(crate) const DIRECTIVE_STDIN: &str = "SYQ_INTERNAL_NATIVE_DIRECTIVE";
 const ENTRY_KEY_PLACEHOLDER: &str = "IdentityFile=none";
 /// Set when a coordinator's `--max-delete` is the approving machine's limit.
 pub(crate) const MAX_DELETE_FROM_APPROVER: &str = "SYQ_INTERNAL_NATIVE_MAX_DELETE_FROM_APPROVER";
+/// Set where a restricted receiver coordinates a copy for a machine that has no other access
+/// to this account, and sees the coordinator's output.
+pub(crate) const RESTRICTED_REQUESTER: &str = "SYQ_INTERNAL_NATIVE_RESTRICTED_REQUESTER";
 /// The longest entry key a coordinator reads: a 16,384-bit RSA key.
 pub(crate) const MAX_ENTRY_KEY_BYTES: usize = 16 * 1024;
 
@@ -3234,6 +3237,7 @@ pub(crate) fn coordination_command(
         (DIRECTIVE_STDIN, frame.destination.len().to_string()),
         (RECEIVER_KNOWN_HOSTS, peer.known_hosts.clone()),
         (REQUESTER_STDIN, "0".to_owned()),
+        (RESTRICTED_REQUESTER, "1".to_owned()),
         (
             crate::destination_results::relay::TOKEN_ENV,
             frame.results_token.clone(),

@@ -439,15 +439,19 @@ impl Tuning {
         self.requests.configure(initial, ceiling, gradual);
     }
     /// Go on with this many requests as soon as the first ones show that the path is `fast`,
-    /// or `faster` than 10 Gbit/s, for which the number of requests is worked out.
+    /// or so much `faster` than 10 Gbit/s, for which their number is worked out, that more pay.
     pub fn widen_if_fast(&self, fast: Option<usize>, faster: usize) {
         let (sockets, upload) = (self.control.ahead.sockets.clone(), self.upload);
+        let plenty = match upload {
+            true => widening::PLENTY_SENT,
+            false => widening::PLENTY,
+        };
         let moved = move || match upload {
             true => sockets.sent(),
             false => sockets.received(),
         };
         let most = widening::Most { fast, faster };
-        self.requests.widen_if(widening::speed(moved), most);
+        self.requests.widen_if(widening::speed(plenty, moved), most);
     }
     /// Do that now, as later files are others than the start was for.
     pub fn widen_now(&self) {

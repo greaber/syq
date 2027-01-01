@@ -4,6 +4,7 @@ use super::run::{is_id, new_start};
 use super::serve::Watcher;
 use super::servers::{remember, start, Answer, Options, Remembered, AGAIN, NO_CONNECTION};
 use super::*;
+use crate::progress::ago;
 use anyhow::{anyhow, bail};
 use clap::{CommandFactory, FromArgMatches};
 use std::cell::{Cell, RefCell};
@@ -519,15 +520,6 @@ fn print(some: &[u8]) -> Result<()> {
 fn plain(text: &str) -> String {
     let shown = |ch: char| if ch.is_control() { '\u{fffd}' } else { ch };
     text.chars().map(shown).collect()
-}
-
-fn ago(seconds: u64) -> String {
-    match seconds {
-        0..=119 => format!("{seconds} s"),
-        120..=7199 => format!("{} min", seconds / 60),
-        7200..=172_799 => format!("{} h", seconds / 3600),
-        _ => format!("{} days", seconds / 86_400),
-    }
 }
 
 fn show(server: Option<&str>, entries: &[Entry], json: bool) -> Result<()> {
