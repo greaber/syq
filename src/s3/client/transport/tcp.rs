@@ -77,7 +77,7 @@ pub(in crate::s3) fn let_close() -> Option<impl Future<Output = ()>> {
             closed.await;
         }
     };
-    (OPEN.load(SeqCst) > FEW).then(|| async {
+    (OPEN.load(SeqCst) > FEW).then_some(async {
         let _ = timeout(LONGEST, most_closed).await;
     })
 }
