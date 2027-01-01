@@ -493,14 +493,24 @@ pub(crate) struct SmallPut {
     pub clone_of: Option<Box<CloneOf>>,
 }
 
+/// How the receiver takes a small file from a registered source.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SmallCopy {
+    /// Try a clone, with the usual fallbacks on refusal.
+    TryClone,
+    /// Use the same buffered I/O as when the sender supplies the data.
+    Read,
+}
+
 /// A source file on the receiver's own machine, whose contents the receiver
-/// clones instead of being sent them. It fails with `WireIoKind::NotCloned`
-/// unless the file is still as the scan found it, also once it is cloned.
+/// copies instead of being sent them. It fails with `WireIoKind::NotCloned`
+/// unless the file is still as the scan found it, also once it is copied.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub(crate) struct CloneOf {
     pub source: RegisteredPath,
     pub scanned: FileFingerprint,
     pub mtime: (i64, u32),
+    pub method: SmallCopy,
 }
 
 impl SmallPut {

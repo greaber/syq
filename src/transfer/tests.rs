@@ -780,7 +780,7 @@ fn pipeline_worker(
         itemize: false,
         itemize_root_name: Vec::new(),
         source_removals: None,
-        clones_small_files: Default::default(),
+        small_file_copies: Default::default(),
         unclonable_devices: Default::default(),
         moving: false,
         numbered_devices: Default::default(),
@@ -7293,9 +7293,10 @@ fn a_checked_copy_below_a_mount_must_be_on_the_planned_source_device() {
     opts.numbered_destination.set(2).unwrap();
     let digest = Digest::hash_bytes(HashAlgorithm::Sha256, b"contents");
     opts.mapping_expected_hashes = [(name, digest)].into();
-    let _ = opts.clones_small_files.set(SmallFileClones {
-        all: false,
+    let _ = opts.small_file_copies.set(SmallFileCopies {
+        clone_all: false,
         checked_from: Some(1),
+        read_from: None,
     });
     assert!(worker.fast_eligible(0));
     // Both devices are local, but only device 1 is the source root.
