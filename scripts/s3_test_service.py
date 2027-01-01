@@ -37,19 +37,21 @@ ordered service.
 
 Each nonzero method wait adds a constant delay before forwarding to the
 store. For PUT, the proxy first reads up to 1 MiB. Use objects smaller
-than that. Local proxy and store work costs extra. There is no model of
-how response times vary between requests or change under load.
+than that. A PUT can complete after the client sends the body and disconnects.
+Check the stored data after an interrupted transfer. Local proxy and store
+work costs extra. There is no model of how response times vary between
+requests or change under load.
 
 Calibrate these separately against cold and reused connections. A replay
 doesn't measure how many connections a provider takes, or reproduce its
 congestion control. Check a whole copy against independent observations.
 A slow proxy or a full queue can limit the copy. Look at delays, drops and
-resends before drawing conclusions about the client. The summary counts
-listings that took longer to prepare than their configured wait and shows
-the largest overrun. For each delayed method, check the median, 99th
-percentile and maximum extra wait in ms, including time queued at the timer.
-The timer has millisecond resolution. It flags overload when the 99th
-percentile exceeds both 5 ms and 10% of the requested delay. The command
+resends before drawing conclusions about the client. For delayed listings,
+the summary shows how late the headers were ready to send. For other waits,
+check the median, 99th percentile and maximum extra time in ms, including time
+queued at the timer. The timer has millisecond resolution. It flags overload
+when a listing or a method's 99th percentile exceeds the requested delay by
+both 5 ms and 10%. Unexpected disconnects also make timings suspect. The command
 can still check the files. Lower concurrency or use a quieter machine before
 comparing speeds. TCP retransmissions include local traffic and
 can occur without drops on the simulated path.
@@ -311,11 +313,12 @@ def fetch(uri, headers):
     if not hasattr(connections, "store"):
         connections.store = http.client.HTTPConnection(LOOPBACK, 9000, timeout=30)
     store = connections.store
-    reused = store.sock is not None
+    retry = store.sock is not None
     while True:
         try:
             store.request("GET", uri, headers=headers)
             reply = store.getresponse()
+            retry = False
             body = reply.read()
             if reply.getheader("Content-Encoding") == "gzip":
                 body = gzip.decompress(body)
@@ -324,9 +327,9 @@ def fetch(uri, headers):
             # Silo can close an idle connection. Retry that LIST here so
             # Caddy doesn't have to repeat it as a warm request.
             store.close()
-            if not reused:
+            if not retry:
                 raise ToolError("local store failed to answer a listing") from e
-            reused = False
+            retry = False
         except Exception:
             store.close()
             raise
@@ -404,11 +407,13 @@ async def pages(reader, writer, p, seen, stats):
             body, count = page_body(body, p)
         wait = (p.list_ms + p.names_ms * count / 1000 + cold * p.first_list_ms) / 1000
         left = started + wait - time.monotonic()
-        if left < 0 and wait:
-            stats["late_pages"] += 1
-            stats["max_list_overrun_ms"] = max(stats["max_list_overrun_ms"], round(-left * 1000, 3))
         await asyncio.sleep(max(0, left))
         now = time.monotonic()
+        if wait:
+            extra = max(0, round((now - started - wait) * 1000, 3))
+            stats["max_list_overrun_ms"] = max(stats["max_list_overrun_ms"], extra)
+            if extra > max(5, wait * 1000 / 10):
+                stats["late_pages"] += 1
         headers = "Transfer-Encoding: chunked" if p.chunked else f"Content-Length: {len(body)}"
         writer.write(f"HTTP/1.1 {status} Response\r\nContent-Type: application/xml\r\n{headers}\r\n\r\n".encode())
         gap = (p.page_ms + cold * p.first_page_ms) / 1000 * count / 1000
@@ -526,7 +531,7 @@ async def serve(p, command, root, host, children):
             stats[label + "_drops"] = q["drops"]
             stats[label + "_bytes"] = q["bytes"]
         delays = {key: wait_summary(counts, waits[key]) for key, counts in overruns.items()}
-        if any(d["overloaded"] for d in delays.values()):
+        if stats["late_pages"] or any(d["overloaded"] for d in delays.values()):
             print("S3 test service overloaded. Discard these timings.", file=sys.stderr)
         print("S3 test service", json.dumps(dict(stats, delay_overrun_ms=delays)), file=sys.stderr)
         if status:

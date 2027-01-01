@@ -146,6 +146,17 @@ class Profiles(unittest.TestCase):
             constructor.assert_called_once()
             constructor.return_value.request.assert_called_with("GET", "/?list-type=2", headers=headers)
 
+    def test_do_not_retry_an_interrupted_error_reply(self):
+        with mock.patch.object(service, "connections") as cache:
+            store = cache.store
+            reply = mock.Mock(status=503)
+            reply.read.side_effect = ConnectionResetError
+            store.getresponse.return_value = reply
+            with self.assertRaises(service.ToolError):
+                service.fetch("/?list-type=2", {})
+            store.request.assert_called_once()
+            store.close.assert_called_once()
+
     def test_retry_only_a_stale_listing_connection_and_only_once(self):
         reply = mock.Mock(status=200)
         reply.getheader.return_value = None
@@ -226,6 +237,20 @@ class Listing(unittest.IsolatedAsyncioTestCase):
         reader.feed_data(b"PUT /bucket/key HTTP/1.1\r\nHost: test\r\n\r\n")
         with self.assertRaisesRegex(ValueError, "unexpected delay request"):
             await service.pause(reader, mock.Mock(), PROFILE.waits(), {}, collections.Counter())
+
+    async def test_count_late_first_bytes_even_when_the_listing_was_ready(self):
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"GET /?list-type=2 HTTP/1.1\r\nX-Test-Port: 2145\r\n\r\n" * 2)
+        reader.feed_eof()
+        stats = collections.Counter()
+        with (mock.patch.object(service, "fetch", return_value=(200, PAGE)),
+              mock.patch.object(service, "time") as clock,
+              mock.patch.object(service.asyncio, "sleep")):
+            clock.monotonic.side_effect = [0, .001, .400, 1, 1.002, 1.103]
+            profile = service.Profile("h1", 6, 1000, list_ms=100)
+            await service.pages(reader, mock.Mock(drain=mock.AsyncMock()), profile, set(), stats)
+        self.assertEqual(stats["late_pages"], 1)
+        self.assertEqual(stats["max_list_overrun_ms"], 300)
 
     async def test_pace_both_short_and_long_pages_on_first_and_reused_ports(self):
         for padding in (0, 17000):
