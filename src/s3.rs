@@ -473,6 +473,17 @@ impl Options {
             .is_some_and(|host| host.ends_with(".backblazeb2.com"))
     }
 
+    /// Whether the service is known to refuse an upload that must not replace
+    /// anything (`If-None-Match: *`, or what [`google`] makes of it) where there is
+    /// something. Not every bucket of AWS is known to: some stand for something else,
+    /// such as a function.
+    pub fn keeps_what_is_there(&self) -> bool {
+        listing::aws_bucket(self.endpoint.as_deref(), &self.bucket)
+            || self.is_cloudflare()
+            || self.is_tigris()
+            || self.is_google()
+    }
+
     pub fn is_google(&self) -> bool {
         self.endpoint_host()
             .is_some_and(|host| host.ends_with(".googleapis.com"))
@@ -480,6 +491,11 @@ impl Options {
 
     pub fn is_cloudflare(&self) -> bool {
         self.endpoint.as_deref().is_some_and(is_cloudflare)
+    }
+
+    /// Whether the user has given headers for any requests.
+    pub fn has_headers(&self) -> bool {
+        !self.headers.is_empty() || !self.write_headers.is_empty()
     }
 
     pub fn headers_for<'a>(

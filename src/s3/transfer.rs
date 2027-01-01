@@ -1,4 +1,5 @@
 use super::Route;
+mod at_once;
 mod authorization;
 mod checkpoint;
 pub(in crate::s3) mod comparison;
@@ -465,6 +466,8 @@ struct PreparedUpload {
     payload: Option<Payload>,
     metadata: Metadata,
     must_be_new: bool,
+    /// Try only once, as others will follow.
+    once: bool,
     multipart: Option<PreparedMultipart>,
     metadata_update: Option<super::metadata_copy::Prepared>,
 }
@@ -907,6 +910,22 @@ impl Engine {
             if !self.args.delete {
                 unchanged = self.take_unchanged(&mut plan);
             }
+            let regular = |sources: &[Source]| -> u64 {
+                let files = sources.iter().filter(|s| s.kind() == ObjectKind::File);
+                files.map(|source| source.meta.len).sum()
+            };
+            let several = plan.len() > 1;
+            let (mut files, mut bytes) = (0, 0);
+            if !listed && self.sends_at_once(&plan) {
+                (files, bytes) = (plan.len(), regular(&plan));
+                let all = (files + unchanged.len(), bytes + regular(&unchanged));
+                self.progress.files_total.store(all.0 as u64, Relaxed);
+                self.progress.bytes_total.store(all.1, Relaxed);
+                // What is left is copied as if there had been nothing else.
+                plan = self.send_new(plan).await?;
+                files -= plan.len();
+                bytes -= regular(&plan);
+            }
             // The listing that follows the plan first makes sure that there is
             // something to list. After the one above, a few files are sooner
             // asked about at once.
@@ -915,7 +934,7 @@ impl Engine {
                 .filter(|source| self.remembered_upload(source).is_none())
                 .filter(|source| !recall::Compared::shown(*source, &self));
             let many = discovery::BACKGROUND_KEYS;
-            if !listed || unknown.take(many).count() == many {
+            if several && !plan.is_empty() && (!listed || unknown.take(many).count() == many) {
                 self.discover_destination(&mut plan, &prune.scopes, |source| {
                     source.key.as_str().into()
                 })
@@ -937,16 +956,12 @@ impl Engine {
             };
             self.progress
                 .files_total
-                .store((plan.len() + unchanged.len()) as u64, Relaxed);
+                .store((files + plan.len() + unchanged.len()) as u64, Relaxed);
             // Only multipart sources can retain a file. Count them while
             // totaling bytes so small neighbors need no reserved slots.
             let mut largest = 0;
             let mut multipart_files = 0;
-            let mut bytes = unchanged
-                .iter()
-                .filter(|source| source.kind() == ObjectKind::File)
-                .map(|source| source.meta.len)
-                .sum();
+            bytes += regular(&unchanged);
             for source in &plan {
                 largest = largest.max(source.meta.len);
                 if source.kind() == ObjectKind::File {
@@ -1729,7 +1744,7 @@ impl Engine {
         key: impl for<'a> Fn(&'a T) -> std::borrow::Cow<'a, str>,
     ) -> Result<()> {
         // A copy between buckets may have listed all of it beside the source.
-        if plan.len() < 2 || (!self.args.delete && self.upload_keys.get().is_some()) {
+        if !self.args.delete && self.upload_keys.get().is_some() {
             return Ok(());
         }
         if self.args.existing || self.args.ignore_existing {
@@ -2136,6 +2151,7 @@ impl Engine {
             payload: None,
             metadata,
             must_be_new: false,
+            once: false,
             multipart: None,
             metadata_update: Some(update),
         })))
@@ -2666,6 +2682,7 @@ impl Engine {
             payload,
             metadata,
             must_be_new,
+            once: false,
             multipart,
             metadata_update: None,
         };
@@ -2720,18 +2737,23 @@ impl Engine {
             payload,
             metadata,
             must_be_new,
+            once,
             multipart,
             metadata_update: _,
         } = prepared;
         let _interval = self.progress.copying_interval();
         // The service's time just before the request that stores the object.
         let sending;
+        let started = std::time::Instant::now();
         let etag = if size <= part_size || source.kind() != ObjectKind::File {
             let checksum = checksums.first().map(String::as_str);
             let mut slot = self.tuning.requests.acquire().await;
             sending = self.tuning.service_clock();
-            let sent = self
-                .upload_request(&source.key, None, algorithm, checksum, &slot)
+            let mut request = self.upload_request(&source.key, None, algorithm, checksum, &slot);
+            if once {
+                (request.retries, request.outage) = (0, None);
+            }
+            let sent = request
                 .send(
                     async {
                         let body = request_payload(payload.as_ref(), &source).await?;
@@ -3084,7 +3106,12 @@ impl Engine {
             source.open()?;
         }
         if let Some(seen) = self.seen.get() {
-            let sent = sending..=self.tuning.service_clock();
+            let now = self.tuning.service_clock();
+            // Without a response before this one, the upload tells the time itself.
+            let sent = match sending {
+                i64::MIN => now.saturating_sub(started.elapsed().as_secs() as i64 + 1)..=now,
+                sending => sending..=now,
+            };
             seen.uploaded(&source.key, size, etag.as_deref(), &metadata, sent);
         }
         Ok(Outcome::Copied(size))

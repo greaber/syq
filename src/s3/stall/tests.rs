@@ -197,7 +197,7 @@ async fn a_copy_that_stands_still_says_so_once_and_again_after_it_went_on() {
     for ((at, message), began) in said.iter().zip([0, 100]) {
         assert!((began + 9..=began + 12).contains(at), "{said:?}");
         assert!(message.starts_with("no S3 request has succeeded for 10 s: "));
-        let end = " failed and are being tried again. Last error: no local port was free for another connection";
+        let end = " failed and are being tried again. Last error: there was no local port to spare for another connection";
         assert!(message.ends_with(end), "{message}");
     }
     let stalled = stalled().as_secs();
