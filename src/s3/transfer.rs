@@ -1064,6 +1064,7 @@ impl Engine {
                     self.prune(std::mem::take(&mut prune), None).await?;
                 }
                 let mut position = 0..;
+                let begins_beside = !several && !listed && self.begins_beside(&plan);
                 let copied = parallel(plan, workers, |source| {
                     let index = position.next().unwrap();
                     let listed = self.listed(index, &source.key);
@@ -1077,7 +1078,10 @@ impl Engine {
                         let listed = listed.await;
                         engine.check_cancelled()?;
                         let expected = source.expected_hash.as_ref().cloned();
-                        let result = engine.upload(source, listed, multipart_files, index).await;
+                        let result = match begins_beside {
+                            true => engine.upload_beside(source, multipart_files, index).await,
+                            false => engine.upload(source, listed, multipart_files, index).await,
+                        };
                         engine.settle(&label, &key, kind, &result, expected.as_ref());
                         Ok(())
                     }
@@ -3193,6 +3197,22 @@ impl Engine {
             }
         }
     }
+    /// Abort the upload in parts that `state` records, and forget it.
+    async fn abort_recorded_upload(&self, state: &State, key: &str, id: &str) -> Result<()> {
+        let abort = super::cancel::abort_upload(&self.client, &self.options.bucket, key, id);
+        match abort.await {
+            Ok(_) => {}
+            Err(error)
+                if error
+                    .raw_response()
+                    .is_some_and(|r| r.status().as_u16() == 404) => {}
+            Err(error) => {
+                return Err(client::request_error("S3 AbortMultipartUpload", error))
+                    .context("abort obsolete multipart upload")
+            }
+        }
+        state.clear()
+    }
     async fn abort_unrecorded_upload(&self, key: &str, upload_id: &str) {
         let abort = super::cancel::abort_upload(&self.client, &self.options.bucket, key, upload_id);
         if let Err(error) = abort.await {
@@ -3244,24 +3264,8 @@ impl Engine {
                 || old.algorithm != algorithm
                 || !multipart::fits(&self.options, &old.upload_id, must_be_new)
             {
-                let abort = super::cancel::abort_upload(
-                    &self.client,
-                    &self.options.bucket,
-                    &source.key,
-                    &old.upload_id,
-                );
-                match abort.await {
-                    Ok(_) => {}
-                    Err(error)
-                        if error
-                            .raw_response()
-                            .is_some_and(|r| r.status().as_u16() == 404) => {}
-                    Err(error) => {
-                        return Err(client::request_error("S3 AbortMultipartUpload", error))
-                            .context("abort obsolete multipart upload")
-                    }
-                }
-                state.clear()?;
+                self.abort_recorded_upload(&state, &source.key, &old.upload_id)
+                    .await?;
                 previous = None;
             }
         }

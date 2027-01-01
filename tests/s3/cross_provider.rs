@@ -3197,6 +3197,8 @@ mod provider_copies;
 
 // Only a debug build takes this store for one that speaks HTTPS.
 #[cfg(debug_assertions)]
+#[path = "cross_provider/begun_beside.rs"]
+mod begun_beside;
 #[path = "cross_provider/large_uploads.rs"]
 mod large_uploads;
 #[cfg(debug_assertions)]

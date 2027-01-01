@@ -9,6 +9,9 @@
 //! That needs a service that keeps to the condition. Some ignore it, and would
 //! replace what is there.
 //!
+//! The upload of a single large file, in parts, begins beside the question. That needs
+//! no condition.
+//!
 //! Files that are there already are sent in vain, which takes longest on a slow
 //! path. So only little is sent like this, and each name just once from a machine.
 //! The names are noted before that. A copy that is repeated every minute asks first
@@ -68,6 +71,60 @@ impl Engine {
         let bucket = format!("{endpoint}\n{}", self.options.bucket);
         let keys = plan.iter().map(|source| source.key.as_str());
         note(&directory.join("syq/s3-sent"), &bucket, keys)
+    }
+    /// Whether to begin the upload of the only file of `plan` beside the question what is
+    /// there, if it goes in parts. The parts wait for the answer, so no more than the
+    /// request that begins it is in vain, and the one that ends it. Not if syq reads all
+    /// of the file before that.
+    pub(super) fn begins_beside(&self, plan: &[Source]) -> bool {
+        let [source] = plan else { return false };
+        let endpoint = self.options.endpoint.as_deref();
+        source.kind() == ObjectKind::File
+            && source.object_size() > self.part_size(source.object_size())
+            && source.expected_hash.is_none()
+            && self.authorization.is_none()
+            && !self.args.dry_run
+            && !self.args.delete
+            && !self.args.copy_policy.moving
+            && !self.args.checksum
+            && !self.args.hashing.transfer_integrity
+            && Algorithm::for_upload(endpoint, false) == Algorithm::None
+            && !crate::s3::checksum::plain_http(endpoint)
+            && discovery::trusts_absence(&self.args)
+            // An unfinished one goes on only if it is wanted.
+            && State::peek::<serde::de::IgnoredAny>(&self.identity(&source.key, "upload"))
+                .is_none()
+            && self.are_new(plan).unwrap_or(false)
+    }
+    /// Upload `source`, beginning beside the question what is there.
+    pub(super) async fn upload_beside(
+        self: &Arc<Self>,
+        source: Source,
+        multipart_files: usize,
+        index: usize,
+    ) -> Result<Outcome> {
+        let begun = self.prepare_upload(source.clone(), Listed::Absent, multipart_files, None);
+        let there = self.upload_head(&source.key, false, None);
+        let (begun, there) = tokio::join!(begun, there);
+        match (begun, there) {
+            (Ok(begun), Ok(None)) => return self.execute_upload(begun).await,
+            (Ok(UploadPreparation::Ready(begun)), _) => self.abandon(&begun).await?,
+            _ => {}
+        }
+        // What went wrong goes wrong again if the file is still wanted.
+        self.upload(source, Listed::Unknown, multipart_files, index)
+            .await
+    }
+    /// End an upload in parts that has just begun.
+    async fn abandon(&self, begun: &PreparedUpload) -> Result<()> {
+        let key = &begun.source.key;
+        if let Some(multipart) = begun.multipart.as_ref().filter(|begun| begun.recorded) {
+            let state = State::open(&self.identity(key, "upload"))?;
+            let id = &multipart.upload.upload_id;
+            return self.abort_recorded_upload(&state, key, id).await;
+        }
+        self.abort_unrecorded_preparation(begun).await;
+        Ok(())
     }
     /// Upload the files of `plan` if nothing has their keys. Returns those that were not
     /// stored, for whatever reason. Each has just one attempt, or none after another has
