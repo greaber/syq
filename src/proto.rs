@@ -1578,6 +1578,8 @@ pub(crate) enum WireRequest<Data> {
     CompareDirectories {
         groups: Vec<DirectoryGroup>,
         rule: CompareRule,
+        /// The most time to spend on it.
+        most: std::time::Duration,
     },
     /// Inspect and, when requested, create/adjust the write target for `path`.
     /// Returns Prepared with the private size observed before adjustment and
@@ -2442,7 +2444,8 @@ pub(crate) enum WireResponse<Data> {
         /// the caller must apply directory changes before inspecting leaves.
         others: Option<Vec<Option<Entry>>>,
     },
-    DirectoriesCompared(ComparedGroups),
+    /// For each group of `CompareDirectories`.
+    DirectoriesCompared(Vec<ComparedGroup>),
     Applied(Vec<ApplyResult>),
     /// `Applied` for small files on a network filesystem.
     AppliedInTurns(Vec<ApplyResult>, DirectoryTurns),
@@ -2996,8 +2999,9 @@ pub(crate) struct FoundEntries {
 /// What a copy compares of an entry that is there already (`tree_digest`).
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CompareRule {
-    /// Of files and symlinks. The time of a file always counts.
-    pub flags: u8,
+    /// Of files. Their time always counts.
+    pub file_flags: u8,
+    pub link_flags: u8,
     /// Of the directories themselves.
     pub directory_flags: u8,
     /// The time of a file counts more precisely than by the second.
@@ -3009,56 +3013,22 @@ pub(crate) struct CompareRule {
 pub(crate) struct DirectoryGroup {
     #[serde(with = "crate::wire_budget::budgeted_vec_bytes")]
     pub directories: Vec<PathBytes>,
-    /// How many entries they have in the source. The receiver gives up on a directory
-    /// that has many more.
+    /// How many entries they have in the source. With more, they are not the same.
     pub entries: u32,
     /// Of all of them, in this order.
     pub digest: crate::tree_digest::TreeDigest,
 }
 
-/// Reply to `CompareDirectories`.
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
-pub(crate) struct ComparedGroups {
-    /// In the order of the request.
-    pub groups: Vec<ComparedGroup>,
-    /// A file in them has another name, which can be anywhere. So a change elsewhere can
-    /// change what was found here.
-    pub linked: bool,
-    /// The devices that everything in them is on.
-    pub devices: Vec<u64>,
-}
-
-impl ComparedGroups {
-    fn size_hint(&self) -> usize {
-        let listed = self.groups.iter().map(|group| match group {
-            ComparedGroup::Differs(directories) => directories
-                .iter()
-                .flat_map(|it| it.directory.iter().chain(&it.entries))
-                .map(Entry::size_hint)
-                .sum(),
-            _ => 1,
-        });
-        listed.sum::<usize>() + 16 * self.devices.len() + 32
-    }
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ComparedGroup {
     /// The copy has nothing to do in these directories.
-    Same,
-    /// All that there is in each of them.
-    Differs(Vec<ListedDirectory>),
-    /// It is for the planner to ask. Something could not be read, is no directory, or
-    /// is too much to tell.
-    Unknown,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub(crate) struct ListedDirectory {
-    /// None if it is missing.
-    pub directory: Option<Entry>,
-    /// By name, which is the path of each, in byte order.
-    pub entries: Vec<Entry>,
+    Same {
+        /// A file in them has another name, which can be anywhere. So a change elsewhere
+        /// can change one here.
+        linked: bool,
+    },
+    /// Or it could not be told.
+    Differs,
 }
 
 /// A destination directory that was missing, now registered.
@@ -3661,7 +3631,7 @@ impl SizeHint for Response {
                 directories,
                 others,
             } => directories.len() * 96 + others.as_ref().map_or(0, |items| items.len() * 96) + 32,
-            Response::DirectoriesCompared(compared) => compared.size_hint(),
+            Response::DirectoriesCompared(groups) => groups.len() * 2 + 16,
             Response::Hashes(v) | Response::HeldHashes { hashes: v, .. } => v.len() * 32 + 24,
             Response::SeededBasis(seed) => seed.hashes.len() * 32 + 24,
             Response::DestinationResults(v) => v.len() + 16,

@@ -258,8 +258,6 @@ fn signed_tcp_congestion_requires_the_exact_approved_algorithm() {
     assert!(authority.authorize(&mut paced, true).is_err());
 }
 
-/// Each request these merged variants replaced stays refused on a
-/// restricted destination with its old message, whatever its flags.
 /// Comparing whole directories would tell what else is in them, which a lookup of
 /// names does not.
 #[test]
@@ -272,17 +270,21 @@ fn a_restricted_receiver_compares_no_directories() {
         digest: Default::default(),
     };
     let rule = crate::proto::CompareRule {
-        flags: 0,
+        file_flags: 0,
+        link_flags: 0,
         directory_flags: 0,
         nanoseconds: false,
     };
     let groups = vec![group];
-    let mut request = Request::CompareDirectories { groups, rule };
+    let most = std::time::Duration::from_secs(1);
+    let mut request = Request::CompareDirectories { groups, rule, most };
     for control in [true, false] {
         assert!(authority.authorize(&mut request, control).is_err());
     }
 }
 
+/// Each request these merged variants replaced stays refused on a
+/// restricted destination with its old message, whatever its flags.
 #[test]
 fn completion_and_operator_directory_requests_stay_refused_for_every_flag() {
     let temporary = crate::test_support::tempdir().unwrap();

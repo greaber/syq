@@ -333,12 +333,6 @@ impl Planner<'_> {
         let base = join(dst_root, sub);
         // `plan_batch` drops what `--where` leaves out before it maps the
         // batch, so the lookup leaves the same entries out.
-        // Otherwise the lookup would ask what is about to be known.
-        let paths = entries.iter().map(|entry| join(&base, &entry.path));
-        let paths: Vec<_> = self.compared.iter().flat_map(|_| paths.clone()).collect();
-        if self.await_compared(paths.iter().zip(entries)).is_err() {
-            return;
-        }
         let filtered = self.filters_scanned_entries();
         #[cfg(debug_assertions)]
         let filtered = filtered && std::env::var_os("SYQ_TEST_EARLY_LOOKUPS_UNFILTERED").is_none();

@@ -842,6 +842,9 @@ struct SmallFileCopies {
     read_from: Option<u64>,
 }
 
+/// An option that makes the copy act on an entry which looks like its source has to
+/// be known to `compare_rule`, which otherwise leaves such entries out of the plan's
+/// lookups.
 pub struct Opts {
     /// Worker paths are relative to the selected source base. Keep that
     /// context for verbose output without changing the registered paths.
@@ -1752,26 +1755,42 @@ fn passes_over_unchanged(opts: &Opts) -> bool {
         && opts.expressions.update.is_none()
 }
 
-/// What a copy compares that can do so by directories (`compared`).
+/// What a copy compares that can do so by directories (`compared`). None if an option
+/// can make it act on an entry that looks like its source in all of this.
 fn compare_rule(opts: &Opts) -> Option<CompareRule> {
+    use crate::cli::IfExists;
     let only_by_plan = !opts.recursive
         // These need to know the very file that is there.
         || opts.moving
         || opts.source_removals.is_some()
         || opts.snapshots.enabled()
         || opts.inode_preservation.any()
+        || !opts.mapping_metadata.is_empty()
+        || !opts.mapping_expected_hashes.is_empty()
         // They would mostly differ, as this compares times.
         || !passes_over_unchanged(opts)
         || opts.size_only;
     let all = flags::MODE | flags::OWNER | flags::GROUP | flags::TIMES;
-    let flags = opts.matching_flags & all;
-    (!only_by_plan).then_some(CompareRule {
-        flags,
+    let flags = opts.matching_flags;
+    if only_by_plan || flags & !all != 0 {
+        return None;
+    }
+    // A link that is newer than its source is told of, whatever it leads to.
+    let link_flags = match opts.if_exists {
+        Some(IfExists::UpdateIfOlder) => flags | flags::TIMES,
+        None
+        | Some(IfExists::Update | IfExists::Keep | IfExists::Error | IfExists::ErrorIfDifferent) => {
+            flags
+        }
+    };
+    Some(CompareRule {
+        file_flags: flags,
+        link_flags,
         directory_flags: match opts.preserve_existing_directory_metadata {
             true => 0,
             false => flags,
         },
-        // One that is newer than its source by less than a second is kept for that.
+        // A file that is newer by less than a second is told of, too.
         nanoseconds: opts.precise_mtime || opts.update,
     })
 }
@@ -4888,12 +4907,18 @@ fn run_transfer(
             .any(|root| may_be_network(root.filesystem.as_ref()))
     };
     let mut foreseen = None;
-    let mut compared = None;
+    let mut told_directories = None;
     let mut root_before = None;
     // How much the copy probably sends, if it knows.
     let sizes = std::cell::Cell::new(None);
     // Whether one of them could not be read any more.
     let lost_source = std::cell::Cell::new(false);
+    // For comparing the directories of an only source (`compared`).
+    let takes = |entry: &Entry| compared::takes(&opts, &srcs[0].path, entry);
+    let only_target = || match srcs[0].copies_contents() || args.native.placement == Placement::As {
+        true => operator_dst_root.clone(),
+        false => join(&operator_dst_root, &srcs[0].basename()),
+    };
     // Whether the scan of a larger source goes on while the destination is prepared.
     let reads_on = std::cell::Cell::new(false);
     // Where the sources go. For a file that `rsync` copies, that can depend on what
@@ -5173,21 +5198,16 @@ fn run_transfer(
                 (names.clone(), ahead),
                 |dst_ctl, prepared| {
                     let rule = compare_rule(&opts).filter(|_| names.is_none() && reads_on.get());
-                    let (Some(rule), [source]) = (rule, srcs) else {
+                    let Some(rule) = rule.filter(|_| srcs.len() == 1) else {
                         return dst_ctl.take_reply(prepared);
-                    };
-                    let is_exact = args.native.placement == Placement::As;
-                    let target = match source.copies_contents() || is_exact {
-                        true => operator_dst_root.clone(),
-                        false => join(&operator_dst_root, &source.basename()),
                     };
                     let comparing = compared::Comparing {
                         rule,
-                        target: &target,
-                        takes: &|entry| compared::takes(&opts, &source.path, entry),
+                        target: &only_target(),
+                        takes: &takes,
                     };
                     let reply;
-                    (reply, compared) =
+                    (reply, told_directories) =
                         compared::compare_ahead(&mut *src_ctl, dst_ctl, prepared, &comparing)?;
                     Ok(reply)
                 },
@@ -5504,8 +5524,8 @@ fn run_transfer(
     let mut prepared_filesystem = None;
     let prepared_destination = prepared_destination
         .filter(|prepared| prepared.is_root == dst_is_dir && request_prefix == operator_directory);
-    // That was about the directory which was selected then.
-    compared = compared.filter(|_| prepared_destination.is_some());
+    // What the receiver was told is about the directory which was selected then.
+    let is_about_selected = prepared_destination.is_some();
     let mut directory_selection = if let Some(prepared) = prepared_destination {
         created_destination = prepared.created;
         prepared_filesystem = prepared.filesystem;
@@ -7045,7 +7065,18 @@ fn run_transfer(
         }
     };
 
-    let compared = compared.filter(|_| !fresh_destination);
+    let compared = match told_directories {
+        Some(told) if is_about_selected && !fresh_destination => {
+            let what = (&only_target()[..], &takes as &dyn Fn(&Entry) -> _);
+            Some(told.settle(&mut *src_ctl, &mut *dst_ctl, what, opts.dry_run)?)
+        }
+        Some(told) => {
+            told.discard(&mut *dst_ctl);
+            None
+        }
+        None => None,
+    };
+    progress.observe_destination_devices(compared.iter().flat_map(|compared| compared.found()));
     let mut src_ctl = PlannerControl(&mut Some(src_ctl));
     let mut dst_ctl = Some(dst_ctl);
     let mut st = Planner {

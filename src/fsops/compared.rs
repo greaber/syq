@@ -4,35 +4,23 @@
 use super::*;
 use crate::tree_digest::Digester;
 
-/// The most entries of directories that differ that a copy is told of. That is one
-/// batch of the planner, which would ask for the same. If more differs, so does
-/// probably the rest, and the planner asks for what it comes to. It waits for the
-/// replies before it begins, so more would hold it up.
-const TOLD: usize = crate::scan::BATCH;
-/// And the most that these take, with long names and link targets.
-const TOLD_BYTES: usize = 1 << 20;
-/// Entries that are compared before the next ones are read, about. So no more than
-/// these are held.
-const TOGETHER: usize = 4 * crate::scan::BATCH;
-/// How many more entries than its source a directory can have to be read.
-const OTHERS: usize = 1000;
+/// Entries of one directory that are looked at together.
+const TOGETHER: usize = crate::scan::BATCH;
 /// Groups are read at the same time, so only a directory with more entries than most
 /// groups is shared between threads.
 const WIDE: usize = 1024;
 
-struct Read {
-    directories: Vec<ListedDirectory>,
-    same: bool,
-    linked: bool,
-    devices: HashSet<u64>,
-}
-
 impl FsOps {
+    /// Whether the directories of each group are the same. After the time in `most`, the
+    /// rest counts as different, as the sender then finds out sooner by its lookups.
+    /// Nothing is kept of what is read, and no more is read than each group has in the
+    /// source.
     pub(super) fn compare_directories(
-        &mut self,
+        &self,
         groups: &[DirectoryGroup],
         rule: CompareRule,
-    ) -> Result<ComparedGroups> {
+        most: Duration,
+    ) -> Result<Vec<ComparedGroup>> {
         #[cfg(debug_assertions)]
         record_test_event(
             "SYQ_TEST_DESTINATION_LOOKUPS",
@@ -42,142 +30,71 @@ impl FsOps {
             .destination_root
             .clone()
             .context("no destination is selected whose directories could be compared")?;
-        let mut compared = ComparedGroups::default();
-        let (told_entries, told_bytes) = self.compared_told;
-        let (mut entries, mut bytes) = (TOLD - told_entries, TOLD_BYTES - told_bytes);
-        let mut devices = HashSet::new();
-        let mut rest = groups;
-        while !rest.is_empty() {
-            let mut held = 0;
-            let together = rest.iter().take_while(|group| {
-                let more = held < TOGETHER;
-                held = held.saturating_add(group.entries as usize + group.directories.len());
-                more
-            });
-            let (now, later) = rest.split_at(together.count());
-            rest = later;
-            let found = parallel_map_init_in(
-                Parallelism::PoolForLookups,
-                2,
-                now,
-                || (),
-                |_, group| read_group(&root, group, rule).ok().flatten(),
-            );
-            for read in found {
-                compared.groups.push(match read {
-                    None => ComparedGroup::Unknown,
-                    Some(read) => {
-                        let listed = read.directories.iter();
-                        let listed = listed.flat_map(|it| it.directory.iter().chain(&it.entries));
-                        let (count, size) = listed.fold((0, 0), |(count, size), entry| {
-                            (count + 1, size + entry.size_hint())
-                        });
-                        if read.same || count <= entries && size <= bytes {
-                            compared.linked |= read.linked;
-                            devices.extend(read.devices);
-                        }
-                        if read.same {
-                            ComparedGroup::Same
-                        } else if count <= entries && size <= bytes {
-                            (entries, bytes) = (entries - count, bytes - size);
-                            ComparedGroup::Differs(read.directories)
-                        } else {
-                            // What comes first is what the planner needs first.
-                            (entries, bytes) = (0, 0);
-                            ComparedGroup::Unknown
-                        }
-                    }
-                });
-            }
-        }
-        self.compared_told = (TOLD - entries, TOLD_BYTES - bytes);
-        compared.devices = devices.into_iter().collect();
-        compared.devices.sort_unstable();
-        Ok(compared)
+        let began = Instant::now();
+        let is_late = || began.elapsed() > most;
+        let compare = |group: &DirectoryGroup| {
+            compare_group(&root, group, rule, &is_late).unwrap_or(ComparedGroup::Differs)
+        };
+        let lookups = Parallelism::PoolForLookups;
+        Ok(parallel_map_init_in(
+            lookups,
+            2,
+            groups,
+            || (),
+            |_, group| compare(group),
+        ))
     }
 }
 
-/// Read these directories. None if something in them is for the planner to look at.
-fn read_group(root: &Root, group: &DirectoryGroup, rule: CompareRule) -> Result<Option<Read>> {
+/// An error, too, means that the sender has to look at what is there.
+fn compare_group(
+    root: &Root,
+    group: &DirectoryGroup,
+    rule: CompareRule,
+    is_late: &(dyn Fn() -> bool + Sync),
+) -> Result<ComparedGroup> {
     let mut digests = Vec::new();
-    let mut read = Read {
-        directories: Vec::with_capacity(group.directories.len()),
-        same: true,
-        linked: false,
-        devices: HashSet::new(),
-    };
+    let mut left = group.entries as usize;
+    let mut linked = false;
     for path in &group.directories {
-        let most = group.entries as usize + OTHERS;
-        let Some(listed) = read_directory(root, path, most)? else {
-            return Ok(None);
-        };
-        if let Some(directory) = &listed.directory {
-            let mut digester = Digester::new(rule, directory);
-            for entry in &listed.entries {
-                read.same &= digester.add(&entry.path, entry);
-                read.linked |= entry.kind != Kind::Dir && entry.nlink > 1;
+        let relative = RelativePath::new(path)?;
+        let seen = root.metadata(&relative)?;
+        // As for the lookups of `plan_batch`.
+        if !seen.is_dir() || seen.mode & 0o700 != 0o700 {
+            return Ok(ComparedGroup::Differs);
+        }
+        let file = root.open_directory_verified(&relative, seen)?;
+        let listing = root.start_listing(&file, left + 1)?;
+        if listing.count() > left || !listing.is_finished() {
+            return Ok(ComparedGroup::Differs);
+        }
+        let names = crate::scan::sorted_directory_entries(root.finish_listing(listing)?);
+        left -= names.len();
+        let directory = entry_from_root_metadata(Vec::new(), seen, Kind::Dir, None);
+        let mut digester = Digester::new(rule, &directory);
+        for names in names.chunks(TOGETHER) {
+            let found = parallel_map_from(WIDE, names, |listed| {
+                anyhow::ensure!(!is_late(), "it takes too long");
+                let seen = match listed.metadata() {
+                    Some(seen) => seen,
+                    None => root.metadata_in_directory(&file, &listed.name)?,
+                };
+                rooted_entry_in_directory(root, &file, &listed.name, Vec::new(), seen, true)
+            });
+            for (listed, entry) in names.iter().zip(found) {
+                let entry = entry?;
+                if !digester.add(&listed.name, &entry) {
+                    return Ok(ComparedGroup::Differs);
+                }
+                linked |= entry.kind != Kind::Dir && entry.nlink > 1;
             }
-            digests.extend(digester.finish());
-        } else {
-            read.same = false;
         }
-        let found = listed.directory.iter().chain(&listed.entries);
-        read.devices.extend(found.map(|entry| entry.dev));
-        read.directories.push(listed);
+        digests.extend(digester.finish());
     }
-    read.same &= crate::tree_digest::of_all(&digests) == group.digest;
-    if read.same {
-        read.directories = Vec::new();
-    }
-    Ok(Some(read))
-}
-
-/// All that a directory holds, if it is missing or one whose owner has all access, as
-/// for the lookups of `plan_batch`, with no more than `most` entries.
-fn read_directory(root: &Root, path: &[u8], most: usize) -> Result<Option<ListedDirectory>> {
-    let is_missing = |error: &anyhow::Error| error_is_kind(error, io::ErrorKind::NotFound);
-    let relative = RelativePath::new(path)?;
-    let seen = match root.metadata(&relative) {
-        Ok(seen) => seen,
-        Err(error) if is_missing(&error) => {
-            return Ok(Some(ListedDirectory {
-                directory: None,
-                entries: Vec::new(),
-            }))
-        }
-        Err(error) => return Err(error),
-    };
-    if !seen.is_dir() || seen.mode & 0o700 != 0o700 {
-        return Ok(None);
-    }
-    let file = root.open_directory_verified(&relative, seen)?;
-    // Few directories have more entries than are read at once.
-    let listing = root.start_listing(&file, most)?;
-    if listing.count() > most || !listing.is_finished() {
-        return Ok(None);
-    }
-    let names = crate::scan::sorted_directory_entries(root.finish_listing(listing)?);
-    let found = parallel_map_from(WIDE, &names, |listed| {
-        let seen = match listed.metadata() {
-            Some(seen) => Ok(seen),
-            None => root.metadata_in_directory(&file, &listed.name),
-        };
-        seen.and_then(|seen| {
-            let (name, path) = (&listed.name, listed.name.clone());
-            rooted_entry_in_directory(root, &file, name, path, seen, true)
-        })
-        .map(Some)
-        // It was removed meanwhile.
-        .or_else(|error| match is_missing(&error) {
-            true => Ok(None),
-            false => Err(error),
-        })
-    });
-    let entries = found.into_iter().filter_map(Result::transpose);
-    Ok(Some(ListedDirectory {
-        directory: Some(entry_from_root_metadata(Vec::new(), seen, Kind::Dir, None)),
-        entries: entries.collect::<Result<_>>()?,
-    }))
+    Ok(match crate::tree_digest::of_all(&digests) == group.digest {
+        true => ComparedGroup::Same { linked },
+        false => ComparedGroup::Differs,
+    })
 }
 
 #[cfg(test)]
@@ -185,7 +102,8 @@ mod tests {
     use super::*;
 
     const RULE: CompareRule = CompareRule {
-        flags: flags::MODE | flags::TIMES,
+        file_flags: flags::MODE | flags::TIMES,
+        link_flags: flags::MODE | flags::TIMES,
         directory_flags: flags::MODE | flags::TIMES,
         nanoseconds: false,
     };
@@ -218,12 +136,25 @@ mod tests {
         }
     }
 
-    fn compare(ops: &mut FsOps, groups: Vec<DirectoryGroup>) -> ComparedGroups {
-        match ops.handle(&Request::CompareDirectories { groups, rule: RULE }) {
-            Response::DirectoriesCompared(compared) => compared,
-            other => panic!("{other:?}"),
-        }
+    /// Its answers, one letter for each group.
+    fn compare(ops: &mut FsOps, groups: Vec<DirectoryGroup>, most: Duration) -> String {
+        let request = Request::CompareDirectories {
+            groups,
+            rule: RULE,
+            most,
+        };
+        let Response::DirectoriesCompared(groups) = ops.handle(&request) else {
+            panic!("the directories were not compared");
+        };
+        let letter = |group: &ComparedGroup| match group {
+            ComparedGroup::Same { linked: false } => 's',
+            ComparedGroup::Same { linked: true } => 'l',
+            ComparedGroup::Differs => 'd',
+        };
+        groups.iter().map(letter).collect()
     }
+
+    const LONG: Duration = Duration::from_secs(60);
 
     fn fill(directory: &Path, files: usize) {
         fs::create_dir_all(directory).unwrap();
@@ -233,101 +164,61 @@ mod tests {
     }
 
     #[test]
-    fn directories_are_the_same_or_told_or_left_to_the_planner() {
+    fn a_group_is_the_same_only_if_all_of_it_is() {
         let temp = crate::test_support::tempdir().unwrap();
         let at = |path: &str| temp.path().join(path);
-        for directory in ["", "a", "a/b", "c", "closed", "fifo", "many", "late"] {
+        for directory in ["", "a", "a/b", "c", "closed", "fifo", "late", "linked"] {
             fill(&at(directory), 2);
         }
-        fs::hard_link(at("a/00000"), at("late/other")).unwrap();
+        fill(&at("wide"), WIDE + TOGETHER + 5);
+        fs::hard_link(at("linked/00000"), at("linked/other")).unwrap();
         std::os::unix::fs::symlink("nowhere", at("a/b/link")).unwrap();
         let mut ops = FsOps::rooted_for_test(temp.path());
         let all = |paths: &[&str]| group(temp.path(), paths);
-        let (root, three, late) = (all(&[""]), all(&["a", "a/b", "c"]), all(&["late"]));
-        let others = ["closed", "fifo", "many"].map(|it| all(&[it]));
-        let compared = compare(
-            &mut ops,
-            vec![root.clone(), all(&["a/b", "c"]), late.clone()],
-        );
-        assert!(
-            compared
-                .groups
-                .iter()
-                .all(|it| matches!(it, ComparedGroup::Same)),
-            "{compared:?}"
-        );
-        assert!(compared.linked);
-        assert_eq!(compared.devices, [temp.path().metadata().unwrap().dev()]);
-        assert!(!compare(&mut ops, vec![all(&["a/b", "c"])]).linked);
+        let told = vec![
+            all(&[""]),
+            all(&["a", "a/b", "c"]),
+            all(&["linked"]),
+            all(&["closed"]),
+            all(&["fifo"]),
+            all(&["late", "wide"]),
+            all(&["wide"]),
+        ];
+        assert_eq!(compare(&mut ops, told.clone(), LONG), "sslssss");
+        // The sender asks for the rest itself.
+        let none = "d".repeat(told.len());
+        assert_eq!(compare(&mut ops, told.clone(), Duration::ZERO), none);
 
+        // Another entry, one that differs, none, and what cannot be compared.
+        fill(&at("late"), 3);
         fs::write(at("a/b/00001"), b"larger").unwrap();
-        fs::remove_dir_all(at("c")).unwrap();
         fs::set_permissions(at("closed"), fs::Permissions::from_mode(0o077)).unwrap();
-        let fifo = CString::new(at("fifo").as_os_str().as_bytes()).unwrap();
         fs::remove_dir_all(at("fifo")).unwrap();
+        let fifo = CString::new(at("fifo").as_os_str().as_bytes()).unwrap();
         // SAFETY: the path lives until it returns.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-        fill(&at("many"), 2 + OTHERS + 1);
-        let groups = [vec![root, three], others.to_vec()].concat();
-        let compared = compare(&mut ops, groups);
-        let [ComparedGroup::Differs(root), ComparedGroup::Differs(three), rest @ ..] =
-            &compared.groups[..]
-        else {
-            panic!("{compared:?}");
-        };
-        assert!(
-            rest.iter().all(|it| matches!(it, ComparedGroup::Unknown)),
-            "{rest:?}"
-        );
-        let names = |listed: &ListedDirectory| {
-            let names = listed
-                .entries
-                .iter()
-                .map(|it| String::from_utf8(it.path.clone()).unwrap());
-            (
-                listed.directory.is_some(),
-                names.collect::<Vec<_>>().join(" "),
-            )
-        };
-        let root: Vec<_> = root.iter().map(names).collect();
-        assert_eq!(
-            root,
-            [(true, "00000 00001 a closed fifo late many".to_owned())]
-        );
-        let three: Vec<_> = three.iter().map(names).collect();
-        let a = (true, "00000 00001 b".to_owned());
-        let b = (true, "00000 00001 link".to_owned());
-        assert_eq!(three, [a, b, (false, String::new())]);
+        fs::remove_dir_all(at("linked")).unwrap();
+        assert_eq!(compare(&mut ops, told, LONG), "ddddd".to_owned() + "ds");
         fs::set_permissions(at("closed"), fs::Permissions::from_mode(0o700)).unwrap();
     }
 
-    /// What the planner needs first is told, up to one of its batches.
+    /// However much more a destination holds, no more is read than the source has.
     #[test]
-    fn a_reply_tells_of_a_batch_of_entries_at_most() {
+    fn a_directory_with_many_others_is_not_read_to_its_end() {
         let temp = crate::test_support::tempdir().unwrap();
-        let names = ["0", "1", "2", "3", "4", "5"];
-        let groups: Vec<_> = names
-            .iter()
-            .map(|name| {
-                fill(&temp.path().join(name), TOLD / 3 - 1);
-                group(temp.path(), &[name])
-            })
-            .collect();
-        for name in ["0", "1", "3", "4", "5"] {
-            fs::write(temp.path().join(name).join("00000"), b"larger").unwrap();
-        }
-        // In how many requests it asks makes no difference.
-        for size in [6, 4, 2, 1] {
-            let mut ops = FsOps::rooted_for_test(temp.path());
-            let replies = groups.chunks(size);
-            let replies = replies.flat_map(|it| compare(&mut ops, it.to_vec()).groups);
-            let told = replies.map(|group| match group {
-                ComparedGroup::Same => 's',
-                ComparedGroup::Differs(_) => 'd',
-                ComparedGroup::Unknown => '?',
-            });
-            assert_eq!(told.collect::<String>(), "ddsd??");
-        }
+        fill(&temp.path().join("few"), 3);
+        let root = Root::open(temp.path()).unwrap();
+        let told = group(temp.path(), &["few"]);
+        fill(&temp.path().join("few"), 20_000);
+        let mut ops = FsOps::rooted_for_test(temp.path());
+        assert_eq!(compare(&mut ops, vec![told], LONG), "d");
+        let few = root.open_directory(&RelativePath::new(b"few").unwrap());
+        let listing = root.start_listing(&few.unwrap(), 4).unwrap();
+        assert!(
+            !listing.is_finished() && listing.count() < 10_000,
+            "{}",
+            listing.count()
+        );
     }
 
     #[test]
@@ -338,6 +229,7 @@ mod tests {
         let request = Request::CompareDirectories {
             groups: vec![told],
             rule: RULE,
+            most: LONG,
         };
         let response = FsOps::new().handle(&request);
         assert!(

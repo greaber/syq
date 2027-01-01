@@ -4,7 +4,7 @@
 //! `SYQ_TEST_COMPARE` is `all` to compare all that the scan finds, however near the
 //! server is, or `none`. With `SYQ_TEST_SCAN_BATCH_ENTRIES`, a few files are a large
 //! source. `SYQ_TEST_COMPARED_DIRECTORIES` records how many directories were `told`
-//! in each request, and how many groups of them were the `same` in each answer.
+//! in each request, and how many groups of them were the `same` in the answers.
 
 use super::*;
 use std::collections::BTreeMap;
@@ -78,7 +78,11 @@ impl Copies {
             .unwrap()
             .replace(&self.t.s(to), "DST");
         // How long it took, and how fast that was.
-        let lines = said.lines().map(|line| match line.split_once(", 0:") {
+        let measured = ["CPU:", "timing:", "worker time", "worker 0", "filesystem:"];
+        let lines = said
+            .lines()
+            .filter(|line| !measured.iter().any(|it| line.contains(it)));
+        let lines = lines.map(|line| match line.split_once(", 0:") {
             Some((said, _)) => said.to_owned(),
             None => line.to_owned(),
         });
@@ -95,6 +99,8 @@ impl Copies {
     fn state(&self, to: &str) -> BTreeMap<PathBuf, String> {
         let root = self.t.path(to);
         let mut found = BTreeMap::new();
+        // The first name of each file that has several.
+        let mut linked = BTreeMap::new();
         let mut left = vec![root.clone()];
         while let Some(path) = left.pop() {
             let metadata = path.symlink_metadata();
@@ -108,6 +114,7 @@ impl Copies {
                         .flatten()
                         .map(|it| it.unwrap().path()),
                 );
+                left.sort_by(|a, b| b.cmp(a));
                 String::new()
             } else if kind.is_symlink() {
                 format!("{:?}", fs::read_link(&path).unwrap())
@@ -121,7 +128,13 @@ impl Copies {
                 time if time >= self.began => "now".into(),
                 time => format!("{time}.{:09}", metadata.mtime_nsec()),
             };
-            let state = format!("{:o} {time} {held}", metadata.mode());
+            let name = path.strip_prefix(&root).unwrap().to_owned();
+            let several = (!kind.is_dir() && metadata.nlink() > 1).then(|| {
+                let first = linked.entry(metadata.ino()).or_insert_with(|| name.clone());
+                (metadata.nlink(), first.clone())
+            });
+            let owner = (metadata.uid(), metadata.gid());
+            let state = format!("{:o} {owner:?} {several:?} {time} {held}", metadata.mode());
             found.insert(path.strip_prefix(&root).unwrap().to_owned(), state);
         }
         found
@@ -320,6 +333,23 @@ const IN_DESTINATION: &[Change] = &[
             set_time(&at.join(name), seconds, 0);
         }
     }),
+    ("a newer link there", |at| {
+        // One that the copy has left out is not there.
+        if at.join("b/link").symlink_metadata().is_ok() {
+            set_time(&at.join("b/link"), 1_700_000_000, 3);
+        }
+    }),
+    ("a file that is newer by less than a second there", |at| {
+        let seconds = at.join("a/f2").metadata().unwrap().mtime();
+        set_time(&at.join("a/f2"), seconds, 999_999_999);
+    }),
+    ("another group there", |at| {
+        if let Some(group) = another_group() {
+            for name in ["b/f2", "c"] {
+                std::os::unix::fs::chown(at.join(name), None, Some(group)).unwrap();
+            }
+        }
+    }),
     ("files with two names there", |at| {
         for (one, other) in [("a/f1", "c/f2"), ("b/f1", "other")] {
             let _ = fs::remove_file(at.join(other));
@@ -382,7 +412,9 @@ fn an_unchanged_folder_takes_one_request() {
         &["rsync", "-r", "-t"],
         &["rsync", "-a", "--exclude=f3"],
         &["rsync", "-a", "--max-size=3"],
+        &["rsync", "-a", "-vv", "--stats"],
         &["cp", "-v"],
+        &["cp", "-v", "--if-exists=update-if-older"],
         &["cp", "--copy-metadata=mtime"],
     ] {
         let copies = copied(command);
@@ -393,7 +425,7 @@ fn an_unchanged_folder_takes_one_request() {
         assert!(said.iter().any(is_nothing), "{said:?}");
         let (compared, lookups) = (copies.log("compared"), copies.log("lookups"));
         // All eight are in one group.
-        assert_eq!(compared, "told 8\nsame 1\n", "{command:?}");
+        assert_eq!(compared, "told 8\nsame 1 of 1\n", "{command:?}");
         assert_eq!(lookups, "lookup 1\ncompare 1\n", "{command:?}");
         assert_eq!(copies.log("metadata"), "", "{command:?}");
     }
@@ -457,7 +489,12 @@ fn a_copy_with_other_options_changes_the_same_without_comparing() {
         &["rsync", "-a", "-i", "--max-size=5"],
         &["rsync", "-r", "-l", "-t", "-i"],
         &["rsync", "-a", "-i", "--inplace"],
+        &["rsync", "-a", "-vv", "--stats"],
         &["cp", "-v"],
+        &["cp", "-v", "--if-exists=update-if-older"],
+        &["cp", "-v", "--if-exists=keep"],
+        &["cp", "-v", "--if-exists=error"],
+        &["cp", "-v", "-n", "--if-exists=error-if-different"],
         &["cp", "-v", "--copy-metadata=permissions,ownership,mtime"],
         &["cp", "-v", "--where", r#"src.name matches "[0-3]$""#],
     ] {
@@ -472,6 +509,9 @@ fn a_copy_with_other_options_changes_the_same_without_comparing() {
         for what in [
             "a larger file there",
             "more files there",
+            "a newer link there",
+            "a file that is newer by less than a second there",
+            "another group there",
             "files with two names there",
         ] {
             let change = IN_DESTINATION.iter().find(|it| it.0 == what).unwrap();
@@ -479,6 +519,52 @@ fn a_copy_with_other_options_changes_the_same_without_comparing() {
         }
         copies.expect_no_difference(command, "changed");
         copies.expect_no_difference(command, "again");
+    }
+}
+
+/// A file that is written in place while others are still planned doesn't change one that
+/// was found to be the same, even if both are one file at the destination.
+#[test]
+fn a_file_written_in_place_does_not_change_another_that_is_the_same() {
+    for command in [
+        &["rsync", "-a", "--inplace"][..],
+        &["cp", "--in-place=update", "--copy-metadata=mtime"],
+    ] {
+        let copies = Copies::new();
+        // Enough for workers to start before all is planned (`STREAMING_START_FILES`).
+        for index in 0..600 {
+            write(&copies.t.path(&format!("src/a/{index:03}")), b"before");
+        }
+        write(&copies.t.path("src/z/same"), b"before");
+        for index in 0..300 {
+            write(&copies.t.path(&format!("src/m{index}/same")), b"same");
+        }
+        age(&copies.t.path("src"), &mut 1_600_000_000);
+        let shared = copies.t.path("src/a/000").metadata().unwrap();
+        set_time(
+            &copies.t.path("src/z/same"),
+            shared.mtime(),
+            shared.mtime_nsec(),
+        );
+        for to in ["dst", "plain"] {
+            assert_eq!(copies.run("none", command, to).1, Some(0));
+            let at = |name: &str| copies.t.path(&format!("{to}/{name}"));
+            fs::remove_file(at("z/same")).unwrap();
+            fs::hard_link(at("a/000"), at("z/same")).unwrap();
+            let z = copies.t.path("src/z").metadata().unwrap();
+            set_time(&at("z"), z.mtime(), z.mtime_nsec());
+        }
+        for index in 0..600 {
+            write(&copies.t.path(&format!("src/a/{index:03}")), b"after this");
+        }
+        settle(&copies.t.path("src"), copies.began);
+        copies.expect_no_difference(command, "in place");
+        assert!(!copies.log("compared").contains("same 0 of"), "{command:?}");
+        for to in ["dst", "plain"] {
+            let at = |name: &str| copies.t.path(&format!("{to}/{name}"));
+            assert_eq!(read(&at("a/000")), b"after this", "{to} {command:?}");
+            assert_eq!(read(&at("z/same")), b"before", "{to} {command:?}");
+        }
     }
 }
 

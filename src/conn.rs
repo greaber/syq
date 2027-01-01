@@ -276,6 +276,8 @@ pub trait Conn: Send {
     fn reply_has_arrived(&mut self, pending: &PendingReply) -> Result<bool> {
         Ok(self.reply_arrived(pending))
     }
+    /// Nobody will take this reply. It is dropped as it arrives.
+    fn discard_reply(&mut self, _pending: PendingReply) {}
     /// Set if this connection was used before the server had answered its Hello,
     /// and has failed without that. With the reason if nobody has seen it, since
     /// something else failed first. `Endpoint::failed_to_open` takes these.
@@ -773,6 +775,8 @@ struct DeferredReplies {
     /// Replies read ahead of a later one, with when each began to arrive,
     /// kept until taken.
     arrived: std::collections::HashMap<u64, (Response, std::time::Instant)>,
+    /// Those that nobody will take (`Conn::discard_reply`).
+    discarded: std::collections::HashSet<u64>,
     next: u64,
     failed: Option<String>,
     /// Every request sent, deferred or not, except about workers (`Conn::requests_sent`).
@@ -1283,19 +1287,6 @@ fn reply_queue(read_ahead: usize, role: &ConnectionRole) -> usize {
     }
 }
 
-/// Comparisons of directories that can await their answers on a control connection
-/// (`transfer::compared`), besides as many other requests as `reply_queue` says. So the
-/// planner can wait for each when it needs that, and keep others in flight meanwhile.
-pub(crate) const COMPARISONS: usize = 3;
-
-/// Replies that a connection's reader can queue.
-fn reply_places(replies: usize, role: &ConnectionRole) -> usize {
-    match role {
-        ConnectionRole::Control => replies + COMPARISONS,
-        _ => replies,
-    }
-}
-
 /// File data a source worker's queued replies may carry before its reader
 /// stops reading the connection (`Replies`): about what one patch carries.
 /// A larger queue held more while a pull's destination fell behind, and no
@@ -1512,11 +1503,10 @@ impl RemoteConn {
         let observation =
             std::sync::Arc::new(crate::transfer_observations::RemoteSample::default());
         let replies = reply_queue(read_ahead, &ConnectionRole::Control);
-        let places = reply_places(replies, &ConnectionRole::Control);
         crate::sys::enlarge_ssh_pipe(&session.stdout);
         let output = given_up.control_input(answers(session.stdout));
         let (rx, reader, batch_receipts) =
-            spawn_observed_reader(output, places, None, observation.clone())?;
+            spawn_observed_reader(output, replies, None, observation.clone())?;
         let input: Box<dyn Write + Send> = Box::new(session.stdin);
         let stderr = session.stderr;
         std::thread::Builder::new()
@@ -1844,7 +1834,9 @@ impl RemoteConn {
                     let reply = assemble_reply(expected, first.into_inner(), || {
                         Ok(self.receive_next_response()?.into_inner())
                     })?;
-                    self.deferred.arrived.insert(id, (reply, arrival));
+                    if !self.deferred.discarded.remove(&id) {
+                        self.deferred.arrived.insert(id, (reply, arrival));
+                    }
                     if until == Some(id) {
                         break;
                     }
@@ -2272,6 +2264,13 @@ impl Conn for RemoteConn {
             self.receive_arrived_deferred()?;
         }
         Ok(self.reply_arrived(pending))
+    }
+    fn discard_reply(&mut self, pending: PendingReply) {
+        if let PendingReply::Queued(id) = pending {
+            if self.deferred.arrived.remove(&id).is_none() {
+                self.deferred.discarded.insert(id);
+            }
+        }
     }
     fn recv(&mut self) -> Result<Response> {
         self.receive_response().map(ReceivedResponse::into_inner)
@@ -5992,7 +5991,7 @@ impl RemoteSpec {
             };
             let reader = spawn_opening_reader(
                 input,
-                reply_places(replies, &role),
+                replies,
                 reply_bytes(&role),
                 observation.clone(),
                 transport.opened,

@@ -6013,7 +6013,6 @@ impl Planner<'_> {
             .others
             .iter()
             .map(|planned| (&planned.dst, &planned.e));
-        self.await_compared(directories.clone().chain(others.clone()))?;
         // Empty if nothing was compared, as mostly.
         let (mut known_dirs, mut known_others) = (Vec::new(), Vec::new());
         if self.compared.is_some() {
@@ -6074,20 +6073,6 @@ impl Planner<'_> {
             };
             mapped.dir_stats = Some(fill(&mut known_dirs, asked.dirs));
             mapped.other_stats = asked.others.map(|asked| fill(&mut known_others, asked));
-        }
-        Ok(())
-    }
-
-    /// Wait until the receiver has compared the directories of these entries, if it is
-    /// about to.
-    pub(super) fn await_compared<'e>(
-        &mut self,
-        entries: impl Iterator<Item = (&'e PathBytes, &'e Entry)>,
-    ) -> Result<()> {
-        if let Some(compared) = &mut self.compared {
-            let devices = compared.wait_for(&mut *self.dst, entries)?;
-            let mut known = self.progress.tuning_destination_devices.lock().unwrap();
-            known.extend(devices);
         }
         Ok(())
     }

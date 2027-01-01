@@ -59,7 +59,6 @@ impl Digester {
         };
         self.buffer.push(kind);
         self.describe_bytes(name);
-        let compared = self.rule.flags;
         match entry.kind {
             // It is described by itself.
             Kind::Dir => {}
@@ -69,14 +68,14 @@ impl Digester {
                 if self.rule.nanoseconds {
                     self.buffer.extend(entry.mtime_nsec.to_le_bytes());
                 }
-                self.describe_metadata(entry, compared & !flags::TIMES);
+                self.describe_metadata(entry, self.rule.file_flags & !flags::TIMES);
             }
             _ => {
                 let Some(target) = &entry.link else {
                     return false;
                 };
                 self.describe_bytes(target);
-                self.describe_metadata(entry, compared);
+                self.describe_metadata(entry, self.rule.link_flags);
             }
         }
         self.flush();
@@ -124,7 +123,8 @@ mod tests {
 
     fn rule(flags: u8) -> CompareRule {
         CompareRule {
-            flags,
+            file_flags: flags,
+            link_flags: flags,
             directory_flags: flags,
             nanoseconds: false,
         }
