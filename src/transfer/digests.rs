@@ -38,8 +38,9 @@ type Recheck = (crate::conn::PendingReply, Vec<(usize, MetadataOutcome)>);
 
 impl Worker {
     /// Whether an expected hash can be checked by the receiver as part of a
-    /// batch: `write_small_stage` checks a staged file, and `prepare_patch`
-    /// one it keeps. A restricted receiver checks files its grant expects a
+    /// batch. The receiver checks the stage once its source has been
+    /// rechecked, and `prepare_patch` checks a file it keeps.
+    /// A restricted receiver checks files its grant expects a
     /// hash of only as it finalizes them one by one. A file of a resumable
     /// size, one written in place and a hard link keep the per-file path. So
     /// does one that must be new: if the reply to its publication is lost,

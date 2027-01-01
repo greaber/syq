@@ -58,6 +58,24 @@ fn fat_batch(built: bool, run: &[(usize, RootedTarget)]) -> Option<Arc<Mutex<()>
     Some(crate::write_gate::directory_batch(info.dev(), info.ino()))
 }
 
+/// A checked file would otherwise use CopyLocal. Like that path, inspect
+/// the actual directory because it can be on a mount below the root.
+/// Don't create and then discard every stage on a slow filesystem.
+#[cfg(target_os = "linux")]
+fn batches_checked_copies(target: &RootedTarget) -> bool {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("SYQ_TEST_COPY_LOCAL_NFS_SYNC").is_some() {
+        return false;
+    }
+    let Ok(parent) = target.root.resolve_parent(&target.relative) else {
+        return false;
+    };
+    opened_file_system(parent.directory()).is_ok_and(|(_, fs)| {
+        let kind = fs_caps::type_facts(fs.file_system_type).kind;
+        !fs.network && !fs.synchronous && kind != "overlay" && kind_numbers_files(kind)
+    })
+}
+
 /// Files one burst stages before it publishes any of them.
 const BURST: usize = 64;
 
@@ -165,6 +183,16 @@ pub(super) struct SmallStage {
 }
 
 impl SmallStage {
+    fn verify(&self, expected: &crate::hashing::ExpectedHashes, size: u64) -> Result<()> {
+        FsOps::verify_expected_held(
+            &self.target.root,
+            &self.partial,
+            &self.file,
+            expected,
+            &mut crate::hashing::verification_buffer(size),
+        )
+    }
+
     pub(super) fn prepare_publication(&self, meta: &Meta, flags: u8) -> Result<()> {
         check_written_file(
             &self.target.root,
@@ -2192,6 +2220,25 @@ impl FsOps {
                 run.push((index, target));
             }
             #[cfg(target_os = "linux")]
+            {
+                let checked =
+                    |i: usize| puts[i].clone_of.is_some() && puts[i].expected_hash.is_some();
+                if run
+                    .iter()
+                    .find(|(i, _)| checked(*i))
+                    .is_some_and(|(_, target)| !batches_checked_copies(target))
+                {
+                    let retry = wire_error(&NotCloned::ThisFile.into());
+                    run.retain(|(i, _)| {
+                        if !checked(*i) {
+                            return true;
+                        }
+                        results[*i] = Err(retry.clone());
+                        false
+                    });
+                }
+            }
+            #[cfg(target_os = "linux")]
             if let Some(directory) = fat_batch(built, &run) {
                 // A single writer needs no extra descriptors. Honor any wait
                 // for bursts to drain without holding admission or the lock.
@@ -2430,7 +2477,8 @@ impl FsOps {
                 }
             },
         );
-        let rechecked = self.recheck_clones(stages.iter().map(|(index, _)| &puts[*index]));
+        let rechecked =
+            self.recheck_clones(stages.iter().map(|(index, stage)| (&puts[*index], stage)));
         let mut rechecked = match rechecked {
             Ok(rechecked) => rechecked.into_iter(),
             Err(error) => {
@@ -2618,6 +2666,11 @@ impl FsOps {
             }
         }
         let policy = StagePolicy::new(Sidecar::Stage);
+        if put.clone_of.is_some() && put.expected_hash.is_some() {
+            // As for CopyLocal, keep the contents private until the source
+            // name and the expected hash have both been checked.
+            return self.open_small_stage(target, &copy_id, policy);
+        }
         let policy = if fresh || (cfg!(target_os = "linux") && source.is_some()) {
             // A stage that may be read back is opened for reading too.
             let checked =
@@ -2730,18 +2783,22 @@ impl FsOps {
             self.write_small_contents(stage, &put.data, unobserved)?;
         }
         if let Some(expected) = &put.expected_hash {
-            let (root, partial) = (&stage.target.root, &stage.partial);
+            if put.clone_of.is_some() {
+                // A source change takes precedence over a hash mismatch.
+                // Finish these stages in recheck_clones, as CopyLocal would
+                // wait for the coordinator's recheck before finalizing.
+                return Ok(());
+            }
             let size = source.map_or_else(|| put.size(), |source| source.patch.len);
-            Self::verify_expected_held(
-                root,
-                partial,
-                &stage.file,
-                expected,
-                &mut crate::hashing::verification_buffer(size),
-            )
             // No retry could use the file: its contents are complete.
-            .inspect_err(|_| stream::discard_stage(stage))?;
+            stage
+                .verify(expected, size)
+                .inspect_err(|_| stream::discard_stage(stage))?;
         }
+        self.prepare_small_stage(put, stage)
+    }
+
+    fn prepare_small_stage(&self, put: &SmallPut, stage: &SmallStage) -> Result<()> {
         stage.prepare_publication(&put.meta, put.flags)?;
         // A new name published by a hard link has its permission check
         // done here, on the writing thread, rather than under the
@@ -2769,17 +2826,6 @@ impl FsOps {
         checked: bool,
         unobserved: Option<&AtomicU64>,
     ) -> Result<()> {
-        // The new file's parent may be on a different mount from the
-        // destination root. Leave other filesystems to CopyLocal.
-        #[cfg(target_os = "linux")]
-        if checked {
-            let key = file_system_key(&stage.file, stage.created.dev());
-            let fs = file_system_traits(&stage.file, key);
-            let kind = fs_caps::type_facts(fs.file_system_type).kind;
-            if fs.network || fs.synchronous || kind == "overlay" || !kind_numbers_files(kind) {
-                return Err(NotCloned::ThisFile.into());
-            }
-        }
         let (source, possible_holes) = self
             .registered_source_target(&clone.source)
             .and_then(|target| {
@@ -2801,11 +2847,6 @@ impl FsOps {
         let mut cloned = crate::local_copy::clone_whole(&source, &stage.file, size);
         #[cfg(not(target_os = "linux"))]
         let cloned: io::Result<()> = Err(io::ErrorKind::Unsupported.into());
-        #[cfg(debug_assertions)]
-        record_test_event(
-            "SYQ_TEST_SMALL_CLONES",
-            format_args!("{} {size}", if cloned.is_ok() { "clone" } else { "copy" }),
-        )?;
         // A new local file with an expected hash would take CopyLocal if
         // sent alone. Keep the kernel copy on a filesystem without clones.
         // Leave possible holes to CopyLocal, which looks for data extents.
@@ -2816,16 +2857,23 @@ impl FsOps {
         {
             return Err(NotCloned::ThisFile.into());
         }
+        #[cfg(debug_assertions)]
+        record_test_event(
+            "SYQ_TEST_SMALL_CLONES",
+            format_args!("{} {size}", if cloned.is_ok() { "clone" } else { "copy" }),
+        )?;
         #[cfg(target_os = "linux")]
         if checked && cloned.is_err() {
             let length = self.stage_length(stage)?;
             let taking = length.as_ref().map(|length| length.alone());
-            let mut copy = basis_copy::DonorCopy::new(&source, &stage.file);
-            copy.pace(self.writeback_target(stage));
-            let copied = copy.kernel(0, size)?;
+            let copied = basis_copy::DonorCopy::new(&source, &stage.file).kernel(0, size)?;
             drop(taking);
-            copy.finish()?;
             if copied == size {
+                // As with the buffered fallback, let Linux collect small
+                // files instead of requesting writeback for each one.
+                if let Some(target) = self.writeback_target(stage) {
+                    target.whole(&stage.file, size)?;
+                }
                 cloned = Ok(());
             }
         }
@@ -2859,10 +2907,10 @@ impl FsOps {
     /// An open file does not show that its directory is another one now.
     fn recheck_clones<'a>(
         &self,
-        puts: impl Iterator<Item = &'a SmallPut> + Clone,
+        puts: impl Iterator<Item = (&'a SmallPut, &'a SmallStage)> + Clone,
     ) -> Result<Vec<Result<()>>> {
         #[cfg(debug_assertions)]
-        if puts.clone().any(|put| put.clone_of.is_some()) {
+        if puts.clone().any(|(put, _)| put.clone_of.is_some()) {
             test_race_barrier(
                 "SYQ_TEST_SOURCE_RECHECK_READY_FILE",
                 "SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE",
@@ -2870,7 +2918,7 @@ impl FsOps {
             )?;
         }
         let mut parent = None;
-        let recheck = |put: &SmallPut| {
+        let recheck = |(put, stage): (&SmallPut, &SmallStage)| {
             let Some(clone) = &put.clone_of else {
                 return Ok(());
             };
@@ -2885,6 +2933,10 @@ impl FsOps {
             });
             if !unchanged {
                 return Err(anyhow::anyhow!("the source changed").context(NotCloned::ThisFile));
+            }
+            if let Some(expected) = &put.expected_hash {
+                stage.verify(expected, put.size())?;
+                self.prepare_small_stage(put, stage)?;
             }
             Ok(())
         };
@@ -2934,7 +2986,7 @@ impl FsOps {
         put: &SmallPut,
         stage: &SmallStage,
     ) -> Result<PublishedStage> {
-        for rechecked in self.recheck_clones(std::iter::once(put))? {
+        for rechecked in self.recheck_clones(std::iter::once((put, stage)))? {
             rechecked.inspect_err(|_| stream::discard_stage(stage))?;
         }
         stage.publish(put.condition, self.publication_permissions(), None)

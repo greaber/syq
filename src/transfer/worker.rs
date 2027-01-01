@@ -1995,6 +1995,11 @@ impl Worker {
             usize::MAX
         };
         let initial = self.claim_limit();
+        // The receiver reads back each checked stage before publishing.
+        // Let another worker take over after a few such reads, even when
+        // the files are tiny. Leave ordinary small copies together.
+        let local_checks = self.opts.same_host && !self.opts.mapping_expected_hashes.is_empty();
+        let mut checks = 0;
         let mut groups = Vec::new();
         let mut start = 0;
         let mut bytes = 0u64;
@@ -2004,6 +2009,7 @@ impl Worker {
         let mut replies = crate::proto::SmallFileReplies::default();
         let reply_hint = |job: &WorkerJob| crate::proto::failed_small_file_hint(&job.dst());
         for (i, job) in jobs.iter().enumerate() {
+            let check = local_checks && self.opts.has_expected_for(job);
             let source_bytes = job_source_request_bytes(job);
             let file_bytes = job.entry.size.saturating_add(
                 job.entry
@@ -2023,6 +2029,7 @@ impl Worker {
                         .min(first_limit.bytes)
                     || path_bytes.saturating_add(source_bytes) > SOURCE_BATCH_PATH_BYTES
                     || i - start >= group_files.min(first_limit.files)
+                    || (check && checks >= 4)
                     || !replies.fits(
                         job.paths.dst_len(),
                         || jobs[start..i].iter().map(reply_hint).sum(),
@@ -2031,10 +2038,12 @@ impl Worker {
             {
                 groups.push(start..i);
                 start = i;
+                checks = 0;
                 bytes = 0;
                 path_bytes = 0;
                 replies.start();
             }
+            checks += usize::from(check);
             bytes += file_bytes;
             path_bytes = path_bytes.saturating_add(source_bytes);
             replies.add(job.paths.dst_len(), || reply_hint(job));
