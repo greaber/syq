@@ -1172,6 +1172,113 @@ fn comparison_heads_do_not_probe_for_http2() {
     });
 }
 
+/// Neither the order nor the size of an answer identifies the object on a
+/// shared HTTP/2 connection. Uploads and downloads take different paths.
+#[tokio::test]
+async fn out_of_order_replies_stay_with_their_objects() {
+    reversed_replies(Method::GET).await;
+    reversed_replies(Method::PUT).await;
+}
+
+async fn reversed_replies(method: Method) {
+    let put = method == Method::PUT;
+    let (config, trust) = certified();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("https://{}/bucket", listener.local_addr().unwrap());
+    let ahead = Arc::<Ahead>::default();
+    ahead.copying();
+    let mut connect = Connect::new(ahead, Some(trust), false);
+    // Keep all four streams on the listing connection however the pool grows.
+    connect.tcp.ports = Arc::new(ports::Ports::with_room(1));
+    let client = SharedHttpClient::new(super::super::over(connect));
+    // Reverse an even number so even the denial must change places.
+    let objects = [("blue", 200), ("deny", 403), ("gold", 200), ("jade", 200)];
+    let (read, mut received) = tokio::sync::mpsc::channel(1);
+    let server = async {
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let stream = acceptor
+            .accept(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        let mut connection = h2::server::handshake(stream).await.unwrap();
+        let (request, mut list) = connection.accept().await.unwrap().unwrap();
+        assert_eq!(request.uri().query(), Some("list-type=2"));
+        list.send_response(http::Response::new(()), true).unwrap();
+        let mut pending = Vec::new();
+        for _ in objects {
+            pending.push(connection.accept().await.unwrap().unwrap());
+        }
+        let answer = async {
+            for (request, mut reply) in pending.into_iter().rev() {
+                let (parts, mut upload) = request.into_parts();
+                assert_eq!(parts.method, method);
+                let name = parts.uri.path().strip_prefix("/bucket/").unwrap();
+                let mut data = Vec::new();
+                while let Some(frame) = upload.data().await {
+                    data.extend_from_slice(&frame.unwrap());
+                }
+                let expected = if put { name } else { "" };
+                assert_eq!(data, expected.as_bytes());
+                let response = http::Response::builder()
+                    .status(if name == "deny" { 403 } else { 200 })
+                    .header("x-amz-request-id", name)
+                    .body(())
+                    .unwrap();
+                let mut body = reply.send_response(response, put).unwrap();
+                if !put {
+                    body.send_data(Bytes::copy_from_slice(name.as_bytes()), true)
+                        .unwrap();
+                }
+                // Sending in reverse alone would leave delivery order up to h2.
+                assert_eq!(received.recv().await, Some(name));
+            }
+        };
+        // Drive the connection while reading PUTs and delivering the replies.
+        tokio::select! {
+            _ = connection.accept() => panic!("unexpected request or closed connection"),
+            () = answer => (),
+        }
+    };
+    let requests = async {
+        get(&client, &format!("{base}?list-type=2")).await.unwrap();
+        let connector = client.http_connector(
+            &HttpConnectorSettings::builder().build(),
+            &RuntimeComponentsBuilder::for_tests().build().unwrap(),
+        );
+        let (connector, base, read) = (&connector, &base, &read);
+        futures_util::future::join_all(objects.map(|(name, status)| async move {
+            let url = format!("{base}/{name}");
+            let request = if put {
+                Request::put(url)
+                    .header("content-length", 4)
+                    .body(SdkBody::from(name))
+            } else {
+                Request::get(url).body(SdkBody::empty())
+            }
+            .unwrap();
+            let request = HttpRequest::try_from(request).unwrap();
+            let response = whole_object(4, async { connector.call(request).await })
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), status);
+            assert_eq!(response.headers().get("x-amz-request-id"), Some(name));
+            let body = ByteStream::new(response.into_body())
+                .collect()
+                .await
+                .unwrap();
+            let expected = if put { "" } else { name };
+            assert_eq!(body.into_bytes().as_ref(), expected.as_bytes());
+            read.send(name).await.unwrap();
+        }))
+        .await;
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(server, requests);
+    })
+    .await
+    .expect("all four requests must share the listing connection");
+}
+
 #[tokio::test]
 async fn comparison_heads_reuse_the_listing_connection_without_reading_object_bytes() {
     let (config, trust) = certified();
