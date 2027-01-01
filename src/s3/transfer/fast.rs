@@ -11,6 +11,9 @@ use crate::s3::{
 
 /// Maximum file size for the small-upload worker calculation.
 const SMALL_UPLOAD: u64 = 1 << 20;
+/// From this average size on, sending an upload takes long enough to count
+/// ([`uploads_in_flight`]).
+const LARGER_UPLOAD: u64 = 256 << 10;
 /// The objects in progress when each of them has many parts, which already
 /// keep the request limit busy.
 pub(super) const MULTIPART_OBJECTS: usize = 32;
@@ -29,6 +32,20 @@ pub(super) const SMALL_PAYLOAD: u64 = 64 << 10;
 /// client memory per added request. This is an estimate, not a bound.
 const REQUEST_MEMORY: u64 = 256 << 10;
 
+/// How many uploads of `size` bytes keep a fast path busy, if the service answers the
+/// first request without contents after `answer`. An upload takes about twice that, and
+/// what its connection needs to send the file. With fewer the path is idle in part. More
+/// lose packets, or wait for each other. Different services were fastest with about this
+/// many, though their own numbers were far apart.
+fn uploads_in_flight(size: u64, answer: Duration) -> usize {
+    /// Bytes per second on the path, and on one of the connections.
+    const PATH: f64 = 1.25e9;
+    const CONNECTION: f64 = 25e6;
+    let size = size as f64;
+    let takes = 2.0 * answer.as_secs_f64() + size / CONNECTION;
+    (PATH * takes / size) as usize
+}
+
 /// About how many files of `average` size are sent at once at first if the service is
 /// some way off.
 pub(super) fn uploads_at_once(average: u64, tigris: bool) -> usize {
@@ -41,6 +58,7 @@ pub(super) fn uploads_at_once(average: u64, tigris: bool) -> usize {
 
 const LOCAL_PART: u64 = 64 << 20;
 const TIGRIS_PART: u64 = 16 << 20;
+const TIGRIS_UPLOAD_PART: u64 = 8 << 20;
 const LOCAL_WORKERS: usize = 4;
 // Stay within the same bound as the parallel writer (8 MiB in active
 // batches, or 16 MiB in direct buffers, plus the queue and SDK buffers).
@@ -522,7 +540,7 @@ impl Engine {
         } else if !single_request || route.is_server_copy() {
             256
         } else if *route == Route::Upload {
-            // Keep the measured Tigris ceiling for files of 1 to 8 MiB. The
+            // Keep the measured Tigris ceiling for files of 1 to 16 MiB. The
             // upload buffer budget bounds memory separately.
             let buffer_size = if self.tuning.tigris() {
                 8 << 20
@@ -590,6 +608,7 @@ impl Engine {
             capacity.min(requests)
         };
         let medium = self.medium_from_afar(&mix);
+        let average = bytes / count;
         let (initial, gradual) = if self.options.gateway.is_some()
             && self.tuning.far()
             && largest <= tuning::PATH_BUFFER
@@ -613,7 +632,7 @@ impl Engine {
             // Doubling so many would be too much at once for some paths.
             (tuning::FAR_REQUESTS, true)
         } else {
-            self.initial_requests(tiny, small_upload, single_request, capacity)
+            self.initial_requests(tiny, small_upload, single_request, average, capacity)
         };
         let initial = if more_objects && !medium {
             // Objects of one request fill a path with fewer. There can be one
@@ -630,7 +649,6 @@ impl Engine {
         };
         // Tiny files mostly wait for the service, and their connections cost about as
         // much as they do themselves.
-        let average = bytes / count;
         let tiny_uploads = small_upload && average <= FIRST_TRIP;
         // At the small-upload boundary, keep a slower start without
         // lowering the ceiling for the whole batch.
@@ -783,7 +801,7 @@ impl Engine {
     }
 
     /// Wait for a turn to read a whole file, as an upload does that needs its
-    /// hash before sending any part. More files read at once would share the
+    /// hash before sending anything. More files read at once would share the
     /// speed of their storage, and sending would only start later. Where the
     /// user set the number of objects in progress, all of them can be read.
     pub(super) async fn turn_to_read_first(
@@ -808,6 +826,23 @@ impl Engine {
             && tuning::part_room() >= tuning::FAR_REQUESTS
     }
 
+    /// How many files of this average size to upload at once at first, if that is known
+    /// to suit files of this size, and the service and this machine allow it. Each may
+    /// take memory to hash, beside what is set aside for uploads.
+    fn first_uploads(&self, average: u64) -> Option<usize> {
+        let applies = self.options.route == Route::Upload
+            && (LARGER_UPLOAD..=tuning::WHOLE_UPLOAD).contains(&average)
+            && !self.tuning.tigris()
+            && !self.short_of_memory();
+        let answer = self.tuning.first_answer();
+        let far = answer.filter(|&answer| applies && answer >= tuning::HIGH_LATENCY);
+        far.map(|answer| uploads_in_flight(average, answer))
+    }
+
+    fn short_of_memory(&self) -> bool {
+        self.tuning.upload_buffer_bytes < tuning::UPLOAD_BUFFER_BYTES
+    }
+
     /// Requests in flight when a batch starts, and whether they grow from
     /// there gradually. The limit then moves with what the batch's own
     /// requests measure, so the start only saves the windows it would take
@@ -817,8 +852,12 @@ impl Engine {
         tiny: bool,
         small_upload: bool,
         single_request: bool,
+        average: u64,
         capacity: usize,
     ) -> (usize, bool) {
+        if let Some(first) = self.first_uploads(average).filter(|_| single_request) {
+            return (first.max(tuning::INITIAL_REQUESTS).min(capacity), true);
+        }
         if tiny && self.tuning.far() {
             // Small objects' requests mostly wait for the round trip. Small
             // files to upload start with all their memory and descriptors
@@ -857,6 +896,22 @@ impl Engine {
         self.tuning.local() && source.is_none_or(|source| source.tuning.local())
     }
 
+    /// The largest file that is sent in one request, if the user set no part size.
+    /// Without much memory, fewer files are in progress if they go in parts.
+    fn whole_upload(&self) -> u64 {
+        match self.tuning.tigris() {
+            _ if self.short_of_memory() => self.usual_upload_part(),
+            true => tuning::TIGRIS_WHOLE_UPLOAD,
+            false => tuning::WHOLE_UPLOAD,
+        }
+    }
+    /// The most that a part of an upload has, if the user set no part size.
+    pub(super) fn usual_upload_part(&self) -> u64 {
+        match self.tuning.tigris() {
+            true => TIGRIS_UPLOAD_PART,
+            false => tuning::UPLOAD_PART,
+        }
+    }
     pub(super) fn part_size(&self, size: u64) -> u64 {
         let chosen = (self.tuning.upload_part(), self.tuning.download_part());
         self.part_size_from(size, chosen)
@@ -871,10 +926,11 @@ impl Engine {
             match self.options.route {
                 // No payload buffer: larger parts reduce provider round trips.
                 Route::ServerCopy { .. } => 256 * 1024 * 1024,
-                Route::Upload if self.tuning.tigris() => 8 * 1024 * 1024,
+                Route::Upload if size <= self.whole_upload() => self.whole_upload(),
+                Route::Upload if self.tuning.tigris() => TIGRIS_UPLOAD_PART,
                 // Nearby, no connection's rate is limited: more would only cost
                 // more to open.
-                Route::Upload if size > tuning::UPLOAD_PART && !self.nearby() => upload,
+                Route::Upload if !self.nearby() => upload,
                 Route::Relay { .. } if size > tuning::UPLOAD_PART && !self.nearby() => {
                     // Smaller ones only take longer if memory has room for all
                     // that may be in flight anyway.

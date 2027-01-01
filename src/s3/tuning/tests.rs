@@ -2721,6 +2721,19 @@ fn parts_divide_a_batch_evenly_among_the_requests_it_starts_with() {
     ] {
         assert_eq!(automatic_upload_part(part * MIB, size * MIB), usable);
     }
+    for (old, size, planned, part) in [
+        (16, 20, 24, 16),
+        (16, 100, 8, 16),
+        // That cannot go on, and this does not go in one request.
+        (18, 20, 24, 16),
+        (18, 100, 8, 8),
+        // So large a file needs larger parts than usual.
+        (17, 160 << 10, 17, 17),
+    ] {
+        let parts = (planned * MIB, 16 * MIB);
+        let found = resumable_upload_part(old * MIB, size * MIB, parts);
+        assert_eq!(found, part * MIB, "{old} {size}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
