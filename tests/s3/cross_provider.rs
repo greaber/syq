@@ -3106,6 +3106,29 @@ fn copied_symlinks_report_their_kind() {
     );
 }
 
+/// A symlink in `/proc` reports a size of 0. Its whole target is uploaded.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_symlink_that_reports_another_size_is_uploaded_whole() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let link = std::path::PathBuf::from(format!("/proc/{}/cwd", std::process::id()));
+    assert_eq!(link.symlink_metadata().unwrap().len(), 0);
+    let store = Store::start("destination-key", &[]);
+    let mut command = syq(temp.path());
+    configure(&mut command, &store, &store);
+    let output = command
+        .args(["cp", "--no-progress", "--src-non-dir"])
+        .arg(&link)
+        .args(["--to", "dst://backup"])
+        .capture_output()
+        .unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    let stored = store.object("backup", "cwd").unwrap();
+    assert_eq!(syq_metadata(&stored)["kind"], "symlink");
+    let target = link.read_link().unwrap();
+    assert_eq!(stored.body, target.as_os_str().as_encoded_bytes());
+}
+
 #[test]
 fn parts_beyond_the_memory_budget_are_refused() {
     let temp = crate::test_support::tempdir().unwrap();

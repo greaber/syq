@@ -2790,6 +2790,11 @@ impl Engine {
             Ok((hashes, payload, remember))
         })
         .await??;
+        // Some filesystems report another size for a symlink, such as 0 in /proc.
+        let size = match &payload {
+            Some(Payload::Held(held)) => held.size(),
+            _ => size,
+        };
         remember |= read_now;
         let (whole_digest, comparison_digest, checksums) = match hashes {
             Some(hashes) => (Some(hashes.whole), hashes.comparison, hashes.checksums),
