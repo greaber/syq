@@ -4030,8 +4030,9 @@ fn run_transfer(
                         "first worker connection",
                     )?;
                 }
-                // Planner wait is not connection setup. Start once here so
-                // subsequent connection attempts still include retry backoff.
+                sched.wait_for_publications();
+                // Planner wait is not connection setup, nor is this. Start once here
+                // so subsequent connection attempts still include retry backoff.
                 let mut setup = Some(progress.clock.setup.begin());
                 gate.mark_warming(id);
                 let mut failures = 0u32;
@@ -4125,14 +4126,12 @@ fn run_transfer(
                         // The copy no longer needs this connection, so its
                         // failure cannot fail the copy, and a retry would
                         // only delay its end. A failed copy has reported
-                        // its own error.
-                        Err(_) if sched.finished() || sched.is_aborted() => {
-                            gate.mark_absent(id);
-                            return Ok(());
-                        }
-                        // And most likely, it no longer needs this one either.
-                        Err(_) if sched.only_publishes() => {
-                            gate.mark_warming(id);
+                        // its own error. The loop returns, unless a file has
+                        // to be copied again.
+                        Err(error)
+                            if error.is::<crate::conn::SetupCancelled>()
+                                || sched.needs_no_connection() =>
+                        {
                             continue;
                         }
                         Err(error)

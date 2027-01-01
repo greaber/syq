@@ -1618,16 +1618,12 @@ impl Inner {
         self.working == self.waiting_workers && !self.abort && self.left().is_claimed()
     }
 
-    /// Whether nothing is left but files that are being put in place.
-    fn only_publishes(&self) -> bool {
-        self.scan_done && !self.abort && self.publishing > 0 && self.only_may_publish()
-    }
-
     fn empty(&self) -> bool {
-        self.publishing == 0 && self.only_may_publish()
+        self.publishing == 0 && self.only_publishes()
     }
 
-    fn only_may_publish(&self) -> bool {
+    /// Whether nothing is left but files that are being put in place, if any.
+    fn only_publishes(&self) -> bool {
         self.probing == 0
             && self.finishing == 0
             && self.patching == 0
@@ -2186,9 +2182,8 @@ impl Sched {
     pub fn watch_worker_setups(self: &Arc<Self>) {
         let sched = Arc::downgrade(self);
         self.worker_setups.set_ended(move || {
-            sched
-                .upgrade()
-                .is_none_or(|sched| sched.is_aborted() || sched.finished())
+            let sched = sched.upgrade();
+            sched.is_none_or(|sched| sched.needs_no_connection())
         });
     }
 
@@ -2816,17 +2811,19 @@ impl Sched {
         }
     }
 
-    /// Whether a connection would only be of use if a file that is being put in place
-    /// has to be copied again.
-    pub fn only_publishes(&self) -> bool {
-        self.inner.lock().unwrap().only_publishes()
+    /// Whether another connection would have nothing to do. That can change as long as
+    /// files are being put in place, since one may have to be copied again.
+    pub fn needs_no_connection(&self) -> bool {
+        // A worker that panicked with the lock has ended the copy.
+        let inner = self.inner.lock();
+        inner.map_or(true, |g| g.abort || g.scan_done && g.only_publishes())
     }
 
-    /// Wait while that is so, before a worker connects.
+    /// Wait as long as it can change, before a worker connects.
     pub fn wait_for_publications(&self) {
         let mut inner = self.inner.lock().unwrap();
         inner.connecting += 1;
-        while inner.only_publishes() {
+        while !inner.abort && inner.scan_done && inner.publishing > 0 && inner.only_publishes() {
             inner = self.file_work_cv.wait(inner).unwrap();
         }
         inner.connecting -= 1;
