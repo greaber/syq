@@ -58,6 +58,24 @@ fn fat_batch(built: bool, run: &[(usize, RootedTarget)]) -> Option<Arc<Mutex<()>
     Some(crate::write_gate::directory_batch(info.dev(), info.ino()))
 }
 
+/// A checked file would otherwise use CopyLocal. Like that path, inspect
+/// the actual directory because it can be on a mount below the root.
+/// Don't create and then discard every stage on a slow filesystem.
+#[cfg(target_os = "linux")]
+fn batches_checked_copies(target: &RootedTarget) -> bool {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("SYQ_TEST_COPY_LOCAL_NFS_SYNC").is_some() {
+        return false;
+    }
+    let Ok(parent) = target.root.resolve_parent(&target.relative) else {
+        return false;
+    };
+    opened_file_system(parent.directory()).is_ok_and(|(_, fs)| {
+        let kind = fs_caps::type_facts(fs.file_system_type).kind;
+        !fs.network && !fs.synchronous && kind != "overlay" && kind_numbers_files(kind)
+    })
+}
+
 /// Files one burst stages before it publishes any of them.
 const BURST: usize = 64;
 
@@ -165,6 +183,16 @@ pub(super) struct SmallStage {
 }
 
 impl SmallStage {
+    fn verify(&self, expected: &crate::hashing::ExpectedHashes, size: u64) -> Result<()> {
+        FsOps::verify_expected_held(
+            &self.target.root,
+            &self.partial,
+            &self.file,
+            expected,
+            &mut crate::hashing::verification_buffer(size),
+        )
+    }
+
     pub(super) fn prepare_publication(&self, meta: &Meta, flags: u8) -> Result<()> {
         check_written_file(
             &self.target.root,
@@ -2192,6 +2220,25 @@ impl FsOps {
                 run.push((index, target));
             }
             #[cfg(target_os = "linux")]
+            {
+                let checked =
+                    |i: usize| puts[i].clone_of.is_some() && puts[i].expected_hash.is_some();
+                if run
+                    .iter()
+                    .find(|(i, _)| checked(*i))
+                    .is_some_and(|(_, target)| !batches_checked_copies(target))
+                {
+                    let retry = wire_error(&NotCloned::ThisFile.into());
+                    run.retain(|(i, _)| {
+                        if !checked(*i) {
+                            return true;
+                        }
+                        results[*i] = Err(retry.clone());
+                        false
+                    });
+                }
+            }
+            #[cfg(target_os = "linux")]
             if let Some(directory) = fat_batch(built, &run) {
                 // A single writer needs no extra descriptors. Honor any wait
                 // for bursts to drain without holding admission or the lock.
@@ -2215,12 +2262,16 @@ impl FsOps {
     }
 
     /// With transfer integrity, check the contents a put carries. One that
-    /// carries none is refused if an earlier file from its device could not be
-    /// cloned.
+    /// carries none can still use copy_file_range if it has an expected
+    /// hash. Other files are sent with data after a cross-device refusal.
     pub(super) fn check_put(&self, put: &SmallPut) -> Result<()> {
         if let Some(clone) = &put.clone_of {
-            let refused = unclonable_devices().lock().unwrap();
-            if refused.contains(&clone.scanned.dev) {
+            if put.expected_hash.is_none()
+                && unclonable_devices()
+                    .lock()
+                    .unwrap()
+                    .contains(&clone.scanned.dev)
+            {
                 return Err(NotCloned::ItsDevice.into());
             }
             return Ok(());
@@ -2426,7 +2477,8 @@ impl FsOps {
                 }
             },
         );
-        let rechecked = self.recheck_clones(stages.iter().map(|(index, _)| &puts[*index]));
+        let rechecked =
+            self.recheck_clones(stages.iter().map(|(index, stage)| (&puts[*index], stage)));
         let mut rechecked = match rechecked {
             Ok(rechecked) => rechecked.into_iter(),
             Err(error) => {
@@ -2476,11 +2528,7 @@ impl FsOps {
             };
             for (index, stage) in stages {
                 let _step = under_way.step();
-                match stage.publish(
-                    puts[index].condition,
-                    self.publication_permissions(),
-                    siblings.as_ref(),
-                ) {
+                match self.publish_rechecked_stage(&puts[index], &stage, siblings.as_ref()) {
                     Ok(staged) => published.push((index, stage, staged)),
                     Err(error) => results[index] = Err(wire_error(&error)),
                 }
@@ -2614,6 +2662,11 @@ impl FsOps {
             }
         }
         let policy = StagePolicy::new(Sidecar::Stage);
+        if put.clone_of.is_some() && put.expected_hash.is_some() {
+            // As for CopyLocal, keep the contents private until the source
+            // name and the expected hash have both been checked.
+            return self.open_small_stage(target, &copy_id, policy);
+        }
         let policy = if fresh || (cfg!(target_os = "linux") && source.is_some()) {
             // A stage that may be read back is opened for reading too.
             let checked =
@@ -2720,24 +2773,28 @@ impl FsOps {
         if let Some(source) = source {
             self.write_patch_stage(source, stage, unobserved)?;
         } else if let Some(clone) = &put.clone_of {
-            self.clone_small_contents(stage, clone, unobserved)
+            self.clone_small_contents(stage, clone, put.expected_hash.is_some(), unobserved)
                 .inspect_err(|_| stream::discard_stage(stage))?;
         } else {
             self.write_small_contents(stage, &put.data, unobserved)?;
         }
         if let Some(expected) = &put.expected_hash {
-            let (root, partial) = (&stage.target.root, &stage.partial);
+            if put.clone_of.is_some() {
+                // A source change takes precedence over a hash mismatch.
+                // Finish these stages in recheck_clones, as CopyLocal would
+                // wait for the coordinator's recheck before finalizing.
+                return Ok(());
+            }
             let size = source.map_or_else(|| put.size(), |source| source.patch.len);
-            Self::verify_expected_held(
-                root,
-                partial,
-                &stage.file,
-                expected,
-                &mut crate::hashing::verification_buffer(size),
-            )
             // No retry could use the file: its contents are complete.
-            .inspect_err(|_| stream::discard_stage(stage))?;
+            stage
+                .verify(expected, size)
+                .inspect_err(|_| stream::discard_stage(stage))?;
         }
+        self.prepare_small_stage(put, stage)
+    }
+
+    fn prepare_small_stage(&self, put: &SmallPut, stage: &SmallStage) -> Result<()> {
         stage.prepare_publication(&put.meta, put.flags)?;
         // A new name published by a hard link has its permission check
         // done here, on the writing thread, rather than under the
@@ -2762,33 +2819,77 @@ impl FsOps {
         &self,
         stage: &SmallStage,
         clone: &CloneOf,
+        checked: bool,
         unobserved: Option<&AtomicU64>,
     ) -> Result<()> {
-        let source = self
+        let (source, metadata) = self
             .registered_source_target(&clone.source)
             .and_then(|target| {
                 open_registered_source(&target, self.inode_preservation.open_noatime)
             })
             .and_then(|file| {
-                let now = fingerprint(&file.metadata()?);
+                let metadata = file.metadata()?;
+                let now = fingerprint(&metadata);
                 anyhow::ensure!(now == clone.scanned, "the source changed");
-                Ok(file)
+                Ok((file, metadata))
             })
             .context(NotCloned::ThisFile)?;
-        let size = clone.scanned.len;
+        let size = metadata.len();
         let copying = unobserved.is_none().then(|| {
             self.operation
                 .span(crate::transfer_observations::Stage::FilesystemCopy)
         });
         #[cfg(target_os = "linux")]
-        let cloned = crate::local_copy::clone_whole(&source, &stage.file, size);
+        let mut cloned = crate::local_copy::clone_whole(&source, &stage.file, size);
         #[cfg(not(target_os = "linux"))]
         let cloned: io::Result<()> = Err(io::ErrorKind::Unsupported.into());
+        // Leave a file that CopyLocal would scan for holes to that path.
+        // In particular, a low block count on ZFS can just mean a recent
+        // write, and a SEEK_HOLE there can force the transaction to sync.
+        #[cfg(target_os = "linux")]
+        if checked
+            && cloned.is_err()
+            && metadata.blocks().saturating_mul(512) < size
+            && opened_file_system(&source).map_or(true, |(_, fs)| {
+                crate::sparse::Spans::worthwhile(&source, fs.file_system_type, &metadata)
+            })
+        {
+            return Err(NotCloned::ThisFile.into());
+        }
         #[cfg(debug_assertions)]
         record_test_event(
             "SYQ_TEST_SMALL_CLONES",
             format_args!("{} {size}", if cloned.is_ok() { "clone" } else { "copy" }),
         )?;
+        #[cfg(target_os = "linux")]
+        if checked && cloned.is_err() {
+            let length = self.stage_length(stage)?;
+            let taking = length.as_ref().map(|length| length.alone());
+            let copied = basis_copy::DonorCopy::new(&source, &stage.file)
+                .kernel(0, size)
+                .with_context(|| {
+                    format!(
+                        "copy_file_range {} -> {}",
+                        OsStr::from_bytes(clone.source.relative()).to_string_lossy(),
+                        stage.label.display()
+                    )
+                })?;
+            drop(taking);
+            if copied == size {
+                // As with the buffered fallback, let Linux collect small
+                // files instead of requesting writeback for each one.
+                if let Some(target) = self.writeback_target(stage) {
+                    target.whole(&stage.file, size)?;
+                }
+                cloned = Ok(());
+            } else if metadata.blocks().saturating_mul(512) < size
+                && crate::sparse::reliable_extent_map(&source, &metadata)
+            {
+                // When the kernel refuses, the individual transfer can
+                // still find holes on the range path (notably from ZFS).
+                return Err(NotCloned::ThisFile.into());
+            }
+        }
         let Err(refusal) = cloned else {
             if let Some(copying) = copying {
                 copying.bytes(size);
@@ -2798,13 +2899,15 @@ impl FsOps {
             return Ok(());
         };
         drop(copying);
-        if refusal.raw_os_error() == Some(libc::EXDEV) {
+        if !checked && refusal.raw_os_error() == Some(libc::EXDEV) {
             // They are on different filesystems. Later files from there are
             // refused before they are staged (`check_put`), so that the sender
             // reads them and sees how long that takes.
             let mut refused = unclonable_devices().lock().unwrap();
             refused.insert(clone.scanned.dev);
         }
+        // Even after a short copy followed by a refusal, replace the
+        // whole range. A short source read must fail before publication.
         let mut data = vec![0; size as usize];
         source
             .read_exact_at(&mut data, 0)
@@ -2817,10 +2920,10 @@ impl FsOps {
     /// An open file does not show that its directory is another one now.
     fn recheck_clones<'a>(
         &self,
-        puts: impl Iterator<Item = &'a SmallPut> + Clone,
+        puts: impl Iterator<Item = (&'a SmallPut, &'a SmallStage)> + Clone,
     ) -> Result<Vec<Result<()>>> {
         #[cfg(debug_assertions)]
-        if puts.clone().any(|put| put.clone_of.is_some()) {
+        if puts.clone().any(|(put, _)| put.clone_of.is_some()) {
             test_race_barrier(
                 "SYQ_TEST_SOURCE_RECHECK_READY_FILE",
                 "SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE",
@@ -2828,7 +2931,7 @@ impl FsOps {
             )?;
         }
         let mut parent = None;
-        let recheck = |put: &SmallPut| {
+        let recheck = |(put, stage): (&SmallPut, &SmallStage)| {
             let Some(clone) = &put.clone_of else {
                 return Ok(());
             };
@@ -2843,6 +2946,12 @@ impl FsOps {
             });
             if !unchanged {
                 return Err(anyhow::anyhow!("the source changed").context(NotCloned::ThisFile));
+            }
+            if let Some(expected) = &put.expected_hash {
+                // A directory may be replaced during the readback. The
+                // next name must resolve from the registered root.
+                parent = None;
+                stage.verify(expected, put.size())?;
             }
             Ok(())
         };
@@ -2892,10 +3001,26 @@ impl FsOps {
         put: &SmallPut,
         stage: &SmallStage,
     ) -> Result<PublishedStage> {
-        for rechecked in self.recheck_clones(std::iter::once(put))? {
+        for rechecked in self.recheck_clones(std::iter::once((put, stage)))? {
             rechecked.inspect_err(|_| stream::discard_stage(stage))?;
         }
-        stage.publish(put.condition, self.publication_permissions(), None)
+        self.publish_rechecked_stage(put, stage, None)
+    }
+
+    fn publish_rechecked_stage(
+        &self,
+        put: &SmallPut,
+        stage: &SmallStage,
+        siblings: Option<&crate::rooted::SiblingDirectory<'_>>,
+    ) -> Result<PublishedStage> {
+        // Keep the checked clone private through sibling readbacks and
+        // the wait for the directory. Give it its final permissions only
+        // when we are ready to rename it.
+        if put.clone_of.is_some() && put.expected_hash.is_some() {
+            self.prepare_small_stage(put, stage)
+                .inspect_err(|_| stream::discard_stage(stage))?;
+        }
+        stage.publish(put.condition, self.publication_permissions(), siblings)
     }
 
     fn publication_permissions(&self) -> (Option<&owned::OwnedObjects>, bool, bool) {
@@ -3187,6 +3312,61 @@ mod tests {
             );
             assert_eq!(ops.repeated, repeated, "{names:?}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_checked_copy_looks_up_the_next_sibling_after_reading_the_first_stage() {
+        use crate::hashing::{Digest, ExpectedHashes, HashAlgorithm};
+        let tree = crate::test_support::tempdir().unwrap();
+        let dir = tree.path();
+        let parent = dir.join("sub");
+        fs::create_dir(&parent).unwrap();
+        let (mut ops, roots, _control) = crate::fsops::tests::registered_source_worker(&[dir]);
+        ops.install_destination(File::open(dir).unwrap(), b"logical")
+            .unwrap();
+        let files = ["a", "b"].map(|name| {
+            let path = parent.join(name);
+            fs::write(&path, b"old").unwrap();
+            let meta = fs::metadata(path).unwrap();
+            let mut item = put(name, b"");
+            item.meta.mode = 0o666;
+            item.flags = flags::MODE;
+            let algo = HashAlgorithm::Sha256;
+            item.expected_hash = Some(ExpectedHashes::Single(Digest::from_hash(
+                algo,
+                &algo.hash(b"old"),
+            )));
+            item.clone_of = Some(Box::new(CloneOf {
+                source: roots[0].join(format!("sub/{name}").as_bytes()).unwrap(),
+                scanned: fingerprint(&meta),
+                mtime: (meta.mtime(), meta.mtime_nsec() as u32),
+            }));
+            let target = ops.small_target(&item).unwrap();
+            let stage = ops.create_small_stage(&item, target).unwrap();
+            stage.file.write_all_at(b"old", 0).unwrap();
+            (item, stage)
+        });
+        // The directory is replaced while the first stage is being
+        // checked. The original directory is still openable under "old".
+        let stages = files.iter().enumerate().map(|(i, (item, stage))| {
+            if i == 1 {
+                // Verification of one sibling must not give other
+                // writers access while the next file is being checked.
+                assert_eq!(files[0].1.file.metadata().unwrap().mode() & 0o077, 0);
+                fs::rename(&parent, dir.join("old")).unwrap();
+                fs::create_dir(&parent).unwrap();
+                fs::write(parent.join("b"), b"new").unwrap();
+            }
+            (item, stage)
+        });
+        let rechecked = ops.recheck_clones(stages).unwrap();
+        assert!(rechecked[0].is_ok());
+        assert!(rechecked[1].as_ref().unwrap_err().is::<NotCloned>());
+        let [(first, stage), _] = files;
+        let published = ops.publish_rechecked_stage(&first, &stage, None).unwrap();
+        ops.finish_small_stage(&first, stage, published).unwrap();
+        assert_eq!(fs::metadata(dir.join("a")).unwrap().mode() & 0o777, 0o666);
     }
 
     /// Only files that may not replace anything are remembered. A clone brings no
