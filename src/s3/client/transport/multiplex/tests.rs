@@ -32,6 +32,7 @@ fn for_copy(trust: rustls::ClientConfig) -> SharedHttpClient {
 struct Peer {
     client: SharedHttpClient,
     ahead: Arc<Ahead>,
+    pools: Arc<Pools>,
     url: String,
     bodies: Arc<Semaphore>,
     listener: tokio::task::JoinHandle<()>,
@@ -127,8 +128,10 @@ impl Peer {
         ahead.copying();
         let mut connect = Connect::new(ahead.clone(), Some(trust), false);
         connect.tcp.ports = Arc::new(ports);
+        let transport = super::super::over(connect);
         Self {
-            client: SharedHttpClient::new(super::super::over(connect)),
+            pools: transport.small.clone(),
+            client: SharedHttpClient::new(transport),
             ahead,
             url,
             bodies,
@@ -755,46 +758,33 @@ async fn named_replacements_do_not_open_connections_or_queue_for_a_stream() {
     assert!(pools.choose(&replace).is_none());
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_replacement_keeps_its_port_wait_if_the_chosen_stream_closes() {
-    let ahead = Arc::new(Ahead::default());
-    let mut connect = Connect::new(ahead.clone(), None, false);
-    connect.tcp.ports = Arc::new(ports::Ports::with_room(0));
-    let transport = super::super::over(connect);
-    let pools = &transport.small;
-    let url = "https://127.0.0.1:8000/a";
-    let get = Request::get(url).body(SdkBody::empty()).unwrap();
-    let origin = OBJECT_SIZE.sync_scope(4096, || pools.choose(&get).unwrap().origin.clone());
-    let (socket, close) = two_stream_socket().await;
-    origin.lock().unwrap().ready.push(socket.clone());
-    ahead.named_downloads(8192);
-    let waited = ports::Waited::default();
-    let request = Request::get(url)
-        .header("range", "bytes=0-4095")
-        .extension(waited.clone())
-        .body(SdkBody::empty())
-        .unwrap();
-    let turn = pools.choose(&request).unwrap();
-    // The chosen connection goes away before submission. A busy one
-    // remains, so the pool still supports sharing.
-    let (other, _close) = two_stream_socket().await;
-    other.busy.store(2, Relaxed);
-    origin.lock().unwrap().ready.push(other);
-    close.await;
-    let answer = turn.send(request, transport.usual.clone(), None);
-    let ended = tokio::time::timeout(Duration::from_secs(3), answer).await;
-    assert!(socket.retired.load(Relaxed));
-    assert!(ended.is_err(), "{ended:?}");
-    assert!(waited.0.load(Relaxed));
-    assert_eq!(socket.busy.load(Relaxed), 0);
-    assert_eq!(origin.lock().unwrap().active, 0);
+    replacement_without_a_port(true).await;
 }
 
 #[tokio::test]
 async fn a_replacement_can_use_a_freed_stream_when_there_are_no_ports() {
+    replacement_without_a_port(false).await;
+}
+
+async fn replacement_without_a_port(close_chosen: bool) {
     let peer = Peer::serve(1, Duration::ZERO, ports::Ports::with_room(1)).await;
     let first = peer.start_sharing().await;
     peer.ahead.named_downloads(8192);
+    let origin = peer
+        .pools
+        .origins
+        .lock()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    let (socket, close) = two_stream_socket().await;
+    if close_chosen {
+        origin.lock().unwrap().ready.push(socket.clone());
+    }
     let get = Request::get(&peer.url)
         .header("range", "bytes=0-16383")
         .body(SdkBody::empty())
@@ -803,10 +793,15 @@ async fn a_replacement_can_use_a_freed_stream_when_there_are_no_ports() {
     let waited = ports::Waited::default();
     request.add_extension(waited.clone());
     let mut answer = peer.connector().call(request);
+    if close_chosen {
+        assert_eq!(socket.busy.load(Relaxed), 1);
+        close.await;
+    }
     tokio::time::pause();
     let waiting = tokio::time::timeout(Duration::from_secs(1), &mut answer).await;
     tokio::time::resume();
     assert!(waiting.is_err());
+    assert_eq!(socket.retired.load(Relaxed), close_chosen);
     assert!(waited.0.load(Relaxed));
 
     peer.bodies.add_permits(2);
@@ -822,6 +817,8 @@ async fn a_replacement_can_use_a_freed_stream_when_there_are_no_ports() {
         .await
         .unwrap();
     assert_eq!(body.to_vec(), b"read");
+    assert_eq!(socket.busy.load(Relaxed), 0);
+    assert_eq!(origin.lock().unwrap().active, 0);
 }
 
 #[tokio::test]

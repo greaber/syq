@@ -219,6 +219,12 @@ enum Choice {
 }
 
 impl Origin {
+    fn release(&self, socket: &Socket) {
+        socket.busy.fetch_sub(1, Relaxed);
+        socket.idle.store(false, Relaxed);
+        self.available.wake();
+    }
+
     /// Read the live SETTINGS value even on a connection idle since the
     /// previous request. It can fall to zero between two requests.
     fn best(&mut self, upload: bool) -> Choice {
@@ -547,9 +553,7 @@ impl Drop for Turn {
             if self.pending {
                 socket.retired.store(true, Relaxed);
             }
-            socket.busy.fetch_sub(1, Relaxed);
-            socket.idle.store(false, Relaxed);
-            state.available.wake();
+            state.release(socket);
         }
     }
 }
@@ -743,18 +747,49 @@ impl Turn {
         if held {
             note_wait(&request);
         }
-        let socket = match &self.socket {
-            Some(socket) => socket,
-            None => {
-                let first = self.first_free(request, &usual, reuse.clone(), held);
-                match first.await? {
-                    Free::Sent(response) => return Ok(marked(response, held)),
-                    Free::Stream(again, socket) => {
-                        (request, held) = (again, true);
-                        self.socket.insert(socket)
+        let (socket, mut sender, streams) = loop {
+            let socket = match &self.socket {
+                Some(socket) => socket,
+                None => {
+                    let first = self.first_free(request, &usual, reuse.clone(), held);
+                    match first.await? {
+                        Free::Sent(response) => return Ok(marked(response, held)),
+                        Free::Stream(again, socket) => {
+                            (request, held) = (again, true);
+                            self.socket.insert(socket)
+                        }
                     }
                 }
+            };
+            // A closed connection can be replaced only before submission.
+            // Once send_request succeeds the S3 retry policy owns any error.
+            let mut sender = socket.sender.clone();
+            let ready = poll_fn(|cx| sender.poll_ready(cx)).await;
+            let streams = sender.current_max_send_streams();
+            let drained = ready.is_err() || streams == 0;
+            if drained {
+                socket.retired.store(true, Relaxed);
             }
+            // The peer can withdraw the spare stream after selection.
+            // Discard the preview and let the listing ask again on demand.
+            if (drained || streams == 1) && continuations::previewing() {
+                return std::future::pending().await;
+            }
+            if !drained {
+                break (socket, sender, streams);
+            }
+            // If a replacement loses its spare stream before submission,
+            // go through first_free as if all streams had been busy.
+            // A substitute from first_free already waited for a port
+            // (held), so don't restart that wait.
+            if self.replacement && !held {
+                self.origin.lock().unwrap().release(socket);
+                self.socket = None;
+                continue;
+            }
+            let patience = self.replacement || self.is_alone();
+            let response = http1(&usual, request, reuse, patience).await?;
+            return Ok(marked(response, held));
         };
         if let Some(capture) = request.extensions().get::<CaptureSmithyConnection>() {
             let weak = Arc::downgrade(socket);
@@ -778,27 +813,6 @@ impl Turn {
             if let Some(value) = request.headers_mut().get_mut(name) {
                 value.set_sensitive(true);
             }
-        }
-        // A closed connection can be replaced only before submission.
-        // Once send_request succeeds the S3 retry policy owns any error.
-        let mut sender = socket.sender.clone();
-        let ready = poll_fn(|cx| sender.poll_ready(cx)).await;
-        let streams = sender.current_max_send_streams();
-        let drained = ready.is_err() || streams == 0;
-        if drained {
-            socket.retired.store(true, Relaxed);
-        }
-        // The peer can withdraw the spare stream after selection.
-        // Discard the preview and let the listing ask again on demand.
-        if (drained || streams == 1) && continuations::previewing() {
-            return std::future::pending().await;
-        }
-        if drained {
-            // A replacement only borrowed a spare stream. If it goes
-            // away, wait for a port as if no stream had been available.
-            let patience = self.replacement || self.is_alone();
-            let response = http1(&usual, request, reuse, patience).await?;
-            return Ok(marked(response, held));
         }
         let upload = put_size(&request);
         let follow =
