@@ -1019,9 +1019,7 @@ impl Engine {
             let workers = if plan.is_empty() {
                 self.batch_workers(unchanged.iter().map(|s| s.meta.len), |_| None)?
             } else {
-                self.batch_workers(plan.iter().map(|s| s.meta.len), |i| {
-                    self.known(i, &plan[i].key)
-                })?
+                self.batch_workers(plan.iter().map(|s| s.meta.len), self.probably(&plan))?
             };
             self.progress
                 .files_total
@@ -2083,6 +2081,22 @@ impl Engine {
             position,
             key,
         )
+    }
+    /// What is `known` of each file of `plan`, or else what is likely: that it is sent, as if
+    /// nothing were there. That says how many to begin with, and not what becomes of it.
+    fn probably<'a>(&'a self, plan: &'a [Source]) -> impl Fn(usize) -> Option<Listed> + 'a {
+        let others = self.discovery.get().is_some_and(Discovery::shows_others);
+        move |i| {
+            let source = &plan[i];
+            match self.known(i, &source.key) {
+                None if others => Some(Listed::Absent),
+                // What is remembered of the object shows whether to replace it, without asking.
+                None | Some(Listed::Unknown) if self.remembered_upload(source).is_some() => {
+                    Some(Listed::Absent)
+                }
+                known => known,
+            }
+        }
     }
     async fn check_upload_placement(&self, single_object: Option<bool>) -> Result<()> {
         if self.args.native.target_existence == Existence::Any {
@@ -6919,6 +6933,41 @@ mod tests {
         assert!(hides("https://storage.googleapis.com"));
         assert!(hides("https://storage.me-central2.rep.googleapis.com"));
         assert!(!hides("https://storage.example.com"));
+    }
+
+    /// A file that has changed since this machine sent it is sent again without a question.
+    #[test]
+    fn changed_files_are_known_to_be_sent() {
+        let temp = crate::test_support::tempdir().unwrap();
+        // Of a few files, nothing is remembered.
+        for name in 0..100 {
+            std::fs::write(temp.path().join(name.to_string()), b"contents").unwrap();
+        }
+        let source = temp.path().to_str().unwrap();
+        let engine = engine(&["cp", "--srcs-in", source, "--to", "s3://bucket"]);
+        let mut plan = local::upload_plan(&engine.args).unwrap().sources;
+        plan.retain(|source| source.kind() == ObjectKind::File);
+        let open = || super::super::seen::Seen::open_in(&temp.path().join("seen"), "bucket");
+        let seen = open();
+        for source in &plan[1..] {
+            let stored = source.metadata(None);
+            seen.uploaded(&source.key, 1, Some("etag"), &stored, 1000..=1001);
+        }
+        seen.save();
+        let seen = open();
+        for source in &plan[1..] {
+            assert!(seen.listed(&super::super::listing::engine::Entry {
+                key: source.key.clone(),
+                size: 1,
+                last_modified: Some((1000, 0)),
+                etag: Some("etag".into()),
+                storage_class: None,
+            }));
+        }
+        assert!(engine.seen.set(seen.into()).is_ok());
+        let found = engine.probably(&plan);
+        assert_eq!(found(0), Some(Listed::Unknown));
+        assert_eq!(found(1), Some(Listed::Absent));
     }
 
     /// There is one for each file that is sent at once, as far as the copy can tell

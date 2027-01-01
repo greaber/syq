@@ -1029,7 +1029,7 @@ async fn uploads_start_by_how_long_each_takes() {
     near.tuning
         .observe_answers(Duration::from_millis(30), Duration::from_millis(12));
     for (kib, start) in [(300, (64, false, None)), (2048, (32, false, Some(85)))] {
-        near.object_workers(std::iter::repeat_n(kib << 10, 1000))
+        near.batch_workers(std::iter::repeat_n(kib << 10, 1000), new)
             .unwrap();
         let requests = &near.tuning.requests;
         let found = (requests.limit(), requests.gradual(), requests.widens_to());

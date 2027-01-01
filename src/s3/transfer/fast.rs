@@ -495,6 +495,7 @@ impl Engine {
                 match listed(i) {
                     Some(Listed::Present(n) | Listed::Copied(n)) if same(n) => there += 1,
                     Some(Listed::Unknown) | None => {}
+                    Some(Listed::Absent) if self.args.existing => {}
                     _ => lacking += 1,
                 }
             }
