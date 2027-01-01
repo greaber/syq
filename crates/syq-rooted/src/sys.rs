@@ -362,24 +362,34 @@ pub(crate) fn add_directory_entries(
     most: usize,
     entries: &mut Vec<DirectoryEntry>,
 ) -> io::Result<Option<bool>> {
+    use std::cell::Cell;
+
     #[cfg(any(test, feature = "test-hooks"))]
     if REFUSE_PARTS.load(std::sync::atomic::Ordering::Relaxed) {
         return Ok(None);
     }
-    let mut buffer = vec![0u8; DIRECTORY_READ_BUFFER];
-    while entries.len() < most {
-        let more = read_directory_step(directory, &mut buffer, &mut |name, file_type| {
+    // Names are copied out of each getdents64 result. Reuse its buffer
+    // on this thread instead of clearing 64 KiB for every directory.
+    thread_local! {
+        static BUFFER: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+    }
+    // A listing can also run while thread-local values are being dropped.
+    let mut buffer = BUFFER.try_with(Cell::take).unwrap_or_default();
+    if buffer.is_empty() {
+        buffer = vec![0; DIRECTORY_READ_BUFFER];
+    }
+    let mut more = true;
+    while more && entries.len() < most {
+        more = read_directory_step(directory, &mut buffer, &mut |name, file_type| {
             entries.push(DirectoryEntry {
                 name: name.to_vec(),
                 file_type,
             });
             true
         })?;
-        if !more {
-            return Ok(Some(false));
-        }
     }
-    Ok(Some(true))
+    let _ = BUFFER.try_with(|slot| slot.set(buffer));
+    Ok(Some(more))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -1015,6 +1025,43 @@ mod tests {
                 .unwrap()
         });
         assert_eq!(read.unwrap(), b"held");
+    }
+
+    #[test]
+    fn interleaved_listings_keep_their_own_names_and_offsets() {
+        let large = crate::test_support::tempdir().unwrap();
+        let mut expected = Vec::new();
+        // These names and their records need more than one getdents64 call.
+        for n in 0..400 {
+            let name = format!("{n:0180}");
+            File::create(large.path().join(&name)).unwrap();
+            expected.push(name.into_bytes());
+        }
+        let directory = File::open(large.path()).unwrap();
+        let mut entries = Vec::new();
+        assert_eq!(
+            add_directory_entries(&directory, 1, &mut entries).unwrap(),
+            Some(true)
+        );
+        assert!(!entries.is_empty() && entries.len() < expected.len());
+
+        let small = crate::test_support::tempdir().unwrap();
+        File::create(small.path().join("short")).unwrap();
+        let other = File::open(small.path()).unwrap();
+        let mut one = Vec::new();
+        assert_eq!(
+            add_directory_entries(&other, usize::MAX, &mut one).unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            add_directory_entries(&directory, usize::MAX, &mut entries).unwrap(),
+            Some(false)
+        );
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].name, b"short");
+        let mut names: Vec<_> = entries.into_iter().map(|entry| entry.name).collect();
+        names.sort_unstable();
+        assert_eq!(names, expected);
     }
 
     #[test]
