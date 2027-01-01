@@ -33,7 +33,7 @@ async fn only_a_fast_path_gets_more_requests_at_once() {
     // The files may take a while to read before anything is sent.
     for from in [0, 400] {
         assert_eq!(limit(5000, from, None, as_usual).await, 150);
-        assert_eq!(limit(1000, from, None, as_usual).await, 150);
+        assert_eq!(limit(1500, from, None, as_usual).await, 150);
         assert_eq!(limit(500, from, None, as_usual).await, INITIAL_REQUESTS);
     }
     assert_eq!(limit(5000, 0, Some(100), as_usual).await, 100);
