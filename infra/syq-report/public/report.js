@@ -9,12 +9,14 @@
 
 // What to tell people about an event, and what to ask them. An event that is
 // not here is shown by its name.
+const CHANGING = "Was anything writing to or deleting from the bucket at the time?";
 const EVENTS = {
-  "s3-listing-order": {
-    what: "An S3 service listed names in another order than syq relies on",
-    question: "Was anything writing to or deleting from the bucket at the time?",
-  },
   crash: { what: "syq crashed" },
+  "s3-accepted-early": { what: "An S3 service said that it had stored an upload before syq had sent all of it" },
+  "s3-listing-fit": { what: "The parts of an S3 listing did not fit together", question: CHANGING },
+  "s3-listing-missed": { what: "An S3 listing left out an object that is there", question: CHANGING },
+  "s3-listing-order": { what: "An S3 service listed names in another order than syq relies on", question: CHANGING },
+  "s3-wrong-range": { what: "An S3 service sent another part of an object than syq had asked for" },
 };
 
 const OWN = {
@@ -23,7 +25,7 @@ const OWN = {
   syq: ["version", /^[\w.+-]{0,100}$/],
   sys: ["system", /^[\w.-]*$/],
   run: ["command", /^[\w.,:=@+/ -]*$/],
-  env: ["variables", /^[\w,]*$/],
+  env: ["variables", /^[\w,.]*$/],
   stack: ["stack", /^[\w-]*$/],
   said: ["message", /^/],
 };

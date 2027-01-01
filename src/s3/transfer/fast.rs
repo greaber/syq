@@ -42,8 +42,8 @@ const SMALL_DOWNLOAD: u64 = 200 << 10;
 /// From here on, an answer shows that the service takes its time. A server of one's own in the
 /// same network answers sooner.
 const SLOW_ANSWER: Duration = Duration::from_millis(8);
-/// Uploads at once if the path turns out to be faster than [`PATH`], and up to which average
-/// size. Fewer of the larger ones keep it busy, too.
+/// Uploads at once if the path turns out to be much faster than [`PATH`], and up to which
+/// average size. Fewer of the larger ones keep it busy, too.
 const FASTER_REQUESTS: usize = 256;
 const FASTER_AVERAGE: u64 = 2 << 20;
 /// How many files of a plan to look at for whether most are there already.
@@ -773,12 +773,16 @@ impl Engine {
         let tiny_uploads = small_upload && average <= FIRST_TRIP;
         // At the small-upload boundary, keep a slower start without
         // lowering the ceiling for the whole batch.
-        let opens = tiny_uploads
-            && fixed_workers.is_none()
-            && self.tuning.far()
+        let opens = tiny_uploads && fixed_workers.is_none() && self.tuning.far();
+        // So many more wait at once then that they would not fit in little memory.
+        let share = opens
+            && !self.short_of_memory()
+            && self.tuning.ahead().shares()
+            && sources.is_some_and(|sources| self.share(sources));
+        let opens = opens
             && (neighbors.is_none()
                 || largest < SMALL_UPLOAD
-                || self.tuning.opens_fewer(count as usize, average));
+                || !share && self.tuning.opens_fewer(count as usize, average));
         let mut wait_for_pool = neighbors.is_some();
         if self.args.storage.source_authorization.is_some()
             && single_request
@@ -786,7 +790,7 @@ impl Engine {
         {
             self.tuning.requests.configure_signed_relay(capacity);
             self.source_requests().configure_signed_relay(capacity);
-        } else if opens && self.tuning.open(count as usize, average, capacity) {
+        } else if opens && self.tuning.open(count as usize, average, capacity, share) {
             // Opening already accounts for the cost of new connections.
             wait_for_pool = false;
         } else {
@@ -1770,6 +1774,9 @@ async fn read_exact_body<R: tokio::io::AsyncRead + Unpin>(
 
 #[cfg(test)]
 mod buffer_tests;
+
+#[cfg(test)]
+mod sharing_tests;
 
 #[cfg(test)]
 mod recovery_tests;

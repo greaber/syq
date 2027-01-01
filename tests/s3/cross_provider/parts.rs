@@ -146,9 +146,32 @@ fn a_part_accepted_while_it_is_read_fails_the_copy() {
     let text = output_text(&output);
     assert_eq!(output.status.code(), Some(23), "{text}");
     assert!(text.contains("before all of it was sent"), "{text}");
+    told_once(&text, "s3-accepted-early");
     let state = destination.state.lock().unwrap();
     assert!(state.completions.is_empty());
     assert_eq!(state.aborted, ["big.bin"]);
+}
+
+/// The user is asked to tell of `event`, with the kinds of both services.
+fn told_once(text: &str, event: &str) {
+    let link = format!("https://report.syq.christmas/#event={event}&at=src/s3/");
+    assert_eq!(text.matches(&link).count(), 1, "{text}");
+    assert_eq!(text.matches("&from=other&to=other&").count(), 1, "{text}");
+}
+
+#[test]
+fn a_source_that_sends_other_bytes_fails_the_copy_and_is_told_of() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let source = source_store(&big());
+    let destination = Store::start("destination-key", &[]);
+    source.faults.lock().unwrap().shift_ranges = true;
+    let output = big_copy(temp.path(), &source, &destination)
+        .capture_output()
+        .unwrap();
+    let text = output_text(&output);
+    assert_eq!(output.status.code(), Some(23), "{text}");
+    told_once(&text, "s3-wrong-range");
+    assert!(destination.object("backup", "big.bin").is_none());
 }
 
 #[test]
@@ -193,6 +216,8 @@ exec /bin/sh -c "$last"
     let text = output_text(&output);
     assert_eq!(output.status.code(), Some(23), "{text}");
     assert!(text.contains("before all of it was sent"), "{text}");
+    // The helper does not know the service, and this side tells of it.
+    told_once(&text, "s3-accepted-early");
     let state = destination.state.lock().unwrap();
     assert!(state.completions.is_empty());
     assert_eq!(state.aborted, ["big.bin"]);

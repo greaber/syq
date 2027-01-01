@@ -1232,13 +1232,6 @@ impl Ranges {
     }
 }
 
-/// Where users report what syq cannot know by itself.
-macro_rules! issues {
-    () => {
-        "https://github.com/greaber/syq/issues"
-    };
-}
-
 /// A listing in ranges fails because a page does not fit what came before it.
 #[derive(Debug)]
 pub(in crate::s3) struct Misfit {
@@ -1261,14 +1254,8 @@ impl Misfit {
 impl std::fmt::Display for Misfit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self.disorder {
-            true => concat!(
-                "this S3 service lists names in another order than syq relies on. Other runs could miss some. Please report this at ",
-                issues!()
-            ),
-            false => concat!(
-                "the parts of an S3 listing did not fit together. That can happen while objects are being added or deleted. If nobody changes the bucket, please report this at ",
-                issues!()
-            ),
+            true => "this S3 service lists names in another order than syq relies on",
+            false => "the parts of an S3 listing did not fit together",
         })
     }
 }

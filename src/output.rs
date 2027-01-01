@@ -11,6 +11,7 @@ use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 pub(crate) fn terminal_control(ch: char) -> bool {
     ch.is_control()
@@ -231,6 +232,42 @@ pub(crate) fn emit_diagnostic(args: Arguments<'_>) {
         .lock()
         .unwrap()
         .diagnostic(&mut stderr().lock(), args);
+}
+
+/// Text from the panic hook. The thread that panicked can hold any lock here, and
+/// others may wait for it to unwind. So this waits for no lock, and only shortly for
+/// room where a write fails for lack of it. What is `optional` is left out or cut off
+/// where there is no room for it, since a pipe that nobody reads would stop syq there,
+/// or at what it says next.
+pub(crate) fn emit_from_panic(text: &str, optional: bool) {
+    use std::os::fd::FromRawFd as _;
+    const PATIENCE: Duration = Duration::from_secs(1);
+    // SAFETY: nothing closes stderr, and this does not either.
+    let raw = unsafe { std::fs::File::from_raw_fd(libc::STDERR_FILENO) };
+    let raw = std::mem::ManuallyDrop::new(raw);
+    let end = Instant::now() + PATIENCE;
+    let mut out = Waiting::until(&*raw, libc::STDERR_FILENO, || Instant::now() >= end);
+    // The progress is drawn again with its next change.
+    let drawn = TERMINAL
+        .try_lock()
+        .is_ok_and(|mut terminal| terminal.line.take().is_some());
+    let clear = if drawn { "\r\x1b[2K" } else { "" };
+    let text = format!("{clear}{}\n", safe_message(format_args!("{text}")));
+    // A pipe says that it is ready once it has room for this much, which is less than
+    // a link on macOS.
+    let pieces = match optional {
+        true => libc::PIPE_BUF,
+        false => text.len(),
+    };
+    for piece in text.as_bytes().chunks(pieces) {
+        let patience = end.saturating_duration_since(Instant::now()).as_millis();
+        if optional
+            && stream_ready(libc::STDERR_FILENO, libc::POLLOUT, patience as libc::c_int) <= 0
+            || out.write_all(piece).is_err()
+        {
+            return;
+        }
+    }
 }
 
 // Set in the invoking process before starting any workers. Helpers still
@@ -491,6 +528,21 @@ pub(crate) use human_stdout;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The panic hook runs on the thread that panicked, whatever that holds.
+    #[test]
+    fn a_crash_is_told_while_its_thread_holds_the_terminal() {
+        let _held = TERMINAL.lock().unwrap();
+        let (sender, told) = std::sync::mpsc::channel();
+        // Another thread can hold the library's own lock.
+        let _stderr = io::stderr().lock();
+        std::thread::spawn(move || {
+            emit_from_panic("told", false);
+            emit_from_panic("and asked", true);
+            sender.send(()).unwrap();
+        });
+        told.recv_timeout(Duration::from_secs(20)).unwrap();
+    }
 
     #[test]
     fn a_displayed_name_cannot_change_lines_or_imitate_an_escape() {

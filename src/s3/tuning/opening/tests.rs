@@ -315,6 +315,117 @@ fn expensive_connections_do_not_hold_the_uploads_back() {
     assert!(slow.is_empty(), "{slow:#?}");
 }
 
+/// Connections that take a service milliseconds each do not hold back uploads that can share
+/// them, nor do some that never get ready. Also if a slow path holds the uploads up.
+#[test]
+fn uploads_that_share_connections_start_whatever_these_cost() {
+    let far = Service {
+        round: 0.033,
+        answer: 0.15,
+        ..FREE
+    };
+    let varies = Service {
+        varies: true,
+        ..far
+    };
+    // 20 Mbit/s. A shared connection drops nothing that waits in line.
+    let slow = Service {
+        request: 0.0022,
+        ..far
+    };
+    let mut times = Vec::new();
+    for (files, service, most) in [
+        (2000, far, 1.8),
+        (8192, far, 1.7),
+        (8192, varies, 1.4),
+        (4000, slow, 1.1),
+    ] {
+        let best = [256, 1024, 2048, 4096]
+            .map(|requests| simulate(fixed(requests, files, service)))
+            .into_iter()
+            .fold(f64::INFINITY, f64::min);
+        for seems in [Some(COST), Some(0.0088), None] {
+            let took = simulate(async {
+                let budget = new_budget(None, None);
+                let round = Duration::from_secs_f64(service.round);
+                let opening = Opening::new(files, SIZE, round).sharing(true);
+                budget.open(opening, 4096, move || told(0.0126, seems));
+                upload(&budget, files, service).await
+            });
+            if took > most * best {
+                times.push(format!("{took:.2} s, not {best:.2}: {files}, {service:?}"));
+            }
+        }
+    }
+    assert!(times.is_empty(), "{times:#?}");
+}
+
+/// If shared connections cost little, the limit goes up sooner. Once answers decide, it goes by
+/// these alone, and not again by what the connections cost.
+#[test]
+fn what_shared_connections_cost_counts_only_before_the_answers() {
+    // Answers take so many times 40 ms.
+    let (longer, full, slow) = ((1.2, 5000.0), (2.0, 4501.0), (2.5, 5000.0));
+    // As many as 100 ms have room for would be 2,500. No more than 2,048 come before answers
+    // that take no longer, and then a quarter more each time.
+    let mut copy = Copy::sharing(SHARING, 0.1, Some(LITTLE));
+    assert_eq!(
+        [0.01, 0.01, 1.0, 1.0].map(|later| copy.goes_on(later)),
+        [2048; 4]
+    );
+    assert_eq!([slow; 2].map(|answers| copy.after(&answers)), [2560, 3200]);
+    // Without answers, the cost has no effect if it is high or not known.
+    for cost in [None, Some(0.0088)] {
+        let mut copy = Copy::sharing(SHARING, 0.1, cost);
+        assert_eq!([0.01, 1.0].map(|later| copy.goes_on(later)), [512; 2]);
+        assert_eq!(
+            [slow; 4].map(|answers| copy.after(&answers)),
+            [1024, 2048, 2560, 3200]
+        );
+    }
+    // As long as the first ones have no answer, more fit the longer they take. After 110 ms, 550
+    // do.
+    let mut copy = Copy::sharing(SHARING, 0.0, Some(0.0002));
+    copy.opening.uploads.first = Group::new(LEAST, 0);
+    copy.now += Duration::from_millis(1);
+    (0..LEAST).for_each(|_| _ = copy.opening.sent(copy.now, false));
+    assert_eq!(
+        [0.05, 0.05, 0.01].map(|later| copy.goes_on(later)),
+        [512, 512, 550]
+    );
+    // More fit at once if later connections show that they cost less.
+    copy.cost = told(0.0126, 0.0001);
+    assert_eq!(copy.goes_on(0.01), 1200);
+    // After a step up or back, it does not matter if connections turn out to cost little.
+    for (answers, limit) in [
+        (vec![slow], 1024),
+        (vec![(3.0, 5000.0), (3.0, 5000.0), (3.0, 4999.0)], 409),
+    ] {
+        let mut copy = Copy::sharing(SHARING, 0.1, None);
+        answers.iter().for_each(|answers| _ = copy.after(answers));
+        copy.cost = told(0.0126, LITTLE);
+        assert_eq!([0.01, 1.0].map(|later| copy.goes_on(later)), [limit; 2]);
+    }
+    // About 1,000 fit into 40 ms. But the path is full with half as many, and that stays.
+    let mut copy = Copy::sharing(SHARING, 0.04, Some(LITTLE));
+    assert_eq!(copy.goes_on(0.01), 999);
+    assert_eq!(
+        [longer, longer, full].map(|answers| copy.after(&answers)),
+        [999, 799, 499]
+    );
+    assert_eq!(
+        [0.01, 0.01, 1.0, 1.0].map(|later| copy.goes_on(later)),
+        [499; 4]
+    );
+    // If fewer are answered after a step back from 2,048, there is room for a quarter more.
+    let mut copy = Copy::sharing(2048, 0.04, None);
+    let room = (1.2, 4499.0);
+    assert_eq!(
+        [longer, longer, room].map(|answers| copy.after(&answers)),
+        [2048, 1638, 2560]
+    );
+}
+
 /// The connections that were opened ahead may have been held up by something else. A
 /// few files take longer then, but many do not take as much longer.
 #[test]
@@ -798,6 +909,7 @@ struct Copy {
     most: usize,
     now: Instant,
     changed: Instant,
+    cost: Option<Cost>,
 }
 impl Copy {
     fn new(limit: usize, most: usize) -> Self {
@@ -813,7 +925,18 @@ impl Copy {
             most,
             now,
             changed,
+            cost: None,
         }
+    }
+    /// The same if requests share connections, the first ones took so long, and each of those
+    /// that were opened ahead costs so much if that is known.
+    fn sharing(limit: usize, first: f64, cost: Option<f64>) -> Self {
+        let mut copy = Self::new(limit, 4096);
+        copy.opening = copy.opening.sharing(true);
+        copy.opening.costs = None;
+        took(&mut copy.opening.uploads.first, copy.now, &[first]);
+        copy.cost = told(0.0126, cost);
+        copy
     }
     /// The limit after all steps that it takes `later`.
     fn goes_on(&mut self, later: f64) -> usize {
@@ -821,7 +944,7 @@ impl Copy {
         // The first one may only notice that it may go on.
         for _ in 0..99 {
             let before = (self.limit, self.changed, self.most);
-            let limit = self.opening.next(self.now, before, None);
+            let limit = self.opening.next(self.now, before, self.cost);
             if limit != self.limit {
                 (self.limit, self.changed) = (limit, self.now);
             }
