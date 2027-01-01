@@ -4457,7 +4457,9 @@ fn run_transfer(
         }
     };
     let tuner: Mutex<Option<std::thread::JoinHandle<tune::Policy>>> = Mutex::new(None);
-    let reserved_ssh_update = std::cell::Cell::new(false);
+    // A worker count chosen for this file's ranges is specific to this
+    // copy, even when the tuner has time to compare it with another one.
+    let reserved_file_start = std::cell::Cell::new(false);
     // What an earlier copy taught, for the tuner that `spawn_workers` starts.
     let remembered = std::cell::OnceCell::new();
     let spawn_workers = |initial: usize,
@@ -4483,7 +4485,7 @@ fn run_transfer(
             );
             let n0 = gate.active();
             let maximum_workers = maximum_workers.min(gate.resource_limit());
-            let policy = if reserved_ssh_update.get() && opts.src_remote {
+            let policy = if reserved_file_start.get() && opts.src_remote {
                 // Parking a download worker can discard data already in
                 // flight. Upload workers can hand back unclaimed ranges.
                 tune::Policy::new(n0, n0, n0)
@@ -6623,6 +6625,35 @@ fn run_transfer(
         *planning.borrow_mut() = Some(progress.clock.planning.begin());
         Ok(())
     };
+    let reserve_udp_upload = |initial, (files, bytes)| {
+        if files != 1
+            || !automatic_upload_ranges
+            || !fresh_destination
+            || learned_start.get()
+            || opts.restricted_receiver
+            || opts.restricted_source
+        {
+            return initial;
+        }
+        let Some(workers) = udp_upload_workers(initial, bytes, sched.min_split) else {
+            return initial;
+        };
+        if !real_remote_spec(&dst_ep)
+            .is_some_and(|spec| spec.data_transport() == DataTransport::Udp)
+        {
+            return initial;
+        }
+        // The tuner can use more workers only if slow requests make
+        // smaller ranges available to steal.
+        sched.reserve_initial_ranges(workers);
+        reserved_file_start.set(true);
+        if args.verbose >= 2 && !args.quiet {
+            crate::output::diagnostic!(
+                "syq: UDP upload: starting with {workers} connections for {workers} balanced ranges"
+            );
+        }
+        workers
+    };
     // Start the workers that connect while planning goes on, once the route
     // is known.
     let start_early_workers = || {
@@ -6637,7 +6668,13 @@ fn run_transfer(
             // therefore open no data connections, while fresh file trees cover TCP
             // authentication with work the control connection must do anyway.
             connect_after_file_plan.store(true, Relaxed);
-            spawn_workers(connections.get(), refined_start(), transport_profile(true));
+            // A missing root starts workers before the completed plan.
+            // Use the source scan if it has already finished, without
+            // making other uploads wait for it.
+            let initial = sizes.get().map_or(connections.get(), |seen| {
+                reserve_udp_upload(connections.get(), seen.in_all)
+            });
+            spawn_workers(initial, refined_start(), transport_profile(true));
             workers_started.set(true);
         } else if (fresh_destination
             || (src_ep.first_worker_needs_no_login() && dst_ep.first_worker_needs_no_login()))
@@ -7509,27 +7546,8 @@ fn run_transfer(
                     let mut initial = if multiplex_small_files {
                         start_rule(connections.get()).batched(file_jobs, file_bytes)
                     } else {
-                        most
+                        reserve_udp_upload(most, (file_jobs, file_bytes))
                     };
-                    if automatic_upload_ranges
-                        && fresh_destination
-                        && file_jobs == 1
-                        && !multiplex_small_files
-                        && !learned_start.get()
-                        && !opts.restricted_receiver
-                        && !opts.restricted_source
-                        && real_remote_spec(&dst_ep)
-                            .is_some_and(|spec| spec.data_transport() == DataTransport::Udp)
-                    {
-                        if let Some(workers) =
-                            udp_upload_workers(initial, file_bytes, sched.min_split)
-                        {
-                            initial = workers;
-                            // Queue equal shares before the first worker can
-                            // advance. Leave the gate free to add workers.
-                            sched.reserve_initial_ranges(workers);
-                        }
-                    }
                     if autotune
                         && fresh_destination
                         && !multiplex_small_files
@@ -7624,7 +7642,7 @@ fn run_transfer(
                                 may_resume_upload,
                             );
                             initial = workers;
-                            reserved_ssh_update.set(reserved);
+                            reserved_file_start.set(reserved);
                         }
                     }
                     // Whatever the options, a small update ends before
@@ -7933,7 +7951,7 @@ fn run_transfer(
             // the starting count for other copies on the same route.
             autotune
                 && args.transfer.tuning_options.is_none()
-                && !reserved_ssh_update.get()
+                && !reserved_file_start.get()
                 && opts.ssh_channels.lent_control.get().is_none(),
         );
     }

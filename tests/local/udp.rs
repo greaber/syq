@@ -148,6 +148,55 @@ fn a_copy_tells_what_it_knows_from_earlier_ones_and_where_that_is() {
 }
 
 #[test]
+fn a_new_udp_upload_starts_with_four_even_ranges() {
+    const RANGE: u64 = 56 << 20;
+    for (placement, create) in [("--into", true), ("--into", false), ("--as", false)] {
+        let t = Tmp::new();
+        let src = t.path("file");
+        let dst = t.path("dst");
+        let history = t.path("history.sqlite");
+        let events = t.path("events");
+        File::create(&src).unwrap().set_len(4 * RANGE).unwrap();
+        if create {
+            fs::create_dir(&dst).unwrap();
+        }
+        let out = command(&t, false)
+            .arg(&src)
+            .args(["--to", "127.0.0.1", placement])
+            .arg(&dst)
+            .env("SYQ_TUNING_HISTORY", &history)
+            .env("SYQ_TEST_WORKER_EVENTS", &events)
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        let log = stderr_of(&out);
+        assert!(log.contains("transport: encrypted UDP"), "{log}");
+        assert_eq!(
+            started_workers(&history).0,
+            4,
+            "{placement} {create}: {log}"
+        );
+        assert!(
+            log.contains("UDP upload: starting with 4 connections"),
+            "{log}"
+        );
+        assert!(!log.contains("starting with 16 connections"), "{log}");
+        let db = rusqlite::Connection::open(history).unwrap();
+        let learned: i64 = db
+            .query_row("SELECT count(*) FROM learned", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(learned, 0);
+        let events = fs::read_to_string(events).unwrap();
+        let sizes: Vec<_> = events
+            .lines()
+            .filter(|line| line.starts_with("range "))
+            .map(|line| line.rsplit_once(' ').unwrap().1.parse::<u64>().unwrap())
+            .collect();
+        assert_eq!(sizes, [RANGE; 4], "{events}");
+    }
+}
+
+#[test]
 fn files_arrive_over_udp_in_both_directions() {
     for pull in [false, true] {
         let t = Tmp::new();
