@@ -3364,7 +3364,7 @@ fn run_transfer(
         done_ahead: Default::default(),
         sooner_over_udp: real_remote_spec(&src_ep).is_some_and(|spec| {
             let may_be = use_tcp && !dst_ep.is_remote() && asks_for_udp(&args, spec);
-            may_be && spec.is_download_sooner_over_udp()
+            may_be && spec.restricted_grant.is_none() && spec.is_download_sooner_over_udp()
         }),
         source_base: args
             .native
@@ -7795,9 +7795,14 @@ fn run_transfer(
             spec.remember_way(is_paced);
         }
     }
-    // For the next download from there (`login_download`).
+    // For the next download from there (`login_download`). Those with a grant take nothing over
+    // their login. Most of them have a key file of their own, too, which no other copy names.
     let specs = [&src_ep, &dst_ep].into_iter().filter_map(real_remote_spec);
-    if let (Some(time), [spec]) = (round_trip, &specs.collect::<Vec<_>>()[..]) {
+    let alone = match specs.collect::<Vec<_>>()[..] {
+        [spec] if spec.restricted_grant.is_none() => round_trip.zip(Some(spec)),
+        _ => None,
+    };
+    if let Some((time, spec)) = alone {
         // It wanted UDP, but that was not there in time, as where a firewall lets in only SSH.
         let in_vain = opts.sooner_over_udp
             && !opts.dry_run
