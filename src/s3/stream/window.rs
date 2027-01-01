@@ -10,7 +10,10 @@
 //! when a producer fills parts more slowly than they are sent, nor when parts
 //! wait for a slow reader, as a stream then stops asking for more.
 use crate::s3::{
-    tuning::{initial_memory, Budget, Permit, DOWNLOAD_PART, MIN_DOWNLOAD_PART, PATH_BUFFER},
+    tuning::{
+        initial_memory, Budget, ControlSamples, Permit, DOWNLOAD_PART, MIN_DOWNLOAD_PART,
+        PATH_BUFFER,
+    },
     Options, Route,
 };
 use anyhow::{Context, Result};
@@ -18,7 +21,7 @@ use bytes::Bytes;
 use std::{
     future::Future,
     sync::{
-        atomic::{AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
         Arc, Mutex,
     },
 };
@@ -131,11 +134,26 @@ pub(super) struct Window {
     /// a request that is not done.
     streams: AtomicUsize,
     asked: AtomicUsize,
+    unsent: Arc<Unsent>,
     /// The most parts that one stream may hold.
     parts: usize,
     /// Buffers that parts have left, for the next ones. The allocator would
     /// keep freed ones in the heaps of several threads, beside those in use.
     buffers: Mutex<Vec<Vec<u8>>>,
+}
+/// What uploads still have to send.
+struct Unsent {
+    /// The streams that may have more than what was read.
+    streams: AtomicUsize,
+    /// The bytes that were read, until the service has answered.
+    bytes: AtomicU64,
+}
+/// A stream that has no more, until it ends.
+pub(super) struct AllRead(Arc<Unsent>);
+impl Drop for AllRead {
+    fn drop(&mut self) {
+        self.0.streams.fetch_add(1, Relaxed);
+    }
 }
 /// How the memory is divided.
 struct Division {
@@ -216,6 +234,10 @@ impl Window {
             }),
             streams: AtomicUsize::new(0),
             asked: AtomicUsize::new(0),
+            unsent: Arc::new(Unsent {
+                streams: AtomicUsize::new(in_all),
+                bytes: AtomicU64::new(0),
+            }),
             parts: options.concurrency,
             buffers: Mutex::default(),
         }
@@ -224,17 +246,35 @@ impl Window {
     /// Wait before signing, starting any timers or opening a stream.
     /// The caller holds both slots until the body finishes.
     pub(super) async fn data_request(&self, bytes: u64) -> (Permit, Option<SemaphorePermit<'_>>) {
-        let socket = match &self.helper {
-            Some(helper) if bytes > PATH_BUFFER => {
-                Some(helper.acquire().await.expect("helper admission stays open"))
-            }
-            _ => None,
-        };
+        let socket = self.socket(bytes).await;
         (self.requests.acquire().await, socket)
+    }
+    /// A connection for a body of so many `bytes`, if a helper has only so many.
+    pub(super) async fn socket(&self, bytes: u64) -> Option<SemaphorePermit<'_>> {
+        let helper = self.helper.as_ref().filter(|_| bytes > PATH_BUFFER)?;
+        Some(helper.acquire().await.expect("helper admission stays open"))
+    }
+    /// Do not let uploads wait for a few slow requests once all streams were read. Until
+    /// then, the others go on beside those, and their parts need the memory.
+    pub(super) fn follow(&self, control: Arc<ControlSamples>) {
+        let unsent = self.unsent.clone();
+        self.requests.follow(control, move || {
+            match unsent.streams.load(Relaxed) {
+                0 => (unsent.bytes.load(Relaxed), 0),
+                // Nobody knows how much is still to come.
+                _ => (u64::MAX, u64::MAX),
+            }
+        });
+    }
+    /// One stream was read to its end.
+    pub(super) fn all_read(&self) -> AllRead {
+        self.unsent.streams.fetch_sub(1, Relaxed);
+        AllRead(self.unsent.clone())
     }
     /// A stream has ended. When fewer are left than have rooms for themselves, the
     /// others' rooms are for all of them.
     fn ended(&self) {
+        self.unsent.streams.fetch_sub(1, Relaxed);
         let mut now = self.division.lock().unwrap();
         now.left = now.left.saturating_sub(1);
         // Something may still use a room of a stream that has ended. The next one
@@ -335,14 +375,20 @@ impl Share {
     }
     /// Count `part` among those the stream has asked for until it is done.
     pub fn ask<F: Future>(&self, part: F) -> impl Future<Output = F::Output> + use<F> {
-        struct Asked(Arc<Window>);
+        self.send(0, part)
+    }
+    /// The same for a `part` that sends so many `bytes`.
+    pub fn send<F: Future>(&self, bytes: u64, part: F) -> impl Future<Output = F::Output> + use<F> {
+        struct Asked(Arc<Window>, u64);
         impl Drop for Asked {
             fn drop(&mut self) {
                 self.0.asked.fetch_sub(1, Relaxed);
+                self.0.unsent.bytes.fetch_sub(self.1, Relaxed);
             }
         }
         self.window.asked.fetch_add(1, Relaxed);
-        let asked = Asked(self.window.clone());
+        self.window.unsent.bytes.fetch_add(bytes, Relaxed);
+        let asked = Asked(self.window.clone(), bytes);
         async move {
             let _asked = asked;
             part.await

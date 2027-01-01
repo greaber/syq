@@ -24,7 +24,10 @@
 //! second try if the service has everything and does not answer. Some services
 //! take ten seconds for one part in a thousand, and a tenth of a second for the
 //! others.
-use super::{super::stall, Budget, ControlSamples, InLine, Permit, Status};
+use super::{
+    super::{file_body::CHUNK, stall},
+    Budget, ControlSamples, InLine, Permit, Status,
+};
 use aws_sdk_s3::{error::SdkError, primitives::ByteStream};
 use aws_smithy_runtime_api::box_error::BoxError;
 use aws_smithy_types::body::SdkBody;
@@ -568,13 +571,18 @@ impl Budget {
     /// Do not let the copy wait for a few slow requests. `left` returns the bytes
     /// and the files that it has to move, or the most there can be where that is
     /// not known.
-    pub(super) fn follow(
+    pub(in crate::s3) fn follow(
         &self,
         control: Arc<ControlSamples>,
         left: impl Fn() -> (u64, u64) + Send + Sync + 'static,
     ) {
         let left = Box::new(left);
         let _ = self.job.set(Job { control, left });
+    }
+    /// Whether a request could go again.
+    #[cfg(test)]
+    pub fn is_followed(&self) -> bool {
+        self.job.get().is_some() && self.state.lock().unwrap().control.is_some()
     }
     /// Whether more requests at once would come too late to help, if nearly all are
     /// `long`, which holds when they were sent and their size: those that are still to
@@ -929,6 +937,7 @@ impl Report {
             let moving = moving.clone();
             SdkBody::from_body_1_x(Reporting {
                 body,
+                rest: bytes::Bytes::new(),
                 moving,
                 sent,
                 begun: false,
@@ -939,6 +948,9 @@ impl Report {
 
 struct Reporting {
     body: SdkBody,
+    /// What is left of a piece of it that is larger than a `CHUNK`. A body in memory is a
+    /// single piece, and would seem sent as soon as the connection has it.
+    rest: bytes::Bytes,
     /// The first try, if this is the second one, which has `sent` so much.
     moving: Arc<Moving>,
     sent: Option<u64>,
@@ -964,7 +976,11 @@ impl http_body::Body for Reporting {
     ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
         self.begun = true;
         let Self {
-            body, moving, sent, ..
+            body,
+            rest,
+            moving,
+            sent,
+            ..
         } = &mut *self;
         let mut progress = moving.progress();
         let ends = |why| Poll::Ready(Some(Err(stall::GivenUp(why).into())));
@@ -976,7 +992,16 @@ impl http_body::Body for Reporting {
             progress.cut = !progress.second_try;
             return ends("the request goes again");
         }
-        let frame = Pin::new(body).poll_frame(cx);
+        let frame = match rest.is_empty() {
+            true => Pin::new(body).poll_frame(cx),
+            false => Poll::Ready(Some(Ok(http_body::Frame::data(std::mem::take(rest))))),
+        };
+        let frame = frame.map_ok(|frame| {
+            frame.map_data(|mut piece| {
+                *rest = piece.split_off(piece.len().min(CHUNK));
+                piece
+            })
+        });
         let taken = match &frame {
             Poll::Ready(Some(Ok(piece))) => piece.data_ref().map_or(0, bytes::Bytes::len),
             _ => 0,
@@ -1007,10 +1032,15 @@ impl http_body::Body for Reporting {
         frame
     }
     fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
+        self.rest.is_empty() && self.body.is_end_stream()
     }
     fn size_hint(&self) -> http_body::SizeHint {
-        http_body::Body::size_hint(&self.body)
+        let (mut hint, rest) = (self.body.size_hint(), self.rest.len() as u64);
+        if let Some(upper) = hint.upper() {
+            hint.set_upper(upper + rest);
+        }
+        hint.set_lower(hint.lower() + rest);
+        hint
     }
 }
 

@@ -3,7 +3,9 @@
 mod authorization;
 mod window;
 pub(crate) use super::tuning::connection_room;
-use super::{checksum::Algorithm, client, multipart, source_version::SourceVersion, Options};
+use super::{
+    checksum::Algorithm, client, multipart, source_version::SourceVersion, tuning, Options,
+};
 use crate::descriptor_copy::batch::BYTES as SHORT;
 use crate::descriptor_copy::fd::{Descriptor, Source};
 use anyhow::{bail, Context, Result};
@@ -65,9 +67,10 @@ impl Session {
         let cancellation = Arc::new(super::cancel::Cancellation::default());
         let streams = streams.min(controls.s3_objects);
         options.short_of_memory = window::short_of_memory(streams);
+        let control = Arc::<tuning::ControlSamples>::default();
         let (client, _, _) = client::connect_authorized(
             &mut options,
-            Arc::default(),
+            control.clone(),
             cancellation.clone(),
             authorization.clone(),
             // A failing request ends its stream, so nothing waits for this. But
@@ -89,24 +92,23 @@ impl Session {
             Some(room.min(controls.s3_request_limit.unwrap_or(usize::MAX)))
         };
         super::diagnostics::elapsed(setup, "client_setup", 0);
+        let bandwidth = controls.bandwidth();
+        // Shared across entries instead of multiplying it by the number of
+        // concurrent producers.
+        let window = Window::new(&options, streams, in_all, controls.s3_requests, ceiling);
+        if options.retries > 0 && bandwidth.is_none() && !options.paced_link() {
+            window.follow(control);
+        }
         Ok(Self {
             source_version: SourceVersion::new(&options, authorization.is_some()),
             client,
             authorization,
-            // Shared across entries instead of multiplying it by the number of
-            // concurrent producers.
-            window: Arc::new(Window::new(
-                &options,
-                streams,
-                in_all,
-                controls.s3_requests,
-                ceiling,
-            )),
+            window: Arc::new(window),
             objects: Arc::new(tokio::sync::Semaphore::new(controls.s3_objects)),
             options,
             interrupt: tokio::sync::watch::Sender::new(false),
             cancellation,
-            bandwidth: controls.bandwidth(),
+            bandwidth,
             content_md5: content_md5.into(),
             container_is_new: AtomicBool::new(false),
         })
@@ -236,7 +238,7 @@ impl Session {
         part: Option<i32>,
         algorithm: Algorithm,
         checksum: Option<&'a str>,
-        slot: &'a super::tuning::Permit,
+        slot: &'a tuning::Permit,
     ) -> super::upload_send::Upload<'a> {
         super::upload_send::Upload {
             key,
@@ -984,8 +986,9 @@ async fn upload(
             bail!("stream exceeds 10,000 multipart parts; rerun with a larger --performance-tuning s3-part-size=SIZE");
         }
         let last = data.len() < size;
-        let part = upload_part(client, plan, &id, number, data, algorithm);
-        pending.push(share.ask(part));
+        let bytes = data.len() as u64;
+        let part = upload_part(client, plan, &id, number, data, algorithm, false);
+        pending.push(share.send(bytes, part));
         number += 1;
         if last {
             break;
@@ -1013,24 +1016,43 @@ async fn upload(
     // EOF ends our use of the payload descriptor. The last parts, the
     // producer's commit and publication can each take much longer.
     drop(input);
+    let _all_read = plan.session.window.all_read();
     while let Some(part) = pending.try_next().await? {
         completed.push(part);
     }
     drop(share);
     check.finish()?;
-    completed.sort_by_key(|p| p.0.part_number());
+    completed.sort_by_key(|sent| sent.part.part_number());
     crate::descriptor_copy::fd::await_commit(commit).await?;
     drop(slot);
-    let publish = multipart::complete(
-        client,
-        options,
-        plan.session.authorization.as_ref(),
-        &plan.key,
-        &id,
-        completed.iter().map(|part| part.0.clone()).collect(),
-        must_be_new(plan),
-    );
-    let published = plan.session.window.request(publish).await;
+    let mut resends = 2;
+    let published = loop {
+        let publish = multipart::complete(
+            client,
+            options,
+            plan.session.authorization.as_ref(),
+            &plan.key,
+            &id,
+            completed.iter().map(|sent| sent.part.clone()).collect(),
+            must_be_new(plan),
+        );
+        let published = plan.session.window.request(publish).await;
+        let doubtful = completed.iter_mut().filter(|sent| sent.twice.is_some());
+        let again: FuturesUnordered<_> = doubtful
+            .filter(|_| resends > 0 && multipart::lacks_a_part(&published))
+            .map(|sent| async {
+                let (number, data) = (sent.part.part_number(), sent.twice.clone());
+                let (number, data) = (number.unwrap(), data.unwrap());
+                *sent = upload_part(client, plan, &id, number, data, algorithm, true).await?;
+                anyhow::Ok(())
+            })
+            .collect();
+        if again.is_empty() {
+            break published;
+        }
+        resends -= 1;
+        again.try_collect::<()>().await?;
+    };
     if let Err(error) = published {
         if protects_existing(plan)
             && !is_new(plan)
@@ -1040,7 +1062,7 @@ async fn upload(
         {
             let hashes = completed
                 .iter()
-                .map(|(_, hash, length)| (hash.clone(), *length))
+                .map(|sent| (sent.comparison.clone(), sent.length))
                 .collect::<Vec<_>>();
             Box::pin(accept_existing(
                 client,
@@ -1302,6 +1324,17 @@ async fn digest(algorithm: Algorithm, bytes: &Bytes) -> Result<Option<String>> {
     Ok(tokio::task::spawn_blocking(move || algorithm.digest(&bytes)).await?)
 }
 
+/// A part that the service has.
+struct Sent {
+    part: CompletedPart,
+    comparison: Option<String>,
+    length: u64,
+    /// Its contents, if the service may have got it twice. They keep their room in memory,
+    /// for which nothing else waits any more.
+    twice: Option<Bytes>,
+}
+
+/// Upload a part, or send one `again` that came twice.
 async fn upload_part(
     client: &Client,
     plan: &Plan<'_>,
@@ -1309,14 +1342,20 @@ async fn upload_part(
     number: i32,
     data: Bytes,
     algorithm: Algorithm,
-) -> Result<(CompletedPart, Option<String>, u64)> {
+    again: bool,
+) -> Result<Sent> {
     let controls = plan.controls;
     let place = &multipart::Place::of(&plan.key, id);
     let length = data.len() as u64;
     plan.session.pace(length).await;
     let checksum = plan.session.checksum(algorithm, &data).await?;
     let comparison = comparison_digest(plan, &data);
-    let (mut request, socket) = plan.session.window.data_request(length).await;
+    let window = &plan.session.window;
+    let (mut request, socket) = window.data_request(length).await;
+    // If another part fails, nothing waits for this one any more.
+    let failed = &tokio::sync::watch::Sender::new(false);
+    let second_try = &AtomicBool::new(false);
+    let held = &request;
     let output = plan
         .session
         .upload_request(
@@ -1324,31 +1363,45 @@ async fn upload_part(
             Some(number),
             algorithm,
             checksum.as_deref(),
-            &request,
+            held,
         )
         .send(
             async { Ok(digest(Algorithm::Md5, &data).await?.unwrap()) },
-            |content_md5| {
-                let checksum = &checksum;
-                let body = ByteStream::from(data.clone());
-                async move {
-                    Ok(client
-                        .upload_part()
-                        .bucket(&plan.options.bucket)
-                        .key(&*place.key)
-                        .upload_id(place.id)
-                        .part_number(number)
-                        .set_checksum_sha256(
-                            algorithm.header(Algorithm::Sha256, checksum.as_deref()),
-                        )
-                        .set_content_md5(content_md5)
-                        .body(body)
-                        .customize()
-                        .config_override(client::upload_config())
-                        .disable_payload_signing()
-                        .send()
-                        .await)
-                }
+            |content_md5: Option<String>| {
+                let (checksum, data) = (&checksum, &data);
+                // One that goes once more must not come twice again.
+                let part = (!again).then_some(tuning::Part { failed, second_try });
+                held.upload(length, part, move |report| {
+                    let content_md5 = content_md5.clone();
+                    let body = report.on(ByteStream::from(data.clone()));
+                    async move {
+                        let _socket = match tuning::is_second_try() {
+                            true => window.socket(length).await,
+                            false => None,
+                        };
+                        let sent = client
+                            .upload_part()
+                            .bucket(&plan.options.bucket)
+                            .key(&*place.key)
+                            .upload_id(place.id)
+                            .part_number(number)
+                            .set_checksum_sha256(
+                                algorithm.header(Algorithm::Sha256, checksum.as_deref()),
+                            )
+                            .set_content_md5(content_md5)
+                            .body(body)
+                            .customize()
+                            .config_override(client::upload_config())
+                            .disable_payload_signing()
+                            .send()
+                            .await;
+                        // This answer is of no use, but that to another try can be.
+                        if let Ok(output) = &sent {
+                            output.e_tag().context("S3 part omitted ETag")?;
+                        }
+                        Ok(sent)
+                    }
+                })
             },
         )
         .await?
@@ -1356,16 +1409,20 @@ async fn upload_part(
         .context("upload stream part")?;
     request.completed(length);
     drop((request, socket));
-    controls.add_bytes(length);
-    Ok((
-        CompletedPart::builder()
-            .part_number(number)
-            .e_tag(output.e_tag().context("S3 part omitted ETag")?)
-            .set_checksum_sha256(algorithm.header(Algorithm::Sha256, checksum.as_deref()))
-            .build(),
+    if !again {
+        controls.add_bytes(length);
+    }
+    let part = CompletedPart::builder()
+        .part_number(number)
+        .e_tag(output.e_tag().context("S3 part omitted ETag")?)
+        .set_checksum_sha256(algorithm.header(Algorithm::Sha256, checksum.as_deref()))
+        .build();
+    Ok(Sent {
+        part,
         comparison,
         length,
-    ))
+        twice: (again || second_try.load(Relaxed)).then_some(data),
+    })
 }
 
 async fn download(

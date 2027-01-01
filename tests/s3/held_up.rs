@@ -285,6 +285,43 @@ fn a_useless_answer_does_not_end_the_other_try() {
     assert!(server.gate.1.load(Ordering::SeqCst), "it did not go again");
 }
 
+/// The same for the parts of a stream, which syq still has in memory. Nobody knows how long
+/// it is before it ends.
+#[test]
+fn a_late_part_of_a_stream_goes_again() {
+    for fault in ["held-up-upload", "held-up-answer", "held-up-nameless"] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let server = Server::start(fault);
+        let started = std::time::Instant::now();
+        let mut copy = server
+            .command_with_part_size(temp.path(), 1, false)
+            .env("SYQ_S3_DIAGNOSTICS", "1")
+            .args(["--s3-endpoint", &server.address])
+            .args(["--performance-tuning", "s3-part-size=8M"])
+            .args(["--src-fd", "0", "--to", "s3://bucket", "--as", "object"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn_guarded()
+            .unwrap();
+        let mut input = copy.stdin.take().unwrap();
+        input.write_all(&data(0, PARTS * PART)).unwrap();
+        drop(input);
+        let output = copy.wait_with_output().unwrap();
+        let text = output_text(&output);
+        assert!(output.status.success(), "{fault} {text}");
+        assert!(server.gate.1.load(Ordering::SeqCst), "it did not go again");
+        assert!(started.elapsed() < HELD, "{:?}", started.elapsed());
+        let completed: Vec<_> = events(&text)
+            .filter(|event| event["operation"] == "CompleteMultipartUpload")
+            .map(|event| event["status"].as_u64().unwrap())
+            .collect();
+        let refused = (fault == "held-up-answer").then_some(400);
+        let expected: Vec<_> = refused.into_iter().chain([200]).collect();
+        assert_eq!(completed, expected, "{fault} {text}");
+    }
+}
+
 /// What the requests of a copy with `SYQ_S3_DIAGNOSTICS` did.
 fn events(text: &str) -> impl Iterator<Item = serde_json::Value> {
     text.lines()

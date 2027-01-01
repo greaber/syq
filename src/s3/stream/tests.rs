@@ -11,6 +11,8 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+mod late;
+
 #[derive(Default)]
 struct Store {
     objects: BTreeMap<String, Vec<u8>>,

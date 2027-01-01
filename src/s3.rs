@@ -378,6 +378,10 @@ impl Options {
             source_rate: 0,
         }
     }
+    /// Whether requests share a limited rate, here or at a helper.
+    fn paced_link(&self) -> bool {
+        self.provider_rate > 0 || self.gateway.as_ref().is_some_and(|path| path.paced)
+    }
 
     /// Settings for a client of the source bucket in a copy between two
     /// prefixes, which reads objects as a download does.

@@ -688,8 +688,7 @@ impl Engine {
     // With a bandwidth limit, requests wait for each other. A slow
     // response need not mean that starting over would be faster.
     fn paced_link(&self) -> bool {
-        self.options.provider_rate > 0
-            || self.options.gateway.as_ref().is_some_and(|path| path.paced)
+        self.options.paced_link()
     }
 
     pub async fn new(args: Arc<Args>, progress: Arc<Progress>) -> Result<Arc<Self>> {
@@ -3220,17 +3219,13 @@ impl Engine {
                         must_be_new,
                     );
                     let result = self.tuning.completions.run(complete).await;
-                    let error = result.as_ref().err().and_then(|e| e.as_service_error());
-                    let unknown = error.is_some_and(|e| e.meta().code() == Some("InvalidPart"));
+                    let unknown = multipart::lacks_a_part(&result);
                     let doubtful = twice.lock().unwrap().clone();
                     if !unknown || doubtful.is_empty() || resends == 0 {
                         break result
                             .map_err(|e| client::request_error("S3 CompleteMultipartUpload", e))
                             .context("complete multipart upload; rerun the command to recover")?;
                     }
-                    // Of a part that came twice, the service has the last one, and gives
-                    // that another ETag if it encrypts parts with KMS. R2 may have none if
-                    // the last one failed. So these parts go once more.
                     resends -= 1;
                     // If one fails, no other begins, and those in flight end before an
                     // abort could overtake them.
