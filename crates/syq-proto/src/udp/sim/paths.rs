@@ -1915,18 +1915,21 @@ fn joining_report() {
         for tcp in [1, 8] {
             for seconds in [1, 4] {
                 let run = |copies: usize, speed: bool| {
-                    let mut outcomes = Vec::new();
-                    for seed in 1..=4 {
-                        let mut crowd = crowd(megabits, times, 0, tcp, 0);
-                        crowd.copies = vec![20 * SECOND; copies];
-                        crowd.speed = speed
-                            .then_some(Speed::known(megabits * 125_000.0, times.0 * MILLISECOND));
-                        crowd.counted = 20 * SECOND;
-                        crowd.time = (20 + seconds) * SECOND;
-                        crowd.seed = seed;
-                        outcomes.push(crowd.run());
-                    }
-                    outcomes
+                    std::thread::scope(|scope| {
+                        let runs = [1, 2, 3, 4].map(|seed| {
+                            let mut crowd = crowd(megabits, times, 0, tcp, 0);
+                            crowd.copies = vec![20 * SECOND; copies];
+                            crowd.speed = speed.then_some(Speed::known(
+                                megabits * 125_000.0,
+                                times.0 * MILLISECOND,
+                            ));
+                            crowd.counted = 20 * SECOND;
+                            crowd.time = (20 + seconds) * SECOND;
+                            crowd.seed = seed;
+                            scope.spawn(move || crowd.run())
+                        });
+                        runs.map(|run| run.join().unwrap())
+                    })
                 };
                 let show = |outcomes: &[Shares]| {
                     let copies = mean(outcomes.iter().map(|it| it.copies.iter().sum()));
