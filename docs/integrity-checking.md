@@ -37,7 +37,7 @@ object's metadata. S3 takes metadata only at the start of an upload, so syq
 then has to read the whole file before it can send any of it. To save time,
 `syq cp` sends large local files over HTTPS while it reads them, and stores no
 hash with them unless it compared the file with a stored hash first. Large
-files are those sent in several parts: usually over 16 MiB, or over 8 MiB on
+files are those sent in several parts: usually over 24 MiB, or over 16 MiB on
 Tigris.
 
 To store a hash with large files too, upload them with

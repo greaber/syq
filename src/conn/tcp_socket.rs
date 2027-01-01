@@ -281,7 +281,7 @@ pub(super) fn connect_tcp_stream(
 }
 
 #[cfg(target_os = "linux")]
-fn linux_info(stream: &TcpStream) -> Option<(libc::tcp_info, usize)> {
+fn linux_info(stream: &impl AsRawFd) -> Option<(libc::tcp_info, usize)> {
     let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
     let result = unsafe {
@@ -330,6 +330,20 @@ pub(crate) fn tcp_socket_info(stream: &TcpStream) -> Option<TcpSocketStats> {
             info.tcpi_bytes_acked + info.tcpi_bytes_received
         ),
     })
+}
+
+/// What the other end of a connection has confirmed to have, if this system tells. `None` also
+/// if packets were lost or overtook others: what follows a gap only counts once that is
+/// closed, and then all at once, which says nothing about the speed.
+#[cfg(target_os = "linux")]
+pub(crate) fn sent_without_gaps(socket: &impl AsRawFd) -> Option<u64> {
+    let (info, _) = linux_info(socket)?;
+    let gaps = info.tcpi_total_retrans > 0 || info.tcpi_reord_seen > 0;
+    (!gaps).then_some(info.tcpi_bytes_acked)
+}
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn sent_without_gaps<S>(_socket: &S) -> Option<u64> {
+    None
 }
 
 #[cfg(target_os = "linux")]

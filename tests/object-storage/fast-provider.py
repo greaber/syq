@@ -11,7 +11,7 @@ with tempfile.TemporaryDirectory(prefix='syq-fast-check-') as tmp:
     try:
         block=os.urandom(1024*1024)
         expected={}
-        for size in [0,1,65536,9*2**20+17,257*2**20+19]:
+        for size in [0,1,65536,9*2**20+17,20*2**20+17,257*2**20+19]:
             p=source/str(size)
             with p.open('wb') as f:
                 left=size
@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory(prefix='syq-fast-check-') as tmp:
             expected[p.name]=hashlib.sha256(p.read_bytes()).digest()
         endpoint=urllib.parse.urlsplit(c.ENDPOINT)
         tigris=endpoint.hostname=='t3.storage.dev' or endpoint.hostname.endswith('.tigris.dev')
-        part=(8 if tigris else 16)*2**20
+        part=(16 if tigris else 24)*2**20
         # Uploads differ over HTTPS, which a debug build can also assume of the
         # local server: a file in several parts is sent before its hash is known.
         for https in [True] if endpoint.scheme=='https' else [False,True]:

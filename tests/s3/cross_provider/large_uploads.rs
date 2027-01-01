@@ -347,6 +347,40 @@ fn a_comparison_reads_a_large_object_in_ranges() {
     }
 }
 
+/// An upload in parts that a rerun cannot go on with is ended, though the file could go in
+/// one request now.
+#[test]
+fn a_rerun_ends_an_upload_with_parts_of_another_size() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let data = vec![7; 20 << 20];
+    std::fs::write(temp.path().join("large"), &data).unwrap();
+    let store = Store::start("key", &[]);
+    let copy = |options: &[&str]| {
+        syq(temp.path())
+            .env("AWS_ACCESS_KEY_ID", "key")
+            .env("AWS_SECRET_ACCESS_KEY", "secret")
+            .args(["cp", "--no-progress", "--s3-region", "us-east-1"])
+            .args(["--s3-endpoint", &store.address, "--s3-retries", "0"])
+            .args(options)
+            .args(["large", "--to", "s3://bucket"])
+            .capture_output()
+            .unwrap()
+    };
+    store.faults.lock().unwrap().fail_part = Some(2);
+    fails(copy(&["--performance-tuning", "s3-part-size=18M"]));
+    store.faults.lock().unwrap().fail_part = None;
+    succeeds(copy(&[]));
+    assert_eq!(abandoned(&store), ["large"]);
+    assert_stored(&store, "large", &data);
+    // The next one has nothing to go on with.
+    store.clear_log();
+    let data = vec![8; 20 << 20];
+    std::fs::write(temp.path().join("large"), &data).unwrap();
+    succeeds(copy(&[]));
+    assert!(parts_sent(&store).is_empty());
+    assert_stored(&store, "large", &data);
+}
+
 /// Parts from slow storage are read ahead of their requests, a few at a time.
 /// All of them get their turn, even with a single slot for requests.
 #[test]

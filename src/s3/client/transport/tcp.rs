@@ -6,12 +6,102 @@
 use super::ports;
 use crate::conn::{ASKS, ASKS_EVERY};
 use futures_util::future::{select, Either};
-use std::{io, net::SocketAddr, pin::pin, time::Duration};
-use tokio::net::{TcpSocket, TcpStream};
+use hyper_util::client::legacy::connect::{Connected, Connection};
+use std::{
+    collections::HashSet,
+    io,
+    net::SocketAddr,
+    os::fd::{AsRawFd, RawFd},
+    pin::{pin, Pin},
+    sync::{Arc, Mutex},
+    task::{Context, Poll},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::{TcpSocket, TcpStream},
+};
 
 /// How long a service has to answer at its addresses of one family, IPv4 or IPv6, before
 /// those of the other are tried as well ("Happy Eyeballs").
 const HEAD_START: Duration = Duration::from_millis(300);
+
+/// The open connections of a client.
+#[derive(Debug, Default)]
+pub(in crate::s3) struct Sockets(Mutex<HashSet<RawFd>>);
+impl Sockets {
+    /// What has arrived from those that have lost nothing. This shows how fast the path is
+    /// at a time, and not what was copied: connections can end or lose something at any time.
+    pub fn sent(&self) -> u64 {
+        let open = self.0.lock().unwrap();
+        let sent = open.iter().map(crate::conn::sent_without_gaps);
+        sent.flatten().sum()
+    }
+}
+
+/// A connection that is among the open ones until it is closed.
+#[derive(Debug)]
+pub(super) struct Listed {
+    stream: TcpStream,
+    sockets: Arc<Sockets>,
+}
+impl Listed {
+    pub fn new(stream: TcpStream, sockets: Arc<Sockets>) -> Self {
+        sockets.0.lock().unwrap().insert(stream.as_raw_fd());
+        Self { stream, sockets }
+    }
+}
+impl AsRawFd for Listed {
+    fn as_raw_fd(&self) -> RawFd {
+        self.stream.as_raw_fd()
+    }
+}
+impl Drop for Listed {
+    fn drop(&mut self) {
+        // The next connection can get this number as soon as the stream is closed.
+        let socket = self.stream.as_raw_fd();
+        self.sockets.0.lock().unwrap().remove(&socket);
+    }
+}
+impl AsyncRead for Listed {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+impl AsyncWrite for Listed {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+impl Connection for Listed {
+    fn connected(&self) -> Connected {
+        self.stream.connected()
+    }
+}
 
 /// Connect to the first of these `addresses` that answers. The local port is the `lowest`
 /// or one above it. If none answers, the error is the one that tells most.
@@ -88,6 +178,36 @@ async fn open(address: SocketAddr, lowest: Option<u16>) -> io::Result<TcpStream>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the system takes to send only counts once the other end has confirmed it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn what_waits_in_the_system_has_not_arrived() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sockets = Arc::new(Sockets::default());
+        let stream = open(listener.local_addr().unwrap(), None).await.unwrap();
+        let mut stream = Listed::new(stream, sockets.clone());
+        let (mut peer, _) = listener.accept().await.unwrap();
+        stream.write_all(&[1; 1000]).await.unwrap();
+        peer.read_exact(&mut [0; 1000]).await.unwrap();
+        // What comes from there does not count.
+        peer.write_all(&[1; 5000]).await.unwrap();
+        stream.read_exact(&mut [0; 5000]).await.unwrap();
+        while sockets.sent() < 1000 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(sockets.sent() < 1500, "{}", sockets.sent());
+        // Nobody reads this, so at some time the system takes no more.
+        let (piece, mut taken) = (vec![2; 1 << 20], 1000);
+        let full = Duration::from_millis(300);
+        while let Ok(more) = tokio::time::timeout(full, stream.write(&piece)).await {
+            taken += more.unwrap() as u64;
+        }
+        assert!(sockets.sent() < taken, "{taken}");
+        drop(stream);
+        assert_eq!(sockets.sent(), 0);
+    }
 
     /// A machine without IPv6 gets to know why it cannot connect over IPv4, in whatever
     /// order the addresses come.
