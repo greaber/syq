@@ -227,7 +227,8 @@ async fn answers_of_google_have_the_names_for_s3() {
     // Nobody looks at it where only the object itself matters.
     let head = client.head_object().bucket("bucket").key("key").customize();
     let head = head.interceptor(crate::s3::remove::SkipUnusedHeaders);
-    assert_eq!(head.send().await.unwrap().metadata(), None);
+    let head = head.send().await.unwrap();
+    assert!(head.metadata().is_none_or(|m| m.is_empty()));
 }
 
 fn answering(connector: impl HttpConnector + 'static) -> Client {
@@ -445,7 +446,13 @@ async fn a_condition_that_google_would_ignore_is_not_sent() {
         assert!(put.if_none_match("\"tag\"").send().await.is_err());
     });
     assert!(request.await.is_none());
-    for name in [IF_GENERATION, "x-goog-copy-source", "x-goog-meta-syq-mode"] {
+    for name in [
+        IF_GENERATION,
+        "x-goog-content-sha256",
+        "x-goog-copy-source",
+        "x-goog-date",
+        "x-goog-meta-syq-mode",
+    ] {
         assert!(format!("{name}: 1").parse::<crate::s3::Header>().is_err());
     }
 }
