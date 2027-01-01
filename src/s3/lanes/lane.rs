@@ -72,6 +72,10 @@ const A_FEW: usize = 16;
 const EXPLANATION: usize = 256 << 10;
 /// What connections read into, one after another.
 const BUFFER: usize = 256 << 10;
+/// A request that was sent while others were on their way should have its answer this long after
+/// theirs. Otherwise the service, or something in front of it, may have lost it. One that was alone
+/// has longer, or all the time if it is an upload.
+const LOST: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
 /// How often lanes look at things that nobody tells them.
 const TICK: Duration = Duration::from_millis(10);
 /// And how often at connections on which nothing has come for that long.
@@ -154,6 +158,10 @@ pub(super) struct Shared<W: Work> {
     /// after the same number tell.
     most_requests: AtomicUsize,
     closed_after: AtomicUsize,
+    /// As in [`Bounds`], but one if the service does not go on to the next request that is there.
+    /// It does if it has answered one that was sent while others were on their way.
+    deepest: AtomicUsize,
+    goes_on: AtomicBool,
     pace: Mutex<(Pace, Instant, Counted)>,
     /// How many connections to begin with unless the service is near, and the shortest time in
     /// microseconds that it took to reach it.
@@ -328,6 +336,8 @@ impl<W: Work> Shared<W> {
             names: CoalescingDns::default(),
             most_requests: bounds.most_requests.unwrap_or(usize::MAX).into(),
             closed_after: AtomicUsize::new(0),
+            deepest: bounds.deepest.into(),
+            goes_on: AtomicBool::new(false),
             allowed: pace.allowed().into(),
             to_open: pace.open().into(),
             most_sent: pace.requests().into(),
@@ -683,6 +693,8 @@ struct Watch {
     since: Cell<Option<Instant>>,
     sent: Cell<usize>,
     unsent: Cell<usize>,
+    /// Others were on their way when the first of them was sent.
+    behind: Cell<bool>,
     /// What the other end had confirmed when somebody looked last, and when that had changed.
     /// This is for the silence that began at the time before it.
     confirmed: Cell<Option<(Instant, u64, Instant)>>,
@@ -700,6 +712,8 @@ struct Sent<J> {
     at: Instant,
     /// The round in which it was sent, for [`Shared::rounds`].
     round: usize,
+    /// Others were on their way then.
+    behind: bool,
     /// Where it ends in what the connection sends ([`Connection::has_left`]).
     place: u64,
     /// As in [`Shared::bytes`].
@@ -824,6 +838,8 @@ impl<W: Work> Link<W> {
             }
         }
         self.watch.sent.set(self.sent.len());
+        let behind = self.sent.front().is_some_and(|sent| sent.behind);
+        self.watch.behind.set(behind);
         if self.sent.is_empty() {
             self.watch.since.set(None);
         } else if self.watch.since.get().is_none() {
@@ -938,6 +954,9 @@ impl<W: Work> Link<W> {
             self.last_answer = now;
             let end = answers.bytes.len();
             let sent = self.sent.pop_front().expect("it is there");
+            if sent.behind && !shared.goes_on.load(Relaxed) {
+                shared.goes_on.store(true, Relaxed);
+            }
             shared.sent.fetch_sub(1, Relaxed);
             shared.bytes.fetch_sub(sent.bytes, Relaxed);
             answers.each.push(Answer {
@@ -1053,7 +1072,7 @@ impl<W: Work> Link<W> {
         };
         let room = depth
             .min(fair)
-            .min(shared.bounds.deepest)
+            .min(shared.deepest.load(Relaxed))
             .saturating_sub(self.sent.len())
             .min(most - self.total);
         let mut wanted = room.min(shared.room());
@@ -1098,6 +1117,7 @@ impl<W: Work> Link<W> {
                     job: request.job,
                     at,
                     round,
+                    behind: !self.sent.is_empty(),
                     place: *result.as_ref().unwrap_or(&u64::MAX),
                     bytes: on_its_way,
                 });
@@ -1289,6 +1309,7 @@ impl<W: Work> Lane<W> {
             since: Cell::new(None),
             sent: Cell::new(0),
             unsent: Cell::new(0),
+            behind: Cell::new(false),
             confirmed: Cell::new(None),
             expired: Cell::new(false),
             unanswered: RefCell::default(),
@@ -1408,10 +1429,14 @@ impl<W: Work> Lane<W> {
             } else {
                 moves = true;
             }
-            if last.elapsed() >= HEADER_TIMEOUT {
-                if !W::READS {
+            let behind = watch.behind.get();
+            if last.elapsed() >= if behind { LOST } else { HEADER_TIMEOUT } {
+                if !behind && !W::READS {
                     watch.unanswered.borrow_mut().get_or_insert_with(unanswered);
                     return true;
+                }
+                if behind && !self.shared.goes_on.load(Relaxed) {
+                    self.shared.deepest.store(1, Relaxed);
                 }
                 watch.expired.set(true);
                 if let Some(waker) = watch.waker.borrow_mut().take() {

@@ -434,6 +434,37 @@ async fn a_connection_has_no_more_on_its_way_than_it_may() {
     }
 }
 
+/// Requests can be on their way together in HTTP/1.1, but hardly anybody does that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requests_go_one_by_one_if_the_service_only_looks_at_the_first() {
+    const COUNT: u32 = 100;
+    let most = Arc::new(AtomicUsize::new(0));
+    let deepest = most.clone();
+    let port = service(move |mut visitor| {
+        let deepest = deepest.clone();
+        async move {
+            while let Some(mut asked) = visitor.asks().await {
+                // The others are there by then, and nobody ever reads them.
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let more = visitor.stream.try_read_buf(&mut visitor.read);
+                asked.others += usize::from(more.is_ok());
+                deepest.fetch_max(asked.others, Relaxed);
+                visitor.read.clear();
+                visitor.answers(&asked, "").await;
+            }
+        }
+    })
+    .await;
+    let work = numbers(COUNT);
+    run(&work, port, 2).await;
+    assert_eq!(answered(&work), expected(COUNT));
+    assert!(most.load(Relaxed) > 0, "requests went one by one");
+    // Nobody tried that again after the first time.
+    let lost = work.lost.lock().unwrap();
+    let times = lost.iter().filter(|(_, how)| how == "unknown").count();
+    assert!((1..=2).contains(&times), "{lost:?}");
+}
+
 /// Somebody has to say that files are missing if syq itself has lost them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn says_so_if_a_thread_panics() {
