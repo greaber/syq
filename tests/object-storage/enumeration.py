@@ -59,10 +59,11 @@ def check_parts():
     """A prefix wide enough that its listing is handed to several listings.
 
     Objects sit beside the directories, start with their names, and need URL
-    encoding, and the last directory is ignored. Only endpoints that document
-    key order divide a listing into parts; a test hook of debug builds lets
-    this server divide too. Without it, the listing is split by directory,
-    and another test hook says so.
+    encoding, and the last directory is ignored. Where the order of keys is
+    known, a listing of everything is in ranges. With an ignored directory, only
+    endpoints that document key order divide it into parts. Otherwise it is
+    split by directory. Test hooks of debug builds make this server one of the
+    former, and say which it was.
     """
     prefix = c.PREFIX + '/wide'
     # Over 64 directories, so that parts cover several directories each.
@@ -79,17 +80,19 @@ def check_parts():
     with ThreadPoolExecutor(max_workers=32) as pool:
         list(pool.map(lambda item: c.request('PUT', item[0], item[1]), objects.items()))
     assert set(c.listing(prefix + '/')) == set(objects), 'independent listing must see the fixture'
-    hooks = ('SYQ_TEST_S3_DIVIDE_LISTINGS', 'SYQ_TEST_S3_REPORT_SPLITS')
+    hooks = ('SYQ_TEST_S3_DIVIDE_LISTINGS', 'SYQ_TEST_S3_ORDERED_LISTINGS', 'SYQ_TEST_S3_REPORT_SPLITS')
     env = {key: value for key, value in os.environ.items() if key not in hooks}
     env['SYQ_TEST_S3_REPORT_SPLITS'] = '1'
-    for divide in (True, False):
-        run_env = env | {'SYQ_TEST_S3_DIVIDE_LISTINGS': '1'} if divide else env
+    ways = {'SYQ_TEST_S3_DIVIDE_LISTINGS': 'in ranges', 'SYQ_TEST_S3_ORDERED_LISTINGS': 'in ranges',
+            None: 'split by directory'}
+    for hook, way in ways.items():
+        run_env = env | {hook: '1'} if hook else env
         listed = subprocess.run([c.SYQ, 'find', '--on', remote, prefix + '/', '--json',
                                  '--s3-region', c.REGION, *c.header_args()],
                                 capture_output=True, text=True, timeout=120, env=run_env)
         assert listed.returncode == 0, listed.stderr
-        assert ('listing divided into parts' in listed.stderr) == divide, listed.stderr
-        assert ('listing split by directory' in listed.stderr) != divide, listed.stderr
+        said = [line.split(': listing ')[1] for line in listed.stderr.splitlines() if 'test hook: listing ' in line]
+        assert said == [way], listed.stderr
         records = [json.loads(line) for line in listed.stdout.splitlines()]
         files = [record['path'] for record in records if record['kind'] == 'file']
         directories = [record['path'] for record in records if record['kind'] == 'dir']
@@ -106,7 +109,7 @@ def check_parts():
             run_env = env | {'SYQ_TEST_S3_DIVIDE_LISTINGS': '1'} if divide else env
             copied = c.run(['--from', remote, '--srcs-in', prefix, '--into', destination,
                             '--ignore', 'zz ignored/'], env=run_env, capture=True)
-            assert said in copied.stderr, copied.stderr
+            assert said in copied.stderr and 'ranges' not in copied.stderr, copied.stderr
             actual = {str(path.relative_to(destination))
                       for path in destination.rglob('*') if path.is_file()}
             assert actual == expected

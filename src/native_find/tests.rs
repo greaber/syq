@@ -197,6 +197,22 @@ fn roots_print_as_given_and_a_file_lists_itself() {
 }
 
 #[test]
+fn temporary_paths_match_kept_paths_when_reused_for_different_names() {
+    let mut buffer = Vec::new();
+    for (root, path) in [
+        (b"prefix".as_slice(), b"longer/name".as_slice()),
+        (b"root/", b"\xff"),
+        (b"/", b"from-root"),
+        (b"root", b""),
+        (b"", b"as-is"),
+        (b"", b""),
+        (b".", b"a"),
+    ] {
+        assert_eq!(joined(root, path, &mut buffer), join(root, path));
+    }
+}
+
+#[test]
 fn a_missing_root_fails_before_any_output() {
     let temp = tree();
     let mut options = options(temp.path());
@@ -620,6 +636,25 @@ fn set_test_xattr(path: &Path) -> bool {
         return false;
     }
     true
+}
+
+/// The filter sees the spelling of the search root. Attribute reads use
+/// its resolved location, including when a small batch defers the filter.
+#[cfg(target_os = "linux")]
+#[test]
+fn deferred_attributes_use_the_resolved_name_and_keep_the_displayed_name() {
+    let temp = tree();
+    if !set_test_xattr(&temp.path().join("src/main.rs")) {
+        return;
+    }
+    let mut opts = options(temp.path());
+    opts.paths = vec![b"link/".to_vec(), b"link/main.rs".to_vec()];
+    opts.follow = true;
+    opts.where_expression = Some("path = 'link/main.rs' and has_xattr('user.syq-test')".into());
+    for limit in [None, Some(1), Some(2)] {
+        opts.limit = limit;
+        assert_eq!(lines(&opts), vec!["link/main.rs"; limit.unwrap_or(2)]);
+    }
 }
 
 /// An entry whose attributes cannot be read is reported and skipped, and

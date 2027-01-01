@@ -46,9 +46,17 @@ struct State {
     /// Milliseconds before an answer to a question, and before the second half of
     /// an object.
     slow: AtomicUsize,
+    /// How many objects have to be asked for before the second half of each page that
+    /// others follow.
+    halves: AtomicUsize,
     pauses: AtomicUsize,
     /// Refuse a listing that starts after a key.
     from_start_only: AtomicBool,
+    /// List backwards what comes after a key.
+    backwards: AtomicBool,
+    /// Listings of a prefix from the start, and those after a key.
+    starts: AtomicUsize,
+    after_key: AtomicUsize,
     /// Refuse every listing, or those of less than a directory, with this
     /// status.
     unlisted: AtomicBool,
@@ -67,6 +75,8 @@ struct State {
     empty_token: AtomicBool,
     /// An object that listings leave out.
     unlisted_key: Mutex<Option<&'static str>>,
+    /// But only until a prefix is listed from the start again.
+    unlisted_once: AtomicBool,
     /// What another client does right after a page of a listing.
     then: Mutex<Option<Change>>,
     /// The keys on a page, unless it is 0. It names all directories.
@@ -213,7 +223,17 @@ fn respond(
     let request = format!("{operation} {about}");
     let held = state.held.lock().unwrap().clone();
     if let Some(held) = held {
-        let from = query.get("continuation-token").map(|n| n.parse().unwrap());
+        // How many keys of the prefix come before the page, unless it is the first.
+        let token = query.get("continuation-token").map(String::as_str);
+        let (place, after) = token.map_or(("0", ""), |token| token.split_once(':').unwrap());
+        let after = query.get("start-after").map_or(after, String::as_str);
+        let place = place.parse::<usize>().unwrap() + {
+            let objects = state.objects.lock().unwrap();
+            let before =
+                |key: &&String| list && key.starts_with(&query["prefix"]) && key.as_str() <= after;
+            objects.keys().filter(before).count()
+        };
+        let from = (place > 0).then_some(place);
         let until = std::time::Instant::now() + Duration::from_secs(10);
         let active = state.active.fetch_add(1, Ordering::Relaxed) + 1;
         state.most.fetch_max(active, Ordering::Relaxed);
@@ -226,6 +246,11 @@ fn respond(
             let text = b"<Error><Code>AccessDenied</Code></Error>";
             return reply_and_stay(socket, 403, &[date], text, method == "HEAD");
         }
+    }
+    let token = query.get("continuation-token");
+    if state.backwards.load(Ordering::Relaxed) && token.is_some_and(|token| token.ends_with(':')) {
+        // Others get there first.
+        thread::sleep(Duration::from_millis(200));
     }
     let mut objects = state.objects.lock().unwrap();
     state.log.lock().unwrap().push(request);
@@ -269,10 +294,19 @@ fn respond(
                 let text = b"<Error><Code>AccessDenied</Code></Error>";
                 return reply_and_stay(socket, 403, &[date], text, false);
             }
-            let hidden = *state.unlisted_key.lock().unwrap();
+            let again = state.starts.load(Ordering::Relaxed) > 1
+                || (state.starts.load(Ordering::Relaxed) == 1
+                    && !query.contains_key("continuation-token")
+                    && !query.contains_key("start-after"));
+            let shown = again && state.unlisted_once.load(Ordering::Relaxed);
+            let hidden = (*state.unlisted_key.lock().unwrap()).filter(|_| !shown);
             let listed = |key: &&String| key.starts_with(&prefix) && hidden != Some(key.as_str());
             let mut keys: Vec<_> = objects.keys().filter(listed).collect();
-            let mut after = text("start-after");
+            // A token stands for its place without `start-after`, as services do it.
+            let token = text("continuation-token");
+            let (from, started) = token.split_once(':').unwrap_or(("0", ""));
+            let (from, started): (usize, _) = (from.parse().unwrap(), started.to_owned());
+            let after = text("start-after") + &started;
             let status = state.undivided.load(Ordering::Relaxed);
             if status != 0 && (!delimiter.is_empty() || prefix != "backup/tree/") {
                 let text = b"<Error><Code>Refused</Code></Error>";
@@ -286,10 +320,19 @@ fn respond(
                 let text = b"<Error><Code>InvalidArgument</Code></Error>";
                 return reply_and_stay(socket, 400, &[date], text, false);
             }
+            if after.is_empty() && from == 0 && delimiter.is_empty() {
+                state.starts.fetch_add(1, Ordering::Relaxed);
+            }
+            if query.contains_key("start-after") {
+                state.after_key.fetch_add(1, Ordering::Relaxed);
+            }
             if state.reversed {
                 keys.reverse();
             } else {
                 keys.retain(|key| **key > after);
+                if !after.is_empty() && state.backwards.load(Ordering::Relaxed) {
+                    keys.reverse();
+                }
             }
             let order = state.order.lock().unwrap().clone();
             keys.sort_by_key(|key| {
@@ -301,18 +344,18 @@ fn respond(
             if most == 1 && (expired || objects.contains_key(&prefix)) {
                 keys.retain(|key| **key == prefix);
             }
-            let from: usize = text("continuation-token").parse().unwrap_or(0);
-            after.clear();
+            let mut common = String::new();
             let page = keys.iter().skip(from).take(most);
             let mut out = String::new();
             for key in page {
                 let rest = &key[prefix.len()..];
                 if let Some(at) = rest.find('/').filter(|_| !delimiter.is_empty()) {
-                    let common = format!("{prefix}{}", &rest[..=at]);
-                    if after != common {
-                        out +=
-                            &format!("<CommonPrefixes><Prefix>{common}</Prefix></CommonPrefixes>");
-                        after = common;
+                    let directory = format!("{prefix}{}", &rest[..=at]);
+                    if common != directory {
+                        out += &format!(
+                            "<CommonPrefixes><Prefix>{directory}</Prefix></CommonPrefixes>"
+                        );
+                        common = directory;
                     }
                     continue;
                 }
@@ -329,7 +372,7 @@ fn respond(
             let more = from + most < keys.len();
             let next = if more {
                 format!(
-                    "<NextContinuationToken>{}</NextContinuationToken>",
+                    "<NextContinuationToken>{}:{after}</NextContinuationToken>",
                     from + most
                 )
             } else if state.empty_token.load(Ordering::Relaxed) {
@@ -345,6 +388,29 @@ fn respond(
             let mut fields = vec![date];
             if state.google.load(Ordering::Relaxed) {
                 fields.push(("x-goog-metageneration".into(), "1".into()));
+            }
+            let reads = state.halves.load(Ordering::Relaxed);
+            if more && reads > 0 {
+                drop(objects);
+                // It is under way until all of it is sent.
+                let active = state.active.fetch_add(1, Ordering::Relaxed) + 1;
+                state.most.fetch_max(active, Ordering::Relaxed);
+                fields.push(("Content-Length".into(), text.len().to_string()));
+                let (first, rest) = text.split_at(text.len() / 2);
+                reply_and_stay(socket, 200, &fields, first.as_bytes(), false);
+                let until = std::time::Instant::now() + Duration::from_secs(10);
+                let asked = || {
+                    let log = state.log.lock().unwrap();
+                    log.iter().filter(|entry| entry.starts_with("GET")).count() >= reads
+                };
+                while !asked() && std::time::Instant::now() < until {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                state.active.fetch_sub(1, Ordering::Relaxed);
+                if asked() {
+                    let _ = socket.write_all(rest.as_bytes());
+                }
+                return;
             }
             reply_and_stay(socket, 200, &fields, text.as_bytes(), false);
             if let Some(then) = *state.then.lock().unwrap() {
@@ -452,8 +518,13 @@ impl Store {
             reversed,
             order: Mutex::default(),
             slow: AtomicUsize::new(0),
+            halves: AtomicUsize::new(0),
             pauses: AtomicUsize::new(0),
             from_start_only: AtomicBool::new(false),
+            backwards: AtomicBool::new(false),
+            starts: AtomicUsize::new(0),
+            after_key: AtomicUsize::new(0),
+            unlisted_once: AtomicBool::new(false),
             unlisted: AtomicBool::new(false),
             undivided: AtomicUsize::new(0),
             unreadable: Mutex::default(),
@@ -537,8 +608,9 @@ impl Store {
     fn command_of(&self, name: &str, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
         command
-            .args([name, "--no-progress", "--s3-region", "us-east-1"])
-            .args(["--s3-endpoint", &self.address])
+            .arg(name)
+            .args((name != "find").then_some("--no-progress"))
+            .args(["--s3-region", "us-east-1", "--s3-endpoint", &self.address])
             .args(args)
             .env("AWS_ACCESS_KEY_ID", "test-access")
             .env("AWS_SECRET_ACCESS_KEY", "test-secret")
@@ -550,6 +622,7 @@ impl Store {
             .env("XDG_CACHE_HOME", self.path("cache"))
             .env(TREAT_HTTP_AS_HTTPS, "1")
             .env("SYQ_TEST_S3_DIVIDE_LISTINGS", self.divides)
+            .env("SYQ_TEST_S3_ORDERED_LISTINGS", "1")
             .env("SYQ_TEST_S3_FILES_IN_MEMORY", self.in_memory)
             .envs(
                 self.changes_show
@@ -895,7 +968,10 @@ fn a_copy_to_a_new_directory_notes_where_its_copies_are() {
             assert_eq!(asked(&again, "COPY"), 0, "{again:?}");
             (asked(&again, "LIST"), asked(&again, "HEAD"))
         });
-        assert_eq!(counts[0], counts[1], "{divides}");
+        // Which answer comes first decides whether another one is asked for.
+        let [(lists, heads), (new_lists, new_heads)] = counts;
+        assert_eq!(heads, new_heads, "{divides}");
+        assert!(lists.abs_diff(new_lists) <= 4, "{divides}: {counts:?}");
     }
 }
 
@@ -2526,7 +2602,8 @@ fn a_few_objects_in_directories_take_a_page_of_each_side() {
     copy();
     let again = copy();
     assert_eq!((asked(&again, "HEAD"), asked(&again, "COPY")), (1, 0));
-    assert!(asked(&again, "LIST") <= 7, "{again:?}");
+    // It has 31 pages. Some requests are on their way when the limit is reached.
+    assert!(asked(&again, "LIST") <= 24, "{again:?}");
     // And what comes before them hides them.
     let mut objects = store.state.objects.lock().unwrap();
     objects.retain(|key, _| !key.starts_with("copy/"));

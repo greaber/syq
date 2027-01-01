@@ -103,14 +103,14 @@ async fn latency_uses_individual_control_responses_and_ignores_errors_and_data()
         .is_err());
     let start = tokio::time::Instant::now();
     assert_eq!(
-        list(&client, None, "bucket", "data/", 32)
+        list(&client, None, "bucket", "data/", 1)
             .await
             .unwrap()
             .into_objects()
             .len(),
         8
     );
-    // Flat pages give no evidence that directory discovery would help.
+    // Pages that follow each other.
     assert_eq!(start.elapsed(), Duration::from_millis(120));
     assert_eq!(control.fastest(), 15_000_000);
     for status in [301, 429, 503] {

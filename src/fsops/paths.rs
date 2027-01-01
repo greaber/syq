@@ -47,12 +47,30 @@ pub fn join(root: &[u8], rel: &[u8]) -> PathBytes {
     // Queued file paths can live for the whole copy. Allocate their final
     // length instead of growing the prefix and retaining spare capacity.
     let mut v = Vec::with_capacity(root.len() + usize::from(separator) + rel.len());
-    v.extend_from_slice(root);
-    if separator {
-        v.push(b'/');
-    }
-    v.extend_from_slice(rel);
+    append_path(&mut v, root, rel);
     v
+}
+
+/// Like `join`, for a path used only until the next entry.
+pub(crate) fn joined<'a>(root: &'a [u8], rel: &'a [u8], buf: &'a mut PathBytes) -> &'a [u8] {
+    if root.is_empty() {
+        return rel;
+    }
+    if rel.is_empty() {
+        return root;
+    }
+    buf.clear();
+    buf.reserve(root.len() + 1 + rel.len());
+    append_path(buf, root, rel);
+    buf
+}
+
+fn append_path(buf: &mut PathBytes, root: &[u8], rel: &[u8]) {
+    buf.extend_from_slice(root);
+    if !root.ends_with(b"/") {
+        buf.push(b'/');
+    }
+    buf.extend_from_slice(rel);
 }
 
 pub(crate) fn base32(bytes: &[u8]) -> String {

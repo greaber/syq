@@ -600,6 +600,12 @@ fn request(method: &str, query: &str, headers: &[(&str, &str)]) -> HttpRequest {
     request.body(SdkBody::empty()).unwrap().try_into().unwrap()
 }
 
+/// How many requests are in flight that are no uploads.
+#[cfg(target_os = "linux")]
+pub(in crate::s3) fn others() -> usize {
+    OTHERS.load(Relaxed)
+}
+
 #[test]
 fn only_contents_of_objects_and_parts_are_uploads() {
     let signed = "?x-id=UploadPart&partNumber=1&uploadId=a&X-Amz-Signature=b";

@@ -12,7 +12,7 @@ use super::{
         dns::CoalescingDns,
         stall::{Line, UploadInFlight},
     },
-    continuations, CONNECT_TIMEOUT,
+    CONNECT_TIMEOUT,
 };
 use aws_smithy_runtime_api::{
     box_error::BoxError,
@@ -262,17 +262,6 @@ impl Transport {
             Pool::Fresh | Pool::Apart => None,
             _ => self.small.choose(&request),
         };
-        // The walk can share an existing stream or use a spare HTTP/1
-        // connection. Do not start a handshake to get the next page early.
-        if continuations::previewing() {
-            let ready = match &turn {
-                Some(turn) => turn.has_stream(),
-                None => pool == Pool::Usual && on_spare(&request),
-            };
-            if !ready {
-                return HttpConnectorFuture::new(std::future::pending());
-            }
-        }
         match turn {
             Some(turn) => HttpConnectorFuture::new(turn.send(request, self.usual.clone(), reuse)),
             // A second try would wait for a port of its own, and its first one still goes on.
@@ -281,17 +270,6 @@ impl Transport {
             None => http1(&self.usual, request, reuse, true),
         }
     }
-}
-
-tokio::task_local! {
-    /// This listing is likely to benefit from an idle HTTP/1.1 connection.
-    pub(super) static USE_SPARE: bool;
-}
-
-fn on_spare(request: &http::Request<SdkBody>) -> bool {
-    // Both dispatch and response handling must agree on which requests
-    // can use the idle pool while the earlier page is still in flight.
-    USE_SPARE.try_with(|use_spare| *use_spare).unwrap_or(false) && continuations::listing(request)
 }
 
 /// Give a request that could have a body, but has none, a length of zero, as
@@ -373,7 +351,6 @@ fn ask(
         capture.set_connection_retriever(move || metadata(&connection));
     }
     let Waited(held) = request.extensions().get().cloned().unwrap_or_default();
-    let listing = continuations::interested() && on_spare(&request);
     let (parts, body) = request.into_parts();
     // A body whose rate is limited does not know its length.
     let length = super::path::content_length(&parts.headers);
@@ -396,36 +373,14 @@ fn ask(
         }),
         None => body,
     };
-    let mut response = pool.request(http::Request::from_parts(parts, body));
+    let response = pool.request(http::Request::from_parts(parts, body));
     HttpConnectorFuture::new(async move {
-        let follow = listing.then(Instant::now);
-        let preview = (listing && continuations::previewing()).then(|| connection.clone());
         let asks = pool::Asks {
             wait: reuse,
             capture: connection,
             patience: patience.map(|waits| (held.clone(), waits)),
         };
-        let mut response = asks
-            .request(async {
-                if let Some(connection) = preview {
-                    // Hyper checks the idle pool before asking Connect for a new
-                    // socket. A failed checkout, even a retry on a stale socket,
-                    // leaves this page for the ordinary request.
-                    let first = futures_util::poll!(&mut response);
-                    if connection.connection_metadata().is_none()
-                        || matches!(&first, Poll::Ready(Err(e)) if e.is_connect())
-                    {
-                        return std::future::pending().await;
-                    }
-                    continuations::submitted().await;
-                    if let Poll::Ready(result) = first {
-                        return result;
-                    }
-                }
-                response.await
-            })
-            .await
-            .map_err(classify)?;
+        let mut response = asks.request(response).await.map_err(classify)?;
         if let Some(Upload(left, refused)) = upload.as_deref().filter(|_| is_long) {
             if response.status().is_success() && left.load(Relaxed) > 0 {
                 refused.store(true, Relaxed);
@@ -440,15 +395,8 @@ fn ask(
         if response.body().is_end_stream() {
             tokio::task::yield_now().await;
         }
-        let follow = continuations::can_watch(follow, &response);
-        HttpResponse::try_from(response.map(|body| {
-            if follow {
-                SdkBody::from_body_1_x(continuations::watch(body))
-            } else {
-                SdkBody::from_body_1_x(body)
-            }
-        }))
-        .map_err(|error| ConnectorError::other(error.into(), None))
+        HttpResponse::try_from(response.map(SdkBody::from_body_1_x))
+            .map_err(|error| ConnectorError::other(error.into(), None))
     })
 }
 
@@ -630,10 +578,6 @@ impl Service<http::Uri> for Connect {
         self.tcp.poll_ready(cx)
     }
     fn call(&mut self, uri: http::Uri) -> Self::Future {
-        if continuations::previewing() {
-            // The one poll in http1 discards this error before the SDK sees it.
-            return Box::pin(async { Err("no idle listing connection".into()) });
-        }
         if let Some(stream) = multiplex::negotiated(&uri) {
             return Box::pin(async move { Ok(stream) });
         }
