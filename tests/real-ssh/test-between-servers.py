@@ -36,6 +36,10 @@ for pid, (args, parent, started, state) in processes.items():
     if "--delegated-operands-b64" not in args or operand not in args:
         continue
     receiver = processes.get(parent, ([], 0, "", ""))[0]
+    # A child that the coordinator has just forked, to run `ssh` for example,
+    # shows its command line until the new program starts.
+    if receiver == args:
+        continue
     found.append({"pid": pid, "started": started, "receiver": receiver[1:2],
                   "parent": parent, "parent_started": processes.get(parent, ([], 0, "", ""))[2]})
 print(json.dumps(found))
