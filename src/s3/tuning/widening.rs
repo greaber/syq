@@ -22,8 +22,8 @@ use tokio::time::Instant;
 const ENOUGH: u64 = 800_000;
 /// The same for more than ten gigabits, from where on downloads gain from more requests.
 pub(super) const PLENTY: u64 = 8_000_000;
-/// The same for more than 25 gigabits, from where on uploads do. On slower paths, more of
-/// them only lost packets.
+/// The same for more than twenty gigabits, from where on uploads do. Over somewhat more than
+/// ten, 256 of them took longer than half as many.
 pub(super) const PLENTY_SENT: u64 = 16_000_000;
 const MOMENT: Duration = Duration::from_millis(5);
 const LOOK: Duration = Duration::from_millis(3);
