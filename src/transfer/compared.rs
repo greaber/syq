@@ -66,6 +66,9 @@ pub(super) enum Takes {
     OnlyByPlan,
 }
 
+/// Tells what the copy does with an entry.
+pub(super) type Judge<'a> = dyn Fn(&Entry) -> Takes + 'a;
+
 /// What the copy does with this entry of the source at `root`.
 pub(super) fn takes(opts: &Opts, root: &[u8], entry: &Entry) -> Takes {
     if entry.kind == Kind::Dir {
@@ -94,7 +97,7 @@ pub(super) struct Comparing<'a> {
     pub rule: CompareRule,
     /// Where the only source goes.
     pub target: &'a [u8],
-    pub takes: &'a dyn Fn(&Entry) -> Takes,
+    pub takes: &'a Judge<'a>,
 }
 
 /// A directory of the source.
@@ -346,7 +349,7 @@ impl Told {
         mut self,
         src: &mut dyn Conn,
         dst: &mut dyn Conn,
-        (target, takes): (&[u8], &dyn Fn(&Entry) -> Takes),
+        (target, takes): (&[u8], &Judge<'_>),
         preview: bool,
     ) -> Result<Compared> {
         while !self.unanswered.is_empty() && !self.mostly_differs() {

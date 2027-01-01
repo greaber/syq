@@ -7067,7 +7067,8 @@ fn run_transfer(
 
     let compared = match told_directories {
         Some(told) if is_about_selected && !fresh_destination => {
-            let what = (&only_target()[..], &takes as &dyn Fn(&Entry) -> _);
+            let target = only_target();
+            let what = (&target[..], &takes as &compared::Judge<'_>);
             Some(told.settle(&mut *src_ctl, &mut *dst_ctl, what, opts.dry_run)?)
         }
         Some(told) => {
