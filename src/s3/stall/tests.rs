@@ -589,3 +589,102 @@ async fn errors_of_http2_are_lost_connections() {
         tokio::join!(service, client);
     }
 }
+
+/// As `stall` counts an upload once a connection has taken all of it. The tests have no
+/// connections that could still be sending.
+#[cfg(target_os = "linux")]
+fn whole_upload(second_try: bool) -> InFlight {
+    let upload = begun_upload(second_try);
+    upload.0.taken(true);
+    upload
+}
+#[cfg(target_os = "linux")]
+fn begun_upload(second_try: bool) -> InFlight {
+    in_flight(&mut request("PUT"), second_try).unwrap()
+}
+fn request(method: &str) -> HttpRequest {
+    let request = http::Request::builder()
+        .method(method)
+        .uri("http://service");
+    request.body(SdkBody::empty()).unwrap().try_into().unwrap()
+}
+
+/// It has everything, and there is nothing else that the copy could wait for.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_service_that_answers_no_upload_lets_the_copy_stand_still() {
+    let said = Said::listen();
+    let uploads = [whole_upload(false), whole_upload(false)];
+    said.until(5).await;
+    // A second try changes nothing before it has sent anything.
+    let second_try = begun_upload(true);
+    said.until(24).await;
+    let (at, message) = said.once();
+    assert!((10..=12).contains(&at), "{at}");
+    let expected = "s: the service has received all of 2 uploads, but hasn't answered";
+    assert!(
+        message.starts_with("no S3 request has succeeded for 1") && message.ends_with(expected),
+        "{message}"
+    );
+    assert!((22..=25).contains(&stalled().as_secs()), "{:?}", stalled());
+    // Now it does.
+    second_try.0.taken(false);
+    said.until(33).await;
+    drop((uploads, second_try));
+    progress();
+    said.until(100).await;
+    assert_eq!(said.all().len(), 1);
+    assert!((22..=25).contains(&stalled().as_secs()), "{:?}", stalled());
+}
+
+/// Syq does not know what else would be done by now.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn uploads_beside_other_requests_or_progress_are_no_stall() {
+    let said = Said::listen();
+    let upload = whole_upload(false);
+    // One that has not been taken whole, a request that is no upload, and others that
+    // succeed.
+    let begun = begun_upload(false);
+    said.until(20).await;
+    drop(begun);
+    let mut other = request("POST");
+    let other = in_flight(&mut other, false);
+    said.until(40).await;
+    drop(other);
+    for second in 41..60 {
+        drop(whole_upload(false));
+        progress();
+        said.until(second).await;
+    }
+    drop(upload);
+    assert_eq!(said.all(), []);
+    assert_eq!(stalled(), Duration::ZERO);
+}
+
+/// A failure and a wait for an answer at the same time are one stall.
+#[test]
+fn stalls_of_both_kinds_count_once() {
+    let mut now = Instant::now();
+    let mut look = Look::new(now);
+    let mut looks = |seconds: u64, again, unanswered| {
+        for _ in 0..seconds {
+            now += Duration::from_secs(1);
+            let waiting = Waiting {
+                again,
+                unanswered,
+                ..Default::default()
+            };
+            look.at(now, false, waiting);
+        }
+    };
+    looks(12, 1, 0);
+    looks(8, 1, 1);
+    looks(20, 0, 1);
+    assert_eq!(stalled(), Duration::from_secs(40));
+    // Each for too short.
+    looks(5, 0, 0);
+    looks(9, 1, 0);
+    looks(9, 0, 1);
+    assert_eq!(stalled(), Duration::from_secs(40));
+}

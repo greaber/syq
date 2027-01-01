@@ -964,7 +964,7 @@ async fn a_limit_drop_after_submission_cannot_strand_a_put() {
     assert!(futures_util::poll!(&mut driver).is_pending());
     let result = tokio::time::timeout(
         BODY_IDLE_TIMEOUT * 2,
-        put(&mut stream, SdkBody::from("body"), response, 4),
+        put(&mut stream, SdkBody::from("body"), response, (4, None)),
     )
     .await
     .expect("PUT must time out waiting for admission");
@@ -983,7 +983,7 @@ async fn a_put_cannot_wait_forever_for_the_first_or_next_window_update() {
         assert!(futures_util::poll!(&mut driver).is_pending());
         let request = Request::put("https://example.test/a").body(()).unwrap();
         let (response, mut stream) = client.send_request(request, false).unwrap();
-        let send = put(&mut stream, SdkBody::from("body"), response, 4);
+        let send = put(&mut stream, SdkBody::from("body"), response, (4, None));
         tokio::pin!(send);
         assert!(futures_util::poll!(&mut send).is_pending());
         assert!(futures_util::poll!(&mut driver).is_pending());
@@ -1012,7 +1012,7 @@ async fn a_success_must_follow_the_last_byte_of_a_put() {
         assert!(futures_util::poll!(&mut driver).is_pending());
         let request = Request::put("https://example.test/a").body(()).unwrap();
         let (response, mut stream) = client.send_request(request, false).unwrap();
-        let send = put(&mut stream, SdkBody::from("body"), response, 4);
+        let send = put(&mut stream, SdkBody::from("body"), response, (4, None));
         tokio::pin!(send);
         assert!(futures_util::poll!(&mut send).is_pending());
         assert!(futures_util::poll!(&mut driver).is_pending());
@@ -1052,7 +1052,7 @@ async fn a_put_preserves_an_early_rejection_followed_by_a_reset() {
         let (response, mut stream) = client.send_request(request, false).unwrap();
         // Flush only the headers.
         assert!(futures_util::poll!(&mut driver).is_pending());
-        let send = put(&mut stream, SdkBody::from("body"), response, 4);
+        let send = put(&mut stream, SdkBody::from("body"), response, (4, None));
         tokio::pin!(send);
         // Let the client queue DATA. Hold the driver
         // until the peer has sent its response and reset.

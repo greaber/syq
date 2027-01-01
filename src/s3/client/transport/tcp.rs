@@ -13,7 +13,7 @@ use std::{
     net::SocketAddr,
     os::fd::{AsRawFd, RawFd},
     pin::{pin, Pin},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     task::{Context, Poll},
     time::Duration,
 };
@@ -43,6 +43,27 @@ impl Sockets {
         let open = self.0.lock().unwrap();
         open.iter().filter_map(moved).sum()
     }
+}
+
+/// Those of all clients of this copy.
+static CLIENTS: Mutex<Vec<Weak<Sockets>>> = Mutex::new(Vec::new());
+pub(super) fn add(sockets: &Arc<Sockets>) {
+    let mut clients = CLIENTS.lock().unwrap();
+    clients.retain(|client| client.strong_count() > 0);
+    clients.push(Arc::downgrade(sockets));
+}
+/// Whether the other ends have confirmed all that was written to any open connection, as
+/// far as the system tells.
+pub(in crate::s3) fn all_confirmed() -> bool {
+    let confirmed = |socket: &RawFd| {
+        // What it has not sent yet is in there as well.
+        let mut left: libc::c_int = 0;
+        unsafe { libc::ioctl(*socket, libc::TIOCOUTQ, &raw mut left) == 0 && left == 0 }
+    };
+    let clients = CLIENTS.lock().unwrap();
+    let mut clients = clients.iter().filter_map(Weak::upgrade);
+    cfg!(target_os = "linux")
+        && clients.all(|client| client.0.lock().unwrap().iter().all(confirmed))
 }
 
 /// A connection that is among the open ones until it is closed.

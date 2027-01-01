@@ -12,6 +12,7 @@ use crate::{
     data_path::{mux, Pipe},
     s3::{
         retry::{self, Permanent},
+        stall::Flight,
         tuning,
     },
 };
@@ -313,9 +314,14 @@ struct Outgoing {
     body: SdkBody,
     remaining: Option<u64>,
     sent: Arc<AtomicBool>,
+    flight: Option<Flight>,
 }
 
-pub(super) fn outgoing(body: SdkBody, length: Option<u64>) -> (SdkBody, Option<Arc<AtomicBool>>) {
+pub(super) fn outgoing(
+    body: SdkBody,
+    length: Option<u64>,
+    flight: Option<Flight>,
+) -> (SdkBody, Option<Arc<AtomicBool>>) {
     if body.is_end_stream() && length.unwrap_or_default() == 0 {
         return (body, None);
     }
@@ -327,6 +333,7 @@ pub(super) fn outgoing(body: SdkBody, length: Option<u64>) -> (SdkBody, Option<A
             body,
             remaining: length,
             sent: done.clone(),
+            flight: flight.clone(),
         })
     });
     (body, Some(sent))
@@ -349,11 +356,15 @@ impl Body for Outgoing {
                     .ok_or("storage upload exceeds its declared length")?,
             );
         }
-        if self.remaining.map_or_else(
+        let all = self.remaining.map_or_else(
             || frame.is_none() || self.body.is_end_stream(),
             |left| left == 0,
-        ) {
+        );
+        if all {
             self.sent.store(true, Ordering::Release);
+        }
+        if let Some(flight) = &self.flight {
+            flight.taken(all);
         }
         Poll::Ready(frame.map(Ok))
     }
@@ -503,7 +514,7 @@ impl HttpConnector for Limited {
             .get("content-length")
             .and_then(|n| n.parse().ok());
         let body = std::mem::replace(request.body_mut(), SdkBody::empty());
-        let (body, delivered) = outgoing(paced(body, Some(&self.budget)), length);
+        let (body, delivered) = outgoing(paced(body, Some(&self.budget)), length, None);
         *request.body_mut() = body;
         let reply = self.inner.call(request);
         let budget = self.budget.clone();
@@ -656,7 +667,7 @@ impl Provider {
         let (mut parts, body) = request.into_parts();
         parts.version = http::Version::HTTP_11;
         let length = content_length(&parts.headers);
-        let (body, delivered) = outgoing(paced(body, self.limit.as_ref()), length);
+        let (body, delivered) = outgoing(paced(body, self.limit.as_ref()), length, None);
         let request = HttpRequest::try_from(http::Request::from_parts(parts, body))?;
         let attempt = async {
             tuning::sends(request.method());
@@ -1069,7 +1080,7 @@ mod tests {
     async fn a_short_upload_can_be_sent_again() {
         for limit in [None, Some(Arc::new(BandwidthLimit::new(1 << 20)))] {
             let body = paced(SdkBody::from("body"), limit.as_ref());
-            let (body, sent) = outgoing(body, Some(4));
+            let (body, sent) = outgoing(body, Some(4), None);
             let again = body.try_clone().unwrap();
             drop(body);
             let sent = sent.unwrap();

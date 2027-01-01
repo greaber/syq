@@ -7,7 +7,10 @@
 //! It bounds how long a connection takes, by `CONNECT_TIMEOUT` whatever a
 //! request asks for, since all share one pool. `cancel::client` wraps it, and
 //! bounds how long a response takes, except for that to an upload.
-use super::{super::dns::CoalescingDns, continuations, CONNECT_TIMEOUT};
+use super::{
+    super::{dns::CoalescingDns, stall::Flight},
+    continuations, CONNECT_TIMEOUT,
+};
 use aws_smithy_runtime_api::{
     box_error::BoxError,
     client::{
@@ -57,6 +60,7 @@ pub(in crate::s3) use ahead::{Ahead, Cost};
 pub(in crate::s3) use multiplex::{callback_request, whole_object};
 pub(super) use multiplex::{shareable, short_object};
 pub(in crate::s3) use ports::{is_shortage, Held, Waited};
+pub(in crate::s3) use tcp::all_confirmed;
 #[cfg(test)]
 pub(super) use tcp::closed_port;
 
@@ -118,6 +122,7 @@ pub(super) fn transport(
 
 fn over(connect: Connect) -> Transport {
     let ahead = connect.ahead.clone();
+    tcp::add(&ahead.sockets);
     let (tcp, https) = (connect.tcp.clone(), connect.https.clone());
     let small = Arc::new(multiplex::Pools::new(connect.clone()));
     let http2 = small.tls.clone();
@@ -331,10 +336,13 @@ fn ask(
     let (parts, body) = request.into_parts();
     // A body whose rate is limited does not know its length. The connection takes a small
     // one at once, before there can be an answer.
-    let length = super::path::content_length(&parts.headers).filter(|length| *length > CHUNK);
+    let length = super::path::content_length(&parts.headers);
+    let flight = parts.extensions.get::<Flight>().cloned();
     let (body, sent) = match length {
-        Some(_) => super::path::outgoing(body, length),
-        None => (body, None),
+        Some(length) if length > CHUNK || flight.is_some() => {
+            super::path::outgoing(body, Some(length), flight)
+        }
+        _ => (body, None),
     };
     let mut response = pool.request(http::Request::from_parts(parts, body));
     HttpConnectorFuture::new(async move {

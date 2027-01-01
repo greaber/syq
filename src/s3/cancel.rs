@@ -153,7 +153,7 @@ impl Cancellation {
 
     fn wrap(
         self: &Arc<Self>,
-        request: HttpRequest,
+        mut request: HttpRequest,
         header_timeout: Option<Duration>,
         body_idle_timeout: Option<Duration>,
         send: impl FnOnce(HttpRequest) -> HttpConnectorFuture,
@@ -163,6 +163,8 @@ impl Cancellation {
         let again = super::stall::any_failed()
             && (super::tuning::is_sent_again() || sdk_sends_again(&request));
         let again = again.then(super::stall::again);
+        let second_try = super::tuning::is_second_try();
+        let in_flight = super::stall::in_flight(&mut request, second_try);
         let request = send(request);
         let under_way = self.state.lock().unwrap().cancelled.is_none();
         let mut stop: Stop = Box::pin(self.clone().stopped(grace(under_way)));
@@ -196,6 +198,7 @@ impl Cancellation {
                         armed: false,
                         brings_data,
                         _again: again.filter(|_| brings_data),
+                        _in_flight: in_flight.filter(|_| brings_data),
                     });
                     Ok(response)
                 },
@@ -297,6 +300,7 @@ struct ResponseBody {
     brings_data: bool,
     /// Until then, one that failed before.
     _again: Option<super::stall::Again>,
+    _in_flight: Option<super::stall::InFlight>,
 }
 impl ResponseBody {
     fn progresses(&mut self) {
@@ -333,6 +337,7 @@ impl http_body::Body for ResponseBody {
             }
             Poll::Ready(None) => {
                 self.armed = false;
+                self._in_flight = None;
                 self.progresses();
                 Poll::Ready(None)
             }

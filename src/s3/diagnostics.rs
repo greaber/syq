@@ -372,6 +372,7 @@ pub(super) fn stall(waiting: super::stall::Waiting) {
                 "at_s": trace.start.elapsed().as_secs_f64(),
                 "again": waiting.again,
                 "ports": waiting.ports,
+                "unanswered": waiting.unanswered,
                 "uploads": waiting.uploads,
             }),
             false,
