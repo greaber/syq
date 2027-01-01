@@ -469,6 +469,11 @@ pub(super) fn compare_ahead(
     };
     #[cfg(not(debug_assertions))]
     let all = false;
+    // That is mostly known by now from an earlier reply.
+    let is_near = |round_trip| round_trip < NEAR;
+    if !all && dst.timed_round_trip().is_some_and(is_near) {
+        return Ok((dst.take_reply(prepared)?, None));
+    }
     let began = Instant::now();
     let (mut groups, mut compared) = (Groups::new(how), Compared::default());
     let mut waiting = Some(prepared);
@@ -555,7 +560,7 @@ pub(super) fn compare_ahead(
         }
     };
     groups.end_group();
-    if all || round_trip >= NEAR {
+    if all || !is_near(round_trip) {
         while compared.unanswered.len() < COMPARISONS {
             let is_first = compared.found.is_empty();
             let Some(next) = groups.next_request(is_first, true) else {

@@ -6014,18 +6014,25 @@ impl Planner<'_> {
             .iter()
             .map(|planned| (&planned.dst, &planned.e));
         self.await_compared(directories.clone().chain(others.clone()))?;
-        let mut known_dirs: Vec<_> = directories
-            .clone()
-            .map(|(path, e)| self.compared_entry(path, e))
+        // Empty if nothing was compared, as mostly.
+        let (mut known_dirs, mut known_others) = (Vec::new(), Vec::new());
+        if self.compared.is_some() {
+            let directories = directories.clone();
+            known_dirs.extend(directories.map(|(path, e)| self.compared_entry(path, e)));
+            let others = others.clone();
+            known_others.extend(others.map(|(path, e)| self.compared_entry(path, e)));
+        }
+        let is_unknown = |known: &[Option<_>], index| known.get(index).is_none_or(Option::is_none);
+        let directories: Vec<&PathBytes> = directories
+            .enumerate()
+            .filter(|(index, _)| is_unknown(&known_dirs, *index))
+            .map(|(_, (path, _))| path)
             .collect();
-        let mut known_others: Vec<_> = others
-            .clone()
-            .map(|(path, e)| self.compared_entry(path, e))
+        let others: Vec<&PathBytes> = others
+            .enumerate()
+            .filter(|(index, _)| is_unknown(&known_others, *index))
+            .map(|(_, (path, _))| path)
             .collect();
-        let unknown = |((path, _), known): ((_, _), &Option<_>)| known.is_none().then_some(path);
-        let directories: Vec<&PathBytes> =
-            directories.zip(&known_dirs).filter_map(unknown).collect();
-        let others: Vec<&PathBytes> = others.zip(&known_others).filter_map(unknown).collect();
         let response = match early.and_then(|early| self.early_reply(early, &directories, &others))
         {
             Some(response) => Some(response),
@@ -6056,6 +6063,9 @@ impl Planner<'_> {
         };
         if let Some(asked) = asked {
             let fill = |known: &mut Vec<Option<Option<Entry>>>, asked: Vec<Option<Entry>>| {
+                if known.is_empty() {
+                    return asked;
+                }
                 let mut asked = asked.into_iter();
                 let known = known.drain(..);
                 known
