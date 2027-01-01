@@ -28,6 +28,7 @@ from ._callback_runtime import Callbacks, _TIMEOUT_ERRORS, _run_callback
 from ._stream_endpoints import StreamSource, StreamDestination
 from ._streams import AsyncStreamReader, AsyncStreamWriter
 from ._defaults import CLIENT_DEFAULT, Timeout, resolve_timeout
+from ._report import StderrTail, with_report_url
 from ._mapping import (
     _Connection, _connection_options, AsyncMapping, _ContextMapping, _source_options,
 )
@@ -141,19 +142,11 @@ async def _wait_for_exit(process: asyncio.subprocess.Process) -> int:
     return await _complete_task(asyncio.create_task(process.wait()))
 
 
-async def _read_stderr_tail(stderr: asyncio.StreamReader) -> bytes:
-    tail = bytearray()
-    while True:
-        chunk = await stderr.read(64 * 1024)
-        if not chunk:
-            return bytes(tail)
-        if len(chunk) >= _STDERR_LIMIT:
-            tail[:] = chunk[-_STDERR_LIMIT:]
-            continue
-        excess = len(tail) + len(chunk) - _STDERR_LIMIT
-        if excess > 0:
-            del tail[:excess]
+async def _read_stderr_tail(stderr: asyncio.StreamReader) -> StderrTail:
+    tail = StderrTail(_STDERR_LIMIT)
+    while chunk := await stderr.read(64 * 1024):
         tail.extend(chunk)
+    return tail
 
 
 async def _write_async_mapping_manifest(
@@ -296,6 +289,7 @@ class _AsyncLineProcess:
         )
         self.returncode: int | None = None
         self.stderr = b""
+        self.report_url: str | None = None
         self._closed = False
         self._aborted = False
 
@@ -415,9 +409,7 @@ class _AsyncLineProcess:
         if self.returncode is not None:
             return self.returncode
         self.returncode = await self._before_deadline(self._process.wait())
-        self.stderr = await self._before_deadline(
-            asyncio.shield(self._stderr_task)
-        )
+        self._keep(await self._before_deadline(asyncio.shield(self._stderr_task)))
         self._close_output()
         self._closed = True
         return self.returncode
@@ -429,9 +421,13 @@ class _AsyncLineProcess:
         if self.returncode is None:
             self.returncode = await _wait_for_exit(self._process)
         if not self._closed:
-            self.stderr = await _complete_task(self._stderr_task)
+            self._keep(await _complete_task(self._stderr_task))
             self._close_output()
             self._closed = True
+
+    def _keep(self, tail: StderrTail) -> None:
+        self.stderr = bytes(tail)
+        self.report_url = tail.report_url
 
     def _close_output(self) -> None:
         if self._output_transport is not None:
@@ -463,6 +459,7 @@ async def _next_async_stream_entry(
         if isinstance(error, SyqProtocolError):
             error.returncode = process.returncode
             error.stderr = process.stderr
+            error.report_url = process.report_url
         raise
 
 
@@ -894,7 +891,7 @@ class AsyncClient:
                     if inspect.isawaitable(callback_result):
                         await process.callback(callback_result)
             returncode = await process.finish()
-            result = decoder.finish(returncode)
+            result = with_report_url(decoder.finish(returncode), process.report_url)
             assert terminal_line is not None
             writer.append(terminal_line)
             await _complete_task(
@@ -908,6 +905,7 @@ class AsyncClient:
             if isinstance(error, SyqProtocolError):
                 error.returncode = process.returncode
                 error.stderr = process.stderr
+                error.report_url = process.report_url
             raise
         if check and result.status is not OperationStatus.SUCCESS:
             raise SyqOperationError(result, stderr=process.stderr)

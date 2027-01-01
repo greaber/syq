@@ -524,6 +524,9 @@ class OperationSummary:
     dry_run: bool
     errors: int
     timings: Timings
+    # Where to report what happened that never should, if anything did. Only the
+    # result that an operation returns has it, not the event.
+    report_url: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -551,6 +554,7 @@ class CpResult(OperationSummary):
     replaced_not_in_place: dict[str, int] | None = None
     metadata_updates: int | None = None
     container_created: bool | None = None
+    report_url: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -569,6 +573,7 @@ class RmResult(OperationSummary):
     errors: int
     timings: Timings
     mode: str = "rm"
+    report_url: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -601,6 +606,7 @@ class MvResult(OperationSummary):
     entries_already_absent: int | None = None
     entries_failed: int | None = None
     mode: str = "mv"
+    report_url: str | None = None
 
 
 @dataclass(frozen=True)

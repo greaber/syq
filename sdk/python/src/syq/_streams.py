@@ -11,6 +11,7 @@ from collections.abc import Awaitable, Callable, Mapping
 
 from ._paths import PathArgument
 from ._payload_io import OwnedPayload
+from ._report import StderrTail, with_report_url
 from .errors import SyqInvocationError, SyqProcessError, SyqProtocolError
 from .models import CpResult
 from .protocol import AutomationDecoder
@@ -109,7 +110,7 @@ class _Process:
         self.cleanup_expired = False
         self.done = threading.Event()
         self.control = None
-        self.stderr = bytearray()
+        self.stderr = StderrTail(8192)
         self._release_lock = threading.Lock()
         self._abort_lock = threading.Lock()
         self._released = False
@@ -154,7 +155,6 @@ class _Process:
     def _drain(self) -> None:
         while chunk := self.process.stderr.read(8192):
             self.stderr.extend(chunk)
-            del self.stderr[:-8192]
 
     def _drain_results(self) -> None:
         with self.results_pipe:
@@ -228,19 +228,30 @@ class _Process:
                 control.close()
             self.payload.close()
 
+    def failure(self) -> SyqProcessError:
+        from .client import Result
+        error = SyqProcessError(Result(self.argv, self.process.returncode, b"", bytes(self.stderr)))
+        error.report_url = self.stderr.report_url
+        return error
+
     def finish(self) -> None:
         self.process.wait()
         self._release()
+        if self.result is not None:
+            self.result = with_report_url(self.result, self.stderr.report_url)
         if self.cleanup_expired or (self.expired and self.process.returncode != 0):
             raise subprocess.TimeoutExpired(self.argv, self.timeout, stderr=bytes(self.stderr))
         if self.process.returncode == 0:
-            if self.results_error is not None:
-                raise self.results_error
-            self.decoder.finish(0)
+            try:
+                if self.results_error is not None:
+                    raise self.results_error
+                self.decoder.finish(0)
+            except SyqProtocolError as error:
+                error.report_url = self.stderr.report_url
+                raise
             return
         if self.process.returncode:
-            from .client import Result
-            raise SyqProcessError(Result(self.argv, self.process.returncode, b"", bytes(self.stderr)))
+            raise self.failure()
 
     def abort(self) -> None:
         with self._abort_lock:
@@ -346,9 +357,7 @@ class StreamWriter:
             if self._process.expired:
                 raise subprocess.TimeoutExpired(self._process.argv, self._process.timeout,
                                                 stderr=bytes(self._process.stderr)) from None
-            from .client import Result
-            raise SyqProcessError(Result(self._process.argv, self._process.process.returncode,
-                                         b"", bytes(self._process.stderr))) from None
+            raise self._process.failure() from None
         return total
 
     def flush(self) -> None:
@@ -384,9 +393,7 @@ class StreamWriter:
             if self._process.expired:
                 raise subprocess.TimeoutExpired(self._process.argv, self._process.timeout,
                                                 stderr=bytes(self._process.stderr)) from None
-            from .client import Result
-            raise SyqProcessError(Result(self._process.argv, self._process.process.returncode,
-                                         b"", bytes(self._process.stderr))) from None
+            raise self._process.failure() from None
         except BaseException:
             self.abort()
             raise
