@@ -193,8 +193,8 @@ second at most, and usually frees the ports at once. A mapping with both files
 and stream callbacks can wait after each. On Linux 6.3 or later, connections to
 S3 services leave about a quarter of the ports to other programs. If several
 such uploads in a row use up the ports that syq can take, it says so and waits
-for one. If an upload is slow, try a lower limit, such as `--resource-limits
-s3-requests=512`.
+for one. If an upload is slow, try a lower limit, such as
+`--resource-limits s3-requests=512`.
 
 With two services, `--performance-tuning s3-requests=N` sets a count for
 each service. Use `--resource-limits s3-requests=N` for a single ceiling
