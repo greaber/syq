@@ -79,6 +79,10 @@ impl Connection {
     pub fn uses(&mut self, bytes: usize) {
         self.used += bytes;
         debug_assert!(self.used <= self.input.len());
+        if self.used == self.input.len() {
+            // There can be many connections, and few of them get something at a time.
+            (self.input, self.used) = (Vec::new(), 0);
+        }
     }
 
     /// Take what the service has sent, by way of `buffer`, which connections share. Ready once
@@ -91,11 +95,10 @@ impl Connection {
         ready!(Pin::new(&mut self.tcp).poll_read(cx, &mut read))?;
         let mut read = read.filled();
         if self.used > 0 {
-            // Little is left here, if anything: the start of an answer.
+            // Little is left here: the start of an answer.
             self.input.drain(..self.used);
             self.used = 0;
             if self.input.capacity() > MUCH {
-                // There can be many connections, and few of them get something at a time.
                 self.input.shrink_to(MUCH);
             }
         }
@@ -178,7 +181,7 @@ impl Connection {
 
     /// Whether everything up to this place has gone to the system.
     pub fn has_left(&self, place: u64) -> bool {
-        place + self.unsent() as u64 <= self.end
+        place <= self.end - self.unsent() as u64
     }
 
     /// How much has yet to go to the system.

@@ -88,11 +88,18 @@ impl Downloads {
     /// The object that the service has sent, if it is the right one and undamaged.
     fn judge(&self, fetch: &Fetch, head: &[u8], contents: &[u8]) -> Result<Object, Odd> {
         let job = &fetch.job;
-        let object = client::from_headers(&job.key, job.size, lanes::headers(head));
-        let object = object.map_err(Odd::Fails)?;
-        if object.etag.trim_matches('"') != fetch.listed.etag.trim_matches('"') {
+        let etag = lanes::headers(head).find(|(name, _)| name.eq_ignore_ascii_case(b"etag"));
+        let listed = fetch.listed.etag.trim_matches('"').as_bytes();
+        let is_listed = |(_, etag): (_, &[u8])| {
+            let etag = etag.strip_prefix(b"\"").unwrap_or(etag);
+            etag.strip_suffix(b"\"").unwrap_or(etag) == listed
+        };
+        // It may also have another size, or be about something else altogether.
+        if etag.is_some_and(|etag| !is_listed(etag)) {
             return Err(Odd::Another);
         }
+        let object = client::from_headers(&job.key, job.size, lanes::headers(head));
+        let object = object.map_err(Odd::Fails)?;
         if object.kind() != ObjectKind::File {
             return Err(Odd::NoFile);
         }

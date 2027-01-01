@@ -393,10 +393,11 @@ async fn an_answer_that_comes_too_early_does_not_count() {
     run(&work, port, 1).await;
     assert_eq!(answered(&work), expected(COUNT));
     // Nor can anybody have done anything with the others.
-    let mut lost = std::mem::take(&mut *work.lost.lock().unwrap());
-    lost.sort_unstable();
-    assert!(lost[0].0 == 0 && lost[0].1 != "unread", "{lost:?}");
-    assert!(lost[1..].iter().all(|(_, how)| how == "unread"), "{lost:?}");
+    let lost = work.lost.lock().unwrap();
+    assert!(
+        !lost.is_empty() && lost.iter().all(|(_, how)| how == "unread"),
+        "{lost:?}"
+    );
 }
 
 /// Files that may not be sent twice go one by one. And what is on its way has to fit into memory.
@@ -488,7 +489,6 @@ async fn a_connection_with_something_odd_is_given_up() {
     for odd in [
         "what is this?\r\n\r\n",
         "HTTP/1.1 200 OK\r\ncontent-length: 3\r\ncontent-length: 4\r\n\r\nabcd",
-        "HTTP/1.1 200 OK\r\ncontent-length: 99999999\r\n\r\n",
         "HTTP/1.1 200 OK\r\n\r\nuntil the end",
     ] {
         let port = service(move |mut visitor| async move {
@@ -504,6 +504,75 @@ async fn a_connection_with_something_odd_is_given_up() {
         run(&work, port, 1).await;
         assert_eq!(answered(&work), expected(20), "{odd:?}");
     }
+}
+
+/// What is far larger than it was said to be is something else, and its head tells the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn contents_that_are_too_long_are_left_out() {
+    const COUNT: u32 = 20;
+    let port = service(move |mut visitor| async move {
+        while let Some(asked) = visitor.asks().await {
+            if asked.number == 3 {
+                let long = "HTTP/1.1 200 OK\r\ncontent-length: 99999999\r\n\r\nand so on";
+                visitor.says(long).await;
+                continue;
+            }
+            visitor.answers(&asked, "").await;
+        }
+    })
+    .await;
+    let work = numbers(COUNT);
+    run(&work, port, 1).await;
+    let mut expected = expected(COUNT);
+    expected[3].2.clear();
+    assert_eq!(answered(&work), expected);
+    // Others were behind it on the same connection.
+    let lost = work.lost.lock().unwrap();
+    assert!(lost.iter().all(|(number, _)| *number > 3), "{lost:?}");
+}
+
+/// Some services end each connection after a few answers, and do not say so before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn learns_after_how_many_answers_connections_end() {
+    for (says_so, each) in [(false, 1), (false, 3), (true, 1)] {
+        let port = service(move |mut visitor| async move {
+            while let Some(asked) = visitor.asks().await {
+                // So that others are there by then.
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                let last = visitor.served == each;
+                let header = match last && says_so {
+                    true => "connection: close\r\n",
+                    false => "",
+                };
+                visitor.answers(&asked, header).await;
+                if last {
+                    // A full close with unread requests could overtake the answer.
+                    let _ = visitor.stream.shutdown().await;
+                    while visitor.asks().await.is_some() {}
+                    return;
+                }
+            }
+        })
+        .await;
+        let work = numbers(200);
+        run(&work, port, 2).await;
+        assert_eq!(answered(&work), expected(200));
+        // After the first few connections, nothing else was lost.
+        let lost = work.lost.lock().unwrap();
+        assert!(lost.len() < 60, "{says_so} {each}: {} lost", lost.len());
+    }
+}
+
+/// As when a load balancer without TLS has nothing behind it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn says_so_if_every_connection_is_closed_at_once() {
+    let port = service(|visitor| async move { drop(visitor) }).await;
+    let work = numbers(100);
+    run(&work, port, 8).await;
+    // Some can have been sent before that was seen.
+    let others = work.lost.lock().unwrap().len();
+    assert!(work.unreachable.load(Relaxed), "{others} lost");
+    assert_eq!((answered(&work), work.waiting()), (Vec::new(), 100));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

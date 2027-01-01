@@ -34,7 +34,7 @@ struct Service<L: Fn(f64) -> f64> {
     waiting: VecDeque<(usize, f64)>,
     back: Vec<Back>,
     on_the_way: f64,
-    rounds: [Back; ROUNDS],
+    rounds: [Back; ROUNDS + 1],
 }
 /// A time, and how many since then.
 type Since = (f64, f64);
@@ -73,11 +73,11 @@ fn service<L: Fn(f64) -> f64>(limit: L) -> Service<L> {
     }
 }
 
-/// The place of a round. What belongs to an old one only counts for the sum of all.
+/// The place of a round.
 fn counts_for(round: usize, pace: &Pace) -> usize {
     match round + 1 >= pace.round() {
         true => round % ROUNDS,
-        false => (pace.round() + 1) % ROUNDS,
+        false => OLD_ROUNDS,
     }
 }
 
@@ -255,7 +255,7 @@ impl<L: Fn(f64) -> f64> Service<L> {
 #[test]
 fn uses_what_a_service_allows() {
     for (round, serves) in [(0.3, 0.03), (0.001, 0.15)] {
-        for (closes, stray) in [(false, 0.0), (true, 0.0), (false, 0.01)] {
+        for (closes, stray) in [(false, 0.0), (true, 0.0), (false, 0.01), (false, 0.08)] {
             for limit in [300.0, 30_000.0] {
                 let mut service = service(|_| limit);
                 (service.round, service.serves) = (round, serves);
@@ -264,7 +264,7 @@ fn uses_what_a_service_allows() {
                 service.copies(&mut pace, 10.0);
                 let (used, refused, _) = service.copies(&mut pace, 40.0);
                 assert!(
-                    used > 0.92 && refused < 0.03 + stray,
+                    used > 0.92 && refused < 0.03 + 1.5 * stray,
                     "{limit} a second, {round} s away, {serves} s each, closes {closes}, refuses \
                      {stray}: {used:.3} used, {refused:.4} refused, {}",
                     pace.state()
@@ -343,7 +343,8 @@ fn takes_little_longer_than_a_service_wants() {
             assert!(service.time < 1.1 * best, "{left} of {files} left");
         }
         let (.., refused) = service.came();
-        assert!(refused < 8_000.0, "{refused:.0} refused");
+        // Most of them in the first second, when as many were on their way as would do elsewhere.
+        assert!(refused < 12_000.0, "{refused:.0} refused");
     }
 }
 

@@ -15,7 +15,7 @@ use super::{
         BATCH_BYTES,
     },
     http1::{self, Body},
-    pace::{self, Observed, Pace, Tally, ROUNDS},
+    pace::{self, Observed, Pace, Tally, OLD_ROUNDS, ROUNDS},
     template::Service,
 };
 use crate::s3::{
@@ -163,10 +163,10 @@ pub(super) struct Shared<W: Work> {
     pub tls: Option<(Arc<ClientConfig>, ServerName<'static>)>,
     pub names: CoalescingDns,
     bounds: Bounds,
-    /// If it is not known how many requests the service takes on a connection, two that it closed
-    /// after the same number tell.
+    /// If it is not known how many requests the service takes on a connection, some that it closed
+    /// after the same number tell: the number, and how many in a row.
     most_requests: AtomicUsize,
-    closed_after: AtomicUsize,
+    closed_after: Mutex<(usize, u32)>,
     /// As in [`Bounds`], but one if the service does not go on to the next request that is there.
     /// It does if it has answered one that was sent while others were on their way.
     deepest: AtomicUsize,
@@ -206,7 +206,7 @@ pub(super) struct Shared<W: Work> {
     warm: AtomicUsize,
     warm_answered: AtomicU64,
     /// Answers, by the rounds of their requests as [`Pace`] counts them, and which one this is.
-    rounds: [Came; ROUNDS],
+    rounds: [Came; ROUNDS + 1],
     this_round: AtomicUsize,
     /// Means in microseconds, or 0 if nothing is known yet.
     opening: Mean,
@@ -345,7 +345,7 @@ impl<W: Work> Shared<W> {
             tls,
             names: CoalescingDns::default(),
             most_requests: bounds.most_requests.unwrap_or(usize::MAX).into(),
-            closed_after: AtomicUsize::new(0),
+            closed_after: Mutex::default(),
             deepest: bounds.deepest.into(),
             goes_on: AtomicBool::new(false),
             allowed: pace.allowed().into(),
@@ -395,7 +395,7 @@ impl<W: Work> Shared<W> {
         }
     }
 
-    fn came(&self) -> [Tally; ROUNDS] {
+    fn came(&self) -> [Tally; ROUNDS + 1] {
         self.rounds.each_ref().map(|came| Tally {
             sent: came.sent.load(Relaxed),
             answered: came.answered.load(Relaxed),
@@ -502,10 +502,25 @@ impl<W: Work> Shared<W> {
         self.this_round.store(pace.round(), Relaxed);
     }
 
-    /// What counts for this round, unless it is over.
-    fn of_round(&self, round: usize) -> Option<&Came> {
-        let is_open = round + 1 >= self.this_round.load(Relaxed);
-        is_open.then(|| &self.rounds[round % ROUNDS])
+    /// The service has closed a connection after so many answers.
+    fn closes_after(&self, served: usize) {
+        /// So many in a row are no chance, as when a machine of the service goes out of use.
+        const TIMES: u32 = 4;
+        let mut closed = self.closed_after.lock().unwrap();
+        let (number, times) = &mut *closed;
+        *times = if *number == served { *times + 1 } else { 1 };
+        *number = served;
+        if *times >= TIMES {
+            self.most_requests.fetch_min(served, Relaxed);
+        }
+    }
+
+    /// What counts for this round, or for all that are over.
+    fn of_round(&self, round: usize) -> &Came {
+        match round + 1 >= self.this_round.load(Relaxed) {
+            true => &self.rounds[round % ROUNDS],
+            false => &self.rounds[OLD_ROUNDS],
+        }
     }
 
     /// How many more requests may be on their way.
@@ -822,8 +837,9 @@ struct Link<W: Work> {
     connection: Connection,
     watch: Rc<Watch>,
     sent: VecDeque<Sent<W::Job>>,
-    /// Requests that it got in all.
+    /// Requests that it got in all, and how many the service refused because there were too many.
     total: usize,
+    refused: usize,
     /// It gets no more, and the service has said that it takes none.
     closing: bool,
     refuses: bool,
@@ -847,6 +863,9 @@ impl<W: Work> Drop for Link<W> {
     fn drop(&mut self) {
         self.count_unsent(0);
         self.retire();
+        if std::mem::take(&mut self.counts_as_ready) {
+            self.lane.shared.ready.fetch_sub(1, Relaxed);
+        }
         self.watch.ended.set(true);
     }
 }
@@ -865,12 +884,10 @@ impl<W: Work> Link<W> {
         };
     }
 
+    /// Another one can take its place. It goes on with what it has, and maybe with more.
     fn retire(&mut self) {
         if !std::mem::replace(&mut self.retired, true) {
             self.lane.shared.open.fetch_sub(1, Relaxed);
-        }
-        if std::mem::take(&mut self.counts_as_ready) {
-            self.lane.shared.ready.fetch_sub(1, Relaxed);
         }
         if std::mem::take(&mut self.busy) {
             self.lane.shared.busy.fetch_sub(1, Relaxed);
@@ -915,6 +932,9 @@ impl<W: Work> Link<W> {
             if self.broken.is_none() && !self.connection.is_sent() {
                 match self.connection.poll_flush(cx) {
                     Poll::Ready(Ok(())) => goes_on = has_more,
+                    Poll::Ready(Err(error)) if self.sent.is_empty() => {
+                        return Poll::Ready(Err(error));
+                    }
                     Poll::Ready(Err(error)) => {
                         // What the service has said before that is worth hearing first. Then this
                         // ends for whoever reads, too.
@@ -966,10 +986,12 @@ impl<W: Work> Link<W> {
     /// Match what the service has sent to the requests it is for, in their order.
     fn take_answers(&mut self) -> io::Result<()> {
         let first = self.sent.front().map(|sent| sent.at);
-        let (before, last) = (self.sent.len(), self.last_answer);
+        let (before, last, refused) = (self.sent.len(), self.last_answer, self.refused);
         let result = self.take_each();
         let answered = before - self.sent.len();
-        if let (Some(first), true, Ok(())) = (first, answered > 0, &result) {
+        // To refuse a request takes the service no time.
+        let all_served = answered > 0 && self.refused == refused;
+        if let (Some(first), true, Ok(())) = (first, all_served, &result) {
             self.measure(answered, first, last);
         }
         result
@@ -1026,11 +1048,15 @@ impl<W: Work> Link<W> {
             };
             let mut answers = self.lane.answers.borrow_mut();
             let start = answers.bytes.len();
+            let mut too_long = false;
             let used = match head.body {
+                // Nobody wants so much, and the head tells that.
+                Body::Length(length) if length > most as u64 => {
+                    answers.bytes.extend_from_slice(&input[..head.length]);
+                    too_long = true;
+                    head.length
+                }
                 Body::Length(length) => {
-                    if length > most as u64 {
-                        return Err(malformed(http1::Malformed("its contents are too long")));
-                    }
                     let end = head.length + length as usize;
                     let Some(answer) = input.get(..end) else {
                         return Ok(());
@@ -1072,16 +1098,13 @@ impl<W: Work> Link<W> {
             drop(answers);
             self.lane.answered(many, bytes);
             self.connection.uses(used);
-            // Those of old rounds only count for the total.
-            let came = match shared.of_round(sent.round) {
-                Some(came) => came,
-                None => &shared.rounds[(shared.this_round.load(Relaxed) + 1) % ROUNDS],
-            };
-            let count = match head.status {
-                429 | 503 => &came.refused,
-                _ => &came.answered,
-            };
-            count.fetch_add(1, Relaxed);
+            let came = shared.of_round(sent.round);
+            if matches!(head.status, 429 | 503) {
+                came.refused.fetch_add(1, Relaxed);
+                self.refused += 1;
+            } else {
+                came.answered.fetch_add(1, Relaxed);
+            }
             if self.warm {
                 shared.warm_answered.fetch_add(1, Relaxed);
             } else if !self.retired {
@@ -1094,11 +1117,14 @@ impl<W: Work> Link<W> {
                     shared.warm.fetch_add(1, Relaxed);
                 }
             }
+            if too_long {
+                // The rest would come before the next answer.
+                return Err(malformed(http1::Malformed("its contents are too long")));
+            }
             if head.closes {
                 // It takes this many on a connection, or has had enough for another reason.
-                let served = self.total - self.sent.len();
-                if good && served > 1 && shared.closed_after.swap(served, Relaxed) == served {
-                    shared.most_requests.fetch_min(served, Relaxed);
+                if good {
+                    shared.closes_after(self.total - self.sent.len());
                 }
                 self.closing = true;
                 self.refuses = true;
@@ -1135,11 +1161,11 @@ impl<W: Work> Link<W> {
         // Another connection takes this long to get ready. Meanwhile, this one can carry so many.
         let opening = shared.opening.get().unwrap_or_default().as_secs_f64();
         let meanwhile = self.serves.map_or(0.0, |serves| {
-            let at_once = depth(self.round, serves) as f64;
+            let at_once = depth(self.round, serves).min(shared.deepest.load(Relaxed)) as f64;
             let each = serves.max((self.round.as_secs_f64() + serves) / at_once);
             opening / each.max(1e-4)
         });
-        if !self.retired && most - self.total <= meanwhile as usize {
+        if !self.retired && most - self.total <= (meanwhile as usize).min(most / 2) {
             self.retire();
         }
         if shared.exchange.is_full() {
@@ -1241,7 +1267,12 @@ impl<W: Work> Link<W> {
             return;
         }
         let error = Arc::new(error.unwrap_or_else(|| io::ErrorKind::ConnectionAborted.into()));
-        let shared = &self.lane.shared;
+        let shared = self.lane.shared.clone();
+        let served = self.total - self.sent.len();
+        if served > 0 && !self.refuses && self.connection.has_ended() {
+            // It might have said so in the last answer.
+            shared.closes_after(served);
+        }
         shared.sent.fetch_sub(self.sent.len(), Relaxed);
         let bytes = self.sent.iter().map(|sent| sent.bytes).sum();
         shared.bytes.fetch_sub(bytes, Relaxed);
@@ -1252,6 +1283,7 @@ impl<W: Work> Link<W> {
         // The first one may have been about to succeed.
         let input = self.connection.unused();
         let head = http1::head(input).ok().flatten();
+        let head = head.filter(|_| error.kind() != io::ErrorKind::InvalidData);
         let mut cut = head
             .filter(|head| W::READS && head.status == 200 && !self.refuses)
             .map(|head| {
@@ -1264,9 +1296,9 @@ impl<W: Work> Link<W> {
                 })
             });
         for (place, sent) in self.sent.drain(..).enumerate() {
-            if let Some(came) = shared.of_round(sent.round) {
-                came.sent.fetch_sub(1, Relaxed);
-            }
+            // Those of old rounds were never counted there, but nobody reads that.
+            let came = shared.of_round(sent.round);
+            came.sent.fetch_sub(1, Relaxed);
             let unread = self.refuses || !self.connection.has_left(sent.place);
             let lost = cut.take().unwrap_or_else(|| match place {
                 _ if unread => Lost::Unread,
@@ -1405,6 +1437,7 @@ impl<W: Work> Lane<W> {
             watch,
             sent: VecDeque::new(),
             total: 0,
+            refused: 0,
             closing: false,
             refuses: false,
             broken: None,
@@ -1442,23 +1475,29 @@ impl<W: Work> Lane<W> {
         link.end(ended.err());
     }
 
+    /// Something is wrong with a connection before its first answer.
     fn failed_link(&self, mut link: Link<W>, error: io::Error) {
-        if link.connection.is_ready() {
+        if link.total > 0 {
             // That came after the handshake, like any other loss.
             self.shared.has_opened(None);
             return link.end(Some(error));
         }
-        // It counts as open until it is gone.
-        link.retired = true;
+        // Without TLS, one that the service closes at once looks as if it had been opened.
         drop(link);
-        self.failed(error);
+        self.could_not_open(error);
     }
 
-    /// A connection could not be opened.
+    /// There is no connection.
     fn failed(&self, error: io::Error) {
+        self.shared.open.fetch_sub(1, Relaxed);
+        self.could_not_open(error);
+    }
+
+    /// One that no longer counts could not be opened.
+    fn could_not_open(&self, error: io::Error) {
         let shared = &self.shared;
         shared.has_opened(None);
-        let others = shared.open.fetch_sub(1, Relaxed) - 1;
+        let others = shared.open.load(Relaxed);
         if is_shortage(&error) || matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
         {
             shared.no_more();
