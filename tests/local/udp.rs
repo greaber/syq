@@ -1100,6 +1100,40 @@ fn explicit_links_use_encrypted_udp_and_pace_each_direction() {
     }
 }
 
+/// The limit on the whole copy, where the links have none of their own.
+#[test]
+fn a_copys_limit_holds_over_explicit_links() {
+    let routes: [&[&str]; 3] = [
+        &["--link", "src->dst,transport=ssh"],
+        &["--link", "src->dst,transport=tcp"],
+        &["--data-via", "one@127.0.0.1"],
+    ];
+    std::thread::scope(|scope| {
+        for pull in [false, true] {
+            for route in routes {
+                scope.spawn(move || {
+                    let t = Tmp::new();
+                    let data = prng(1 << 20, 20);
+                    write(&t.path("src/file"), &data);
+                    let mut copy = command(&t, pull);
+                    copy.env_remove("SYQ_TEST_REQUIRE_TCP")
+                        .args(["--no-compress", "--resource-limits", "bandwidth=1M"])
+                        .args(route);
+                    let started = std::time::Instant::now();
+                    let out = copy.args(paths(&t, pull)).run().unwrap();
+                    let took = started.elapsed();
+                    assert_output_ok(&out);
+                    assert!(read(&t.path("dst/file")) == data);
+                    assert!(
+                        took >= std::time::Duration::from_millis(800),
+                        "pull={pull} {route:?}: {took:?}"
+                    );
+                });
+            }
+        }
+    });
+}
+
 #[test]
 fn explicit_links_respect_transport_choices() {
     for (setting, option, expected) in [
