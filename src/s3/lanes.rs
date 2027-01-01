@@ -27,7 +27,7 @@ mod template;
 pub(super) use exchange::Reply;
 pub(super) use exchange::{Answer, Answers, Lost, Prepared, Request, Requests, Work};
 pub(super) use http1::{headers, time};
-pub(super) use intact::{are_intact, Receipts, Sums};
+pub(super) use intact::{are_intact, Receipt, Receipts, Sums};
 pub(super) use replay::{Ending, Verdict};
 pub(super) use sign::Stamp;
 pub(super) use template::{Kind, Own, Template, Writing};

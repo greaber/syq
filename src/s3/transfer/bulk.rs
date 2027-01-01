@@ -155,14 +155,7 @@ trait Bulk: Work<Job = Job<Self::What, Self::Sent>> {
         }
         match ending.verdict() {
             Verdict::Again { throttled, wait } => {
-                let damaged = ending.says_damaged().filter(|_| job.tries < jobs.retries);
-                if let Some(code) = damaged {
-                    crate::output::diagnostic!(
-                        "syq: warning: {}: the destination received corrupted data ({code}); retrying",
-                        Self::key(job.what())
-                    );
-                }
-                jobs.try_again(job, ending, throttled, wait);
+                self.try_again(job, ending, throttled, wait);
                 return false;
             }
             // It waited here for long, or on a slow line. The next one states the time again.
@@ -174,6 +167,18 @@ trait Bulk: Work<Job = Job<Self::What, Self::Sent>> {
             Verdict::Final => jobs.fail(job, ending),
         }
         true
+    }
+
+    /// As [`Jobs::try_again`], and tell the user if contents were damaged.
+    fn try_again(&self, job: Self::Job, ending: Ending, throttled: bool, wait: Option<Duration>) {
+        let jobs = self.jobs();
+        if let Some(code) = ending.says_damaged().filter(|_| job.tries < jobs.retries) {
+            crate::output::diagnostic!(
+                "syq: warning: {}: the destination received corrupted data ({code}); retrying",
+                Self::key(job.what())
+            );
+        }
+        jobs.try_again(job, ending, throttled, wait);
     }
 }
 

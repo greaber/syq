@@ -49,6 +49,8 @@ pub(in crate::s3) enum Ending {
         body: Vec<u8>,
     },
     Lost(Arc<io::Error>),
+    /// The service confirmed an upload with the checksum of something else ([`super::Receipts`]).
+    OtherContents,
 }
 
 impl Ending {
@@ -76,6 +78,10 @@ impl Ending {
                 stall::Failure::new(Some(*status), &error)
             }
             Self::Lost(error) => stall::Failure::new(None, &**error),
+            Self::OtherContents => {
+                let error = io::Error::other("the service confirmed other contents");
+                stall::Failure::new(None, &error)
+            }
         }
     }
 
@@ -143,13 +149,16 @@ impl Ending {
     pub fn code(&self) -> Option<&str> {
         match self {
             Self::Reply { body, .. } => code(body),
-            Self::Lost(_) => None,
+            Self::Lost(_) | Self::OtherContents => None,
         }
     }
 
     /// The same if contents have arrived as something else than what was sent.
     pub fn says_damaged(&self) -> Option<&str> {
-        self.code().filter(|code| DAMAGED.contains(code))
+        match self {
+            Self::OtherContents => Some("checksum mismatch"),
+            _ => self.code().filter(|code| DAMAGED.contains(code)),
+        }
     }
 
     /// A client that gives every request this answer.
@@ -161,6 +170,10 @@ impl Ending {
     fn response(&self) -> Result<HttpResponse, ConnectorError> {
         let (status, head, body) = match self {
             Self::Reply { status, head, body } => (*status, head, body),
+            Self::OtherContents => {
+                let error = io::Error::other("the service confirmed other contents");
+                return Err(ConnectorError::io(error.into()));
+            }
             Self::Lost(error) => {
                 let error = io::Error::new(error.kind(), error.to_string());
                 return Err(match error.kind() {

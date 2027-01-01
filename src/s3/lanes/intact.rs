@@ -82,19 +82,31 @@ pub(in crate::s3) fn are_intact(head: &[u8], contents: &[u8]) -> bool {
 /// Checksums of something that is uploaded: those that services tell without being asked.
 #[derive(Clone, Copy, Default)]
 pub(in crate::s3) struct Sums {
-    crc64nvme: Option<[u8; 8]>,
-    crc32c: Option<[u8; 4]>,
+    crc64nvme: [u8; 8],
+    crc32c: [u8; 4],
     md5: Option<[u8; 16]>,
 }
 impl Sums {
     /// That of one of [`CHECKSUMS`].
     fn of(&self, rank: usize) -> Option<&[u8]> {
         match rank {
-            CRC64NVME => self.crc64nvme.as_ref().map(|sum| &sum[..]),
-            CRC32C => self.crc32c.as_ref().map(|sum| &sum[..]),
+            CRC64NVME => Some(&self.crc64nvme),
+            CRC32C => Some(&self.crc32c),
             _ => None,
         }
     }
+}
+
+/// What the answer to an upload says of what was stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::s3) enum Receipt {
+    /// It is what was sent, as far as it says anything of that.
+    Fits,
+    /// Its checksum is that of something else.
+    OtherContents,
+    /// Its ETag is not the hash of what was sent, though that of others was. So this is about
+    /// something else, or the service has another kind of ETag for this one.
+    OtherEtag,
 }
 
 /// Whether the answers to uploads are about what was sent.
@@ -103,91 +115,77 @@ impl Sums {
 /// show that a service does not keep to that. But most of them send a checksum of what they have
 /// stored, or an ETag that is one. This also shows that nothing has happened to it on its way.
 pub(in crate::s3) struct Receipts {
-    /// Which checksums to have at hand, one bit for each. All of them at first, and then the one
-    /// that the service sends.
-    wanted: AtomicU8,
-    /// So many answers had none.
+    /// Whether ETags are the MD5s of contents, once that is known: [`NO`] or [`YES`].
+    etags: AtomicU8,
+    /// So many answers left that open.
     without: AtomicU32,
 }
+const NO: u8 = 1;
+const YES: u8 = 2;
 const CRC64NVME: usize = 0;
 const CRC32C: usize = 1;
-const MD5: usize = CHECKSUMS.len();
-/// After so many answers without a checksum, none is expected any more.
+/// After so many answers, it is not expected to show any more.
 const SOME: u32 = 64;
 
 impl Receipts {
-    /// ETags can be hashes of something else for some objects and not for others. Nothing is lost
-    /// if one of those is stored again, unless that `must_be_new`.
-    pub fn new(must_be_new: bool) -> Self {
-        let checksums = 1 << CRC64NVME | 1 << CRC32C;
+    /// Go by `etags`, too, if there is no checksum. Where a service has other ones for some
+    /// objects, these are stored again. So they must be allowed to be.
+    pub fn new(etags: bool) -> Self {
         Self {
-            wanted: AtomicU8::new(match must_be_new {
-                true => checksums,
-                false => checksums | 1 << MD5,
-            }),
+            etags: if etags { 0 } else { NO }.into(),
             without: AtomicU32::new(0),
         }
     }
 
     /// The checksums of each of these `contents`.
     pub fn sums(&self, contents: &[&[u8]]) -> Vec<Sums> {
-        let wanted = self.wanted.load(Relaxed);
-        let wants = |which: usize| wanted & 1 << which != 0;
-        let mut md5 = match wants(MD5) {
-            true => hashes(contents),
-            false => Vec::new(),
+        let mut md5 = match self.etags.load(Relaxed) {
+            NO => Vec::new(),
+            _ => hashes(contents),
         }
         .into_iter();
         let sums = contents.iter().map(|contents| {
-            let of = |which| wants(which).then(|| checksum(which, contents));
+            // These take next to no time.
+            let (crc64nvme, crc32c) = (checksum(CRC64NVME, contents), checksum(CRC32C, contents));
             Sums {
-                crc64nvme: of(CRC64NVME).and_then(|sum| sum[..].try_into().ok()),
-                crc32c: of(CRC32C).and_then(|sum| sum[..].try_into().ok()),
+                crc64nvme: crc64nvme[..].try_into().expect("it has 64 bits"),
+                crc32c: crc32c[..].try_into().expect("it has 32 bits"),
                 md5: md5.next(),
             }
         });
         sums.collect()
     }
 
-    /// Whether this can be the answer to an upload with these `sums`.
-    pub fn fits(&self, head: &[u8], sums: &Sums) -> bool {
+    /// Compare an answer with the upload that it seems to be for.
+    pub fn look_at(&self, head: &[u8], sums: &Sums) -> Receipt {
         let told = told(head);
-        let told = told.as_ref().and_then(|(rank, theirs)| {
-            let ours = sums.of(*rank)?;
-            Some((*rank, ours == theirs))
-        });
-        if let Some((rank, fits)) = told {
-            self.only(rank);
-            if !fits {
-                confirmed_other_contents(CHECKSUMS[rank].0);
+        let ours = told.as_ref().and_then(|(rank, _)| sums.of(*rank));
+        if let (Some((rank, theirs)), Some(ours)) = (&told, ours) {
+            if ours != theirs {
+                confirmed_other_contents(CHECKSUMS[*rank].0);
+                return Receipt::OtherContents;
             }
-            return fits;
+            if self.etags.load(Relaxed) != NO {
+                self.etags.store(NO, Relaxed);
+            }
+            return Receipt::Fits;
         }
         let etag = headers(head).find(|(name, _)| name.eq_ignore_ascii_case(b"etag"));
         let etag = etag.and_then(|(_, value)| hash(value));
-        if let (Some(theirs), Some(ours)) = (etag, sums.md5) {
-            if theirs == ours {
-                self.only(MD5);
-                return true;
-            }
-            if self.wanted.load(Relaxed) == 1 << MD5 {
+        let same = etag.zip(sums.md5).map(|(theirs, ours)| theirs == ours);
+        match (self.etags.load(Relaxed), same) {
+            (YES, Some(false)) => {
                 confirmed_other_contents("etag");
-                return false;
+                return Receipt::OtherEtag;
             }
+            (0, Some(true)) => self.etags.store(YES, Relaxed),
             // If the service encrypts, its ETags can be hashes of something else. Then all are.
+            (0, _) if self.without.fetch_add(1, Relaxed) + 1 == SOME => {
+                self.etags.store(NO, Relaxed);
+            }
+            _ => {}
         }
-        let undecided = self.wanted.load(Relaxed).count_ones() > 1;
-        if undecided && self.without.fetch_add(1, Relaxed) + 1 == SOME {
-            self.wanted.store(0, Relaxed);
-        }
-        true
-    }
-
-    /// The service sends this one.
-    fn only(&self, which: usize) {
-        if self.wanted.load(Relaxed) != 1 << which {
-            self.wanted.store(1 << which, Relaxed);
-        }
+        Receipt::Fits
     }
 }
 
@@ -254,71 +252,80 @@ mod tests {
             let digits = hashes(&[text])[0].map(|byte| format!("{byte:02x}"));
             digits.concat()
         };
+        let crc32c = |text: &[u8]| format!("x-amz-checksum-crc32c: {}", base64(CRC32C, text));
         let files: Vec<Vec<u8>> = (0..70).map(|n| format!("file {n}").into()).collect();
         let files: Vec<&[u8]> = files.iter().map(|file| &file[..]).collect();
         type Says<'a> = &'a dyn Fn(&[u8]) -> String;
-        let services: [(usize, Says); 5] = [
-            (CRC64NVME, &|text| {
+        let services: [(Receipt, Says); 5] = [
+            (Receipt::OtherContents, &|text| {
                 // AWS, here with a key of the customer.
                 let other = hex(&[text, b"encrypted"].concat());
                 let sum = base64(CRC64NVME, text);
                 format!("ETag: \"{other}\"\r\nx-amz-checksum-crc64nvme: {sum}")
             }),
-            (CRC32C, &|text| {
-                format!("x-amz-checksum-crc32c: {}", base64(CRC32C, text))
-            }),
-            (CRC32C, &|text| {
+            (Receipt::OtherContents, &crc32c),
+            (Receipt::OtherContents, &|text| {
                 format!("x-goog-hash: crc32c={}", base64(CRC32C, text))
             }),
-            (MD5, &|text| format!("ETag: \"{}\"", hex(text))),
-            (MD5, &|text| format!("etag: {}", hex(text).to_uppercase())),
+            (Receipt::OtherEtag, &|text| {
+                format!("ETag: \"{}\"", hex(text))
+            }),
+            (Receipt::OtherEtag, &|text| {
+                format!("etag: {}", hex(text).to_uppercase())
+            }),
         ];
-        for (which, says) in services {
-            let receipts = Receipts::new(false);
+        for (other, says) in services {
+            let receipts = Receipts::new(true);
             let sums = receipts.sums(&files);
             assert_eq!(sums.len(), files.len());
+            let look = |file: &[u8], sums| receipts.look_at(&answer(&says(file)), sums);
             for (file, sums) in files.iter().zip(&sums) {
-                assert!(receipts.fits(&answer(&says(file)), sums), "{which}");
+                assert_eq!(look(file, sums), Receipt::Fits);
             }
             for (file, sums) in files.iter().zip(&sums[1..]) {
-                assert!(!receipts.fits(&answer(&says(file)), sums), "{which}");
+                assert_eq!(look(file, sums), other);
             }
             // One that says nothing is all right, and changes nothing.
             for sums in &sums {
-                assert!(receipts.fits(&answer("Server: some"), sums));
+                assert_eq!(
+                    receipts.look_at(&answer("Server: some"), sums),
+                    Receipt::Fits
+                );
             }
             let sums = receipts.sums(&files[..1])[0];
-            let have = [
-                sums.crc64nvme.is_some(),
-                sums.crc32c.is_some(),
-                sums.md5.is_some(),
-            ];
-            assert_eq!(have, [CRC64NVME, CRC32C, MD5].map(|one| one == which));
-            assert!(!receipts.fits(&answer(&says(files[1])), &sums), "{which}");
-            // Without a checksum, one that is there may not seem to be missing.
-            let receipts = Receipts::new(true);
+            assert_eq!(sums.md5.is_some(), other == Receipt::OtherEtag);
+            assert_eq!(look(files[1], &sums), other);
+            // A service can have several kinds of machines.
+            let wrong = answer(&crc32c(files[1]));
+            assert_eq!(receipts.look_at(&wrong, &sums), Receipt::OtherContents);
+            // If nothing may be sent again, only a checksum is reason enough.
+            let receipts = Receipts::new(false);
             for (file, sums) in files.iter().zip(receipts.sums(&files)) {
-                assert!(receipts.fits(&answer(&says(file)), &sums), "{which}");
+                assert_eq!(receipts.look_at(&answer(&says(file)), &sums), Receipt::Fits);
             }
             let sums = receipts.sums(&files[..1])[0];
-            assert!(sums.md5.is_none());
-            let fits = receipts.fits(&answer(&says(files[1])), &sums);
-            assert_eq!(fits, which == MD5);
+            let found = receipts.look_at(&answer(&says(files[1])), &sums);
+            let expected = match other {
+                Receipt::OtherEtag => Receipt::Fits,
+                other => other,
+            };
+            assert_eq!((sums.md5, found), (None, expected));
         }
     }
 
     #[test]
-    fn a_service_without_checksums_gets_by_without_them() {
+    fn a_service_with_other_etags_gets_by_without_hashes() {
         for header in [
             "ETag: \"0123456789abcdef0123456789abcdef\"",
             "ETag: \"a-1\"",
             "a: b",
         ] {
-            let receipts = Receipts::new(false);
+            let receipts = Receipts::new(true);
             for _ in 0..SOME {
                 let sums = receipts.sums(&[b"file"])[0];
                 assert!(sums.md5.is_some());
-                assert!(receipts.fits(&answer(header), &sums), "{header}");
+                let found = receipts.look_at(&answer(header), &sums);
+                assert_eq!(found, Receipt::Fits, "{header}");
             }
             assert!(receipts.sums(&[b"file"])[0].md5.is_none(), "{header}");
         }

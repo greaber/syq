@@ -18,6 +18,8 @@ struct Service<L: Fn(f64) -> f64> {
     round: f64,
     /// Such shares of the answers take longer by these times. Refusals never do.
     late: Vec<(f64, f64)>,
+    /// The most requests on their way on a connection.
+    deepest: f64,
     /// What the path to it can carry, in requests a second.
     path: f64,
     time: f64,
@@ -57,6 +59,7 @@ fn service<L: Fn(f64) -> f64>(limit: L) -> Service<L> {
         serves: 0.022,
         round: 0.15,
         late: Vec::new(),
+        deepest: 16.0,
         path: f64::INFINITY,
         time: 0.0,
         ready: 0.0,
@@ -80,7 +83,7 @@ fn counts_for(round: usize, pace: &Pace) -> usize {
 
 impl<L: Fn(f64) -> f64> Service<L> {
     fn depth(&self) -> f64 {
-        ((self.round / self.serves).ceil() + 2.0).clamp(2.0, 16.0)
+        ((self.round / self.serves).ceil() + 2.0).min(self.deepest)
     }
 
     /// Go on for so many seconds, with up to `left` requests to send. Returns how many of them are
@@ -222,7 +225,6 @@ impl<L: Fn(f64) -> f64> Service<L> {
             answer: Duration::from_secs_f64(answer),
             open: Duration::from_secs_f64(2.0 * self.round),
             serves: Some(Duration::from_secs_f64(self.serves)),
-            depth: self.depth() as usize,
             short: false,
             computes: 0.0,
         };
@@ -309,6 +311,21 @@ fn is_soon_back_after_a_service_has_refused_everything() {
             "closes {closes}: {refused:.0} refused, {used:.3} used, {later:.3} later"
         );
     }
+}
+
+/// Uploads that must be new go one at a time on each connection. A few refusals at first must not
+/// leave most connections without any.
+#[test]
+fn refusals_do_not_slow_down_what_goes_one_by_one() {
+    let mut service = service(|time| if time < 0.5 { 20.0 } else { 1e6 });
+    (service.serves, service.deepest) = (0.005, 1.0);
+    let mut pace = Pace::new(66, 66);
+    service.copies(&mut pace, 3.0);
+    let (before, ..) = service.came();
+    service.copies(&mut pace, 10.0);
+    let (answered, ..) = service.came();
+    let could = 66.0 * 7.0 / (service.round + service.serves);
+    assert!(answered - before > 0.9 * could, "{pace:?}");
 }
 
 /// AWS takes 3,500 uploads a second under a prefix, and some thousands more at first. It closes

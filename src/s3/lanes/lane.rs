@@ -450,6 +450,7 @@ impl<W: Work> Shared<W> {
         // their number decides how fast it goes.
         let busy = self.busy.load(Relaxed);
         let depth = serves.map_or(1, |serves| depth(round, serves.as_secs_f64()));
+        let depth = depth.min(self.deepest.load(Relaxed));
         let sent = self.sent.load(Relaxed);
         let short = 2 * sent < busy * depth;
         let observed = Observed {
@@ -461,7 +462,6 @@ impl<W: Work> Shared<W> {
             answer: round + serves.unwrap_or(usual / 4),
             open: self.opening.get().unwrap_or(usual),
             serves,
-            depth,
             short,
             computes: now.computes,
         };
@@ -693,10 +693,7 @@ struct Lane<W: Work> {
     told: Cell<bool>,
     hand_on: tokio::sync::Notify,
     buffer: RefCell<Vec<u8>>,
-    /// Connections that could take requests when there were none, and those that may not carry
-    /// any yet.
-    idle: RefCell<Vec<Rc<Watch>>>,
-    spare: RefCell<Vec<Rc<Watch>>>,
+    waiting: Waiting,
     watched: RefCell<Vec<std::rc::Weak<Watch>>>,
     /// For whoever watches the copy, what they have on their way.
     waits_for: RefCell<Option<InFlight>>,
@@ -719,9 +716,91 @@ struct Watch {
     expired: Cell<bool>,
     unanswered: RefCell<Option<Unanswered>>,
     waker: RefCell<Option<Waker>>,
-    /// It is in a list of those that wait for requests, and it has ended.
-    listed: Cell<bool>,
+    /// The list of those that wait for requests in which it is, and whether it has ended.
+    listed: Cell<Listed>,
     ended: Cell<bool>,
+}
+
+impl Watch {
+    fn new(socket: RawFd) -> Self {
+        Self {
+            socket,
+            since: Cell::new(None),
+            sent: Cell::new(0),
+            unsent: Cell::new(0),
+            behind: Cell::new(false),
+            confirmed: Cell::new(None),
+            expired: Cell::new(false),
+            unanswered: RefCell::default(),
+            waker: RefCell::new(None),
+            listed: Cell::new(Listed::No),
+            ended: Cell::new(false),
+        }
+    }
+}
+
+/// Where a connection waits for requests, if it does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Listed {
+    No,
+    Idle,
+    Spare,
+}
+
+/// The connections of a lane that wait for requests.
+#[derive(Default)]
+struct Waiting {
+    /// Those that could take requests when there were none, and those that may not carry any yet.
+    /// The latter can have some that are in the other list by now.
+    idle: RefCell<Vec<Rc<Watch>>>,
+    spare: RefCell<Vec<Rc<Watch>>>,
+}
+impl Waiting {
+    fn of(&self, list: Listed) -> std::cell::RefMut<'_, Vec<Rc<Watch>>> {
+        match list {
+            Listed::Spare => self.spare.borrow_mut(),
+            _ => self.idle.borrow_mut(),
+        }
+    }
+
+    /// This one waits from now on. Returns whether that is one more which may `carry` requests.
+    ///
+    /// It can have begun to do so since it was put among the spare ones. Those are only woken if more
+    /// connections may carry some, and this is none that is more.
+    fn add(&self, watch: &Rc<Watch>, carries: bool) -> bool {
+        let list = match carries {
+            true => Listed::Idle,
+            false => Listed::Spare,
+        };
+        let new = watch.listed.replace(list) != list;
+        if new {
+            self.of(list).push(watch.clone());
+        }
+        new && carries
+    }
+
+    /// Take the last ones out of a `list`, `most` of them at most, and give them to `each`. Returns
+    /// how many that were.
+    fn take(&self, list: Listed, most: usize, each: impl Fn(&Watch)) -> usize {
+        let mut waiting = self.of(list);
+        let left = waiting.len().saturating_sub(most);
+        let taken = waiting.len() - left;
+        for watch in waiting.drain(left..) {
+            if watch.listed.get() == list {
+                watch.listed.set(Listed::No);
+                each(&watch);
+            }
+        }
+        taken
+    }
+
+    /// How many are in a `list`, and how many were until now that have ended.
+    fn count(&self, list: Listed) -> (usize, usize) {
+        let mut waiting = self.of(list);
+        let before = waiting.len();
+        waiting.retain(|watch| !watch.ended.get() && watch.listed.get() == list);
+        (waiting.len(), before - waiting.len())
+    }
 }
 
 struct Sent<J> {
@@ -867,12 +946,10 @@ impl<W: Work> Link<W> {
             *waker = Some(cx.waker().clone());
         }
         drop(waker);
-        if std::mem::take(&mut self.waits) && !self.watch.listed.replace(true) {
-            if self.busy || self.retired {
+        if std::mem::take(&mut self.waits) {
+            let carries = self.busy || self.retired;
+            if self.lane.waiting.add(&self.watch, carries) {
                 self.lane.shared.idle.fetch_add(1, Relaxed);
-                self.lane.idle.borrow_mut().push(self.watch.clone());
-            } else {
-                self.lane.spare.borrow_mut().push(self.watch.clone());
             }
         }
         Poll::Pending
@@ -1280,34 +1357,22 @@ impl<W: Work> Lane<W> {
             .allowed
             .load(Relaxed)
             .saturating_sub(shared.busy.load(Relaxed));
-        for (waiting, most) in [(&self.idle, most), (&self.spare, more.min(most))] {
-            let is_idle = std::ptr::eq(waiting, &self.idle);
-            let mut waiting = waiting.borrow_mut();
-            let left = waiting.len().saturating_sub(most);
-            if is_idle {
-                shared.idle.fetch_sub(waiting.len() - left, Relaxed);
+        let wake = |watch: &Watch| {
+            if let Some(waker) = watch.waker.borrow_mut().take() {
+                waker.wake();
             }
-            for watch in waiting.drain(left..) {
-                watch.listed.set(false);
-                if let Some(waker) = watch.waker.borrow_mut().take() {
-                    waker.wake();
-                }
-            }
-        }
+        };
+        let taken = self.waiting.take(Listed::Idle, most, wake);
+        shared.idle.fetch_sub(taken, Relaxed);
+        self.waiting.take(Listed::Spare, more.min(most), wake);
     }
 
     /// Whether any connection waits for requests that it may send.
     fn has_idle(&self) -> bool {
         let shared = &self.shared;
-        let forget = |waiting: &RefCell<Vec<Rc<Watch>>>| {
-            let mut waiting = waiting.borrow_mut();
-            let before = waiting.len();
-            waiting.retain(|watch| !watch.ended.get());
-            (waiting.len(), before - waiting.len())
-        };
-        let (idle, ended) = forget(&self.idle);
+        let (idle, ended) = self.waiting.count(Listed::Idle);
         shared.idle.fetch_sub(ended, Relaxed);
-        let (spare, _) = forget(&self.spare);
+        let (spare, _) = self.waiting.count(Listed::Spare);
         let more_may = || shared.busy.load(Relaxed) < shared.allowed.load(Relaxed);
         idle > 0 || spare > 0 && more_may()
     }
@@ -1332,19 +1397,7 @@ impl<W: Work> Lane<W> {
             Ok(connection) => connection,
             Err(error) => return self.failed(error),
         };
-        let watch = Rc::new(Watch {
-            socket,
-            since: Cell::new(None),
-            sent: Cell::new(0),
-            unsent: Cell::new(0),
-            behind: Cell::new(false),
-            confirmed: Cell::new(None),
-            expired: Cell::new(false),
-            unanswered: RefCell::default(),
-            waker: RefCell::new(None),
-            listed: Cell::new(false),
-            ended: Cell::new(false),
-        });
+        let watch = Rc::new(Watch::new(socket));
         self.watched.borrow_mut().push(Rc::downgrade(&watch));
         let mut link = Link {
             lane: self.clone(),
@@ -1490,8 +1543,7 @@ pub(super) async fn run<W: Work>(shared: Arc<Shared<W>>, number: usize, stop: &A
         told: Cell::new(false),
         hand_on: tokio::sync::Notify::new(),
         buffer: RefCell::new(vec![0; BUFFER]),
-        idle: RefCell::default(),
-        spare: RefCell::default(),
+        waiting: Waiting::default(),
         watched: RefCell::default(),
         waits_for: RefCell::default(),
     });

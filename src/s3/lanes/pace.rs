@@ -77,8 +77,6 @@ pub(super) struct Observed {
     /// How long the service works on a request of a connection before it goes on to the
     /// next one there, if that is known.
     pub serves: Option<Duration>,
-    /// The most requests that a connection is worth.
-    pub depth: usize,
     /// Connections could have taken more requests than there were.
     pub short: bool,
     /// How much of this machine's processors the copy keeps busy, from 0 to 1.
@@ -156,10 +154,8 @@ pub(super) struct Pace {
     /// What the copy takes of the processors by now.
     computes: f64,
 
-    /// Once requests were refused, and how many connections it takes for each that may be on its
-    /// way.
+    /// Once requests were refused.
     limit: Option<Limit>,
-    carriers: f64,
     /// The limit since the last turn.
     in_force: f64,
     /// Requests are sent in this round now. It ends when any of them has an answer, and most of
@@ -230,11 +226,6 @@ const CROWDED: f64 = 0.2;
 /// If fewer than that were accepted, the service does not have too many requests, but something
 /// else is the matter. Or a quota is used up.
 const NOTHING: f64 = 0.02;
-/// Connections for a limited number of requests. With twice as many as would be at work all the
-/// time, few requests wait for others.
-const SPARE: f64 = 2.0;
-const SPARE_ROOM: f64 = 1.25;
-
 impl Pace {
     /// Begin with `first` connections, and never allow more than `most`.
     pub fn new(first: usize, most: usize) -> Self {
@@ -256,7 +247,6 @@ impl Pace {
             strained: false,
             computes: 0.0,
             limit: None,
-            carriers: 1.0,
             in_force: f64::INFINITY,
             round: 1,
             began: [(Tally::default(), 0.0, 0.0); ROUNDS],
@@ -268,12 +258,10 @@ impl Pace {
         }
     }
 
-    /// How many connections may carry requests.
+    /// How many connections may carry requests. If these are limited, some of them have nothing to
+    /// do. That costs nothing, and there are enough, however little each can carry.
     pub fn allowed(&self) -> usize {
-        let limited = self.limit.map_or(f64::INFINITY, |limit| {
-            (limit.at(self.now) * self.carriers).ceil()
-        });
-        self.allowed.min(limited).max(1.0) as usize
+        self.allowed.max(1.0) as usize
     }
 
     /// How many requests may be on their way on all of them.
@@ -344,8 +332,6 @@ impl Pace {
         if let Some(serves) = observed.serves.map(|time| time.as_secs_f64()) {
             self.shortest = self.shortest.min(serves);
             self.strained = serves > STRAINED * self.shortest;
-            let share = serves / observed.answer.as_secs_f64().max(1e-6);
-            self.carriers = (share * SPARE).max(SPARE_ROOM / observed.depth.max(1) as f64);
         }
         let is_limited = self.keep_to_limit(took, &observed);
         if (observed.ready as f64) < self.allowed() as f64 * 0.9 {

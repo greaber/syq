@@ -440,7 +440,11 @@ impl Engine {
             guess: true,
             most: self.room_for_lanes(),
             largest: SMALL as usize,
-            deepest: usize::MAX,
+            // If a connection ends, those behind the first one would be asked for again.
+            deepest: match self.options.retries {
+                0 => 1,
+                _ => usize::MAX,
+            },
             memory: memory_for_lanes(),
             retries: self.options.retries,
         };

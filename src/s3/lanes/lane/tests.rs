@@ -85,3 +85,30 @@ fn a_service_that_takes_its_time_is_not_near() {
     // Before it is known how many files there are.
     assert_eq!([enough(5, 0, true), enough(80, 0, true)], [EARLY, 240]);
 }
+
+/// With a single connection that may carry requests, a copy once stood still for ever: the
+/// connection was a spare one until then, and was looked for among those only.
+#[test]
+fn a_spare_connection_that_begins_to_carry_requests_waits_with_the_others() {
+    let waiting = Waiting::default();
+    let connections: Vec<_> = (0..4).map(|n| Rc::new(Watch::new(n))).collect();
+    for watch in &connections {
+        assert!(!waiting.add(watch, false));
+        assert!(!waiting.add(watch, false), "it waits already");
+    }
+    // Two of them carry some now, and have nothing to do again.
+    assert!(waiting.add(&connections[1], true) && waiting.add(&connections[3], true));
+    assert!(!waiting.add(&connections[3], true));
+    let woken = RefCell::new(Vec::new());
+    let wake = |watch: &Watch| woken.borrow_mut().push(watch.socket);
+    assert_eq!(waiting.take(Listed::Idle, 1, wake), 1);
+    assert_eq!(woken.take(), [3]);
+    assert_eq!(connections[3].listed.get(), Listed::No);
+    assert_eq!(waiting.count(Listed::Idle), (1, 0));
+    // Nobody is woken twice.
+    waiting.take(Listed::Spare, 4, wake);
+    assert_eq!(woken.take(), [0, 2]);
+    connections[1].ended.set(true);
+    assert_eq!(waiting.count(Listed::Idle), (0, 1));
+    assert_eq!(waiting.count(Listed::Spare), (0, 0));
+}

@@ -1,7 +1,7 @@
 //! Small files, symlinks and the markers of directories whose keys nothing at the destination
 //! has yet.
 use super::*;
-use crate::s3::seen::Learning;
+use crate::s3::{lanes::Receipt, seen::Learning};
 
 /// What is to know of the last request for a file: the hash of its contents and what the service
 /// may say of them, and when it was made by the service's clock and by this machine's.
@@ -156,14 +156,20 @@ impl Work for Uploads {
         let mut learning = self.engine.seen.get().map(|seen| seen.learning());
         for answer in each.drain(..) {
             match &answer.result {
-                Ok(reply) if reply.status == 200 => {
+                Ok(reply) if (200..300).contains(&reply.status) => {
                     responded = true;
                     let (job, head) = (&answer.job, &bytes[reply.head.clone()]);
-                    if !self.receipts.fits(head, &job.sent.sums) {
-                        // It is about another file, or this one was damaged on its way. So it goes
-                        // again, and nothing else on the same connection then.
-                        self.jobs.does_not_suit(job);
-                        continue;
+                    match self.receipts.look_at(head, &job.sent.sums) {
+                        Receipt::Fits => {}
+                        Receipt::OtherContents => {
+                            self.try_again(answer.job, Ending::OtherContents, false, None);
+                            continue;
+                        }
+                        // If its ETag is not what it is for others, nobody knows.
+                        Receipt::OtherEtag => {
+                            self.jobs.does_not_suit(job);
+                            continue;
+                        }
                     }
                     let result = self.stored(&mut held, &mut learning, job, head);
                     self.settle(job.what(), &result);
@@ -211,6 +217,12 @@ impl Bulk for Uploads {
         &source.key
     }
     async fn error(&self, source: &Source, ending: Ending) -> anyhow::Error {
+        if let Ending::OtherContents = ending {
+            return anyhow::anyhow!(
+                "the service confirmed this with the checksum of other contents, so what it has \
+                 stored may be damaged"
+            );
+        }
         let kind = self.template.read().unwrap().kind;
         let engine = &self.engine;
         let put = client::Put {
@@ -454,7 +466,7 @@ impl Engine {
         let work = Arc::new(Uploads {
             engine: self.clone(),
             template: RwLock::new(template.clone()),
-            receipts: lanes::Receipts::new(must_be_new),
+            receipts: lanes::Receipts::new(!must_be_new && self.options.retries > 0),
             jobs: Jobs::new(self.options.retries, &self.outage, files),
         });
         let lanes = Lanes::start(work.clone(), &template, setup).ok()?;
@@ -483,6 +495,9 @@ impl Engine {
         uploading: &mut Option<Uploading>,
         plan: &[Source],
     ) {
+        if uploading.is_none() && !self.may_upload_in_bulk() {
+            return;
+        }
         let files = plan.iter().filter(|source| self.suits_bulk(source)).count();
         match uploading {
             Some(Uploading(begun)) if begun.work.jobs.has_begun() => {}

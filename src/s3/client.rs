@@ -1840,57 +1840,59 @@ pub(super) struct Listing {
     pub excluded: u64,
 }
 
-/// With what a copy may want to know besides the key and the size: the time and the ETag.
+/// With what a copy may want to know besides the key and the size: the time, and maybe the ETag.
+type TimedObject = (String, u64, Option<(i64, u32)>);
 type DetailedObject = (String, u64, Option<(i64, u32)>, Option<String>);
 
-// Store times and ETags with their keys when requested. Plain listings retain the
-// compact pair representation and pay no per-object cost for what is not used.
+// Store times and ETags with their keys when requested. Other listings pay no per-object cost
+// for what is not used.
 enum ListingObjects {
     Plain(Vec<(String, u64)>),
-    Detailed {
-        objects: Vec<DetailedObject>,
-        etags: bool,
-    },
+    Timed(Vec<TimedObject>),
+    Detailed(Vec<DetailedObject>),
 }
 impl ListingObjects {
     fn new(times: bool, etags: bool) -> Self {
-        if times || etags {
-            let objects = Vec::new();
-            Self::Detailed { objects, etags }
-        } else {
-            Self::Plain(Vec::new())
+        match (times, etags) {
+            (_, true) => Self::Detailed(Vec::new()),
+            (true, false) => Self::Timed(Vec::new()),
+            (false, false) => Self::Plain(Vec::new()),
         }
     }
     fn push(&mut self, entry: super::listing::engine::Entry) {
         match self {
             Self::Plain(objects) => objects.push((entry.key, entry.size)),
-            Self::Detailed { objects, etags } => {
-                let etag = entry.etag.filter(|_| *etags);
-                objects.push((entry.key, entry.size, entry.last_modified, etag));
+            Self::Timed(objects) => objects.push((entry.key, entry.size, entry.last_modified)),
+            Self::Detailed(objects) => {
+                objects.push((entry.key, entry.size, entry.last_modified, entry.etag));
             }
         }
     }
     fn is_empty(&self) -> bool {
         match self {
             Self::Plain(objects) => objects.is_empty(),
-            Self::Detailed { objects, .. } => objects.is_empty(),
+            Self::Timed(objects) => objects.is_empty(),
+            Self::Detailed(objects) => objects.is_empty(),
         }
     }
     fn sort(&mut self) {
         match self {
             Self::Plain(objects) => objects.sort_unstable_by(|a, b| a.0.cmp(&b.0)),
-            Self::Detailed { objects, .. } => objects.sort_unstable_by(|a, b| a.0.cmp(&b.0)),
+            Self::Timed(objects) => objects.sort_unstable_by(|a, b| a.0.cmp(&b.0)),
+            Self::Detailed(objects) => objects.sort_unstable_by(|a, b| a.0.cmp(&b.0)),
         }
     }
     /// Where these objects are, once sorted, and those with the keys `taken`.
     fn places(&self, taken: &[String], store: &impl Store, prefix: &str) -> Option<Expected> {
         let count = match self {
             Self::Plain(objects) => objects.len(),
-            Self::Detailed { objects, .. } => objects.len(),
+            Self::Timed(objects) => objects.len(),
+            Self::Detailed(objects) => objects.len(),
         };
         let key = |at: usize| match self {
             Self::Plain(objects) => objects[at].0.as_str(),
-            Self::Detailed { objects, .. } => objects[at].0.as_str(),
+            Self::Timed(objects) => objects[at].0.as_str(),
+            Self::Detailed(objects) => objects[at].0.as_str(),
         };
         if taken.is_empty() {
             return Expected::new(store, prefix, count, key);
@@ -1905,21 +1907,23 @@ impl Listing {
     pub fn into_objects(self) -> Vec<(String, u64)> {
         match self.objects {
             ListingObjects::Plain(objects) => objects,
-            ListingObjects::Detailed { objects, .. } => objects
-                .into_iter()
+            _ => self
+                .into_entries()
                 .map(|(key, size, ..)| (key, size))
                 .collect(),
         }
     }
     pub fn into_entries(self) -> impl Iterator<Item = DetailedObject> {
-        let (plain, detailed) = match self.objects {
-            ListingObjects::Plain(objects) => (objects, Vec::new()),
-            ListingObjects::Detailed { objects, .. } => (Vec::new(), objects),
-        };
-        plain
-            .into_iter()
-            .map(|(key, size)| (key, size, None, None))
-            .chain(detailed)
+        let (mut plain, mut timed, mut detailed) = (Vec::new(), Vec::new(), Vec::new());
+        match self.objects {
+            ListingObjects::Plain(objects) => plain = objects,
+            ListingObjects::Timed(objects) => timed = objects,
+            ListingObjects::Detailed(objects) => detailed = objects,
+        }
+        let plain = plain.into_iter().map(|(key, size)| (key, size, None, None));
+        let timed = timed.into_iter();
+        let timed = timed.map(|(key, size, time)| (key, size, time, None));
+        plain.chain(timed).chain(detailed)
     }
 }
 

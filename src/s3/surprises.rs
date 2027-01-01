@@ -131,9 +131,9 @@ pub(super) fn accepted_early(stored: bool) {
     }
 }
 
-/// A service confirmed an upload with a checksum of something else, `by` the name of that. The
-/// file goes again. Or the service mixed up its answers: only their order tells which upload each
-/// is for.
+/// A service confirmed an upload with a checksum of something else, `by` the name of that. Either
+/// it has stored something else, or it mixed up its answers: only their order tells which upload
+/// each is for.
 #[track_caller]
 pub(super) fn confirmed_other_contents(by: &'static str) {
     let mut details = services();
@@ -141,9 +141,7 @@ pub(super) fn confirmed_other_contents(by: &'static str) {
     surprise(
         "s3-other-contents",
         &details,
-        format_args!(
-            "an S3 service confirmed an upload with the checksum of other contents. Uploading the file again."
-        ),
+        format_args!("an S3 service confirmed an upload with the checksum of other contents."),
         None,
     );
 }
