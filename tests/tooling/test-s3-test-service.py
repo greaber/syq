@@ -95,7 +95,9 @@ class Profiles(unittest.TestCase):
         self.assertEqual(PROFILE.waits(), {"GET": 15, "HEAD": 4})
         for method in PROFILE.waits():
             route = conf.split(f"handle @{method} ", 1)[1].split("reverse_proxy", 1)[0]
-            self.assertIn("intercept", route)
+            self.assertNotIn("intercept", route)
+            self.assertIn("keepalive off", route)
+            self.assertIn("header_up -Authorization", route)
             self.assertIn("forward_auth unix/./delay.sock", route)
             self.assertIn("uri /" + method, route)
 
@@ -141,18 +143,24 @@ class Listing(unittest.IsolatedAsyncioTestCase):
                         writer.close()
                         await writer.wait_closed()
 
-    async def test_one_wait_per_response_on_a_reused_socket(self):
-        reader = asyncio.StreamReader()
-        reader.feed_data(b"GET /GET?x-id=GetObject HTTP/1.1\r\nHost: test\r\n\r\n"
-                         b"GET /HEAD HTTP/1.1\r\nHost: test\r\n\r\n")
-        reader.feed_eof()
+    async def test_one_delay_per_connection(self):
         writer = mock.Mock(drain=mock.AsyncMock())
         stats = collections.Counter()
         with mock.patch.object(service.asyncio, "sleep") as pause:
-            await service.pause(reader, writer, PROFILE.waits(), stats)
+            for path in (b"/GET?x-id=GetObject", b"/HEAD"):
+                reader = asyncio.StreamReader()
+                reader.feed_data(b"GET " + path + b" HTTP/1.1\r\nHost: test\r\n\r\n")
+                reader.feed_eof()
+                await service.pause(reader, writer, PROFILE.waits(), stats)
         self.assertEqual(pause.await_args_list, [mock.call(.015), mock.call(.004)])
         self.assertEqual([stats["GET"], stats["HEAD"]], [1, 1])
         self.assertEqual(writer.write.call_args_list, [mock.call(b"HTTP/1.1 204 No Content\r\n\r\n")] * 2)
+
+    async def test_reject_a_store_request_on_the_delay_socket(self):
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"PUT /bucket/key HTTP/1.1\r\nHost: test\r\n\r\n")
+        with self.assertRaisesRegex(ValueError, "unexpected delay request"):
+            await service.pause(reader, mock.Mock(), PROFILE.waits(), collections.Counter())
 
     async def test_pace_both_short_and_long_pages_on_first_and_reused_ports(self):
         for padding in (0, 17000):

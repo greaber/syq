@@ -40,8 +40,9 @@ A slow proxy or a full queue can limit the copy. Look at delays, drops and
 resends before drawing conclusions about the client. The summary counts
 listings that took longer to prepare than their configured wait and shows
 the largest overrun. TCP retransmissions include local store traffic.
-Drops on loopback invalidate a run. Method waits hold the store's response
-in memory before sending it. Use these profiles for small objects.
+Drops on loopback invalidate a run. Use these profiles for small objects.
+Method waits start after request headers arrive, before forwarding to the
+store. With larger objects the wait can overlap the arrival of the body.
 """
 import argparse
 import asyncio
@@ -182,9 +183,9 @@ def network_counts():
 
 
 def caddyfile(p):
-    # A successful forward_auth in an intercept route leaves the original
-    # status, headers and body in place. Wait once after Silo has responded,
-    # without adding a delay to every TCP acknowledgment on the local leg.
+    # Each delay gets a fresh Unix connection, before touching the store.
+    # Reusing connections in the first of two proxy handlers let pending
+    # dials reach the second handler's upstream under concurrent load.
     upstream = f"""reverse_proxy {LOOPBACK}:9000 {{
             transport http {{
                 compression off
@@ -197,15 +198,11 @@ def caddyfile(p):
         routes += f"""
     @{method} method {method}
     handle @{method} {{
-        intercept {{
-            handle_response {{
-                forward_auth unix/./delay.sock {{
-                    uri /{method}
-                    header_up -Authorization
-                    transport http {{
-                        keepalive_idle_conns_per_host 4096
-                    }}
-                }}
+        forward_auth unix/./delay.sock {{
+            uri /{method}
+            header_up -Authorization
+            transport http {{
+                keepalive off
             }}
         }}
         {upstream}
@@ -279,24 +276,23 @@ def fetch(uri, headers):
 
 async def pause(reader, writer, waits, stats):
     # Caddy sends a bodyless request to this private Unix socket for each
-    # intercepted reply. The query string may still include the S3 operation.
-    while True:
-        try:
-            request = await reader.readuntil(b"\r\n\r\n")
-        except asyncio.IncompleteReadError:
-            return
-        method, target, _ = request.split(b" ", 2)
-        key = target.partition(b"?")[0].removeprefix(b"/").decode("ascii")
-        if method != b"GET" or key not in waits:
-            raise ValueError("unexpected delay request")
-        seconds = waits[key] / 1000
-        start = time.monotonic()
-        await asyncio.sleep(seconds)
-        late = round((time.monotonic() - start - seconds) * 1000, 3)
-        stats[key] += 1
-        stats["max_delay_overrun_ms"] = max(stats["max_delay_overrun_ms"], late)
-        writer.write(b"HTTP/1.1 204 No Content\r\n\r\n")
-        await writer.drain()
+    # wait. The query string may still include the S3 operation.
+    try:
+        request = await reader.readuntil(b"\r\n\r\n")
+    except asyncio.IncompleteReadError:
+        return
+    method, target, _ = request.split(b" ", 2)
+    key = target.partition(b"?")[0].removeprefix(b"/").decode("ascii")
+    if method != b"GET" or key not in waits:
+        raise ValueError("unexpected delay request")
+    seconds = waits[key] / 1000
+    start = time.monotonic()
+    await asyncio.sleep(seconds)
+    late = round((time.monotonic() - start - seconds) * 1000, 3)
+    stats[key] += 1
+    stats["max_delay_overrun_ms"] = max(stats["max_delay_overrun_ms"], late)
+    writer.write(b"HTTP/1.1 204 No Content\r\n\r\n")
+    await writer.drain()
 
 
 async def pages(reader, writer, p, seen, stats):
