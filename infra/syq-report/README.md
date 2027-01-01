@@ -40,11 +40,12 @@ credentials. Run from there:
     npx wrangler deploy -c ../syq-report/wrangler.jsonc
 
 The first time, create the database before that with
-`npx wrangler d1 create syq-report`, and set who gets the emails after it with
+`npx wrangler d1 create syq-report --no-update-config`, so that Wrangler doesn't
+add it to `syq-dl`. Set who gets the emails after it with
 `npx wrangler secret put MAIL_TO -c ../syq-report/wrangler.jsonc`. Cloudflare has
 to know that address as a verified destination, and `syq.christmas` as a domain
 that sends email. If an email fails, the Worker's log says so, and the next
-report of that event tries again.
+report tries again if nobody has been told of that event.
 
 To try it locally, replace `--remote` by `--local` and run
 `npx wrangler dev -c ../syq-report/wrangler.jsonc --var MAIL_TO:me@example.org`.
@@ -54,4 +55,5 @@ To try it locally, replace `--remote` by `--local` and run
     npx wrangler d1 execute syq-report --remote -c ../syq-report/wrangler.jsonc \
       --command 'select * from report_counts order by last_day desc limit 20'
 
-`reports` has the single ones.
+`reports` has the single ones. Those with a comment or a contact that no email
+told of have `mailed = 0`.

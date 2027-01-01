@@ -12,7 +12,7 @@ const MAX_MAILS_PER_DAY = 20;
 const FIELDS = {
   event: [40, /^[a-z][a-z0-9-]*$/],
   place: [200, /^[\w./@+:-]*$/],
-  details: [5000],
+  details: [8000],
   version: [100, /^[\w.+-]*$/],
   command: [5000],
   system: [5000],

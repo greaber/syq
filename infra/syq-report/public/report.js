@@ -96,8 +96,10 @@ function start() {
   const form = find("report");
   form.hidden = false;
 
-  form.addEventListener("submit", async (submitted) => {
-    submitted.preventDefault();
+  // Enter in a field would submit the form, but only the button sends.
+  form.addEventListener("submit", (event) => event.preventDefault());
+  const button = form.querySelector("button");
+  button.addEventListener("click", async () => {
     const sent = outgoing(report, {
       withMessage: find("with-message").checked,
       setup: find("setup").checked,
@@ -105,7 +107,6 @@ function start() {
       comment: find("comment").value,
       contact: find("contact").value,
     });
-    const button = form.querySelector("button");
     button.disabled = true;
     find("failed").hidden = true;
     let problem = "We couldn't be reached, or our answer got lost. Please try again in a minute.";

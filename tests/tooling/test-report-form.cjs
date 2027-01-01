@@ -90,10 +90,12 @@ test('the service takes the longest links and comments that the page lets throug
   const long = name => `#event=crash&${name}=`.padEnd(4000, 'x');
   const names = ['said', 'run', 'env', 'stack', 'sys', 'mode'];
   for (const name of names) assert.equal(await post(outgoing(parse(long(name)), written)), 200, name);
-  const commas = `#event=crash&env=${','.repeat(3980)}`;
-  assert.equal(await post(outgoing(parse(commas), written)), 200);
+  // These grow on the page, which puts spaces between them.
+  for (const many of [`#event=crash&env=${','.repeat(3980)}`, `#event=crash${'&a'.repeat(1994)}`]) {
+    assert.equal(await post(outgoing(parse(many), written)), 200);
+  }
   assert.equal(await post(outgoing(parse('#event=crash&a=1.2,3:4-5'), { ...written, comment: '\u8a9e'.repeat(8000) })), 200);
-  assert.equal(rows().length, names.length + 2);
+  assert.equal(rows().length, names.length + 3);
 });
 
 test('people can leave out what may be private, and the service takes what the page sends', async () => {

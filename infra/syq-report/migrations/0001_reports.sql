@@ -14,7 +14,7 @@ CREATE TABLE reports (
   answer    TEXT,              -- the event's question and the answer to it
   comment   TEXT,
   contact   TEXT,
-  mailed    INTEGER NOT NULL   -- 1 when an email about it was due
+  mailed    INTEGER NOT NULL   -- 1 when an email about it was sent
 );
 CREATE INDEX reports_day ON reports(day);
 CREATE INDEX reports_event ON reports(event, version, place);
