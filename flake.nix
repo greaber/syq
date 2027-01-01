@@ -48,10 +48,12 @@
           # path normalization inside wrappers so cached dependencies stay fresh.
           # Cargo passes --target only for the target, excluding host tools.
           # The placeholder workspace crates must use the final build's flags.
+          # The trainer never selects XXH3. Its zero counts make LLVM
+          # optimize zenhash's SIMD loops for size even on large inputs.
           rustcWrapper = pkgs.writeShellScript "syq-release-rustc"
             ((lib.optionalString (system == "x86_64-linux") ''
               case "$CARGO_PKG_NAME" in
-                ""|syq|syq-*) ;;
+                ""|syq|syq-*|zenhash) ;;
                 *)
                   for arg do
                     if [ "$arg" = --target ] && [ -n "''${SYQ_LIBRARY_PROFILE-}" ]; then
