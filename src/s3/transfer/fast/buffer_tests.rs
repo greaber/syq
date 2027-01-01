@@ -1640,8 +1640,8 @@ async fn tiny_uploads_start_by_what_their_connections_cost() {
 #[tokio::test(start_paused = true)]
 async fn tiny_uploads_that_share_connections_do_not_go_by_what_these_cost() {
     crate::raise_nofile();
-    let limit = |streams, files, larger: Option<u64>, memory: u64, share| {
-        let (mut engine, _temp) = route_engine("upload", &[]);
+    let limit = |streams, files, larger: Option<u64>, memory: u64, extra: &[&str]| {
+        let (mut engine, _temp) = route_engine("upload", extra);
         let (options, args) = (&engine.options, &engine.args);
         engine.tuning = tuning::Tuning::with_memory(options, args, Arc::default(), || memory);
         engine.tuning.observe_control(Duration::from_millis(300));
@@ -1650,9 +1650,7 @@ async fn tiny_uploads_that_share_connections_do_not_go_by_what_these_cost() {
         if let Some(streams) = streams {
             ahead.sharing(streams);
         }
-        if share {
-            let _ = engine.empty_destination.set(String::new());
-        }
+        let _ = engine.empty_destination.set(String::new());
         let mut file = local::upload_plan(&engine.args).unwrap().sources.remove(0);
         file.meta.len = 4096;
         let mut plan = vec![file; files];
@@ -1665,24 +1663,28 @@ async fn tiny_uploads_that_share_connections_do_not_go_by_what_these_cost() {
         (engine.tuning.request_limit(), workers.objects)
     };
     const MEMORY: u64 = 512 << 20;
-    let (shared, most) = limit(Some(100), 8192, None, MEMORY, true);
-    assert_eq!(shared, most.min(512));
-    // Not so if each needs a connection of its own, if memory is short, or if the one that
-    // tells allows few requests or has closed.
-    for (streams, memory, share) in [
-        (None, MEMORY, true),
-        (Some(63), MEMORY, true),
-        (Some(0), MEMORY, true),
-        (Some(100), MEMORY - 1, true),
-        (Some(100), MEMORY, false),
+    for extra in [&[][..], &["--s3-write-header", "x-amz-meta-a: b"]] {
+        let (shared, most) = limit(Some(100), 8192, None, MEMORY, extra);
+        assert_eq!(shared, most.min(512), "{extra:?}");
+    }
+    // Not so if each needs a connection of its own, if memory is short, if the one that tells
+    // allows few requests or has closed, or if files that are not there are not sent.
+    for (streams, memory, extra) in [
+        (None, MEMORY, &[][..]),
+        (Some(63), MEMORY, &[]),
+        (Some(0), MEMORY, &[]),
+        (Some(100), MEMORY - 1, &[]),
+        (Some(100), MEMORY, &["--only-existing"]),
+        (Some(100), MEMORY, &["--s3-write-header", "Keep-Alive: 5"]),
+        (Some(100), MEMORY, &["--s3-header", "te: trailers"]),
     ] {
-        let (alone, _) = limit(streams, 8192, None, memory, share);
-        assert_eq!(alone, 32, "{streams:?} {memory} {share}");
+        let (alone, _) = limit(streams, 8192, None, memory, extra);
+        assert_eq!(alone, 32, "{streams:?} {memory} {extra:?}");
     }
     // Beside a file of a megabyte, they start with as many as if nothing told what one costs.
     let larger = Some(1 << 20);
-    assert_eq!(limit(None, 70_000, larger, MEMORY, true).0, 32);
-    let (shared, most) = limit(Some(100), 70_000, larger, MEMORY, true);
+    assert_eq!(limit(None, 70_000, larger, MEMORY, &[]).0, 32);
+    let (shared, most) = limit(Some(100), 70_000, larger, MEMORY, &[]);
     assert_eq!(shared, most.min(tuning::small_object_room(1 << 20)));
 }
 

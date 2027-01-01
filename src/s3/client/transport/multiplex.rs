@@ -168,17 +168,20 @@ pub(in crate::s3::client) fn short_object<B>(
 }
 
 // Never let HTTP/2 silently strip a signed header.
+const ALONE: [&str; 6] = [
+    "connection",
+    "transfer-encoding",
+    "keep-alive",
+    "proxy-connection",
+    "upgrade",
+    "te",
+];
 pub(in crate::s3::client) fn shareable(headers: &http::HeaderMap) -> bool {
-    ![
-        "connection",
-        "transfer-encoding",
-        "keep-alive",
-        "proxy-connection",
-        "upgrade",
-        "te",
-    ]
-    .iter()
-    .any(|name| headers.contains_key(*name))
+    !ALONE.iter().any(|name| headers.contains_key(*name))
+}
+/// Whether a request with the header `name` can share a connection with others.
+pub(in crate::s3) fn shares_header(name: &str) -> bool {
+    !ALONE.iter().any(|alone| alone.eq_ignore_ascii_case(name))
 }
 
 #[derive(Debug)]

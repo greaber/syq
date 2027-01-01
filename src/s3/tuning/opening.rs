@@ -20,8 +20,9 @@
 //!   ahead.
 //! - Uploads that can share connections need few new ones, and a service can take far longer
 //!   for one of these than for an upload. So [`SHARING`] start at once, and the limit doubles
-//!   up to [`MOST`] each time that answers take no longer. It goes there sooner if connections
-//!   turn out to cost little. What they cost has no other effect, and nothing waits for it.
+//!   up to [`MOST`] each time that answers take no longer. Before they show that, it goes there
+//!   sooner if connections turn out to cost little. What these cost has no other effect, and
+//!   nothing waits for it.
 //! - From there, the limit grows to as many as fit, and no faster than they can be sent and
 //!   connections be opened for them. A service may drop those that come too fast. It does
 //!   not grow if all files will be done before a new connection is open.
@@ -104,7 +105,7 @@ const PATIENT: usize = 2;
 pub(super) struct Opening {
     began: Instant,
     files: usize,
-    /// Whether requests share connections. Then `costs` are not used.
+    /// Whether requests share connections. Then `costs` stay unknown.
     shares: bool,
     /// A round trip, without the time that the service takes for an answer.
     round: f64,
@@ -118,7 +119,8 @@ pub(super) struct Opening {
     /// checked now.
     part: f64,
     checking: bool,
-    /// The most requests in flight for which answers have shown that there is room.
+    /// The most requests in flight for which answers have shown that there is room, or zero
+    /// before that.
     shown: f64,
     /// How many times in a row answers have taken longer than the first ones, and after how
     /// many the limit goes a step back for a look.
@@ -258,12 +260,7 @@ impl Opening {
     }
     /// The same if its requests share connections, as `shares` tells.
     pub fn sharing(self, shares: bool) -> Self {
-        let costs = shares.then_some((0.0, 0.0));
-        Self {
-            shares,
-            costs,
-            ..self
-        }
+        Self { shares, ..self }
     }
     /// Whether a batch that might grow past the usual start should instead
     /// keep the smaller opening, including while its cost is still unknown.
@@ -293,7 +290,7 @@ impl Opening {
         let usual = |(check, upload): (f64, f64)| check + part * (upload - check);
         let firsts = (self.checks.usual(now), self.uploads.usual(now));
         let wait = usual((firsts.0 .0.max(self.round), firsts.1 .0.max(self.round)));
-        let Some(costs) = self.costs else {
+        if self.costs.is_none() && !self.shares {
             let Some(Cost { path, spaced, all }) = cost else {
                 return before;
             };
@@ -314,7 +311,7 @@ impl Opening {
             let start = (self.round / least) as usize;
             self.look_anew();
             return start.clamp(before, FAR_SMALL_REQUESTS).min(most);
-        };
+        }
         if self.checking != (part < FEW) {
             // Others come now. What was seen until then says nothing about them.
             (self.checking, self.longer) = (!self.checking, 0);
@@ -327,22 +324,24 @@ impl Opening {
             false => (&self.uploads, firsts.1),
         };
         let limit = before as f64;
-        let (fit, step) = if self.shares {
-            let each = cost.and_then(|cost| cost.all);
-            let fit = each.map_or(0.0, |each| wait / each.max(LITTLE));
-            (fit, f64::INFINITY)
-        } else {
+        let (fit, step) = if let Some(costs) = self.costs {
             // One more request needs another connection, which costs about as much as a check.
             let request = usual(costs);
             let step = STEP.as_secs_f64() / (costs.0 + request);
             (wait / request, step.max(1.0))
+        } else {
+            // Once answers have shown anything, only they count.
+            let cost = cost.filter(|_| self.shown == 0.0);
+            let each = cost.and_then(|cost| cost.all);
+            let fit = each.map_or(0.0, |each| wait / each.max(LITTLE));
+            (fit.min(MOST), f64::INFINITY)
         };
         let left = self.files.saturating_sub(ends.done) as f64;
         let last = ends.last.half(now);
         let since = (now - changed).as_secs_f64();
+        let shares = self.shares;
         // It is one more at least.
-        let doubles = self.shares && limit < MOST;
-        let more = |limit: f64| match doubles {
+        let more = |limit: f64| match shares && limit < MOST {
             true => (2.0 * limit).min(MOST),
             false => (MORE * limit).max(limit + 1.0),
         };
@@ -363,7 +362,10 @@ impl Opening {
                 let after = limit * (MORE * first.0 / takes).clamp(0.5, 1.0);
                 let after = after.max(1.0).floor();
                 let times = (fit / after).max(1.0);
-                self.costs = Some((costs.0 * times, costs.1 * times));
+                let costs = self
+                    .costs
+                    .map(|(check, upload)| (times * check, times * upload));
+                self.costs = costs;
                 (self.shown, self.patience) = (after, PATIENT);
                 self.look_anew();
                 return after as usize;
@@ -479,7 +481,7 @@ impl Budget {
         let used = 2 * state.active >= before;
         let control = state.control.as_mut()?;
         let opening = control.opening.as_mut().filter(|o| o.began == began)?;
-        let unknown = opening.costs.is_none();
+        let unknown = opening.costs.is_none() && !opening.shares;
         if unknown && now >= began + PATIENCE {
             control.opening = None;
             // They start anew. What they saw until now is not complete.

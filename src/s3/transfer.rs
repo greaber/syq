@@ -2177,10 +2177,22 @@ impl Engine {
     /// Whether nearly all files of `plan` can share connections: those that are small enough
     /// and surely sent without a question. Each other request in flight needs one of its own.
     fn share(&self, plan: &[Source]) -> bool {
+        let alone = |header: &super::Header| !client::shares_header(&header.0);
+        // What another machine signs is only prepared now. Otherwise files that are not there
+        // may not be wanted, or each needs a connection of its own.
+        if self.authorization.is_some()
+            || self.args.existing
+            || self.options.headers_for("PUT", []).any(alone)
+        {
+            return false;
+        }
         let most = plan.len() / 32;
         let others = plan.iter().enumerate().filter(|(i, source)| {
             let sent = self.known(*i, &source.key) == Some(Listed::Absent)
-                || self.remembered_upload(source).is_some();
+                || self
+                    .remembered_upload(source)
+                    // One of the same size may hold the same.
+                    .is_some_and(|object| object.size != source.object_size());
             let shares =
                 source.kind() == ObjectKind::File && client::shares_upload(source.meta.len);
             !(sent && shares)
@@ -7301,6 +7313,57 @@ mod tests {
             tight,
         );
         assert_eq!(engine.probably(&plan)(1), Some(Listed::Unknown));
+    }
+
+    /// Files that only seem to have changed are asked about first. Those that another machine
+    /// signs are only prepared at first.
+    #[test]
+    fn only_files_that_are_surely_sent_share_connections() {
+        use crate::s3::{authorization, listing::engine::Entry, seen::Seen};
+        let temp = crate::test_support::tempdir().unwrap();
+        for name in 0..100 {
+            std::fs::write(temp.path().join(name.to_string()), b"contents").unwrap();
+        }
+        let source = temp.path().to_str().unwrap();
+        // What is remembered of the files was so long and had another time.
+        let remembers = |size| {
+            let engine = engine(&["cp", "--srcs-in", source, "--to", "s3://bucket"]);
+            let mut plan = local::upload_plan(&engine.args).unwrap().sources;
+            plan.retain(|source| source.kind() == ObjectKind::File);
+            let records = temp.path().join(format!("seen{size}"));
+            let seen = Seen::open_in(&records, "bucket");
+            for source in &plan {
+                let mut stored = source.metadata(Some("0".repeat(64)));
+                stored.mtime -= 1;
+                seen.uploaded(&source.key, size, Some("etag"), &stored, 1000..=1001);
+            }
+            seen.save();
+            let seen = Seen::open_in(&records, "bucket");
+            for source in &plan {
+                assert!(seen.listed(&Entry {
+                    key: source.key.clone(),
+                    size,
+                    last_modified: Some((1000, 0)),
+                    etag: Some("etag".into()),
+                    storage_class: None,
+                }));
+            }
+            assert!(engine.seen.set(seen.into()).is_ok());
+            assert!(plan
+                .iter()
+                .all(|source| engine.remembered_upload(source).is_some()));
+            (engine, plan)
+        };
+        let (mut engine, plan) = remembers(7);
+        assert!(engine.share(&plan));
+        let (touched, same) = remembers(8);
+        assert!(!touched.share(&same));
+        let request = authorization::request_for(&engine.args, &engine.options).unwrap();
+        let configuration = authorization::Signer::fixture(request).configuration;
+        let (local, _remote) = std::os::unix::net::UnixStream::pair().unwrap();
+        let signed = authorization::Authorization::new("fixture".into(), configuration, local);
+        engine.authorization = Some(Arc::new(signed));
+        assert!(!engine.share(&plan));
     }
 
     /// There is one for each file that is sent at once, as far as the copy can tell
