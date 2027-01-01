@@ -204,15 +204,19 @@ impl Printer {
         }
     }
 
+    fn write_path(&self, out: &mut impl Write, path: &[u8]) -> std::io::Result<()> {
+        self.write_name(out, path)?;
+        out.write_all(if self.format == Format::Null {
+            b"\0"
+        } else {
+            b"\n"
+        })
+    }
+
     pub(crate) fn write(&self, out: &mut impl Write, record: &Record) -> Result<()> {
         match self.format {
-            Format::Plain | Format::TerminalPlain => {
-                self.write_name(out, record.path)?;
-                out.write_all(b"\n")?;
-            }
-            Format::Null => {
-                out.write_all(record.path)?;
-                out.write_all(b"\0")?;
+            Format::Plain | Format::TerminalPlain | Format::Null => {
+                self.write_path(out, record.path)?;
             }
             Format::Long | Format::TerminalLong => {
                 let size = match record.size {
