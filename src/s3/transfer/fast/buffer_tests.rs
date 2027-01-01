@@ -1062,7 +1062,7 @@ async fn uploads_start_by_how_long_each_takes() {
         // Files that are mostly sent in the first round trips.
         (example, 25, 255, "", (1028, false, None)),
         (example, 25, 256, "", (288, true, None)),
-        (example, 25, 512, "", (169, true, None)),
+        (example, 25, 512, "", (169, true, Some(256))),
         (example, 100, 512, "", (512, true, None)),
         // As many would be too much for some paths.
         (example, 100, 2 << 10, "", (usual, false, Some(169))),
@@ -1107,16 +1107,26 @@ async fn uploads_start_by_how_long_each_takes() {
         assert_eq!(engine.tuning.requests.widens_to(), widens, "{count}");
     }
     // A service that is closer than it seemed at first gets a few small files at once, as
-    // before, and the number only doubles.
+    // before. The number doubles, or goes up at once where the path proves fast.
     let (near, _temp) = route_engine("upload", &[]);
     near.tuning
         .observe_answers(Duration::from_millis(30), Duration::from_millis(12));
-    for (kib, start) in [(300, (64, false, None)), (2048, (32, false, Some(85)))] {
+    for (kib, start) in [(300, (64, false, Some(294))), (2048, (32, false, Some(85)))] {
         near.batch_workers(std::iter::repeat_n(kib << 10, 1000), new)
             .unwrap();
         let requests = &near.tuning.requests;
         let found = (requests.limit(), requests.gradual(), requests.widens_to());
         assert_eq!(found, start, "{kib} KiB");
+    }
+    // Right beside a service that takes its time, too, but not if it answers at once.
+    for (first, later, widens) in [(12, 12, Some(78)), (15, 3, None)] {
+        let (engine, _temp) = route_engine("upload", &[]);
+        let [first, later] = [first, later].map(Duration::from_millis);
+        engine.tuning.observe_answers(first, later);
+        engine.tuning.ahead().set_round(Duration::from_millis(1));
+        let files = std::iter::repeat_n(1 << 20, 1000);
+        engine.batch_workers(files, new).unwrap();
+        assert_eq!(engine.tuning.requests.widens_to(), widens, "{later:?}");
     }
     // If most of the files are there already, hardly any are sent.
     for (there, start) in [(500, 169), (501, 512)] {
