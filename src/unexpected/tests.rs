@@ -41,6 +41,11 @@ fn a_command_is_told_with_its_options_and_without_its_names() {
         ("cp 4111 --as 4111 --ignore=4111", "cp _ --as _ --ignore _"),
         ("cp --secret a", "cp _ x2"),
         ("unknown secret", ""),
+        (
+            "rsync r2://bucket/a https://b/c d/e:f g:h",
+            "rsync s3 url _ ssh",
+        ),
+        ("cp a --max-delete=", "cp _ --max-delete _"),
     ] {
         assert_eq!(outlined(line), told, "{line}");
     }
@@ -51,6 +56,22 @@ fn a_command_is_told_with_its_options_and_without_its_names() {
         told.len() <= COMMAND + 4 && told.ends_with(" ..."),
         "{told}"
     );
+}
+
+#[test]
+fn a_name_of_any_bytes_keeps_its_option() {
+    use std::os::unix::ffi::OsStringExt as _;
+    let mut argv = args(&["cp"]);
+    argv.push(OsString::from_vec(b"--src=\xffsecret".to_vec()));
+    argv.push(OsString::from_vec(b"\xff".to_vec()));
+    assert_eq!(outline(&argv), "cp --src _ x2");
+}
+
+#[test]
+fn a_helper_is_told_by_its_role_alone() {
+    assert_eq!(helper(Some("--server".into())), "--server");
+    assert_eq!(helper(Some("--secret".into())), "");
+    assert_eq!(helper(None), "");
 }
 
 /// Every option of every command, so that a new one cannot tell what it is given.
@@ -154,20 +175,53 @@ fn a_link_is_what_the_form_reads() {
 
 #[test]
 fn a_link_holds_what_there_is_room_for() {
-    let link = |text: &str, after: &str| {
-        let link = Link::new("crash").with("env", "");
-        let link = link.with_start("said", text, after.len() + "&stack=".len());
-        link.with("stack", after).0
+    let said = |text: &str, taken: usize| {
+        let start = "x".repeat(MOST - taken);
+        let link = Link(start.clone()).with_start("said", text, 0).0;
+        link[start.len()..].to_owned()
     };
-    assert_eq!(
-        link("cannot open \"/a&b\": 50% (x+y)\n", "Ab_-9"),
-        "https://report.syq.christmas/#event=crash&said=cannot+open+%22/a%26b%22:+50%25+%28x%2By%29%0A&stack=Ab_-9"
+    for (text, room, told) in [
+        ("boom!", 11, "&said=boom!"),
+        ("boom!", 10, "&said=b..."),
+        ("boom!", 9, ""),
+        ("boom!", 0, ""),
+        ("\"\" é", 16, "&said=%22%22+..."),
+        ("\"\" é", 19, "&said=%22%22+%C3%A9"),
+        ("\"\" é", 18, "&said=%22%22+..."),
+        ("", 20, ""),
+    ] {
+        assert_eq!(said(text, room), told, "{text:?} in {room}");
+    }
+}
+
+/// With everything as long as it gets, some of the error text is still told.
+#[test]
+fn the_longest_link_is_not_longer() {
+    for name in VARIABLES {
+        std::env::set_var(name, "");
+    }
+    let names = variables();
+    assert!(names.len() > NAMES - 30 && names.len() <= NAMES, "{names}");
+    let many: Vec<_> = (0..200).map(|i| ["a", "--src"][i % 2]).collect();
+    let command = outline(&args(&[&["cp"][..], &many].concat()));
+    let at = format!(
+        "{}:{}",
+        place(&format!("src/{}.rs", "x".repeat(300))),
+        u32::MAX
     );
-    let stack = "A".repeat(90);
-    for text in ["x", "é", "\"", " ", "x é\"…"] {
-        let link = link(&text.repeat(1000), &stack);
+    let facts = Facts {
+        version: "0.13.0+dev.0123456789ab.dirty.0123456789ab".into(),
+        system: "macos-aarch64".into(),
+        command,
+        variables: names,
+    };
+    // Frames in a large executable lie this far apart.
+    let stack = "-----".repeat(FRAMES);
+    for text in ["x", "é", "\""] {
+        let link = link("crash", &at, &[], &facts, &text.repeat(1000), &stack);
         assert!((MOST - 12..=MOST).contains(&link.len()), "{}", link.len());
-        assert!(link.ends_with(&format!("...&stack={stack}")), "{link}");
+        let (_, said) = link.split_once("&said=").expect("some of the text");
+        assert!(said.len() > stack.len() + 20, "{link}");
     }
 }
 

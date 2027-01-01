@@ -32,6 +32,9 @@ class CrashStackTests(unittest.TestCase):
                              [prefix + "syq_crash_stack", "core::panicking::panic_fmt", "syq::copy"])
         self.assertEqual(crash_stack.names("ggI", LISTING), ["syq_crash_stack"])
 
+    def test_a_stack_can_start_like_an_option(self):
+        self.assertEqual(crash_stack.distances("-B"), [31])
+
     def test_what_is_no_stack_and_no_syq(self):
         for stack in ("a b", "gBg"):
             with self.subTest(stack=stack), self.assertRaises(crash_stack.ToolError):

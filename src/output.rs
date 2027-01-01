@@ -11,6 +11,7 @@ use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 pub(crate) fn terminal_control(ch: char) -> bool {
     ch.is_control()
@@ -233,18 +234,30 @@ pub(crate) fn emit_diagnostic(args: Arguments<'_>) {
         .diagnostic(&mut stderr().lock(), args);
 }
 
-/// A diagnostic from the panic hook. The thread that panicked can hold the lock,
-/// so this does not wait for it.
-pub(crate) fn emit_from_panic(args: Arguments<'_>) {
-    let _ = match TERMINAL.try_lock() {
-        Ok(mut terminal) => terminal.diagnostic(&mut stderr().lock(), args),
-        Err(std::sync::TryLockError::Poisoned(terminal)) => {
-            terminal.into_inner().diagnostic(&mut stderr().lock(), args)
+/// The line and what follows it, from the panic hook. The thread that panicked can
+/// hold any lock here, and others may wait for it to unwind. So this waits for no
+/// lock, and only shortly for room where a write fails for lack of it.
+pub(crate) fn emit_from_panic(line: &str, more: &str) {
+    use std::os::fd::FromRawFd as _;
+    const PATIENCE: Duration = Duration::from_secs(1);
+    // SAFETY: nothing closes stderr, and this does not either.
+    let raw = unsafe { std::fs::File::from_raw_fd(libc::STDERR_FILENO) };
+    let raw = std::mem::ManuallyDrop::new(raw);
+    let end = Instant::now() + PATIENCE;
+    let mut out = Waiting::until(&*raw, libc::STDERR_FILENO, || Instant::now() >= end);
+    // The progress is drawn again with its next change.
+    if TERMINAL
+        .try_lock()
+        .is_ok_and(|mut terminal| terminal.line.take().is_some())
+    {
+        let _ = out.write_all(b"\r\x1b[2K");
+    }
+    // The line goes by itself: there can be room for it alone.
+    for text in [line, more] {
+        if !text.is_empty() {
+            let _ = writeln!(out, "{}", safe_message(format_args!("{text}")));
         }
-        Err(std::sync::TryLockError::WouldBlock) => {
-            writeln!(stderr().lock(), "{}", safe_message(args))
-        }
-    };
+    }
 }
 
 // Set in the invoking process before starting any workers. Helpers still
@@ -510,7 +523,14 @@ mod tests {
     #[test]
     fn a_crash_is_told_while_its_thread_holds_the_terminal() {
         let _held = TERMINAL.lock().unwrap();
-        emit_from_panic(format_args!("told"));
+        let (sender, told) = std::sync::mpsc::channel();
+        // Another thread can hold the library's own lock.
+        let _stderr = io::stderr().lock();
+        std::thread::spawn(move || {
+            emit_from_panic("told", "and asked");
+            sender.send(()).unwrap();
+        });
+        told.recv_timeout(Duration::from_secs(20)).unwrap();
     }
 
     #[test]

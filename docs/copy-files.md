@@ -307,6 +307,9 @@ another program creates at the same name during the copy, except that:
 - The others can replace one created just before syq moves its copy into
   place on rclone mounts and on FAT and exFAT on macOS.
 
+`update-if-older` compares times only before it copies a file, so it can
+replace a newer one that another program creates or changes during the copy.
+
 See [Update policies](commands/cp.md#update-policies) for supported
 combinations.
 
