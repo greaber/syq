@@ -32,17 +32,17 @@ pub(super) const SMALL_PAYLOAD: u64 = 64 << 10;
 /// client memory per added request. This is an estimate, not a bound.
 const REQUEST_MEMORY: u64 = 256 << 10;
 
-/// How many uploads of `size` bytes keep a fast path busy, if the service answers a
-/// request without contents after `latency` at best. An upload takes about twice that,
-/// and what its connection needs to send the file. With fewer the path is idle in part.
-/// More lose packets, or wait for each other. Different services were fastest with about
-/// this many, though their own numbers were far apart.
-fn uploads_in_flight(size: u64, latency: Duration) -> usize {
+/// How many uploads of `size` bytes keep a fast path busy, if the service answers the
+/// first request without contents after `answer`. An upload takes about twice that, and
+/// what its connection needs to send the file. With fewer the path is idle in part. More
+/// lose packets, or wait for each other. Different services were fastest with about this
+/// many, though their own numbers were far apart.
+fn uploads_in_flight(size: u64, answer: Duration) -> usize {
     /// Bytes per second on the path, and on one of the connections.
     const PATH: f64 = 1.25e9;
     const CONNECTION: f64 = 25e6;
     let size = size as f64;
-    let takes = 2.0 * latency.as_secs_f64() + size / CONNECTION;
+    let takes = 2.0 * answer.as_secs_f64() + size / CONNECTION;
     (PATH * takes / size) as usize
 }
 
@@ -540,7 +540,7 @@ impl Engine {
         } else if !single_request || route.is_server_copy() {
             256
         } else if *route == Route::Upload {
-            // Keep the measured Tigris ceiling for files of 1 to 8 MiB. The
+            // Keep the measured Tigris ceiling for files of 1 to 16 MiB. The
             // upload buffer budget bounds memory separately.
             let buffer_size = if self.tuning.tigris() {
                 8 << 20
@@ -801,7 +801,7 @@ impl Engine {
     }
 
     /// Wait for a turn to read a whole file, as an upload does that needs its
-    /// hash before sending any part. More files read at once would share the
+    /// hash before sending anything. More files read at once would share the
     /// speed of their storage, and sending would only start later. Where the
     /// user set the number of objects in progress, all of them can be read.
     pub(super) async fn turn_to_read_first(
@@ -832,10 +832,11 @@ impl Engine {
     fn first_uploads(&self, average: u64) -> Option<usize> {
         let applies = self.options.route == Route::Upload
             && (LARGER_UPLOAD..=tuning::WHOLE_UPLOAD).contains(&average)
-            && self.tuning.far()
+            && !self.tuning.tigris()
             && !self.short_of_memory();
-        let latency = self.tuning.control_latency().filter(|_| applies);
-        latency.map(|latency| uploads_in_flight(average, latency))
+        let answer = self.tuning.first_answer();
+        let far = answer.filter(|&answer| applies && answer >= tuning::HIGH_LATENCY);
+        far.map(|answer| uploads_in_flight(average, answer))
     }
 
     fn short_of_memory(&self) -> bool {

@@ -2457,18 +2457,16 @@ impl Engine {
             _ => None,
         };
         unread &= comparison_algorithm.is_none() || compared.is_some();
+        let is_file = source.kind() == ObjectKind::File;
+        let small = size <= part_size && size <= HELD_UPLOAD_LIMIT;
         // Storage-authorized uploads prepare all files before sending
         // any, so they must never reserve or wait for these buffers.
-        let reservation = if self.authorization.is_none()
-            && source.kind() == ObjectKind::File
-            && size <= part_size
-            && size <= HELD_UPLOAD_LIMIT
-        {
+        let reservation = if self.authorization.is_none() && is_file && small {
             self.reserve_upload_buffer(size).await?
         } else {
             None
         };
-        let turn = if size > part_size && source.kind() == ObjectKind::File && !unread {
+        let turn = if is_file && !small && !unread {
             self.turn_to_read_first().await?
         } else {
             None
@@ -3209,11 +3207,8 @@ impl Engine {
             }
         }
     }
-    /// The part size to upload `key` with: that of an interrupted upload to
-    /// go on with, or else `planned`. The automatic size depends on the rest
-    /// of the batch, which may have changed since. An interrupted upload that
-    /// cannot go on is ended before another one in parts begins, so the file
-    /// does not go in one request then, if it is large enough.
+    /// The part size to upload `key` with, after an interrupted upload that is recorded.
+    /// The automatic size depends on the rest of the batch, which may have changed since.
     fn resumable_part(&self, key: &str, size: u64, planned: u64) -> u64 {
         #[derive(Deserialize)]
         struct Recorded {
@@ -3223,11 +3218,10 @@ impl Engine {
             return planned;
         }
         let old = State::peek(&self.identity(key, "upload"));
-        match old.map(|old: Recorded| old.part_size) {
-            Some(part) if super::tuning::automatic_upload_part(part, size) => part,
-            Some(_) => planned.min(self.usual_upload_part()),
-            None => planned,
-        }
+        old.map_or(planned, |old: Recorded| {
+            let parts = (planned, self.usual_upload_part());
+            super::tuning::resumable_upload_part(old.part_size, size, parts)
+        })
     }
     async fn prepare_multipart(
         &self,

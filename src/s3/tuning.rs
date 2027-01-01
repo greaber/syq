@@ -213,6 +213,17 @@ pub(super) const UPLOAD_BUFFER_BYTES: u64 = 256 << 20;
 pub(super) fn automatic_upload_part(part: u64, size: u64) -> bool {
     (MIN_UPLOAD_PART..=UPLOAD_PART).contains(&part) && part < size && size.div_ceil(part) <= 10_000
 }
+/// The part size to upload `size` bytes with, after an interrupted upload in parts of
+/// `old`: that, to go on with it, or else the one that is `planned`. An upload that cannot
+/// go on is ended before another one in parts begins. So a file that would go in one
+/// request then goes in parts of the `usual` size, if it is large enough.
+pub(super) fn resumable_upload_part(old: u64, size: u64, (planned, usual): (u64, u64)) -> u64 {
+    match automatic_upload_part(old, size) {
+        true => old,
+        false if size <= planned => planned.min(usual),
+        false => planned,
+    }
+}
 /// Whether `part` is a size that automatic downloads may use, other than
 /// from Tigris or a nearby endpoint.
 pub(super) fn automatic_download_part(part: u64) -> bool {
@@ -385,7 +396,7 @@ impl Tuning {
     }
     #[cfg(test)]
     pub fn observe_control(&self, elapsed: Duration) {
-        self.control.observe(elapsed);
+        self.control.observe_first(elapsed);
     }
     /// Whether the endpoint is far enough away that small objects' requests
     /// spend nearly all their time waiting for it. Tigris uploads keep the
@@ -511,6 +522,11 @@ impl Tuning {
     /// unless the request names the version ([`super::metadata_copy`]).
     pub fn hides_new_metadata(&self) -> bool {
         self.control.google.load(Relaxed)
+    }
+    /// How long the service takes to answer the first request, with what it takes to
+    /// connect. About the same whether or not there were others to tell that from.
+    pub fn first_answer(&self) -> Option<Duration> {
+        self.control.round_trip().map(|round| round * 5 / 2)
     }
     pub fn control_latency(&self) -> Option<Duration> {
         let ns = self.control.fastest();

@@ -374,9 +374,11 @@ fn a_rerun_ends_an_upload_with_parts_of_another_size() {
     assert_stored(&store, "large", &data);
     // The next one has nothing to go on with.
     store.clear_log();
-    std::fs::write(temp.path().join("large"), vec![8; 20 << 20]).unwrap();
+    let data = vec![8; 20 << 20];
+    std::fs::write(temp.path().join("large"), &data).unwrap();
     succeeds(copy(&[]));
     assert!(parts_sent(&store).is_empty());
+    assert_stored(&store, "large", &data);
 }
 
 /// Parts from slow storage are read ahead of their requests, a few at a time.

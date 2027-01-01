@@ -125,10 +125,17 @@ fn files_that_are_there_are_compared() {
         for name in FILES {
             assert_eq!(store.contents(name), name.as_bytes());
         }
-        // One may be refused before the next goes, which then waits for the usual way.
-        assert!(store.about("a").ends_with(&["HEAD".into()]));
-        assert!(store.about("b").ends_with(&["HEAD".into(), "PUT".into()]));
-        assert!(store.about("c").ends_with(&["PUT".into()]));
+        // One may be refused before the next goes, which then goes only the usual way.
+        assert!(store.log()[0].starts_with("PUT"), "{:?}", store.log());
+        for (name, either, or) in [
+            ("a", &["PUT", "HEAD"][..], &["HEAD"][..]),
+            ("b", &["PUT", "HEAD", "PUT"], &["HEAD", "PUT"]),
+            // The listing shows that it is not there.
+            ("c", &["PUT"], &["PUT"]),
+        ] {
+            let sent = store.about(name);
+            assert!(sent == either || sent == or, "{name}: {sent:?}");
+        }
         let objects = store.state.objects.lock().unwrap();
         assert_eq!(objects["backup/a"].modified, START);
     }
@@ -163,8 +170,9 @@ fn refused_files_are_copied_as_usual() {
         if has_notes {
             // How many go before the first is refused depends on the time that takes.
             let refused = rest.iter().position(|sent| is_question(sent)).unwrap();
-            assert!(refused > 0);
-            rest.drain(..refused);
+            let refused: Vec<_> = rest.drain(..refused).collect();
+            assert!(!refused.is_empty());
+            assert!(refused.iter().all(|sent| sent.starts_with("PUT")));
         }
         rest.sort();
         (rest, text)
