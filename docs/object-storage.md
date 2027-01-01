@@ -199,8 +199,8 @@ A page of a listing shows up to a thousand objects. For a prefix with more, syq
 lists several ranges of keys at the same time, also if they are all in one
 directory. With a million objects that can take seconds instead of minutes, above
 all from far away. Syq guesses from the names it has seen where a range could
-start, so it sends more list requests than there are pages: about twice as many
-for ten thousand objects, and about a third more for a million. Names that are
+start, so it sends more list requests than there are pages: about three times as
+many for ten thousand objects, and a third more for a million. Names that are
 hard to guess can take more.
 
 A download of one prefix whose directory does not exist yet at the destination

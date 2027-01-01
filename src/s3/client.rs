@@ -1837,53 +1837,12 @@ impl Listing {
 
 /// The most requests one listing sends at a time.
 pub(super) const LISTING_REQUESTS: usize = 32;
-
-/// List every object under a literal prefix with the bounded parallel engine.
-/// `endpoint` is the custom endpoint the client uses, if any: it decides
-/// whether a listing may be divided (`listing::lists_in_byte_order`).
-pub(super) async fn list(
-    client: &Client,
-    endpoint: Option<&str>,
-    bucket: &str,
-    prefix: &str,
-    concurrency: usize,
-) -> Result<Listing> {
-    list_limited(
-        client,
-        endpoint,
-        bucket,
-        prefix,
-        concurrency,
-        ListOptions::default(),
-    )
-    .await
-}
-
-/// Like [`list`], as one of several listings that run at once. Their
-/// requests share `slots`, so together they send no more requests at a time
-/// than `slots` allows.
-pub(super) async fn list_sharing(
-    client: &Client,
-    endpoint: Option<&str>,
-    bucket: &str,
-    prefix: &str,
-    concurrency: usize,
-    slots: &tokio::sync::Semaphore,
-    seen: Option<&super::seen::Seen>,
-) -> Result<Listing> {
-    list_limited(
-        client,
-        endpoint,
-        bucket,
-        prefix,
-        concurrency,
-        ListOptions {
-            slots: Some(slots),
-            seen,
-            ..Default::default()
-        },
-    )
-    .await
+/// The same if it is in ranges, and there can be enough open files. Small prefixes do not
+/// need so many. With more than this, the processor core that takes the names in is the
+/// limit.
+pub(super) fn range_requests() -> usize {
+    let room = super::tuning::small_object_capacity(0).unwrap_or(0);
+    (2 * LISTING_REQUESTS).min(room.max(LISTING_REQUESTS))
 }
 
 #[derive(Default)]
@@ -1910,6 +1869,10 @@ pub(super) struct ListOptions<'a> {
     /// last page has to show that it is the last beyond doubt
     /// ([`super::listing::engine::Page::ensure_decided`]).
     pub decided: bool,
+    /// Whether there can be up to [`range_requests`] at a time, as nothing limits them.
+    pub wide: bool,
+    /// Knows how far away the service is.
+    pub ahead: Option<&'a Ahead>,
     /// Whether not to list in ranges.
     pub without_ranges: bool,
     /// Whether everything is listed again before something is deleted, if this was in
@@ -2016,11 +1979,14 @@ impl std::error::Error for OtherService {}
 /// turn a flat listing into an unbounded walk.
 const LOOKAHEAD_PROBES: usize = 4;
 
-/// Like [`list`], optionally keeping each object's LIST timestamp. With
-/// `matcher`, ignored objects are left out and counted, and an ignored
-/// directory counts once however many objects it holds, as in a filesystem
-/// walk. The listing can then skip ignored directories without enumerating
-/// them.
+/// List every object under a literal prefix with the bounded parallel engine.
+/// `endpoint` is the custom endpoint the client uses, if any: it decides
+/// whether a listing may be divided (`listing::lists_in_byte_order`).
+///
+/// This can keep each object's LIST timestamp. With `matcher`, ignored objects
+/// are left out and counted, and an ignored directory counts once however many
+/// objects it holds, as in a filesystem walk. The listing can then skip ignored
+/// directories without enumerating them.
 pub(super) async fn list_limited(
     client: &Client,
     endpoint: Option<&str>,
@@ -2040,6 +2006,8 @@ pub(super) async fn list_limited(
         again,
         beside,
         decided,
+        wide,
+        ahead,
         without_ranges,
         checked_again,
         each,
@@ -2071,6 +2039,8 @@ pub(super) async fn list_limited(
         order: Option<engine::Order>,
         told_at: Option<&'a str>,
         starts: engine::Starts,
+        most_ranges: Option<usize>,
+        ahead: Option<&'a Ahead>,
         /// Whether its listings have kept to that, and whether there are ranges.
         ordered: AtomicBool,
         ranges: AtomicBool,
@@ -2142,6 +2112,12 @@ pub(super) async fn list_limited(
         }
         fn starts(&self) -> engine::Starts {
             self.starts.clone()
+        }
+        fn most_ranges(&self) -> Option<usize> {
+            self.most_ranges
+        }
+        fn round_trip(&self) -> Option<std::time::Duration> {
+            self.ahead?.round()
         }
         async fn page(
             &self,
@@ -2308,6 +2284,8 @@ pub(super) async fn list_limited(
         order: listing::order(endpoint, bucket).filter(|_| !without_ranges),
         told_at: endpoint.filter(|_| !without_ranges && listing::may_tell_order(endpoint, bucket)),
         starts: engine::Starts::default(),
+        most_ranges: wide.then(|| concurrency.min(range_requests())),
+        ahead,
         ordered: AtomicBool::new(true),
         ranges: AtomicBool::new(false),
         first: std::sync::Mutex::new(first),
@@ -2362,7 +2340,8 @@ pub(super) async fn list_limited(
     }
     let in_ranges = store.order.is_some() && concurrency > 1 && given.each.is_none();
     if in_ranges && !(checked_again && plan.is_some()) {
-        let starts = expected.map(|expected| expected.starts(width));
+        let most = store.most_ranges.filter(|_| !beside).unwrap_or(width);
+        let starts = expected.map(|expected| expected.starts(most));
         store.starts = starts.unwrap_or_default();
     }
     if !store.starts.after.is_empty() {

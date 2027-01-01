@@ -93,7 +93,8 @@ syq cp data --to s3://backups --into archive \
 
 The request count includes checks for whether an object needs copying. It also
 limits how many of the sources you name, on the command line or in a mapping,
-syq looks up at once. Listing a directory takes at most 32 requests at a time.
+syq looks up at once. Listing a directory takes at most 32 requests at a time, or
+64 if syq lists several ranges of its keys and you haven't set a limit.
 Where syq lists the sources before it copies, a lower count lowers that too.
 Other metadata requests count only for individual objects in copies between
 buckets. When `syq mv` moves objects out of S3, its removal step also keeps to
@@ -306,15 +307,16 @@ and with `s3-requests=1` syq lists each prefix without splitting it.
 
 ## Listing
 
-`syq find` and `syq ls` send up to 32 S3 listing requests at a time. Where they
-also need [the metadata or tags of each object](object-storage.md#list-objects), they
-adjust the number of those requests as they run, as copies do. To fix the
-number of requests of both kinds together, use
-`--performance-tuning s3-requests=N` (1–256; larger values count as 256). With
-`s3-requests=1`, `syq find` without a depth lists one request at a time without
-splitting the prefix; see
-[Listing large prefixes](object-storage.md#listing-large-prefixes).
-Filesystem listings have no tuning keys.
+`syq find` and `syq ls` send up to 32 S3 listing requests at a time, or 64 where
+they [list several ranges of keys](object-storage.md#listing-large-prefixes) at
+once. Where they also need [the metadata or tags of each
+object](object-storage.md#list-objects), they adjust the number of those
+requests as they run, as copies do. To fix the number of requests of both kinds
+together, use `--performance-tuning s3-requests=N` (1–256; larger values count
+as 256). With `s3-requests=1`, `syq find` without a depth lists one request at a
+time without splitting the prefix; see [Listing large
+prefixes](object-storage.md#listing-large-prefixes). Filesystem listings have no
+tuning keys.
 
 ## Remembered connection counts
 

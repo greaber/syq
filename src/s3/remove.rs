@@ -250,6 +250,8 @@ struct Lookup<'a> {
     /// The bucket key that selectors are relative to.
     base: String,
     requests: Arc<tuning::Budget>,
+    /// Knows how far away the service is.
+    ahead: &'a client::Ahead,
     /// Another machine signs the requests.
     authorization: Option<&'a Arc<Authorization>>,
 }
@@ -266,6 +268,7 @@ impl<'a> Lookup<'a> {
         args: &'a Args,
         client: &'a Client,
         endpoint: Option<&'a str>,
+        control: &'a tuning::ControlSamples,
         authorization: Option<&'a Arc<Authorization>>,
     ) -> Result<Self> {
         let base = local::key_path(
@@ -290,6 +293,7 @@ impl<'a> Lookup<'a> {
             endpoint,
             base,
             requests: Arc::new(requests),
+            ahead: &control.ahead,
             authorization,
         })
     }
@@ -379,6 +383,7 @@ impl<'a> Lookup<'a> {
                     options.concurrency.min(self.requests.capacity()),
                     client::ListOptions {
                         requests: Some(&self.requests),
+                        ahead: Some(self.ahead),
                         ..Default::default()
                     },
                 )
@@ -566,7 +571,7 @@ fn list_for_move(args: &Args, fd: i32) -> Result<Option<Listed>> {
         )));
         let (client, _, _) = client::connect_authorized(
             &mut options,
-            control,
+            control.clone(),
             uploads,
             authorization.clone(),
             outage,
@@ -588,7 +593,7 @@ fn list_for_move(args: &Args, fd: i32) -> Result<Option<Listed>> {
             elapsed_ms: 0,
         };
         let endpoint = options.endpoint.as_deref();
-        let lookup = Lookup::new(args, &client, endpoint, authorization.as_ref())?;
+        let lookup = Lookup::new(args, &client, endpoint, &control, authorization.as_ref())?;
         let entries = plan(&lookup, &progress, &mut summary).await?;
         if let Some(authorization) = &authorization {
             authorization.finish().await?;
@@ -678,7 +683,7 @@ pub(super) fn run(args: Args) -> Result<i32> {
                 progress.println(&note);
             }
             let endpoint = options.endpoint.as_deref();
-            let lookup = Lookup::new(&args, &client, endpoint, authorization.as_ref())?;
+            let lookup = Lookup::new(&args, &client, endpoint, &control, authorization.as_ref())?;
             let planned = plan(&lookup, &progress, &mut summary).await;
             let mut entries = planned.map_err(listing::before_deleting)?;
             if let Some(listed) = &listed {

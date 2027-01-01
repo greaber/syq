@@ -1970,6 +1970,16 @@ impl Engine {
         }
     }
 
+    /// For any listing of the destination. Its requests are among those of the copy.
+    pub(super) fn destination_listing(&self) -> client::ListOptions<'_> {
+        client::ListOptions {
+            requests: Some(&self.tuning.requests),
+            pending: (self.request_limits() != (None, None)).then_some(&self.pending_listings),
+            ahead: Some(self.tuning.ahead()),
+            ..Default::default()
+        }
+    }
+
     /// Learn which planned destination keys exist, so that new ones need no
     /// HEAD. Pruning lists the destination first, everything under `pruned`
     /// included. Otherwise, where the copy lists its destination, this puts
@@ -3729,15 +3739,19 @@ impl Engine {
         // Without a first page, a request about the name itself runs beside
         // the listing.
         let beside = usize::from(first.is_none());
+        let most = match requests {
+            Some(shared) => shared.limit().saturating_sub(beside),
+            None => client::range_requests(),
+        };
         client::list_limited(
             self.source_client(),
             self.source_endpoint(),
             bucket.unwrap_or(&self.options.bucket),
             prefix,
-            self.source_listing_concurrency()
-                .min(self.source_requests().limit().saturating_sub(beside))
-                .max(1),
+            self.source_listing_concurrency().min(most).max(1),
             client::ListOptions {
+                wide: requests.is_none(),
+                ahead: Some(self.source_ahead()),
                 matcher,
                 retain_times: self.args.selection.expressions.uses_source_s3_time(),
                 slots: None,
