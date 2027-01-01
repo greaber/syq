@@ -2212,17 +2212,16 @@ impl DownloadRoom {
     }
 }
 
-/// The most requests in flight where there is `room` for so many.
+/// The most requests in flight where there is `room` for so many. A fixed number
+/// of them, or of objects, can deliberately make use of descriptors that we would
+/// reserve otherwise.
 pub(super) fn usual_ceiling(room: usize, args: &crate::cli::Args) -> usize {
-    let fixed = args.transfer.tuning_options.is_some_and(|options| {
-        options.s3_requests.is_some() || options.s3_object_workers.is_some()
-    });
-    // Either fixed count can deliberately make use of descriptors
-    // we would reserve when both counts are automatic.
-    match fixed {
-        true => DEFAULT_CEILING,
-        false => room.min(DEFAULT_CEILING),
+    let options = args.transfer.tuning_options;
+    if options.is_some_and(|options| options.s3_requests.is_some()) {
+        return DEFAULT_CEILING;
     }
+    let objects = options.and_then(|options| options.s3_object_workers);
+    room.max(objects.unwrap_or(0)).min(DEFAULT_CEILING)
 }
 
 pub(super) fn small_object_capacity_reserving(

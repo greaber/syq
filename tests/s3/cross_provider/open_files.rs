@@ -1,15 +1,20 @@
-//! Copies of many small files beside one in parts, where syq may open few
-//! files. Each request takes a moment here, so that as many as syq allows are
-//! in flight together. None may fail, as there are no retries.
+//! Copies of files in parts and many small ones, where syq may open few files.
+//! Each request takes a moment here, so that as many as syq allows are in flight
+//! together. None may fail, as there are no retries.
 use super::*;
 
-const SMALL: usize = 600;
+/// The names that files in parts start with and how many there are, the number of
+/// small ones, and how many files syq may open.
+const COPIES: [(&str, usize, usize, libc::rlim_t); 3] = [
+    ("the last", 1, 600, 208),
+    ("first", 24, 300, 208),
+    ("first", 24, 0, 112),
+];
 
-fn files() -> BTreeMap<String, Vec<u8>> {
-    let small = (0..SMALL).map(|i| (format!("{i:03}"), vec![b'a'; i]));
-    small
-        .chain([("large".into(), vec![b'b'; 11 << 20])])
-        .collect()
+fn files(name: &str, large: usize, small: usize) -> BTreeMap<String, Vec<u8>> {
+    let large = (0..large).map(|i| (format!("{name}{i:02}"), vec![b'b'; (6 << 20) + i]));
+    let small = (0..small).map(|i| (format!("small{i:03}"), vec![b'a'; i]));
+    large.chain(small).collect()
 }
 
 fn store(access_key: &'static str, bucket: &str, files: &BTreeMap<String, Vec<u8>>) -> Store {
@@ -21,8 +26,8 @@ fn store(access_key: &'static str, bucket: &str, files: &BTreeMap<String, Vec<u8
     Store::start_counting(access_key, &seeds, Some(Arc::default()))
 }
 
-/// Copy `tree` between these places with 208 open files.
-fn copy(temp: &Path, stores: [&Store; 2], from: &str, to: &str) {
+/// Copy `tree` between these places with so many `open` files.
+fn copy(temp: &Path, stores: [&Store; 2], from: &str, to: &str, open: libc::rlim_t) {
     let mut command = syq(temp);
     configure(&mut command, stores[0], stores[1]);
     command.args(["cp", "--no-progress"]);
@@ -40,7 +45,7 @@ fn copy(temp: &Path, stores: [&Store; 2], from: &str, to: &str) {
     } else {
         ["--into", to]
     });
-    nofile::set_child_nofile_limit(&mut command, 208);
+    nofile::set_child_nofile_limit(&mut command, open);
     let output = command.capture_output().unwrap();
     assert!(
         output.status.success(),
@@ -59,38 +64,55 @@ fn assert_holds(store: &Store, bucket: &str, files: &BTreeMap<String, Vec<u8>>) 
 }
 
 #[test]
-fn an_upload_of_small_files_and_parts_fits_a_low_open_file_limit() {
-    let (temp, files) = (crate::test_support::tempdir().unwrap(), files());
-    std::fs::create_dir(temp.path().join("tree")).unwrap();
-    for (name, data) in &files {
-        std::fs::write(temp.path().join("tree").join(name), data).unwrap();
+fn uploads_of_small_files_and_parts_fit_a_low_open_file_limit() {
+    for (name, large, small, open) in COPIES {
+        let (temp, files) = (
+            crate::test_support::tempdir().unwrap(),
+            files(name, large, small),
+        );
+        std::fs::create_dir(temp.path().join("tree")).unwrap();
+        for (name, data) in &files {
+            std::fs::write(temp.path().join("tree").join(name), data).unwrap();
+        }
+        let source = store("source-key", "data", &BTreeMap::new());
+        let destination = store("destination-key", "backup", &BTreeMap::new());
+        let stores = [&source, &destination];
+        copy(temp.path(), stores, "tree", "dst://backup", open);
+        assert_holds(&destination, "backup", &files);
     }
-    let source = store("source-key", "data", &BTreeMap::new());
-    let destination = store("destination-key", "backup", &BTreeMap::new());
-    copy(temp.path(), [&source, &destination], "tree", "dst://backup");
-    assert_holds(&destination, "backup", &files);
 }
 
 #[test]
-fn a_download_of_small_files_and_parts_fits_a_low_open_file_limit() {
-    let (temp, files) = (crate::test_support::tempdir().unwrap(), files());
-    let source = store("source-key", "data", &files);
-    let destination = store("destination-key", "backup", &BTreeMap::new());
-    copy(temp.path(), [&source, &destination], "src://data", "out");
-    for (name, data) in &files {
-        let copied = std::fs::read(temp.path().join("out/tree").join(name)).unwrap();
-        assert!(copied == *data, "{name}");
+fn downloads_of_small_files_and_parts_fit_a_low_open_file_limit() {
+    for (name, large, small, open) in COPIES {
+        let (temp, files) = (
+            crate::test_support::tempdir().unwrap(),
+            files(name, large, small),
+        );
+        let source = store("source-key", "data", &files);
+        let destination = store("destination-key", "backup", &BTreeMap::new());
+        let stores = [&source, &destination];
+        copy(temp.path(), stores, "src://data", "out", open);
+        for (name, data) in &files {
+            let copied = std::fs::read(temp.path().join("out/tree").join(name)).unwrap();
+            assert!(copied == *data, "{name}");
+        }
     }
 }
 
 #[test]
 fn copies_between_buckets_of_small_files_and_parts_fit_a_low_open_file_limit() {
-    let (temp, files) = (crate::test_support::tempdir().unwrap(), files());
-    let source = store("source-key", "data", &files);
-    let destination = store("destination-key", "backup", &BTreeMap::new());
-    let stores = [&source, &destination];
-    copy(temp.path(), stores, "src://data", "dst://backup");
-    assert_holds(&destination, "backup", &files);
-    copy(temp.path(), stores, "src://data", "src://backup");
-    assert_holds(&source, "backup", &files);
+    for (name, large, small, open) in COPIES {
+        let (temp, files) = (
+            crate::test_support::tempdir().unwrap(),
+            files(name, large, small),
+        );
+        let source = store("source-key", "data", &files);
+        let destination = store("destination-key", "backup", &BTreeMap::new());
+        let stores = [&source, &destination];
+        copy(temp.path(), stores, "src://data", "dst://backup", open);
+        assert_holds(&destination, "backup", &files);
+        copy(temp.path(), stores, "src://data", "src://backup", open);
+        assert_holds(&source, "backup", &files);
+    }
 }
