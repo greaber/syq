@@ -777,6 +777,41 @@ fn a_rerun_of_an_upload_needs_only_the_listing() {
     }
 }
 
+/// What syq remembers of a target from before it was gone says nothing about who has
+/// made it anew, right after syq has found none.
+#[test]
+fn a_new_target_is_not_what_an_earlier_copy_has_left() {
+    const AWAY: &str = "away/";
+    for prune in [&[][..], &["--prune"]] {
+        for late in [false, true] {
+            let store = uploaded(20);
+            let mut objects = store.state.objects.lock().unwrap();
+            let moved = std::mem::take(&mut *objects).into_iter();
+            *objects = moved.map(|(key, o)| (format!("{AWAY}{key}"), o)).collect();
+            drop(objects);
+            if late {
+                *store.state.then.lock().unwrap() = Some(|_, objects| {
+                    for (key, object) in std::mem::take(objects) {
+                        let key = key.strip_prefix(AWAY).unwrap_or(&key);
+                        objects.insert(key.to_owned(), object);
+                    }
+                });
+            }
+            store.state.log.lock().unwrap().clear();
+            let new = ["tree", "--to", "s3://bucket", "--into-new", "backup"];
+            let markers = ["--s3-directory-markers", "none"];
+            let output = store.run(&[&new[..], &markers, prune].concat());
+            let log = store.state.log.lock().unwrap().clone();
+            let case = format!("{prune:?} {late}\n{}\n{log:?}", output_text(&output));
+            assert_eq!(output.status.success(), !late, "{case}");
+            assert!(!case.contains("matched"), "{case}");
+            let count = |kind| log.iter().filter(|r| r.starts_with(kind)).count();
+            assert_eq!(count("PUT backup/tree/"), 20, "{case}");
+            assert_eq!(count("HEAD backup/tree/"), 0, "{case}");
+        }
+    }
+}
+
 /// Directories have marker objects, and a symlink is stored as its target.
 #[test]
 fn a_rerun_of_a_whole_tree_needs_only_the_listing() {

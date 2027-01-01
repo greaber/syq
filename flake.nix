@@ -20,6 +20,13 @@
           pkgs = import nixpkgs { inherit system; overlays = [ rust-overlay.overlays.default ]; };
           lib = pkgs.lib;
           toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+          # LLVM's indexed profile format must match the pinned compiler.
+          rust = (builtins.fromTOML (builtins.readFile ./rust-toolchain.toml)).toolchain.channel;
+          target = pkgs.stdenv.hostPlatform.rust.rustcTarget;
+          llvm = "${pkgs.rust-bin.stable.${rust}.llvm-tools-preview}/lib/rustlib/${target}/bin";
+          useProfile = cache: lib.optionalAttrs (system == "x86_64-linux") {
+            SYQ_LIBRARY_PROFILE = "${cache}/libraries.profdata";
+          };
           craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
           manifest = builtins.fromTOML (builtins.readFile ./Cargo.toml);
           syqVersion =
@@ -39,10 +46,24 @@
           '';
           # Keep Cargo's flags stable across Nix sandbox directories. Apply
           # path normalization inside wrappers so cached dependencies stay fresh.
-          rustcWrapper = pkgs.writeShellScript "syq-release-rustc" ''
+          # Cargo passes --target only for the target, excluding host tools.
+          # The placeholder workspace crates must use the final build's flags.
+          rustcWrapper = pkgs.writeShellScript "syq-release-rustc"
+            ((lib.optionalString (system == "x86_64-linux") ''
+              case "$CARGO_PKG_NAME" in
+                ""|syq|syq-*) ;;
+                *)
+                  for arg do
+                    if [ "$arg" = --target ] && [ -n "''${SYQ_LIBRARY_PROFILE-}" ]; then
+                      set -- "$@" -Cprofile-use="$SYQ_LIBRARY_PROFILE"
+                      break
+                    fi
+                  done ;;
+              esac
+            '') + ''
             exec "$@" --remap-path-prefix="$NIX_BUILD_TOP"=/build \
               ${lib.optionalString pkgs.stdenv.isDarwin ''-C link-arg=-Wl,-oso_prefix,"$NIX_BUILD_TOP/"''}
-          '';
+          '');
           cWrapper = compiler: pkgs.writeShellScript "syq-release-${compiler}" ''
             exec ${pkgs.stdenv.cc}/bin/${compiler} \
               -ffile-prefix-map="$NIX_BUILD_TOP"=/build "$@"
@@ -71,7 +92,7 @@
                 "-USQLITE_ENABLE_RTREE" "-USQLITE_ENABLE_LOAD_EXTENSION"
                 "-DSQLITE_OMIT_LOAD_EXTENSION" "-DSQLITE_OMIT_DEPRECATED"
               ];
-              CARGO_BUILD_TARGET = pkgs.stdenv.hostPlatform.rust.rustcTarget;
+              CARGO_BUILD_TARGET = target;
               RUSTC_WRAPPER = rustcWrapper;
               CC = cWrapper "cc";
               CXX = cWrapper "c++";
@@ -122,6 +143,7 @@
                 else withWorkspacePkg;
           });
           release-deps = depsLib.buildDepsOnly (releaseArgs // {
+            env = releaseArgs.env // useProfile (builtins.placeholder "out");
             version = "0.0.0";
             src = lib.fileset.toSource {
               root = ./.;
@@ -134,6 +156,47 @@
             cargoVendorDir = craneLib.vendorCargoDeps { src = releaseArgs.src; };
             # Only release dependencies are needed, not cargo-check metadata.
             buildPhaseCargoCommand = "cargoWithProfile build --locked --bin syq";
+          } // lib.optionalAttrs (system == "x86_64-linux") {
+            # Cargo records the absolute profile path in each library's
+            # dep-info. Cache it alongside the libraries at that same path,
+            # so a warm build never needs LLVM tools or a dependency rebuild.
+            preBuild = ''
+              mkdir -p "$out"
+              ${pkgs.zstd}/bin/zstd -q -dc ${./nix/linux-x86_64.txt.zst} > "$TMPDIR/counts"
+              ${llvm}/llvm-profdata merge --num-threads=1 "$TMPDIR/counts" -o "$SYQ_LIBRARY_PROFILE"
+            '';
+            # Compare the 100 functions with the busiest blocks with the
+            # compiled symbols. LLVM prefixes local names with their codegen
+            # unit. Inlining can hide symbols, so this is only an estimate.
+            postBuild = ''
+              if ${llvm}/llvm-profdata show --topn=100 "$SYQ_LIBRARY_PROFILE" \
+                | sed -n 's/^  \(.*\), max count = [0-9]*$/\1/p' \
+                | LC_ALL=C sort -u > "$TMPDIR/hot" &&
+                matched=$(${llvm}/llvm-nm --quiet --defined-only -j -A \
+                  "''${CARGO_TARGET_DIR:-target}/$CARGO_BUILD_TARGET/$CARGO_PROFILE/deps/"*.rlib \
+                  | sed -nE 's#^.*[.]rlib:[^.]*[.]([^:]*)[.]rcgu[.]o: (.*)$#\2\n\1;\2#p' \
+                  | LC_ALL=C sort -u | LC_ALL=C comm -12 "$TMPDIR/hot" - | wc -l)
+              then
+                echo "Release libraries contain $matched of the 100 hottest profile names."
+                if [ "$matched" -lt 75 ]; then
+                  echo "warning: review the profile with scripts/train-release-profile.py" >&2
+                fi
+              else
+                echo "warning: could not check release profile coverage" >&2
+              fi
+            '';
+            # Only built on request by scripts/train-release-profile.py.
+            passthru.trainer = craneLib.buildPackage (releaseArgs // {
+              cargoArtifacts = null;
+              env = releaseArgs.env // {
+                RUSTFLAGS = releaseArgs.env.RUSTFLAGS + " -Cprofile-generate=.";
+              };
+              postInstall = ''
+                mv "$out/bin/syq" "$out/bin/syq-instrumented"
+                ln -s ${llvm}/llvm-profdata ${pkgs.zstd}/bin/zstd "$out/bin/"
+                ln -s ${pkgs.caddy}/bin/caddy ${pkgs.openssl.bin}/bin/openssl "$out/bin/"
+              '';
+            });
           });
           # A workspace version bump during release preparation restores
           # the tagged identity. Until then these optimized binaries need
@@ -146,7 +209,7 @@
           release = craneLib.buildPackage (releaseArgs // {
             cargoArtifacts = release-deps;
             allowSubstitutes = false;
-            env = releaseArgs.env // {
+            env = releaseArgs.env // useProfile release-deps // {
               SYQ_RELEASE_PUBLIC_KEY = lib.strings.trim (builtins.readFile ./src/release-public-key.txt);
             } // (if sourceOnly then {
               SYQ_NIX_REVISION = revision;

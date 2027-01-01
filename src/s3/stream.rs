@@ -45,6 +45,9 @@ pub(crate) struct Session {
     /// The destination rejected an upload without a checksum; send Content-MD5.
     content_md5: std::sync::atomic::AtomicBool,
     source_version: SourceVersion,
+    /// The callbacks of a mapping write to a directory that must be new. There was
+    /// none when syq looked, so what is in it now is someone else's.
+    container_is_new: AtomicBool,
 }
 impl Session {
     /// `streams` can run at once, of so many `in_all`. There is room for so
@@ -103,6 +106,7 @@ impl Session {
             cancellation,
             bandwidth: controls.bandwidth(),
             content_md5: content_md5.into(),
+            container_is_new: AtomicBool::new(false),
         })
     }
     pub(crate) fn share_admission(&mut self, other: &Self) {
@@ -158,6 +162,11 @@ impl Session {
     pub(crate) fn ends(&self) -> impl Drop + use<> {
         window::Ends(self.window.clone())
     }
+    /// The callbacks of a mapping to this destination don't know of its placement.
+    pub(crate) fn ensure_replaces_nothing(&self, args: &crate::cli::Args) -> Result<()> {
+        self.options
+            .ensure_replaces_nothing(args.copy_policy.if_exists, args.native.target_existence)
+    }
     pub(crate) async fn check_container(
         &self,
         path: &[u8],
@@ -186,6 +195,8 @@ impl Session {
             },
             "S3 destination container existence condition failed"
         );
+        let new = existence == crate::cli::Existence::New;
+        self.container_is_new.store(new, Relaxed);
         Ok(())
     }
     pub(crate) async fn callback(
@@ -597,8 +608,15 @@ pub(crate) fn source_key(path: &[u8], base: Option<&[u8]>) -> Result<String> {
 
 async fn check_placement(client: &Client, plan: &Plan<'_>) -> Result<()> {
     use crate::cli::Existence;
+    // Only the write may find what someone else has put there since.
+    if plan.session.container_is_new.load(Relaxed) {
+        return Ok(());
+    }
     let existence = plan.placement.existence;
     let report = &plan.controls.report;
+    let kept = report.only_new.then_some(crate::cli::IfExists::Keep);
+    plan.options
+        .ensure_replaces_nothing(kept.or(plan.controls.metadata.if_exists), existence)?;
     let policy = report.only_new || report.only_existing;
     let inspect_placement = existence != Existence::Any || policy;
     let reject_existing = plan.controls.metadata.if_exists == Some(crate::cli::IfExists::Error);
@@ -649,6 +667,9 @@ async fn check_placement(client: &Client, plan: &Plan<'_>) -> Result<()> {
         {
             bail!("S3 destination existence condition failed");
         }
+        if existence == Existence::New {
+            return Ok(());
+        }
         if policy {
             let final_present = if container {
                 let head = client::head_output(client, &plan.options.bucket, &plan.key, None);
@@ -670,12 +691,7 @@ async fn check_placement(client: &Client, plan: &Plan<'_>) -> Result<()> {
             bail!("S3 destination is a prefix, not an object");
         }
     }
-    // A successfully checked new container has no children. Conditional
-    // publication protects against a child appearing after that inspection.
-    if container
-        && !policy
-        && (plan.controls.metadata.skip_newer || (reject_existing && existence != Existence::New))
-    {
+    if container && !policy && (plan.controls.metadata.skip_newer || reject_existing) {
         let head = client::head_output(client, &plan.options.bucket, &plan.key, None);
         let head = window.request(head).await;
         final_head = if plan.controls.metadata.skip_newer {
@@ -712,7 +728,9 @@ async fn check_placement(client: &Client, plan: &Plan<'_>) -> Result<()> {
 /// `--if-exists=error-if-different` compares an existing object with the
 /// uploaded parts after the stream's bytes are gone, so keep a digest of each.
 fn comparison_digest(plan: &Plan<'_>, data: &[u8]) -> Option<String> {
-    (plan.controls.metadata.if_exists == Some(crate::cli::IfExists::ErrorIfDifferent)).then(|| {
+    let policy = plan.controls.metadata.if_exists;
+    let compares = policy == Some(crate::cli::IfExists::ErrorIfDifferent) && !is_new(plan);
+    compares.then(|| {
         crate::hashing::Digest::hash_bytes(crate::hashing::HashAlgorithm::Blake3, data).value
     })
 }
@@ -898,7 +916,7 @@ async fn upload(
         drop((request, socket));
         if let Err(error) = published {
             if protects_existing(plan)
-                && plan.placement.existence != crate::cli::Existence::New
+                && !is_new(plan)
                 && error
                     .raw_response()
                     .is_some_and(|r| r.status().as_u16() == 412)
@@ -1001,7 +1019,7 @@ async fn upload(
     let published = plan.session.window.request(publish).await;
     if let Err(error) = published {
         if protects_existing(plan)
-            && plan.placement.existence != crate::cli::Existence::New
+            && !is_new(plan)
             && error
                 .raw_response()
                 .is_some_and(|r| r.status().as_u16() == 412)
@@ -1027,10 +1045,15 @@ async fn upload(
     Ok(())
 }
 
-fn must_be_new(plan: &Plan<'_>) -> bool {
+/// Whether nothing was at the target.
+fn is_new(plan: &Plan<'_>) -> bool {
     plan.placement.existence == crate::cli::Existence::New
-        || plan.controls.report.only_new
-        || protects_existing(plan)
+        || plan.session.container_is_new.load(Relaxed)
+}
+
+/// Whether the write is refused if an object is there by then.
+fn must_be_new(plan: &Plan<'_>) -> bool {
+    is_new(plan) || plan.controls.report.only_new || protects_existing(plan)
 }
 
 fn protects_existing(plan: &Plan<'_>) -> bool {

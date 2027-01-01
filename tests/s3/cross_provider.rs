@@ -1232,11 +1232,13 @@ fn serve_store(
                 let error = b"<Error><Code>InvalidArgument</Code></Error>";
                 return reply(&mut socket, 400, &[], error, false);
             }
-            let must_be_new = if service.ends_with(".cloudflarestorage.com") {
-                let condition = headers.get("cf-copy-destination-if-none-match");
-                condition.is_some_and(|v| v == "*")
-            } else {
-                google && must_be_new
+            // Cloudflare ignores the usual condition for a copy.
+            let must_be_new = match service.ends_with(".cloudflarestorage.com") {
+                true => {
+                    let condition = headers.get("cf-copy-destination-if-none-match");
+                    condition.is_some_and(|v| v == "*")
+                }
+                false => must_be_new,
             };
             let mut state = state.lock().unwrap();
             let there = state.objects.contains_key(&(bucket.clone(), key.clone()));
@@ -3186,6 +3188,9 @@ mod new_directory;
 
 #[path = "cross_provider/google.rs"]
 mod google;
+
+#[path = "cross_provider/backblaze.rs"]
+mod backblaze;
 
 #[path = "cross_provider/unreadable_versions.rs"]
 mod unreadable_versions;

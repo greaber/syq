@@ -484,6 +484,30 @@ impl Options {
             || self.is_google()
     }
 
+    /// Refuse a copy to Backblaze B2 that must not replace objects. The service cannot
+    /// create an object only if there is none, and refuses each write that asks for it,
+    /// a large one once all of it is sent. An endpoint that the AWS settings name, or
+    /// another machine, is known once the copy has connected.
+    pub fn ensure_replaces_nothing(
+        &self,
+        if_exists: Option<crate::cli::IfExists>,
+        existence: crate::cli::Existence,
+    ) -> Result<()> {
+        use crate::cli::{Existence, IfExists};
+        let option = match if_exists {
+            _ if existence == Existence::New => "--as-new or --into-new",
+            Some(IfExists::Keep) => "--if-exists=keep",
+            Some(IfExists::Error) => "--if-exists=error",
+            Some(IfExists::ErrorIfDifferent) => "--if-exists=error-if-different",
+            _ => return Ok(()),
+        };
+        anyhow::ensure!(
+            self.route == Route::Download || !self.is_backblaze(),
+            "cannot use {option} with Backblaze B2: it has no way to create a file only if nothing is there yet"
+        );
+        Ok(())
+    }
+
     pub fn is_google(&self) -> bool {
         self.endpoint_host()
             .is_some_and(|host| host.ends_with(".googleapis.com"))
@@ -1007,6 +1031,52 @@ mod directory_marker_tests {
                 expected,
                 "{endpoint}"
             );
+        }
+    }
+
+    #[test]
+    fn only_uploads_to_backblaze_are_refused_for_what_it_cannot_protect() {
+        use crate::cli::{Existence, IfExists};
+        const BACKBLAZE: &str = "https://s3.us-west-004.backblazeb2.com";
+        const TIGRIS: &str = "https://t3.storage.dev";
+        for (endpoint, upload, if_exists, existence, refused) in [
+            (BACKBLAZE, true, IfExists::Keep, Existence::Any, true),
+            (BACKBLAZE, true, IfExists::Error, Existence::Any, true),
+            (
+                BACKBLAZE,
+                true,
+                IfExists::ErrorIfDifferent,
+                Existence::Any,
+                true,
+            ),
+            (BACKBLAZE, true, IfExists::Update, Existence::New, true),
+            (BACKBLAZE, true, IfExists::Update, Existence::Any, false),
+            (
+                BACKBLAZE,
+                true,
+                IfExists::Update,
+                Existence::Existing,
+                false,
+            ),
+            (
+                BACKBLAZE,
+                true,
+                IfExists::UpdateIfOlder,
+                Existence::Any,
+                false,
+            ),
+            (BACKBLAZE, false, IfExists::Keep, Existence::New, false),
+            (TIGRIS, true, IfExists::Keep, Existence::New, false),
+        ] {
+            let endpoint = format!("--s3-endpoint={endpoint}");
+            let args = match upload {
+                true => parse(&["cp", "a", "--to", "s3://bucket", "--as", "b", &endpoint]),
+                false => parse(&["cp", "a", "--from", "s3://bucket", "--as", "b", &endpoint]),
+            };
+            let options = args.unwrap().storage.options.unwrap();
+            let result = options.ensure_replaces_nothing(Some(if_exists), existence);
+            let case = format!("{endpoint} {upload} {if_exists:?} {existence:?}");
+            assert_eq!(result.is_err(), refused, "{case}");
         }
     }
 
