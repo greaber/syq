@@ -3857,7 +3857,8 @@ impl Engine {
         let mapped = self.args.mapping.input.is_some();
         let several = locations.len() > 1 && self.options.source_version.is_none();
         let download = self.options.route == Route::Download;
-        let direct_names = self.direct_source_checks(locations);
+        let direct_names =
+            std::sync::atomic::AtomicUsize::new(self.direct_source_checks(locations));
         let named = download && locations.iter().any(|l| !explicit_directory(l.selection));
         let most = if mapped {
             lookup_room()
@@ -3876,6 +3877,7 @@ impl Engine {
         let target: Arc<str> = destination_prefix.into();
         let lookups = selectors.map(|selector| {
             let (engine, base, matcher) = (self.clone(), base.clone(), matcher.clone());
+            let direct_names = direct_names.load(Relaxed);
             let (destination, target) = (destination.cloned(), target.clone());
             let start = early.take();
             async move {
@@ -4012,6 +4014,15 @@ impl Engine {
                 early,
                 started,
             ) = selector?;
+            // Large reads use HTTP/1.1. Use the remaining checks to
+            // establish connections that the reads can reuse.
+            if !self.args.dry_run
+                && exact
+                    .as_ref()
+                    .is_some_and(|object| object.size > super::tuning::FIRST_TRIP)
+            {
+                direct_names.store(0, Relaxed);
+            }
             start = start.or(started);
             let (mut first, early) = match early {
                 Some(Early::Page(page)) => (Some(page), None),

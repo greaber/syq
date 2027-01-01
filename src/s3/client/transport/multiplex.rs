@@ -499,7 +499,9 @@ impl Pools {
             } else {
                 (list || state.active > INDEPENDENT) && state.opening == 0
             }
-        } else if spread && !replacement {
+        } else if spread && !replacement && extra_reads != Some(0) {
+            // On a short filtered plan an available stream can finish
+            // the copy before another connection would be ready.
             true
         } else if let Some(limit) = limit {
             limit > 0 && (!opening || paths.saturating_mul(limit) < state.active)

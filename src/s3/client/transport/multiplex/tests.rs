@@ -1235,6 +1235,17 @@ async fn source_heads_can_negotiate_a_connection_for_the_files_to_follow() {
     // A filter can leave fewer reads than would justify probing for HTTP/2.
     // The checks have already negotiated it.
     peer.ahead.named_downloads(640);
+    // A second read still fits. Growing the pool for it would add two
+    // round trips to the last few reads of a filtered copy.
+    whole_object(4096, async {
+        let get = Request::get(&peer.url).body(SdkBody::empty()).unwrap();
+        let first = peer.pools.choose(&get).unwrap();
+        let second = peer.pools.choose(&get).unwrap();
+        let socket = first.socket.as_ref().expect("reuse the lookup connection");
+        let next = second.socket.as_ref().expect("reuse its spare stream");
+        assert!(Arc::ptr_eq(socket, next));
+    })
+    .await;
     let read = peer.get().await;
     assert_eq!(read.headers().get("socket"), Some("0"));
     ByteStream::new(read.into_body()).collect().await.unwrap();
