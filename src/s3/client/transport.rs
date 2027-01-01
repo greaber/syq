@@ -392,9 +392,9 @@ pub(in crate::s3) fn part_try<F: Future>(
 }
 /// The same with the request, as a helper needs it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Doubled(pub u32);
+pub(in crate::s3) struct Doubled(pub u32);
 impl Doubled {
-    pub(super) fn current() -> Option<Self> {
+    pub fn current() -> Option<Self> {
         DOUBLED
             .try_with(|doubled| *doubled)
             .ok()

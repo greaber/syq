@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::atomic::AtomicBool, time::Duration};
 #[cfg(test)]
 pub(super) mod for_tests {
-    pub(in crate::s3) use super::transport::{certified, http_client_for};
+    pub(in crate::s3) use super::transport::{certified, http_client_for, Doubled};
 }
 use transport::http_client_for;
 pub(super) use transport::{

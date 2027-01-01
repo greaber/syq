@@ -202,6 +202,33 @@ pub(super) mod tests {
         assert_eq!(result.unwrap_err().code(), Some("BadDigest"));
     }
 
+    /// A part has longer each time, and the last time as long as any.
+    #[tokio::test(start_paused = true)]
+    async fn each_try_at_a_part_knows_how_many_have_failed() {
+        use crate::s3::client::for_tests::Doubled;
+        let (flag, outage) = (AtomicBool::new(false), Default::default());
+        for (part, retries, known) in [
+            (Some(1), 2, &[Some(0), Some(1), Some(u32::MAX)][..]),
+            (Some(1), 0, &[Some(u32::MAX)]),
+            (None, 1, &[None, None]),
+        ] {
+            let upload = Upload {
+                part,
+                retries,
+                ..upload(&flag, &outage)
+            };
+            let tries = std::sync::Mutex::new(Vec::new());
+            let send = |_| async {
+                let doubled = Doubled::current().map(|Doubled(doubled)| doubled);
+                tries.lock().unwrap().push(doubled);
+                Ok(Err::<(), _>(error(500, "InternalError")))
+            };
+            let sent = upload.send(async { unreachable!() }, send).await.unwrap();
+            assert!(sent.is_err());
+            assert_eq!(*tries.lock().unwrap(), known);
+        }
+    }
+
     /// The parts of an upload that the service cannot store all fail, which
     /// is no outage by itself. Once it has stored one, it can be.
     #[tokio::test(start_paused = true)]
