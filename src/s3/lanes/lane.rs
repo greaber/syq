@@ -11,8 +11,8 @@
 use super::{
     connection::Connection,
     exchange::{
-        processor_time, Answer, Answers, Exchange, Lost, Reply, Request, Requests, Work, BATCH,
-        BATCH_BYTES,
+        processor_time, Answer, Answers, Exchange, Lost, Order, Reply, Request, Requests, Work,
+        BATCH, BATCH_BYTES,
     },
     http1::{self, Body},
     pace::{self, Observed, Pace, Tally, OLD_ROUNDS, ROUNDS},
@@ -1108,7 +1108,7 @@ impl<W: Work> Link<W> {
             let end = answers.bytes.len();
             let mut sent = self.sent.pop_front().expect("it is there");
             let work = &shared.exchange.work;
-            let fits = work.fits(&mut sent.job, head.status, &input[..head.length]);
+            let order = work.look_at(&mut sent.job, head.status, &input[..head.length]);
             if sent.behind && !shared.goes_on.load(Relaxed) {
                 shared.goes_on.store(true, Relaxed);
             }
@@ -1150,9 +1150,16 @@ impl<W: Work> Link<W> {
                 // The rest would come before the next answer.
                 return Err(malformed(TOO_LONG));
             }
-            if !fits {
-                let other = http1::Malformed("the one before it was about something else");
-                return Err(malformed(other));
+            match order {
+                Order::Kept => {}
+                Order::Doubtful => {
+                    self.closing = true;
+                    self.retire();
+                }
+                Order::Broken => {
+                    let other = http1::Malformed("the one before it was about something else");
+                    return Err(malformed(other));
+                }
             }
             if head.closes {
                 // It takes this many on a connection, or has had enough for another reason.

@@ -196,7 +196,7 @@ impl<const READS: bool> Work for Fake<READS> {
     fn prepare(&self, _: usize, _: &mut Requests<Self::Job>) -> Prepared {
         unreachable!()
     }
-    fn fits(&self, _: &mut Self::Job, _: u16, _: &[u8]) -> bool {
+    fn look_at(&self, _: &mut Self::Job, _: u16, _: &[u8]) -> Order {
         unreachable!()
     }
     fn finish(&self, _: &mut Answers<Self::Job>) {

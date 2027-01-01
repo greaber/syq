@@ -168,16 +168,23 @@ impl Work for Uploads {
         prepared
     }
 
-    fn fits(&self, job: &mut Self::Job, status: u16, head: &[u8]) -> bool {
+    fn look_at(&self, job: &mut Self::Job, status: u16, head: &[u8]) -> Order {
         if !(200..300).contains(&status) {
-            return true;
+            return Order::Kept;
         }
         job.sent.receipt = self.receipts.look_at(head, &job.sent.sums);
+        if job.sent.receipt == Receipt::AnotherSum {
+            // That takes its time, but otherwise nobody would know yet whether what comes next counts.
+            if let Ok(contents) = Self::contents(&mut None, job.what()) {
+                job.sent.receipt = self.receipts.compare(head, &contents);
+            }
+        }
         match job.sent.receipt {
-            Receipt::Fits | Receipt::Silent | Receipt::AnotherSum => true,
+            Receipt::Fits | Receipt::Silent | Receipt::AnotherSum => Order::Kept,
             // Nobody can mistake the answer to one that went alone.
-            Receipt::Unclear => job.alone,
-            Receipt::OtherEtag | Receipt::OtherContents => false,
+            Receipt::Unclear if job.alone => Order::Kept,
+            Receipt::Unclear | Receipt::OtherEtag => Order::Doubtful,
+            Receipt::OtherContents => Order::Broken,
         }
     }
 

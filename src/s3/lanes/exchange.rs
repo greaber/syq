@@ -92,6 +92,19 @@ pub(in crate::s3) enum Prepared {
     None(Option<Instant>),
 }
 
+/// What an answer says about those that come after it on its connection. Only their order tells which
+/// request each is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::s3) enum Order {
+    /// Nothing speaks against it.
+    Kept,
+    /// It may not be kept. So the connection gets no other requests. But what is on its way has its
+    /// answers, each of which shows for itself whether it can be believed.
+    Doubtful,
+    /// This one was for another request.
+    Broken,
+}
+
 /// What is to be done with files.
 pub(in crate::s3) trait Work: Send + Sync + 'static {
     type Job: Send + 'static;
@@ -102,9 +115,8 @@ pub(in crate::s3) trait Work: Send + Sync + 'static {
     fn expects(&self, job: &Self::Job) -> usize;
     /// Make requests for the next jobs, about `most` of them.
     fn prepare(&self, most: usize, requests: &mut Requests<Self::Job>) -> Prepared;
-    /// Look at the `head` of an answer to a job. Returns false if it is about something else. Then
-    /// those that come after it on its connection can be as well.
-    fn fits(&self, job: &mut Self::Job, status: u16, head: &[u8]) -> bool;
+    /// Look at the `head` of an answer to a job.
+    fn look_at(&self, job: &mut Self::Job, status: u16, head: &[u8]) -> Order;
     /// Do what is left to do for jobs once their answers are there.
     fn finish(&self, answers: &mut Answers<Self::Job>);
     /// How many jobs have yet to be prepared, as far as that is known.
@@ -126,8 +138,8 @@ impl<W: Work> Work for Arc<W> {
     fn prepare(&self, most: usize, requests: &mut Requests<Self::Job>) -> Prepared {
         (**self).prepare(most, requests)
     }
-    fn fits(&self, job: &mut Self::Job, status: u16, head: &[u8]) -> bool {
-        (**self).fits(job, status, head)
+    fn look_at(&self, job: &mut Self::Job, status: u16, head: &[u8]) -> Order {
+        (**self).look_at(job, status, head)
     }
     fn finish(&self, answers: &mut Answers<Self::Job>) {
         (**self).finish(answers);

@@ -73,10 +73,14 @@ impl Work for Numbers {
             false => Prepared::Some,
         }
     }
-    fn fits(&self, job: &mut u32, _: u16, head: &[u8]) -> bool {
-        // Services do not send that to others.
-        let other = format!("x-not-for: {job}\r\n");
-        !String::from_utf8_lossy(head).contains(&other)
+    fn look_at(&self, _: &mut u32, _: u16, head: &[u8]) -> Order {
+        // No service says that.
+        let head = String::from_utf8_lossy(head);
+        match head.contains("x-order: broken") {
+            true => Order::Broken,
+            false if head.contains("x-order: doubtful") => Order::Doubtful,
+            false => Order::Kept,
+        }
     }
     fn finish(&self, answers: &mut Answers<u32>) {
         assert!(!self.panics, "as it should");
@@ -528,8 +532,7 @@ async fn nothing_counts_that_comes_after_an_answer_to_something_else() {
         while let Some(asked) = visitor.asks().await {
             tokio::time::sleep(Duration::from_millis(1)).await;
             if asked.number % 50 == 7 && asked.others > 0 {
-                let header = format!("x-not-for: {}\r\n", asked.number);
-                visitor.answers(&asked, &header).await;
+                visitor.answers(&asked, "x-order: broken\r\n").await;
                 // What others get from now on would be wrong.
                 while let Some(asked) = visitor.asks().await {
                     let wrong = Asked {
@@ -552,6 +555,49 @@ async fn nothing_counts_that_comes_after_an_answer_to_something_else() {
         !work.lost.lock().unwrap().is_empty(),
         "others were behind them"
     );
+}
+
+/// A service may not say the same of all objects. That must not cost others anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_in_doubt_gets_nothing_new_and_loses_nothing() {
+    const COUNT: u32 = 300;
+    let (new, others) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (seen, behind) = (new.clone(), others.clone());
+    let port = service(move |mut visitor| {
+        let (new, others) = (new.clone(), others.clone());
+        async move {
+            while let Some(asked) = visitor.asks().await {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                if asked.number % 10 != 7 {
+                    visitor.answers(&asked, "").await;
+                    continue;
+                }
+                visitor.answers(&asked, "x-order: doubtful\r\n").await;
+                // These are on their way already.
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let mut rest = Vec::new();
+                let soon = Duration::from_millis(5);
+                while let Ok(Some(asked)) = tokio::time::timeout(soon, visitor.asks()).await {
+                    rest.push(asked);
+                }
+                others.fetch_add(rest.len(), Relaxed);
+                for asked in rest {
+                    visitor.answers(&asked, "").await;
+                }
+                while visitor.asks().await.is_some() {
+                    new.fetch_add(1, Relaxed);
+                }
+                return;
+            }
+        }
+    })
+    .await;
+    let work = numbers(COUNT);
+    run(&work, port, 2).await;
+    assert_eq!(answered(&work), expected(COUNT));
+    assert!(work.lost.lock().unwrap().is_empty());
+    assert!(behind.load(Relaxed) > 10, "others were behind them");
+    assert_eq!(seen.load(Relaxed), 0);
 }
 
 /// Files can take a while to come, and connections are there before.

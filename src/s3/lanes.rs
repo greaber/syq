@@ -25,7 +25,7 @@ mod template;
 
 #[cfg(test)]
 pub(super) use exchange::Reply;
-pub(super) use exchange::{Answer, Answers, Lost, Prepared, Request, Requests, Work};
+pub(super) use exchange::{Answer, Answers, Lost, Order, Prepared, Request, Requests, Work};
 pub(super) use http1::{headers, time};
 pub(super) use intact::{are_intact, Receipt, Receipts, Sums};
 pub(super) use replay::{Ending, Verdict};

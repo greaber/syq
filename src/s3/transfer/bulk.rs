@@ -8,8 +8,8 @@ use super::*;
 use crate::rooted::HeldParent;
 use crate::s3::{
     lanes::{
-        self, Answer, Answers, Caller, Ending, Kind, Lanes, Lost, Own, Prepared, Request, Requests,
-        Setup, Stamp, Template, Verdict, Work, Writing,
+        self, Answer, Answers, Caller, Ending, Kind, Lanes, Lost, Order, Own, Prepared, Request,
+        Requests, Setup, Stamp, Template, Verdict, Work, Writing,
     },
     outage::Outage,
     retry, stall,

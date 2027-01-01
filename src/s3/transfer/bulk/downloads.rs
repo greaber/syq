@@ -297,8 +297,8 @@ impl Work for Downloads {
     }
 
     /// The listing tells, once what has arrived is looked at.
-    fn fits(&self, _: &mut Self::Job, _: u16, _: &[u8]) -> bool {
-        true
+    fn look_at(&self, _: &mut Self::Job, _: u16, _: &[u8]) -> Order {
+        Order::Kept
     }
 
     fn finish(&self, answers: &mut Answers<Self::Job>) {
