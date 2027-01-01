@@ -3063,10 +3063,12 @@ impl Engine {
             if once {
                 (request.retries, request.outage) = (0, None);
             }
+            // The first attempt takes it along. Another one reads the file again.
+            let payload = FirstPayload(std::sync::Mutex::new(payload));
             let sent = request
                 .send(
                     async {
-                        let body = request_payload(payload.as_ref(), &source).await?;
+                        let body = request_payload(payload.look().as_ref(), &source).await?;
                         content_md5(&body, 0, size, self.go_on(None)).await
                     },
                     |content_md5: Option<String>| {
@@ -3076,8 +3078,15 @@ impl Engine {
                             async move {
                                 self.check_cancelled()?;
                                 // A streamed PUT must still name the selected file on every attempt.
-                                let payload = request_payload(payload.as_ref(), source).await?;
-                                let body = report.on(upload_body(&payload, 0, size, None));
+                                let payload =
+                                    request_payload(payload.take().as_ref(), source).await?;
+                                let in_memory = matches!(payload, Payload::Held(_));
+                                let body = report.on(match payload {
+                                    Payload::Held(held) if size >= RELEASED => {
+                                        ByteStream::new(held.once())
+                                    }
+                                    payload => upload_body(&payload, 0, size, None),
+                                });
                                 self.pace(size).await?;
                                 let put = self
                                     .client
@@ -3097,9 +3106,9 @@ impl Engine {
                                     .disable_payload_signing()
                                     .send();
                                 // Keep local read failures on the streaming path.
-                                Ok(match payload {
-                                    Payload::Held(_) => client::whole_object(size, put).await,
-                                    Payload::File(_) => put.await,
+                                Ok(match in_memory {
+                                    true => client::whole_object(size, put).await,
+                                    false => put.await,
                                 })
                             }
                         })
@@ -6575,6 +6584,23 @@ async fn open_source(
 }
 /// An unretained file is open only while its request holds a slot, or one of
 /// `PART_CHECKS` reads it.
+/// From this size on, a file does not stay in memory until the service has answered, but only
+/// until it is sent. Others can use the room, and it is rarely sent again.
+const RELEASED: u64 = 1 << 20;
+/// What the first attempt at an upload sends, if that is in memory.
+struct FirstPayload(std::sync::Mutex<Option<Payload>>);
+impl FirstPayload {
+    fn look(&self) -> Option<Payload> {
+        self.0.lock().unwrap().clone()
+    }
+    fn take(&self) -> Option<Payload> {
+        let payload = &mut *self.0.lock().unwrap();
+        match payload {
+            Some(Payload::Held(held)) if held.size() < RELEASED => payload.clone(),
+            _ => payload.take(),
+        }
+    }
+}
 async fn request_payload(payload: Option<&Payload>, source: &Source) -> Result<Payload> {
     match payload {
         Some(payload) => Ok(payload.clone()),

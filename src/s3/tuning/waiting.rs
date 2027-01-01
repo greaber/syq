@@ -4,7 +4,8 @@
 //! of it. If most of the requests in flight wait for that, the path is idle in part. With
 //! more requests, all of them would start to send at the same time and lose packets. So the
 //! limit is for those that send. An upload that the service has confirmed all of does not
-//! count, for up to as many as the limit.
+//! count, for up to as many as the limit. The others start no faster than a fast path can take
+//! them, as many uploads can be there at the same time.
 //!
 //! Another upload needs another connection then. That only pays if most uploads have to wait
 //! for longer than one takes to come up to speed ([`OPENS`], [`LEAST`]). Where the service
@@ -57,8 +58,11 @@ pub(super) struct Waits {
     /// How many had their answers sooner than after a `long` wait, and how many did not.
     soon: usize,
     late: usize,
-    /// Whether they make room.
-    makes_room: bool,
+    /// How many of those that wait make room, at how many more in a second, and when that was
+    /// last looked at.
+    room: f64,
+    each_second: f64,
+    looked: Instant,
     watch: AbortHandle,
 }
 struct Sending {
@@ -95,7 +99,12 @@ impl Waits {
     fn judge(&mut self, now: Instant) {
         let waits = |since: &Instant| now - *since >= self.long;
         let late = self.late + self.there.partition_point(waits);
-        self.makes_room = late >= ENOUGH && late > self.soon;
+        let more = self.each_second * (now - self.looked).as_secs_f64();
+        self.looked = now;
+        self.room = match late >= ENOUGH && late > self.soon {
+            true => (self.room + more).min(self.there.len() as f64),
+            false => 0.0,
+        };
     }
     /// An upload has its answer, or failed.
     fn count(&mut self, late: bool) {
@@ -137,8 +146,8 @@ impl State {
     /// How many do not.
     pub(super) fn waiting(&self) -> usize {
         match &self.waits {
-            Some(waits) if waits.makes_room => waits.there.len().min(self.limit).min(waits.most),
-            _ => 0,
+            Some(waits) => (waits.room as usize).min(self.limit).min(waits.most),
+            None => 0,
         }
     }
     /// The request at `place` is no longer in flight, and nor is its upload.
@@ -159,6 +168,7 @@ impl State {
             // An earlier batch has its own.
             if let Ok(at) = waits.there.binary_search(since) {
                 waits.there.remove(at);
+                waits.room = waits.room.min(waits.there.len() as f64);
             }
         }
         was
@@ -166,12 +176,12 @@ impl State {
 }
 impl Budget {
     /// Let the uploads of the batch that has just been configured make room for others while
-    /// they wait, up to `most` of them. The service is a `round` trip away, and `is_there`
-    /// tells whether it has all of an upload.
+    /// they wait, up to `most` of them and `each_second`. The service is a `round` trip away,
+    /// and `is_there` tells whether it has all of an upload.
     pub(super) fn leave_out(
         self: &Arc<Self>,
         round: Duration,
-        most: usize,
+        (most, each_second): (usize, f64),
         is_there: impl Fn(&UploadInFlight) -> bool + Send + 'static,
     ) {
         let mut state = self.state.lock().unwrap();
@@ -193,7 +203,9 @@ impl Budget {
             there: VecDeque::new(),
             soon: 0,
             late: 0,
-            makes_room: false,
+            room: 0.0,
+            each_second,
+            looked: Instant::now(),
             watch: watch.abort_handle(),
         });
     }

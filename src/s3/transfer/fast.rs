@@ -832,7 +832,8 @@ impl Engine {
                     if average >= LEAST_WAITING && single_request && as_it_likes {
                         let files = tuning::small_object_capacity_reserving(0, reserve);
                         let more = files.unwrap_or(0).saturating_sub(objects);
-                        self.tuning.leave_out_waiting(more);
+                        let each_second = PATH / average as f64;
+                        self.tuning.leave_out_waiting(more, each_second);
                     }
                 }
                 _ => {}

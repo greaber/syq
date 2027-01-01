@@ -321,6 +321,13 @@ impl Held {
     pub fn chunks(&self) -> impl Iterator<Item = &[u8]> {
         self.0.chunks.iter().map(Buffer::as_ref)
     }
+    /// A body sending the contents once. Nothing holds them any more once they are sent.
+    pub fn once(self) -> SdkBody {
+        SdkBody::from_body_1_x(HeldBody {
+            held: self,
+            next: 0,
+        })
+    }
     /// A body sending the contents. Each copy the SDK makes starts again at
     /// the first byte.
     pub fn body(&self) -> SdkBody {

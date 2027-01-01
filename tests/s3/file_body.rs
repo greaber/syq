@@ -161,6 +161,27 @@ fn s3_file_body_retries_resend_the_file_from_the_start() {
     }
 }
 
+/// A file that was in memory has left it once it was sent. Another attempt reads it again.
+#[test]
+fn another_attempt_reads_a_file_that_has_left_memory() {
+    for (case, size) in [
+        ("cut-once", 3 << 20 | 5),
+        ("busy-once", 3 << 20 | 5),
+        ("busy-once", 1 << 20),
+        // A smaller one stays.
+        ("busy-once", 1 << 19),
+    ] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let server = start(case, temp.path());
+        std::fs::write(temp.path().join("source/object"), patterned(size)).unwrap();
+        let output = upload(&server, temp.path(), 1);
+        let case = format!("{case} {size}");
+        assert!(output.status.success(), "{case}: {}", output_text(&output));
+        assert!(server.gate.1.load(Ordering::Acquire), "{case}");
+        assert_eq!(server.requests.load(Ordering::Relaxed), 3, "{case}");
+    }
+}
+
 /// The diagnostics also have the attempts that get no answer.
 #[test]
 fn s3_diagnostics_tell_of_an_attempt_without_an_answer() {
