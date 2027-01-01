@@ -597,7 +597,7 @@ fn a_slow_line_is_no_stall() {
 fn a_limited_rate_is_no_stall() {
     let (said, stalled_ms) = stalls("held-up-slow-line", |temp, command| {
         std::fs::write(temp.join("file"), vec![0; 400 << 10]).unwrap();
-        command.args(["--resource-limits", "bandwidth=32K"]);
+        command.args(["--link", "src->dst,bwlimit=32K"]);
         command.args(["file", "--to", "s3://bucket", "--as", "file"]);
     });
     assert_eq!((said, stalled_ms), (vec![], 0));
