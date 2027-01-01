@@ -34,6 +34,7 @@ use anyhow::{ensure, Context, Result};
 use futures_util::{stream, StreamExt, TryStreamExt};
 use std::{
     borrow::Cow,
+    cell::LazyCell,
     collections::HashMap,
     fs::File,
     future::Future,
@@ -441,24 +442,37 @@ impl Engine {
         if turn.is_some() && seen.unknown(&job.key).is_none() {
             return Ok(None);
         }
-        let file = self.look(turn, root, path, Root::open_regular_read);
-        // The next one sees what this one shows.
-        let (file, _turn) = file.await?;
-        let same = file.ok().and_then(|file| {
-            let remember = self.can_remember()(&file, &existing);
-            let same = is_copy(seen, &file, &listed)?;
+        let (shown, can_remember) = (seen.clone(), self.can_remember());
+        let compare = move |file: File| {
+            let remember = can_remember(&file, &existing);
+            let same = is_copy(&shown, &file, &listed)?;
             // It could be another file than the one seen before.
-            if same
+            let remember = same
                 && remember
-                && super::FileState::of(&file.metadata().ok()?) == super::FileState::from(&existing)
-            {
+                && super::FileState::of(&file.metadata().ok()?)
+                    == super::FileState::from(&existing);
+            Some((same, remember))
+        };
+        let compared = self.look(turn, root, path, move |root, path| {
+            let file = root.open_regular_read(path).ok();
+            let compared = LazyCell::new(move || file.and_then(compare));
+            // Reading and closing the file can take as long as opening it.
+            if crate::s3::threads() < super::FEW_THREADS {
+                LazyCell::force(&compared);
+            }
+            compared
+        });
+        // The next one sees what this one shows.
+        let (compared, _turn) = compared.await?;
+        let same = compared.is_some_and(|(same, remember)| {
+            if remember {
                 self.found_listed(&job.key, listed, &existing);
             }
-            Some(same)
+            same
         });
         let nothing = local::MetadataChange::None;
         let kept = || self.kept(listed.size(), nothing, MatchBasis::StoredHash);
-        Ok((same == Some(true)).then(kept))
+        Ok(same.then(kept))
     }
     /// List where the objects of `plan`, which is in key order, would be, if
     /// the first few that the destination showed are copies of what is planned:

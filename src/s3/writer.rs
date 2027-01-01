@@ -135,7 +135,9 @@ impl Writer {
     // Clones share the queue once the first buffered write needs it.
     fn sender(&self) -> &mpsc::Sender<Message> {
         self.send.get_or_init(|| {
-            let file = self.file.clone();
+            // Who still has a use for the file closes it, which can take long in a
+            // network filesystem, and not this task.
+            let file = Arc::downgrade(&self.file);
             let sparse = self.sparse;
             #[cfg(target_os = "linux")]
             let early = self.early.clone();
@@ -145,7 +147,9 @@ impl Writer {
             tokio::spawn(async move {
                 let mut error = None::<std::io::Error>;
                 while let Some(message) = recv.recv().await {
-                    let file = file.clone();
+                    let Some(file) = file.upgrade() else {
+                        return;
+                    };
                     #[cfg(target_os = "linux")]
                     let early = early.clone();
                     // Drain ready writes in order, but never hold a blocking
@@ -1152,6 +1156,27 @@ mod tests {
         file.read_exact_at(&mut bytes, start).unwrap();
         assert_eq!((bytes[0], bytes[16383]), (9, 9));
         assert!(bytes[1..16383].iter().all(|&b| b == 0));
+    }
+
+    /// In a network filesystem, closing a file can take long. So that is left to who
+    /// finishes it, and not done where requests are made.
+    #[tokio::test]
+    async fn the_queue_does_not_keep_the_file_open() {
+        let file = Arc::new(tempfile::tempfile().unwrap());
+        let writer = Writer::with_readback(file.clone(), 4, true).unwrap();
+        writer.write(vec![1; 4].into(), 0).await.unwrap();
+        writer.finish().await.unwrap();
+        // The thread that has written may be about to let go of it.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Arc::strong_count(&file) > 2 {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        writer.write(vec![2; 2].into(), 2).await.unwrap();
+        writer.finish().await.unwrap();
+        let mut bytes = [0; 4];
+        file.read_exact_at(&mut bytes, 0).unwrap();
+        assert_eq!(bytes, [1, 1, 2, 2]);
     }
 
     #[cfg(target_os = "linux")]
