@@ -151,6 +151,8 @@ pub(super) const LOCAL_LATENCY: Duration = Duration::from_millis(3);
 /// Requests in flight when a batch of small objects other than files to
 /// upload starts on a far endpoint.
 pub(super) const FAR_SMALL_REQUESTS: usize = 256;
+/// How much work must remain for the request limit to grow from sharing.
+pub(super) const SHARED_ROUNDS: usize = 8;
 /// Maximum body buffered per short request before storage admission.
 /// A group can also keep its command packet until the last reply.
 pub(super) const PATH_BUFFER: u64 = 16 << 10;
@@ -1109,7 +1111,7 @@ impl State {
                 round >= HIGH_LATENCY
                     && response.as_secs_f64().max(per_read) <= 1.25 * round.as_secs_f64()
                     && files != u64::MAX
-                    && files >= 8 * limit as u64
+                    && files >= SHARED_ROUNDS as u64 * limit as u64
             });
         let after = control.policy.decide(limit, max, sample, sharing);
         super::diagnostics::request_window(
@@ -1706,13 +1708,18 @@ impl Budget {
     /// A run of tiny files must not leave the next, larger ones opening
     /// a connection per request at the higher limit. Check the whole plan
     /// before the first request. Fixed limits have no controller.
-    pub fn planned_downloads(&self, whole: bool, mut sizes: impl Iterator<Item = u64>) {
+    /// Return whether we can measure the reads for faster growth on
+    /// shared connections. A paced copy, for example, has no such job.
+    pub fn planned_downloads(&self, whole: bool, mut sizes: impl Iterator<Item = u64>) -> bool {
         if !whole || sizes.any(|size| size > FIRST_TRIP) {
-            return;
+            return false;
         }
-        if let Some(control) = &mut self.state.lock().unwrap().control {
-            control.small_downloads = control.policy.growth == Growth::IfShared;
-        }
+        let mut state = self.state.lock().unwrap();
+        let Some(control) = &mut state.control else {
+            return false;
+        };
+        control.small_downloads = control.policy.growth == Growth::IfShared;
+        control.small_downloads && self.job.get().is_some()
     }
     /// Short callbacks and requests waiting for signatures can queue
     /// far ahead of the service. Start by doubling the request count,

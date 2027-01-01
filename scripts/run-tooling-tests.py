@@ -108,7 +108,7 @@ GROUPS = {
     "benchmark": ("test-benchmark-concurrency.py", "test-evaluate-tuner.py", "test-netem-chaos.py",
                   "test-perf-budgets.py", "test-random-copies.py", "test-s3-order-probe.py", "test-try-benchmark.py",
                   "test-wind-tunnel-guest.py", "test-wind-tunnel.py"),
-    "release": ("test-python-sdk-release-tools.py", "test-release-tools.py"),
+    "release": ("test-python-sdk-release-tools.py", "test-release-profile.py", "test-release-tools.py"),
     "orchestration": ("test-find-release-build.py", "test-generated-sdk-post-merge-ci.py",
                       "test-nightly-ci.py", "test-release-orchestration.py",
                       "test-release-readiness.py", "test-release-test-inputs.py",

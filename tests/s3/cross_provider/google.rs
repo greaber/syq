@@ -401,7 +401,9 @@ fn a_rerun_goes_on_with_an_upload_that_must_be_new() {
     ] {
         let google = Google::holding(&ours);
         google.store.faults.lock().unwrap().throttle_part = Some(2);
-        let output = google.copy(from, POLICIES[0]);
+        // The first part is there by the time the second is refused.
+        let one = ["--performance-tuning", "s3-parts-per-object=1"];
+        let output = google.copy(from, &[&one, POLICIES[0]].concat());
         assert!(!output.status.success(), "{}", output_text(&output));
         let begun = google.store.log().into_iter();
         let mut begun = begun.filter(|request| request.query.contains_key("uploads"));

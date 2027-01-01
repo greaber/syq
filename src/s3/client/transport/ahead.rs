@@ -63,6 +63,7 @@ pub(in crate::s3) struct Ahead {
     far: Duration,
     pub(super) kept: Duration,
     open: OnceLock<Open>,
+    named: OnceLock<usize>,
     state: Mutex<State>,
     /// What all connections have sent, over TCP.
     pub(in crate::s3) sent: Arc<AtomicU64>,
@@ -75,6 +76,7 @@ impl Default for Ahead {
             far: FAR,
             kept: KEPT,
             open: OnceLock::new(),
+            named: OnceLock::new(),
             state: Mutex::default(),
             sent: Arc::default(),
         }
@@ -363,6 +365,13 @@ impl Ahead {
     /// small objects are ready. Standalone listings keep the ordinary pool.
     pub fn copying(&self) {
         self.state.lock().unwrap().copying = true;
+    }
+    /// One plan for this copy, known only once all the lookups have finished.
+    pub fn named_downloads(&self, files: usize) {
+        let _ = self.named.set(files);
+    }
+    pub fn named_files(&self) -> Option<usize> {
+        self.named.get().copied()
     }
     pub(super) fn first_of_copy(&self, to: &http::Uri) -> bool {
         let state = self.state.lock().unwrap();

@@ -91,6 +91,11 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
     let channel = Arc::new(channel::Channel::connect(args.streams.mapping_fd.unwrap())?);
     let outcome = (|| {
         let manifest = read_manifest(args)?;
+        // Before anybody is asked to sign. The AWS settings can name the endpoint too.
+        if let Some(storage) = &args.storage.options {
+            let existence = args.native.target_existence;
+            storage.ensure_replaces_nothing(args.copy_policy.if_exists, existence)?;
+        }
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
@@ -241,8 +246,10 @@ fn run_pathname_phase(
     ordinary.streams.mapping_fd = None;
     let directory = file_upload.then(|| Arc::new(std::sync::OnceLock::new()));
     ordinary.streams.pathname_directory = directory.clone();
-    // Only storage containers have already been checked by Sessions::prepare.
-    if !file_upload && callbacks.iter().any(|e| e.dst.path().is_some()) {
+    // Only storage containers have already been checked by Sessions::prepare. One that
+    // must be new is still empty, and nothing in it may be replaced.
+    let checked = !file_upload && callbacks.iter().any(|e| e.dst.path().is_some());
+    if checked && ordinary.native.target_existence == Existence::Existing {
         ordinary.native.target_existence = Existence::Any;
     }
     if let Some(s3) = ordinary.storage.options.as_mut() {
@@ -699,6 +706,7 @@ impl Sessions {
         }
         if destinations {
             if let Some(session) = self.objects.get(&identity(destination)) {
+                session.ensure_replaces_nothing(args)?;
                 session
                     .check_container(&destination.path, args.native.target_existence)
                     .await?;

@@ -486,6 +486,7 @@ impl Engine {
         job: &mut Download,
         listed: Listed,
     ) -> Result<CopyPreparation> {
+        let listed = self.or_absent(listed);
         let source_bucket = self.options.route.source_bucket().unwrap();
         let key = copy_destination_key(job).into_owned();
         local::key_path(key.trim_end_matches('/').as_bytes())?;
@@ -661,10 +662,12 @@ impl Engine {
                 &self.args,
             )));
         }
+        // The key of a directory's marker can also hold an object with contents.
+        let conflicts = existing.as_ref().is_some_and(|(object, _)| {
+            source.kind() != ObjectKind::Dir || object.kind() != ObjectKind::Dir
+        });
         anyhow::ensure!(
-            source.kind() == ObjectKind::Dir
-                || existing.is_none()
-                || self.args.copy_policy.if_exists != Some(crate::cli::IfExists::Error),
+            !conflicts || self.args.copy_policy.if_exists != Some(crate::cli::IfExists::Error),
             crate::transfer::CopyProblem::Conflict(format!(
                 "destination already exists: {key} (--if-exists=error)"
             ))
@@ -734,7 +737,7 @@ impl Engine {
                 }
             }
             anyhow::ensure!(
-                source.kind() == ObjectKind::Dir
+                !conflicts
                     || matching_contents
                     || !self.args.protects_existing_contents(),
                 crate::transfer::CopyProblem::Conflict(format!("cannot establish matching destination contents: {key} (--if-exists=error-if-different)"))
