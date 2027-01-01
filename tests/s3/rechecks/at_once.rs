@@ -117,27 +117,40 @@ fn new_files_need_no_question_once() {
 /// and copied as they would have been otherwise.
 #[test]
 fn files_that_are_there_are_compared() {
-    for store in SERVICES.map(store_of) {
+    fn check(store: Store, options: &[&str]) {
         store.put("backup/a", b"a", &[]);
         store.put("backup/b", b"other", &[]);
         store.wait(100);
-        succeeds(&store, store.upload_to_known(&[]));
+        succeeds(&store, store.upload_to_known(options));
         for name in FILES {
             assert_eq!(store.contents(name), name.as_bytes());
         }
         // One may be refused before the next goes, which then goes only the usual way.
-        assert!(store.log()[0].starts_with("PUT"), "{:?}", store.log());
+        let log = store.log();
+        assert!(log[0].starts_with("PUT"), "{log:?}");
         for (name, either, or) in [
             ("a", &["PUT", "HEAD"][..], &["HEAD"][..]),
             ("b", &["PUT", "HEAD", "PUT"], &["HEAD", "PUT"]),
-            // The listing shows that it is not there.
-            ("c", &["PUT"], &["PUT"]),
         ] {
             let sent = store.about(name);
             assert!(sent == either || sent == or, "{name}: {sent:?}");
         }
+        // If the marker went but c did not, the first two keys are the
+        // marker and a. That page cannot tell us whether c is there.
+        let first = &log[..log.iter().position(|sent| is_question(sent)).unwrap()];
+        let sent = |key| first.iter().any(|request| request == key);
+        if sent("PUT backup/") && !sent("PUT backup/c") {
+            assert_eq!(store.about("c"), ["HEAD", "PUT"], "{log:?}");
+        } else {
+            assert_eq!(store.about("c"), ["PUT"], "{log:?}");
+        }
         let objects = store.state.objects.lock().unwrap();
         assert_eq!(objects["backup/a"].modified, START);
+    }
+    for service in SERVICES {
+        check(store_of(service), &[]);
+        // Give a refusal a chance to arrive before c goes.
+        check(store_of(service), &["--resource-limits", "s3-requests=1"]);
     }
 }
 
