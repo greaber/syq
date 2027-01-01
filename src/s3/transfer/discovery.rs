@@ -112,6 +112,15 @@ pub(super) enum Listed {
     /// ([`Engine::recognizes_copies`]).
     Copied(u64),
 }
+impl Listed {
+    /// A listing does not show an object under all names that the service `hides`.
+    pub(super) fn unless_hidden(self, hides: bool) -> Self {
+        match self {
+            Self::Absent if hides => Self::Unknown,
+            listed => listed,
+        }
+    }
+}
 
 impl super::Engine {
     /// Whether the target must be new. Nothing was there when syq looked, so an object
