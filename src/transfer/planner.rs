@@ -3342,8 +3342,9 @@ impl Planner<'_> {
         {
             return Ok(false);
         }
-        if self.compared.is_some() && batches.iter_mut().all(|batch| self.take_compared(batch)) {
-            return Ok(true);
+        if let (Some(_), [batch]) = (&self.compared, &mut *batches) {
+            self.look_up_batch(batch, None)?;
+            return Ok(batch.dir_stats.is_some());
         }
         // This lookup leaves out all leaves if something else is in the place of
         // a directory. Several sources can only go together if it is known what
@@ -3414,19 +3415,6 @@ impl Planner<'_> {
                 found.map(|found| found.by_ref().take(batch.others.len()).collect());
         }
         Ok(true)
-    }
-
-    /// Take what is there for this batch from the comparison of its directories.
-    /// Return whether that has told all of it.
-    fn take_compared(&self, batch: &mut Mapped) -> bool {
-        let directories = batch.dirs.iter().map(|(path, _, e)| (path, e));
-        batch.dir_stats = self.compared_entries(directories);
-        batch.other_stats = self.compared_leaves(&batch.others);
-        let all = batch.dir_stats.is_some() && batch.other_stats.is_some();
-        if !all {
-            batch.forget_stats();
-        }
-        all
     }
 
     /// Take what is there for all of these batches from the lookup before the
@@ -6009,6 +5997,16 @@ impl Planner<'_> {
             }
             return Ok(());
         }
+        self.look_up_batch(mapped, early)
+    }
+
+    /// The same without these conditions. What a comparison has told (`compared`) is not
+    /// asked again.
+    fn look_up_batch(
+        &mut self,
+        mapped: &mut Mapped,
+        early: Option<super::early_lookups::EarlyLookup>,
+    ) -> Result<()> {
         let directories = mapped.dirs.iter().map(|(path, _, e)| (path, e));
         let others = mapped
             .others

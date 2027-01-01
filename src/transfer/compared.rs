@@ -105,6 +105,9 @@ struct Groups<'a> {
     ready: Vec<DirectoryGroup>,
     ready_entries: usize,
     ready_bytes: usize,
+    /// Entries of the directories that are told, and of those that the plan has to look at.
+    told: usize,
+    left: usize,
 }
 
 fn no_group() -> DirectoryGroup {
@@ -126,7 +129,14 @@ impl<'a> Groups<'a> {
             ready: Vec::new(),
             ready_entries: 0,
             ready_bytes: 0,
+            told: 0,
+            left: 0,
         }
+    }
+
+    /// Whether the planner has to ask about few entries after this.
+    fn save_lookups(&self) -> bool {
+        self.left <= self.told
     }
 
     /// Take the next entry of the scan, which shows a directory before what it holds.
@@ -188,9 +198,12 @@ impl<'a> Groups<'a> {
     }
 
     fn tell(&mut self, path: &[u8], read: Read) {
+        let entries = 1 + read.entries as usize;
         if read.special {
+            self.left += entries;
             return;
         }
+        self.told += entries;
         let path = join(self.how.target, path);
         self.ready_bytes += path.len();
         self.group.directories.push(path);
@@ -405,6 +418,15 @@ pub(super) fn compare_ahead(
     prepared: PendingReply,
     how: &Comparing<'_>,
 ) -> Result<(Response, Option<Told>)> {
+    // Tests compare everything, however near the server is, or nothing.
+    #[cfg(debug_assertions)]
+    let all = match std::env::var("SYQ_TEST_COMPARE").as_deref() {
+        Ok("none") => return Ok((dst.take_reply(prepared)?, None)),
+        Ok("all") => true,
+        _ => false,
+    };
+    #[cfg(not(debug_assertions))]
+    let all = false;
     let began = Instant::now();
     let mut waiting = Some(prepared);
     let mut reply = None;
@@ -437,8 +459,8 @@ pub(super) fn compare_ahead(
         if reply.is_some() {
             let pace = held as f64 * round_trip.as_secs_f64();
             let is_fast = pace > PER_ROUND_TRIP as f64 * began.elapsed().as_secs_f64();
-            let (same, all) = told.same;
-            if !is_fast || same * 2 < all {
+            let (same, compared) = told.same;
+            if !all && (!is_fast || same * 2 < compared) {
                 break;
             }
         }
@@ -465,6 +487,9 @@ pub(super) fn compare_ahead(
         }
         let enough = FIRST << (2 * told.unanswered.len());
         let is_enough = groups.ready_entries >= enough || groups.ready_bytes >= REQUEST_BYTES;
+        if ended && !groups.save_lookups() {
+            groups.ready.clear();
+        }
         if told.unanswered.len() < most && !groups.ready.is_empty() && (ended || is_enough) {
             told.send(dst, &mut groups, how.rule)?;
         }
@@ -482,7 +507,8 @@ pub(super) fn compare_ahead(
         }
     };
     groups.end_group();
-    if round_trip >= NEAR && most > 0 && !groups.ready.is_empty() {
+    let is_far = all || round_trip >= NEAR;
+    if is_far && most > 0 && !groups.ready.is_empty() && groups.save_lookups() {
         while told.unanswered.len() >= most {
             told.take(dst)?;
         }
@@ -491,15 +517,13 @@ pub(super) fn compare_ahead(
     Ok((reply, told.sent.is_some().then_some(told)))
 }
 
-/// Whether the destination is there, and not empty.
+/// Whether the destination is a directory that was there, and not empty.
 fn holds_something(response: &Response) -> bool {
     let Response::DestinationPrepared(prepared) = response else {
         return false;
     };
-    let selected = prepared.selected.as_ref();
-    selected.is_some_and(|selected| {
-        selected.ticket.is_some()
-            && selected.created.is_none()
-            && !selected.holds_nothing(prepared.entry.as_ref())
-    })
+    let entry = prepared.entry.as_ref();
+    let is_directory = entry.is_some_and(|entry| entry.kind == Kind::Dir);
+    let selected = prepared.selected.as_ref().filter(|_| is_directory);
+    selected.is_some_and(|it| it.ticket.is_some() && !it.holds_nothing(entry))
 }

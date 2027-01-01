@@ -1647,6 +1647,77 @@ pub(crate) mod tests {
         }
     }
 
+    /// Of every directory that the scan does not announce more of, it has shown all
+    /// when it goes on with another one.
+    #[test]
+    fn a_scan_tells_which_directories_it_comes_back_to() {
+        let tree = crate::test_support::tempdir().unwrap();
+        let fill = |path: &str, files: usize, ignored: usize| {
+            std::fs::create_dir_all(tree.path().join(path)).unwrap();
+            for index in 0..files {
+                let end = if index < ignored { ".tmp" } else { "" };
+                let name = tree.path().join(format!("{path}/{index:05}{end}"));
+                std::fs::write(name, b"").unwrap();
+            }
+        };
+        fill("few", 3, 0);
+        fill("large", 9 * FIRST_BATCH, 0);
+        fill("large/00000-in", 2, 0);
+        // Of its parts, some are small, and the last can be empty.
+        fill("sparse", 9 * FIRST_BATCH, 9 * FIRST_BATCH - 1);
+        fill("whole", 2 * FIRST_BATCH, 0);
+        for batches in [Batching::Normal, Batching::Remote] {
+            let root = std::fs::File::open(tree.path()).unwrap();
+            let root = SourceScanRoot {
+                root: Arc::new(Root::from_directory(root).unwrap()),
+                relative: Vec::new(),
+                expected_leaf: None,
+            };
+            let named = vec![((b"tree".to_vec(), None), root)];
+            let ignore = ["*.tmp".to_owned()];
+            let mut scans = NamedRoots::look_up(named, (&ignore, false), batches, true).unwrap();
+            let (mut current, mut came_back) = (Vec::new(), 0);
+            let mut complete = std::collections::HashSet::new();
+            let mut more = std::collections::HashSet::new();
+            let mut shown = std::collections::HashMap::<PathBytes, usize>::new();
+            for part in 0.. {
+                let until = Instant::now() + Duration::from_secs(60);
+                let PeekedPart::Shown(events, is_last) = scans.peek_part(part, until) else {
+                    panic!("the scan did not go on");
+                };
+                for event in events {
+                    match event {
+                        Shown::More(directory) => {
+                            more.insert(directory.to_vec());
+                        }
+                        Shown::Entry(entry) if entry.path.is_empty() => {}
+                        Shown::Entry(entry) => {
+                            let slash = entry.path.iter().rposition(|byte| *byte == b'/');
+                            let parent = entry.path[..slash.unwrap_or(0)].to_vec();
+                            *shown.entry(parent.clone()).or_default() += 1;
+                            if parent != current {
+                                if !more.contains(&current) {
+                                    complete.insert(std::mem::take(&mut current));
+                                }
+                                current = parent;
+                                came_back += usize::from(more.remove(&current));
+                            }
+                            assert!(!complete.contains(&current), "{current:?} came back");
+                        }
+                    }
+                }
+                if is_last {
+                    break;
+                }
+            }
+            let count = |path: &str| shown.get(path.as_bytes()).copied();
+            assert_eq!(count("large"), Some(9 * FIRST_BATCH + 1));
+            assert_eq!((count("sparse"), count("few")), (Some(1), Some(3)));
+            assert!(complete.contains(&b"whole"[..]) || current == b"whole");
+            assert!(came_back > 1, "{came_back}");
+        }
+    }
+
     #[test]
     fn several_scans_are_looked_into_together() {
         let tree = crate::test_support::tempdir().unwrap();
@@ -1785,7 +1856,7 @@ pub(crate) mod tests {
                     ScanEvent::Entry(e) => (true, e.path),
                     ScanEvent::Ignored(p) => (false, p),
                     ScanEvent::Warning(w) => panic!("unexpected warning: {w}"),
-                    ScanEvent::End(_) => panic!("the scan goes on"),
+                    ScanEvent::More(_) | ScanEvent::End(_) => panic!("the scan goes on"),
                 })
                 .collect();
             (ignored, labels)

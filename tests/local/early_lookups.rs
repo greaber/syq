@@ -9,6 +9,7 @@
 //! batch's turn, `withdrawn` while its batch still waits, or `discarded`.
 //! `SYQ_TEST_EARLY_LOOKUPS_UNFILTERED` makes an early lookup
 //! ask about the entries `--where` leaves out too.
+//! `SYQ_TEST_COMPARE=none` leaves every lookup to the planner (`compared`).
 
 use super::*;
 
@@ -105,6 +106,7 @@ fn copy_with_batch(
         .env("XDG_CONFIG_HOME", t.path("config"))
         .env("XDG_CACHE_HOME", t.path("cache"))
         .env("SYQ_TEST_SCAN_AHEAD_WAIT", "1")
+        .env("SYQ_TEST_COMPARE", "none")
         .env("SYQ_TEST_EARLY_LOOKUPS", t.path("early"))
         .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("lookups"));
     if let Some(batch) = scan_batch {
@@ -209,6 +211,8 @@ fn a_refused_preview_does_not_ask_for_a_batch_twice() {
             .args([options, "--dry-run", &t.s("src/")])
             .arg(format!("fake:{}/", t.s("dst")))
             .env("SYQ_TEST_SCAN_AHEAD_WAIT", "1")
+            .env("SYQ_TEST_COMPARE", "none")
+            .env("SYQ_TEST_COMPARE", "none")
             .env("SYQ_TEST_SCAN_BATCH_ENTRIES", SCAN_BATCH_ENV)
             .env("SYQ_TEST_EARLY_LOOKUPS", t.path("early"))
             .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("lookups"))
@@ -629,6 +633,7 @@ fn files_from_copy_with_batch(
         .env("XDG_CONFIG_HOME", t.path("config"))
         .env("XDG_CACHE_HOME", t.path("cache"))
         .env("SYQ_TEST_SCAN_AHEAD_WAIT", "1")
+        .env("SYQ_TEST_COMPARE", "none")
         .env("SYQ_TEST_EARLY_LOOKUPS", t.path("early"))
         .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("lookups"));
     if let Some(batch) = scan_batch {
@@ -1074,6 +1079,8 @@ fn a_receiver_is_told_no_names_that_it_has_no_use_for() {
             .env("XDG_CONFIG_HOME", t.path("config"))
             .env("XDG_CACHE_HOME", t.path("cache"))
             .env("SYQ_TEST_SCAN_AHEAD_WAIT", "1")
+            .env("SYQ_TEST_COMPARE", "none")
+            .env("SYQ_TEST_COMPARE", "none")
             .env("SYQ_TEST_FORESEEN_LOOKUPS", t.path("foreseen"))
             .env("SYQ_TEST_EARLY_LOOKUPS", t.path("foreseen"))
             .run()

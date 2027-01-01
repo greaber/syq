@@ -1,0 +1,511 @@
+//! Uploads that compare directories by digests before they look anything up
+//! (`transfer::compared`).
+//!
+//! `SYQ_TEST_COMPARE` is `all` to compare all that the scan finds, however near the
+//! server is, or `none`. With `SYQ_TEST_SCAN_BATCH_ENTRIES`, a few files are a large
+//! source. `SYQ_TEST_COMPARED_DIRECTORIES` records how many directories were `told`
+//! in each request, and how many groups of them were the `same`.
+
+use super::*;
+use std::collections::BTreeMap;
+
+struct Copies {
+    t: Tmp,
+    rsh: PathBuf,
+    /// When the test began.
+    began: i64,
+}
+
+/// What a copy has printed, without times, and its exit status.
+type Said = (Vec<String>, Option<i32>);
+
+impl Copies {
+    fn new() -> Self {
+        let t = Tmp::new();
+        let rsh = fake_rsh(&t);
+        write(&t.path("now"), b"");
+        let began = t.path("now").metadata().unwrap().mtime();
+        Self { t, rsh, began }
+    }
+
+    fn run(&self, compare: &str, command: &[&str], to: &str) -> Said {
+        for log in ["compared", "lookups", "metadata"] {
+            let _ = fs::remove_file(self.t.path(log));
+        }
+        let native = command[0] == "cp";
+        let output = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args(command)
+            .arg("--rsh")
+            .arg(&self.rsh)
+            .args(match native {
+                true => ["--no-tcp", "--syq-path", env!("CARGO_BIN_EXE_syq")],
+                false => ["--syq-no-tcp", "--rsync-path", env!("CARGO_BIN_EXE_syq")],
+            })
+            .arg("--no-progress")
+            .args(match native {
+                true => vec![
+                    "--srcs-in".into(),
+                    self.t.s("src"),
+                    "--to".into(),
+                    "host".into(),
+                ],
+                false => vec![self.t.s("src/"), format!("host:{}/", self.t.s(to))],
+            })
+            .args(
+                native
+                    .then(|| ["--into".to_owned(), self.t.s(to)])
+                    .into_iter()
+                    .flatten(),
+            )
+            .env("FAKE_REMOTE_HOME", self.t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", self.t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", self.t.path("rsh.log"))
+            .env("XDG_CONFIG_HOME", self.t.path("config"))
+            .env("XDG_CACHE_HOME", self.t.path("cache").join(to))
+            .env("SYQ_TEST_COMPARE", compare)
+            .env("SYQ_TEST_SCAN_AHEAD_WAIT", "1")
+            .env("SYQ_TEST_SCAN_BATCH_ENTRIES", "8")
+            .env("SYQ_TEST_COMPARED_DIRECTORIES", self.t.path("compared"))
+            .env("SYQ_TEST_DESTINATION_LOOKUPS", self.t.path("lookups"))
+            .env(
+                "SYQ_TEST_DIRECTORY_METADATA_REQUESTS",
+                self.t.path("metadata"),
+            )
+            .run()
+            .unwrap();
+        let said = [output.stdout, output.stderr].concat();
+        let said = String::from_utf8(said)
+            .unwrap()
+            .replace(&self.t.s(to), "DST");
+        // How long it took, and how fast that was.
+        let lines = said.lines().map(|line| match line.split_once(", 0:") {
+            Some((said, _)) => said.to_owned(),
+            None => line.to_owned(),
+        });
+        let mut lines: Vec<_> = lines.collect();
+        lines.sort();
+        (lines, output.status.code())
+    }
+
+    fn log(&self, name: &str) -> String {
+        fs::read_to_string(self.t.path(name)).unwrap_or_default()
+    }
+
+    /// All that is at the destination.
+    fn state(&self, to: &str) -> BTreeMap<PathBuf, String> {
+        let root = self.t.path(to);
+        let mut found = BTreeMap::new();
+        let mut left = vec![root.clone()];
+        while let Some(path) = left.pop() {
+            let metadata = path.symlink_metadata();
+            let metadata = metadata.unwrap_or_else(|error| panic!("{path:?}: {error}"));
+            let kind = metadata.file_type();
+            let held = if kind.is_dir() {
+                // One that is closed to its owner says no more.
+                left.extend(
+                    fs::read_dir(&path)
+                        .into_iter()
+                        .flatten()
+                        .map(|it| it.unwrap().path()),
+                );
+                String::new()
+            } else if kind.is_symlink() {
+                format!("{:?}", fs::read_link(&path).unwrap())
+            } else if kind.is_file() {
+                format!("{:?}", fs::read(&path).unwrap())
+            } else {
+                "special".into()
+            };
+            // What the two were given since then is as old, but not to the same second.
+            let time = match metadata.mtime() {
+                time if time >= self.began => "now".into(),
+                time => format!("{time}.{:09}", metadata.mtime_nsec()),
+            };
+            let state = format!("{:o} {time} {held}", metadata.mode());
+            found.insert(path.strip_prefix(&root).unwrap().to_owned(), state);
+        }
+        found
+    }
+
+    /// Make the same copy to both destinations, compare directories for one of them only,
+    /// and expect that this changes nothing else.
+    fn expect_no_difference(&self, command: &[&str], what: &str) -> Said {
+        let without = self.run("none", command, "plain");
+        assert_eq!(self.log("compared"), "", "{what}");
+        let with = self.run("all", command, "dst");
+        assert!(self.log("compared").contains("told "), "{what}: {with:?}");
+        assert_eq!(with, without, "{what} {command:?}");
+        let (found, expected) = (self.state("dst"), self.state("plain"));
+        for (path, state) in &expected {
+            assert_eq!(found.get(path), Some(state), "{what} {command:?}: {path:?}");
+        }
+        assert_eq!(found.len(), expected.len(), "{what} {command:?}");
+        with
+    }
+}
+
+fn set_time(path: &Path, seconds: i64, nanoseconds: i64) {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    let time = libc::timespec {
+        tv_sec: seconds,
+        tv_nsec: nanoseconds,
+    };
+    // SAFETY: the path and both times live until it returns.
+    let result = unsafe {
+        let times = [time, time];
+        libc::utimensat(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    assert_eq!(result, 0);
+}
+
+/// Give everything in there a time of its own, from the inside out.
+fn age(path: &Path, seconds: &mut i64) {
+    if path.symlink_metadata().unwrap().is_dir() {
+        let mut held: Vec<_> = fs::read_dir(path)
+            .unwrap()
+            .map(|it| it.unwrap().path())
+            .collect();
+        held.sort();
+        held.iter().for_each(|path| age(path, seconds));
+    }
+    *seconds += 10;
+    set_time(path, *seconds, 123_456_789);
+}
+
+fn fill_source(t: &Tmp) {
+    for directory in ["", "a/", "a/deep/er/", "b/", "c/", "c/d/"] {
+        for index in 0..5 {
+            write(
+                &t.path(&format!("src/{directory}f{index}")),
+                directory.as_bytes(),
+            );
+        }
+    }
+    fs::create_dir(t.path("src/empty")).unwrap();
+    std::os::unix::fs::symlink("nowhere", t.path("src/b/link")).unwrap();
+    fs::set_permissions(t.path("src/c/d"), fs::Permissions::from_mode(0o750)).unwrap();
+    age(&t.path("src"), &mut 1_600_000_000);
+}
+
+fn append(path: &Path) {
+    use std::io::Write;
+    let file = OpenOptions::new().append(true).open(path);
+    let mut file = file.unwrap_or_else(|error| panic!("{path:?}: {error}"));
+    file.write_all(b"more").unwrap();
+}
+
+fn change_mode(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// A change of the source, or of a destination.
+type Change = (&'static str, fn(&Path));
+
+const IN_SOURCE: &[Change] = &[
+    ("a larger file", |at| append(&at.join("a/f1"))),
+    ("a later file", |at| {
+        set_time(&at.join("a/f1"), 1_700_000_000, 0)
+    }),
+    ("a part of a second", |at| {
+        let seconds = at.join("a/f1").metadata().unwrap().mtime();
+        set_time(&at.join("a/f1"), seconds, 5);
+    }),
+    ("the mode of a file", |at| {
+        change_mode(&at.join("c/d/f4"), 0o600)
+    }),
+    ("the mode of a directory", |at| {
+        change_mode(&at.join("c"), 0o711)
+    }),
+    ("the time of a directory", |at| {
+        set_time(&at.join("c"), 1_700_000_000, 7)
+    }),
+    ("the time of an empty directory", |at| {
+        set_time(&at.join("empty"), 1_700_000_000, 7)
+    }),
+    ("the time of the root", |at| set_time(at, 1_700_000_000, 7)),
+    ("the time of a link", |at| {
+        set_time(&at.join("b/link"), 1_700_000_000, 7)
+    }),
+    ("a new file", |at| write(&at.join("b/new"), b"new")),
+    ("a new file in an empty directory", |at| {
+        write(&at.join("empty/new"), b"new")
+    }),
+    ("new directories", |at| {
+        fs::create_dir(at.join("c/none")).unwrap();
+        write(&at.join("c/new/er/file"), b"new");
+    }),
+    ("another target", |at| {
+        fs::remove_file(at.join("b/link")).unwrap();
+        std::os::unix::fs::symlink("elsewhere", at.join("b/link")).unwrap();
+    }),
+    ("a link for a file", |at| {
+        fs::remove_file(at.join("b/f1")).unwrap();
+        std::os::unix::fs::symlink("f2", at.join("b/f1")).unwrap();
+    }),
+    ("a file for a link", |at| {
+        fs::remove_file(at.join("b/link")).unwrap();
+        write(&at.join("b/link"), b"file");
+    }),
+    ("a file for a directory", |at| {
+        fs::remove_dir_all(at.join("a/deep")).unwrap();
+        write(&at.join("a/deep"), b"file");
+    }),
+    ("a directory for a file", |at| {
+        fs::remove_file(at.join("a/f3")).unwrap();
+        write(&at.join("a/f3/file"), b"file");
+    }),
+    ("a removed file", |at| {
+        fs::remove_file(at.join("a/deep/er/f1")).unwrap()
+    }),
+    ("a removed directory", |at| {
+        fs::remove_dir_all(at.join("a/deep")).unwrap()
+    }),
+    ("a fifo", |at| {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(at.join("b/fifo").as_os_str().as_bytes()).unwrap();
+        // SAFETY: the path lives until it returns.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o644) }, 0);
+    }),
+];
+
+const IN_DESTINATION: &[Change] = &[
+    ("a missing file there", |at| {
+        fs::remove_file(at.join("c/d/f0")).unwrap()
+    }),
+    ("a larger file there", |at| append(&at.join("c/d/f0"))),
+    ("other contents there", |at| {
+        fs::write(at.join("c/d/f0"), b"C/D/").unwrap();
+        set_time(&at.join("c/d/f0"), 1_500_000_000, 1);
+    }),
+    ("another mode there", |at| {
+        change_mode(&at.join("c/d/f0"), 0o600)
+    }),
+    ("an open directory there", |at| {
+        change_mode(&at.join("c/d"), 0o777)
+    }),
+    ("a closed directory there", |at| {
+        change_mode(&at.join("c/d"), 0o000)
+    }),
+    ("an unwritable directory there", |at| {
+        change_mode(&at.join("c"), 0o500)
+    }),
+    ("more files there", |at| {
+        write(&at.join("a/deep/extra"), b"extra");
+        write(&at.join("extra/file"), b"extra");
+    }),
+    ("a missing directory there", |at| {
+        fs::remove_dir_all(at.join("a")).unwrap()
+    }),
+    ("a file for a directory there", |at| {
+        fs::remove_dir_all(at.join("c/d")).unwrap();
+        write(&at.join("c/d"), b"file");
+    }),
+    ("a directory for a file there", |at| {
+        fs::remove_file(at.join("a/f0")).unwrap();
+        write(&at.join("a/f0/file"), b"file");
+    }),
+    ("a link for a directory there", |at| {
+        fs::rename(at.join("c/d"), at.join("moved")).unwrap();
+        std::os::unix::fs::symlink("../moved", at.join("c/d")).unwrap();
+    }),
+    ("whole seconds there", |at| {
+        for name in ["c/f1", "c/f2", "c"] {
+            let seconds = at.join(name).metadata().unwrap().mtime();
+            set_time(&at.join(name), seconds, 0);
+        }
+    }),
+    ("files with two names there", |at| {
+        for (one, other) in [("a/f1", "c/f2"), ("b/f1", "other")] {
+            let _ = fs::remove_file(at.join(other));
+            fs::hard_link(at.join(one), at.join(other)).unwrap();
+        }
+        change_mode(&at.join("a/f1"), 0o640);
+    }),
+];
+
+/// Give what has just been changed a time that nothing at a destination has.
+fn settle(path: &Path, since: i64) {
+    let metadata = path.symlink_metadata().unwrap();
+    if metadata.is_dir() {
+        for held in fs::read_dir(path).unwrap() {
+            settle(&held.unwrap().path(), since);
+        }
+    }
+    if metadata.mtime() >= since {
+        set_time(path, 1_750_000_000, 987_654_321);
+    }
+}
+
+/// Apply a change to the source, or in the same way to both destinations.
+fn apply(copies: &Copies, in_source: bool, (_, change): &Change) {
+    match in_source {
+        true => {
+            change(&copies.t.path("src"));
+            settle(&copies.t.path("src"), copies.began);
+        }
+        false => ["dst", "plain"]
+            .iter()
+            .for_each(|to| change(&copies.t.path(to))),
+    }
+}
+
+const RSYNC: &[&str] = &["rsync", "-a", "-i"];
+
+fn copied(command: &[&str]) -> Copies {
+    let copies = Copies::new();
+    fill_source(&copies.t);
+    // A preview is one of the next copy.
+    let command: Vec<_> = command.iter().copied().filter(|it| *it != "-n").collect();
+    for to in ["dst", "plain"] {
+        let (said, status) = copies.run("none", &command, to);
+        assert_eq!(status, Some(0), "{said:?}");
+        assert!(copies.t.path(to).is_dir(), "{command:?}: {said:?}");
+    }
+    copies
+}
+
+/// Nothing is asked about a folder that hasn't changed but what its digests tell, and
+/// no request changes anything.
+#[test]
+fn an_unchanged_folder_takes_one_request() {
+    for command in [
+        RSYNC,
+        &["rsync", "-a", "-n", "-i"],
+        &["rsync", "-a", "-H"],
+        &["rsync", "-a", "-u"],
+        &["rsync", "-r", "-t"],
+        &["rsync", "-a", "--exclude=f3"],
+        &["rsync", "-a", "--max-size=3"],
+        &["cp", "-v"],
+        &["cp", "--copy-metadata=mtime"],
+    ] {
+        let copies = copied(command);
+        let (said, status) = copies.expect_no_difference(command, "unchanged");
+        assert_eq!(status, Some(0), "{said:?}");
+        let nothing = ["transferred 0 files", "changes: none"];
+        let is_nothing = |line: &String| nothing.iter().any(|it| line.contains(it));
+        assert!(said.iter().any(is_nothing), "{said:?}");
+        let (compared, lookups) = (copies.log("compared"), copies.log("lookups"));
+        // All eight are in one group.
+        assert_eq!(compared, "told 8\nsame 1 of 1\n", "{command:?}");
+        assert_eq!(lookups, "lookup 1\ncompare 1\n", "{command:?}");
+        assert_eq!(copies.log("metadata"), "", "{command:?}");
+    }
+}
+
+#[test]
+fn every_change_of_the_source_is_copied_as_without_comparing() {
+    for change in IN_SOURCE {
+        let copies = copied(RSYNC);
+        apply(&copies, true, change);
+        copies.expect_no_difference(RSYNC, change.0);
+    }
+}
+
+#[test]
+fn every_change_of_the_destination_is_found_as_without_comparing() {
+    for change in IN_DESTINATION {
+        let copies = copied(RSYNC);
+        apply(&copies, false, change);
+        copies.expect_no_difference(RSYNC, change.0);
+        // So is what is left to do after that.
+        copies.expect_no_difference(RSYNC, change.0);
+    }
+}
+
+#[test]
+fn a_copy_with_other_options_changes_the_same_without_comparing() {
+    for command in [
+        &["rsync", "-a", "-i", "--delete"][..],
+        &["rsync", "-a", "-i", "--delete", "--exclude=f3"],
+        &["rsync", "-a", "-i", "-n"],
+        &["rsync", "-a", "-i", "-H"],
+        &["rsync", "-a", "-i", "-u"],
+        &["rsync", "-a", "-i", "--ignore-existing"],
+        &["rsync", "-a", "-i", "--max-size=5"],
+        &["rsync", "-r", "-l", "-t", "-i"],
+        &["rsync", "-a", "-i", "--inplace"],
+        &["cp", "-v"],
+        &["cp", "-v", "--copy-metadata=permissions,ownership,mtime"],
+        &["cp", "-v", "--where", r#"src.name matches "[0-3]$""#],
+    ] {
+        let copies = copied(command);
+        // Those that don't undo another one.
+        let later = ["a file for a directory", "a removed directory", "a fifo"];
+        for change in IN_SOURCE.iter().filter(|it| !later.contains(&it.0)) {
+            if !["a link for a file", "a file for a link"].contains(&change.0) {
+                apply(&copies, true, change);
+            }
+        }
+        for what in [
+            "a larger file there",
+            "more files there",
+            "files with two names there",
+        ] {
+            let change = IN_DESTINATION.iter().find(|it| it.0 == what).unwrap();
+            apply(&copies, false, change);
+        }
+        copies.expect_no_difference(command, "changed");
+        copies.expect_no_difference(command, "again");
+    }
+}
+
+/// A large directory comes in parts, between which the scan shows others. A change of
+/// what comes last in it is found.
+#[test]
+fn a_directory_that_the_scan_comes_back_to_is_compared_as_a_whole() {
+    let copies = Copies::new();
+    let large = copies.t.path("src/large");
+    fs::create_dir_all(&large).unwrap();
+    for index in 0..9_000 {
+        fs::write(large.join(format!("{index:05}")), b"").unwrap();
+    }
+    for index in 0..10 {
+        write(&large.join(format!("{index:05}-in/file")), b"");
+        write(&copies.t.path(&format!("src/other{index}/file")), b"");
+    }
+    let command = &["rsync", "-a", "-i", "--exclude=0[1-7]*"];
+    for to in ["dst", "plain"] {
+        assert_eq!(copies.run("none", command, to).1, Some(0));
+    }
+    let (said, _) = copies.expect_no_difference(command, "unchanged");
+    assert!(
+        said.iter().any(|line| line.contains("transferred 0 files")),
+        "{said:?}"
+    );
+    let lookups = copies.log("lookups");
+    assert!(
+        !lookups.contains("batch") && !lookups.contains("stat"),
+        "{lookups}"
+    );
+    write(&large.join("08999"), b"changed");
+    write(&large.join("08999-new"), b"new");
+    let (said, _) = copies.expect_no_difference(command, "changed");
+    assert!(
+        said.iter().any(|line| line.contains("transferred 2 files")),
+        "{said:?}"
+    );
+}
+
+/// An empty or missing destination is not compared, and one that is no directory is
+/// refused, as without comparing.
+#[test]
+fn a_destination_without_directories_is_not_compared() {
+    let copies = Copies::new();
+    fill_source(&copies.t);
+    fs::create_dir(copies.t.path("empty")).unwrap();
+    write(&copies.t.path("file"), b"in the way");
+    for (to, status) in [("new", Some(0)), ("empty", Some(0)), ("file", Some(1))] {
+        let (said, found) = copies.run("all", RSYNC, to);
+        assert_eq!(found == Some(0), status == Some(0), "{to}: {said:?}");
+        assert!(!copies.log("compared").contains("same"), "{to}");
+    }
+    assert_eq!(copies.state("new").len(), copies.state("src").len());
+    assert_eq!(copies.state("empty").len(), copies.state("src").len());
+}

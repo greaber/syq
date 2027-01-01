@@ -176,3 +176,166 @@ fn read_directory(root: &Root, path: &[u8], most: usize) -> Result<Option<Listed
         entries: entries.collect::<Result<_>>()?,
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RULE: CompareRule = CompareRule {
+        flags: flags::MODE | flags::TIMES,
+        directory_flags: flags::MODE | flags::TIMES,
+        nanoseconds: false,
+    };
+
+    /// These directories as a sender that has just the same would tell them.
+    fn group(root: &Path, directories: &[&str]) -> DirectoryGroup {
+        let mut digests = Vec::new();
+        let mut entries = 0;
+        for directory in directories {
+            let path = root.join(directory);
+            let own = lstat_entry(Vec::new(), &path).unwrap();
+            let mut digester = Digester::new(RULE, &own);
+            let names = fs::read_dir(&path).unwrap();
+            let mut names: Vec<_> = names.map(|it| it.unwrap().file_name()).collect();
+            names.sort();
+            for name in names {
+                let entry = lstat_entry(Vec::new(), &path.join(&name)).unwrap();
+                assert!(digester.add(name.as_bytes(), &entry));
+                entries += 1;
+            }
+            digests.extend(digester.finish());
+        }
+        DirectoryGroup {
+            directories: directories
+                .iter()
+                .map(|it| it.as_bytes().to_vec())
+                .collect(),
+            entries,
+            digest: crate::tree_digest::of_all(&digests),
+        }
+    }
+
+    fn compare(ops: &mut FsOps, groups: Vec<DirectoryGroup>) -> ComparedGroups {
+        match ops.handle(&Request::CompareDirectories { groups, rule: RULE }) {
+            Response::DirectoriesCompared(compared) => compared,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn fill(directory: &Path, files: usize) {
+        fs::create_dir_all(directory).unwrap();
+        for index in 0..files {
+            fs::write(directory.join(format!("{index:05}")), b"").unwrap();
+        }
+    }
+
+    #[test]
+    fn directories_are_the_same_or_told_or_left_to_the_planner() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let at = |path: &str| temp.path().join(path);
+        for directory in ["", "a", "a/b", "c", "closed", "fifo", "many", "late"] {
+            fill(&at(directory), 2);
+        }
+        fs::hard_link(at("a/00000"), at("late/other")).unwrap();
+        std::os::unix::fs::symlink("nowhere", at("a/b/link")).unwrap();
+        let mut ops = FsOps::rooted_for_test(temp.path());
+        let all = |paths: &[&str]| group(temp.path(), paths);
+        let (root, three, late) = (all(&[""]), all(&["a", "a/b", "c"]), all(&["late"]));
+        let others = ["closed", "fifo", "many"].map(|it| all(&[it]));
+        let compared = compare(
+            &mut ops,
+            vec![root.clone(), all(&["a/b", "c"]), late.clone()],
+        );
+        assert!(
+            compared
+                .groups
+                .iter()
+                .all(|it| matches!(it, ComparedGroup::Same)),
+            "{compared:?}"
+        );
+        assert!(compared.linked);
+        assert_eq!(compared.devices, [temp.path().metadata().unwrap().dev()]);
+        assert!(!compare(&mut ops, vec![all(&["a/b", "c"])]).linked);
+
+        fs::write(at("a/b/00001"), b"larger").unwrap();
+        fs::remove_dir_all(at("c")).unwrap();
+        fs::set_permissions(at("closed"), fs::Permissions::from_mode(0o077)).unwrap();
+        let fifo = CString::new(at("fifo").as_os_str().as_bytes()).unwrap();
+        fs::remove_dir_all(at("fifo")).unwrap();
+        // SAFETY: the path lives until it returns.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        fill(&at("many"), 2 + OTHERS + 1);
+        let groups = [vec![root, three], others.to_vec()].concat();
+        let compared = compare(&mut ops, groups);
+        let [ComparedGroup::Differs(root), ComparedGroup::Differs(three), rest @ ..] =
+            &compared.groups[..]
+        else {
+            panic!("{compared:?}");
+        };
+        assert!(
+            rest.iter().all(|it| matches!(it, ComparedGroup::Unknown)),
+            "{rest:?}"
+        );
+        let names = |listed: &ListedDirectory| {
+            let names = listed
+                .entries
+                .iter()
+                .map(|it| String::from_utf8(it.path.clone()).unwrap());
+            (
+                listed.directory.is_some(),
+                names.collect::<Vec<_>>().join(" "),
+            )
+        };
+        let root: Vec<_> = root.iter().map(names).collect();
+        assert_eq!(
+            root,
+            [(true, "00000 00001 a closed fifo late many".to_owned())]
+        );
+        let three: Vec<_> = three.iter().map(names).collect();
+        let a = (true, "00000 00001 b".to_owned());
+        let b = (true, "00000 00001 link".to_owned());
+        assert_eq!(three, [a, b, (false, String::new())]);
+        fs::set_permissions(at("closed"), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// What the planner needs first is told, up to one of its batches.
+    #[test]
+    fn a_reply_tells_of_a_batch_of_entries_at_most() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let names = ["0", "1", "2", "3", "4", "5"];
+        let groups: Vec<_> = names
+            .iter()
+            .map(|name| {
+                fill(&temp.path().join(name), TOLD / 3 - 1);
+                group(temp.path(), &[name])
+            })
+            .collect();
+        for name in ["0", "1", "3", "4", "5"] {
+            fs::write(temp.path().join(name).join("00000"), b"larger").unwrap();
+        }
+        let compared = compare(&mut FsOps::rooted_for_test(temp.path()), groups);
+        let told = compared.groups.iter().map(|group| match group {
+            ComparedGroup::Same => 's',
+            ComparedGroup::Differs(_) => 'd',
+            ComparedGroup::Unknown => '?',
+        });
+        assert_eq!(told.collect::<String>(), "ddsd??");
+    }
+
+    #[test]
+    fn nothing_is_compared_without_a_destination() {
+        let temp = crate::test_support::tempdir().unwrap();
+        fill(&temp.path().join("a"), 1);
+        let mut told = group(temp.path(), &["a"]);
+        told.directories = vec![path_bytes(&temp.path().join("a"))];
+        let request = Request::CompareDirectories {
+            groups: vec![told],
+            rule: RULE,
+        };
+        let response = FsOps::new().handle(&request);
+        assert!(
+            matches!(response, Response::Err(_) | Response::EndpointError(_)),
+            "{response:?}"
+        );
+    }
+}
