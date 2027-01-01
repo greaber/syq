@@ -1172,6 +1172,79 @@ fn comparison_heads_do_not_probe_for_http2() {
     });
 }
 
+/// Even the failed request has a four-byte body. Neither the order nor the
+/// length of an answer identifies the object on a shared HTTP/2 connection.
+#[tokio::test]
+async fn out_of_order_replies_stay_with_their_objects() {
+    let (config, trust) = certified();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("https://{}/bucket", listener.local_addr().unwrap());
+    let ahead = Arc::<Ahead>::default();
+    ahead.copying();
+    let mut connect = Connect::new(ahead, Some(trust), false);
+    connect.tcp.ports = Arc::new(ports::Ports::with_room(1));
+    let client = SharedHttpClient::new(super::super::over(connect));
+    // Reverse an even number so even the denial must change places.
+    let objects = [("blue", 200), ("deny", 403), ("gold", 200), ("jade", 200)];
+    let (read, mut received) = tokio::sync::mpsc::channel(1);
+    let server = async {
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let stream = acceptor
+            .accept(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        let mut connection = h2::server::handshake(stream).await.unwrap();
+        let (request, mut list) = connection.accept().await.unwrap().unwrap();
+        assert_eq!(request.uri().query(), Some("list-type=2"));
+        list.send_response(http::Response::new(()), true).unwrap();
+        let mut pending = Vec::new();
+        for _ in objects {
+            pending.push(connection.accept().await.unwrap().unwrap());
+        }
+        for (request, mut reply) in pending.into_iter().rev() {
+            assert_eq!(request.method(), Method::GET);
+            let name = request.uri().path().strip_prefix("/bucket/").unwrap();
+            let response = http::Response::builder()
+                .status(if name == "deny" { 403 } else { 200 })
+                .header("x-amz-request-id", name)
+                .header("content-length", "4")
+                .body(())
+                .unwrap();
+            let mut body = reply.send_response(response, false).unwrap();
+            body.send_data(Bytes::copy_from_slice(name.as_bytes()), true)
+                .unwrap();
+            // Drive the connection until the client has read this reply.
+            // Sending in reverse alone would leave delivery order up to h2.
+            tokio::select! {
+                _ = connection.accept() => panic!("unexpected request or closed connection"),
+                done = received.recv() => assert_eq!(done, Some(name)),
+            }
+        }
+    };
+    let requests = async {
+        get(&client, &format!("{base}?list-type=2")).await.unwrap();
+        let (client, base, read) = (&client, &base, &read);
+        futures_util::future::join_all(objects.map(|(name, status)| async move {
+            let url = format!("{base}/{name}");
+            let response = whole_object(4, get(client, &url)).await.unwrap();
+            assert_eq!(response.status().as_u16(), status);
+            assert_eq!(response.headers().get("x-amz-request-id"), Some(name));
+            let body = ByteStream::new(response.into_body())
+                .collect()
+                .await
+                .unwrap();
+            assert_eq!(body.into_bytes().as_ref(), name.as_bytes());
+            read.send(name).await.unwrap();
+        }))
+        .await;
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(server, requests);
+    })
+    .await
+    .expect("all four GETs must share the listing connection");
+}
+
 #[tokio::test]
 async fn comparison_heads_reuse_the_listing_connection_without_reading_object_bytes() {
     let (config, trust) = certified();
