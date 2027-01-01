@@ -503,6 +503,29 @@ fn a_scanned_file_is_hashed_whole_or_refused() {
 }
 
 #[test]
+fn a_comparison_rechecks_size_after_the_last_read() {
+    let directory = crate::test_support::tempdir().unwrap();
+    let file = directory.path().join("selected");
+    fs::write(&file, b"data").unwrap();
+    let (worker, selections, _control) = registered_source_worker(&[&file]);
+    let error = worker
+        .scanned_file_hash(
+            &selections[0],
+            4,
+            crate::hashing::HashAlgorithm::Blake3,
+            &mut None,
+            &mut |_, read| {
+                if read == 4 {
+                    fs::write(&file, b"longer")?;
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.to_string(), "file changed while hashing");
+}
+
+#[test]
 fn scanned_file_hash_reuses_storage_but_never_the_previous_contents() {
     use crate::hashing::HashAlgorithm;
     let directory = crate::test_support::tempdir().unwrap();

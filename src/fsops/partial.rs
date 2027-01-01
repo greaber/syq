@@ -4464,8 +4464,8 @@ impl FsOps {
     ) -> Result<ContentDigest> {
         use std::os::unix::fs::MetadataExt;
         let target = self.registered_source_target(source)?;
-        let file = open_registered_source(&target, self.inode_preservation.open_noatime)?;
-        let before = file.metadata()?;
+        let (file, before) =
+            open_registered_source_known(&target, self.inode_preservation.open_noatime)?;
         anyhow::ensure!(before.len() == size, "size changed since the scan");
         let blake3 = algorithm == crate::hashing::HashAlgorithm::Blake3;
         let (read, hash) = if size < 1 << 20 {
