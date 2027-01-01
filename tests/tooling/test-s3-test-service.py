@@ -54,8 +54,10 @@ class Profiles(unittest.TestCase):
     def test_choose_the_endpoint_for_each_listing_order(self):
         self.assertEqual(PROFILE.host(), "127.0.0.1")
         self.assertEqual(dataclasses.replace(PROFILE, ordered=True).host(), "s3.zz-test-1.amazonaws.com")
-        for alias, suffix in (("tigris", ".tigris.dev"), ("backblaze", ".backblazeb2.com"),
-                              ("google", ".googleapis.com"), ("cloudflare", ".r2.cloudflarestorage.com")):
+        suffixes = {"tigris": ".tigris.dev", "backblaze": ".backblazeb2.com",
+                    "google": ".googleapis.com", "cloudflare": ".r2.cloudflarestorage.com"}
+        self.assertEqual(set(service.ALIASES), set(suffixes))
+        for alias, suffix in suffixes.items():
             with self.subTest(alias=alias):
                 profile = dataclasses.replace(PROFILE, alias=alias)
                 self.assertEqual(profile.host(), "zz-test-1" + suffix)
@@ -64,7 +66,7 @@ class Profiles(unittest.TestCase):
                     dataclasses.replace(profile, ordered=True)
 
     def test_alias_cannot_supply_a_host_name(self):
-        for alias in ("example.org", "google\nother", "127.0.0.1", False, ["tigris"]):
+        for alias in ("example.org", "google\nother", "127.0.0.1", None, False, ["tigris"]):
             with self.subTest(alias=alias), self.assertRaisesRegex(ValueError, "alias"):
                 dataclasses.replace(PROFILE, alias=alias)
 

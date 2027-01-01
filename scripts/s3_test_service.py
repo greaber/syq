@@ -35,12 +35,16 @@ in blocks of at most 16 KiB per thousand entries. "first_list_ms" and
 
 The default endpoint is a loopback address. In a release build syq won't
 assume its listing order. Use "ordered": true for documented byte order,
-or set "alias" to "google", "tigris", "backblaze" or "cloudflare" for
-services whose order syq checks when it lists in ranges. For example,
-"alias": "google" and "protocol": "h2" exercise that listing over HTTP/2.
-An alias changes only the host name the client sees, which can also affect
-its choice of checksum. The store is still local Silo. It won't reproduce
-a provider's key normalization, delays or limits on its own.
+or set "alias" to "google", "tigris" or "backblaze" for byte order that
+syq checks as it lists in ranges. With "alias": "cloudflare", a copy
+compares keys after composing accents and waits for whole pages. Standalone
+listings then skip ranges. Offering HTTP/2 doesn't mean every request uses it.
+
+Compare builds with the same alias. The host name selects all of syq's
+rules for that service, including part sizes, starting concurrency and
+conditional writes. The store is still Silo. It rejects Google's signed
+conditional creates, as with --if-exists=keep. It doesn't reproduce key
+normalization or service limits. For a first copy, use a fresh XDG_CACHE_HOME.
 
 For GET, PUT and HEAD, give the wait in milliseconds as a number or a
 nonempty array. With "head_ms": [30, 30, 30, 400], every fourth HEAD waits
