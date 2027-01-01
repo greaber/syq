@@ -11,6 +11,10 @@ real     Repeat situations in real time on this machine, with the builds users
          Leaves out those with a second machine.
 list     Describe the known situations.
 
+For real-time SSH, TCP and UDP copies with separate rate and delay queues,
+use scripts/test_network.py --ssh. The virtual machine uses sender queues
+and larger segments to search many situations quickly.
+
 A build is a Git revision, a syq executable, or `worktree` for this checkout
 as it is. It is compared with the commit its branch started from. A situation
 has a name from `list`, or `sim:` and a case of the simulator, such as
