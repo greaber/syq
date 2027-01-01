@@ -921,7 +921,7 @@ type Connection = (Client, Option<String>, Option<DiscoveredRegion>);
 /// True when the resolved S3 endpoint uses plain HTTP. Unlike
 /// `checksum::plain_http`, this inspects the real scheme regardless of test
 /// overrides so plain-HTTP endpoints never pay to load system TLS roots.
-fn is_plain_http_endpoint(endpoint: Option<&str>) -> bool {
+pub(super) fn is_plain_http_endpoint(endpoint: Option<&str>) -> bool {
     endpoint
         .and_then(|url| url::Url::parse(url).ok())
         .is_some_and(|url| url.scheme() == "http")

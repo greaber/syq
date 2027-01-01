@@ -22,6 +22,7 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from ._report import find_report_url
 from .errors import SyqError
 
 
@@ -330,17 +331,18 @@ def _query_binary(path: Path, argument: str) -> str:
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise SyqInstallError("the downloaded syq binary could not run") from error
+
+    def failure(message: str) -> SyqInstallError:
+        error = SyqInstallError(f"the downloaded syq binary {message}")
+        error.report_url = find_report_url(completed.stderr)
+        return error
+
     try:
         output = completed.stdout.decode("utf-8").strip()
     except UnicodeDecodeError as error:
-        raise SyqInstallError(
-            "the downloaded syq binary returned invalid output"
-        ) from error
+        raise failure("returned invalid output") from error
     if completed.returncode != 0:
-        raise SyqInstallError(
-            f"the downloaded syq binary rejected {argument} with status "
-            f"{completed.returncode}"
-        )
+        raise failure(f"rejected {argument} with status {completed.returncode}")
     return output
 
 
