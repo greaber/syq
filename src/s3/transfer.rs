@@ -5290,7 +5290,12 @@ impl Engine {
                     expected.verify(hash)?;
                 } else {
                     let f = root.open_regular_read(&partial_path)?;
-                    tokio::task::spawn_blocking(move || expected.verify_reader(&mut &f)).await??;
+                    let size = object.size;
+                    tokio::task::spawn_blocking(move || {
+                        expected
+                            .verify_reader(&mut &f, &mut crate::hashing::verification_buffer(size))
+                    })
+                    .await??;
                 }
             }
             // Fresh ranges validate the ETag, range, and total length.
@@ -5412,7 +5417,13 @@ impl Engine {
         let mut file = root.open_regular_read(path)?;
         let state = FileState::of(&file.metadata()?);
         let digest = expected.clone();
-        tokio::task::spawn_blocking(move || expected.verify_reader(&mut file)).await??;
+        tokio::task::spawn_blocking(move || {
+            expected.verify_reader(
+                &mut file,
+                &mut crate::hashing::verification_buffer(state.len),
+            )
+        })
+        .await??;
         Ok(Some(Hashed {
             state,
             digests: vec![ComparisonDigest::from(digest)],
@@ -5593,7 +5604,11 @@ impl Engine {
         // distinct requirement, never rehash the same digest twice.
         for expected in digests.into_iter().skip(1) {
             let f = file.clone();
-            tokio::task::spawn_blocking(move || expected.verify_reader(&mut &*f)).await??;
+            let size = object.size;
+            tokio::task::spawn_blocking(move || {
+                expected.verify_reader(&mut &*f, &mut crate::hashing::verification_buffer(size))
+            })
+            .await??;
         }
         self.check_cancelled()?;
         let writer = file.clone();

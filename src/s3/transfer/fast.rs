@@ -39,6 +39,13 @@ const SHORT_ROUND: Duration = Duration::from_millis(8);
 /// that is far away, and each request then takes longer than the rule expects.
 const SHORT_ANSWER: Duration = Duration::from_millis(100);
 const SMALL_DOWNLOAD: u64 = 200 << 10;
+/// From here on, an answer shows that the service takes its time. A server of one's own in the
+/// same network answers sooner.
+const SLOW_ANSWER: Duration = Duration::from_millis(8);
+/// Uploads at once if the path turns out to be faster than [`PATH`], and up to which average
+/// size. Fewer of the larger ones keep it busy, too.
+const FASTER_REQUESTS: usize = 256;
+const FASTER_AVERAGE: u64 = 2 << 20;
 /// How many files of a plan to look at for whether most are there already.
 const FIRST_FILES: u64 = 1000;
 
@@ -745,16 +752,24 @@ impl Engine {
         } else {
             self.tuning.configure(initial, capacity, gradual);
             self.configure_source(initial, capacity, gradual);
-            if *route == Route::Download && suits.is_some() && initial < usual {
-                self.tuning.widen_if_faster(usual);
-            }
-            // If less than another round of files waits, each gets a slot soon anyway. Small
-            // files hardly wait for the path.
-            let waits = count >= 2 * initial as u64 && !tiny && *route == Route::Upload;
-            let more = suits.filter(|&suits| suits.min(objects) > initial && waits);
-            // A storage helper does not tell what its connections send.
-            if let Some(more) = more.filter(|_| self.options.gateway.is_none()) {
-                self.tuning.widen_if_fast(more);
+            // If less than another round of files waits, each gets a slot soon anyway.
+            let waits = count >= 2 * initial as u64;
+            // A storage helper does not tell what its connections move.
+            match (route, suits) {
+                _ if self.options.gateway.is_some() => {}
+                (Route::Download, Some(_)) if initial < usual => {
+                    self.tuning.widen_if_fast(None, usual);
+                }
+                (Route::Upload, Some(suits)) if waits => {
+                    // Smaller files hardly wait for the path, so their number goes on doubling.
+                    let fast = (suits.min(objects) > initial && !tiny).then_some(suits);
+                    let faster = (average <= FASTER_AVERAGE).then_some(FASTER_REQUESTS);
+                    let most = suits.max(faster.unwrap_or(0));
+                    if most.min(objects) > initial {
+                        self.tuning.widen_if_fast(fast, most);
+                    }
+                }
+                _ => {}
             }
         }
         self.tuning.ahead().wait_for_pool(wait_for_pool);
@@ -967,7 +982,8 @@ impl Engine {
             return None;
         }
         let answer = self.tuning.first_answer()?;
-        (answer >= tuning::HIGH_LATENCY).then(|| in_flight(average, waits, answer))
+        let slow = self.tuning.control_latency() >= Some(SLOW_ANSWER);
+        slow.then(|| in_flight(average, waits, answer))
     }
 
     pub(super) fn short_of_memory(&self) -> bool {
