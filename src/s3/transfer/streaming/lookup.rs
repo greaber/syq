@@ -296,6 +296,8 @@ impl Lookup {
     ) -> Result<Listed> {
         let listed = self.found(job, remaining).await?;
         let key = server_copy::copy_destination_key(job);
+        let hides = !matches!(self.state, State::Empty) && self.engine.hides(&key);
+        let listed = listed.unless_hidden(hides);
         let shown = match &self.state {
             State::Complete(found) => found.get(key.as_ref()).and_then(|found| found.1),
             State::Following(follower) => follower.shown(&key),

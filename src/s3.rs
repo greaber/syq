@@ -38,6 +38,7 @@ pub(crate) use report::CopyDisplay;
 mod retry;
 mod seen;
 mod source_version;
+mod spelling;
 mod stall;
 pub(crate) use stall::{stalled_line, stalled_ms};
 pub(crate) mod state;
@@ -530,6 +531,14 @@ impl Options {
 
     pub fn is_cloudflare(&self) -> bool {
         self.endpoint.as_deref().is_some_and(is_cloudflare)
+    }
+
+    /// How the service that a copy writes to tells names apart.
+    fn spelling(&self) -> spelling::Spelling {
+        match self.route != Route::Download && self.is_cloudflare() {
+            true => spelling::Spelling::Composed,
+            false => spelling::Spelling::Exact,
+        }
     }
 
     /// Whether the user has given headers for any requests.

@@ -325,7 +325,9 @@ that syq knows which keys to remove. `--auth-from @NAME` can authorize a move
 into a bucket but not out of one, since listing, copying, and removing the
 sources would each need that machine's approval; copy them with `syq cp` and
 then remove them with `syq rm` instead. A move within one bucket whose source
-and destination overlap is refused, and so is a move within one server; run
+and destination overlap is refused. On Cloudflare R2 this includes a rename that
+only changes the [Unicode spelling](cp.md#filename-and-type-conflicts) of a
+name. A move within one server is refused too; run
 `mv` there instead, for example with [`syq ssh`](ssh.md). Syq counts a server
 named with another user, another port, other letter case, or another spelling
 of the same address, such as `::ffff:192.0.2.1` for `192.0.2.1`, as the same
