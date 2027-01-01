@@ -44,8 +44,7 @@ const SMALL_DOWNLOAD: u64 = 200 << 10;
 const SLOW_ANSWER: Duration = Duration::from_millis(8);
 /// Uploads at once if the path turns out to be much faster than [`PATH`], and up to which
 /// average size. Fewer of the larger ones keep it busy, too. That pays only right beside the
-/// service, where a round trip takes no longer than this. Some way off, as many lose packets
-/// over any path.
+/// service, where a round trip takes no longer than this. 5 ms away, as many lost packets.
 const FASTER_REQUESTS: usize = 256;
 const BESIDE: Duration = Duration::from_millis(2);
 const FASTER_AVERAGE: u64 = 2 << 20;
@@ -70,12 +69,12 @@ fn in_flight(size: u64, answers: f64, answer: Duration) -> usize {
 fn upload_waits(size: u64) -> f64 {
     (0.35 + 1.75 * size as f64 / SMALL_UPLOAD as f64).min(UPLOAD_WAITS)
 }
+/// What an upload counts for besides the file there, as its connection is mostly a new one,
+/// which takes a while to come up and brings certificates. That is more than a file of 16 KiB.
+/// It was fitted together with [`upload_waits`].
+const OPENING: u64 = 20_000;
 /// The same over a longer round trip.
 const UPLOAD_WAITS: f64 = 2.0;
-/// What an upload counts for besides the file, as its connection is mostly a new one, which
-/// takes a while to come up and brings certificates. That is more than a file of 16 KiB. It was
-/// fitted together with [`upload_waits`].
-const OPENING: u64 = 20_000;
 /// The same for a download, whose connection is mostly there already.
 const DOWNLOAD_WAITS: f64 = 0.5;
 
@@ -1002,14 +1001,14 @@ impl Engine {
     /// known for files of this size, and the service and this machine allow it. Each may
     /// take memory to hash, beside what is set aside for uploads.
     fn first_uploads(&self, average: u64) -> Option<usize> {
-        let (least, waits) = match self.within(SHORT_ROUND) {
-            true => (FIRST_TRIP + 1, upload_waits(average)),
-            false => (LARGER_UPLOAD, UPLOAD_WAITS),
+        let (least, waits, size) = match self.within(SHORT_ROUND) {
+            true => (FIRST_TRIP + 1, upload_waits(average), average + OPENING),
+            false => (LARGER_UPLOAD, UPLOAD_WAITS, average),
         };
         let applies = (least..=tuning::WHOLE_UPLOAD).contains(&average)
             && !self.tuning.tigris()
             && !self.short_of_memory();
-        self.suits(average + OPENING, waits).filter(|_| applies)
+        self.suits(size, waits).filter(|_| applies)
     }
     /// The same for a download of small files, if most of it is in files that take one
     /// request each. Larger ones start with fewer anyway, and tiny ones hardly fill a path.

@@ -1123,11 +1123,11 @@ async fn uploads_start_by_how_long_each_takes() {
     for (endpoint, ms, kib, extra, start) in [
         // Files that are mostly sent in the first round trips.
         (example, 25, 255, "", (1028, false, None)),
-        (example, 25, 256, "", (271, true, None)),
-        (example, 25, 512, "", (164, true, None)),
-        (example, 100, 512, "", (509, true, None)),
+        (example, 25, 256, "", (288, true, None)),
+        (example, 25, 512, "", (169, true, None)),
+        (example, 100, 512, "", (512, true, None)),
         // As many would be too much for some paths.
-        (example, 100, 2 << 10, "", (usual, false, Some(168))),
+        (example, 100, 2 << 10, "", (usual, false, Some(169))),
         (example, 100, 24 << 10, "", (usual, false, Some(59))),
         (
             example,
@@ -1173,7 +1173,7 @@ async fn uploads_start_by_how_long_each_takes() {
     let (near, _temp) = route_engine("upload", &[]);
     near.tuning
         .observe_answers(Duration::from_millis(30), Duration::from_millis(12));
-    for (kib, start) in [(300, (64, false, Some(279))), (2048, (32, false, Some(85)))] {
+    for (kib, start) in [(300, (64, false, Some(294))), (2048, (32, false, Some(85)))] {
         near.batch_workers(std::iter::repeat_n(kib << 10, 1000), new)
             .unwrap();
         let requests = &near.tuning.requests;
@@ -1191,7 +1191,7 @@ async fn uploads_start_by_how_long_each_takes() {
         assert_eq!(engine.tuning.requests.widens_to(), widens, "{later:?}");
     }
     // If most of the files are there already, hardly any are sent.
-    for (there, start) in [(500, 164), (501, 512)] {
+    for (there, start) in [(500, 169), (501, 512)] {
         let files = std::iter::repeat_n(512 << 10, 1200);
         let listed = |i| match i < there {
             true => Some(Listed::Present(512 << 10)),
@@ -1220,7 +1220,7 @@ async fn small_uploads_nearby_start_with_fewer() {
         (90, 6, 32, (912, true, None)),
         (90, 8, 100, (528, true, None)),
         // Over a longer round trip, and for larger files, as before.
-        (36, 9, 512, (215, true, None)),
+        (36, 9, 512, (221, true, None)),
         (36, 9, 255, (1028, false, None)),
         (36, 6, 2 << 10, (usual, false, Some(92))),
     ] {
