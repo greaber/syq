@@ -99,7 +99,7 @@ def main():
         attempts = {}
 
         def command(name, extra=(), source="data", binary="syq", tcp=False, path=None,
-                    account="destination", udp=False):
+                    account="destination", udp=False, far=False):
             attempts[name] = attempts.get(name, 0) + 1
             argv = [binary, "cp", "--from", account, path or files + "/" + source,
                     "--as", into + "/" + name, "--auth-from", "auto", "--no-progress",
@@ -109,7 +109,8 @@ def main():
             # source: the entry key the runner hands it is all it uses.
             return ('test -z "${SSH_AUTH_SOCK:-}" && test ! -e ~/.ssh/id_ed25519 && exec timeout 120 env '
                     + ("SYQ_TEST_REQUIRE_TCP=1 " if tcp else "")
-                    + ("SYQ_TEST_UDP=1 " if udp else "") + shlex.join(argv))
+                    + ("SYQ_TEST_UDP=1 " if udp else "")
+                    + ("SYQ_TEST_SSH_SETUP_MS=90 " if far else "") + shlex.join(argv))
 
         def results(name):
             return [json.loads(line) for line in remote("source", "cat " + shlex.quote(
@@ -164,6 +165,16 @@ def main():
         wait_for("the source's receiver after the copy",
                  lambda: probe("destination", "exited", processes=receivers))
         assert json.loads(remote("source", "syq persist status --json"))["authorized_ssh"] == []
+
+        print("case: an approved download from far away notes nothing that no other one finds", flush=True)
+        with running(command("far", ("-vv",), udp=True, far=True)) as (process, output):
+            decide()
+            text = finish(process, output)
+        copied("far")
+        assert "transport: encrypted UDP" in text, text
+        # Others do find that UDP got through there.
+        notes = remote("source", "cat ~/.cache/syq/tuning.memory/syq-*")
+        assert "udp_route" in notes and "afar" not in notes, notes
 
         print("case: approving a dry run of a download allows a preview, which reads no contents", flush=True)
         # The existing file differs in time only, so the preview compares

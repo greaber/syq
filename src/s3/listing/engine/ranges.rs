@@ -27,15 +27,17 @@
 //! directory before the listing has passed its marker: a guess only goes on
 //! from directories around a key that is reported, and one from the name of a
 //! directory starts before that name, so that its range has the marker.
-use super::{check_page, read, Entry, Order, Page, Store};
+use super::{check_keys, check_size, read, Begun, Entry, Keys, Order, Page, Piece, Store};
 use anyhow::{ensure, Result};
 use futures_util::{future::Either, stream::FuturesUnordered, StreamExt};
 use std::{
     collections::{BTreeSet, HashMap},
+    future::Future,
     ops::Bound::{Excluded, Unbounded},
     ops::RangeInclusive,
+    pin::Pin,
 };
-use tokio::sync::oneshot;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
 /// Keys in a full page.
 const PAGE: usize = 1000;
@@ -358,6 +360,13 @@ struct Range {
     /// what it starts after.
     last: String,
     passed: String,
+    /// What the page on its way has brought so far, and whether no other page follows.
+    brought: Vec<Piece>,
+    final_page: bool,
+    /// How many objects that page has told, with those that are not its own.
+    told: usize,
+    /// The last key that it passed before that page.
+    before: String,
     /// The latest page that reported any, and how many did.
     sample: Option<Sample>,
     pages: usize,
@@ -382,6 +391,10 @@ impl Range {
             token: None,
             first: None,
             passed: last.clone(),
+            before: last.clone(),
+            brought: Vec::new(),
+            final_page: false,
+            told: 0,
             last,
             sample: None,
             pages: 0,
@@ -401,23 +414,28 @@ impl Range {
     }
     /// Whether another range can start between this one and the next.
     fn divisible(&self) -> bool {
-        matches!(self.state, State::Asked | State::Ready) && self.sample.is_some()
+        let goes_on = matches!(self.state, State::Asked | State::Ready) && !self.final_page;
+        goes_on && self.sample.is_some()
     }
-    /// Report these keys, which come after all that it has reported.
-    fn report(&mut self, entries: Vec<Entry>, found: &mut Vec<Entry>) {
-        let Some(last) = entries.last() else {
-            return;
-        };
-        self.last.clone_from(&last.key);
-        // Few say less than those before them.
-        if self.sample.is_none() || entries.len() >= FEW as usize {
-            let mut keys: Vec<&str> = entries.iter().map(|entry| entry.key.as_str()).collect();
-            if !keys.is_sorted() {
-                keys.sort_unstable();
-            }
-            self.sample = Some(Sample::new(&keys));
+    /// Report these objects, which come after all that it has reported.
+    fn report(&mut self, objects: Piece, found: &mut Vec<Piece>) {
+        if let Some(last) = objects.last() {
+            last.clone_into(&mut self.last);
+            self.brought.push(objects.clone());
+            found.push(objects);
         }
-        found.extend(entries);
+    }
+    /// Learn from the names that the page has brought so far how others are made.
+    fn learn(&mut self) {
+        let mut keys: Vec<&str> = self.brought.iter().flat_map(Piece::keys).collect();
+        // Few say less than those before them.
+        if keys.is_empty() || (self.sample.is_some() && keys.len() < FEW as usize) {
+            return;
+        }
+        if !keys.is_sorted() {
+            keys.sort_unstable();
+        }
+        self.sample = Some(Sample::new(&keys));
     }
 }
 
@@ -531,18 +549,18 @@ impl Ranges {
 
     /// Note the first keys of a range. Returns whether they come after what it was to
     /// start after.
-    fn starts_with(&mut self, at: usize, entries: &[Entry]) -> bool {
+    fn starts_with(&mut self, at: usize, objects: &Piece) -> bool {
         let range = &mut self.ranges[at];
-        if let (Some(first), Some(after)) = (entries.first(), &range.after) {
-            if !self.order.follows(&first.key, after) {
+        if let (Some(first), Some(after)) = (objects.first(), &range.after) {
+            if !self.order.follows(first, after) {
                 self.refused = true;
                 return false;
             }
         }
-        let first = entries.iter().take(FIRST_KEYS);
-        range.first = Some(first.map(|entry| entry.key.clone()).collect());
-        if let Some(first) = entries.first() {
-            for (place, &byte) in first.key.as_bytes().iter().enumerate() {
+        let first = objects.keys().take(FIRST_KEYS);
+        range.first = Some(first.map(str::to_owned).collect());
+        if let Some(first) = objects.first() {
+            for (place, &byte) in first.as_bytes().iter().enumerate() {
                 if self.places.len() == place {
                     self.places.push(Bytes::default());
                 }
@@ -560,52 +578,74 @@ impl Ranges {
         self.expect(at - 1);
     }
 
-    /// Take the first objects of a page, while the rest is on its way. They are
-    /// reported at once, since guesses go on from them, and a marker among them
-    /// has to come before what those find.
-    fn begun(&mut self, turn: (usize, usize), mut entries: Vec<Entry>, found: &mut Vec<Entry>) {
-        let asked = |range: &Range| (range.id, range.turn) == turn && range.state == State::Asked;
+    /// Take objects of a page while the rest is on its way. They are reported at once.
+    /// Guesses go on from the first of them, and a marker among these has to come before
+    /// what those find.
+    fn begun(&mut self, turn: (usize, usize), begun: Begun, found: &mut Vec<Piece>) -> Result<()> {
+        let asked = |range: &Range| (range.id, range.turn) == turn;
+        // One that is given up leaves its keys to the one before it, as one that ends
+        // leaves them to the next.
         let Some(at) = self.ranges.iter().position(asked) else {
-            return;
+            return Ok(());
         };
-        let range = &self.ranges[at];
-        let fits = !entries.is_empty()
-            && self.order.sorted(&range.last, &entries)
-            && entries
-                .iter()
-                .all(|entry| entry.key.starts_with(&self.prefix));
-        if !fits || (range.first.is_none() && !self.starts_with(at, &entries)) {
-            // The whole page will show what to make of it.
-            return;
-        }
-        let Some((own, over)) = self.own(at, &entries) else {
-            return;
-        };
-        entries.truncate(own);
-        self.proved(at, own, !over);
-        if over && own == 0 && at > 0 && self.ranges[at].bare() {
-            self.give_up(at);
-            return;
+        let mut objects = begun.objects;
+        ensure!(
+            objects.keys().all(|key| key.starts_with(&self.prefix)),
+            "S3 listing returned a key outside the requested prefix"
+        );
+        let first = self.ranges[at].brought.is_empty();
+        self.ranges[at].told += objects.len();
+        check_size(self.ranges[at].told)?;
+        if self.ranges[at].first.is_none() && !self.starts_with(at, &objects) {
+            self.drop_guess(at);
+            return Ok(());
         }
         let range = &mut self.ranges[at];
-        range.report(entries, found);
+        if !self.order.sorted(&range.passed, &objects) {
+            return Err(Misfit::of(&objects, true));
+        }
+        if let Some(last) = objects.last() {
+            last.clone_into(&mut range.passed);
+        }
+        if range.state == State::Ending {
+            return Ok(());
+        }
+        range.final_page = !begun.more;
+        // If the page before had to be asked for again and was shorter, some of these are
+        // reported already.
+        let reported = objects.count(|key| !self.order.follows(key, &range.last));
+        objects.skip(reported);
+        let Some((own, over)) = self.own(at, &objects) else {
+            return Err(Misfit::of(&objects, false));
+        };
+        objects.truncate(own);
+        self.proved(at, own, !over && begun.more);
+        if over && own == 0 && at > 0 && self.ranges[at].bare() {
+            self.give_up(at);
+            return Ok(());
+        }
+        let range = &mut self.ranges[at];
+        range.report(objects, found);
         if over {
             // The rest of the page is the next range's.
             range.state = State::Ending;
-        } else {
-            range.coming = PAGE.saturating_sub(own) as f64;
         }
-        self.expect_around(at);
+        if first || over {
+            range.coming = PAGE.saturating_sub(own) as f64;
+            range.learn();
+            self.expect_around(at);
+        }
+        Ok(())
     }
 
     /// How many of a range's next keys are its own, and whether the next range
     /// begins after them. `None` if they do not fit that one.
-    fn own(&mut self, at: usize, entries: &[Entry]) -> Option<(usize, bool)> {
+    fn own(&mut self, at: usize, objects: &Piece) -> Option<(usize, bool)> {
         while let Some(next) = self.ranges.get(at + 1) {
             let after = next.after.as_deref().unwrap_or_default();
             let Some(first) = &next.first else {
-                let last = entries.last();
-                if !last.is_some_and(|last| self.order.follows(&last.key, after)) {
+                let last = objects.last();
+                if !last.is_some_and(|last| self.order.follows(last, after)) {
                     break;
                 }
                 // This range is there before the next one has shown anything. That
@@ -615,15 +655,16 @@ impl Ranges {
                 continue;
             };
             let start = first.first().map_or(after, |first| first.as_str());
-            let own = entries.partition_point(|entry| self.order.follows(start, &entry.key));
-            let Some(beyond) = entries.get(own) else {
+            let own = objects.count(|key| self.order.follows(start, key));
+            if own == objects.len() {
                 break;
-            };
+            }
             // Its first key can be gone by now, but hardly all that were noted.
-            let sure = self.order == Order::Documented || first.contains(&beyond.key);
+            let beyond = objects.key(own);
+            let sure = self.order == Order::Documented || first.iter().any(|key| key == beyond);
             return sure.then_some((own, true));
         }
-        Some((entries.len(), false))
+        Some((objects.len(), false))
     }
 
     /// Note whether a guess brought `own` keys and maybe more.
@@ -641,56 +682,68 @@ impl Ranges {
         }
     }
 
-    /// Take a page of a range, and add its own keys to `found`.
-    fn page(&mut self, id: usize, page: Page, found: &mut Vec<Entry>) -> Result<()> {
+    /// Take what is left of a page of a range, and add its own objects to `found`.
+    fn page(&mut self, id: usize, page: Keys, found: &mut Vec<Piece>) -> Result<()> {
         self.active -= 1;
         // A range that is given up leaves its keys to the one before it.
         let Some(at) = self.ranges.iter().position(|range| range.id == id) else {
             return Ok(());
         };
-        let mut entries = page.entries;
+        let mut objects = page.objects;
         let one = self.ranges.len() == 1;
         let range = &mut self.ranges[at];
-        if range.state == State::Done {
-            return Ok(());
+        let (before, whole) = (std::mem::take(&mut range.told), page.told == 0);
+        ensure!(
+            whole || page.told == before,
+            "objects of an S3 listing were lost on their way"
+        );
+        (range.token, range.coming, range.final_page) = (page.next, 0.0, false);
+        // If the page had to be asked for again, it has all, and begins anew.
+        if whole && before > 0 {
+            range.passed.clone_from(&range.before);
         }
-        range.token = page.next;
-        range.coming = 0.0;
-        if entries.is_empty() && range.token.is_some() {
+        if whole && objects.is_empty() && range.token.is_some() {
             // If some of its keys are reported, those can be on the next one.
             range.state = State::Ready;
+            range.brought.clear();
             return Ok(());
         }
-        if one && range.token.is_none() && range.bare() {
+        if one && whole && range.token.is_none() && range.bare() {
             // This is all, in whatever order.
             range.state = State::Done;
-            found.append(&mut entries);
+            found.push(objects);
             return Ok(());
         }
         if range.first.is_none() {
-            if entries.is_empty() && at > 0 {
+            if objects.is_empty() && at > 0 {
                 self.nothing_after(at);
                 return Ok(());
             }
-            if !self.starts_with(at, &entries) {
+            if !self.starts_with(at, &objects) {
                 self.drop_guess(at);
                 return Ok(());
             }
         }
         let range = &mut self.ranges[at];
-        if !self.order.sorted(&range.passed, &entries) {
-            return Err(Misfit::of(entries, true));
+        if !self.order.sorted(&range.passed, &objects) {
+            return Err(Misfit::of(&objects, true));
         }
-        if let Some(last) = entries.last() {
-            range.passed.clone_from(&last.key);
+        if let Some(last) = objects.last() {
+            last.clone_into(&mut range.passed);
         }
+        range.before.clone_from(&range.passed);
         // Without those that came first. If the page had to be asked for again, it can
         // have others between them, which are new, or end before the last of them.
-        let reported = |entry: &Entry| !self.order.follows(&entry.key, &range.last);
-        let told = entries.partition_point(reported);
-        entries.drain(..told);
-        let Some((own, over)) = self.own(at, &entries) else {
-            return Err(Misfit::of(entries, false));
+        let told = objects.count(|key| !self.order.follows(key, &range.last));
+        objects.skip(told);
+        // One that ends has come to the next range before the rest of this page.
+        let ending = !whole && self.ranges[at].state == State::Ending;
+        let own = match ending {
+            true => Some((0, true)),
+            false => self.own(at, &objects),
+        };
+        let Some((own, over)) = own else {
+            return Err(Misfit::of(&objects, false));
         };
         let ends = !over && self.ranges[at].token.is_none();
         if ends {
@@ -698,10 +751,10 @@ impl Ranges {
             self.nothing_after(at + 1);
             let more = self.ranges.len() > at + 1;
             if more && self.order != Order::Documented {
-                return Err(Misfit::of(entries, false));
+                return Err(Misfit::of(&objects, false));
             }
         }
-        entries.truncate(own);
+        objects.truncate(own);
         self.proved(at, own + told, !over);
         self.pages += 1;
         if over && own == 0 && at > 0 && self.ranges[at].bare() {
@@ -710,7 +763,9 @@ impl Ranges {
         }
         let range = &mut self.ranges[at];
         range.pages += 1;
-        range.report(entries, found);
+        range.report(objects, found);
+        range.learn();
+        range.brought.clear();
         range.state = match over || ends {
             true => State::Done,
             false => State::Ready,
@@ -1182,16 +1237,17 @@ impl Ranges {
 pub(in crate::s3) struct Misfit {
     /// Whether the page itself is out of order. Otherwise it does not fit another range.
     pub disorder: bool,
-    /// The markers on it. Copies can have begun, and need them whatever comes of the
-    /// listing.
+    /// The markers among what has come of it. Copies can have begun, and need them
+    /// whatever comes of the listing.
     pub markers: Vec<Entry>,
 }
 impl Misfit {
-    fn of(mut entries: Vec<Entry>, disorder: bool) -> anyhow::Error {
-        entries.retain(|entry| entry.size == 0 && entry.key.ends_with('/'));
+    fn of(objects: &Piece, disorder: bool) -> anyhow::Error {
+        let objects = objects.iter();
+        let markers = objects.filter(|object| object.size == 0 && object.key.ends_with('/'));
         anyhow::Error::new(Self {
             disorder,
-            markers: entries,
+            markers: markers.map(|object| object.entry()).collect(),
         })
     }
 }
@@ -1205,10 +1261,40 @@ impl std::fmt::Display for Misfit {
 }
 impl std::error::Error for Misfit {}
 
-enum Answer {
-    /// What a page begins with, if that was told before the rest came.
-    Begun((usize, usize), Option<Vec<Entry>>),
-    Page(Request, Result<Page>),
+enum Answer<F> {
+    /// Objects of a page, and the rest of it, which is on its way.
+    Begun(Begun, Box<Arriving<F>>),
+    Page(Request, Result<Keys>),
+    Directories(Request, Result<Page>),
+}
+
+/// A page on its way.
+struct Arriving<F> {
+    request: Request,
+    told: UnboundedReceiver<Begun>,
+    page: Pin<Box<F>>,
+    /// What came of it, if objects that were told before have yet to be taken.
+    done: Option<Result<Keys>>,
+}
+impl<F: Future<Output = Result<Keys>>> Arriving<F> {
+    /// What comes next. Everything is told before the page is done.
+    async fn next(mut self: Box<Self>) -> Answer<F> {
+        if self.done.is_none() {
+            tokio::select! {
+                biased;
+                Some(begun) = self.told.recv() => return Answer::Begun(begun, self),
+                page = &mut self.page => self.done = Some(page),
+            }
+        }
+        match (self.told.try_recv(), self.done.take()) {
+            (Ok(begun), done) => {
+                self.done = done;
+                Answer::Begun(begun, self)
+            }
+            (_, Some(page)) => Answer::Page(self.request, page),
+            (_, None) => unreachable!("the page is done"),
+        }
+    }
 }
 
 /// List everything under `prefix` with up to `most` requests at a time.
@@ -1217,7 +1303,7 @@ pub(super) async fn enumerate(
     prefix: &str,
     order: Order,
     most: usize,
-    emit: &mut impl FnMut(Entry) -> Result<()>,
+    emit: &mut impl FnMut(Piece) -> Result<()>,
 ) -> Result<()> {
     let mut ranges = Ranges::new(prefix, order, most);
     let mut active = FuturesUnordered::new();
@@ -1226,54 +1312,62 @@ pub(super) async fn enumerate(
     if crate::s3::listing::test_reports_splits() {
         crate::output::diagnostic!("syq: test hook: listing in ranges");
     }
+    let page = |after: Option<String>, token: Option<String>, begun| async move {
+        let (after, token) = (after.as_deref(), token.as_deref());
+        let keys = store.keys(prefix, token, after, begun).await?;
+        check_keys(keys, prefix, token)
+    };
     let listed = async {
         while !ranges.done() {
             for request in ranges.requests() {
-                let turn = (request.id, request.turn);
-                let (begun, told) = oneshot::channel();
-                let keys = request.directory.is_none();
-                active.push(Either::Left(async move {
-                    let token = request.token.as_deref();
-                    let page = match &request.directory {
-                        Some(directory) => read(store, directory, true, token).await,
-                        None => {
-                            let after = request.after.as_deref();
-                            let page = store.page_begun(prefix, token, after, begun).await;
-                            page.and_then(|page| check_page(page, prefix, false, token))
-                        }
-                    };
-                    Answer::Page(request, page)
-                }));
-                if keys {
-                    active.push(Either::Right(async move {
-                        Answer::Begun(turn, told.await.ok())
-                    }));
-                }
+                active.push(match &request.directory {
+                    Some(_) => Either::Left(async move {
+                        let directory = request.directory.as_deref().unwrap_or_default();
+                        let page = read(store, directory, true, request.token.as_deref()).await;
+                        Answer::Directories(request, page)
+                    }),
+                    None => {
+                        let (begun, told) = unbounded_channel();
+                        let page = page(request.after.clone(), request.token.clone(), begun);
+                        let arriving = Arriving {
+                            request,
+                            told,
+                            page: Box::pin(page),
+                            done: None,
+                        };
+                        Either::Right(Box::new(arriving).next())
+                    }
+                });
             }
             let Some(answer) = active.next().await else {
                 break;
             };
             match answer {
-                Answer::Begun(turn, Some(begun)) => ranges.begun(turn, begun, &mut found),
-                Answer::Begun(_, None) => {}
-                // A policy can refuse these, and nothing depends on them.
-                Answer::Page(request, page) if request.directory.is_some() => {
-                    ranges.named(request.id, page.ok());
+                Answer::Begun(begun, arriving) => {
+                    let turn = (arriving.request.id, arriving.request.turn);
+                    active.push(Either::Right(arriving.next()));
+                    ranges.begun(turn, begun, &mut found)?;
                 }
-                Answer::Page(request, page) => match page {
-                    Ok(page) => ranges.page(request.id, page, &mut found)?,
-                    Err(error) => ranges.failed(request.id, error)?,
-                },
+                // A policy can refuse these, and nothing depends on them.
+                Answer::Directories(request, page) => ranges.named(request.id, page.ok()),
+                Answer::Page(request, Ok(page)) => ranges.page(request.id, page, &mut found)?,
+                Answer::Page(request, Err(error)) => ranges.failed(request.id, error)?,
             }
-            for entry in found.drain(..) {
-                emit(entry)?;
+            for objects in found.drain(..) {
+                emit(objects)?;
             }
         }
         ensure!(ranges.done(), "S3 listing ended early");
         Ok(())
     };
     let listed = listed.await;
-    while store.waits() && active.next().await.is_some() {}
+    while store.waits() {
+        match active.next().await {
+            Some(Answer::Begun(_, arriving)) => active.push(Either::Right(arriving.next())),
+            Some(_) => {}
+            None => break,
+        }
+    }
     listed
 }
 

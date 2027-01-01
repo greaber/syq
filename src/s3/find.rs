@@ -21,6 +21,7 @@ use super::{
 use crate::cli::Args;
 use crate::expression::{Facts, ListingFields, Need, PathToken, Policy};
 use crate::native_find::{Matches, Options, Record};
+use crate::proto::Kind;
 use anyhow::{bail, Context, Result};
 use futures_util::{StreamExt, TryStreamExt};
 use listing::engine::{self, levels, Entry, Page, Store};
@@ -33,7 +34,7 @@ use std::{
     sync::atomic::AtomicUsize,
     task::{Poll, Waker},
 };
-use tokio::sync::oneshot;
+use tokio::sync::mpsc::UnboundedSender;
 
 /// The most objects looked up under `--limit` beyond the matches still wanted.
 const LIMIT_AHEAD: usize = 32;
@@ -599,9 +600,8 @@ impl<'a, 'f, W: Write> State<'a, 'f, W> {
             // The root's own marker.
             return;
         }
-        let relative = relative.to_owned();
         if parents && self.finder.directories {
-            self.parents(&relative);
+            self.parents(relative);
         }
         if client::is_directory_marker(&entry.key, entry.size) {
             if !parents && self.finder.directories {
@@ -609,10 +609,10 @@ impl<'a, 'f, W: Write> State<'a, 'f, W> {
             }
             return;
         }
-        if self.finder.ignored(&relative, false) {
+        if self.finder.ignored(relative, false) {
             return;
         }
-        let path = self.path(&relative);
+        let path = self.path(relative);
         self.object(entry, path);
     }
 
@@ -654,15 +654,7 @@ impl<'a, 'f, W: Write> State<'a, 'f, W> {
             {
                 return Ok(());
             }
-            self.print(
-                &Record {
-                    path: &path,
-                    kind: "dir",
-                    ..Record::default()
-                },
-                None,
-                None,
-            )
+            self.print(&Record::new(&path, Kind::Dir), None, None)
         })();
         self.keep(result);
     }
@@ -738,12 +730,12 @@ impl<'a, 'f, W: Write> State<'a, 'f, W> {
         object: Option<&client::Object>,
     ) -> Result<()> {
         let metadata = object.and_then(|object| object.metadata.as_ref());
-        let kind = object.map_or("file", |object| object.kind().as_str());
+        let kind = object.map_or(Kind::File, client::Object::entry_kind);
         self.print(
             &Record {
                 path,
                 kind,
-                size: (kind == "file").then_some(entry.size),
+                size: (kind == Kind::File).then_some(entry.size),
                 mtime: metadata.map(|metadata| metadata.mtime),
                 s3_last_modified: entry.last_modified.map(|(seconds, _)| seconds),
                 etag: entry.etag.as_deref(),
@@ -1042,29 +1034,27 @@ impl<W: Write> Store for Paced<'_, '_, '_, W> {
         self.pace(prefix, delimiter, page).await
     }
 
-    async fn page_begun(
+    async fn keys(
         &self,
         prefix: &str,
         token: Option<&str>,
         start_after: Option<&str>,
-        begun: oneshot::Sender<Vec<Entry>>,
-    ) -> Result<Page> {
-        let page = self
-            .state
-            .finder
-            .store
-            .page_begun(prefix, token, start_after, begun);
-        self.pace(prefix, false, page).await
+        begun: UnboundedSender<engine::Begun>,
+    ) -> Result<engine::Keys> {
+        let store = self.state.finder.store;
+        // What is printed cannot be taken back. So a listing of one page is checked whole.
+        let keys = store.pieces(prefix, token, start_after, (begun, true));
+        self.pace(prefix, false, keys).await
     }
 }
 
 impl<W: Write> Paced<'_, '_, '_, W> {
-    async fn pace(
+    async fn pace<T>(
         &self,
         prefix: &str,
         delimiter: bool,
-        page: impl Future<Output = Result<Page>>,
-    ) -> Result<Page> {
+        page: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
         self.state.room().await;
         self.state.finder.out.borrow_mut().flush()?;
         self.state.check()?;

@@ -215,6 +215,9 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
             run_callback_phase(args, &runtime, manifest.callbacks, callbacks, totals)
         })();
         runtime.block_on(sessions.cleanup_storage(args));
+        if result.is_ok() && !*channel.cancelled.borrow() {
+            crate::s3::let_close(&runtime, sessions);
+        }
         if args.storage.options.is_some() {
             crate::s3::finish_diagnostics();
         }
@@ -284,6 +287,11 @@ fn run_pathname_phase(
     ensure!(
         code == 0 || code == 23,
         "pathname phase failed with exit status {code}"
+    );
+    // A signal may have come while the copy waited for services to close its connections.
+    ensure!(
+        !crate::process::signals::operation_is_cancelled(),
+        "interrupted before the callbacks; rerun the command to continue"
     );
     Ok(directory.and_then(|slot| slot.get().copied()))
 }

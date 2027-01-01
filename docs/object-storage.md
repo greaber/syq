@@ -126,7 +126,9 @@ the connection has confirmed all of its data, but the service doesn't answer for
 moves for 5 minutes. The service may take any time to answer an upload in a
 single request. That one is retried if its connection is dead, for example
 because your computer changed networks. That can take a quarter of an hour to
-notice; if you don't want to wait, interrupt the copy and rerun the command. A
+notice; if you don't want to wait, interrupt the copy and rerun the command. If
+the service accepts a connection, but doesn't go on to set up encryption within
+a second, syq opens another one beside it, or several one after another. A
 transfer that keeps making progress has no time limit. If 8 requests in a row
 still fail, syq stops; rerun the command once the service is back. If the
 service refuses requests (HTTP 429 or 503), syq first gives it about a minute to

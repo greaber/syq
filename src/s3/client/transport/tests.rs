@@ -1,5 +1,6 @@
 use super::*;
 use aws_smithy_runtime_api::client::runtime_components::RuntimeComponentsBuilder;
+use futures_util::StreamExt as _;
 use rustls::{pki_types::PrivatePkcs8KeyDer, ServerConfig, ServerConnection, StreamOwned};
 use std::{
     io::{Read, Write},
@@ -58,6 +59,41 @@ pub(in crate::s3) fn certified() -> (ServerConfig, rustls::ClientConfig) {
         .with_root_certificates(roots)
         .with_no_client_auth();
     (config, trust)
+}
+
+/// A service can accept a connection and then not answer its handshake. Another one beside it
+/// takes its place. All that wait get only one in a second, as a slow path may be why.
+#[tokio::test]
+async fn a_handshake_without_an_answer_gets_another_connection() {
+    const WAITING: usize = 3;
+    let (config, trust) = certified();
+    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let to = format!("https://{}/", listener.local_addr().unwrap());
+    let to: http::Uri = to.parse().unwrap();
+    let accept = || async { listener.accept().await.unwrap().0 };
+    let connect = Connect::new(Arc::default(), Some(trust), false);
+    let mut connected: futures_util::stream::FuturesUnordered<_> = (0..WAITING)
+        .map(|_| tokio::spawn(connect.clone().call(to.clone())))
+        .collect();
+    let mut silent = Vec::new();
+    for _ in 0..WAITING {
+        silent.push(accept().await);
+    }
+    for _ in 1..WAITING {
+        let another = accept().await;
+        let now = Instant::now();
+        let (served, stream) = tokio::join!(tls.accept(another), connected.next());
+        served.unwrap();
+        stream.unwrap().unwrap().unwrap();
+        let more = tokio::time::timeout(LATE / 2, listener.accept()).await;
+        assert!(more.is_err() || now.elapsed() >= LATE);
+    }
+    // The service does answer the last one, if late.
+    let served = silent.into_iter().map(|silent| tls.accept(silent));
+    let served = futures_util::future::join_all(served).await;
+    assert_eq!(served.iter().filter(|served| served.is_ok()).count(), 1);
+    connected.next().await.unwrap().unwrap().unwrap();
 }
 
 /// A service cannot have stored an upload before all of it was sent.
@@ -592,6 +628,122 @@ async fn connections_ask_for_signs_of_life() {
     let options = [after, libc::TCP_KEEPINTVL, libc::TCP_KEEPCNT];
     let options = options.map(|name| option(libc::IPPROTO_TCP, name));
     assert_eq!(options, [30, 30, 30]);
+}
+
+/// Linux holds the port of a connection for a minute if this end closes it first.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_service_closes_a_connection_first() {
+    let held = |port: u16| {
+        let all = std::fs::read_to_string("/proc/net/tcp").unwrap();
+        let here = format!("0100007F:{port:04X} ");
+        all.lines().any(|line| {
+            let mut fields = line.split_whitespace().skip(1);
+            let this = fields.next().is_some_and(|from| here.trim() == from);
+            this && fields.nth(1) == Some("06")
+        })
+    };
+    for http2 in [false, true] {
+        let closed_first = async || {
+            let (config, trust) = certified();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("https://{}/", listener.local_addr().unwrap());
+            let service = tokio::task::spawn_blocking(move || {
+                let (socket, client) = listener.accept().unwrap();
+                let session = ServerConnection::new(Arc::new(config)).unwrap();
+                let mut connection = StreamOwned::new(session, socket);
+                if !http2 {
+                    request(&mut connection).unwrap();
+                    let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                    connection.write_all(answer).unwrap();
+                }
+                // This fails if the connection ends without a goodbye.
+                std::io::copy(&mut connection, &mut std::io::sink()).unwrap();
+                client.port()
+            });
+            if http2 {
+                let Connect { tcp, https, .. } = Connect::new(Arc::default(), Some(trust), false);
+                let ends = tcp::Ends(tcp.end.clone());
+                let stream = connect_to(url.parse().unwrap(), tcp, https, Some(Config::default()));
+                let stream = stream.await.unwrap();
+                assert!(uses_http2(&stream));
+                let socket = multiplex::Socket::start(stream).await.unwrap();
+                let_close((ends, socket)).await;
+            } else {
+                let client = with_trust(trust);
+                get(&client, &url).await.unwrap();
+                let_close(client).await;
+            }
+            let port = service.await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            !held(port)
+        };
+        let mut attempts = 0;
+        // On a busy machine, the service may take longer than syq waits for it.
+        while !closed_first().await {
+            attempts += 1;
+            assert!(attempts < 10, "HTTP/2: {http2}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_end_comes_once_nobody_has_the_client_any_more() {
+    let connect = Connect::new(Arc::default(), None, false);
+    let end = connect.tcp.end.clone();
+    let client = over(connect);
+    let other = client.clone();
+    let mut comes = Box::pin(end.comes());
+    drop(client);
+    assert!(futures_util::poll!(&mut comes).is_pending());
+    drop(other);
+    assert!(futures_util::poll!(&mut comes).is_ready());
+}
+
+/// A request can take the connection of another while its own is still being opened. That one
+/// can get stuck, and would keep the pool with all the others.
+#[tokio::test]
+async fn a_connection_that_is_still_being_opened_holds_up_no_goodbye() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    async fn read(connection: &mut (impl tokio::io::AsyncRead + Unpin)) {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(connection.read_u8().await.unwrap());
+        }
+    }
+    let (config, trust) = certified();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}/", listener.local_addr().unwrap());
+    let client = with_trust(trust);
+    let (asked, first_asked) = tokio::sync::oneshot::channel::<()>();
+    let service = tokio::spawn(async move {
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let first = listener.accept().await.unwrap().0;
+        let mut first = acceptor.accept(first).await.unwrap();
+        read(&mut first).await;
+        asked.send(()).unwrap();
+        let _stuck = listener.accept().await.unwrap().0;
+        for again in [true, false] {
+            let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+            first.write_all(answer).await.unwrap();
+            first.flush().await.unwrap();
+            if again {
+                read(&mut first).await;
+            }
+        }
+        // This fails if the connection ends without a goodbye.
+        first.read(&mut [0]).await.unwrap()
+    });
+    {
+        let mut first = std::pin::pin!(get(&client, &url));
+        tokio::select! { _ = &mut first => panic!(), asked = first_asked => asked.unwrap() }
+        let (first, second) = tokio::join!(first, get(&client, &url));
+        first.unwrap();
+        second.unwrap();
+    }
+    let_close(client).await;
+    let goodbye = tokio::time::timeout(CONNECT_TIMEOUT / 3, service).await;
+    assert_eq!(goodbye.unwrap().unwrap(), 0);
 }
 
 /// Google Cloud Storage refuses a request that starts an upload in parts or
