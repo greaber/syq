@@ -3063,7 +3063,8 @@ impl Engine {
             if once {
                 (request.retries, request.outage) = (0, None);
             }
-            let payload = Attempts::new(payload);
+            let makes_room = source.kind() == ObjectKind::File && self.tuning.leaves_out_waiting();
+            let payload = Attempts::new(payload, makes_room);
             let sent = request
                 .send(
                     async {
@@ -3080,7 +3081,7 @@ impl Engine {
                                 let payload = payload.next(source, metadata).await?;
                                 let in_memory = matches!(payload, Payload::Held(_));
                                 let body = report.on(match payload {
-                                    Payload::Held(held) if size >= RELEASED => {
+                                    Payload::Held(held) if makes_room => {
                                         ByteStream::new(held.once())
                                     }
                                     payload => upload_body(&payload, 0, size, None),
@@ -6580,20 +6581,21 @@ async fn open_source(
     })
     .await?
 }
-/// From this size on, a file does not stay in memory until the service has answered, but only
-/// until it is sent. Others can use the room, and it is rarely sent again.
-const RELEASED: u64 = 1 << 20;
 /// What the attempts at an upload send.
 struct Attempts {
     payload: std::sync::Mutex<Option<Payload>>,
-    /// The file was in memory, and the first attempt took it along.
-    released: AtomicBool,
+    /// The first one takes the file along, if that is in memory. So it only stays there until it
+    /// is sent, and not until the service has answered.
+    releases: bool,
 }
 impl Attempts {
-    fn new(payload: Option<Payload>) -> Self {
+    /// Uploads that make room for others while they wait must not keep their files, or the
+    /// others would find no memory. They are rarely sent again.
+    fn new(payload: Option<Payload>, makes_room: bool) -> Self {
+        let in_memory = matches!(payload, Some(Payload::Held(_)));
         Self {
             payload: std::sync::Mutex::new(payload),
-            released: AtomicBool::new(false),
+            releases: makes_room && in_memory,
         }
     }
     fn look(&self) -> Option<Payload> {
@@ -6602,18 +6604,11 @@ impl Attempts {
     /// For the next attempt. One after the first reads a file that has left memory again, and
     /// makes sure that it still has the contents whose hash is stored with it.
     async fn next(&self, source: &Source, metadata: &Metadata) -> Result<Payload> {
-        let payload = {
-            let payload = &mut *self.payload.lock().unwrap();
-            match payload {
-                Some(Payload::Held(held)) if held.size() >= RELEASED => {
-                    self.released.store(true, Relaxed);
-                    payload.take()
-                }
-                _ => payload.clone(),
-            }
-        };
-        if payload.is_some() || !self.released.load(Relaxed) {
-            return request_payload(payload.as_ref(), source).await;
+        if !self.releases {
+            return request_payload(self.look().as_ref(), source).await;
+        }
+        if let Some(payload) = self.payload.lock().unwrap().take() {
+            return Ok(payload);
         }
         let (source, stored) = (source.clone(), metadata.clone());
         tokio::task::spawn_blocking(move || {

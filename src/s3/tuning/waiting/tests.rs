@@ -211,7 +211,11 @@ async fn another_attempt_does_not_wait_yet() {
 /// One that failed has not waited for its answer, and is not in flight until it goes again.
 #[tokio::test(start_paused = true)]
 async fn a_failed_attempt_makes_no_room() {
-    for (status, waits) in [(Some(200), LIMIT), (Some(500), LIMIT - 1), (None, LIMIT - 1)] {
+    for (status, waits) in [
+        (Some(200), LIMIT),
+        (Some(500), LIMIT - 1),
+        (None, LIMIT - 1),
+    ] {
         let service = Service::new(99);
         let sent = service.fill();
         service.gets(&sent);

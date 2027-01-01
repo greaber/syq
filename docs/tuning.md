@@ -195,8 +195,8 @@ most uploads wait for that for 80 ms or more, or for eight round trips if that
 is longer, they make room for others, until twice as many are in progress. So
 the line stays busy. The others start at up to 10 Gbit/s. That needs Linux,
 files of up to 24 MiB each and of 1 MiB or more on average, and no number or
-limit of your own for requests or objects. It ends if the service refuses
-requests.
+limit of your own for requests, objects or the bandwidth. It ends if the service
+refuses requests. Uploads to Tigris and through a storage helper don't do this.
 
 Downloads of files under 1 MiB on average start with at most 256 requests. With
 new files of 200 KiB or more on average, and a round trip of 8 ms or less, they

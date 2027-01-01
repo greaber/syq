@@ -459,11 +459,15 @@ impl Tuning {
     /// `each_second`, if most have to wait for long. Only Linux tells what the service has.
     pub fn leave_out_waiting(&self, most: usize, each_second: f64) {
         let round = self.control.ahead.round();
-        if let (Some(round), true) = (round, self.upload && cfg!(target_os = "linux")) {
+        if let (Some(round), true) = (round, self.upload && most > 0 && cfg!(target_os = "linux")) {
             let is_there = |upload: &super::stall::UploadInFlight| upload.is_there().is_some();
             let most = (most, each_second);
             self.requests.leave_out(round, most, is_there);
         }
+    }
+    /// Whether the uploads of this batch do so, if they have to wait for long.
+    pub fn leaves_out_waiting(&self) -> bool {
+        self.requests.leaves_out()
     }
     /// Do that now, as later files are others than the start was for.
     pub fn widen_now(&self) {
@@ -1098,7 +1102,7 @@ impl State {
         if self.pressure.is_some() {
             return;
         }
-        let (limit, counted) = (self.limit, self.counted());
+        let (limit, room) = (self.limit, self.waiting());
         let Some(control) = &mut self.control else {
             return;
         };
@@ -1126,7 +1130,7 @@ impl State {
             return;
         };
         window.response = response;
-        let slots = (counted, limit);
+        let slots = (self.active, limit + room);
         let budget = &permit.turn.budget;
         let long: Vec<_> = self.overdue.long().chain(self.relief.long()).collect();
         let mut max = if budget.too_late(&long, slots, response, now) {

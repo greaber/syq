@@ -9,9 +9,8 @@
 //!
 //! Another upload needs another connection then. That only pays if most uploads have to wait
 //! for longer than one takes to come up to speed ([`OPENS`], [`LEAST`]). Where the service
-//! answers most of them sooner, or sending takes longest, as over a slow path, all of them
-//! count. So they do for the rest of a batch once the service has refused a request, as it may
-//! take no more at once.
+//! answers most of them sooner, all of them count. So they do for the rest of a batch once the
+//! service has refused a request, as it may take no more at once.
 use super::{Budget, Place, State, Turn, CURRENT};
 use crate::s3::stall::UploadInFlight;
 use std::{
@@ -122,6 +121,9 @@ impl Waits {
 pub(in crate::s3) fn sends_upload(upload: &UploadInFlight) {
     let _ = CURRENT.try_with(|turn| {
         let mut state = turn.budget.state.lock().unwrap();
+        if state.waits.is_none() {
+            return;
+        }
         let mut place = turn.place.lock().unwrap();
         state.advance(Instant::now());
         state.forget_upload(&mut place);
@@ -243,12 +245,9 @@ impl Budget {
         waits.sending.append(&mut sending);
         waits.arrive(&there, now);
         waits.judge(now);
-        if state.room != state.limit + state.waiting() + state.refused {
-            self.publish(&mut state, limit, now);
-        }
+        self.publish(&mut state, limit, now);
         true
     }
-    #[cfg(test)]
     pub fn leaves_out(&self) -> bool {
         self.state.lock().unwrap().waits.is_some()
     }
