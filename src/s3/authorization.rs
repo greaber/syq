@@ -189,14 +189,21 @@ impl Request {
         self.endpoint.as_deref().is_some_and(super::is_google)
     }
 
+    /// Whether the service may be Google Cloud Storage, where an upload deletes what it
+    /// has made under a temporary name.
+    pub(crate) fn may_delete_temporary(&self) -> bool {
+        self.upload && (self.endpoint.is_none() || self.is_google())
+    }
+
     /// Whether a large object that must be new has `key` until it is complete, on Google
-    /// Cloud Storage ([`super::multipart`]). That name is beside its own.
+    /// Cloud Storage ([`super::multipart`]). That name is beside its own. Any upload may
+    /// have to remove what an earlier one has left.
     fn is_temporary(&self, key: &str) -> bool {
         let names = |scope: &Scope| {
             super::multipart::is_temporary_of(key, &scope.key)
                 || (scope.contains(key) && super::multipart::is_temporary(key))
         };
-        self.upload && (self.create_only || self.conditional) && self.scopes.iter().any(names)
+        self.upload && self.scopes.iter().any(names)
     }
 
     fn permits(&self, request: &Unsigned) -> Result<()> {
@@ -243,6 +250,11 @@ impl Request {
                 "storage authorization does not permit the {name} header; the command must add it with --s3-header or --s3-write-header"
             );
         }
+        let has = |name: &str| request.headers.contains_key(name);
+        anyhow::ensure!(
+            !has(super::google::IF_GENERATION) || !has("if-none-match"),
+            "storage authorization permits one condition for a request"
+        );
         let query = &request.query;
         if let Some(version) = &self.source_version {
             if reading && (source || self.source.is_none()) {
@@ -335,7 +347,11 @@ impl Request {
                     "GET" | "HEAD" => true,
                     "PUT" => self.upload && query.is_empty(),
                     // Nothing else that an upload deletes is a certain version.
-                    "DELETE" if temporary && query.contains_key("versionId") => true,
+                    "DELETE"
+                        if temporary && query.get("versionId").is_some_and(|v| !v.is_empty()) =>
+                    {
+                        true
+                    }
                     "DELETE" => {
                         self.delete
                             && match (&self.removal, query.get("versionId")) {
@@ -395,8 +411,9 @@ impl Request {
                     );
                 }
             }
+            // The name as it is, since a link of Google has it in another place.
             anyhow::ensure!(
-                url::form_urlencoded::parse(query.as_bytes()).all(|(name, _)| name == "versionId"),
+                query.is_empty() || (query.starts_with("versionId=") && !query.contains('&')),
                 "invalid storage copy source query"
             );
             anyhow::ensure!(
@@ -673,6 +690,7 @@ impl Signer {
         let Some(limit) = self.request.max_delete else {
             return Ok(());
         };
+        // Which `permits` allows for nothing else.
         let own = self.request.removal.is_none() && request.query.contains_key("versionId");
         if request.method != "DELETE" || request.query.contains_key("uploadId") || own {
             return Ok(());
@@ -856,9 +874,12 @@ pub(crate) struct Authorization {
     /// The machine that started this copy over SSH signs for it, rather
     /// than a receiving machine that approved it.
     started_elsewhere: bool,
+    /// That machine passes the requests on to a receiving machine.
+    relayed: bool,
     /// One ordered session for both grants. The flag selects the source.
     pair: Option<(crate::destination::storage::Relay, bool)>,
-    /// What that session has signed before it is sent, which it usually does not.
+    /// What that session has signed before the request is sent, which it usually does
+    /// not. A request can be sent more than once.
     ahead: Mutex<BTreeMap<Unsigned, String>>,
     /// What may still need signatures once preparation finishes: producers of
     /// unknown length in a pipelined mapping that have not yet revealed
@@ -902,6 +923,7 @@ impl Authorization {
             }),
             exchanged: Condvar::new(),
             started_elsewhere: false,
+            relayed: false,
             pair: None,
             ahead: Default::default(),
             open: Default::default(),
@@ -1170,7 +1192,8 @@ impl Authorization {
     /// last requests name.
     pub(super) fn ask_to_stay(&self) {
         let said = self.said.swap(true, std::sync::atomic::Ordering::Relaxed);
-        if !said && !self.started_elsewhere && self.pair.is_none() {
+        // The machine that started the copy has to stay anyway.
+        if !said && (self.relayed || !self.started_elsewhere) {
             crate::output::diagnostic!("syq: keep the authorizing machine connected until the copy ends: on Google Cloud Storage, a large file that must not replace anything needs signatures after it is uploaded");
         }
     }

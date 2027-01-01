@@ -58,8 +58,17 @@ fn a_link_is_what_google_expects() {
          x-goog-copy-source-generation%3Bx-goog-if-generation-match%3Bx-goog-meta-note\
          &X-Goog-Signature=fb3adf2a5ab8520c813a644997837a1189a882297f02c33cd5832a7d6c176b42"
     );
-    let unsafe_tag = request.header("if-none-match", "\"tag\"");
-    assert!(link(&unsafe_tag).is_err());
+    for (name, value) in [
+        ("if-none-match", "\"tag\""),
+        // These would take the place of others.
+        (IF_GENERATION, "7"),
+        ("x-goog-meta-note", "other"),
+    ] {
+        assert!(
+            link(&request.clone().header(name, value)).is_err(),
+            "{name}"
+        );
+    }
 }
 
 /// Keeps the last request.

@@ -90,6 +90,18 @@ fn class<'a>(headers: &'a BTreeMap<String, String>, faults: &Mutex<Faults>) -> &
     class.unwrap_or(default)
 }
 
+/// How a request to a link of Google is told from others: no client signs this first.
+const LINK: &str = "SignedHeaders=x-goog-content-sha256;";
+
+/// A link of Google never covers the contents, and has no header that says so.
+fn unsigned_contents(headers: &mut BTreeMap<String, String>) {
+    const CONTENTS: &str = "x-goog-content-sha256";
+    assert!(!headers.contains_key(CONTENTS), "{headers:?}");
+    headers.insert(CONTENTS.into(), "UNSIGNED-PAYLOAD".into());
+    let signature = headers.get_mut("authorization").unwrap();
+    *signature = signature.replace("SignedHeaders=", LINK);
+}
+
 /// Turn a request to a signed link into one that has the signature in a header.
 fn from_link(query: &mut BTreeMap<String, String>, headers: &mut BTreeMap<String, String>) {
     for (prefix, algorithm) in [("X-Amz-", "AWS4"), ("X-Goog-", "GOOG4")] {
@@ -108,6 +120,9 @@ fn from_link(query: &mut BTreeMap<String, String>, headers: &mut BTreeMap<String
             said("SignedHeaders")
         );
         headers.insert("authorization".into(), text);
+        if algorithm == "GOOG4" {
+            unsigned_contents(headers);
+        }
     }
 }
 
@@ -126,9 +141,12 @@ fn from_google(headers: BTreeMap<String, String>, body: &[u8]) -> BTreeMap<Strin
         let own = name == "host" || name.starts_with("x-goog-");
         assert!(!own || signed.contains(&name.as_str()), "{headers:?}");
     }
-    let digest = headers.get("x-goog-content-sha256");
-    if let Some(digest) = digest.filter(|digest| *digest != "UNSIGNED-PAYLOAD") {
-        assert_eq!(*digest, sha256_hex(body), "{headers:?}");
+    if headers["x-goog-content-sha256"] != "UNSIGNED-PAYLOAD" {
+        assert_eq!(
+            headers["x-goog-content-sha256"],
+            sha256_hex(body),
+            "{headers:?}"
+        );
     }
     let generation = headers.get("x-goog-copy-source-generation").cloned();
     let mut headers: BTreeMap<_, _> = headers

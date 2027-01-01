@@ -223,8 +223,13 @@ pub(super) fn link(
     let after = address.split_once("://").context("no scheme")?.1;
     let path = &after[after.find('/').context("no path")?..];
 
-    let headers = request.headers.iter().flat_map(|(n, v)| translated(n, v));
-    let headers: BTreeMap<String, String> = headers.collect();
+    let mut headers = BTreeMap::new();
+    for (name, value) in request.headers.iter().flat_map(|(n, v)| translated(n, v)) {
+        // Only one of them would be signed, perhaps not the one that was checked.
+        if let Some(other) = headers.insert(name.clone(), value) {
+            bail!("two headers of a request mean {name}, one of them {other:?}");
+        }
+    }
     let covered = headers.iter().map(|(n, v)| (n.as_str(), v.as_str()));
     let mut covered: BTreeMap<&str, &str> = covered.collect();
     covered.insert("host", host);

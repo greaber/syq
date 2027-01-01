@@ -153,7 +153,12 @@ impl Session {
             return Err(error);
         }
         if unmeasured || is_temporary(&id) {
-            self.authorization.as_ref().unwrap().stay_open();
+            let signer = self.authorization.as_ref().unwrap();
+            signer.stay_open();
+            // A stream of unknown length can still turn out to be small.
+            if size.is_some() && !unmeasured {
+                signer.ask_to_stay();
+            }
         }
         Ok(Some(Prepared::Upload {
             unmeasured,
@@ -197,11 +202,15 @@ impl Session {
                     .query("partNumber", &number.to_string()),
             );
         }
-        let mut complete = Unsigned::new("POST", key).query("uploadId", id);
-        if must_be_new(plan) && !place.is_temporary() {
-            complete = complete.header("if-none-match", "*");
+        // One with a temporary name needs more signatures after this. If it cannot get
+        // any, it had better not be complete either.
+        if !place.is_temporary() {
+            let complete = Unsigned::new("POST", key).query("uploadId", id);
+            requests.push(match must_be_new(plan) {
+                true => complete.header("if-none-match", "*"),
+                false => complete,
+            });
         }
-        requests.push(complete);
         Ok(())
     }
 
@@ -224,6 +233,7 @@ impl Session {
             key,
             id,
             metadata_update,
+            unmeasured,
             ..
         } = prepared
         {
@@ -232,6 +242,11 @@ impl Session {
             }
             if let Some(update) = metadata_update {
                 update.abort(&self.client, &self.options.bucket).await;
+            }
+            if *unmeasured || is_temporary(id) {
+                if let Some(signer) = &self.authorization {
+                    signer.let_go().await;
+                }
             }
         }
     }

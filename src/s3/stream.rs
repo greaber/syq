@@ -879,6 +879,10 @@ async fn upload(
             plan.session.abort(&plan.key, id).await?;
             *upload_id = None;
         }
+        // What is left to send has its signature.
+        if let Some(signer) = signer.take() {
+            signer.let_go().await;
+        }
         crate::descriptor_copy::fd::await_commit(commit).await?;
         drop(input);
         drop(slot);

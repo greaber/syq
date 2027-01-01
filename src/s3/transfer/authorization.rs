@@ -147,11 +147,15 @@ impl Engine {
                     length,
                 ));
             }
-            let mut complete = Unsigned::new("POST", key).query("uploadId", upload_id);
-            if prepared.must_be_new && !place.is_temporary() {
-                complete = complete.header("if-none-match", "*");
+            // One with a temporary name needs more signatures after this. If it cannot get
+            // any, it had better not be complete either.
+            if !place.is_temporary() {
+                let complete = Unsigned::new("POST", key).query("uploadId", upload_id);
+                requests.push(match prepared.must_be_new {
+                    true => complete.header("if-none-match", "*"),
+                    false => complete,
+                });
             }
-            requests.push(complete);
             requests.push(Unsigned::new("DELETE", key).query("uploadId", upload_id));
         } else {
             let mut request = checksum(Unsigned::new("PUT", key), 0, prepared.size);

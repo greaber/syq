@@ -1575,11 +1575,18 @@ async fn a_copy_to_google_that_protects_objects_is_signed_as_google_needs_it() {
             copy(TEMPORARY, "allowed/other"),
             copy("other/.file.syq-tmp.abcdefghijklmnop", "allowed/file"),
             put("allowed/file").header("if-none-match", "\"tag\""),
+            // One of these would take the place of the other.
+            new(put("allowed/file").header("x-goog-if-generation-match", "7")),
+            new(put("allowed/file").header(
+                "x-amz-copy-source",
+                &format!("fixture/{TEMPORARY}?versionI%64=7"),
+            )),
         ] {
             assert!(signer.sign(&request).is_err(), "{request:?}");
         }
         for request in [
             put("allowed/file"),
+            put("allowed/file").header("x-goog-if-generation-match", "7"),
             // Google would replace what is there.
             upload("POST", "allowed/file"),
             new(upload("POST", "allowed/file")),
@@ -1599,13 +1606,17 @@ async fn a_copy_to_google_that_protects_objects_is_signed_as_google_needs_it() {
             assert!(signer.sign(&request).is_err(), "{request:?}");
         }
     }
+    // Another copy may have left something that this one replaces.
     let plain = Request {
         create_only: false,
         ..approval()
     };
     let signer = signer_for(GOOGLE, plain).await;
     assert!(signer.sign(&put("allowed/file")).is_ok());
-    assert!(signer.sign(&version("DELETE", TEMPORARY)).is_err());
+    for request in steps(TEMPORARY).iter().chain(&steps(BESIDE)) {
+        assert!(signer.sign(request).is_ok(), "{request:?}");
+    }
+    assert!(signer.sign(&version("DELETE", "allowed/file")).is_err());
     let download = Request {
         upload: false,
         conditional: true,

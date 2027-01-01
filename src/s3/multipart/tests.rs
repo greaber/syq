@@ -49,6 +49,19 @@ fn a_temporary_name_is_beside_the_one_it_is_for() {
     let [first, second] = [(); 2].map(|()| random_suffix().unwrap());
     assert_ne!(first, second);
     assert_eq!(first.len(), super::SUFFIX);
+    for (temporary, key, right) in [
+        ("a/.file.syq-tmp.", "a/file", true),
+        ("a/.file.syq-tmp.", "file", false),
+        ("a/.file.syq-tmp.", "a/other", false),
+        ("a/file.syq-tmp.", "a/file", false),
+    ] {
+        let temporary = format!("{temporary}{RANDOM}");
+        assert_eq!(is_temporary_of(&temporary, key), right, "{temporary} {key}");
+        assert_eq!(is_temporary(&temporary), temporary.contains("/."));
+    }
+    // That of a long key would be in another directory.
+    let deep = format!("{}/file", "x".repeat(LONGEST_KEY - 5));
+    assert!(!is_temporary_of(&temporary_key(&deep, RANDOM), &deep));
     // Another service may have such an ID of its own.
     assert!(!Place::of("file", "id.syq-tmp.1").is_temporary());
 }

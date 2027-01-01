@@ -41,7 +41,11 @@ pub(super) fn connector_error(error: ConnectorError) -> ConnectorError {
 
 fn redact(message: &str) -> String {
     let mut result = message.to_owned();
-    for field in ["x-amz-signature=", "x-amz-security-token="] {
+    for field in [
+        "x-amz-signature=",
+        "x-goog-signature=",
+        "x-amz-security-token=",
+    ] {
         let mut offset = 0;
         while let Some(index) = result[offset..].to_ascii_lowercase().find(field) {
             let start = offset + index + field.len();
@@ -73,6 +77,15 @@ mod tests {
         assert!(safe.contains("partNumber=42"));
         assert!(safe.contains("reset for"));
         assert!(safe.contains("timeout https://storage.example/key"));
+    }
+
+    #[test]
+    fn a_link_of_google_has_a_signature_too() {
+        let safe = redact("reset for https://storage.example/b/key?X-Goog-Expires=5&X-Goog-Signature=ab12: broken pipe");
+        assert_eq!(
+            safe,
+            "reset for https://storage.example/b/key?X-Goog-Expires=5&X-Goog-Signature=[REDACTED] broken pipe"
+        );
     }
 
     #[test]

@@ -1073,16 +1073,20 @@ impl Engine {
                         let signer = engine.signs_until_complete(&work);
                         // Keep admitting jobs after cancellation so each one can
                         // abort its unrecorded upload, but report nothing new.
-                        if engine.check_cancelled().is_err() {
+                        let result = if engine.check_cancelled().is_ok() {
+                            Some(engine.execute_upload(work).await)
+                        } else {
                             if let UploadPreparation::Ready(work) = &work {
                                 engine.abort_unrecorded_preparation(work).await;
                             }
-                            return Ok(());
-                        }
-                        let result = engine.execute_upload(work).await;
+                            None
+                        };
                         if let Some(signer) = signer {
                             signer.let_go().await;
                         }
+                        let Some(result) = result else {
+                            return Ok(());
+                        };
                         engine.settle(&label, &key, kind, &result, expected.as_ref());
                         Ok(())
                     }

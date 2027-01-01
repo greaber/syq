@@ -1758,6 +1758,9 @@ impl Queue {
                 (true, Some(limit)) => format!(", may delete at most {limit} objects"),
                 (true, None) => ", may delete".to_owned(),
                 (false, _) => ", no object deletion".to_owned(),
+            } + match request.may_delete_temporary() {
+                true => ", except for temporary objects of the copy on Google Cloud Storage",
+                false => "",
             },
             request.lifetime);
         let StorageRequest {

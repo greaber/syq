@@ -39,7 +39,9 @@ pub(super) async fn sign(
             return Ok(url);
         }
     }
-    if let Some(url) = authorization.ahead.lock().unwrap().remove(&request) {
+    let ahead = authorization.ahead.lock().unwrap().get(&request).cloned();
+    if let Some(url) = ahead {
+        authorization.check_expiry().map_err(Permanent::connector)?;
         return Ok(url);
     }
     let remember = deletion.then(|| request.clone());
@@ -219,13 +221,11 @@ pub(in crate::s3) fn signed_header(name: &str, method: &str) -> bool {
                 | "x-amz-checksum-mode"
                 | "x-amz-user-agent"
         ))
+        // Google Cloud Storage refuses those that a signature does not cover.
+        || name.starts_with("x-goog-")
         || matches!(
             name,
-            "content-md5"
-                | "if-match"
-                | "if-none-match"
-                | "cf-copy-destination-if-none-match"
-                | crate::s3::google::IF_GENERATION
+            "content-md5" | "if-match" | "if-none-match" | "cf-copy-destination-if-none-match"
         )
         || (method == "PUT" && name == "content-length")
 }

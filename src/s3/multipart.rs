@@ -14,7 +14,7 @@ use super::{
     metadata_copy::copy_source,
     Options,
 };
-use crate::fsops::{base32, PARTIAL_MARKER};
+use crate::fsops::{base32, is_partial_name, is_stage_directory_name, PARTIAL_MARKER};
 use anyhow::{Context, Result};
 use aws_sdk_s3::{
     error::{ErrorMetadata, ProvideErrorMetadata, SdkError},
@@ -28,7 +28,7 @@ use aws_sdk_s3::{
     Client,
 };
 use aws_smithy_runtime_api::client::result::CreateUnhandledError;
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, ffi::OsStr, sync::Arc};
 
 /// The most that the key of an object can have, and what comes after its last slash.
 /// The latter is for buckets with real directories.
@@ -93,17 +93,16 @@ pub(super) fn fits(options: &Options, upload: &str, must_be_new: bool) -> bool {
 
 /// Whether a key looks like the temporary name of an upload.
 pub(super) fn is_temporary(key: &str) -> bool {
-    suffix(key).is_some() && key[parent(key).len()..].starts_with('.')
+    let name = OsStr::new(&key[parent(key).len()..]);
+    is_partial_name(name) && !is_stage_directory_name(name)
 }
 
 /// Whether `temporary` is the name that an upload for `key` can have meanwhile.
 pub(super) fn is_temporary_of(temporary: &str, key: &str) -> bool {
-    suffix(temporary).is_some_and(|suffix| temporary_key(key, suffix) == temporary)
-}
-
-fn suffix(temporary: &str) -> Option<&str> {
-    let (_, suffix) = temporary.rsplit_once(PARTIAL_MARKER)?;
-    (suffix.len() == SUFFIX && !suffix.contains('/')).then_some(suffix)
+    let suffix = temporary.rsplit_once(PARTIAL_MARKER);
+    is_temporary(temporary)
+        && parent(temporary) == parent(key)
+        && suffix.is_some_and(|(_, suffix)| temporary_key(key, suffix) == temporary)
 }
 
 fn parent(key: &str) -> &str {
@@ -185,8 +184,13 @@ pub(super) async fn complete(
         // The copy can also fail because that machine is gone.
         let named = |method| Unsigned::new(method, &place.key).query("versionId", &version);
         let requests = vec![named("HEAD"), named("DELETE")];
-        let signed = signer.prepare(options, requests).await;
-        signed.map_err(|error| SdkError::construction_failure(format!("{error:#}")))?;
+        signer.prepare(options, requests).await.map_err(|error| {
+            let stays = format!(
+                "the complete object stays at {:?}, version {version}, because nothing could be signed for it any more: {error:#}",
+                place.key
+            );
+            SdkError::construction_failure(stays)
+        })?;
     }
     let made = (&*place.key, version);
     let copied = rename(client, bucket, made, key, must_be_new).await?;

@@ -25,16 +25,25 @@ enum From {
     /// A file on an SSH server. The machine where the command was typed signs all
     /// requests of the copy, which runs there.
     Server,
+    /// Another service, by way of such a server.
+    Helper,
 }
-const ALL: [From; 5] = [
+const ALL: [From; 6] = [
     From::File,
     From::Stream,
     From::OtherService,
     From::SameService,
     From::Server,
+    From::Helper,
 ];
 /// Those that upload a large object in parts.
-const IN_PARTS: [From; 4] = [From::File, From::Stream, From::OtherService, From::Server];
+const IN_PARTS: [From; 5] = [
+    From::File,
+    From::Stream,
+    From::OtherService,
+    From::Server,
+    From::Helper,
+];
 
 /// Runs the command of an SSH client here, as an account without storage keys.
 const SSH: &[u8] = br#"#!/bin/sh
@@ -48,7 +57,7 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 shift
-unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY SYQ_S3_ACCESS_KEY_ID SYQ_S3_SECRET_ACCESS_KEY
 cd "$(dirname "$0")" || exit 1
 exec /bin/sh -c "$1"
 "#;
@@ -81,7 +90,7 @@ impl Google {
         let source: &[&str] = match from {
             From::File => &["file"],
             From::Stream => &["--src-fd", "0"],
-            From::OtherService => &["--from", "dst://data", "file"],
+            From::OtherService | From::Helper => &["--from", "dst://data", "file"],
             From::SameService => &["--from", "src://data", "file"],
             From::Server => &["--from", "server", "file"],
         };
@@ -118,6 +127,11 @@ impl Google {
                 .args(["--s3-region", "us-east-1", "--to", "s3://backup"])
                 .args(policy.iter().map(|o| o.strip_prefix("src=").unwrap_or(o)));
         } else {
+            if from == From::Helper {
+                command
+                    .args(reached)
+                    .args(["--data-via", "nearby", "--no-tcp"]);
+            }
             command.args(["--to", "src://backup"]).args(policy);
         }
         command
@@ -184,7 +198,7 @@ fn a_new_object_is_created_whatever_its_size() {
             assert!(output.status.success(), "{case}");
             assert!(google.target().body == ours, "{case}");
             google.assert_only_target(&case);
-            if from == From::SameService || from == From::OtherService {
+            if !matches!(from, From::File | From::Stream | From::Server) {
                 assert_eq!(google.target().headers["x-amz-meta-a"], "b", "{case}");
             }
             let log = google.store.log();
@@ -193,6 +207,9 @@ fn a_new_object_is_created_whatever_its_size() {
             let creates: Vec<_> = creates.collect();
             assert_eq!(creates.len(), 1, "{case}{written:?}");
             assert_eq!(creates[0].headers["x-goog-if-generation-match"], "0");
+            let linked = creates[0].headers["authorization"].contains(LINK);
+            let signed_elsewhere = matches!(from, From::Server | From::Helper);
+            assert_eq!(linked, signed_elsewhere, "{case}{written:?}");
             if size < BIG || from == From::SameService {
                 assert_eq!(written.len(), 1, "{case}{written:?}");
                 continue;
@@ -447,6 +464,8 @@ fn a_rerun_goes_on_with_an_upload_that_must_be_new() {
         (From::File, POLICIES[0], true),
         (From::File, &["--as"], false),
         (From::OtherService, POLICIES[0], true),
+        (From::Server, POLICIES[0], true),
+        (From::Server, &["--as"], false),
     ] {
         let google = Google::holding(&ours);
         google.store.faults.lock().unwrap().throttle_part = Some(2);
@@ -485,7 +504,7 @@ fn a_rerun_goes_on_with_an_upload_that_must_be_new() {
 #[test]
 fn a_rerun_sends_no_parts_again_after_a_refused_completion() {
     let ours = contents(BIG);
-    for from in [From::File, From::OtherService, From::Server] {
+    for from in [From::File, From::OtherService, From::Server, From::Helper] {
         let google = Google::holding(&ours);
         google.store.faults.lock().unwrap().throttle_completion = true;
         // Nothing may wait for a second request beside another.
@@ -517,10 +536,10 @@ fn copying(google: &Google) -> bool {
 #[test]
 fn a_temporary_object_does_not_stay() {
     let ours = contents(BIG);
-    for from in [From::File, From::OtherService, From::Server] {
+    for from in [From::File, From::OtherService, From::Server, From::Helper] {
         for killed in [false, true] {
             // That ends only the command, and then the copy on the server cleans up.
-            if killed && from == From::Server {
+            if killed && matches!(from, From::Server | From::Helper) {
                 continue;
             }
             let google = Google::holding(&ours);
@@ -651,5 +670,24 @@ fn a_server_updates_only_the_metadata_of_what_is_there() {
         let updates: Vec<_> = log.iter().filter(|r| r.copy_source().is_some()).collect();
         assert_eq!(updates.len(), 1, "{case}{updates:?}");
         assert!(updates[0].names_version(), "{case}{updates:?}");
+    }
+}
+
+/// Google refuses headers of its own that a signature does not cover.
+#[test]
+fn a_header_of_google_goes_with_a_protected_copy() {
+    for from in [From::File, From::Server] {
+        let google = Google::holding(b"ours");
+        let header = [
+            "--s3-write-header",
+            "src=x-goog-custom-time: 2027-01-01T00:00:00Z",
+        ];
+        let output = google.copy(from, &[&header, POLICIES[3]].concat());
+        let case = format!("{from:?}\n{}", output_text(&output));
+        assert!(output.status.success(), "{case}");
+        let log = google.store.log();
+        let sent = log.iter().find(|request| request.writes()).unwrap();
+        let time = &sent.headers["x-goog-custom-time"];
+        assert_eq!(time, "2027-01-01T00:00:00Z", "{case}");
     }
 }

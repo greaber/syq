@@ -301,6 +301,7 @@ pub(crate) fn open(
     let (headers, write_headers) = (headers(opening.headers)?, headers(opening.write_headers)?);
     let mut authorization = Authorization::new(bucket, opening.configuration, session);
     authorization.started_elsewhere = true;
+    authorization.relayed = opening.relayed;
     Ok((authorization, headers, write_headers, opening.provider_rate))
 }
 

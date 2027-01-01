@@ -360,6 +360,10 @@ async fn a_new_object_on_google_keeps_the_signer_until_it_is_complete() {
             let length = known.then_some(size as u64);
             let prepared = session.prepare(&plan, length, pipeline).await.unwrap();
             authorization.finish().await.unwrap();
+            // Without the signer, it is better not complete.
+            let signed_so_far = authorization.signed_so_far();
+            let mut completes = signed_so_far.iter().filter(|r| r.method == "POST");
+            assert!(completes.all(|r| r.query.contains_key("uploads")), "{case}");
             let more = Unsigned::new("HEAD", "object/more");
             // Only what is sent at once has all its signatures now.
             let waits = !known || size > 4096;
