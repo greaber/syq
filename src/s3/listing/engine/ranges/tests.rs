@@ -74,6 +74,8 @@ enum Mistake {
     Refuses,
     /// Starts so many keys late.
     Late(usize),
+    /// Starts up to so many keys late, now these and now those.
+    Uneven(usize),
     /// Starts so many keys early.
     Early(usize),
     /// Returns nothing for every other string.
@@ -201,6 +203,9 @@ impl Service {
             (Some(token), _, _) => past(token.trim_start_matches('~')),
             (_, None, _) | (_, _, Some(Mistake::Ignores)) => 0,
             (_, Some(after), Some(Mistake::Late(by))) => past(after) + by,
+            (_, Some(after), Some(Mistake::Uneven(by))) => {
+                past(after) + self.random.borrow_mut().below(by)
+            }
             (_, Some(after), Some(Mistake::Early(by))) => past(after).saturating_sub(by),
             (_, Some(after), Some(Mistake::Nothing)) if after.len() % 2 == 0 => keys.len(),
             (_, Some(after), _) => past(after),
@@ -507,6 +512,8 @@ async fn a_service_that_starts_at_the_wrong_key_is_found_out() {
         Mistake::Refuses,
         Mistake::Late(1),
         Mistake::Late(700),
+        Mistake::Uneven(3),
+        Mistake::Uneven(2000),
         Mistake::Early(1),
         Mistake::Early(300),
         Mistake::Nothing,
@@ -538,6 +545,25 @@ async fn a_service_that_starts_at_the_wrong_key_is_found_out() {
             }
         }
     }
+}
+
+/// Ranges next to each other can start late by different numbers of keys, and a third one
+/// between them not. Whatever is listed is listed whole.
+#[tokio::test(start_paused = true)]
+async fn ranges_that_start_late_unevenly_lose_nothing() {
+    let mut whole = 0;
+    for seed in 0..2000 {
+        let mut service = Service::new(names("numbers", 1000), bytes);
+        service.note("p/", 2 + seed as usize % 9);
+        service.mistake = Some(Mistake::Uneven(2 + seed as usize % 600));
+        (service.uneven, service.begins) = (true, seed % 2 == 0);
+        service.random = RefCell::new(Random(seed));
+        if let Ok(listed) = list(&service, "p/", 16).await {
+            exact(&service, "p/", listed, &format!("{seed}"));
+            whole += 1;
+        }
+    }
+    assert!(whole > 1000, "{whole}");
 }
 
 /// Such as where a database compares names without case to sort them, but not to find
@@ -730,6 +756,26 @@ async fn a_listing_that_was_noted_takes_one_round() {
     }
 }
 
+/// Many pages to a range do not take more requests than they have to, nor does a service
+/// that refuses to start after a key.
+#[tokio::test(start_paused = true)]
+async fn a_listing_that_was_noted_takes_few_requests() {
+    for (count, parts, mistake, most, requests) in [
+        (256_000, 32, None, 32, 290),
+        (256_000, 2, None, 2, 260),
+        (20_000, 80, Some(Mistake::Refuses), 2, 25),
+        (20_000, 80, Some(Mistake::Ignores), 2, 25),
+    ] {
+        let mut service = Service::new(names("hexadecimal", count), bytes);
+        service.note("p/", parts);
+        (service.mistake, service.begins) = (mistake, true);
+        let listed = list(&service, "p/", most).await.unwrap();
+        exact(&service, "p/", listed, "hexadecimal");
+        let calls = service.calls.borrow().len();
+        assert!(calls <= requests, "{count} {parts} {mistake:?}: {calls}");
+    }
+}
+
 /// A tenth of the keys has gone, a tenth is new, and some parts have many new ones.
 #[tokio::test(start_paused = true)]
 async fn a_listing_that_was_noted_long_ago_is_whole() {
@@ -751,6 +797,81 @@ async fn a_listing_that_was_noted_long_ago_is_whole() {
             exact(&now, "p/", listed, kind);
             let (calls, rounds) = (now.calls.borrow().len(), start.elapsed().as_millis() / 100);
             eprintln!("{kind} {count}: {calls} requests, {rounds} rounds");
+        }
+    }
+}
+
+/// A range can have to ask for its first page again after it has shown where it begins. A key
+/// that is new before that is listed once, also if it has gone again when the next range
+/// looks.
+#[tokio::test(start_paused = true)]
+async fn a_new_key_before_a_range_that_asks_again_is_listed_once() {
+    struct Changing(&'static str);
+    impl Store for Changing {
+        fn starts(&self) -> Starts {
+            let after = ["p/k50", "p/k60"].map(str::to_owned).into();
+            Starts { after, each: 2 }
+        }
+        async fn page(&self, _: &str, _: bool, _: Option<&str>, _: Option<&str>) -> Result<Page> {
+            unreachable!("there are no directories")
+        }
+        async fn keys(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            after: Option<&str>,
+            _: usize,
+            begun: UnboundedSender<Begun>,
+        ) -> Result<Keys> {
+            let wait = |ms| tokio::time::sleep(Duration::from_millis(ms));
+            let piece = |names: &[&str]| -> Piece {
+                let entry = |name: &&str| Entry {
+                    key: (*name).into(),
+                    size: 1,
+                    last_modified: None,
+                    etag: None,
+                    storage_class: None,
+                };
+                names.iter().map(entry).collect::<Block>().into()
+            };
+            let (new, rest) = (self.0, ["p/k65", "p/k71"]);
+            let objects = match after {
+                None => {
+                    wait(300).await;
+                    piece(&["p/k01", "p/k50", new, rest[0], rest[1]])
+                }
+                Some("p/k50") => {
+                    let objects = piece(&rest);
+                    let more = false;
+                    begun.send(Begun { objects, more }).unwrap();
+                    // The connection breaks off.
+                    wait(50).await;
+                    piece(&[new, rest[0], rest[1]])
+                }
+                _ => {
+                    wait(if new < "p/k60" { 100 } else { 400 }).await;
+                    piece(&rest)
+                }
+            };
+            Ok(Keys {
+                objects,
+                told: 0,
+                next: None,
+                complete: true,
+            })
+        }
+    }
+    for order in [Order::Documented, Order::Bytes] {
+        for new in ["p/k55", "p/k62"] {
+            let store = Changing(new);
+            let mut listed = Vec::new();
+            let mut emit = |objects: Piece| {
+                listed.extend(objects.keys().map(str::to_owned));
+                Ok(())
+            };
+            enumerate(&store, "p/", order, 8, &mut emit).await.unwrap();
+            listed.sort();
+            assert_eq!(listed, ["p/k01", "p/k50", new, "p/k65", "p/k71"]);
         }
     }
 }

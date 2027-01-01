@@ -41,8 +41,8 @@
 //! the listings they have started whose first page has not shown yet how
 //! large they are (`Lister::unproven`).
 use super::{
-    lookahead, read, refused, Batch, Entry, Job, LimitedStore, Page, PartFailed, Prune, Starts,
-    Store, SPLIT_QUEUE_LIMIT,
+    lookahead, read, refused, Batch, Entry, Job, LimitedStore, Order, Page, PartFailed, Prune,
+    Starts, Store, SPLIT_QUEUE_LIMIT,
 };
 use crate::s3::listing::pattern::Pattern;
 use anyhow::{ensure, Context, Result};
@@ -448,15 +448,13 @@ const EXPECTED_KEYS: usize = 250;
 /// requests it can send.
 const FINE_KEYS: usize = 64;
 const MOST_STARTS: usize = 256;
-/// Keys on a page that is as full as it can be, if it also has to show where the next
-/// range starts, and a few new keys.
-const FULL: usize = 900;
 
 impl Expected {
     /// Where the `len` keys are that `key` gives, sorted, under `prefix`.
     /// `None` when a listing of `store` has no use for that.
     pub fn new<'a>(
         store: &impl Store,
+        order: Option<Order>,
         prefix: &str,
         len: usize,
         key: impl Fn(usize) -> &'a str,
@@ -465,13 +463,15 @@ impl Expected {
             return None;
         }
         let directories = Self::directories(store, prefix, len, &key);
-        if store.order().is_none() {
+        let Some(order) = order else {
             return directories;
-        }
+        };
         let parts = (len / FINE_KEYS).min(MOST_STARTS);
         let start = |part| key(part * len / parts - 1).to_owned();
+        let mut after: Vec<_> = (1..parts).map(start).collect();
+        order.sort(&mut after);
         let starts = Starts {
-            after: (1..parts).map(start).collect(),
+            after,
             each: len.div_ceil(parts),
         };
         let place = directories.unwrap_or_else(|| Self::somewhere(prefix, len));
@@ -549,13 +549,11 @@ impl Expected {
     pub fn starts(&self, requests: usize) -> Starts {
         let Starts { after, each } = &self.starts;
         let parts = after.len() + 1;
-        // Together, they should take one round of requests, if that is enough for full
-        // pages. Very small pages would not arrive any sooner.
+        // As many as can run at once, as long as their pages are not very small. Those
+        // would not arrive any sooner.
         let together = parts
             .div_ceil(requests.max(1))
-            .max(EXPECTED_KEYS.div_ceil((*each).max(1)))
-            .min(FULL / (*each).max(1))
-            .max(1);
+            .max(EXPECTED_KEYS.div_ceil((*each).max(1)));
         let after = after.iter().skip(together - 1).step_by(together);
         Starts {
             after: after.cloned().collect(),
@@ -588,13 +586,12 @@ impl Expected {
     pub fn goes_on(&self) -> bool {
         self.keys > PAGE
     }
-    /// Whether both name the same directories, with about as much in them, and both say
-    /// where to start ranges, or neither.
+    /// Whether both name the same directories, with about as much in them, and ranges that
+    /// start where one says divide the other about evenly.
     pub fn agrees(&self, other: &Self) -> bool {
         let (few, many) = (self.keys.min(other.keys), self.keys.max(other.keys));
-        let ranges = |place: &Self| !place.starts.after.is_empty();
         (&self.levels, &self.children) == (&other.levels, &other.children)
-            && ranges(self) == ranges(other)
+            && self.starts.divide(&other.starts)
             && many <= 2 * few
     }
     /// What to list first with up to `concurrency` requests at once. `None`

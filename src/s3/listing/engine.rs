@@ -171,6 +171,16 @@ impl Order {
             Self::Composed => composed(key) > composed(other),
         }
     }
+    /// Put `keys` in this order, each once.
+    fn sort(self, keys: &mut Vec<String>) {
+        use std::cmp::Ordering;
+        keys.sort_by(|a, b| match (self.follows(a, b), self.follows(b, a)) {
+            (true, _) => Ordering::Greater,
+            (_, true) => Ordering::Less,
+            _ => Ordering::Equal,
+        });
+        keys.dedup_by(|b, a| !self.follows(b, a));
+    }
     /// Whether `objects` are in this order, and after `start`.
     fn sorted(self, start: &str, objects: &Piece) -> bool {
         let mut keys = objects.keys();

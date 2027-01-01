@@ -1794,12 +1794,12 @@ impl ListingObjects {
             Self::Timed(objects) => objects[at].0.as_str(),
         };
         if taken.is_empty() {
-            return Expected::new(store, prefix, count, key);
+            return Expected::new(store, store.order(), prefix, count, key);
         }
         let taken = taken.iter().map(String::as_str);
         let mut keys: Vec<_> = (0..count).map(key).chain(taken).collect();
         keys.sort_unstable();
-        Expected::new(store, prefix, keys.len(), |at| keys[at])
+        Expected::new(store, store.order(), prefix, keys.len(), |at| keys[at])
     }
 }
 impl Listing {
@@ -1898,6 +1898,9 @@ pub(super) struct ListOptions<'a> {
     pub decided: bool,
     /// Whether not to list in ranges.
     pub without_ranges: bool,
+    /// Whether everything is listed again before something is deleted, if this was in
+    /// ranges. So if it is known in which directories the objects are, it is not.
+    pub checked_again: bool,
     /// Given objects as they arrive, if the first page does not come all at once or
     /// others follow it. The listing then returns only the others.
     ///
@@ -2016,6 +2019,7 @@ pub(super) async fn list_limited(
         beside,
         decided,
         without_ranges,
+        checked_again,
         each,
         beside_copies,
     } = options;
@@ -2199,7 +2203,9 @@ pub(super) async fn list_limited(
                     None => rest.await,
                 }
             };
-            let keys = self.send(alone, prefix != self.root, keys).await?;
+            // A policy could also refuse smaller pages than usual.
+            let helps = prefix != self.root || most < engine::split::PAGE;
+            let keys = self.send(alone, helps, keys).await?;
             if self.decided {
                 keys.ensure_decided()?;
             }
@@ -2329,15 +2335,18 @@ pub(super) async fn list_limited(
         concurrency
     };
     let expected = places.and_then(|seen| seen.expected(prefix));
-    let in_ranges = store.order.is_some() && concurrency > 1;
-    if in_ranges && given.each.is_none() {
-        // Otherwise, a file could be copied before the marker of its directory is known.
-        let starts = expected.as_ref().map(|expected| expected.starts(width));
+    let plan = expected.clone();
+    let mut plan = plan.and_then(|expected| expected.plan(&store, width));
+    // If objects are given to somebody early, a file could be copied before the marker of
+    // its directory is known.
+    let in_ranges = store.order.is_some() && concurrency > 1 && given.each.is_none();
+    if in_ranges && !(checked_again && plan.is_some()) {
+        let starts = expected.map(|expected| expected.starts(width));
         store.starts = starts.unwrap_or_default();
     }
-    let mut plan = expected
-        .filter(|_| store.starts.after.is_empty())
-        .and_then(|expected| expected.plan(&store, width));
+    if !store.starts.after.is_empty() {
+        plan = None;
+    }
     let mut ahead = again
         && places.is_some()
         && plan.is_none()

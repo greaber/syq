@@ -51,6 +51,8 @@ struct State {
     pauses: AtomicUsize,
     /// Refuse a listing that starts after a key.
     from_start_only: AtomicBool,
+    /// Refuse a listing that asks for fewer keys than usual.
+    whole_pages: AtomicBool,
     /// List backwards what comes after a key.
     backwards: AtomicBool,
     /// Listings of a prefix from the start, and those after a key.
@@ -104,10 +106,10 @@ struct Store {
     worker: Option<thread::JoinHandle<()>>,
     temp: tempfile::TempDir,
     /// Whether syq takes the service to list in byte order, in debug builds.
+    divides: &'static str,
     /// Whether syq takes it to keep to the order of bytes. Otherwise it lists by
     /// directory.
     ordered: &'static str,
-    divides: &'static str,
     /// Whether it takes files to be in memory.
     in_memory: &'static str,
     /// The service that some tests have syq take it for.
@@ -318,6 +320,11 @@ fn respond(
                 let text = b"<Error><Code>AccessDenied</Code></Error>";
                 return reply_and_stay(socket, 403, &[date], text, false);
             }
+            let keys_asked: usize = query["max-keys"].parse().unwrap();
+            if keys_asked < 1000 && state.whole_pages.load(Ordering::Relaxed) {
+                let text = b"<Error><Code>AccessDenied</Code></Error>";
+                return reply_and_stay(socket, 403, &[date], text, false);
+            }
             if !after.is_empty() && state.from_start_only.load(Ordering::Relaxed) {
                 let text = b"<Error><Code>InvalidArgument</Code></Error>";
                 return reply_and_stay(socket, 400, &[date], text, false);
@@ -523,6 +530,7 @@ impl Store {
             halves: AtomicUsize::new(0),
             pauses: AtomicUsize::new(0),
             from_start_only: AtomicBool::new(false),
+            whole_pages: AtomicBool::new(false),
             backwards: AtomicBool::new(false),
             starts: AtomicUsize::new(0),
             after_key: AtomicUsize::new(0),
@@ -2114,6 +2122,26 @@ fn a_rerun_of_a_download_lists_its_directories_at_once() {
     assert_eq!(asked(&store.download(), "LIST"), 1);
 }
 
+/// What is deleted must not depend on an order that is only known from tests. So if the
+/// directories are known, they are listed for that, and nothing needs to be listed twice.
+#[test]
+fn a_rerun_that_prunes_lists_known_directories_once() {
+    let store = three_directories();
+    store.wait(10);
+    let args = ["--from", "s3://bucket", "--srcs-in", "backup/tree"];
+    let args = [&args[..], &["--into", "out", "--prune"]].concat();
+    store.setup_copy(&args);
+    for extra in [false, true] {
+        let path = store.path("out/extra");
+        if extra {
+            std::fs::write(&path, "x").unwrap();
+        }
+        let again = store.cp(&args);
+        assert_eq!(asked(&again, "LIST"), 4, "{again:?}");
+        assert!(!path.exists());
+    }
+}
+
 /// Where the order of the names is known, an earlier download also shows where to list a
 /// large directory in many parts at once. What has changed since is found all the same.
 #[test]
@@ -2155,6 +2183,9 @@ fn a_rerun_of_a_download_asks_for_all_of_a_large_directory_at_once() {
     assert!(there("!first") && there("~last") && there("02000-1699"));
     assert!(there("00999") && !there("01000") && !there("01499") && there("01500"));
     // That was noted, too.
+    assert_eq!(asked(&store.download(), "GET"), 0);
+    // A policy can refuse such requests.
+    store.state.whole_pages.store(true, Ordering::Relaxed);
     assert_eq!(asked(&store.download(), "GET"), 0);
 }
 
@@ -2227,7 +2258,8 @@ fn three_directories() -> Store {
 /// without notes would not ask it for.
 #[test]
 fn a_service_that_lists_only_whole_directories_is_asked_for_that() {
-    let store = three_directories();
+    let mut store = three_directories();
+    store.ordered = "0";
     store.wait(10);
     for status in [400, 403] {
         store.state.undivided.store(0, Ordering::Relaxed);

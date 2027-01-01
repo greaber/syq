@@ -392,9 +392,11 @@ struct Range {
     /// this one when it was made.
     left: f64,
     hoped: f64,
-    /// Whether an earlier listing had keys here.
+    /// Whether an earlier listing had keys here, and how many that this one has not had
+    /// yet, with a few to spare.
     noted: bool,
-    /// The most keys on the page that is on its way, or on the first one.
+    missing: usize,
+    /// The most keys on the page that is on its way, or on the next one.
     most: usize,
     /// Keys that it has found beyond the start of the next range, which has yet to show
     /// anything. If that fails, they are its own.
@@ -407,6 +409,32 @@ struct Range {
 pub(in crate::s3) struct Starts {
     pub after: Vec<String>,
     pub each: usize,
+}
+impl Starts {
+    /// Whether these still divide the keys well if `others` does now: not many are in one
+    /// part, and there is no long gap.
+    pub fn divide(&self, others: &Self) -> bool {
+        let sorted = |starts: &Self| {
+            let mut after = starts.after.clone();
+            after.sort_unstable();
+            after
+        };
+        let (mine, others) = (sorted(self), sorted(others));
+        if mine.is_empty() || others.is_empty() {
+            return mine.len() == others.len();
+        }
+        let gap = 2 * mine.len().div_ceil(others.len()) + 2 + mine.len() / 10;
+        let (mut last, mut empty) = (0, 0);
+        let ends = mine
+            .iter()
+            .map(|start| others.partition_point(|other| other <= start));
+        ends.chain([others.len()]).all(|passed| {
+            let within = passed - last;
+            last = passed;
+            empty = if within == 0 { empty + 1 } else { 0 };
+            within <= 4 && empty <= gap
+        })
+    }
 }
 
 impl Range {
@@ -432,6 +460,7 @@ impl Range {
             left: 0.0,
             hoped,
             noted: false,
+            missing: 0,
             most: PAGE,
             held: Vec::new(),
         }
@@ -542,14 +571,13 @@ struct Ranges {
 
 impl Ranges {
     fn new(prefix: &str, order: Order, most: usize, starts: Starts) -> Self {
-        let first_page = match starts.after.is_empty() {
-            true => PAGE,
-            false => (starts.each + starts.each / SPARE + FIRST_KEYS).min(PAGE),
-        };
+        let spare = (starts.each / SPARE + FIRST_KEYS).min(PAGE);
+        let missing = starts.each.saturating_add(spare);
         let range = |id, after| Range {
             state: State::Ready,
             noted: id > 0,
-            most: first_page,
+            missing,
+            most: missing.min(PAGE),
             ..Range::new(id, after, 0.0)
         };
         let mut ranges = vec![range(0, None)];
@@ -559,6 +587,9 @@ impl Ranges {
             if after.starts_with(prefix) && last.is_none_or(|last| order.follows(&after, last)) {
                 ranges.push(range(ranges.len(), Some(after)));
             }
+        }
+        if let [all] = &mut ranges[..] {
+            (all.missing, all.most) = (0, PAGE);
         }
         Self {
             prefix: prefix.to_owned(),
@@ -680,8 +711,7 @@ impl Ranges {
         }
         // If the page before had to be asked for again and was shorter, some of these are
         // reported already.
-        let last = self.reported(at);
-        objects.skip(objects.count(|key| !self.order.follows(key, last)));
+        objects.skip(self.past(at, &objects));
         let Some((own, reach)) = self.own(at, &objects) else {
             return Err(Misfit::of(&objects, false));
         };
@@ -720,6 +750,12 @@ impl Ranges {
     /// Go on with the ranges that hold keys beyond the start of the next one, where that
     /// has shown its first ones by now, or has failed.
     fn resume(&mut self, found: &mut Vec<Piece>) -> Result<()> {
+        if self.refused {
+            // None of the others would be of use.
+            let asked = |range: &Range| !range.noted || range.state != State::Ready;
+            self.ranges
+                .retain(|range| asked(range) || range.first.is_some());
+        }
         let mut at = 0;
         while at < self.ranges.len() {
             let waits = |next: &Range| next.noted && next.first.is_none();
@@ -747,6 +783,7 @@ impl Ranges {
             let range = &mut self.ranges[at];
             let waited = range.state == State::Waiting;
             if waited {
+                range.learn();
                 range.brought.clear();
             }
             if over && range.bare() && at > 0 {
@@ -759,7 +796,8 @@ impl Ranges {
                 range.state = State::Ready;
                 if range.token.is_none() {
                     range.state = State::Done;
-                    self.ends(at)?;
+                    // Nothing goes on with keys meanwhile, so nobody needs the markers.
+                    self.ends(at, &Block::default().into())?;
                 }
             }
             self.expect_around(at);
@@ -768,19 +806,21 @@ impl Ranges {
         Ok(())
     }
 
-    /// The listing ends with the range `at`. If a later one has keys, they are new.
-    fn ends(&mut self, at: usize) -> Result<()> {
+    /// The listing ends with the range `at`, whose last page had these `objects`. If a
+    /// later one has keys, they are new.
+    fn ends(&mut self, at: usize, objects: &Piece) -> Result<()> {
         self.nothing_after(at + 1);
         let more = self.ranges.len() > at + 1;
         if more && self.order != Order::Documented {
-            return Err(Misfit::of(&Block::default().into(), false));
+            return Err(Misfit::of(objects, false));
         }
         Ok(())
     }
 
-    /// The last key that the range `at` has reported, or one before it. Those ranges go
-    /// on beyond the start of the next one if that shows less.
-    fn reported(&self, at: usize) -> &str {
+    /// How many of these `objects` of the range `at` are not to be reported.
+    fn past(&self, at: usize, objects: &Piece) -> usize {
+        // It has reported some already, or those before it have. They go on beyond the
+        // start of the next one if that shows less.
         let mut last = self.ranges[at].last.as_str();
         for before in self.ranges[..at].iter().rev() {
             if self.order.follows(&before.last, last) {
@@ -790,7 +830,14 @@ impl Ranges {
                 break;
             }
         }
-        last
+        // Up to the first key that it showed, they are up to the one before. Others can
+        // be new there if its first page had to be asked for again.
+        let first = self.ranges[at].first.as_ref().filter(|_| at > 0);
+        let first = first.and_then(|first| first.first());
+        objects.count(|key| {
+            !self.order.follows(key, last)
+                || first.is_some_and(|first| self.order.follows(first, key))
+        })
     }
 
     /// How many of a range's next keys are its own, and what the others reach. `None`
@@ -822,15 +869,18 @@ impl Ranges {
                 if !last.is_some_and(|last| self.order.follows(last, after)) {
                     break;
                 }
-                if let Some((start, all)) = later
-                    .first
-                    .as_ref()
-                    .and_then(|all| Some((all.first()?, all)))
-                {
-                    let before = objects.count(|key| self.order.follows(start, key));
-                    if before < own {
-                        (own, first) = (before, all);
+                let Some(all) = &later.first else {
+                    if later.noted {
+                        // It could show some that the one before it does not.
+                        let own = objects.count(|key| !self.order.follows(key, after));
+                        return Some((own, Reach::Unsure));
                     }
+                    continue;
+                };
+                let start = all.first().map_or("", |start| start.as_str());
+                let before = objects.count(|key| self.order.follows(start, key));
+                if before < own && !all.is_empty() {
+                    (own, first) = (before, all);
                 }
             }
             if own == objects.len() {
@@ -912,8 +962,7 @@ impl Ranges {
         range.before.clone_from(&range.passed);
         // Without those that came first. If the page had to be asked for again, it can
         // have others between them, which are new, or end before the last of them.
-        let last = self.reported(at);
-        let told = objects.count(|key| !self.order.follows(key, last));
+        let told = self.past(at, &objects);
         objects.skip(told);
         // One that ends has come to the next range before the rest of this page.
         let ending = !whole && self.ranges[at].state == State::Ending;
@@ -929,7 +978,7 @@ impl Ranges {
         let waits = matches!(reach, Reach::Unsure);
         let ends = !over && !waits && self.ranges[at].token.is_none();
         if ends {
-            self.ends(at)?;
+            self.ends(at, &objects)?;
         }
         self.hold(at, &mut objects, own, reach);
         self.proved(at, own + told, !over);
@@ -1243,11 +1292,14 @@ impl Ranges {
             let range = &mut self.ranges[at];
             if range.state == State::Ready {
                 range.state = State::Asked;
-                let token = range.token.take();
-                if token.is_some() {
-                    range.most = PAGE;
-                }
+                // The last page of a range that is as it was can be a small one.
+                range.most = match range.missing {
+                    0 => PAGE,
+                    missing => missing.min(PAGE),
+                };
+                range.missing = range.missing.saturating_sub(range.most);
                 range.coming = range.most as f64;
+                let token = range.token.take();
                 range.turn += 1;
                 self.active += 1;
                 requests.push(Request {
