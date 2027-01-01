@@ -539,6 +539,9 @@ fn starts_over(backwards: bool) {
     let said = store.said.lock().unwrap().clone();
     let warned = said.matches("in another order than syq relies on").count();
     assert_eq!(warned, usize::from(backwards), "{said}");
+    let link = "https://report.syq.christmas/#event=s3-listing-order&at=src/s3/client.rs:";
+    assert_eq!(said.matches(link).count(), warned, "{said}");
+    assert_eq!(said.matches("&service=other&").count(), warned, "{said}");
     let log = store.log();
     let whole = log.iter().filter(|entry| *entry == "LIST d/*").count();
     let starts = store.state.starts.load(Ordering::Relaxed);

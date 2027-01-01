@@ -942,6 +942,7 @@ async fn connect_with(
     if let Some(endpoint) = &endpoint {
         super::validate_endpoint(endpoint)?;
     }
+    super::surprises::uses(options);
 
     let sleep = aws_sdk_s3::config::SharedAsyncSleep::new(super::cancel::Sleep(uploads.clone()));
     // Pre-warm system TLS roots before the first request on HTTPS endpoints so
@@ -2410,7 +2411,7 @@ pub(super) async fn list_limited(
                             given.offer(marker.clone(), prefix, false)?;
                         }
                     }
-                    listing::warn(misfit);
+                    super::surprises::listed_out_of_order(misfit);
                 }
                 fallback = matcher.is_some() || !store.ordered.swap(false, Relaxed);
                 forget();

@@ -258,9 +258,12 @@ fn link_error(error: h2::Error) -> ConnectorError {
 
 fn reset_error(reason: h2::Reason) -> ConnectorError {
     match u32::from(reason) {
-        ACCEPTED_EARLY => Permanent::connector(
-            "storage accepted an upload before all of it was sent by the helper",
-        ),
+        ACCEPTED_EARLY => {
+            crate::s3::surprises::accepted_early();
+            Permanent::connector(
+                "storage accepted an upload before all of it was sent by the helper",
+            )
+        }
         PROVIDER_TLS => {
             Permanent::connector("the storage helper could not establish TLS with the service")
         }
@@ -494,9 +497,7 @@ impl HttpConnector for Limited {
             if response.status().is_success()
                 && delivered.is_some_and(|sent| !sent.load(Ordering::Acquire))
             {
-                return Err(Permanent::connector(
-                    "storage accepted an upload before all of it was sent",
-                ));
+                return Err(transport::AcceptedEarly::error());
             }
             let body = std::mem::replace(response.body_mut(), SdkBody::empty());
             *response.body_mut() = paced(body, Some(&budget));

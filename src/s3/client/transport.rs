@@ -74,7 +74,9 @@ pub(in crate::s3) use tcp::Socket;
 pub(super) struct AcceptedEarly(crate::s3::retry::Permanent);
 
 impl AcceptedEarly {
+    #[track_caller]
     pub(super) fn error() -> ConnectorError {
+        crate::s3::surprises::accepted_early();
         ConnectorError::other(
             Box::new(Self(crate::s3::retry::Permanent::new(
                 "storage accepted an upload before all of it was sent",

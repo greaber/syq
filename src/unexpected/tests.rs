@@ -136,11 +136,20 @@ fn a_link_is_what_the_form_reads() {
     let link = link(
         "crash",
         "tokio-1.48.0/src/runtime/park.rs:12",
+        &[],
         &facts,
         "cannot open \"/home/me/a&b;c=1\":\n<b> 50% é",
         "mrxqiB-w1_wCzmB9z4B",
     );
     assert_eq!(link, include_str!("crash-link.txt").trim_end());
+
+    let details = [
+        ("service", Detail::Word("google")),
+        ("service", Detail::Word("other")),
+        ("got-to", Detail::Number(99)),
+    ];
+    let link = super::link("s3-wrong-range", "src/a.rs:1", &details, &facts, "", "");
+    assert_eq!(link, include_str!("surprise-link.txt").trim_end());
 }
 
 #[test]

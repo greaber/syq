@@ -7,8 +7,10 @@ const test = require('node:test');
 const infra = path.join(__dirname, '../../infra/syq-report');
 const SITE = 'https://report.example';
 const LISTING = '#event=s3-listing-order&at=src/s3/listing.rs:12&service=google&page=17&syq=0.12.0&sys=linux-x86_64&run=find+s3';
-// The link that syq's own test has it print.
-const CRASH = new URL(fs.readFileSync(path.join(__dirname, '../../src/unexpected/crash-link.txt'), 'utf8')).hash;
+// The links that syq's own test has it print.
+const printed = name => new URL(fs.readFileSync(path.join(__dirname, '../../src/unexpected', name), 'utf8')).hash;
+const CRASH = printed('crash-link.txt');
+const SURPRISE = printed('surprise-link.txt');
 
 // The part of D1 that the worker uses, on a database with the real schema.
 function service({ limited = false } = {}) {
@@ -60,6 +62,19 @@ test('a link that syq printed fills in the form', async () => {
   assert.equal(crash.variables, 'SYQ_DEBUG, TMPDIR');
   assert.equal(crash.message, 'cannot open "/home/me/a&b;c=1":\n<b> 50% é');
   assert.equal(crash.stack, 'mrxqiB-w1_wCzmB9z4B');
+
+  const surprise = parse(SURPRISE);
+  assert.match(surprise.what, /another part of an object/);
+  assert.equal(surprise.details, 'service google, service other, got-to 99');
+  assert.equal(surprise.message, undefined);
+});
+
+test('the page describes every event that syq tells of', async () => {
+  const { parse } = await import(path.join(infra, 'public/report.js'));
+  const source = fs.readFileSync(path.join(__dirname, '../../src/s3/surprises.rs'), 'utf8');
+  const events = [...source.matchAll(/surprise\(\s*"([a-z0-9-]+)"/g)].map(match => match[1]);
+  assert.ok(events.length >= 5, `${events}`);
+  for (const event of events) assert.ok(!parse(`#event=${event}`).what.includes(event), event);
 });
 
 test('a newer syq can link to an event that the page does not know', async () => {

@@ -96,15 +96,16 @@ in use. Nothing identifies an install, and the check sends nothing else.
 When an installed syq downloads a release, it verifies it against a signed
 release manifest; see [Downloaded executables](security.md#downloaded-executables).
 
-## If syq crashes
+## If something unexpected happens
 
-A crash is always a bug in syq. syq then prints where in its code it happened,
-and a link to a form at `report.syq.christmas`, which the maintainer runs. Please
-use it: you need no account, and reports aren't public. syq sends nothing by
-itself, and the form sends nothing until you press **Send report**.
+When syq crashes, or an S3 service does something that it never should, syq says
+so and prints a link to a form at `report.syq.christmas`, which the maintainer
+runs. Please use it: you need no account, and reports aren't public. syq sends
+nothing by itself, and the form sends nothing until you press **Send report**.
 
-The link holds syq's version, your platform, where syq crashed and how it got
-there, the command with its options, and the error text. In the command, `_`,
+The link holds syq's version, your platform, the place in syq's code, the command
+with its options, and what syq noticed, such as the kind of the service. After a
+crash it also holds the error text and how syq got there. In the command, `_`,
 `ssh`, `s3`, and `url` stand for your files, servers, and buckets. The link also
 names the environment variables that change what syq does and are set, without
 their values. The error text can contain file names. The form lets you leave out

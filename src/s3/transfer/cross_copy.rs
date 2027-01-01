@@ -30,7 +30,11 @@ use crate::s3::arriving::{arriving, Arriving, Sent};
 use aws_sdk_s3::operation::{get_object::GetObjectOutput, head_object::HeadObjectOutput};
 
 /// A service cannot have stored what it accepts before all of it was sent.
-const ACCEPTED_EARLY: &str = "S3 accepted an object or a part before all of it was sent";
+#[track_caller]
+fn accepted_early() -> anyhow::Error {
+    crate::s3::surprises::accepted_early();
+    anyhow::anyhow!("S3 accepted an object or a part before all of it was sent")
+}
 
 /// The most object data held in memory at once: parts read from the source
 /// and not yet written to the destination, across every object in flight.
@@ -794,7 +798,9 @@ impl Engine {
             })
             .await?
             .map_err(client::put_error)?;
-        anyhow::ensure!(sent.all(), ACCEPTED_EARLY);
+        if !sent.all() {
+            return Err(accepted_early());
+        }
         slot.completed(size);
         self.progress.add_bytes(size);
         Ok(size)
@@ -1599,7 +1605,7 @@ impl Engine {
                     .context(format!("upload part {number}")),
             })?;
         if !sent.all() {
-            return Err(anyhow::anyhow!(ACCEPTED_EARLY).into());
+            return Err(accepted_early().into());
         }
         slot.completed(part.length);
         self.progress.add_bytes(part.length);

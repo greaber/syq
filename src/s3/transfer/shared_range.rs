@@ -159,6 +159,9 @@ pub(super) fn check(
         || response.e_tag() != Some(object.etag.as_str())
         || (length > 0 && response.content_range() != Some(part().as_str()))
     {
+        if response.e_tag() == Some(object.etag.as_str()) {
+            crate::s3::surprises::check_bytes(response.content_range(), range.start, range.end);
+        }
         return Err(Permanent("S3 response length, range, or ETag differs".into()).into());
     }
     Ok(())
