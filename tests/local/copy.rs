@@ -355,9 +355,211 @@ fn copy_local_unsupported_filesystems_retain_ranges() {
     assert!(partial_files(&t.0).is_empty());
 }
 
+/// A copy of `src/file` into `dst`, which goes `way` and pauses before it reads the source.
+#[cfg(debug_assertions)]
+struct PausedCopy {
+    child: std::process::Child,
+    ready: PathBuf,
+    resume: PathBuf,
+}
+
+#[cfg(debug_assertions)]
+impl PausedCopy {
+    fn start(t: &Tmp, way: &str, options: &[&str]) -> Self {
+        let (ready, resume) = (t.path("ready"), t.path("resume"));
+        let mut copy = Command::new(env!("CARGO_BIN_EXE_syq"));
+        copy.args(["cp", "--no-progress"]).args(options);
+        if way != "local" {
+            copy.arg("--rsh")
+                .arg(fake_rsh(t))
+                .args(["--syq-path", env!("CARGO_BIN_EXE_syq")]);
+        }
+        if way == "down" {
+            copy.args(["--from", "127.0.0.1"]);
+        }
+        copy.args(["--srcs-in", &t.s("src")]);
+        if way == "up" {
+            copy.args(["--to", "127.0.0.1"]);
+        }
+        let child = copy
+            .args(["--into", &t.s("dst")])
+            .env("FAKE_REMOTE_HOME", t.path("home"))
+            .env("SYQ_TEST_SOURCE_READ_READY_FILE", &ready)
+            .env("SYQ_TEST_SOURCE_READ_CONTINUE_FILE", &resume)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        Self {
+            child,
+            ready,
+            resume,
+        }
+    }
+
+    /// Wait until it is about to read, and then `change` the source.
+    fn before_a_read(&mut self, change: impl FnOnce()) {
+        wait_for_confinement_marker(&mut self.child, &self.ready, "a read");
+        fs::remove_file(&self.ready).unwrap();
+        change();
+    }
+
+    /// Let it read once.
+    fn read_once(&self) {
+        let once = self.resume.with_extension("once");
+        write(&once, b"once");
+        fs::rename(&once, &self.resume).unwrap();
+    }
+
+    /// Let it go on to its end.
+    fn finish(self) -> Output {
+        write(&self.resume, b"continue");
+        self.child.wait_with_output().unwrap()
+    }
+}
+
+/// What is left of it can't be read as planned. The copy starts over with what is there now,
+/// whether it compares blocks with an older file or not.
+#[cfg(debug_assertions)]
+#[test]
+fn a_source_that_gets_shorter_is_copied_again() {
+    let ranges = "--performance-tuning=copy-path=ranges,workers=4";
+    let blocks = "--transfer-strategy=aligned-block";
+    let cases = [
+        (&[ranges][..], 24 << 20, false),
+        (&[ranges, "--in-place=new"], 24 << 20, false),
+        (&[blocks, "--performance-tuning=workers=4"], 24 << 20, true),
+        (&[blocks, "--in-place=update"], 24 << 20, true),
+        // These go together with others.
+        (&[], 20_000, false),
+        (&[], 20_000, true),
+        (&[], 1 << 20, false),
+        (&[], 1 << 20, true),
+    ];
+    let shorten = |options: &[&str], size: usize, is_update: bool, way: &str, to: usize| {
+        let case = format!("{way} {options:?} {size} {is_update} {to}");
+        let t = Tmp::new();
+        let (src, dst) = (t.path("src/file"), t.path("dst/file"));
+        let first = prng(size, 460);
+        write(&src, &first);
+        set_mtime(&src, 1_600_000_000);
+        if is_update {
+            // Every other part is the same.
+            let mut old = first;
+            for part in old.chunks_mut(size / 12) {
+                let half = part.len() / 2;
+                part[..half].fill(7);
+            }
+            write(&dst, &old);
+        }
+        let mut copy = PausedCopy::start(&t, way, options);
+        let shorter = prng(to, 461);
+        copy.before_a_read(|| write(&src, &shorter));
+        let out = copy.finish();
+        assert_output_ok(&out);
+        let said = stderr_of(&out);
+        assert!(
+            said.contains("changed during transfer, retrying"),
+            "{case}: {said}"
+        );
+        assert!(read(&dst) == shorter, "{case}");
+        assert!(partial_files(&t.path("dst")).is_empty(), "{case}");
+    };
+    std::thread::scope(|scope| {
+        for (options, size, is_update) in cases {
+            for (way, to) in [("up", size / 8 + 5), ("down", size / 8 + 5), ("local", 0)] {
+                // Others on one machine are left to the kernel.
+                if way != "local" || options.contains(&ranges) {
+                    scope.spawn(move || shorten(options, size, is_update, way, to));
+                }
+            }
+        }
+    });
+}
+
+/// It gives up after three attempts, and the old file stays.
+#[cfg(debug_assertions)]
+#[test]
+fn a_source_that_keeps_getting_shorter_is_not_published() {
+    let ranges = "--performance-tuning=copy-path=ranges,workers=1,request-size=4M";
+    for (way, options) in [("local", &[ranges][..]), ("up", &[ranges])] {
+        let t = Tmp::new();
+        let unit = if options.is_empty() { 1000 } else { 1 << 20 };
+        write(&t.path("src/file"), &prng(4 * unit, 462));
+        write(&t.path("dst/file"), b"old");
+        let mut copy = PausedCopy::start(&t, way, options);
+        for left in [3, 2, 1] {
+            copy.before_a_read(|| {
+                let src = OpenOptions::new().write(true).open(t.path("src/file"));
+                src.unwrap().set_len((left * unit) as u64).unwrap();
+            });
+            if left > 1 {
+                copy.read_once();
+            }
+        }
+        let out = copy.finish();
+        let said = stderr_of(&out);
+        assert_eq!(out.status.code(), Some(23), "{way} {options:?}: {said}");
+        assert_eq!(
+            said.matches("retrying").count(),
+            2,
+            "{way} {options:?}: {said}"
+        );
+        assert_eq!(read(&t.path("dst/file")), b"old", "{way} {options:?}");
+    }
+}
+
+/// The source becomes again what the destination was, whose size and time then tell nothing.
+#[cfg(debug_assertions)]
+#[test]
+fn a_source_that_is_restored_while_it_is_copied_in_place_is_copied_again() {
+    let old = prng(6 << 20, 463);
+    let new = prng(24 << 20, 464);
+    for linked in [false, true] {
+        for way in ["local", "up"] {
+            let case = format!("{way} linked={linked}");
+            let t = Tmp::new();
+            let (src, dst) = (t.path("src/file"), t.path("dst/file"));
+            write(&src, &new);
+            if linked {
+                fs::hard_link(&src, t.path("elsewhere")).unwrap();
+            }
+            write(&dst, &old);
+            set_mtime(&dst, 1_500_000_000);
+            let tuning = "copy-path=ranges,workers=1,request-size=1M,pipeline-depth=1";
+            let results = t.s("results");
+            let options = [
+                "--in-place=update",
+                "--copy-metadata=hardlinks",
+                "--performance-tuning",
+                tuning,
+                "--results",
+                &results,
+            ];
+            let mut copy = PausedCopy::start(&t, way, &options);
+            for _ in 0..4 {
+                copy.before_a_read(|| {});
+                copy.read_once();
+            }
+            copy.before_a_read(|| {
+                write(&src, &old);
+                set_mtime(&src, 1_500_000_000);
+            });
+            let out = copy.finish();
+            assert_output_ok(&out);
+            assert!(read(&dst) == old, "{case}");
+            assert_eq!(fs::metadata(&dst).unwrap().mtime(), 1_500_000_000, "{case}");
+            let summary = String::from_utf8_lossy(&out.stdout);
+            assert!(summary.contains("transferred 1 file"), "{case}: {summary}");
+            let results = String::from_utf8(read(&t.path("results"))).unwrap();
+            assert!(results.contains("\"transfer_file\""), "{case}: {results}");
+        }
+    }
+}
+
 #[cfg(all(debug_assertions, target_os = "linux"))]
 #[test]
-fn copy_local_disk_source_shrink_is_not_published() {
+fn a_source_that_gets_shorter_in_a_local_disk_copy_is_copied_again() {
     let t = Tmp::new();
     write(&t.path("src/small"), b"parallel file work");
     write(&t.path("src/file"), &prng(8 << 20, 457));
@@ -382,10 +584,10 @@ fn copy_local_disk_source_shrink_is_not_published() {
     File::create(t.path("src/file")).unwrap();
     write(&resume, b"continue");
     let out = child.wait_with_output().unwrap();
-    assert_eq!(out.status.code(), Some(23), "{out:?}");
-    assert!(stderr_of(&out).contains("source shortened while copying"));
-    assert!(!t.path("dst/file").exists());
-    assert_eq!(partial_files(&t.path("dst")).len(), 1);
+    assert_output_ok(&out);
+    assert!(stderr_of(&out).contains("changed during transfer, retrying"));
+    assert_eq!(read(&t.path("dst/file")), b"");
+    assert!(partial_files(&t.path("dst")).is_empty());
 }
 
 #[test]

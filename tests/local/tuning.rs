@@ -2007,7 +2007,7 @@ fn copy_local_nfs_exdev_keeps_automatic_parallel_cases() {
 
 #[cfg(all(debug_assertions, target_os = "linux"))]
 #[test]
-fn local_read_ahead_shrink_keeps_old_destination() {
+fn a_source_that_gets_shorter_as_it_is_read_ahead_is_copied_again() {
     {
         let t = Tmp::new();
         write(&t.path("source"), &prng(17 << 20, 919));
@@ -2033,11 +2033,13 @@ fn local_read_ahead_shrink_keeps_old_destination() {
             ready.exists(),
             "overlap copy did not reach its first-block barrier"
         );
-        File::create(t.path("source")).unwrap();
+        let shorter = prng(5 << 20, 921);
+        write(&t.path("source"), &shorter);
         write(&resume, b"continue");
         let out = child.wait_with_output().unwrap();
-        assert!(!out.status.success(), "{out:?}");
-        assert_eq!(read(&t.path("destination")), b"old destination");
+        assert_output_ok(&out);
+        assert!(stderr_of(&out).contains("changed during transfer, retrying"));
+        assert!(read(&t.path("destination")) == shorter);
         let changed = prng(17 << 20, 920);
         write(&t.path("source"), &changed);
         let out = compat_command()

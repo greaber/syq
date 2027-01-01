@@ -14,7 +14,18 @@ enum SnapshotSource {
 pub(super) enum DestinationAtRecheck {
     Unpublished,
     Matched,
+    /// This copy has written to it, perhaps not all of it.
     WrittenInPlace,
+}
+
+impl DestinationAtRecheck {
+    /// After an attempt at `job` that wrote something.
+    pub(super) fn written(job: &WorkerJob) -> Self {
+        match job.inplace {
+            true => Self::WrittenInPlace,
+            false => Self::Unpublished,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -31,6 +42,16 @@ type SmallPutOutcome = Result<SmallPutResult>;
 struct ComparedSourceChanged(Entry);
 
 impl std::fmt::Display for ComparedSourceChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("source changed during transfer")
+    }
+}
+
+/// The same for a file that the receiver was copying itself, and had begun to write.
+#[derive(Debug)]
+struct CopiedSourceChanged(Entry);
+
+impl std::fmt::Display for CopiedSourceChanged {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("source changed during transfer")
     }
@@ -1675,7 +1696,12 @@ impl Worker {
                         Default::default()
                     } else {
                         let block = match listed.or_else(|| blocks.next()) {
-                            Some(Ok(block)) if block.data.len() as u64 == job.entry.size => {
+                            Some(Ok(block))
+                                if block.data.len() as u64 == job.entry.size
+                                    || self
+                                        .opts
+                                        .source_changed(&job.entry, block.source.as_ref()) =>
+                            {
                                 Ok(block)
                             }
                             Some(Ok(_)) => Err(anyhow::anyhow!("block size mismatch on read")),
@@ -2053,6 +2079,12 @@ impl Worker {
                 if destination && self.kept_by_policy(j, &e) {
                     self.skip_kept(*idx, j);
                     continue;
+                }
+                if !destination && crate::conn::source_ended(&e) {
+                    if let Some(now) = self.changed_source(j) {
+                        self.retry_changed_small(*idx, j, Some(now));
+                        continue;
+                    }
                 }
                 let failure = CopyFailure::of(&e, self.opts.failure_hint_at(&j.dst()));
                 let listing = if destination {
@@ -3075,6 +3107,16 @@ impl Worker {
                 return true;
             }
         }
+        if let Some(CopiedSourceChanged(now)) = error.downcast_ref() {
+            let job = self.job(idx);
+            let destination = DestinationAtRecheck::written(&job);
+            if self.may_retry(&job, &destination) {
+                self.refresh_unpublished(idx, &job, now.clone());
+                self.note_written(idx, &job, &destination);
+                self.sched.requeue_probed(idx);
+                return true;
+            }
+        }
         let replacing = self.replacing(idx, error) || self.starting_over(idx, error);
         if replacing || self.transport_dead() {
             self.sched.requeue_probed(idx);
@@ -3442,7 +3484,14 @@ impl Worker {
                 Ok(true)
             }
             Response::CopyLocalUnsupported => Ok(false),
-            Response::EndpointError(error) => Err(endpoint_error(error)),
+            Response::EndpointError(error) => {
+                let error = endpoint_error(error);
+                let now = match crate::conn::source_ended(&error) {
+                    true => self.changed_source(job),
+                    false => None,
+                };
+                Err(now.map_or(error, |now| anyhow::Error::msg(CopiedSourceChanged(now))))
+            }
             Response::Err(e) => bail!("{e}"),
             other => bail!("unexpected response {other:?}"),
         }
@@ -3844,19 +3893,21 @@ impl Worker {
     ) -> Result<Vec<ContentDigest>> {
         // A short hash is valid only at the source's current EOF. Another
         // size than the scan found invalidates the request, even for a file
-        // whose first block already differs. Retry immediately if a change is
+        // whose first block already differs. Nor can a source that got shorter be
+        // read where it has ended. Retry immediately if a change is
         // confirmed, also if the file has its old size again. The original
         // source might be back by the publication check, hiding the use of a
         // stale length.
-        if !len.is_multiple_of(self.opts.block)
-            && matches!(response, Response::Err(_) | Response::EndpointError(_))
-        {
-            let request = super::publication::source_recheck_request(std::slice::from_ref(job));
-            let now = super::publication::single_recheck_reply(self.src.call(request)?)?;
-            let has_changed = |now: &Entry| {
-                now.kind == Kind::File && self.opts.source_changed(&job.entry, Some(now))
-            };
-            if let Some(now) = now.filter(has_changed) {
+        let may_have_changed = match &response {
+            Response::Err(_) => !len.is_multiple_of(self.opts.block),
+            Response::EndpointError(error) => {
+                !len.is_multiple_of(self.opts.block)
+                    || error.io_kind == Some(WireIoKind::UnexpectedEof)
+            }
+            _ => false,
+        };
+        if may_have_changed {
+            if let Some(now) = self.changed_source(job) {
                 return Err(anyhow::Error::msg(ComparedSourceChanged(now)));
             }
         }
@@ -3990,7 +4041,7 @@ impl Worker {
             g.idx
         };
         let job = self.job(idx);
-        if self.sched.is_failed(idx) {
+        if self.sched.is_given_up(idx) {
             return Ok(());
         }
 
@@ -4436,10 +4487,9 @@ impl Worker {
                     );
                 },
             );
-            self.finish_download_read(
-                job,
-                read_failed,
-                result.and(source_end),
+            self.finish_source_read(
+                (idx, job),
+                (read_failed, result, source_end),
                 destination_end.is_ok(),
             )
             .and(destination_end)
@@ -4458,33 +4508,39 @@ impl Worker {
         result
     }
 
-    /// A source can shrink after comparison. As for a streamed patch,
-    /// check it again after all writes settle. Only an ordinary read
-    /// refusal can wait. A failed write, connection or validation cannot.
-    fn finish_download_read(
-        &self,
-        job: &WorkerJob,
-        read_failed: bool,
-        result: Result<()>,
+    /// A source can get shorter while it is read. If it has changed since, other workers
+    /// may still copy ranges of it, so the next attempt waits for the last one
+    /// (`Sched::source_ended`). Only an ordinary read refusal can wait, which can also be
+    /// the answer to one of the last reads, `drained` after all else went well. A failed
+    /// write, connection or validation cannot.
+    pub(super) fn finish_source_read(
+        &mut self,
+        (idx, job): (usize, &WorkerJob),
+        (read_failed, result, drained): (bool, Result<()>, Result<()>),
         writes_ok: bool,
     ) -> Result<()> {
-        if read_failed
-            && writes_ok
-            && job.attempt == 0
-            && self.opts.ssh_channels.split_download.load(Relaxed)
-            && !self.transport_dead()
-        {
-            if let Err(error) = result {
-                self.opts
-                    .ssh_channels
-                    .download_read_error
-                    .lock()
-                    .unwrap()
-                    .get_or_insert(error);
-            }
+        let has_ended = (read_failed || result.is_ok()) && writes_ok;
+        let Err(error) = result.and(drained) else {
+            return Ok(());
+        };
+        let may_retry = has_ended
+            && crate::conn::source_ended(&error)
+            && job.attempt + 1 < MAX_ATTEMPTS
+            && !self.transport_dead();
+        // Another worker may have asked already.
+        if may_retry && (self.sched.has_ended(idx) || self.changed_source(job).is_some()) {
+            self.sched.source_ended(idx, error);
             return Ok(());
         }
-        result
+        Err(error)
+    }
+
+    /// The source of `job` if it has changed since and still is a regular file.
+    fn changed_source(&mut self, job: &WorkerJob) -> Option<Entry> {
+        let now = self.source_now(job).ok()??;
+        let has_changed =
+            now.kind == Kind::File && self.opts.source_changed(&job.entry, Some(&now));
+        has_changed.then_some(now)
     }
 
     /// Like `transfer_range_somehow`.
@@ -4498,7 +4554,7 @@ impl Worker {
             let range = h.lock().unwrap();
             (range.idx, range.pos, range.end)
         };
-        if start == end || self.sched.is_failed(idx) {
+        if start == end || self.sched.is_given_up(idx) {
             return Ok(());
         }
         let job = self.job(idx);
@@ -4560,8 +4616,10 @@ impl Worker {
         let result = (|| -> Result<()> {
             let mut announced_end = end;
             loop {
-                if self.hands_back_ranges() || self.sched.is_failed(idx) || self.sched.is_aborted()
-                {
+                if self.sched.is_given_up(idx) {
+                    break;
+                }
+                if self.hands_back_ranges() || self.sched.is_aborted() {
                     self.sched.release_rest(h);
                 }
                 {
@@ -4730,13 +4788,11 @@ impl Worker {
         let source_end = source_end.map(|discarded| {
             self.benchmark.stream_discarded_bytes += discarded;
         });
-        self.finish_download_read(
-            &job,
-            read_failed,
-            result,
-            destination_end.is_ok() && source_end.is_ok(),
+        self.finish_source_read(
+            (idx, &job),
+            (read_failed, result, source_end),
+            destination_end.is_ok(),
         )
-        .and(source_end)
         .and(destination_end)
     }
 
@@ -4911,6 +4967,27 @@ impl Worker {
     /// that its copy can be published. A changed file is queued to be
     /// copied again while it is still a regular file and has attempts left;
     /// otherwise this fails.
+    /// Whether another attempt at `job` can follow, as its source has changed.
+    fn may_retry(&self, job: &WorkerJob, destination: &DestinationAtRecheck) -> bool {
+        // It is held to the same condition, which a file that this attempt has written at the
+        // destination would fail.
+        job.attempt + 1 < MAX_ATTEMPTS
+            && (job.target_condition == TargetCondition::Any
+                || matches!(destination, DestinationAtRecheck::Unpublished))
+    }
+
+    /// The next attempt at the file at `idx` has to look at what `job`, this one, left at the
+    /// destination itself: what the scan found there is no longer true.
+    fn note_written(&self, idx: usize, job: &WorkerJob, destination: &DestinationAtRecheck) {
+        if matches!(destination, DestinationAtRecheck::Unpublished) {
+            return;
+        }
+        let published = self.published_entry(job);
+        let mut jobs = self.sched.jobs.lock().unwrap();
+        jobs[idx].wrote_in_place |= matches!(destination, DestinationAtRecheck::WrittenInPlace);
+        jobs.set_destination(idx, published);
+    }
+
     pub(super) fn source_unchanged(
         &mut self,
         idx: usize,
@@ -4918,14 +4995,9 @@ impl Worker {
         destination: DestinationAtRecheck,
         now: Option<Entry>,
     ) -> Result<bool> {
-        let destination_completed = !matches!(destination, DestinationAtRecheck::Unpublished);
         let changed = self.opts.source_changed(&job.entry, now.as_ref());
         if changed {
-            // A retry is held to the same condition, which a file this
-            // attempt already completed at the destination would fail.
-            if job.attempt + 1 < MAX_ATTEMPTS
-                && (job.target_condition == TargetCondition::Any || !destination_completed)
-            {
+            if self.may_retry(job, &destination) {
                 if let Some(e) = now.filter(|now| now.kind == Kind::File) {
                     if !self.opts.quiet {
                         self.progress.eprintln(&format!(
@@ -4933,18 +5005,14 @@ impl Worker {
                             job.rel()
                         ));
                     }
-                    let published = destination_completed.then(|| self.published_entry(job));
                     let mut jobs = self.sched.jobs.lock().unwrap();
                     let j = &mut jobs[idx];
                     self.progress.bytes_total.fetch_add(e.size, Relaxed);
                     j.entry = e.into();
                     j.attempt += 1;
-                    j.wrote_in_place |= matches!(destination, DestinationAtRecheck::WrittenInPlace);
                     jobs.done(idx).store(0, Relaxed);
-                    if let Some(published) = published {
-                        jobs.set_destination(idx, published);
-                    }
                     drop(jobs);
+                    self.note_written(idx, job, &destination);
                     self.sched.requeue(idx);
                     return Ok(false);
                 }

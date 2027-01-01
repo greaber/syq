@@ -473,9 +473,6 @@ struct SshChannels {
     // A single download can use both startup channels. Keep comparing
     // existing files first: even one matching block keeps the patch.
     split_download: AtomicBool,
-    // Only the first attempt at the one split download can leave a
-    // read failure for the last range to check against the source.
-    download_read_error: Mutex<Option<anyhow::Error>>,
     /// Number sharing the control login for a single upload with workers
     /// expected to start at different times. Set before the second starts.
     upload_shared: std::sync::OnceLock<usize>,
@@ -2792,6 +2789,7 @@ pub(crate) fn wire_os_kind(error: &WireError) -> Option<&'static str> {
         WireIoKind::QuotaExceeded => "quota_exceeded",
         WireIoKind::ReadOnly => "read_only",
         WireIoKind::Other
+        | WireIoKind::UnexpectedEof
         | WireIoKind::ReplaceRequired(_)
         | WireIoKind::StartOver
         | WireIoKind::NotCloned(_) => "other",

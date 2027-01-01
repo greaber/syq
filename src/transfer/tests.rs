@@ -15809,3 +15809,68 @@ fn an_unidentified_source_filesystem_may_be_a_network_mount() {
     assert!(may_be_network(Some(&hint(true))));
     assert!(may_be_network(None));
 }
+
+/// A worker has found that a file's source ended early, and another that the file fails. The
+/// next file with this number, in the next batch of the plan, has nothing to do with that.
+#[test]
+fn a_file_that_ended_early_and_failed_leaves_nothing_to_the_next_one() {
+    let sched = Arc::new(Sched::new(512, 8192));
+    sched.limit_jobs(1);
+    sched.release_preflighted_work();
+    assert_eq!(sched.push_file(pipeline_job(b"a", 1024)), 0);
+    let access = sched.access_jobs().unwrap();
+    assert!(matches!(sched.next(), Item::File(0)));
+    let first = sched.ranges_ready(0, vec![(0, 512), (512, 1024)]).unwrap();
+    let Item::Range(second) = sched.next() else {
+        panic!("expected the other range")
+    };
+    let error = || anyhow::anyhow!("read a: failed to fill whole buffer");
+    sched.source_ended(0, error());
+    assert!(sched.is_given_up(0) && sched.has_ended(0));
+    assert!(sched.fail_file(0));
+    sched.source_ended(0, error());
+    assert!(!sched.has_ended(0));
+    assert!(sched.range_done_for_publish(&first).is_none());
+    assert!(sched.range_done_for_publish(&second).is_none());
+    drop(access);
+    assert_eq!(sched.retire_jobs(None), Some(false));
+    assert_eq!(sched.push_file(pipeline_job(b"b", 512)), 0);
+    assert!(!sched.is_given_up(0));
+}
+
+/// The connection is lost as the last worker asks whether the source has changed. The next
+/// one asks again.
+#[test]
+fn a_file_that_ended_early_is_copied_again_after_a_lost_connection() {
+    let sched = Arc::new(Sched::new(512, 8192));
+    sched.push_file(pipeline_job(b"a", 1024));
+    sched.scan_done();
+    assert!(matches!(sched.next(), Item::File(0)));
+    let range = sched.ranges_ready(0, vec![(0, 1024)]).unwrap();
+    sched.source_ended(0, anyhow::anyhow!("read a: failed to fill whole buffer"));
+    let guard = sched.range_done_for_publish(&range).unwrap();
+    let worker = |fail_receive, now: Option<Entry>| {
+        let src = Arc::new(Mutex::new(PipelineState {
+            fail_receive,
+            replies: [Response::Stats(vec![now])].into(),
+            ..Default::default()
+        }));
+        let dst = Arc::new(Mutex::new(PipelineState::default()));
+        pipeline_worker(&sched, &src, &dst, false)
+    };
+    let mut first = worker(Some(1), None);
+    assert!(first.publish_with(0, None, guard).is_err());
+    assert!(first.transport_dead());
+    drop(first);
+    let mut now = sched.jobs.lock().unwrap()[0].entry.to_entry();
+    now.size = 100;
+    let mut second = worker(None, Some(now));
+    let Item::Finish { idx, matched } = sched.next() else {
+        panic!("expected the publication again")
+    };
+    second.publish(idx, matched).unwrap();
+    sched.finish_done();
+    assert!(!sched.is_failed(0) && !sched.is_given_up(0));
+    assert!(matches!(sched.next(), Item::File(0)));
+    assert_eq!(sched.jobs.lock().unwrap()[0].entry.size, 100);
+}

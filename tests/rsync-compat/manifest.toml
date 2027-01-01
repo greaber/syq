@@ -310,7 +310,7 @@ baseline = "pass"
 platforms = ["linux"]
 tags = ["local", "source-change", "partial-failure", "data-integrity"]
 requirements = ["C compiler", "LD_PRELOAD", "/proc/self/fd"]
-note = "An external shim deterministically shrinks a source at its first positioned read. The failure remains visible, preserves the existing destination, and allows a later file to transfer; rsync's exact exit code and diagnostic wording are not required."
+note = "An external shim deterministically shrinks a source at its first positioned read. SYQ says that it changed, copies it again as it is then, and transfers a later file as well; rsync's exit code and wording are not required."
 
 [[tests]]
 name = "symlink-race-dest"

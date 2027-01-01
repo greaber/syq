@@ -3,9 +3,9 @@ new file mode 100755
 index 0000000..68e8bf4
 --- /dev/null
 +++ b/testsuite/source-read-failure-continues_test.py
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,200 @@
 +#!/usr/bin/env python3
-+"""A source read failure is visible without aborting later file transfers.
++"""A source that shrinks is copied again without aborting later file transfers.
 +
 +This fixture uses an external LD_PRELOAD shim to shrink one source after SYQ
 +has scanned it but immediately before its first positioned read. It works with
@@ -164,8 +164,7 @@ index 0000000..68e8bf4
 +later = src / '02-later.txt'
 +make_data_file(changing, 1024 * 1024)
 +later.write_text('later file must still transfer\n')
-+existing = b'existing destination must survive\n'
-+(dest / changing.name).write_bytes(existing)
++(dest / changing.name).write_bytes(b'existing destination\n')
 +
 +shim = build_shim()
 +mark = SCRATCHDIR / 'source_shrink_pread.mark'
@@ -193,13 +192,15 @@ index 0000000..68e8bf4
 +if not mark.exists():
 +    test_fail('source-read shim loaded but did not intercept the changing '
 +              'source file')
-+if proc.returncode == 0:
-+    test_fail('SYQ hid a source read failure behind a successful exit')
-+if (dest / changing.name).read_bytes() != existing:
-+    test_fail('a source read failure damaged the existing destination file')
++if proc.returncode != 0:
++    test_fail('SYQ did not copy the changed source again')
++if 'changed during transfer' not in out:
++    test_fail('SYQ did not say that the source changed')
++if (dest / changing.name).read_bytes() != b'':
++    test_fail('the destination is not as the source is now')
 +if not (dest / later.name).is_file():
-+    test_fail('a source read failure aborted the later file-list entry')
++    test_fail('a changed source aborted the later file-list entry')
 +assert_same(later, dest / later.name, label='later file')
 +
-+print('source-read-failure-continues: changed source failed visibly while a '
++print('source-read-failure-continues: changed source was copied again and a '
 +      'later file still transferred')

@@ -1419,6 +1419,9 @@ struct Inner {
     /// Active range sets belonging to files larger than `small_file_limit`.
     large_ranges: HashSet<usize>,
     failed: HashSet<usize>,
+    /// Jobs whose source has changed so that a range of it could not be read, and that
+    /// error (`source_ended`).
+    ended: HashMap<usize, anyhow::Error>,
     probing: usize,
     /// Active probes of files larger than `small_file_limit`.
     large_probing: HashSet<usize>,
@@ -1497,6 +1500,10 @@ impl Inner {
         }));
         self.inflight.push(handle.clone());
         handle
+    }
+
+    fn is_given_up(&self, idx: usize) -> bool {
+        self.failed.contains(&idx) || self.ended.contains_key(&idx)
     }
 
     fn finished(&self) -> bool {
@@ -1944,6 +1951,7 @@ impl Sched {
             ..FileQueue::default()
         };
         g.failed.clear();
+        g.ended.clear();
         g.unannounced_files = 0;
         drop(g);
         let mut jobs = self.jobs.lock().unwrap();
@@ -1990,6 +1998,7 @@ impl Sched {
                 outstanding: HashMap::new(),
                 large_ranges: HashSet::new(),
                 failed: HashSet::new(),
+                ended: HashMap::new(),
                 probing: 0,
                 large_probing: HashSet::new(),
                 waiting_workers: 0,
@@ -2259,6 +2268,7 @@ impl Sched {
         inner.outstanding = HashMap::new();
         inner.large_ranges = HashSet::new();
         inner.failed = HashSet::new();
+        inner.ended = HashMap::new();
         inner.large_probing = HashSet::new();
     }
 
@@ -2777,11 +2787,38 @@ impl Sched {
     /// Record failure before retiring work or reporting it. The return value
     /// elects one caller to report the error when several workers fail together.
     pub fn fail_file(&self, idx: usize) -> bool {
-        self.inner.lock().unwrap().failed.insert(idx)
+        let mut g = self.inner.lock().unwrap();
+        g.ended.remove(&idx);
+        g.failed.insert(idx)
     }
 
     pub fn is_failed(&self, idx: usize) -> bool {
         self.inner.lock().unwrap().failed.contains(&idx)
+    }
+
+    /// A range of job `idx` could not be read for this reason, as its source has changed.
+    /// Nobody copies any more of it in this attempt (`is_given_up`), and whoever finishes
+    /// the last range begins another one.
+    pub fn source_ended(&self, idx: usize, error: anyhow::Error) {
+        let mut g = self.inner.lock().unwrap();
+        if !g.failed.contains(&idx) {
+            g.ended.entry(idx).or_insert(error);
+        }
+    }
+
+    /// Whether a worker has found that in job `idx`'s attempt.
+    pub fn has_ended(&self, idx: usize) -> bool {
+        self.inner.lock().unwrap().ended.contains_key(&idx)
+    }
+
+    /// The first such error of job `idx`'s attempt, which is over.
+    pub fn take_ended(&self, idx: usize) -> Option<anyhow::Error> {
+        self.inner.lock().unwrap().ended.remove(&idx)
+    }
+
+    /// Whether the ranges of job `idx` that are left are not to be copied.
+    pub fn is_given_up(&self, idx: usize) -> bool {
+        self.inner.lock().unwrap().is_given_up(idx)
     }
 
     /// After planning: whether no files are left but the `last` ones, which a
@@ -3564,7 +3601,7 @@ impl Sched {
     /// draining window still observes cancellation without three lock visits.
     pub fn range_work(&self, idx: usize, max_size: Option<u64>) -> RangeWork {
         let mut g = self.inner.lock().unwrap();
-        if g.abort || g.failed.contains(&idx) {
+        if g.abort || g.is_given_up(idx) {
             return RangeWork::Cancelled;
         }
         let next = max_size.filter(|size| *size > 0).and_then(|size| {

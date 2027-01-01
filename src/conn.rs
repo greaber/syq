@@ -1063,6 +1063,12 @@ impl ChangeFailed {
     }
 }
 
+/// Whether `error`, from a read of a source, says that the source ended before all that was
+/// asked for.
+pub(crate) fn source_ended(error: &anyhow::Error) -> bool {
+    wire_error_of(error).is_some_and(|e| e.io_kind == Some(WireIoKind::UnexpectedEof))
+}
+
 /// The destination's error in `error`'s chain, if it has one.
 pub fn wire_error_of(error: &anyhow::Error) -> Option<&WireError> {
     error.chain().find_map(|cause| {

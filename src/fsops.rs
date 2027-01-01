@@ -660,6 +660,7 @@ fn wire_io_kind(error: &io::Error) -> WireIoKind {
             io::ErrorKind::PermissionDenied => WireIoKind::PermissionDenied,
             io::ErrorKind::AlreadyExists => WireIoKind::AlreadyExists,
             io::ErrorKind::InvalidInput => WireIoKind::InvalidInput,
+            io::ErrorKind::UnexpectedEof => WireIoKind::UnexpectedEof,
             _ => WireIoKind::Other,
         },
     }
