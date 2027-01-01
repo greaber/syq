@@ -469,14 +469,15 @@ impl Reading {
     ) -> Vec<PathBytes> {
         let mut left_out = Vec::new();
         if self.ignore.is_some() {
+            let mut buf = Vec::new();
             names.retain(|name| {
                 let Some(kind) = name.file_type else {
                     return true;
                 };
-                let path = join(parent, &name.name);
-                let ignored = self.ignores(&path, kind == MODE_DIRECTORY);
+                let path = crate::fsops::joined(parent, &name.name, &mut buf);
+                let ignored = self.ignores(path, kind == MODE_DIRECTORY);
                 if ignored && self.report_ignored {
-                    left_out.push(path);
+                    left_out.push(path.to_vec());
                 }
                 !ignored
             });
