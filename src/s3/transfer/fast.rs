@@ -486,7 +486,7 @@ impl Engine {
         let mut kept = 0u64;
         let mut multipart = BTreeMap::<usize, usize>::new();
         self.tuning.usual_parts();
-        // How many of the first files seem to be there already, and how many surely are not.
+        // How many of the first files seem to be there already, and how many are surely sent.
         let (mut there, mut lacking) = (0u64, 0u64);
         for (i, size) in sizes.enumerate() {
             self.count(&mut mix, size);
@@ -960,7 +960,7 @@ impl Engine {
         (answer >= tuning::HIGH_LATENCY).then(|| in_flight(average, waits, answer))
     }
 
-    fn short_of_memory(&self) -> bool {
+    pub(super) fn short_of_memory(&self) -> bool {
         self.tuning.upload_buffer_bytes < tuning::UPLOAD_BUFFER_BYTES
     }
 

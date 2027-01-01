@@ -2083,17 +2083,18 @@ impl Engine {
         )
     }
     /// What is `known` of each file of `plan`, or else what is likely: that it is sent, as if
-    /// nothing were there. That says how many to begin with, and not what becomes of it.
+    /// nothing were there. That says how many to begin with, and not what becomes of it. Short
+    /// of memory, only what is known counts, as buffers are set aside for what is sent.
     fn probably<'a>(&'a self, plan: &'a [Source]) -> impl Fn(usize) -> Option<Listed> + 'a {
         let others = self.discovery.get().is_some_and(Discovery::shows_others);
+        let guesses = !self.short_of_memory();
         move |i| {
             let source = &plan[i];
             match self.known(i, &source.key) {
+                known if !guesses => known,
                 None if others => Some(Listed::Absent),
                 // What is remembered of the object shows whether to replace it, without asking.
-                None | Some(Listed::Unknown) if self.remembered_upload(source).is_some() => {
-                    Some(Listed::Absent)
-                }
+                _ if self.remembered_upload(source).is_some() => Some(Listed::Absent),
                 known => known,
             }
         }
@@ -6944,7 +6945,7 @@ mod tests {
             std::fs::write(temp.path().join(name.to_string()), b"contents").unwrap();
         }
         let source = temp.path().to_str().unwrap();
-        let engine = engine(&["cp", "--srcs-in", source, "--to", "s3://bucket"]);
+        let mut engine = engine(&["cp", "--srcs-in", source, "--to", "s3://bucket"]);
         let mut plan = local::upload_plan(&engine.args).unwrap().sources;
         plan.retain(|source| source.kind() == ObjectKind::File);
         let open = || super::super::seen::Seen::open_in(&temp.path().join("seen"), "bucket");
@@ -6965,9 +6966,17 @@ mod tests {
             }));
         }
         assert!(engine.seen.set(seen.into()).is_ok());
-        let found = engine.probably(&plan);
-        assert_eq!(found(0), Some(Listed::Unknown));
-        assert_eq!(found(1), Some(Listed::Absent));
+        assert_eq!(engine.probably(&plan)(0), Some(Listed::Unknown));
+        assert_eq!(engine.probably(&plan)(1), Some(Listed::Absent));
+        // That must not take buffers from files that turn out to need none.
+        let tight = || (512 << 20) - 1;
+        engine.tuning = super::super::tuning::Tuning::with_memory(
+            &engine.options,
+            &engine.args,
+            Arc::default(),
+            tight,
+        );
+        assert_eq!(engine.probably(&plan)(1), Some(Listed::Unknown));
     }
 
     /// There is one for each file that is sent at once, as far as the copy can tell
