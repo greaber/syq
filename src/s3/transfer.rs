@@ -2726,6 +2726,10 @@ impl Engine {
             let _turn = turn;
             if source_clone.kind() != ObjectKind::File {
                 let held = super::file_body::Held::from_vec(source_clone.bytes()?);
+                anyhow::ensure!(
+                    held.size() == size,
+                    "symlink changed during S3 copy, or its filesystem reports a wrong size for it"
+                );
                 return Ok((
                     Some(upload_hashes::bytes(
                         held.chunks(),
@@ -2790,11 +2794,6 @@ impl Engine {
             Ok((hashes, payload, remember))
         })
         .await??;
-        // Some filesystems report another size for a symlink, such as 0 in /proc.
-        let size = match &payload {
-            Some(Payload::Held(held)) => held.size(),
-            _ => size,
-        };
         remember |= read_now;
         let (whole_digest, comparison_digest, checksums) = match hashes {
             Some(hashes) => (Some(hashes.whole), hashes.comparison, hashes.checksums),

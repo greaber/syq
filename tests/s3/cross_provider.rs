@@ -3106,27 +3106,79 @@ fn copied_symlinks_report_their_kind() {
     );
 }
 
-/// A symlink in `/proc` reports a size of 0. Its whole target is uploaded.
+/// A symlink in `/proc` reports a size of 0. It is uploaded, compared and reported as
+/// one of its real size.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_symlink_that_reports_another_size_is_uploaded_whole() {
+fn a_symlink_that_reports_a_wrong_size_is_copied_right() {
+    use std::io::{BufRead as _, Write as _};
+    use std::process::Stdio;
     let temp = crate::test_support::tempdir().unwrap();
-    let link = std::path::PathBuf::from(format!("/proc/{}/cwd", std::process::id()));
+    let places = ["one", "two"].map(|name| temp.path().join(name));
+    places
+        .each_ref()
+        .map(|place| std::fs::create_dir(place).unwrap());
+    // A process that goes where it is told, which changes the link of its directory.
+    let mut walker = Command::new("sh")
+        .args(["-c", "while read -r place; do cd \"$place\"; echo; done"])
+        .current_dir(&places[0])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn_guarded()
+        .unwrap();
+    let link = std::path::PathBuf::from(format!("/proc/{}/cwd", walker.id()));
     assert_eq!(link.symlink_metadata().unwrap().len(), 0);
     let store = Store::start("destination-key", &[]);
-    let mut command = syq(temp.path());
-    configure(&mut command, &store, &store);
-    let output = command
-        .args(["cp", "--no-progress", "--src-non-dir"])
-        .arg(&link)
-        .args(["--to", "dst://backup"])
-        .capture_output()
-        .unwrap();
-    assert!(output.status.success(), "{}", output_text(&output));
-    let stored = store.object("backup", "cwd").unwrap();
-    assert_eq!(syq_metadata(&stored)["kind"], "symlink");
-    let target = link.read_link().unwrap();
-    assert_eq!(stored.body, target.as_os_str().as_encoded_bytes());
+    let copy = |options: &[&str]| {
+        let mut command = syq(temp.path());
+        configure(&mut command, &store, &store);
+        command.args(["cp", "--no-progress", "--src-non-dir"]);
+        command.arg(&link).args(["--to", "dst://backup"]);
+        let output = command.args(options).capture_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{options:?}: {}",
+            output_text(&output)
+        );
+        output_text(&output)
+    };
+    let uploads = || {
+        let log = store.log();
+        log.iter().filter(|request| request.method == "PUT").count()
+    };
+    let stored = || store.object("backup", "cwd").unwrap();
+    let target = |place: usize| places[place].as_os_str().as_encoded_bytes();
+
+    let planned = copy(&["--dry-run"]);
+    let size = format!("{} B", target(0).len());
+    assert!(planned.contains(&size), "{planned}");
+    copy(&[]);
+    assert_eq!(stored().body, target(0));
+    assert_eq!(syq_metadata(&stored())["kind"], "symlink");
+    for options in [
+        &[][..],
+        &["--if-exists=error-if-different"],
+        &["--compare", "hash"],
+    ] {
+        copy(options);
+        assert_eq!(uploads(), 1, "{options:?}");
+    }
+    // Another target of the same length, which only its contents tell.
+    writeln!(walker.stdin.as_mut().unwrap(), "{}", places[1].display()).unwrap();
+    let mut moved = String::new();
+    let mut answers = std::io::BufReader::new(walker.stdout.take().unwrap());
+    answers.read_line(&mut moved).unwrap();
+    copy(&["--compare", "hash"]);
+    assert_eq!(stored().body, target(1));
+    // What earlier versions uploaded.
+    let key = ("backup".to_owned(), "cwd".to_owned());
+    let mut empty = stored();
+    (empty.body, empty.etag) = (Vec::new(), format!("\"{}\"", md5_hex(b"")));
+    store.state.lock().unwrap().objects.insert(key, empty);
+    copy(&[]);
+    assert_eq!(stored().body, target(1));
+    walker.kill().unwrap();
+    walker.wait().unwrap();
 }
 
 #[test]
