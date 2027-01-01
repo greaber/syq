@@ -333,6 +333,15 @@ impl Watched {
         self.held.lock().unwrap().extend(connection);
     }
 
+    /// Where the login went, and how long a round trip took on its way at best.
+    pub(super) fn server(&self) -> Option<(SocketAddr, Duration)> {
+        let held = self.held.lock().unwrap();
+        let login = held.first()?;
+        let stats = tcp_socket_info(login)?;
+        let round_trip = stats.min_rtt_us.or(stats.rtt_us)?;
+        Some((login.peer_addr().ok()?, Duration::from_micros(round_trip)))
+    }
+
     /// Watch an `ssh` that may make its own, and that a copy can replace.
     pub(super) fn add_ssh(&self, ssh: &Ssh, counter: &Arc<AtomicU64>) {
         self.own.lock().unwrap().push(OwnConnection {

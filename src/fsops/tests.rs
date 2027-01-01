@@ -12010,6 +12010,7 @@ fn contents_sent_ahead_only_replace_files_that_differ() {
                 ..Default::default()
             }),
             ahead: Some(SentAhead {
+                arriving: None,
                 copy_id: another_copy(),
                 flags: flags::TIMES | flags::MODE,
                 files: sent
@@ -12149,6 +12150,7 @@ fn nothing_is_written_ahead_where_several_sources_can_meet() {
                 ..Default::default()
             }),
             ahead: Some(SentAhead {
+                arriving: None,
                 copy_id: another_copy(),
                 flags: flags::TIMES,
                 files: vec![FileAhead {
@@ -12234,6 +12236,7 @@ fn contents_sent_ahead_wait_for_the_protection_of_their_directory() {
                 ..Default::default()
             }),
             ahead: Some(SentAhead {
+                arriving: None,
                 copy_id: another_copy(),
                 flags: flags::TIMES,
                 files: vec![FileAhead {

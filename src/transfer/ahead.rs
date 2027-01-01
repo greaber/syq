@@ -7,6 +7,12 @@
 //! them, whatever is there. So does one that will have to send more later. Both
 //! say what directories the receiver may have to make for them.
 //!
+//! If the server is far away and has a UDP listener already (`conn::early_udp`), the files
+//! come over that, and can be many more (`Feed`). The request itself takes no longer with
+//! them then, and as much leaves in the first round trip as a copy's workers would send in
+//! the third. Whatever is there already has come in vain, but no more than that: the answer to
+//! the request comes before the sender may send more.
+//!
 //! The plan is made as if nothing had been sent, whenever the planner looks at
 //! the destination (`Done::hide`). For a file that the receiver has published
 //! already there is just nothing left to do (`Way::Ahead`), and the same goes
@@ -14,10 +20,11 @@
 //! metadata (`Planner::applied_ahead`).
 
 use super::*;
+use crate::conn::early_udp::{FilesAhead, WayAhead};
 use crate::fsops::ahead::{Directories, Making};
 use crate::proto::{
-    ContentsAhead, DirectoryAhead, DoneAhead, FileAhead, FoundEntries, GoesOn, ListedAhead,
-    ListedEntries, SentAhead, TargetAhead,
+    ContentsAhead, DirectoryAhead, DoneAhead, FileAhead, FilesArriving, FoundEntries, GoesOn,
+    ListedAhead, ListedEntries, NamesAhead, SentAhead, TargetAhead,
 };
 use std::collections::HashMap;
 
@@ -27,6 +34,22 @@ const FILES: usize = STARTUP_BATCH_FILES;
 const FILE_BYTES: usize = 64;
 const DIRECTORY_BYTES: usize = 16;
 
+/// The most files and bytes that go over UDP. One connection brings them, and one thread at
+/// each end reads and publishes them, in place of a copy's workers. With more than this, what
+/// several do at once saves as much as the round trips.
+const FILES_OVER_UDP: usize = foreseen::ENTRIES;
+const BYTES_OVER_UDP: u64 = 8 << 20;
+/// How long the files wait for the request, which has to pass through ssh. Over a slow line, it
+/// would otherwise have to wait for many of them, perhaps in vain.
+const AFTER_REQUEST: std::time::Duration = std::time::Duration::from_millis(1);
+/// Nothing shows how far the copy is until the request is answered. So over a slow line, only as
+/// many go ahead as leave within this time. Workers send the others. To change over to them
+/// takes as long as the round trips that were saved, so this is not for many copies.
+const SEND_FOR: std::time::Duration = std::time::Duration::from_secs(5);
+/// How much of them goes together.
+const CHUNK_FILES: usize = 32;
+const CHUNK_BYTES: u64 = 128 << 10;
+
 /// What a copy may send along.
 pub(super) struct Offer<'a> {
     pub opts: &'a Opts,
@@ -34,6 +57,8 @@ pub(super) struct Offer<'a> {
     pub since: Option<last_listing::Time>,
     /// The most file data for that case.
     pub bytes: u64,
+    /// If the files can go over UDP, how long a round trip takes.
+    pub over_udp: Option<std::time::Duration>,
     /// The most that the request may take with file data, if that is limited.
     pub most: Option<u64>,
     /// The destination must be new, so all files are needed.
@@ -48,11 +73,25 @@ pub(super) struct Offer<'a> {
 /// What `scan_ahead` has found.
 pub(super) struct Chosen {
     files: Vec<ChosenFile>,
+    /// As in `FilesArriving`.
+    compared_above: u64,
     wanted: ContentsAhead,
     directories: Vec<DirectoryAhead>,
     finish: bool,
     prunes: Option<Vec<String>>,
     new_target: bool,
+    over_udp: bool,
+    names: NamesGo,
+}
+
+/// Where the names of a copy are whose files go over UDP.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum NamesGo {
+    InRequest,
+    BeforeFiles,
+    /// The request has room for them, if not for all that the files need. So the receiver can
+    /// look them up even if nothing else comes.
+    Both,
 }
 
 struct ChosenFile {
@@ -111,14 +150,17 @@ impl Offer<'_> {
             .filter(|(_, (_, entry))| since < Some((entry.ctime, entry.ctime_nsec)))
             .collect();
         // Blocks of a larger one are compared, and a syq sidecar gets a warning.
-        let can_go = |(index, (_, entry)): &(usize, &(usize, &Entry))| {
-            let name = split_name(&names.others[*index]).1;
-            entry.size <= largest && !is_partial_name(OsStr::from_bytes(name))
+        let can_go_up_to = |largest| {
+            move |(index, (_, entry)): &(usize, &(usize, &Entry))| {
+                let name = split_name(&names.others[*index]).1;
+                entry.size <= largest && !is_partial_name(OsStr::from_bytes(name))
+            }
         };
+        let can_go = can_go_up_to(largest);
         // If this may be all that the copy sends, it can take as long as it would
         // later. If not, the others would have to wait for it. Without a copy
         // before, some of the files alone save nothing.
-        let is_all = files.iter().all(can_go);
+        let is_all = files.iter().all(&can_go);
         // Those that are there may stay, or be changed in place, or stop the copy, and
         // then nothing goes ahead (`SentAhead::only_where_free`).
         let replaces =
@@ -127,6 +169,28 @@ impl Offer<'_> {
             (true, true) => (self.bytes, 0),
             (false, false) => (0, FILE_BYTES as u64),
             _ => (room.min(foreseen::SENT_BYTES) as u64, FILE_BYTES as u64),
+        };
+        let in_all = files
+            .iter()
+            .map(|(_, (_, entry))| entry.size + FILE_BYTES as u64);
+        let in_all = in_all.fold(0, u64::saturating_add);
+        // Without a copy before, there is probably nothing to compare with. Parts of an even
+        // larger file can be there already.
+        let most_resent = match since {
+            None => largest.max(crate::fsops::RESUMABLE_PARTIAL_MIN - 1),
+            Some(_) => largest,
+        };
+        let can_go_over_udp = can_go_up_to(most_resent.min(fast_file_size_limit(self.opts, None)));
+        // What the request can take with it needs no other way.
+        let over_udp = self.over_udp.is_some()
+            && files.iter().all(&can_go_over_udp)
+            && self.most.is_none()
+            && in_all > room.min(foreseen::SENT_BYTES) as u64
+            && in_all <= BYTES_OVER_UDP
+            && files.len() <= FILES_OVER_UDP;
+        let (bytes, each, most_files) = match over_udp {
+            true => (BYTES_OVER_UDP, FILE_BYTES as u64, FILES_OVER_UDP),
+            false => (bytes, each, FILES),
         };
         // All of a request that has file data keeps to a bandwidth limit.
         let (bytes, each) = match self.most {
@@ -142,9 +206,16 @@ impl Offer<'_> {
         };
         let mut chosen = Vec::new();
         let mut taken = 0u64;
-        for (index, (source, entry)) in files.into_iter().filter(can_go) {
+        let goes = |file: &_| {
+            if over_udp {
+                can_go_over_udp(file)
+            } else {
+                can_go(file)
+            }
+        };
+        for (index, (source, entry)) in files.into_iter().filter(goes) {
             taken = taken.saturating_add(entry.size + each);
-            if taken > bytes || chosen.len() == FILES {
+            if taken > bytes || chosen.len() == most_files {
                 // Workers send them, or some of them, after the plan.
                 chosen.clear();
                 break;
@@ -155,8 +226,11 @@ impl Offer<'_> {
                 entry: (*entry).clone(),
             });
         }
+        // Those that may be of no use come last.
+        chosen.sort_by_key(|file| file.entry.size > largest);
         Some(Chosen {
             files: chosen,
+            compared_above: largest,
             wanted: ContentsAhead {
                 bytes: bytes.min(u64::from(u32::MAX)) as u32,
                 after_pause: 0,
@@ -169,6 +243,8 @@ impl Offer<'_> {
             finish,
             prunes: self.prunes.map(<[_]>::to_vec),
             new_target: self.new_target,
+            over_udp,
+            names: NamesGo::InRequest,
         })
     }
 
@@ -200,65 +276,88 @@ impl Offer<'_> {
 }
 
 impl Chosen {
+    /// Whether any files go along.
+    pub(super) fn sends(&self) -> bool {
+        !self.files.is_empty()
+    }
+
+    pub(super) fn takes_names(&self) -> bool {
+        self.names != NamesGo::InRequest
+    }
+
+    /// The same if the names go along with the files, which must go over UDP for that. They
+    /// may also `fit` into the request.
+    pub(super) fn and_names(mut self, fit: bool) -> Option<Self> {
+        self.names = match fit {
+            true => NamesGo::Both,
+            false => NamesGo::BeforeFiles,
+        };
+        Some(self).filter(|it| it.over_udp)
+    }
+
     /// Read what goes along, and tell which files that was. None if there is nothing
     /// to send. An error if a source that is a file could not be read, as it may have
-    /// gone away.
+    /// gone away. What goes over UDP instead if there is a `way` is left to the `Feed`.
     pub(super) fn read(
         self,
         src: &mut dyn Conn,
         sources: &[RegisteredSourceRoot],
         opts: &Opts,
         goes_on: GoesOn,
-    ) -> Result<Option<(SentAhead, SentFiles)>> {
+        way: Option<WayAhead>,
+    ) -> Result<Option<(SentAhead, SentFiles, Option<Feed>)>> {
         #[cfg(debug_assertions)]
         crate::fsops::test_race_barrier(
             "SYQ_TEST_READ_AHEAD_READY_FILE",
             "SYQ_TEST_READ_AHEAD_CONTINUE_FILE",
             "sources that are about to be read ahead",
         )?;
-        let listed = self.files.iter();
-        let listed: Vec<_> = listed
-            .map(|file| (&sources[file.source].selection, &file.entry))
-            .collect();
-        let read = match listed.is_empty() {
-            true => Vec::new(),
-            // What fails here is reported when it is read in its turn.
-            false => src.read_listed(&listed, &self.wanted).unwrap_or_default(),
-        };
-        let mut read = read.into_iter().peekable();
-        let (mut files, mut sent) = (Vec::new(), Vec::new());
-        for (place, ChosenFile { index, entry, .. }) in self.files.into_iter().enumerate() {
-            // There can have been no time for it.
-            let Some((_, block)) = read.next_if(|(read, _)| *read == place) else {
-                continue;
-            };
-            let block = block.filter(|block| {
-                block.data.len() as u64 == entry.size
-                    && !opts.source_changed(&entry, block.source.as_ref())
+        let way = way.filter(|_| self.over_udp && !self.files.is_empty());
+        let (mut files, mut sent, mut feed, mut arriving) = (Vec::new(), Vec::new(), None, None);
+        if let Some(way) = way {
+            arriving = Some(FilesArriving {
+                files: self.files.len() as u32,
+                names: self.names != NamesGo::InRequest,
+                compared_above: self.compared_above,
+                round_trip: way.round_trip,
             });
-            let Some(block) = block else {
-                ensure!(!entry.path.is_empty(), "a source was not read");
-                continue;
-            };
-            let mut meta = opts.metadata_for(&entry.path, &entry);
-            meta.mode = file_mode(opts, &entry.path, &entry);
-            sent.push((index, entry.identity(), entry.size));
-            files.push(FileAhead {
-                index,
-                data: block.data,
-                hash: block.hash,
-                meta,
+            let all = self.files.iter();
+            sent.extend(all.map(|it| (it.index, it.entry.identity(), it.entry.size)));
+            // Only the files within a source can be missing without any harm.
+            let (named, within): (Vec<_>, Vec<_>) =
+                (self.files.into_iter()).partition(|file| file.entry.path.is_empty());
+            let mut read = Vec::new();
+            for chunk in chunks(&named) {
+                read.push(read_files(chunk, &self.wanted, src, sources, opts)?.0);
+            }
+            feed = Some(Feed {
+                way,
+                names_go: self.names,
+                names: None,
+                read,
+                left: within,
+                wanted: self.wanted,
             });
+        } else {
+            (files, _) = read_files(&self.files, &self.wanted, src, sources, opts)?;
+            let entries = self.files.iter().map(|it| (it.index, &it.entry));
+            let entries: HashMap<_, _> = entries.collect();
+            let of = |file: &FileAhead| {
+                let entry = entries[&file.index];
+                (file.index, entry.identity(), entry.size)
+            };
+            sent.extend(files.iter().map(of));
         }
         let makes = self.directories.iter().any(|it| it.new.is_some());
         let finishes = self.finish && (self.prunes.is_some() || !self.directories.is_empty());
-        if files.is_empty() && !makes && !finishes {
+        if sent.is_empty() && !makes && !finishes {
             return Ok(None);
         }
         let ahead = SentAhead {
             copy_id: opts.copy_id,
             flags: publication_metadata_flags(opts.flags),
             files,
+            arriving,
             directories: self.directories,
             finish: self.finish,
             prunes: self.prunes,
@@ -267,7 +366,187 @@ impl Chosen {
             only_where_free: opts.only_where_free(),
             goes_on,
         };
-        Ok(Some((ahead, sent)))
+        Ok(Some((ahead, sent, feed)))
+    }
+}
+
+/// Read these, except what has changed or there was no time for. An error if a source that
+/// is a file could not be read. Tells whether there was time for all of them.
+fn read_files(
+    chosen: &[ChosenFile],
+    wanted: &ContentsAhead,
+    src: &mut dyn Conn,
+    sources: &[RegisteredSourceRoot],
+    opts: &Opts,
+) -> Result<(Vec<FileAhead>, bool)> {
+    if chosen.is_empty() {
+        return Ok((Vec::new(), true));
+    }
+    let listed = chosen.iter();
+    let listed: Vec<_> = listed
+        .map(|file| (&sources[file.source].selection, &file.entry))
+        .collect();
+    // What fails here is reported when it is read in its turn.
+    let read = src.read_listed(&listed, wanted).unwrap_or_default();
+    let is_complete = read.len() == chosen.len();
+    let mut files = Vec::with_capacity(read.len());
+    for (place, block) in read {
+        let ChosenFile { index, entry, .. } = &chosen[place];
+        let block = block.filter(|block| {
+            block.data.len() as u64 == entry.size
+                && !opts.source_changed(entry, block.source.as_ref())
+        });
+        let Some(block) = block else {
+            ensure!(!entry.path.is_empty(), "a source was not read");
+            continue;
+        };
+        let mut meta = opts.metadata_for(&entry.path, entry);
+        meta.mode = file_mode(opts, &entry.path, entry);
+        files.push(FileAhead {
+            index: *index,
+            data: block.data,
+            hash: block.hash,
+            meta,
+        });
+    }
+    Ok((files, is_complete))
+}
+
+/// `files` in the order that they are in, as many at once as go together.
+fn chunks(files: &[ChosenFile]) -> impl Iterator<Item = &[ChosenFile]> {
+    let mut rest = files;
+    std::iter::from_fn(move || {
+        let mut bytes = 0;
+        let fits = |file: &&ChosenFile| {
+            bytes += file.entry.size;
+            bytes <= CHUNK_BYTES
+        };
+        let count = rest.iter().take(CHUNK_FILES).take_while(fits).count();
+        let (chunk, left) = rest.split_at(count.max(1).min(rest.len()));
+        rest = left;
+        (!chunk.is_empty()).then_some(chunk)
+    })
+}
+
+/// The files that go over UDP while the request to which they belong is on its way.
+pub(super) struct Feed {
+    way: WayAhead,
+    names_go: NamesGo,
+    names: Option<NamesAhead>,
+    /// Those that had to be read before.
+    read: Vec<Vec<FileAhead>>,
+    left: Vec<ChosenFile>,
+    wanted: ContentsAhead,
+}
+
+impl Feed {
+    /// Take what is to go before the files, and out of the request what has no room there.
+    pub(super) fn take_names(
+        &mut self,
+        names: &mut Option<PlannedNames>,
+        ahead: &mut Option<SentAhead>,
+    ) {
+        let taken = match self.names_go {
+            NamesGo::InRequest => return,
+            NamesGo::BeforeFiles => names.take(),
+            NamesGo::Both => {
+                let all = names.clone();
+                // A lookup needs no more, and takes them in as little time.
+                if let Some(names) = names {
+                    names.sources = Vec::new();
+                    (names.hashing, names.unchanged) = (None, None);
+                }
+                all
+            }
+        };
+        let directories = ahead.as_mut().map(|ahead| &mut ahead.directories);
+        let directories = directories.map(std::mem::take).unwrap_or_default();
+        self.names = taken.map(|names| NamesAhead { names, directories });
+    }
+
+    /// Open the connection, so that it is there before the request.
+    pub(super) fn open(self, spec: &crate::conn::RemoteSpec, compress: bool) -> Option<Feeding> {
+        let read = self
+            .read
+            .iter()
+            .flatten()
+            .map(|file| file.data.len() as u64);
+        let left = self.left.iter().map(|file| file.entry.size);
+        let files = read.chain(left).map(|size| size + 2 * FILE_BYTES as u64);
+        let names = self.names.iter().map(|it| &it.names);
+        let names = names.flat_map(|names| names.directories.iter().chain(&names.others));
+        let names = names.map(|name| (name.len() + FILE_BYTES) as u64);
+        let bytes = files.sum::<u64>() + names.sum::<u64>();
+        let connection = spec.send_files_ahead(self.way, bytes, compress);
+        let connection = connection.inspect_err(|error| {
+            if debug() {
+                crate::output::diagnostic!("syq: cannot send files over UDP yet: {error:#}");
+            }
+        });
+        Some(Feeding {
+            connection: connection.ok()?,
+            names: self.names,
+            read: self.read,
+            left: self.left,
+            wanted: self.wanted,
+        })
+    }
+}
+
+/// A `Feed` on its way.
+pub(super) struct Feeding {
+    connection: FilesAhead,
+    names: Option<NamesAhead>,
+    read: Vec<Vec<FileAhead>>,
+    left: Vec<ChosenFile>,
+    wanted: ContentsAhead,
+}
+
+impl Feeding {
+    /// For when the request is answered, whatever is still on its way then.
+    pub(super) fn end(&self) -> impl FnOnce() + Send + 'static {
+        self.connection.end()
+    }
+
+    /// Read and send the files. This returns once all of them are on their way, or nobody
+    /// wants any more. The connection is open until the result is dropped.
+    pub(super) fn run(
+        mut self,
+        src: &mut dyn Conn,
+        sources: &[RegisteredSourceRoot],
+        opts: &Opts,
+    ) -> FilesAhead {
+        let began = std::time::Instant::now();
+        let mut send = || -> Result<()> {
+            let wait = || std::thread::sleep(AFTER_REQUEST.saturating_sub(began.elapsed()));
+            if let Some(names) = self.names.take() {
+                wait();
+                self.connection.tell(names)?;
+            }
+            for files in std::mem::take(&mut self.read) {
+                wait();
+                self.connection.send(files)?;
+            }
+            for chunk in chunks(&self.left) {
+                let (files, is_complete) = read_files(chunk, &self.wanted, src, sources, opts)?;
+                wait();
+                if !files.is_empty() {
+                    self.connection.send(files)?;
+                }
+                #[cfg(debug_assertions)]
+                if crate::fsops::arriving::test_arrives().is_some_and(|how| how == "some") {
+                    return Ok(());
+                }
+                // Several workers read faster where it takes this long.
+                if !is_complete || began.elapsed() > SEND_FOR {
+                    break;
+                }
+            }
+            self.connection.send(Vec::new())
+        };
+        // The answer to the request tells what has come of this.
+        let _ = send();
+        self.connection
     }
 }
 
@@ -282,6 +561,7 @@ pub(super) struct Told {
     pub directories: Vec<DirectoryAhead>,
     pub new_target: bool,
     pub files: SentFiles,
+    pub over_udp: bool,
 }
 
 /// `ListedAhead`, by path.
@@ -306,6 +586,8 @@ struct DoneByPath {
     files: Mutex<HashMap<PathBytes, DoneFile>>,
     /// How many those were at first, and how much is in them.
     size: (usize, u64),
+    /// They came over UDP.
+    over_udp: bool,
     /// The requests for the new directories. It has carried out those for a `target`
     /// that must be new if it has made that, and the others if they were `made`.
     making: Option<Making>,
@@ -393,6 +675,7 @@ impl Done {
         });
         let _ = self.0.set(DoneByPath {
             size: (files.len(), bytes),
+            over_udp: told.over_udp,
             files: Mutex::new(files),
             making,
             target: done.target,
@@ -408,6 +691,13 @@ impl Done {
     /// How many files the receiver has published already, and how much is in them.
     pub(super) fn size(&self) -> (usize, u64) {
         self.0.get().map_or((0, 0), |done| done.size)
+    }
+
+    /// Whether these files went over UDP.
+    pub(super) fn went_over_udp(&self) -> bool {
+        self.0
+            .get()
+            .is_some_and(|done| done.over_udp && done.size.0 > 0)
     }
 
     /// Make what was `found` at `path` look as before all that.
@@ -524,5 +814,37 @@ impl Done {
             (done_meta == meta && *done_flags == flags).then(|| result.clone())
         });
         Some(Response::Applied(results.collect::<Option<_>>()?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_go_together_up_to_a_number_and_a_size() {
+        let of = |sizes: &[u64]| -> Vec<usize> {
+            let file = |size: &u64| ChosenFile {
+                index: 0,
+                source: 0,
+                entry: Entry {
+                    size: *size,
+                    ..entry()
+                },
+            };
+            let files: Vec<_> = sizes.iter().map(file).collect();
+            chunks(&files).map(<[_]>::len).collect()
+        };
+        assert_eq!(of(&[]), Vec::<usize>::new());
+        assert_eq!(of(&[0; 70]), [32, 32, 6]);
+        assert_eq!(of(&[50 << 10; 5]), [2, 2, 1]);
+        // One that is larger goes by itself.
+        assert_eq!(of(&[1, 1 << 20, 1 << 20, 1]), [1, 1, 1, 1]);
+    }
+
+    fn entry() -> Entry {
+        let directory = crate::test_support::tempdir().unwrap();
+        let metadata = directory.path().symlink_metadata().unwrap();
+        crate::fsops::entry_from_meta(Vec::new(), directory.path(), &metadata)
     }
 }

@@ -119,6 +119,7 @@ mod integration_tests {
 
     fn remote(host: &str, tcp: bool) -> Endpoint {
         Endpoint::Remote(crate::conn::RemoteSpec {
+            early_udp: Default::default(),
             file_path: None,
             local_process: false,
             user: Some("user".into()),

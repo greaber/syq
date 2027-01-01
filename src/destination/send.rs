@@ -417,6 +417,7 @@ mod tests {
                 stream,
             };
             let hello = channel.call(crate::proto::Request::Hello {
+                udp: None,
                 compress: false,
                 debug: false,
                 token: Vec::new(),

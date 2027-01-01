@@ -1,9 +1,10 @@
 //! Data connections over UDP, for long paths. `syq_proto::udp` says why.
 //!
-//! The UDP listener is asked for along with the TCP one, and probed along with
-//! the TCP routes, so neither costs a round trip. An answer over UDP comes with
-//! that over TCP, or soon after if a packet is lost. Verifying a different
-//! client address for firewall traversal can take one more round trip.
+//! The UDP listener is asked for along with the TCP one, unless the server has
+//! opened it with the Hello (`early_udp`), and probed along with the TCP routes,
+//! so neither costs a round trip. An answer over UDP comes with that over TCP, or
+//! soon after if a packet is lost. Verifying a different client address for
+//! firewall traversal can take one more round trip.
 //!
 //! Many servers are behind a firewall that lets in little more than SSH. It
 //! lets in answers, though. So the request for the listener names the port that
@@ -37,10 +38,33 @@ pub(super) const HELLO_WAIT: Duration = Duration::from_secs(5);
 pub(super) struct RequestedUdp {
     secret: Vec<u8>,
     ports: (u16, u16),
-    reply: PendingReply,
+    reply: ListenReply,
     let_in: Vec<UdpSocket>,
     /// Which way the data of files goes. None for a stream.
     pub(super) way: Option<Way>,
+}
+
+enum ListenReply {
+    Pending(PendingReply),
+    /// The answer to the Hello told the port (`early_udp`).
+    Port(u16),
+}
+
+impl RequestedUdp {
+    /// For a `listener` that is there already, which was told to let in these.
+    pub(super) fn opened_early(
+        listener: crate::proto::EarlyUdpListener,
+        ports: (u16, u16),
+        let_in: Vec<UdpSocket>,
+    ) -> Self {
+        Self {
+            secret: listener.secret,
+            ports,
+            reply: ListenReply::Port(listener.port),
+            let_in,
+            way: None,
+        }
+    }
 }
 
 /// Where a UDP listener is, and the secret it shares with this copy.
@@ -1422,7 +1446,7 @@ impl RemoteSpec {
         Ok(Some(RequestedUdp {
             secret,
             ports,
-            reply,
+            reply: ListenReply::Pending(reply),
             let_in,
             way: None,
         }))
@@ -1469,7 +1493,11 @@ impl RemoteSpec {
             let_in,
             way,
         } = requested;
-        match ctl.take_reply(reply)? {
+        let reply = match reply {
+            ListenReply::Pending(reply) => ctl.take_reply(reply)?,
+            ListenReply::Port(port) => Response::UdpListening { port },
+        };
+        match reply {
             Response::UdpListening { port } => {
                 let (low, high) = ports;
                 anyhow::ensure!(

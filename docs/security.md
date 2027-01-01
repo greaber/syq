@@ -242,7 +242,10 @@ connect to loopback, link-local, or multicast addresses it lists, except
 loopback when the server's SSH address is your own machine. If UDP got
 through to one of these addresses within the last day, the next copy
 [sends its encrypted data there](tuning.md#remembered-connections) without
-waiting for an answer first.
+waiting for an answer first. An upload of some small files to a distant server
+does so from the first time, and sends them to the address that its SSH login went
+to. By then the login has checked who the server is, and both ends have got the
+keys for the copy over it.
 
 To get UDP through a firewall, syq on the server can send a byte toward
 ports the client requests at the IP address its SSH login comes from.

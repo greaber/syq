@@ -81,6 +81,7 @@ pub(crate) fn hello_ok() -> Response {
         platform: crate::identity::platform(),
         supports_confined_socket_nodes: crate::identity::supports_confined_socket_nodes(),
         ssh_worker_ticket: None,
+        udp: None,
     }
 }
 
@@ -186,6 +187,7 @@ fn response_start_precedes_payload_and_buffered_replies_have_no_wait() {
         rpc_observation: None,
         write_stream: None,
         peer: None,
+        early_udp: None,
         data_socket: None,
         udp: None,
         named_socket: None,
@@ -248,6 +250,7 @@ fn try_recv_takes_arrived_deferred_replies_and_waits_for_none() {
         rpc_observation: None,
         write_stream: None,
         peer: None,
+        early_udp: None,
         data_socket: None,
         udp: None,
         named_socket: None,
@@ -1006,6 +1009,7 @@ fn inactive_remote_stream_fence_does_not_write_or_take_the_reader() {
         rpc_observation: None,
         write_stream: None,
         peer: None,
+        early_udp: None,
         data_socket: None,
         udp: None,
         named_socket: None,
@@ -1130,6 +1134,7 @@ fn remote_streaming_reuses_the_connection_reader_across_large_ranges() {
         rpc_observation: None,
         write_stream: None,
         peer: None,
+        early_udp: None,
         data_socket: None,
         udp: None,
         named_socket: None,
@@ -1277,6 +1282,7 @@ fn connecting_socket_congestion_rejection_is_attributed_to_coordinator() {
         helper_install: Default::default(),
         ssh_multiplexer: None,
         no_udp_option: None,
+        early_udp: Default::default(),
         quiet: false,
         pacing: Default::default(),
         tcp: Default::default(),
@@ -1466,6 +1472,7 @@ fn hello_carries_destination_initialization_before_readiness() {
                 platform: crate::identity::platform(),
                 supports_confined_socket_nodes: crate::identity::supports_confined_socket_nodes(),
                 ssh_worker_ticket: None,
+                udp: None,
             })
             .unwrap();
     });
@@ -1493,6 +1500,7 @@ fn hello_carries_destination_initialization_before_readiness() {
         rpc_observation: None,
         write_stream: None,
         peer: None,
+        early_udp: None,
         data_socket: None,
         udp: None,
         named_socket: None,
@@ -1508,6 +1516,7 @@ fn hello_carries_destination_initialization_before_readiness() {
             destination: Some(destination),
             copy_sources: Vec::new(),
         },
+        None,
     )
     .unwrap();
     assert!(conn.peer.is_some());
@@ -1555,6 +1564,7 @@ fn unexpected_hello_response_reports_version_skew_without_retry() {
         rpc_observation: None,
         write_stream: None,
         peer: None,
+        early_udp: None,
         data_socket: None,
         udp: None,
         named_socket: None,
@@ -1562,7 +1572,7 @@ fn unexpected_hello_response_reports_version_skew_without_retry() {
         own_ssh: false,
         detached: false,
     };
-    let error = hello(conn, false, Vec::new(), ConnectionRole::Control)
+    let error = hello(conn, false, Vec::new(), ConnectionRole::Control, None)
         .expect_err("an operation response is not a valid handshake");
     let message = format!("{error:#}");
     assert!(
@@ -1636,6 +1646,7 @@ fn ssh_exit_255_wins_over_a_missing_wire_preamble() {
         rpc_observation: None,
         write_stream: None,
         peer: None,
+        early_udp: None,
         data_socket: None,
         udp: None,
         named_socket: None,
@@ -1695,6 +1706,7 @@ fn dropping_a_pipe_connection_closes_stdin_before_waiting_for_the_peer() {
         rpc_observation: None,
         write_stream: None,
         peer: None,
+        early_udp: None,
         data_socket: None,
         udp: None,
         named_socket: None,
@@ -1846,6 +1858,7 @@ fn a_full_reply_byte_limit_still_drains_replies_while_requests_are_sent() {
         rpc_observation: None,
         write_stream: None,
         peer: None,
+        early_udp: None,
         data_socket: None,
         udp: None,
         named_socket: None,
@@ -2009,6 +2022,7 @@ fn repeatedly_retiring_timed_out_tcp_connections_joins_their_readers() {
             rpc_observation: None,
             write_stream: None,
             peer: None,
+            early_udp: None,
             data_socket: Some(tcp_socket.into()),
             udp: None,
             named_socket: None,
@@ -2093,6 +2107,7 @@ fn hostile_scan_cannot_deliver_excluded_entries_to_the_planner() {
             rpc_observation: None,
             write_stream: None,
             peer: None,
+            early_udp: None,
             data_socket: None,
             udp: None,
             named_socket: None,
@@ -2429,6 +2444,7 @@ fn ssh_inherits_host_key_policy() {
         helper_install: Default::default(),
         ssh_multiplexer: None,
         no_udp_option: None,
+        early_udp: Default::default(),
         quiet: false,
         pacing: Default::default(),
         tcp: Default::default(),
@@ -2488,6 +2504,7 @@ fn worker_tcp_fallback_survives_broken_stderr() {
         helper_install: Default::default(),
         ssh_multiplexer: None,
         no_udp_option: None,
+        early_udp: Default::default(),
         quiet: false,
         pacing: Default::default(),
         tcp: std::sync::Arc::new(std::sync::Mutex::new(Some(TcpInfo {
@@ -2545,6 +2562,7 @@ fn ssh_workers_reuse_the_private_control_socket_only_when_enabled() {
         helper_install: Default::default(),
         ssh_multiplexer: Some(multiplexer),
         no_udp_option: None,
+        early_udp: Default::default(),
         quiet: false,
         pacing: Default::default(),
         tcp: Default::default(),
@@ -2643,6 +2661,7 @@ fn entry_key_connections_share_only_the_copys_own_connection() {
         helper_install: Default::default(),
         ssh_multiplexer: Some(std::sync::Arc::new(multiplexer)),
         no_udp_option: None,
+        early_udp: Default::default(),
         quiet: false,
         pacing: Default::default(),
         tcp: Default::default(),
@@ -3445,6 +3464,7 @@ fn persistent_reuse_uses_auto_master_and_never_shares_with_workers() {
         helper_install: Default::default(),
         ssh_multiplexer: Some(std::sync::Arc::new(multiplexer)),
         no_udp_option: None,
+        early_udp: Default::default(),
         quiet: false,
         pacing: Default::default(),
         tcp: Default::default(),
@@ -3659,6 +3679,7 @@ fn persistent_control_path_is_one_byte_exact_openssh_argument() {
         helper_install: Default::default(),
         ssh_multiplexer: Some(std::sync::Arc::new(multiplexer)),
         no_udp_option: None,
+        early_udp: Default::default(),
         quiet: false,
         pacing: Default::default(),
         tcp: Default::default(),
@@ -4196,6 +4217,7 @@ pub(crate) fn connection_replaying(responses: &[Response]) -> RemoteConn {
         rpc_observation: None,
         write_stream: None,
         peer: None,
+        early_udp: None,
         data_socket: None,
         udp: None,
         named_socket: None,
@@ -4928,6 +4950,7 @@ fn only_sessions_within_a_run_use_the_handshake_platform() {
         helper_install: Default::default(),
         ssh_multiplexer: None,
         no_udp_option: None,
+        early_udp: Default::default(),
         quiet: false,
         pacing: Default::default(),
         tcp: Default::default(),
@@ -5308,6 +5331,7 @@ fn batch_acknowledgments_reach_progress_before_the_worker_consumes_them() {
         dead: false,
         given_up: Default::default(),
         peer: None,
+        early_udp: None,
         data_socket: None,
         udp: None,
         named_socket: Some(client),
@@ -6224,6 +6248,7 @@ fn connection_with_peer() -> (
         dead: false,
         given_up: Default::default(),
         peer: None,
+        early_udp: None,
         data_socket: None,
         udp: None,
         named_socket: Some(client),
@@ -6429,6 +6454,7 @@ fn a_failed_tree_read_does_not_wait_for_its_requests() {
         rpc_observation: None,
         write_stream: None,
         peer: None,
+        early_udp: None,
         data_socket: None,
         udp: None,
         named_socket: Some(socket),

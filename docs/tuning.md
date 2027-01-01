@@ -348,6 +348,13 @@ What counts as small depends on how the data would travel otherwise:
 | SSH, because the [data port](server-tuning.md#make-tcp-reachable) didn't answer the last copy, or with `--no-tcp` | 2,048 | 16 MiB |
 | Not known yet | 2,048 | 4 MiB |
 
+Over UDP, an upload can also send its files along with its first request, which
+saves several round trips when the server is far away. It does that with up to
+2,048 files and 8 MiB in all if a round trip takes 8 ms or more and no file has
+1 MiB or more. `--stats` then reports one connection over UDP. If the files are
+there already, the server leaves them as they are, and syq stops sending as soon as
+it hears that.
+
 No single file may have more than 4 MiB, and fewer files may replace existing
 ones. Files that went to the server along with an earlier request don't count.
 The limits are lower for downloads with some options. An upload with a bandwidth
@@ -402,6 +409,9 @@ a server, so that the next ones needn't find it out again:
   sends its data there at once, and doesn't wait a round trip to hear whether UDP
   still gets through. If it doesn't, that copy takes TCP or SSH instead, which
   can cost it a second or two, and the one after it waits again
+- that the server heard nothing of files that an upload sent over UDP [along with
+  its first request](#remembered-connection-counts), for a day or until UDP gets
+  through. The next uploads then ask first
 - that UDP didn't get through while TCP did, for a day or until it does. [Small
   copies](#remembered-connection-counts) then don't wait for UDP
 - that TCP or SSH was faster than UDP, or the other way round on an

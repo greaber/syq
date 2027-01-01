@@ -22,6 +22,7 @@ pub(crate) use batch_progress::BatchProgress;
 pub(crate) use batch_progress::BatchReceipts;
 mod bootstrap;
 mod data_socket;
+pub(crate) mod early_udp;
 mod given_up;
 pub(crate) use given_up::Replaced;
 mod local;
@@ -1174,6 +1175,8 @@ pub struct RemoteConn {
     dead: bool,
     given_up: given_up::Membership,
     peer: Option<PeerInfo>,
+    /// The listener that the answer to the Hello named.
+    early_udp: Option<crate::proto::EarlyUdpListener>,
     data_socket: Option<DataSocket>,
     /// For one over UDP, or in place of one.
     udp: Option<Replaceable>,
@@ -1506,6 +1509,7 @@ impl RemoteConn {
             rpc_observation: None,
             write_stream: None,
             peer: None,
+            early_udp: None,
             data_socket: None,
             udp: None,
             named_socket: None,
@@ -3454,6 +3458,15 @@ impl Distance {
         self.0.note_udp_from_afar(it_can, thin);
     }
 
+    /// See `early_udp`.
+    pub(crate) fn may_hear_of_files(&self) -> bool {
+        self.0.may_hear_of_files()
+    }
+
+    pub(crate) fn note_files_ahead(&self, heard: bool) {
+        self.0.note_files_ahead(heard);
+    }
+
     /// A download from there ends.
     pub(crate) fn note_download(&self) {
         self.0.note_use();
@@ -3610,6 +3623,8 @@ pub struct RemoteSpec {
     pub(crate) link: crate::compression::Link,
     /// The option that would keep data off UDP. Without one, it is.
     pub(crate) no_udp_option: Option<&'static str>,
+    /// The UDP listener that the control connection asks for. Shared across clones.
+    pub(crate) early_udp: std::sync::Arc<early_udp::Early>,
     /// `-q`: suppress the "falling back to ssh" notice.
     pub quiet: bool,
     /// Shared across clones so workers see the TCP setup done on the control connection.
@@ -3676,6 +3691,7 @@ impl RemoteSpec {
             given_up: Default::default(),
             link: Default::default(),
             no_udp_option: None,
+            early_udp: Default::default(),
             quiet: false,
             pacing: Default::default(),
             tcp: Default::default(),
@@ -4215,7 +4231,8 @@ impl RemoteSpec {
         let mut args = vec!["--server".to_owned()];
         if self.runs_this_build() {
             args.push("--hello".into());
-            let hello = hello_request(true, false, Vec::new(), ConnectionRole::Control, None);
+            // Nobody knows when the next command comes, and it can ask by itself.
+            let hello = hello_request(true, false, Vec::new(), ConnectionRole::Control, None, None);
             args.push(encoded_hello(true, hello)?);
         }
         Ok(crate::session_pool::PoolEndpoint {
@@ -4753,6 +4770,10 @@ impl RemoteSpec {
             kept.make_room();
         }
         let mut server_args = vec!["--server".to_owned()];
+        let early_udp = (matches!(role, ConnectionRole::Control)
+            && self.restricted_grant.is_none())
+        .then(|| self.early_udp.ask())
+        .flatten();
         // A session takes no input until its command runs, so waiting for the
         // Hello there costs a round trip. A control's holds no secret, and the
         // command has a copy of it, which other users of the machine may see.
@@ -4773,6 +4794,7 @@ impl RemoteSpec {
                     Vec::new(),
                     role.clone(),
                     None,
+                    early_udp.clone(),
                 ),
             )?);
         }
@@ -5011,6 +5033,7 @@ impl RemoteSpec {
             own_ssh: shareable_ssh_options(&self.rsh).is_some(),
             is_lost,
             admission,
+            early_udp,
             ..Transport::new(
                 counted(
                     lost::OutputOf {
@@ -5235,12 +5258,19 @@ impl RemoteSpec {
                 crate::tcp_records::KEY_LEN,
             ))
         };
-        let token = crate::tcp_records::random_bytes(16);
         let sent = std::time::Instant::now();
         let send_rate = pacing
             .as_ref()
             .filter(|p| p.remote_sender)
             .map(|p| p.budget.limit());
+        // The server may have a UDP listener already, which knows its own token.
+        let early = (send_rate.is_none() && self.asks_for_udp(plain, congestion_control))
+            .then(|| self.early_udp.take(ports))
+            .flatten();
+        let token = match &early {
+            Some((listener, _)) => listener.token.clone(),
+            None => crate::tcp_records::random_bytes(16),
+        };
         let reply = ctl.send_pending(Request::TcpListen {
             key: key.clone(),
             token: token.clone(),
@@ -5249,8 +5279,14 @@ impl RemoteSpec {
             congestion_control: congestion_control.map(str::to_owned),
             send_rate,
         })?;
-        let udp =
-            self.request_udp_listener(ctl, plain, ports, congestion_control, &token, send_rate)?;
+        let udp = match early {
+            Some((listener, let_in)) => {
+                Some(udp::RequestedUdp::opened_early(listener, ports, let_in))
+            }
+            None => {
+                self.request_udp_listener(ctl, plain, ports, congestion_control, &token, send_rate)?
+            }
+        };
         Ok(RequestedTcpListener {
             pacing,
             ports,
@@ -5838,6 +5874,8 @@ struct Transport<R, W> {
     carried: std::sync::Arc<AtomicU64>,
     /// What an enrolled receiver reads before the preamble.
     admission: Vec<u8>,
+    /// What the Hello asks for.
+    early_udp: Option<crate::proto::EarlyUdp>,
     /// The data listener's token, which the Hello carries.
     token: Vec<u8>,
     /// Called once the Hello is accepted, however long that takes to be noticed.
@@ -5866,6 +5904,7 @@ impl<R, W> Transport<R, W> {
             is_lost: None,
             carried: Default::default(),
             admission: Vec::new(),
+            early_udp: None,
             token: Vec::new(),
             opened: Box::new(|| Ok(())),
             unanswered: None,
@@ -6025,6 +6064,7 @@ impl RemoteSpec {
             rpc_observation: None,
             write_stream: None,
             peer: None,
+            early_udp: None,
             data_socket: transport.data_socket,
             udp,
             named_socket: transport.named_socket,
@@ -6035,7 +6075,13 @@ impl RemoteSpec {
         let conn = if let Some(unopened) = transport.unanswered {
             begin(conn, compress, transport.token, role, unopened)?
         } else {
-            finish(hello(conn, compress, transport.token, role))?
+            let is_control = matches!(role, ConnectionRole::Control);
+            let hello = hello(conn, compress, transport.token, role, transport.early_udp);
+            let mut conn = finish(hello)?;
+            if is_control {
+                self.early_udp.answered(conn.early_udp.take());
+            }
+            conn
         };
         // Authenticate within the fixed handshake deadline even at tiny caps.
         handshake.store(false, std::sync::atomic::Ordering::Release);
@@ -6943,6 +6989,7 @@ pub(crate) fn hello_request(
     token: Vec<u8>,
     role: ConnectionRole,
     number: Option<u64>,
+    udp: Option<crate::proto::EarlyUdp>,
 ) -> Request {
     Request::Hello {
         compress,
@@ -6951,6 +6998,7 @@ pub(crate) fn hello_request(
         role,
         number,
         retire_udp: false,
+        udp,
     }
 }
 
@@ -6976,9 +7024,10 @@ fn hello(
     compress: bool,
     token: Vec<u8>,
     role: ConnectionRole,
+    udp: Option<crate::proto::EarlyUdp>,
 ) -> Result<RemoteConn> {
     let worker = !matches!(role, ConnectionRole::Control);
-    conn.send_hello(compress, token, role)?;
+    conn.send_hello(compress, token, role, udp)?;
     receive_hello(conn, worker)
 }
 
@@ -6989,7 +7038,13 @@ fn receive_hello(mut conn: RemoteConn, worker: bool) -> Result<RemoteConn> {
 }
 
 impl RemoteConn {
-    fn send_hello(&mut self, compress: bool, token: Vec<u8>, role: ConnectionRole) -> Result<()> {
+    fn send_hello(
+        &mut self,
+        compress: bool,
+        token: Vec<u8>,
+        role: ConnectionRole,
+        udp: Option<crate::proto::EarlyUdp>,
+    ) -> Result<()> {
         let number = self.given_up.number();
         let debug = crate::output::debug();
         self.send(Request::Hello {
@@ -6999,6 +7054,7 @@ impl RemoteConn {
             role,
             number,
             retire_udp: self.given_up.retire_udp,
+            udp,
         })
     }
 
@@ -7010,7 +7066,9 @@ impl RemoteConn {
                 platform,
                 supports_confined_socket_nodes,
                 ssh_worker_ticket,
+                udp,
             }) => {
+                self.early_udp = udp;
                 self.peer = Some(PeerInfo {
                     descriptors,
                     platform,
@@ -7449,7 +7507,9 @@ impl Endpoint {
                     ConnectionRole::StreamWorker { ticket, settings } => {
                         conn.ops.initialize_stream(&ticket, settings)?
                     }
-                    ConnectionRole::Control | ConnectionRole::Pacer { .. } => {}
+                    ConnectionRole::Control
+                    | ConnectionRole::FilesAhead
+                    | ConnectionRole::Pacer { .. } => {}
                 }
                 Ok(Box::new(conn))
             }

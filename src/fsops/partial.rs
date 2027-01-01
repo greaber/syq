@@ -4621,6 +4621,12 @@ impl FsOps {
             Request::PrepareDestination { ahead, .. } => ahead.take(),
             _ => None,
         };
+        // Nobody takes from there any more once this request is answered.
+        let arriving = match req {
+            Request::PrepareDestination { .. } => self.arriving.clone(),
+            _ => None,
+        };
+        let _arriving = arriving.map(super::arriving::Taken);
         let r: Result<Response> = match &req {
             Request::DescriptorCopy(operation) => {
                 if !self.source_roots.is_empty() || self.destination_root.is_some() {
@@ -4833,6 +4839,10 @@ impl FsOps {
                     *require_search,
                     *create,
                 )?;
+                let mut ahead = ahead;
+                let apart = ahead.as_mut().and_then(|ahead| self.names_ahead(ahead));
+                let apart = apart.as_ref().map(|(names, _hold)| names);
+                let names = apart.or(names.as_ref());
                 // A directory that has to be new is refused if it is not.
                 let selected = prepared.selected.as_mut().filter(|selected| {
                     let is_new = matches!(&selected.created, Some(Ok(it)) if it.created);
@@ -5375,6 +5385,8 @@ impl FsOps {
             | Request::Shutdown
             | Request::TcpListen { .. }
             | Request::UdpListen { .. }
+            | Request::FilesAhead(_)
+            | Request::NamesAhead(_)
             | Request::ReadStream(_)
             | Request::WriteStreamFence
             | Request::GaveUp(_)

@@ -2114,6 +2114,9 @@ fn print_timings(args: &Args, progress: &Progress) {
 const COPIED_ON_CONTROL: &str = "none (small files sent on the control connection)";
 const NO_DATA_CONNECTION: &str =
     "\n  tcp statistics: unavailable (data used the control connection)";
+/// The same if the files went along with the first request (`ahead::Feed`).
+const COPIED_AHEAD: &str = "1 over UDP (small files sent along with the first request)";
+const NO_TCP_CONNECTION: &str = "\n  tcp statistics: unavailable (data used UDP)";
 
 /// The `--stats` block after the summary line: the counters that line
 /// renders, plus how the data travelled. `connections` and `tcp_stats` come
@@ -3656,6 +3659,21 @@ fn run_transfer(
     let asks_later = distance
         .as_ref()
         .is_some_and(crate::conn::Distance::was_near);
+    // The files of a small copy to a server far away can leave together with the first
+    // request (`ahead::Feed`), if the server opens a port for them early enough.
+    let may_send_at_once = uploads_whole
+        && use_tcp
+        && !is_paced
+        && args.transfer.tuning_options.is_none()
+        && !opts.snapshots.enabled()
+        && !widens_destination_container(&opts);
+    let may_send_at_once = real_remote_spec(&dst_ep).filter(|_| may_send_at_once);
+    if let Some(spec) = may_send_at_once.filter(|spec| {
+        let known = spec.distance();
+        asks_for_udp(&args, spec) && !known.was_near() && known.may_hear_of_files()
+    }) {
+        spec.early_udp.want(parse_ports(&args.tcp_ports)?);
+    }
     // Tells which files have changed since this copy was made before.
     let mut last_listing = None;
     let (mut src_ctl, mut dst_ctl, local_capacity) = {
@@ -4960,10 +4978,13 @@ fn run_transfer(
         } else {
             crate::scan::Batching::Normal
         });
+        let way = real_remote_spec(&dst_ep).filter(|_| sends_ahead);
+        let way = way.and_then(RemoteSpec::way_ahead);
         let offer = sends_ahead.then(|| ahead::Offer {
             opts: &opts,
             since: last,
             bytes: bytes_ahead(&opts, use_tcp, !is_new),
+            over_udp: way.as_ref().map(|way| way.round_trip),
             // If that is in vain, it does not take long. An explicit path paces its links
             // to be nice, not all of the copy.
             most: {
@@ -5022,7 +5043,7 @@ fn run_transfer(
             directory: goes_on(Some(Kind::Dir)),
             other: goes_on(Some(Kind::File)),
         };
-        let ahead = chosen.map(|chosen| chosen.read(src_ctl, roots, &opts, goes_on));
+        let ahead = chosen.map(|chosen| chosen.read(src_ctl, roots, &opts, goes_on, way));
         let ahead = ahead.transpose().and_then(|ahead| {
             // Not all of them are read, and the same command could not be used again.
             if is_new {
@@ -5119,11 +5140,15 @@ fn run_transfer(
             let creates = may_change
                 && (!defer_destination_mutations || names.is_some())
                 && args.native.target_existence != Existence::Existing;
-            let (ahead, files) = ahead.unzip();
+            let (ahead, files, feed) = match ahead {
+                Some((ahead, files, feed)) => (Some(ahead), Some(files), feed),
+                None => (None, None, None),
+            };
             let told = ahead.as_ref().map(|ahead| ahead::Told {
                 directories: ahead.directories.clone(),
                 new_target: ahead.new_target,
                 files: files.unwrap_or_default(),
+                over_udp: ahead.arriving.is_some(),
             });
             // Only file data is paced, as in the workers' connections.
             let budget = transport_budget.as_ref();
@@ -5131,24 +5156,56 @@ fn run_transfer(
             let paced = budget
                 .map(|budget| dst_ctl.pace_outgoing(budget.clone(), Arc::downgrade(&sched)))
                 .transpose()?;
-            let prepared = prepare_destination(
-                &mut *dst_ctl,
-                &operator_dst_root,
-                within,
-                opts.operator_symlink_policy,
-                opts.widen_dirs != WidenDirs::All,
-                creates.then_some(NewDestinationDirectory {
-                    mode: new_directory_mode,
-                    require_absent: root_create_condition == TargetCondition::Absent,
-                }),
-                (names.clone(), ahead),
-            );
+            let (mut ahead, mut told_names) = (ahead, names.clone());
+            let feed = feed.map(|mut feed| {
+                feed.take_names(&mut told_names, &mut ahead);
+                feed
+            });
+            let feeding = real_remote_spec(&dst_ep).zip(feed);
+            let feeding = feeding.map(|(spec, feed)| feed.open(spec, args.compress));
+            // If that fails, the next copy need not try it either.
+            let cannot_send = matches!(feeding, Some(None)).then_some(false);
+            let feeding = feeding.flatten();
+            let (prepared, heard) = std::thread::scope(|scope| {
+                let end = feeding.as_ref().map(ahead::Feeding::end);
+                let (source, opts) = (&mut src_ctl, &opts);
+                let fed = feeding.and_then(|feeding| {
+                    let roots = source_roots.get().expect("source roots registered");
+                    let thread = std::thread::Builder::new().name("syq-files-ahead".into());
+                    let fed =
+                        thread.spawn_scoped(scope, || feeding.run(&mut **source, roots, opts));
+                    fed.ok()
+                });
+                let prepared = prepare_destination(
+                    &mut *dst_ctl,
+                    &operator_dst_root,
+                    within,
+                    opts.operator_symlink_policy,
+                    opts.widen_dirs != WidenDirs::All,
+                    creates.then_some(NewDestinationDirectory {
+                        mode: new_directory_mode,
+                        require_absent: root_create_condition == TargetCondition::Absent,
+                    }),
+                    (told_names, ahead),
+                );
+                // What is still on its way came in vain.
+                if let Some(end) = end {
+                    end();
+                }
+                let fed = fed.and_then(|fed| fed.join().ok());
+                (prepared, fed.map(|fed| fed.is_heard()).or(cannot_send))
+            });
             if let Some(paced) = paced {
                 dst_ctl.end_outgoing_pacing(paced);
             }
             prepared.map(|mut prepared| {
                 let selected = prepared.selected.as_mut();
                 let done = selected.and_then(|selected| selected.ahead.take());
+                // So the next copy need not wait for nothing.
+                if let (Some(heard), Some(spec)) = (heard, real_remote_spec(&dst_ep)) {
+                    let has_come = done.as_ref().is_some_and(|done| !done.files.is_empty());
+                    spec.distance().note_files_ahead(heard || has_come);
+                }
                 let found = prepared.selected.as_mut().and_then(|s| s.found.take());
                 let is_root = prepared.selected.as_ref().is_none_or(|s| s.is_root);
                 if let Some(names) = &mut names {
@@ -7520,7 +7577,11 @@ fn run_transfer(
                     gate.limit_resources(1);
                     if args.verbose >= 2 && !args.quiet {
                         crate::output::diagnostic!(
-                            "syq: small copy: one worker sends the files on the control connection"
+                            "syq: small copy: {}",
+                            match opts.done_ahead.went_over_udp() {
+                                true => "files went over UDP along with the first request",
+                                false => "one worker sends the files on the control connection",
+                            }
                         );
                     }
                     for id in gate.begin_warming(1) {
@@ -8063,6 +8124,7 @@ fn run_transfer(
                     && !opts.dry_run
                     && !any_connected.load(Relaxed));
         let connections = match &tuned {
+            _ if on_control && opts.done_ahead.went_over_udp() => COPIED_AHEAD.to_owned(),
             _ if on_control => COPIED_ON_CONTROL.to_owned(),
             // Its worker is the only one, and has opened another one.
             _ if was_lost => "1 (instead of the control connection)".to_owned(),
@@ -8082,7 +8144,9 @@ fn run_transfer(
         let has_ssh_data = was_lost || [&src_ep, &dst_ep].into_iter().any(|endpoint| {
             matches!(endpoint, Endpoint::Remote(spec) if !spec.local_process && spec.data_transport() == DataTransport::Ssh)
         });
-        let tcp_stats = if on_control {
+        let tcp_stats = if on_control && opts.done_ahead.went_over_udp() {
+            NO_TCP_CONNECTION.to_owned()
+        } else if on_control {
             NO_DATA_CONNECTION.to_owned()
         } else if sent_nothing {
             "\n  tcp statistics: unavailable (no data was sent)".to_owned()

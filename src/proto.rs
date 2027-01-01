@@ -1255,6 +1255,9 @@ pub(crate) enum ConnectionRole {
         destination: Option<DestinationRoot>,
         copy_sources: Vec<RegisteredSourceRoot>,
     },
+    /// Brings files of the control connection's `SentAhead` (`Request::FilesAhead`), and
+    /// does nothing else. A copy has one of these at most.
+    FilesAhead,
     /// Measures how long messages take and sets the rate of the copy's budget
     /// (`crate::nice`). It may do nothing else.
     Pacer { budget: DescriptorTicket },
@@ -1263,6 +1266,29 @@ pub(crate) enum ConnectionRole {
         ticket: DescriptorTicket,
         settings: crate::descriptor_copy::Settings,
     },
+}
+
+/// Asks for a UDP listener with the Hello, which everybody on the server may see. So its
+/// answer has the secret. The other fields are as for `Request::UdpListen`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EarlyUdp {
+    pub port_lo: u16,
+    pub port_hi: u16,
+    pub client_ports: Vec<u16>,
+}
+
+/// Where that is, and what connections to it need.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub(crate) struct EarlyUdpListener {
+    pub port: u16,
+    pub secret: Vec<u8>,
+    pub token: Vec<u8>,
+}
+
+impl std::fmt::Debug for EarlyUdpListener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "EarlyUdpListener {{ port: {} }}", self.port)
+    }
 }
 
 /// An existing private output and an optional donor are separate states.
@@ -1383,6 +1409,8 @@ pub(crate) enum WireRequest<Data> {
         /// A replacement on the same restricted copy has a working route.
         /// The old UDP workers can no longer hear a shutdown.
         retire_udp: bool,
+        /// Have a control connection's answer name a UDP listener.
+        udp: Option<EarlyUdp>,
     },
     /// Ask the server to accept data connections over TCP (see crypto.rs).
     /// `key` is None for plaintext; `token` authenticates plaintext connections.
@@ -1410,6 +1438,11 @@ pub(crate) enum WireRequest<Data> {
         send_rate: Option<u64>,
         client_port: Option<u16>,
     },
+    /// Some of the files that the copy's `SentAhead` says come this way
+    /// (`ConnectionRole::FilesAhead`), or none once there are no more. Not answered.
+    FilesAhead(Vec<FileAhead>),
+    /// Before these: what `PrepareDestination` would say of names if there were fewer.
+    NamesAhead(Box<NamesAhead>),
     /// `ignore`: gitignore-style patterns relative to `root` (see scan.rs).
     /// `report_ignored`: also send the paths the patterns pruned (ScanIgnored).
     Scan {
@@ -2392,6 +2425,8 @@ pub(crate) enum WireResponse<Data> {
         supports_confined_socket_nodes: bool,
         /// One live restricted copy's SSH worker admission, sent only on its control channel.
         ssh_worker_ticket: Option<Result<String, String>>,
+        /// The listener that the Hello asked for, if there is one.
+        udp: Option<EarlyUdpListener>,
     },
     /// Each advertised data address with its interface link speed in Mbps
     /// (0 = unknown). The address the client's ssh session arrived on is first.
@@ -2854,6 +2889,8 @@ pub(crate) struct SentAhead {
     /// As in `SmallPut`.
     pub flags: u8,
     pub files: Vec<FileAhead>,
+    /// The files come over a data connection instead, which leaves together with this.
+    pub arriving: Option<FilesArriving>,
     /// Those that the copy may create, or whose metadata it will change at the
     /// end.
     pub directories: Vec<DirectoryAhead>,
@@ -2894,6 +2931,26 @@ impl GoesOn {
             Some(_) => self.other,
         }
     }
+}
+
+/// What does not fit into the request that prepares the destination.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub(crate) struct NamesAhead {
+    pub names: PlannedNames,
+    /// `SentAhead::directories`.
+    pub directories: Vec<DirectoryAhead>,
+}
+
+/// What the receiver has to know of files that come another way than `SentAhead`.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug)]
+pub(crate) struct FilesArriving {
+    pub files: u32,
+    /// So do `NamesAhead`, and they come first, in place of what the request says.
+    pub names: bool,
+    /// Where something is at the place of a larger file than this, the sender compares its
+    /// blocks. So what has come is of no use.
+    pub compared_above: u64,
+    pub round_trip: std::time::Duration,
 }
 
 /// The contents of one of the others.
@@ -3246,6 +3303,7 @@ impl SizeHint for Request {
             | Request::PutSmallBatch(_)
             | Request::PatchSmallBatch(_)
             | Request::PatchData { .. }
+            | Request::FilesAhead(_)
             | Request::SeedBasis { .. } => MAX_FRAME,
             _ => MAX_METADATA_FRAME,
         }
@@ -3376,6 +3434,13 @@ impl SizeHint for Request {
                     .map(|selection| selection.path.len() + 8)
                     .sum::<usize>()
                     + 64
+            }
+            Request::FilesAhead(files) => {
+                files
+                    .iter()
+                    .map(|file| file.data.len() + 128)
+                    .sum::<usize>()
+                    + 16
             }
             Request::NativeRemoveListing(entries) => entries.len() * 16 + 16,
             Request::TrySnapshots { files, .. } => {

@@ -255,6 +255,7 @@ mod tests {
     ) -> Result<(FrameReader<std::io::PipeReader>, FrameWriter<W>)> {
         let mut writer = FrameWriter::new(input, false);
         writer.write_msg(&Request::Hello {
+            udp: None,
             compress: false,
             debug: false,
             token: Vec::new(),

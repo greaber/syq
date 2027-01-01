@@ -49,7 +49,10 @@ fn assert_asked_once(t: &Tmp) {
     let mut lines = requests.lines();
     assert_eq!(lines.next(), Some("lookup 1"));
     // The names that it was told.
-    assert!(lines.next().is_none_or(|line| line.starts_with("batch ")));
+    assert!(
+        lines.next().is_none_or(|line| line.starts_with("batch ")),
+        "{requests}"
+    );
     assert_eq!(lines.next(), None, "{requests}");
 }
 
@@ -2156,5 +2159,274 @@ fn a_copy_that_refuses_to_replace_files_takes_one_request() {
         assert_eq!(read(&t.path("dst/file")), prng(50_000, 1));
         let logins = fs::read_to_string(t.path("rsh.log")).unwrap();
         assert_eq!(logins.lines().count(), 1, "{policy}: {logins}");
+    }
+}
+
+/// The same for a server far away, where the files come over UDP (`fsops::arriving`).
+fn push_over_udp(t: &Tmp, args: &[&str], env: &[(&str, &str)]) -> (Output, String) {
+    let _ = fs::remove_file(t.path("log"));
+    let _ = fs::remove_file(t.path("requests"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+    command.current_dir(&t.0).args(args);
+    if args[0] == "rsync" {
+        command.args(["--syq-tcp-ports", EPHEMERAL_TCP_PORTS, "--rsync-path"]);
+    } else {
+        command.args(["--tcp-ports", EPHEMERAL_TCP_PORTS]);
+        command.args(["--to", "127.0.0.1", "--syq-path"]);
+    }
+    let output = command
+        .args([env!("CARGO_BIN_EXE_syq"), "--no-progress", "--rsh"])
+        .arg(fake_rsh(t))
+        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+        .env("FAKE_RSH_LOG", t.path("rsh.log"))
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
+        .env("SYQ_TEST_SENT_AHEAD", t.path("log"))
+        .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("requests"))
+        .env("SYQ_TEST_DIRECTORY_REQUESTS", t.path("requests"))
+        .env("SYQ_TEST_DIRECTORY_METADATA_REQUESTS", t.path("requests"))
+        .env("SYQ_TEST_LISTED_READING_MS", "60000")
+        .env("SYQ_TEST_SCAN_AHEAD_WAIT", "1")
+        .env("SYQ_TEST_UDP", "1")
+        .env("SYQ_TEST_TCP_LOOPBACK_ONLY", "1")
+        .env("SYQ_TEST_NO_INTERFACE_ADDRESSES", "1")
+        // Loopback is too near otherwise.
+        .env("SYQ_TEST_FILES_ARRIVE", "1")
+        .envs(env.iter().copied())
+        .run()
+        .unwrap();
+    let log = fs::read_to_string(t.path("log")).unwrap_or_default();
+    (output, log.trim_end().to_owned())
+}
+
+/// Files that are too many for the first request leave together with it all the same, and
+/// nothing is left to do after the answer.
+#[cfg(debug_assertions)]
+#[test]
+fn a_first_upload_of_some_files_takes_one_request_over_udp() {
+    for count in [4, 500] {
+        let t = Tmp::new();
+        for i in 0..count {
+            let path = format!("src/d{}/f{i}", i % 3);
+            change(&t, &path, &prng(4096, i), 1_600_000_000 + i as i64);
+        }
+        write(&t.path("other/mine"), b"mine");
+        let (src, other) = (t.s("src/"), t.s("other"));
+        for (target, made) in [("new", "made 3, "), ("new", ""), ("other", "made 3, ")] {
+            let remote = format!("127.0.0.1:{}/", t.s(target));
+            // One that was made before sends what has changed since, and nothing has.
+            let _ = fs::remove_dir_all(t.path("cache"));
+            let (output, log) = push_over_udp(&t, &["rsync", "-a", &src, &remote], &[]);
+            assert_output_ok(&output);
+            let wrote = if made.is_empty() { 0 } else { count };
+            assert_eq!(log, format!("{made}wrote {wrote} and finished"), "{target}");
+            assert_asked_once(&t);
+            assert_eq!(summary(&output), format!("syq: transferred {wrote} files"));
+        }
+        assert_same(&t, "src", "new", true);
+        fs::remove_file(t.path("other/mine")).unwrap();
+        fs::create_dir(t.path("src/no")).unwrap();
+        fs::remove_dir(t.path("src/no")).unwrap();
+        assert_same(&t, "src", "other", false);
+        // Several sources, one of them a file itself.
+        write(&t.path("one"), &prng(50_000, 1));
+        let args = ["cp", "src/d0", "one", "--into", &other];
+        let _ = fs::remove_dir_all(t.path("cache"));
+        fs::remove_dir_all(t.path("other")).unwrap();
+        fs::create_dir(t.path("other")).unwrap();
+        let (output, log) = push_over_udp(&t, &args, &[]);
+        assert_output_ok(&output);
+        let files = count.div_ceil(3) + 1;
+        assert_eq!(log, format!("made 1, wrote {files} and finished"));
+        assert_same(&t, "src/d0", "other/d0", false);
+        assert_eq!(read(&t.path("other/one")), prng(50_000, 1));
+    }
+}
+
+/// Nobody waits long for files that do not come, and the copy goes on as it would without
+/// them.
+#[cfg(debug_assertions)]
+#[test]
+fn files_that_do_not_arrive_over_udp_are_sent_as_ever() {
+    let t = Tmp::new();
+    for i in 0..40 {
+        change(&t, &format!("src/f{i}"), &prng(4096, i), 1_600_000_000);
+    }
+    for (number, env) in [
+        // Nothing gets through.
+        &[("SYQ_TEST_FILES_ARRIVE", "lost")][..],
+        // The server has no such port.
+        &[("SYQ_TEST_NO_EARLY_UDP", "1")],
+        // Some of them come, and then no more.
+        &[("SYQ_TEST_FILES_ARRIVE", "some")],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let target = t.s(&format!("dst{number}"));
+        let args = ["cp", "--srcs-in", "src", "--into", &target];
+        let _ = fs::remove_dir_all(t.path("cache"));
+        let (output, log) = push_over_udp(&t, &args, env);
+        assert_output_ok(&output);
+        assert_eq!(summary(&output), "syq: transferred 40 files");
+        let expected = if number == 2 { "wrote 32" } else { "wrote 0" };
+        assert_eq!(log, expected, "{env:?}");
+        assert_same(&t, "src", &format!("dst{number}"), false);
+    }
+}
+
+/// What comes over UDP is checked and published as what comes with the request.
+#[cfg(debug_assertions)]
+#[test]
+fn files_that_arrive_over_udp_replace_only_what_they_may() {
+    let t = Tmp::new();
+    for i in 0..40 {
+        change(&t, &format!("src/f{i}"), &prng(4096, i), 1_600_000_000);
+    }
+    change(&t, "dst/f0", b"older", 1_500_000_000);
+    change(&t, "dst/f1", b"newer", 1_700_000_000);
+    change(&t, "dst/f2", &prng(4096, 2), 1_600_000_000);
+    let copy = |options: &[&str]| {
+        let _ = fs::remove_dir_all(t.path("cache"));
+        let remote = format!("127.0.0.1:{}/", t.s("dst"));
+        let args = [&["rsync", "-a"], options, &["src/", &remote]].concat();
+        let (output, log) = push_over_udp(&t, &args, &[]);
+        assert_output_ok(&output);
+        (summary(&output), log)
+    };
+    let (told, log) = copy(&["--ignore-existing"]);
+    assert_eq!(told, "syq: transferred 37 files");
+    assert_eq!(log, "wrote 37 and finished");
+    assert_eq!(read(&t.path("dst/f0")), b"older");
+    let (told, log) = copy(&["--update"]);
+    assert_eq!(told, "syq: transferred 1 file");
+    assert_eq!(log, "wrote 1 and finished");
+    assert_eq!(read(&t.path("dst/f1")), b"newer");
+    let (told, log) = copy(&["--delete"]);
+    assert_eq!(told, "syq: transferred 1 file");
+    assert_eq!(log, "wrote 1 and finished");
+    assert_same(&t, "src", "dst", true);
+}
+
+/// Names that leave no room in the first request go over UDP as well.
+#[cfg(debug_assertions)]
+#[test]
+fn many_names_go_over_udp_before_their_files() {
+    // Files, directories, and how long their names are.
+    for (files, directories, length) in [(300, 149, 20), (900, 10, 24)] {
+        let t = Tmp::new();
+        let name = |i: u64| {
+            let random: String = prng(length, i)
+                .iter()
+                .map(|it| format!("{it:02x}"))
+                .collect();
+            random[..length].to_owned()
+        };
+        for i in 0..files {
+            let directory = name(10_000 + i % directories);
+            let path = format!("src/{directory}/{}", name(i));
+            change(&t, &path, &prng(300, i), 1_600_000_000 + i as i64);
+        }
+        let remote = format!("127.0.0.1:{}/", t.s("dst"));
+        let args = ["rsync", "-a", "src/", &remote];
+        for (made, wrote) in [(directories, files), (0, 0)] {
+            let _ = fs::remove_dir_all(t.path("cache"));
+            let (output, log) = push_over_udp(&t, &args, &[]);
+            assert_output_ok(&output);
+            let made = match made {
+                0 => String::new(),
+                made => format!("made {made}, "),
+            };
+            assert_eq!(log, format!("{made}wrote {wrote} and finished"));
+            assert_asked_once(&t);
+            assert_eq!(summary(&output), format!("syq: transferred {wrote} files"));
+            assert_same(&t, "src", "dst", true);
+        }
+        // Without UDP, the copy does the same later.
+        fs::remove_dir_all(t.path("dst")).unwrap();
+        let _ = fs::remove_dir_all(t.path("cache"));
+        let (output, log) = push_over_udp(&t, &args, &[("SYQ_TEST_FILES_ARRIVE", "lost")]);
+        assert_output_ok(&output);
+        assert_eq!(log, "");
+        assert_same(&t, "src", "dst", true);
+    }
+}
+
+/// A larger file goes along as well, unless there is one that its blocks may be compared with.
+#[cfg(debug_assertions)]
+#[test]
+fn larger_files_go_over_udp_if_nothing_is_at_their_place() {
+    let t = Tmp::new();
+    for i in 0..40 {
+        change(&t, &format!("src/f{i}"), &prng(4096, i), 1_600_000_000);
+    }
+    let large = prng(300 << 10, 99);
+    change(&t, "src/a-large", &large, 1_600_000_000);
+    change(&t, "src/b-large", &prng(1_000_000, 98), 1_600_000_000);
+    let remote = format!("127.0.0.1:{}/", t.s("dst"));
+    let copy = |options: &[&str], expected: &str, transferred: &str| {
+        let _ = fs::remove_dir_all(t.path("cache"));
+        let args = [&["rsync", "-a"], options, &["src/", &remote]].concat();
+        let (output, log) = push_over_udp(&t, &args, &[]);
+        assert_output_ok(&output);
+        assert_eq!(log, expected);
+        assert_eq!(summary(&output), format!("syq: transferred {transferred}"));
+        assert_same(&t, "src", "dst", true);
+        String::from_utf8(output.stdout).unwrap()
+    };
+    copy(&[], "wrote 42 and finished", "42 files");
+    assert_asked_once(&t);
+    fs::remove_dir_all(t.path("dst")).unwrap();
+    let told = copy(&["--stats"], "wrote 42 and finished", "42 files");
+    assert!(told.contains("connections: 1 over UDP"), "{told}");
+    // Only a part of it is sent again.
+    let changed = [&large[..200_000], b"something else", &large[200_014..]].concat();
+    change(&t, "src/a-large", &changed, 1_600_000_001);
+    change(&t, "src/f1", b"new", 1_600_000_001);
+    let told = copy(&["--stats"], "wrote 1", "2 files");
+    let reused = |line: &str| line.contains("bytes unchanged or reused: ") && !line.ends_with(" 0");
+    assert!(told.lines().any(reused), "{told}");
+    // One that is as large as this could have been copied in part before.
+    change(&t, "src/c-large", &prng(1 << 20, 97), 1_600_000_002);
+    fs::remove_dir_all(t.path("dst")).unwrap();
+    copy(&[], "wrote 0", "43 files");
+}
+
+/// Files take the way that the user has chosen, and no other.
+#[cfg(debug_assertions)]
+#[test]
+fn nothing_goes_ahead_over_udp_if_another_way_was_chosen() {
+    let t = Tmp::new();
+    for i in 0..40 {
+        change(&t, &format!("src/f{i}"), &prng(4096, i), 1_600_000_000);
+    }
+    for (number, options) in [
+        &["--link", "src->dst,transport=ssh"][..],
+        &["--link", "src->dst,transport=tcp"],
+        &["--link", "src->dst,transport=udp"],
+        &["--no-tcp"],
+        &["--no-udp"],
+        &["--tcp-congestion", "cubic"],
+        &["--resource-limits", "bandwidth=100M"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if cfg!(not(target_os = "linux")) && options[0] == "--tcp-congestion" {
+            continue;
+        }
+        let target = t.s(&format!("dst{number}"));
+        let args = [
+            &["cp", "--stats", "--srcs-in", "src", "--into", &target],
+            options,
+        ]
+        .concat();
+        let (output, log) = push_over_udp(&t, &args, &[]);
+        assert_output_ok(&output);
+        assert!(!log.contains("wrote 40"), "{options:?}: {log}");
+        let told = String::from_utf8_lossy(&output.stdout);
+        assert!(!told.contains("along with the first request"), "{told}");
+        assert_same(&t, "src", &format!("dst{number}"), false);
     }
 }
