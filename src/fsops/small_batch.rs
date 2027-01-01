@@ -1385,7 +1385,7 @@ impl FsOps {
                     Self::verify_expected_file(
                         file,
                         expected,
-                        &mut crate::hashing::verification_buffer(patch.len),
+                        crate::hashing::reusable_buffer(&mut self.read_buffer, Some(patch.len)),
                     )
                     .map_err(failed(true, false))?;
                 }
@@ -2728,9 +2728,15 @@ impl FsOps {
         if let Some(expected) = &put.expected_hash {
             let (root, partial) = (&stage.target.root, &stage.partial);
             let size = source.map_or_else(|| put.size(), |source| source.patch.len);
-            Self::verify_expected_held(root, partial, &stage.file, expected, size)
-                // No retry could use the file: its contents are complete.
-                .inspect_err(|_| stream::discard_stage(stage))?;
+            Self::verify_expected_held(
+                root,
+                partial,
+                &stage.file,
+                expected,
+                &mut crate::hashing::verification_buffer(size),
+            )
+            // No retry could use the file: its contents are complete.
+            .inspect_err(|_| stream::discard_stage(stage))?;
         }
         stage.prepare_publication(&put.meta, put.flags)?;
         // A new name published by a hard link has its permission check

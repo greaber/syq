@@ -507,7 +507,7 @@ impl FsOps {
             if hash
                 .verify_reader(
                     &mut contents,
-                    &mut crate::hashing::verification_buffer(checked.len),
+                    crate::hashing::reusable_buffer(&mut self.read_buffer, Some(checked.len)),
                 )
                 .is_err()
             {

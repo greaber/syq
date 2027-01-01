@@ -2,20 +2,26 @@ pub(crate) use syq_proto::hashing::*;
 
 const CHUNK: usize = 1 << 20;
 
-/// This length only sizes the allocation. Read the file up to EOF even
-/// when its size has changed since the scan.
-pub(crate) fn verification_buffer(size: u64) -> Vec<u8> {
-    vec![0; size.clamp(4096, CHUNK as u64) as usize]
+// The length only sizes the allocation. Verification always reads to EOF.
+fn verification_bytes(size: u64) -> usize {
+    size.clamp(4096, CHUNK as u64) as usize
 }
 
-/// Use a full-size buffer when one connection handles many files.
-pub(crate) fn reusable_buffer(scratch: &mut Option<Vec<u8>>) -> &mut [u8] {
-    let buffer = scratch.get_or_insert_with(|| vec![0; CHUNK]);
-    if buffer.len() < CHUNK {
-        buffer.reserve_exact(CHUNK - buffer.len());
-        buffer.resize(CHUNK, 0);
+/// Scratch for an independent read, for example on a staging thread.
+pub(crate) fn verification_buffer(size: u64) -> Vec<u8> {
+    vec![0; verification_bytes(size)]
+}
+
+/// Grow the connection buffer geometrically for mixed file sizes. Read
+/// a full chunk at a time when the length is unknown.
+pub(crate) fn reusable_buffer(scratch: &mut Option<Vec<u8>>, size: Option<u64>) -> &mut [u8] {
+    let need = size.map_or(CHUNK, |n| verification_bytes(n).next_power_of_two());
+    let buffer = scratch.get_or_insert_with(|| vec![0; need]);
+    if buffer.len() < need {
+        buffer.reserve_exact(need - buffer.len());
+        buffer.resize(need, 0);
     }
-    &mut buffer[..CHUNK]
+    &mut buffer[..need]
 }
 
 pub(crate) fn copy_hashing_from_args(args: &crate::cli::Args) -> CopyHashing {
@@ -117,7 +123,7 @@ pub(crate) fn sequential_file_hash(
     let mut input = file;
     // A preview can hash thousands of small files on one connection.
     // Reuse its range buffer instead of clearing a MiB for each file.
-    let buffer = reusable_buffer(scratch);
+    let buffer = reusable_buffer(scratch, None);
     let mut size = 0u64;
     #[cfg(target_os = "linux")]
     let mut large = None;
@@ -224,20 +230,22 @@ mod verification_tests {
             .verify_reader(&mut bytes.as_slice(), &mut short)
             .unwrap();
         let mut data = Some(short);
-        let grown = reusable_buffer(&mut data);
+        assert_eq!(reusable_buffer(&mut data, Some(7777)).len(), 8192);
+        let grown = reusable_buffer(&mut data, Some(u64::MAX));
         assert_eq!(grown.len(), CHUNK);
         let address = grown.as_ptr();
         expected
             .verify_reader(&mut bytes.as_slice(), grown)
             .unwrap();
-        let same = reusable_buffer(&mut data);
+        let same = reusable_buffer(&mut data, Some(17));
         assert_eq!(same.as_ptr(), address);
+        assert_eq!(same.len(), 4096);
         let mut smaller = &bytes[..17];
         Digest::hash_bytes(HashAlgorithm::Blake3, smaller)
             .verify_reader(&mut smaller, same)
             .unwrap();
         let mut large = Some(vec![0x55; CHUNK + 1]);
-        assert_eq!(reusable_buffer(&mut large).len(), CHUNK);
+        assert_eq!(reusable_buffer(&mut large, None).len(), CHUNK);
         assert_eq!(large.unwrap().len(), CHUNK + 1);
     }
 }

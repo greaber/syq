@@ -3969,7 +3969,7 @@ impl FsOps {
         relative: &RelativePath,
         file: &File,
         expected: &crate::hashing::ExpectedHashes,
-        size: u64,
+        buffer: &mut [u8],
     ) -> Result<()> {
         // SAFETY: F_GETFL only reads the descriptor's status flags.
         let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
@@ -3979,17 +3979,10 @@ impl FsOps {
             if (written.dev(), written.ino()) != (read.dev(), read.ino()) {
                 bail!("destination changed before digest validation");
             }
-            return Self::verify_expected_file(
-                &reader,
-                expected,
-                &mut crate::hashing::verification_buffer(read.len()),
-            );
+            return Self::verify_expected_file(&reader, expected, buffer);
         }
         expected
-            .verify_reader(
-                &mut ReadAt { file, pos: 0 },
-                &mut crate::hashing::verification_buffer(size),
-            )
+            .verify_reader(&mut ReadAt { file, pos: 0 }, buffer)
             .context("expected file digest mismatch")
     }
 
@@ -4012,12 +4005,12 @@ impl FsOps {
     ) -> Result<()> {
         self.stop.check()?;
         let target = self.destination_mutation_target(path)?;
-        let file = target.root.open_regular_read(&target.relative)?;
+        let (file, metadata) = target.root.open_regular_read_known(&target.relative)?;
         let mut reader = self.stop.reading(file);
         expected
             .verify_reader(
                 &mut reader,
-                crate::hashing::reusable_buffer(&mut self.read_buffer),
+                crate::hashing::reusable_buffer(&mut self.read_buffer, Some(metadata.len())),
             )
             .context("expected file digest mismatch")
     }
@@ -4036,7 +4029,7 @@ impl FsOps {
             Self::verify_expected_file(
                 &self.held_basis.as_ref().context("no retained basis")?.file,
                 expected,
-                crate::hashing::reusable_buffer(&mut self.read_buffer),
+                crate::hashing::reusable_buffer(&mut self.read_buffer, None),
             )?;
         }
         self.finish_basis(path, copy_id, meta, flags, condition)
@@ -4262,7 +4255,7 @@ impl FsOps {
                     &target.relative,
                     &file,
                     expected,
-                    held.declared,
+                    crate::hashing::reusable_buffer(&mut self.read_buffer, Some(held.declared)),
                 )?;
             }
             if !created {
@@ -4338,7 +4331,7 @@ impl FsOps {
                 &src_relative,
                 &file,
                 expected,
-                held.declared,
+                crate::hashing::reusable_buffer(&mut self.read_buffer, Some(held.declared)),
             )?;
         }
 
