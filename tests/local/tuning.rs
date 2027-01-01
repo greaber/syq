@@ -3422,6 +3422,27 @@ fn slow_reads_give_copies_of_few_new_files_up_to_sixteen_workers() {
     assert_slow_reads_raise_new_files(&[("few", 500, 0)], "new-few", false, &[]);
 }
 
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn slow_reads_still_raise_workers_for_files_the_receiver_can_read() {
+    for mixed in [false, true] {
+        let t = Tmp::new();
+        for i in 0..384 {
+            let size = if mixed && i / 8 % 2 == 0 { 4096 } else { 32768 };
+            write(
+                &t.path(&format!("src/src{}/f{i:03}", i % 8)),
+                &prng(size, i as u64),
+            );
+        }
+        let (limit, started, raised, _) = copy_with_delayed_reads(&t, &["src"], "dst", &[]);
+        let most = limit.min(16);
+        assert!(
+            raised.map_or(started == most, |n| started < n && n <= most),
+            "mixed {mixed}, started {started} of {limit}, raised to {raised:?}"
+        );
+    }
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn slow_reads_give_copies_of_many_new_files_up_to_sixteen_workers() {
