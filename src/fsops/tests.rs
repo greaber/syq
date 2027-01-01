@@ -456,7 +456,6 @@ fn whole_file_hash_sees_a_resize_under_its_reader_thread() {
                     &source,
                     10 << 20,
                     HashAlgorithm::Sha256,
-                    || true,
                     &mut None,
                     &mut resize,
                 )
@@ -487,9 +486,7 @@ fn a_scanned_file_is_hashed_whole_or_refused() {
     let (worker, selections, _control) = registered_source_worker(&[directory.path()]);
     let hash = |name: &str, size, algorithm| {
         let source = selections[0].join(name.as_bytes()).unwrap();
-        worker.scanned_file_hash(&source, size, algorithm, || true, &mut None, &mut |_, _| {
-            Ok(())
-        })
+        worker.scanned_file_hash(&source, size, algorithm, &mut None, &mut |_, _| Ok(()))
     };
     for size in [0, 1, 4095, 4096, (1 << 20) - 1, 1 << 20, (8 << 20) + 1] {
         let contents: Vec<u8> = (0..size).map(|index| (index % 251) as u8).collect();
@@ -525,14 +522,9 @@ fn scanned_file_hash_reuses_storage_but_never_the_previous_contents() {
         let contents = vec![byte; len];
         fs::write(directory.path().join("file"), &contents).unwrap();
         let actual = worker
-            .scanned_file_hash(
-                &source,
-                len as u64,
-                algorithm,
-                || true,
-                &mut scratch,
-                &mut |_, _| Ok(()),
-            )
+            .scanned_file_hash(&source, len as u64, algorithm, &mut scratch, &mut |_, _| {
+                Ok(())
+            })
             .unwrap();
         assert_eq!(actual, algorithm.hash(&contents));
         let buffer = scratch.as_ref().unwrap();
@@ -543,130 +535,6 @@ fn scanned_file_hash_reuses_storage_but_never_the_previous_contents() {
             assert_eq!(address, buffer.as_ptr());
             assert_eq!(buffer.last(), Some(&3));
         }
-    }
-}
-
-#[test]
-fn large_comparisons_reuse_a_stripe_until_the_file_is_split() {
-    use crate::hashing::HashAlgorithm;
-    let directory = crate::test_support::tempdir().unwrap();
-    let (worker, selections, _control) = registered_source_worker(&[directory.path()]);
-    let source = selections[0].join(b"file").unwrap();
-    let algorithm = HashAlgorithm::Blake3;
-    let mut scratch = Some(vec![0; 1 << 20]);
-    let original = scratch.as_ref().unwrap().as_ptr();
-    for (size, split) in [
-        (8 << 20, false),
-        ((9 << 20) + 17, false),
-        (8 << 20, true),
-        (37, false),
-    ] {
-        let contents: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
-        fs::write(directory.path().join("file"), &contents).unwrap();
-        let mut offsets = Vec::new();
-        let hash = worker
-            .scanned_file_hash(
-                &source,
-                size,
-                algorithm,
-                || split,
-                &mut scratch,
-                &mut |_, pos| {
-                    offsets.push(pos);
-                    Ok(())
-                },
-            )
-            .unwrap();
-        assert_eq!(hash, algorithm.hash(&contents));
-        assert_eq!(offsets.first(), Some(&0));
-        assert_eq!(offsets.last(), Some(&size));
-        if split {
-            assert!(scratch.is_none());
-        } else if size >= 8 << 20 {
-            let buffer = scratch.as_ref().unwrap();
-            assert_eq!(buffer.as_ptr(), original);
-            assert_eq!(buffer.len(), 1 << 20);
-        }
-    }
-}
-
-#[test]
-fn a_comparison_can_split_a_file_partway_through_a_window() {
-    use crate::hashing::HashAlgorithm;
-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-    let directory = crate::test_support::tempdir().unwrap();
-    let (worker, selections, _control) = registered_source_worker(&[directory.path()]);
-    let source = selections[0].join(b"file").unwrap();
-    let algorithm = HashAlgorithm::Blake3;
-    let data: Vec<_> = (0..(17 << 20) + 71).map(|i| (i % 251) as u8).collect();
-    fs::write(directory.path().join("file"), &data).unwrap();
-    let expected = algorithm.hash(&data);
-    for after in [1, 7, 8, 11] {
-        let mut scratch = None;
-        let stripes = AtomicUsize::new(0);
-        let mut offsets = Vec::new();
-        let digest = worker
-            .scanned_file_hash(
-                &source,
-                data.len() as u64,
-                algorithm,
-                || stripes.fetch_add(1, Relaxed) == after,
-                &mut scratch,
-                &mut |_, read| {
-                    offsets.push(read);
-                    Ok(())
-                },
-            )
-            .unwrap();
-        assert_eq!(digest, expected);
-        assert!(scratch.is_none());
-        assert_eq!(stripes.load(Relaxed), after + 1);
-        assert_eq!(
-            offsets,
-            [0, 8 << 20, 8 << 20, 16 << 20, 16 << 20, data.len() as u64]
-        );
-    }
-}
-
-#[test]
-fn both_large_comparison_paths_notice_cancellation_and_truncation() {
-    use crate::hashing::HashAlgorithm;
-    let directory = crate::test_support::tempdir().unwrap();
-    let (worker, selections, _control) = registered_source_worker(&[directory.path()]);
-    let source = selections[0].join(b"file").unwrap();
-    let path = directory.path().join("file");
-    let mut scratch = None;
-    for split in [true, false] {
-        let write = fs::File::create(&path).unwrap();
-        let size = (9 << 20) + 1;
-        write.set_len(size).unwrap();
-        let hash = |scratch: &mut _, check: &mut dyn FnMut(&File, u64) -> Result<()>| {
-            worker.scanned_file_hash(
-                &source,
-                size,
-                HashAlgorithm::Blake3,
-                || split,
-                scratch,
-                check,
-            )
-        };
-        let error = hash(&mut scratch, &mut |_, read| {
-            anyhow::ensure!(read < 8 << 20, "cancelled at {read}");
-            Ok(())
-        })
-        .unwrap_err();
-        assert_eq!(error.to_string(), "cancelled at 8388608");
-        let error = hash(&mut scratch, &mut |_, read| {
-            if read == 8 << 20 {
-                write.set_len(read)?;
-            }
-            Ok(())
-        })
-        .unwrap_err();
-        assert_eq!(
-            error.downcast_ref::<io::Error>().unwrap().kind(),
-            io::ErrorKind::UnexpectedEof
-        );
     }
 }
 
@@ -681,14 +549,9 @@ fn a_file_with_more_than_its_size_says_is_refused() {
     let (worker, selections, _control) = registered_source_worker(&[&base]);
     let source = selections[0].join(b"status").unwrap();
     let error = worker
-        .scanned_file_hash(
-            &source,
-            0,
-            HashAlgorithm::Blake3,
-            || true,
-            &mut None,
-            &mut |_, _| Ok(()),
-        )
+        .scanned_file_hash(&source, 0, HashAlgorithm::Blake3, &mut None, &mut |_, _| {
+            Ok(())
+        })
         .unwrap_err();
     assert_eq!(error.to_string(), "file changed while hashing");
 }
