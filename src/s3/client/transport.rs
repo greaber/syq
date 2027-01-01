@@ -48,7 +48,7 @@ mod ahead;
 mod multiplex;
 mod pool;
 mod ports;
-mod tcp;
+pub(super) mod tcp;
 use ahead::Turn;
 pub(in crate::s3) use ahead::{Ahead, Cost};
 pub(in crate::s3) use multiplex::{callback_request, whole_object};

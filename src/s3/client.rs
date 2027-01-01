@@ -3219,9 +3219,8 @@ mod tests {
 
     #[tokio::test]
     async fn bucket_region_reports_why_there_was_no_answer() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        drop(listener);
+        let (_held, address) = transport::tcp::closed_port();
+        let endpoint = format!("http://{address}");
         let config = aws_sdk_s3::config::Builder::new()
             .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
             .region(Region::new("us-east-1"))
