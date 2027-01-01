@@ -64,6 +64,8 @@ pub(super) struct State {
 pub(super) struct Shared {
     pub(super) id: u32,
     peer: SocketAddr,
+    /// How much its writer is going to send, if that is known from the start.
+    pub(super) expected: u64,
     pub(super) state: Mutex<State>,
     pub(super) readable: Condvar,
     pub(super) writable: Condvar,
@@ -73,9 +75,19 @@ pub(super) struct Shared {
 
 impl Shared {
     pub(super) fn new(id: u32, peer: SocketAddr, mailbox: Arc<Mailbox>) -> Arc<Self> {
+        Self::expecting(0, id, peer, mailbox)
+    }
+
+    pub(super) fn expecting(
+        expected: u64,
+        id: u32,
+        peer: SocketAddr,
+        mailbox: Arc<Mailbox>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             id,
             peer,
+            expected,
             state: Mutex::new(State {
                 outgoing: VecDeque::new(),
                 finished: false,

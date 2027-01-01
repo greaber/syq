@@ -37,6 +37,17 @@ pub struct Route {
 }
 
 impl Route {
+    /// One to an `address` that nobody has asked yet, with datagrams that nearly every path
+    /// takes.
+    pub fn untried(address: SocketAddr, round_trip: Duration) -> Self {
+        Self {
+            address,
+            round_trip,
+            segment: SMALL_SEGMENT,
+            guarded: false,
+        }
+    }
+
     /// Whether probes could have found one with this `segment`.
     pub fn has_segment(segment: usize) -> bool {
         SIZES.contains(&segment)
@@ -178,7 +189,10 @@ impl Sockets {
     }
 }
 
-fn of_family<'a>(sockets: &'a [UdpSocket], address: &SocketAddr) -> Option<&'a UdpSocket> {
+pub(super) fn of_family<'a>(
+    sockets: &'a [UdpSocket],
+    address: &SocketAddr,
+) -> Option<&'a UdpSocket> {
     sockets.iter().find(|socket| {
         socket
             .local_addr()
