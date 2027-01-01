@@ -688,13 +688,11 @@ impl Engine {
             .min(self.tuning.request_limit().saturating_sub(1))
             .max(1);
         let options = client::ListOptions {
-            requests: Some(&self.tuning.requests),
-            pending: (self.request_limits() != (None, None)).then_some(&self.pending_listings),
             seen: Some(seen),
             again: !seen.knows_places(),
             beside: true,
             decided: true,
-            ..Default::default()
+            ..self.destination_listing()
         };
         let endpoint = self.options.endpoint.as_deref();
         let bucket = &self.options.bucket;

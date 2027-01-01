@@ -1146,6 +1146,8 @@ fn new_connections_are_weighed_by_what_was_measured() {
         (Some(33), 260, 1127, 500),
         (Some(55), 950, 500, 500),
         (Some(1), 30, 500, 500),
+        // It was there already.
+        (Some(160), 1, 500, 500),
     ] {
         let mut ranges = Ranges::new("", Order::Bytes, 64, Starts::default());
         ranges.weigh(round.map(ms), ms(took));

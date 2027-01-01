@@ -351,7 +351,8 @@ async fn planned_with(
             .http_client(service)
             .build(),
     );
-    let lookup = Lookup::new(&args, &client, Some(endpoint), signed).unwrap();
+    let control = Default::default();
+    let lookup = Lookup::new(&args, &client, Some(endpoint), &control, signed).unwrap();
     let entries = plan(&lookup, &progress, &mut summary).await;
     let records = std::fs::read_to_string(results).unwrap();
     (

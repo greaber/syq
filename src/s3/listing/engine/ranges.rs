@@ -75,7 +75,7 @@ const PART: RangeInclusive<f64> = 0.5..=1.5;
 /// less than one from a service that takes its time for each page. That costs more.
 const COLD: RangeInclusive<f64> = 0.5..=4.0;
 /// Round trips to open a connection, and about how many more until it has brought a page.
-const OPENS: u32 = 3;
+const OPENS: f64 = 3.0;
 const SPEEDS_UP: f64 = 2.5;
 /// Keys to a directory, on average, that make a request for its neighbours
 /// worthwhile.
@@ -592,8 +592,8 @@ struct Ranges {
     /// See [`PART`] and [`COLD`], in keys.
     part: f64,
     cold: f64,
-    /// The shortest time it took until a page began to arrive.
-    begins: Duration,
+    /// The shortest time it took until a page began to arrive, in seconds.
+    begins: f64,
 }
 
 impl Ranges {
@@ -645,20 +645,23 @@ impl Ranges {
             came: 0.0,
             part: PART.start() * PAGE as f64,
             cold: COLD.start() * PAGE as f64,
-            begins: Duration::MAX,
+            begins: f64::INFINITY,
         }
     }
 
     /// Weigh new connections by how long a round trip takes, and how long the service took
     /// to begin a page, whether or not a connection was opened for that.
-    fn weigh(&mut self, round: Option<Duration>, mut took: Duration) {
-        let Some(round) = round else { return };
-        if took > (OPENS + 1) * round {
+    fn weigh(&mut self, round: Option<Duration>, took: Duration) {
+        let (round, mut took) = (round.map(|round| round.as_secs_f64()), took.as_secs_f64());
+        // A page that was there already says nothing.
+        let Some(round) = round.filter(|round| took >= *round) else {
+            return;
+        };
+        if took > (OPENS + 1.0) * round {
             took -= OPENS * round;
         }
         self.begins = self.begins.min(took);
-        let opens = round.mul_f64(f64::from(OPENS) + SPEEDS_UP);
-        let pages = opens.as_secs_f64() / self.begins.as_secs_f64().max(1e-3);
+        let pages = (OPENS + SPEEDS_UP) * round / self.begins.max(1e-3);
         let cold = pages.clamp(*COLD.start(), *COLD.end());
         self.cold = cold * PAGE as f64;
         self.part =
@@ -1585,7 +1588,8 @@ impl std::error::Error for Misfit {}
 enum Answer<F> {
     /// Objects of a page, and the rest of it, which is on its way.
     Begun(Begun, Box<Arriving<F>>),
-    Page(Request, Result<Keys>),
+    /// And when it was asked for, if nothing of it came before.
+    Page(Request, Option<Instant>, Result<Keys>),
     Directories(Request, Result<Page>),
 }
 
@@ -1614,7 +1618,7 @@ impl<F: Future<Output = Result<Keys>>> Arriving<F> {
                 self.done = done;
                 Answer::Begun(begun, self)
             }
-            (_, Some(page)) => Answer::Page(self.request, page),
+            (_, Some(page)) => Answer::Page(self.request, self.asked, page),
             (_, None) => unreachable!("the page is done"),
         }
     }
@@ -1671,23 +1675,28 @@ pub(super) async fn enumerate(
                 }
             });
         }
-        let Some(answer) = active.next().await else {
+        let Some(mut answer) = active.next().await else {
             break;
         };
+        let asked = match &mut answer {
+            Answer::Begun(_, arriving) => arriving.asked.take(),
+            Answer::Page(_, asked, Ok(_)) => asked.take(),
+            _ => None,
+        };
+        if let Some(asked) = asked {
+            ranges.weigh(store.round_trip(), asked.elapsed());
+        }
         changed |= !matches!(answer, Answer::Begun(..));
         match answer {
-            Answer::Begun(begun, mut arriving) => {
+            Answer::Begun(begun, arriving) => {
                 let turn = (arriving.request.id, arriving.request.turn);
-                if let Some(asked) = arriving.asked.take() {
-                    ranges.weigh(store.round_trip(), asked.elapsed());
-                }
                 active.push(Either::Right(arriving.next()));
                 changed |= ranges.begun(turn, begun, &mut found)?;
             }
             // A policy can refuse these, and nothing depends on them.
             Answer::Directories(request, page) => ranges.named(request.id, page.ok()),
-            Answer::Page(request, Ok(page)) => ranges.page(request.id, page, &mut found)?,
-            Answer::Page(request, Err(error)) => ranges.failed(request.id, error)?,
+            Answer::Page(request, _, Ok(page)) => ranges.page(request.id, page, &mut found)?,
+            Answer::Page(request, _, Err(error)) => ranges.failed(request.id, error)?,
         }
         changed |= ranges.resume(&mut found)?;
         for objects in found.drain(..) {

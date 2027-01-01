@@ -1845,54 +1845,6 @@ pub(super) fn range_requests() -> usize {
     (2 * LISTING_REQUESTS).min(room.max(LISTING_REQUESTS))
 }
 
-/// List every object under a literal prefix with the bounded parallel engine.
-/// `endpoint` is the custom endpoint the client uses, if any: it decides
-/// whether a listing may be divided (`listing::lists_in_byte_order`).
-pub(super) async fn list(
-    client: &Client,
-    endpoint: Option<&str>,
-    bucket: &str,
-    prefix: &str,
-    concurrency: usize,
-) -> Result<Listing> {
-    list_limited(
-        client,
-        endpoint,
-        bucket,
-        prefix,
-        concurrency,
-        ListOptions::default(),
-    )
-    .await
-}
-
-/// Like [`list`], as one of several listings that run at once. Their
-/// requests share `slots`, so together they send no more requests at a time
-/// than `slots` allows.
-pub(super) async fn list_sharing(
-    client: &Client,
-    endpoint: Option<&str>,
-    bucket: &str,
-    prefix: &str,
-    concurrency: usize,
-    slots: &tokio::sync::Semaphore,
-    seen: Option<&super::seen::Seen>,
-) -> Result<Listing> {
-    list_limited(
-        client,
-        endpoint,
-        bucket,
-        prefix,
-        concurrency,
-        ListOptions {
-            slots: Some(slots),
-            seen,
-            ..Default::default()
-        },
-    )
-    .await
-}
-
 #[derive(Default)]
 pub(super) struct ListOptions<'a> {
     pub matcher: Option<&'a ignore::gitignore::Gitignore>,
@@ -2027,11 +1979,14 @@ impl std::error::Error for OtherService {}
 /// turn a flat listing into an unbounded walk.
 const LOOKAHEAD_PROBES: usize = 4;
 
-/// Like [`list`], optionally keeping each object's LIST timestamp. With
-/// `matcher`, ignored objects are left out and counted, and an ignored
-/// directory counts once however many objects it holds, as in a filesystem
-/// walk. The listing can then skip ignored directories without enumerating
-/// them.
+/// List every object under a literal prefix with the bounded parallel engine.
+/// `endpoint` is the custom endpoint the client uses, if any: it decides
+/// whether a listing may be divided (`listing::lists_in_byte_order`).
+///
+/// This can keep each object's LIST timestamp. With `matcher`, ignored objects
+/// are left out and counted, and an ignored directory counts once however many
+/// objects it holds, as in a filesystem walk. The listing can then skip ignored
+/// directories without enumerating them.
 pub(super) async fn list_limited(
     client: &Client,
     endpoint: Option<&str>,

@@ -1970,6 +1970,16 @@ impl Engine {
         }
     }
 
+    /// For any listing of the destination. Its requests are among those of the copy.
+    pub(super) fn destination_listing(&self) -> client::ListOptions<'_> {
+        client::ListOptions {
+            requests: Some(&self.tuning.requests),
+            pending: (self.request_limits() != (None, None)).then_some(&self.pending_listings),
+            ahead: Some(self.tuning.ahead()),
+            ..Default::default()
+        }
+    }
+
     /// Learn which planned destination keys exist, so that new ones need no
     /// HEAD. Pruning lists the destination first, everything under `pruned`
     /// included. Otherwise, where the copy lists its destination, this puts

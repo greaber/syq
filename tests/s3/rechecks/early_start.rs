@@ -801,6 +801,31 @@ fn a_request_limit_holds_for_a_listing_in_ranges_beside_copies() {
     assert_eq!(store.state.most.load(Ordering::Relaxed), 4);
 }
 
+/// So does listing the destination to prune it, while the source's service has not yet
+/// answered a request that the copy no longer needs.
+#[test]
+fn a_request_limit_holds_for_pruning_beside_a_late_answer() {
+    let source = (0..1200).map(|f| format!("d/sub/{f:05}"));
+    let there = (0..5400).map(|f| format!("copy/sub/{f:05}"));
+    let keys: Vec<_> = source.chain(there).collect();
+    let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+    for ways in WAYS {
+        let store = listed_in(ways, &keys, 0);
+        store.state.slow.store(20, Ordering::Relaxed);
+        store.hold_all(|state, request, _| {
+            let log = state.log.lock().unwrap();
+            let pages = log.iter().filter(|entry| entry.starts_with("LIST copy/"));
+            request != "LIST d/" || pages.count() >= 4
+        });
+        let prune = ["--prune-before", "--dry-run", "--where=src.name = '00000'"];
+        let limit = "--resource-limits=s3-requests=3";
+        store.between(&[&["--srcs-in", "d", limit][..], &prune].concat());
+        let (log, most) = (store.log(), store.state.most.load(Ordering::Relaxed));
+        assert!(log.iter().any(|entry| entry == "LIST d/"), "{ways} {log:?}");
+        assert!(most <= 3, "{ways}: {most}");
+    }
+}
+
 /// A large prefix gets more requests at a time than other listings, but not more than the
 /// user allows.
 #[test]
