@@ -187,20 +187,23 @@ class ReportTests(unittest.TestCase):
 
     def test_an_error_that_a_program_raises_itself_stays_as_it_is(self) -> None:
         executable = self.syq(results=records(0), exit_code=0)
-        for own in [syq.SyqOutputError("mine"), syq.SyqProtocolError("mine")]:
+        for kind in [syq.SyqOutputError, syq.SyqProtocolError]:
+            raised: list[syq.SyqError] = []
+
             def look(event: object) -> None:
-                raise own
+                raised.append(kind("mine"))
+                raise raised[-1]
 
             async def later(event: object) -> None:
-                raise own
+                look(event)
 
             copy = lambda client: client.cp("a", into="b", on_event=look)
-            runs = [*self.both(executable, copy)]
             slow = lambda client: client.cp("a", into="b", on_event=later)
-            runs.append([*self.both(executable, slow)][1])
-            for run in runs:
-                self.assertIs(self.fails(type(own), run, None), own)
-                self.assertIsNone(getattr(own, "returncode", None))
+            for run in [*self.both(executable, copy), [*self.both(executable, slow)][1]]:
+                error = self.fails(kind, run, None)
+                self.assertIs(error, raised[-1])
+                self.assertIsNone(getattr(error, "returncode", None))
+            self.assertEqual(len(raised), 3)
 
     def test_a_result_has_the_link_though_the_copy_succeeded(self) -> None:
         for stderr, link in [(NOISY, LINK), ("", None)]:
