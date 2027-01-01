@@ -2041,6 +2041,10 @@ fn serve(
         let query = url
             .query_pairs()
             .collect::<std::collections::HashMap<_, _>>();
+        if fault == "listing-exists" && method == "HEAD" {
+            // Only the listing can establish that this directory exists.
+            assert_eq!(url.path(), "/bucket/data");
+        }
         if method == "HEAD"
             && (url.path() == "/bucket/data"
                 || fault.starts_with("listing-budget")
