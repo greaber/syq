@@ -49,6 +49,8 @@ const HASH_RESPONSE_OVERHEAD: u64 = 24;
 /// One file's fingerprint and framing in an `ExistingHashes` response.
 const EXISTING_HASHES_OVERHEAD: u64 = 64;
 const COMPRESS_MIN: usize = 512;
+/// Four little-endian length bytes followed by a compression flag.
+const FRAME_HEADER_LEN: usize = 5;
 const WIRE_PREAMBLE_MAGIC: &[u8; 8] = b"SYQWIRE\0";
 const WIRE_PREAMBLE_FIXED_LEN: usize = WIRE_PREAMBLE_MAGIC.len() + 2;
 const MAX_BUILD_IDENTITY_BYTES: usize = 512;
@@ -3624,6 +3626,8 @@ impl<W: Write> postcard::ser_flavors::Flavor for MessageOutput<'_, W> {
 
 pub(crate) struct FrameWriter<W: Write> {
     w: BufWriter<W>,
+    /// A raw write failed and the transport may have accepted a frame prefix.
+    incomplete_frame: bool,
     pub compress: bool,
     preamble_written: bool,
     /// Bytes sent once before the preamble: an enrolled receiver's
@@ -3639,7 +3643,18 @@ pub(crate) struct FrameWriter<W: Write> {
 impl<W: Write> FrameWriter<W> {
     /// Flush before wrapping an already-authenticated control transport.
     pub(crate) fn into_inner(self) -> io::Result<W> {
+        self.check_writable()?;
         self.w.into_inner().map_err(|error| error.into_error())
+    }
+
+    fn check_writable(&self) -> io::Result<()> {
+        if self.incomplete_frame {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "previous frame write failed",
+            ));
+        }
+        Ok(())
     }
 
     pub fn new(w: W, compress: bool) -> Self {
@@ -3651,6 +3666,7 @@ impl<W: Write> FrameWriter<W> {
     pub(crate) fn with_admission(w: W, compress: bool, admission: Vec<u8>) -> Self {
         FrameWriter {
             w: BufWriter::with_capacity(1 << 20, w),
+            incomplete_frame: false,
             compress,
             preamble_written: false,
             admission,
@@ -3671,6 +3687,7 @@ impl<W: Write> FrameWriter<W> {
 
     /// Returns whether there may have been any.
     pub(crate) fn release(&mut self) -> io::Result<bool> {
+        self.check_writable()?;
         let held = std::mem::take(&mut self.holds);
         if held {
             self.w.flush()?;
@@ -3707,6 +3724,7 @@ impl<W: Write> FrameWriter<W> {
     pub fn with_preamble_written(w: W, compress: bool) -> Self {
         FrameWriter {
             w: BufWriter::with_capacity(1 << 20, w),
+            incomplete_frame: false,
             compress,
             preamble_written: true,
             admission: Vec::new(),
@@ -3717,6 +3735,7 @@ impl<W: Write> FrameWriter<W> {
     }
 
     pub fn write_preamble(&mut self) -> io::Result<()> {
+        self.check_writable()?;
         if self.preamble_written {
             return Ok(());
         }
@@ -3749,7 +3768,7 @@ impl<W: Write> FrameWriter<W> {
         Ok(())
     }
 
-    fn write_frame_header(&mut self, body_size: usize, flag: u8) -> io::Result<()> {
+    fn frame_header(body_size: usize, flag: u8) -> io::Result<[u8; FRAME_HEADER_LEN]> {
         let len = body_size
             .checked_add(1)
             .filter(|len| *len <= MAX_FRAME)
@@ -3757,8 +3776,8 @@ impl<W: Write> FrameWriter<W> {
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "outgoing frame exceeds limit")
             })?;
-        self.w.write_all(&len.to_le_bytes())?;
-        self.w.write_all(&[flag])
+        let [a, b, c, d] = len.to_le_bytes();
+        Ok([a, b, c, d, flag])
     }
 
     pub fn write_msg<T: Serialize + SizeHint>(&mut self, msg: &T) -> io::Result<()> {
@@ -3769,7 +3788,7 @@ impl<W: Write> FrameWriter<W> {
             let size = postcard::experimental::serialized_size(msg)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
             Self::check_message_size(size, msg.frame_limit())?;
-            self.write_frame_header(size, 0)?;
+            self.w.write_all(&Self::frame_header(size, 0)?)?;
             let mut error = None;
             let result = postcard::serialize_with_flavor(
                 msg,
@@ -3787,15 +3806,19 @@ impl<W: Write> FrameWriter<W> {
             return self.end_message();
         }
         self.compression.set_content(msg.content());
-        let payload = Self::serialize(msg)?;
-        self.write_payload(payload)
+        let frame = Self::serialize_frame(msg)?;
+        self.write_serialized(frame)
     }
 
-    fn serialize<T: Serialize + SizeHint>(msg: &T) -> io::Result<Vec<u8>> {
-        let payload = postcard::to_extend(msg, Vec::with_capacity(msg.size_hint()))
+    fn serialize_frame<T: Serialize + SizeHint>(msg: &T) -> io::Result<Vec<u8>> {
+        // Leave room for a raw frame header. When the payload is sent as is
+        // this lets the transport take the entire frame in one write.
+        let mut frame = Vec::with_capacity(FRAME_HEADER_LEN + msg.size_hint());
+        frame.resize(FRAME_HEADER_LEN, 0);
+        let frame = postcard::to_extend(msg, frame)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        Self::check_message_size(payload.len(), msg.frame_limit())?;
-        Ok(payload)
+        Self::check_message_size(frame.len() - FRAME_HEADER_LEN, msg.frame_limit())?;
+        Ok(frame)
     }
 
     /// As `write_msg`, but free the message once it is encoded, so that its
@@ -3806,9 +3829,9 @@ impl<W: Write> FrameWriter<W> {
         }
         self.write_preamble()?;
         self.compression.set_content(msg.content());
-        let payload = Self::serialize(&msg)?;
+        let frame = Self::serialize_frame(&msg)?;
         drop(msg);
-        self.write_payload(payload)
+        self.write_serialized(frame)
     }
 
     /// Return a local range's allocation to its producer after writing.
@@ -3818,10 +3841,10 @@ impl<W: Write> FrameWriter<W> {
             self.write_owned(req)?;
             return Ok(None);
         }
-        let payload = if self.compress {
+        let frame = if self.compress {
             self.write_preamble()?;
             self.compression.set_content(Content::PartOfFile);
-            Some(Self::serialize(&req)?)
+            Some(Self::serialize_frame(&req)?)
         } else {
             self.write_msg(&req)?;
             None
@@ -3830,38 +3853,40 @@ impl<W: Write> FrameWriter<W> {
             unreachable!("matched above")
         };
         let mut buffer = data.into_recyclable_vec();
-        if let Some(payload) = payload {
+        if let Some(frame) = frame {
+            let size = frame.len() - FRAME_HEADER_LEN;
             // Use the source allocation instead of keeping a third block per
             // worker. A long header or a tight buffer uses the usual scratch.
             if let Some(scratch) = buffer.as_mut().filter(|buf| {
-                payload.len() > COMPRESS_MIN
+                size > COMPRESS_MIN
                     && self
                         .compression
-                        .output_bound(payload.len())
+                        .output_bound(size)
                         .is_ok_and(|n| n <= buf.capacity())
             }) {
                 let len = scratch.len();
                 self.compression.swap_output(scratch);
-                let result = self.write_frame(payload);
+                let result = self.write_frame(frame);
                 self.compression.swap_output(scratch);
                 scratch.truncate(len);
                 result?;
             } else {
-                self.write_payload(payload)?;
+                self.write_serialized(frame)?;
             }
         }
         Ok(buffer)
     }
 
-    fn write_payload(&mut self, payload: Vec<u8>) -> io::Result<()> {
-        self.write_frame(payload)?;
+    fn write_serialized(&mut self, frame: Vec<u8>) -> io::Result<()> {
+        self.write_frame(frame)?;
         self.compression.finish_frame();
         Ok(())
     }
 
-    fn write_frame(&mut self, payload: Vec<u8>) -> io::Result<()> {
+    fn write_frame(&mut self, mut frame: Vec<u8>) -> io::Result<()> {
+        let payload = &frame[FRAME_HEADER_LEN..];
         let encoded = if self.compress && payload.len() > COMPRESS_MIN {
-            self.compression.encode(&payload).ok().flatten()
+            self.compression.encode(payload).ok().flatten()
         } else {
             None
         };
@@ -3869,20 +3894,33 @@ impl<W: Write> FrameWriter<W> {
         // Time only the write and flush, excluding serialization/compression.
         // Tiny messages do not provide useful bandwidth evidence.
         let start = (self.compress && payload.len() >= 64 << 10).then(std::time::Instant::now);
-        self.write_frame_header(len, flag)?;
+        let header = Self::frame_header(len, flag)?;
         if flag == 0 {
-            self.w.write_all(&payload)?;
+            frame[..FRAME_HEADER_LEN].copy_from_slice(&header);
+            // An unheld message is flushed immediately. Skip the copy
+            // through BufWriter only when it has no earlier bytes to send.
+            let result = if self.holds || !self.w.buffer().is_empty() {
+                self.w.write_all(&frame)
+            } else {
+                self.w.get_mut().write_all(&frame)
+            };
+            // A handler may try to send an error reply. Without a buffered
+            // suffix the peer could take that reply for the rest of this frame.
+            self.incomplete_frame = result.is_err();
+            result?;
         } else {
-            drop(payload);
+            drop(frame);
+            self.w.write_all(&header)?;
             self.w.write_all(self.compression.output(len))?;
         }
         self.end_message()?;
         let before = self.compression.name();
         if let Some(start) = start {
-            self.compression.observe_write(len + 5, start.elapsed());
+            self.compression
+                .observe_write(len + FRAME_HEADER_LEN, start.elapsed());
         }
         if self.compress {
-            self.compression.sent(len + 5);
+            self.compression.sent(len + FRAME_HEADER_LEN);
         }
         if self.compression.name() != before && crate::output::debug() {
             crate::output::emit_diagnostic(format_args!(
