@@ -452,7 +452,13 @@ fn whole_file_hash_sees_a_resize_under_its_reader_thread() {
             let (worker, selections, _control) = registered_source_worker(&[directory.path()]);
             let source = selections[0].join(b"source").unwrap();
             let error = worker
-                .scanned_file_hash(&source, 10 << 20, HashAlgorithm::Sha256, &mut resize)
+                .scanned_file_hash(
+                    &source,
+                    10 << 20,
+                    HashAlgorithm::Sha256,
+                    &mut None,
+                    &mut resize,
+                )
                 .unwrap_err();
             assert_eq!(error.to_string(), "file changed while hashing");
             continue;
@@ -480,7 +486,7 @@ fn a_scanned_file_is_hashed_whole_or_refused() {
     let (worker, selections, _control) = registered_source_worker(&[directory.path()]);
     let hash = |name: &str, size, algorithm| {
         let source = selections[0].join(name.as_bytes()).unwrap();
-        worker.scanned_file_hash(&source, size, algorithm, &mut |_, _| Ok(()))
+        worker.scanned_file_hash(&source, size, algorithm, &mut None, &mut |_, _| Ok(()))
     };
     for size in [0, 1, 4095, 4096, (1 << 20) - 1, 1 << 20, (8 << 20) + 1] {
         let contents: Vec<u8> = (0..size).map(|index| (index % 251) as u8).collect();
@@ -496,6 +502,42 @@ fn a_scanned_file_is_hashed_whole_or_refused() {
     }
 }
 
+#[test]
+fn scanned_file_hash_reuses_storage_but_never_the_previous_contents() {
+    use crate::hashing::HashAlgorithm;
+    let directory = crate::test_support::tempdir().unwrap();
+    let (worker, selections, _control) = registered_source_worker(&[directory.path()]);
+    let source = selections[0].join(b"file").unwrap();
+    let mut scratch = None;
+    let algorithm = HashAlgorithm::Blake3;
+    let mut address = None;
+    for (byte, len) in [
+        (1, 4),
+        (2, 4096),
+        (3, (1 << 20) + 1),
+        (4, 17),
+        (5, 0),
+        (6, (1 << 20) - 1),
+    ] {
+        let contents = vec![byte; len];
+        fs::write(directory.path().join("file"), &contents).unwrap();
+        let actual = worker
+            .scanned_file_hash(&source, len as u64, algorithm, &mut scratch, &mut |_, _| {
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(actual, algorithm.hash(&contents));
+        let buffer = scratch.as_ref().unwrap();
+        assert!(buffer.capacity() <= 1 << 20);
+        if len > 1 << 20 {
+            address = Some(buffer.as_ptr());
+        } else if let Some(address) = address {
+            assert_eq!(address, buffer.as_ptr());
+            assert_eq!(buffer.last(), Some(&3));
+        }
+    }
+}
+
 /// These say that they are empty. Two that differ must not compare as equal.
 #[cfg(target_os = "linux")]
 #[test]
@@ -507,7 +549,9 @@ fn a_file_with_more_than_its_size_says_is_refused() {
     let (worker, selections, _control) = registered_source_worker(&[&base]);
     let source = selections[0].join(b"status").unwrap();
     let error = worker
-        .scanned_file_hash(&source, 0, HashAlgorithm::Blake3, &mut |_, _| Ok(()))
+        .scanned_file_hash(&source, 0, HashAlgorithm::Blake3, &mut None, &mut |_, _| {
+            Ok(())
+        })
         .unwrap_err();
     assert_eq!(error.to_string(), "file changed while hashing");
 }
