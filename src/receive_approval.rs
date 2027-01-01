@@ -1130,6 +1130,11 @@ fn storage_request(
     {
         notes.push("deleting versions is permanent".to_owned());
     }
+    if request.deletes_temporary() == Some(true)
+        && (!request.delete || request.max_delete.is_some())
+    {
+        notes.push("may delete temporary objects of this or an earlier copy".to_owned());
+    }
     // An endpoint from the server's environment is invisible in the command.
     if let Some(endpoint) = &request.endpoint {
         if !command.iter().any(|arg| arg.starts_with(b"--s3-endpoint")) {
@@ -1747,6 +1752,11 @@ impl Queue {
         } else {
             format!("\nApproved object ACL headers: {:?}", request.acl)
         };
+        let temporary = match request.deletes_temporary() {
+            Some(true) => "; also deletes temporary objects of this or an earlier copy",
+            None => "; on Google Cloud Storage, also deletes temporary objects of this or an earlier copy",
+            Some(false) => "",
+        };
         // What the request permits and its warnings come before the paths,
         // which can be many.
         let description = format!("Bucket: {:?}\nEndpoint: {:?}\nCredential profile on this machine: {:?}\nPermission: {}{}{}.{removal}{permanence}{acl}\nRequested lifetime: {} seconds (credentials or provider policies may shorten it).\nIssued requests can be reused until expiry, even after this machine disconnects or receiving stops. Copy roots and aggregate limits do not apply. Source contents are not inspected.\nPaths:\n{scopes}{source}",
@@ -1754,13 +1764,10 @@ impl Queue {
             if request.upload { "read and upload" } else { "read" },
             if request.create_only { ", create-only writes" } else if request.upload { ", may overwrite" } else { "" },
             match (request.delete, request.max_delete) {
-                (true, Some(0)) => ", no object deletion (--max-delete 0)".to_owned(),
-                (true, Some(limit)) => format!(", may delete at most {limit} objects"),
+                (true, Some(0)) => format!(", no object deletion (--max-delete 0){temporary}"),
+                (true, Some(limit)) => format!(", may delete at most {limit} objects{temporary}"),
                 (true, None) => ", may delete".to_owned(),
-                (false, _) => ", no object deletion".to_owned(),
-            } + match request.may_delete_temporary() {
-                true => ", except for temporary objects of the copy on Google Cloud Storage",
-                false => "",
+                (false, _) => format!(", no object deletion{temporary}"),
             },
             request.lifetime);
         let StorageRequest {
@@ -3292,6 +3299,69 @@ mod tests {
         assert!(at("Paths:\n") < at("\"runs/49\""), "{details}");
         queue.decide(&summary.id, false, Kind::Storage).unwrap();
         assert!(task.join().unwrap().is_err());
+    }
+
+    /// An upload to Google Cloud Storage deletes what has a temporary name, whatever else
+    /// it may delete.
+    #[test]
+    fn storage_prompts_tell_of_temporary_objects() {
+        use crate::s3::authorization::{Request, Scope};
+        let google = Some("https://storage.googleapis.com");
+        let temporary = "also deletes temporary objects";
+        for (endpoint, upload, delete, max_delete, expected) in [
+            (google, true, false, None, Some("no object deletion; also")),
+            (google, true, true, Some(0), Some("(--max-delete 0); also")),
+            (google, true, true, Some(5), Some("at most 5 objects; also")),
+            (google, true, true, None, None),
+            (google, false, false, None, None),
+            (
+                None,
+                true,
+                false,
+                None,
+                Some("; on Google Cloud Storage, also"),
+            ),
+            (Some("https://storage.example"), true, false, None, None),
+        ] {
+            let request = Request {
+                bucket: "bucket".into(),
+                endpoint: endpoint.map(Into::into),
+                region: None,
+                profile: None,
+                scopes: vec![Scope {
+                    key: "runs".into(),
+                    descendants: true,
+                }],
+                source: None,
+                source_version: None,
+                removal: None,
+                acl: Default::default(),
+                upload,
+                delete,
+                create_only: false,
+                conditional: false,
+                lifetime: 60,
+                headers: Default::default(),
+                max_delete,
+            };
+            let queue = Arc::new(Queue::default());
+            let asking = Arc::clone(&queue);
+            let asked = request.clone();
+            let task = std::thread::spawn(move || {
+                let off = Notifications::Off;
+                asking.request_storage(&requester(), &[], "", &asked, off, || false)
+            });
+            wait_pending(&queue);
+            let summary = queue.snapshots().remove(0);
+            let details = summary.details_description(str::to_owned);
+            assert_eq!(details.contains(temporary), expected.is_some(), "{details}");
+            assert!(details.contains(expected.unwrap_or_default()), "{details}");
+            let StorageRequest { notes, .. } = storage_request(&[], &request);
+            let told = notes.iter().any(|note| note.contains("temporary objects"));
+            assert_eq!(told, expected.is_some() && endpoint == google, "{notes:?}");
+            queue.decide(&summary.id, false, Kind::Storage).unwrap();
+            assert!(task.join().unwrap().is_err());
+        }
     }
 
     #[test]

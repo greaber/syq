@@ -189,10 +189,13 @@ impl Request {
         self.endpoint.as_deref().is_some_and(super::is_google)
     }
 
-    /// Whether the service may be Google Cloud Storage, where an upload deletes what it
-    /// has made under a temporary name.
-    pub(crate) fn may_delete_temporary(&self) -> bool {
-        self.upload && (self.endpoint.is_none() || self.is_google())
+    /// Whether an upload may delete what it or an earlier one has made under a temporary
+    /// name, as on Google Cloud Storage. `None` if the endpoint is not known yet.
+    pub(crate) fn deletes_temporary(&self) -> Option<bool> {
+        match self.endpoint {
+            None if self.upload => None,
+            _ => Some(self.upload && self.is_google()),
+        }
     }
 
     /// Whether a large object that must be new has `key` until it is complete, on Google
@@ -209,7 +212,14 @@ impl Request {
     fn permits(&self, request: &Unsigned) -> Result<()> {
         let google = self.is_google();
         let bucket = request.bucket.as_deref().unwrap_or(&self.bucket);
-        let temporary = google && bucket == self.bucket && self.is_temporary(&request.key);
+        // An upload that may replace objects makes none under such a name. It only has to
+        // remove one that is left.
+        let protects = self.create_only || self.conditional;
+        let removes = matches!(request.method.as_str(), "HEAD" | "DELETE");
+        let temporary = google
+            && bucket == self.bucket
+            && (protects || removes)
+            && self.is_temporary(&request.key);
         let destination = temporary
             || bucket == self.bucket && self.scopes.iter().any(|s| s.contains(&request.key));
         let source = self.source.as_ref().is_some_and(|s| {
@@ -388,6 +398,7 @@ impl Request {
             anyhow::ensure!(
                 (bucket == self.bucket && key == request.key && !self.create_only)
                     || (google
+                        && protects
                         && bucket == self.bucket
                         && self.is_temporary(key)
                         && super::multipart::is_temporary_of(key, &request.key))
@@ -1122,6 +1133,11 @@ impl Authorization {
         }
         let authorization = self.clone();
         tokio::task::spawn_blocking(move || authorization.authorize(requests)).await?
+    }
+    /// What was prepared for the object `key` has been sent, as often as needed.
+    pub(super) fn forget(&self, key: &str) {
+        let mut ahead = self.ahead.lock().unwrap();
+        ahead.retain(|request, _| request.key != key);
     }
     /// Every request signed so far.
     #[cfg(test)]

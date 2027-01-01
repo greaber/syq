@@ -1613,10 +1613,18 @@ async fn a_copy_to_google_that_protects_objects_is_signed_as_google_needs_it() {
     };
     let signer = signer_for(GOOGLE, plain).await;
     assert!(signer.sign(&put("allowed/file")).is_ok());
-    for request in steps(TEMPORARY).iter().chain(&steps(BESIDE)) {
-        assert!(signer.sign(request).is_ok(), "{request:?}");
+    for request in steps(BESIDE) {
+        let removes = matches!(request.method.as_str(), "HEAD" | "DELETE");
+        assert_eq!(signer.sign(&request).is_ok(), removes, "{request:?}");
     }
-    assert!(signer.sign(&version("DELETE", "allowed/file")).is_err());
+    assert!(signer.sign(&version("DELETE", TEMPORARY)).is_ok());
+    for request in [
+        version("DELETE", "allowed/file"),
+        copy(TEMPORARY, "allowed/file"),
+        copy(BESIDE, "allowed"),
+    ] {
+        assert!(signer.sign(&request).is_err(), "{request:?}");
+    }
     let download = Request {
         upload: false,
         conditional: true,

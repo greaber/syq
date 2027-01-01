@@ -14,7 +14,7 @@ use super::{
     metadata_copy::copy_source,
     Options,
 };
-use crate::fsops::{base32, is_partial_name, is_stage_directory_name, PARTIAL_MARKER};
+use crate::fsops::{base32, is_partial_name, PARTIAL_MARKER};
 use anyhow::{Context, Result};
 use aws_sdk_s3::{
     error::{ErrorMetadata, ProvideErrorMetadata, SdkError},
@@ -93,8 +93,7 @@ pub(super) fn fits(options: &Options, upload: &str, must_be_new: bool) -> bool {
 
 /// Whether a key looks like the temporary name of an upload.
 pub(super) fn is_temporary(key: &str) -> bool {
-    let name = OsStr::new(&key[parent(key).len()..]);
-    is_partial_name(name) && !is_stage_directory_name(name)
+    is_partial_name(OsStr::new(&key[parent(key).len()..]))
 }
 
 /// Whether `temporary` is the name that an upload for `key` can have meanwhile.
@@ -193,8 +192,11 @@ pub(super) async fn complete(
         })?;
     }
     let made = (&*place.key, version);
-    let copied = rename(client, bucket, made, key, must_be_new).await?;
-    let etag = copied.copy_object_result.and_then(|result| result.e_tag);
+    let copied = rename(client, bucket, made, key, must_be_new).await;
+    if let Some(signer) = signer {
+        signer.forget(&place.key);
+    }
+    let etag = copied?.copy_object_result.and_then(|result| result.e_tag);
     Ok(Completed::builder().set_e_tag(etag).build())
 }
 

@@ -790,10 +790,11 @@ signs nothing else:
   can delete only with `--prune` or `--prune-before`, and then no more objects
   than `--max-delete` allows: the signing machine counts the deletions it
   signs and refuses the rest. With `--dry-run` it can only read. On Google Cloud
-  Storage, an upload can also create, read and delete objects with the
+  Storage, an upload can also delete objects with the
   [temporary names](object-storage.md#new-objects-on-google-cloud-storage) that
-  syq gives to large files under these paths. They don't count for
-  `--max-delete`.
+  syq gives to large files under these paths, which don't count for
+  `--max-delete`. One that protects existing objects can create and read them
+  too.
 
 Because the signing machine does not see the server's files, `--where`,
 `--ignore`, and `--copy-if` do not narrow what is signed: a compromised server

@@ -76,6 +76,8 @@ fn a_temporary_name_is_never_too_long() {
         ("ü".repeat(LONGEST_KEY / 2), true),
         (format!("dir/{}", "🙂".repeat(255)), true),
         (format!("{}/file", "x".repeat(limit - 2)), true),
+        // Nothing of the name is left.
+        (format!("{}/file", "x".repeat(limit - 1)), true),
         // It would be in another directory.
         (format!("{}/file", "x".repeat(limit)), false),
         (format!("{}/file", "x".repeat(LONGEST_KEY - 5)), false),
@@ -83,9 +85,10 @@ fn a_temporary_name_is_never_too_long() {
         assert_eq!(New::of(&google, &key, true).is_ok(), fits, "{key}");
         assert!(New::of(&google, &key, false).is_ok());
         let temporary = temporary_key(&key, RANDOM);
+        assert_eq!(is_temporary_of(&temporary, &key), fits, "{key}");
         assert!(temporary.len() <= LONGEST_KEY, "{temporary}");
         let name = &temporary[parent(&temporary).len()..];
-        let right = (added + 1..=LONGEST_NAME).contains(&name.len());
+        let right = (added..=LONGEST_NAME).contains(&name.len());
         assert!(right || !fits, "{name}");
         assert!(temporary.ends_with(RANDOM));
     }
