@@ -54,10 +54,11 @@ fn in_flight(size: u64, answers: f64, answer: Duration) -> usize {
     let takes = answers * answer.as_secs_f64() + size / CONNECTION;
     (PATH * takes / size) as usize
 }
-/// How often that is for an upload to a service nearby. Small files cost their connections
-/// much more than they cost the path, so fewer pay at once.
+/// `answers` for an upload over a short round trip, fitted to what was fastest on several
+/// services. With [`UPLOAD_WAITS`], files under a megabyte would start with so many at once
+/// that they lose packets.
 fn upload_waits(size: u64) -> f64 {
-    (0.25 + 1.5 * size as f64 / (1 << 20) as f64).min(2.0)
+    (0.25 + 1.75 * size as f64 / SMALL_UPLOAD as f64).min(UPLOAD_WAITS)
 }
 /// The same over a longer round trip.
 const UPLOAD_WAITS: f64 = 2.0;
@@ -485,19 +486,17 @@ impl Engine {
         let mut kept = 0u64;
         let mut multipart = BTreeMap::<usize, usize>::new();
         self.tuning.usual_parts();
-        // How many of the first files seem to be there already. Small ones that need a question
-        // each, whatever a listing says, count as well: it may be all that they need.
-        let mut there = 0u64;
-        let trusts = super::discovery::trusts_absence(&self.args);
+        // How many of the first files seem to be there already, and how many are known not to.
+        let (mut there, mut absent) = (0u64, 0u64);
         for (i, size) in sizes.enumerate() {
             self.count(&mut mix, size);
             if mix.count <= FIRST_FILES {
                 let same = |n| n == size || self.args.ignore_existing;
-                there += u64::from(match listed(i) {
-                    Some(Listed::Present(n) | Listed::Copied(n)) => same(n),
-                    Some(Listed::Unknown) => size < SMALL_UPLOAD && !trusts,
-                    _ => false,
-                });
+                match listed(i) {
+                    Some(Listed::Present(n) | Listed::Copied(n)) => there += u64::from(same(n)),
+                    Some(Listed::Absent) => absent += 1,
+                    _ => {}
+                }
             }
             if size <= kept_limit {
                 kept = kept.saturating_add(u64::from(crate::s3::file_body::held_size(size)));
@@ -678,8 +677,13 @@ impl Engine {
         } else {
             self.initial_requests(tiny, small_upload, single_request, capacity)
         };
-        // For files that are there already, an upload mostly takes a question.
-        let are_new = 2 * there <= count.min(FIRST_FILES);
+        // For files that are there already, an upload mostly takes a question. Many small ones
+        // can be asked about at once, so these have to be known to be new.
+        let first = count.min(FIRST_FILES);
+        let are_new = match average < SMALL_UPLOAD {
+            true => 2 * absent >= first,
+            false => 2 * there <= first,
+        };
         let suits = match route {
             _ if !copying => None,
             Route::Upload if single_request && are_new => self.first_uploads(average),

@@ -1112,7 +1112,8 @@ impl Engine {
                 }
                 let workers = match early {
                     Some(workers) => workers,
-                    None => self.object_workers(sizes())?,
+                    // What was there already has been left out.
+                    None => self.batch_workers(sizes(), |_| Some(Listed::Absent))?,
                 };
                 parallel(prepared, workers, |(key, label, kind, expected, work)| {
                     let engine = self.clone();
