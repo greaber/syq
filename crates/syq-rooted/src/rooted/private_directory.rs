@@ -61,7 +61,7 @@ impl Root {
 
 impl PrivateDirectory {
     fn open(entry: Entry, account: u32) -> Result<Self> {
-        let directory = open_directory_at(&entry.parent, entry.name.as_bytes())?;
+        let directory = open_directory_at(&entry.parent, &entry.name)?;
         let metadata = directory.metadata()?;
         ensure!(
             metadata.mode() & 0o077 == 0,
