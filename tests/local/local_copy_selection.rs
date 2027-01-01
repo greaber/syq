@@ -338,6 +338,8 @@ fn ordinary_local_batches_let_the_receiver_read_the_larger_files() {
     for (dst, args) in [
         ("parallel", &["--performance-tuning=workers=4"][..]),
         ("automatic", &[]),
+        ("hash", &["--compare", "hash"]),
+        ("tuned", &["--performance-tuning=batch-files=128"]),
         ("one", &["--performance-tuning=workers=1"]),
         ("two", &["--performance-tuning=workers=2"]),
         ("cap", &["--resource-limits=workers=2"]),
@@ -412,10 +414,19 @@ fn ordinary_local_batches_recheck_the_source_before_using_its_permissions() {
     if !batches_checked_files(&t) || mount.facts().kind == "btrfs" {
         return;
     }
-    let file = t.path("src/file");
-    write(&file, &prng(32768, 1));
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o664)).unwrap();
-    set_mtime(&file, 1_600_000_000);
+    // Give each worker a file. With only one active worker the sender reads.
+    let files = ["a", "b", "c", "d"];
+    let replacement = prng(32768, 2);
+    for name in files {
+        let file = t.path(&format!("src/{name}"));
+        let next = t.path(name);
+        write(&file, &prng(32768, 1));
+        write(&next, &replacement);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o664)).unwrap();
+        fs::set_permissions(&next, fs::Permissions::from_mode(0o600)).unwrap();
+        set_mtime(&file, 1_600_000_000);
+        set_mtime(&next, 1_600_000_000);
+    }
     let (ready, go_on) = (t.path("ready"), t.path("go-on"));
     let mut copy = Command::new(env!("CARGO_BIN_EXE_syq"))
         .args([
@@ -440,19 +451,22 @@ fn ordinary_local_batches_recheck_the_source_before_using_its_permissions() {
         .iter()
         .map(|p| fs::metadata(p).unwrap().mode() & 0o077)
         .collect();
-    fs::rename(&file, t.path("old")).unwrap();
-    let replacement = prng(32768, 2);
-    write(&file, &replacement);
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
-    set_mtime(&file, 1_600_000_000);
+    // All workers pause before publishing. Replace each file, whichever
+    // of them was the first one staged.
+    for name in files {
+        fs::rename(t.path(name), t.path(&format!("src/{name}"))).unwrap();
+    }
     release_confinement_barrier(&go_on);
     let out = copy.wait_with_output().unwrap();
     assert_output_ok(&out);
-    assert_eq!(modes, [0]);
+    assert!(!modes.is_empty());
+    assert!(modes.iter().all(|&m| m == 0), "{modes:?}");
     assert!(taken_and_read(&t)[0] > 0);
-    let dst = t.path("out/file");
-    assert_eq!(read(&dst), replacement);
-    assert_eq!(fs::metadata(dst).unwrap().mode() & 0o777, 0o600);
+    for name in files {
+        let dst = t.path(&format!("out/{name}"));
+        assert_eq!(read(&dst), replacement);
+        assert_eq!(fs::metadata(dst).unwrap().mode() & 0o777, 0o600);
+    }
 }
 
 #[cfg(all(debug_assertions, target_os = "linux"))]

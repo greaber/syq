@@ -1640,12 +1640,9 @@ impl Worker {
                     let count = requests.len();
                     let mut portion = None;
                     if count > 0 {
-                        // Mixed local reads can stop early too. The receiver
-                        // reads its files only after this reply.
-                        if self.opts.same_host
-                            && self.sharing.is_some()
-                            && (count == group.len() || copies.contains(&Some(SmallCopy::Read)))
-                        {
+                        // A timed sender read can return an unread suffix.
+                        // Only time groups it reads in full.
+                        if self.opts.same_host && self.sharing.is_some() && count == group.len() {
                             portion = self.sched.read_portion().map(|limit| Portion {
                                 limit,
                                 since: std::time::Instant::now(),
@@ -1681,7 +1678,7 @@ impl Worker {
                     match small_blocks(response, least..=count) {
                         Ok(blocks) => {
                             if let Some(portion) = portion {
-                                self.end_portion(portion, &mut group, blocks.len(), &copies);
+                                self.end_portion(portion, &mut group, blocks.len());
                             }
                             (blocks, waited)
                         }
@@ -1720,7 +1717,7 @@ impl Worker {
                 let mut listed = listed.into_iter();
                 // While measuring storage, leave the next reads available
                 // to idle workers until this receiver is ready for more.
-                let receiver_reads = count < group.len()
+                let receiver_reads = count < copies.len()
                     && self.sched.read_portion().is_some()
                     && copies.contains(&Some(SmallCopy::Read));
                 let mut puts = Vec::new();
@@ -1918,6 +1915,19 @@ impl Worker {
             && matches!(job.target_condition, TargetCondition::Any)
     }
 
+    fn small_read_device(&self, jobs: &[WorkerJob], timed: bool) -> Option<u64> {
+        let device = self.opts.small_file_copies.get()?.read_from?;
+        // A worker or two benefit from the sender reading ahead.
+        // During tuning, keep mixed groups on the sender so a timed
+        // read can stop anywhere and hand back the unread suffix.
+        (self.gate.active() > 2
+            && (!timed
+                || jobs.iter().all(|job| {
+                    Self::reads_small(Some(device), job) && !self.opts.has_expected_for(job)
+                })))
+        .then_some(device)
+    }
+
     /// Which small files the receiver takes from their sources instead of
     /// being sent their contents. Larger files can use `CopyLocal`.
     fn small_copies(&self, jobs: &[WorkerJob]) -> Vec<Option<SmallCopy>> {
@@ -1934,19 +1944,20 @@ impl Worker {
         if !policy.allows_receiver_copy() {
             return vec![None; jobs.len()];
         }
-        // Let the sender measure storage latency before moving reads,
-        // and keep its read-ahead when few workers are running. Even
-        // a fixed worker count may have run into a resource limit.
-        let device = which.read_from.filter(|_| {
-            if self.sched.read_portion().is_some() {
-                self.gate.active() > 2 && self.batch_budget.fast_reads
-            } else {
-                self.gate.resource_limit() > 2
-            }
-        });
+        // Let the sender time its first read before moving a group.
+        let timed = self.sched.read_portion().is_some();
+        let device = if timed
+            && (!self.batch_budget.fast_reads || jobs.len() > crate::sched::SLOW_PORTION_FILES)
+        {
+            None
+        } else {
+            self.small_read_device(jobs, timed)
+        };
         let unclonable = which
             .clone_all
             .then(|| self.opts.unclonable_devices.lock().unwrap());
+        // More workers may have joined since we formed the groups.
+        let mut left = crate::sched::SLOW_PORTION_FILES;
         let source = |job: &WorkerJob| {
             if job.entry.size == 0 || job.inplace || job.not_cloned {
                 return None;
@@ -1959,7 +1970,9 @@ impl Worker {
                 || (which.checked_from == Some(job.entry.dev) && self.opts.has_expected_for(job))
             {
                 Some(SmallCopy::TryClone)
-            } else if Self::reads_small(device, job) && !self.opts.has_expected_for(job) {
+            } else if left > 0 && Self::reads_small(device, job) && !self.opts.has_expected_for(job)
+            {
+                left -= 1;
                 Some(SmallCopy::Read)
             } else {
                 None
@@ -1989,34 +2002,17 @@ impl Worker {
 
     /// A read of `group` ended after so many files. Let any worker read the
     /// rest, and tell the tuner about slow ones.
-    fn end_portion(
-        &mut self,
-        portion: Portion,
-        group: &mut std::ops::Range<usize>,
-        files: usize,
-        copies: &[Option<SmallCopy>],
-    ) {
+    fn end_portion(&mut self, portion: Portion, group: &mut std::ops::Range<usize>, files: usize) {
         let took = portion.since.elapsed();
         self.batch_budget.note_read(files, took, portion.limit);
         if took >= portion.limit {
             self.sched
                 .note_slow_read(portion.since, portion.delivered, files);
         }
-        // Only the files the sender read have a block in the reply.
-        // Split just before its first unanswered request, keeping the
-        // receiver's intervening files with the answered requests.
-        if files == group.len() {
-            return;
-        }
-        let next = copies
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.is_none())
-            .nth(files);
-        if let (Some(batch), Some((next, _))) = (&self.sharing, next) {
-            let unread = group.start + next;
-            self.sched.return_unread(batch, unread..group.end);
-            group.end = unread;
+        let read = group.start + files;
+        if let Some(batch) = self.sharing.as_ref().filter(|_| read < group.end) {
+            self.sched.return_unread(batch, read..group.end);
+            group.end = read;
         }
     }
 
@@ -2069,14 +2065,9 @@ impl Worker {
         // are tiny.
         let local_checks = self.opts.same_host && !self.opts.mapping_expected_hashes.is_empty();
         let mut checks = 0;
-        // A slow read by the receiver keeps this group busy. Leave
-        // the next few files available to other workers. Allow for
-        // workers joining after the groups have been formed.
-        let device = self
-            .opts
-            .small_file_copies
-            .get()
-            .and_then(|it| it.read_from);
+        // Limit how much a slow receiver can hold. Keep the sender's
+        // usual groups intact when it reads a mix of files for the tuner.
+        let device = self.small_read_device(&jobs, self.sched.read_portion().is_some());
         let mut reads = 0;
         let mut groups = Vec::new();
         let mut start = 0;
