@@ -1029,8 +1029,8 @@ fn a_longer_way_is_not_a_cost() {
         assert_eq!(cost_without(&at, &replaced(odd)), cost(&times), "{odd}");
     }
     // If it is not known how far away they are, they seem to cost what the later half took longer.
-    let ahead = Ahead::default();
-    let ready = times.iter().map(|(_, ready)| Some(Instant::now() + *ready));
+    let (ahead, start) = (Ahead::default(), Instant::now());
+    let ready = times.iter().map(|(_, ready)| Some(start + *ready));
     ahead.ready(ready.collect(), millis(4), Duration::ZERO, true);
     let unknown = ahead.cost().unwrap().all.unwrap() * 1e6;
     assert!((1500.0..2000.0).contains(&unknown), "{unknown}");
