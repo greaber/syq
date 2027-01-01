@@ -719,6 +719,24 @@ mod uploads {
         assert_eq!(stalled(), Duration::ZERO);
     }
 
+    /// The service says for a while that it is at work on something else.
+    #[tokio::test(start_paused = true)]
+    async fn beside_an_answer_that_trickles_in_are_no_stall() {
+        let copy = Copy::new(|_, _| Reply::Works(15));
+        let waiting = whole(None);
+        let complete = copy.client.complete_multipart_upload().bucket("bucket");
+        let complete = complete.key("key").upload_id("id").customize();
+        let complete = complete.config_override(long_response_timeouts());
+        complete.send().await.unwrap();
+        assert!(copy.said.start.elapsed() >= Duration::from_secs(15));
+        // It counts from the end of that.
+        copy.said.until(24).await;
+        assert_eq!(copy.said.all(), []);
+        copy.said.until(28).await;
+        copy.said.once();
+        drop(waiting);
+    }
+
     /// A connection that syq has given up can keep what it still has to send.
     #[tokio::test(start_paused = true)]
     async fn wait_whatever_became_of_others() {
