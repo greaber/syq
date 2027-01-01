@@ -40,6 +40,7 @@ import os
 from pathlib import Path
 import random
 import select
+import signal
 from statistics import median
 import subprocess
 import sys
@@ -308,6 +309,13 @@ def main():
         binary = directory / commit[:12]
         if commit[:12] not in subprocess.check_output([binary, "--version"], text=True):
             parser.error(f"{binary} must be built from {commit}")
+
+    # Unwind check_output and TemporaryDirectory when a job runner
+    # terminates this process alone. A large trial uses 2 GiB of RAM disk.
+    def interrupted(signum, _frame):
+        sys.exit(128 + signum)
+
+    signal.signal(signal.SIGTERM, interrupted)
     results = {name: [] for name in names}
     for i in range(4):
         for name in names if i % 2 == 0 else reversed(names):

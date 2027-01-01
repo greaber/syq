@@ -16,15 +16,19 @@ Examples from a checkout with a release build:
     scripts/test_network.py --ssh --rtt .58 --up-mbit 1000 --down-mbit 1000 ssh far true
     scripts/test_network.py --ssh --rtt 106 --block udp ssh far true
 
-Use absolute paths for remote files. $HOME holds up to 256 MiB in a
-temporary filesystem. For larger transfers create a fresh directory in
-/dev/shm or on disk and clean up your own files. End the command to reset
-the network, SSH sessions, helper installation and default history. Use
-one invocation to exercise reuse. For a cold login to an installed helper,
-prepare the helper first, then give the next command fresh TMPDIR and
-XDG_RUNTIME_DIR directories under /run/home. Keep their names short
-for OpenSSH control sockets. To reset tuning history as well, give
-the command a fresh XDG_CACHE_HOME.
+Use absolute paths for remote files. The temporary home holds 256 MiB,
+including TMPDIR on both peers and any installed helper. For larger files
+create a fresh directory in /dev/shm or on disk. Clean it up from
+outside the lab. Stopping the launcher can kill the entire process
+tree before the command runs its cleanup handlers.
+
+End the command to reset the network, SSH sessions, helper installation
+and default history. Use one invocation to exercise reuse.
+
+For a cold login to an installed helper, prepare the helper first.
+Give the next command fresh TMPDIR and XDG_RUNTIME_DIR directories
+under /run/home. Keep their names short for OpenSSH control sockets.
+To reset tuning history as well, give it a fresh XDG_CACHE_HOME.
 
 The command inherits syq options and tuning overrides. For a fixed
 comparison scripts/check-network-replay.py clears those settings.

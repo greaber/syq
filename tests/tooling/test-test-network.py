@@ -132,6 +132,23 @@ assert changed == (os.environ["ADMIN"] == "yes")
         self.assertIn("udp counter drop", firewall)
         self.assertIn("tcp dport != 2222 counter drop", firewall)
 
+    def test_only_delay_queue_drops_invalidate_a_trial(self):
+        import contextlib
+        import io
+        import ssh_network
+
+        def qdisc(drops):
+            return json.dumps([dict(kind="netem", dev="east", bytes=200, packets=2, drops=drops)])
+
+        def read_drops(rate, delay):
+            replies = [qdisc(rate), qdisc(delay), "", "", "[]", "[]", "[]", "[]"]
+            with patch.object(subprocess, "check_output", side_effect=replies), contextlib.redirect_stderr(io.StringIO()):
+                ssh_network.statistics()
+
+        read_drops(2, 0)
+        with self.assertRaisesRegex(SystemExit, "delay queue"):
+            read_drops(0, 1)
+
     def require_ssh_link(self):
         import shutil
 
