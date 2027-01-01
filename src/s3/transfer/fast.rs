@@ -43,8 +43,10 @@ const SMALL_DOWNLOAD: u64 = 200 << 10;
 /// same network answers sooner.
 const SLOW_ANSWER: Duration = Duration::from_millis(8);
 /// Uploads at once if the path turns out to be much faster than [`PATH`], and up to which
-/// average size. Fewer of the larger ones keep it busy, too.
+/// average size. Fewer of the larger ones keep it busy, too. That pays only right beside the
+/// service, where a round trip takes no longer than this. 5 ms away, as many lost packets.
 const FASTER_REQUESTS: usize = 256;
+const BESIDE: Duration = Duration::from_millis(2);
 const FASTER_AVERAGE: u64 = 2 << 20;
 /// How many files of a plan to look at for whether most are there already.
 const FIRST_FILES: u64 = 1000;
@@ -65,8 +67,12 @@ fn in_flight(size: u64, answers: f64, answer: Duration) -> usize {
 /// services. With [`UPLOAD_WAITS`], files under a megabyte would start with so many at once
 /// that they lose packets.
 fn upload_waits(size: u64) -> f64 {
-    (0.25 + 1.75 * size as f64 / SMALL_UPLOAD as f64).min(UPLOAD_WAITS)
+    (0.35 + 1.75 * size as f64 / SMALL_UPLOAD as f64).min(UPLOAD_WAITS)
 }
+/// What an upload counts for besides the file there, as its connection is mostly a new one,
+/// which takes a while to come up and brings certificates. That is more than a file of 16 KiB.
+/// It was fitted together with [`upload_waits`].
+const OPENING: u64 = 20_000;
 /// The same over a longer round trip.
 const UPLOAD_WAITS: f64 = 2.0;
 /// The same for a download, whose connection is mostly there already.
@@ -807,7 +813,8 @@ impl Engine {
                 (Route::Upload, Some(suits)) if waits => {
                     // Smaller files hardly wait for the path, so their number goes on doubling.
                     let fast = (suits.min(objects) > initial && !tiny).then_some(suits);
-                    let faster = (average <= FASTER_AVERAGE).then_some(FASTER_REQUESTS);
+                    let faster = (average <= FASTER_AVERAGE && self.within(BESIDE))
+                        .then_some(FASTER_REQUESTS);
                     let most = suits.max(faster.unwrap_or(0));
                     if most.min(objects) > initial {
                         self.tuning.widen_if_fast(fast, most);
@@ -994,14 +1001,14 @@ impl Engine {
     /// known for files of this size, and the service and this machine allow it. Each may
     /// take memory to hash, beside what is set aside for uploads.
     fn first_uploads(&self, average: u64) -> Option<usize> {
-        let (least, waits) = match self.short_round() {
-            true => (FIRST_TRIP + 1, upload_waits(average)),
-            false => (LARGER_UPLOAD, UPLOAD_WAITS),
+        let (least, waits, size) = match self.within(SHORT_ROUND) {
+            true => (FIRST_TRIP + 1, upload_waits(average), average + OPENING),
+            false => (LARGER_UPLOAD, UPLOAD_WAITS, average),
         };
         let applies = (least..=tuning::WHOLE_UPLOAD).contains(&average)
             && !self.tuning.tigris()
             && !self.short_of_memory();
-        self.suits(average, waits).filter(|_| applies)
+        self.suits(size, waits).filter(|_| applies)
     }
     /// The same for a download of small files, if most of it is in files that take one
     /// request each. Larger ones start with fewer anyway, and tiny ones hardly fill a path.
@@ -1013,13 +1020,14 @@ impl Engine {
             && mix.divided.1 <= mix.bytes / 2
             && self.options.gateway.is_none()
             && self.tuning.far()
-            && self.short_round()
+            && self.within(SHORT_ROUND)
             && self.tuning.first_answer() <= Some(SHORT_ANSWER);
         self.suits(average, DOWNLOAD_WAITS).filter(|_| applies)
     }
-    fn short_round(&self) -> bool {
+    /// Whether a round trip to the service is known to take no longer than this.
+    fn within(&self, most: Duration) -> bool {
         let round = self.tuning.ahead().round();
-        round.is_some_and(|round| round <= SHORT_ROUND)
+        round.is_some_and(|round| round <= most)
     }
     fn suits(&self, average: u64, waits: f64) -> Option<usize> {
         if self.args.dry_run || self.bandwidth.is_some() || self.paced_link() {

@@ -71,15 +71,16 @@ test('a link that syq printed fills in the form', async () => {
 
 test('the page describes every event that syq tells of', async () => {
   const { parse } = await import(path.join(infra, 'public/report.js'));
-  const source = fs.readFileSync(path.join(__dirname, '../../src/s3/surprises.rs'), 'utf8');
-  const events = [...source.matchAll(/surprise\(\s*"([a-z0-9-]+)"/g)].map(match => match[1]);
-  assert.ok(events.length >= 5, `${events}`);
+  const src = path.join(__dirname, '../../src');
+  const events = fs.readdirSync(src, { recursive: true }).filter(name => name.endsWith('.rs')).flatMap(name =>
+    [...fs.readFileSync(path.join(src, name), 'utf8').matchAll(/surprise\(\s*"([a-z0-9-]+)"/g)].map(match => match[1]));
+  assert.ok(events.length >= 6, `${events}`);
   for (const event of events) assert.ok(!parse(`#event=${event}`).what.includes(event), event);
 });
 
 test('a newer syq can link to an event that the page does not know', async () => {
   const { parse } = await import(path.join(infra, 'public/report.js'));
-  for (const name of ['copy-stuck', 'constructor']) {
+  for (const name of ['something-newer', 'constructor']) {
     const report = parse(`#event=${name}&left=3&constructor=4&syq=9.0.0`);
     assert.equal(report.event, name);
     assert.equal(report.details, 'left 3, constructor 4');
