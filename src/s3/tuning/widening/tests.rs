@@ -49,10 +49,16 @@ async fn only_a_fast_path_gets_more_requests_at_once() {
     assert_eq!(limit(5000, 0, (Some(8), None), as_usual).await, 8);
 }
 
-/// After a first step, the path can still prove faster, unless the service refuses requests.
+/// After a first step, the path can still prove faster for a while, unless the service refuses
+/// requests.
 #[tokio::test(start_paused = true)]
 async fn a_second_step_follows_the_first() {
-    for (refuses, expected) in [(false, 200), (true, 150)] {
+    for (pause, refuses, steps) in [
+        (0, false, true),
+        (4, false, true),
+        (6, false, false),
+        (0, true, false),
+    ] {
         let budget = Arc::new(Budget::new(None, None));
         budget.configure(INITIAL_REQUESTS, 256, false);
         let moved = Arc::new(AtomicU64::new(0));
@@ -70,20 +76,15 @@ async fn a_second_step_follows_the_first() {
         };
         moves(5000).await;
         assert_eq!(budget.limit(), 150);
+        tokio::time::sleep(Duration::from_secs(pause)).await;
         if refuses {
             let permit = budget.acquire().now_or_never().unwrap();
             answer(&permit, 503);
         }
         moves(25_000).await;
         let limit = budget.limit();
-        assert!(
-            if refuses {
-                limit <= expected
-            } else {
-                limit == expected
-            },
-            "{limit}"
-        );
+        assert_eq!(limit == 200, steps, "{limit} after {pause} s");
+        assert!(steps || limit <= 150, "{limit} after {pause} s");
     }
 }
 
