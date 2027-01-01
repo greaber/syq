@@ -687,7 +687,8 @@ impl Engine {
         } else {
             self.tuning.configure(initial, capacity, gradual);
             self.configure_source(initial, capacity, gradual);
-            if let Some(suits) = suits.filter(|&suits| suits > initial) {
+            // A storage helper does not tell what its connections send.
+            if let Some(suits) = suits.filter(|_| self.options.gateway.is_none()) {
                 self.tuning.widen_if_fast(suits);
             }
         }

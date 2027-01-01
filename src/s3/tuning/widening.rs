@@ -43,9 +43,15 @@ impl Budget {
         sent: impl Fn() -> u64 + Send + 'static,
     ) {
         let began = Instant::now();
-        match &mut self.state.lock().unwrap().control {
-            Some(control) => control.widens = Some(Widening { began, most }),
-            None => return,
+        {
+            let state = &mut *self.state.lock().unwrap();
+            let Some(control) = &mut state.control else {
+                return;
+            };
+            if most.min(control.max) <= state.limit {
+                return;
+            }
+            control.widens = Some(Widening { began, most });
         }
         let (budget, before, mut first) = (Arc::downgrade(self), sent(), None);
         tokio::spawn(async move {

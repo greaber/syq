@@ -1,5 +1,6 @@
 use super::*;
-use crate::s3::tuning::INITIAL_REQUESTS;
+use crate::s3::tuning::{tests::answer, INITIAL_REQUESTS};
+use futures_util::FutureExt as _;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 const ROUND: Duration = Duration::from_millis(25);
@@ -46,4 +47,14 @@ async fn only_a_fast_path_gets_more_requests_at_once() {
 async fn another_batch_starts_as_it_should() {
     let other = |budget: &Arc<Budget>| budget.configure(40, 256, false);
     assert_eq!(limit(5000, 0, None, other).await, 40);
+}
+
+/// If the service refuses requests meanwhile, it gets no more of them.
+#[tokio::test(start_paused = true)]
+async fn refusals_count_more_than_a_fast_path() {
+    let refuses = |budget: &Arc<Budget>| {
+        let permit = budget.acquire().now_or_never().unwrap();
+        answer(&permit, 503);
+    };
+    assert!(limit(5000, 0, None, refuses).await <= INITIAL_REQUESTS);
 }
