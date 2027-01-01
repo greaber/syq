@@ -125,9 +125,17 @@ fn files_that_are_there_are_compared() {
         for name in FILES {
             assert_eq!(store.contents(name), name.as_bytes());
         }
-        assert_eq!(store.about("a"), ["PUT", "HEAD"]);
-        assert_eq!(store.about("b"), ["PUT", "HEAD", "PUT"]);
-        assert_eq!(store.about("c"), ["PUT"]);
+        // One may be refused before the next goes, which then goes only the usual way.
+        assert!(store.log()[0].starts_with("PUT"), "{:?}", store.log());
+        for (name, either, or) in [
+            ("a", &["PUT", "HEAD"][..], &["HEAD"][..]),
+            ("b", &["PUT", "HEAD", "PUT"], &["HEAD", "PUT"]),
+            // The listing shows that it is not there.
+            ("c", &["PUT"], &["PUT"]),
+        ] {
+            let sent = store.about(name);
+            assert!(sent == either || sent == or, "{name}: {sent:?}");
+        }
         let objects = store.state.objects.lock().unwrap();
         assert_eq!(objects["backup/a"].modified, START);
     }
@@ -158,12 +166,14 @@ fn refused_files_are_copied_as_usual() {
         let text = output_text(&output);
         succeeds(&store, output);
         assert_eq!(store.contents("3"), b"changed");
-        let mut log = store.log();
-        // The directory has a marker.
-        let refused = if has_notes { FILES.len() + 21 } else { 0 };
-        let rest = log.split_off(refused);
-        assert!(log.iter().all(|sent| sent.starts_with("PUT")), "{log:?}");
-        let mut rest: Vec<_> = rest.into_iter().collect();
+        let mut rest: Vec<_> = store.log().into_iter().collect();
+        if has_notes {
+            // How many go before the first is refused depends on the time that takes.
+            let refused = rest.iter().position(|sent| is_question(sent)).unwrap();
+            let refused: Vec<_> = rest.drain(..refused).collect();
+            assert!(!refused.is_empty());
+            assert!(refused.iter().all(|sent| sent.starts_with("PUT")));
+        }
         rest.sort();
         (rest, text)
     };
@@ -177,8 +187,9 @@ fn one_refused_file_is_looked_up_in_the_listing() {
     store.put("backup/b", b"other", &[]);
     succeeds(&store, store.upload_to_known(&[]));
     let log = store.log();
-    let asked = log.iter().position(|sent| is_question(sent)).unwrap();
-    assert_eq!((asked, &log[asked][..]), (FILES.len() + 1, "LIST backup/*"));
+    assert!(log[0].starts_with("PUT"), "{log:?}");
+    let asked = log.iter().find(|sent| is_question(sent));
+    assert_eq!(asked.unwrap(), "LIST backup/*");
     assert_eq!(store.contents("b"), b"b");
 }
 

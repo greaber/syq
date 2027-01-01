@@ -161,21 +161,22 @@ requests or objects. It opens none in advance if you limit the bandwidth.
 These connections can open before syq knows whether the service offers HTTP/2.
 For a batch of small uploads, syq can use some of them for HTTP/2.
 
-So uploading thousands of small files to a distant service can open thousands
-of connections at once. If the files have up to 64 KiB, syq starts with fewer
-where the machine can't send more at a time anyway, and opens more while its
-processors have time to spare. On a slow line, with a slow service, or from
-about 100 ms away, that can still be about 4,000. For files of up to about
-14 KB on average, syq goes by how fast connections open instead if the service
-uses HTTPS.
-
-Connections take CPU time and memory, and if the server can't accept them that
-fast, some of them wait for a second. Each one also needs a local port, and a
-closed one can hold its port for a minute. On Linux 6.3 or later, connections to
-S3 services leave about a quarter of the ports to other programs. If several such
-uploads in a row use up the ports that syq can take, it says so and waits for
-one. If an upload is slow, try a lower limit, such as
-`--resource-limits s3-requests=512`.
+So uploading thousands of small files can open thousands of connections at
+once. That takes CPU time and memory, and if the server can't accept them that
+fast, some of them wait for a second. Files of up to about 14 KB on average
+start with fewer connections where that is enough, such as over a slow link. On
+a machine with up to four processors, other files of up to 64 KiB start with as
+many as those can use, and more follow while the processors have time to spare.
+With files of 256 KiB or more on average, up to 24 MiB each, syq goes by how many
+uploads keep a path of 10 Gbit/s busy, given their size and how soon the service
+answers. Smaller ones start with no more than that. Files of 1 MiB or more start
+with 32 uploads, and go on with that many as soon as the first ones show that the
+path is fast, which takes more than 1 Gbit/s. This needs Linux.
+Each connection needs a local port, and a closed one can hold its port for a
+minute. On Linux 6.3 or later, connections to S3 services leave about a quarter
+of the ports to other programs. If several such uploads in a row use up the
+ports that syq can take, it says so and waits for one. If an upload is slow, try
+a lower limit, such as `--resource-limits s3-requests=512`.
 
 With two services, `--performance-tuning s3-requests=N` sets a count for
 each service. Use `--resource-limits s3-requests=N` for a single ceiling

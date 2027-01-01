@@ -15,8 +15,8 @@
 //! A download may find little to fetch. So it has only a few opened, and none of them goes
 //! on unless all handshakes fit into the round trip that the listing takes anyway.
 use super::{
-    super::super::diagnostics, multiplex::Socket, pool, uses_http2, Connecting, Stream,
-    CONNECT_TIMEOUT,
+    super::super::diagnostics, multiplex::Socket, pool, tcp::Sockets, uses_http2, Connecting,
+    Stream, CONNECT_TIMEOUT,
 };
 use aws_smithy_runtime_api::box_error::BoxError;
 use http::uri::{Authority, Parts, PathAndQuery, Scheme};
@@ -65,6 +65,7 @@ pub(in crate::s3) struct Ahead {
     open: OnceLock<Open>,
     named: OnceLock<usize>,
     state: Mutex<State>,
+    pub(in crate::s3) sockets: Arc<Sockets>,
 }
 /// Opens a connection to an address, in its turn.
 type Open = Box<dyn Fn(http::Uri, Turn) -> Connecting<Stream> + Send + Sync>;
@@ -76,6 +77,7 @@ impl Default for Ahead {
             open: OnceLock::new(),
             named: OnceLock::new(),
             state: Mutex::default(),
+            sockets: Arc::default(),
         }
     }
 }

@@ -812,6 +812,93 @@ fn a_new_target_is_not_what_an_earlier_copy_has_left() {
     }
 }
 
+/// Nothing is asked about a new target but whether it is there: once about its name and
+/// once about what is below it, at the same time unless the user allows one request.
+#[test]
+fn a_copy_to_a_new_target_asks_two_questions_at_once() {
+    let mut store = Store::new();
+    store.files(20);
+    assert_eq!(asked(&store.upload(&[]), "PUT"), 20);
+    store.state.slow.store(50, Ordering::Relaxed);
+    // A copy between buckets plans as it lists where keys come in order.
+    for (from, tree, divides) in [
+        (&[][..], "tree", "0"),
+        (&["--from", "s3://bucket"], "backup/tree", "0"),
+        (&["--from", "s3://bucket"], "backup/tree", "1"),
+    ] {
+        store.divides = divides;
+        for (source, limited) in [("", false), ("/00000", false), ("/00000", true)] {
+            let mut objects = store.state.objects.lock().unwrap();
+            objects.retain(|key, _| !key.starts_with("new/"));
+            drop(objects);
+            store.state.most.store(0, Ordering::Relaxed);
+            let source = format!("{tree}{source}");
+            let to = ["--to", "s3://bucket", "--into-new", "new"];
+            let limit: &[&str] = match limited {
+                true => &["--resource-limits", "s3-requests=1"],
+                false => &[],
+            };
+            store.cp(&[from, &[&source], &to, limit].concat());
+            let log = store.state.log.lock().unwrap().clone();
+            let most = store.state.most.load(Ordering::Relaxed);
+            let case = format!("{from:?} {source} {divides} {limited} {most} {log:?}");
+            let (head, list) = ("HEAD new", "LIST new/");
+            let others = |r: &&String| !["PUT", "COPY"].contains(&&r[..r.find(' ').unwrap()]);
+            let mut asked: Vec<_> = log.iter().filter(others).collect();
+            asked.retain(|request| request.contains(" new"));
+            asked.sort();
+            assert!(asked.len() == 2 && asked[0] == head, "{case}");
+            assert!(asked[1].starts_with(list), "{case}");
+            // The only one file needs no other requests at once.
+            if source.ends_with("/00000") {
+                assert_eq!(most, if limited { 1 } else { 2 }, "{case}");
+            }
+        }
+    }
+}
+
+/// An object of that name is enough to refuse the copy.
+#[test]
+fn a_target_that_is_there_is_refused_without_a_listing() {
+    let store = uploaded(3);
+    let to = ["--to", "s3://bucket", "--as-new", "backup/tree/00001"];
+    for (limit, most) in [("s3-requests=1", 1), ("s3-requests=8", 2)] {
+        store.state.log.lock().unwrap().clear();
+        let output = store.run(&[&["tree/00000"], &to[..], &["--resource-limits", limit]].concat());
+        let log = store.state.log.lock().unwrap().clone();
+        let case = format!("{limit} {log:?}\n{}", output_text(&output));
+        assert!(!output.status.success(), "{case}");
+        assert!(case.contains("existence condition failed"), "{case}");
+        assert!(log.contains(&"HEAD backup/tree/00001".to_owned()), "{case}");
+        assert!(log.len() <= most, "{case}");
+    }
+}
+
+/// The next copy between buckets finds the copies of one into a new directory as soon as
+/// those of any other.
+#[test]
+fn a_copy_to_a_new_directory_notes_where_its_copies_are() {
+    for divides in ["0", "1"] {
+        let mut store = copied(1100, 0..0);
+        store.divides = divides;
+        let counts = ["--into", "--into-new"].map(|placement| {
+            store.forget();
+            let mut objects = store.state.objects.lock().unwrap();
+            objects.retain(|key, _| !key.starts_with("copy/"));
+            drop(objects);
+            let from = ["--from", "s3://bucket", "--srcs-in", "backup/tree"];
+            let to = ["--to", "s3://bucket", placement, "copy"];
+            let first = store.cp(&[from, to].concat());
+            assert_eq!(asked(&first, "COPY"), 1100, "{first:?}");
+            store.wait(10);
+            let again = store.between(&["--srcs-in", "backup/tree"]);
+            assert_eq!(asked(&again, "COPY"), 0, "{again:?}");
+            (asked(&again, "LIST"), asked(&again, "HEAD"))
+        });
+        assert_eq!(counts[0], counts[1], "{divides}");
+    }
+}
+
 /// Directories have marker objects, and a symlink is stored as its target.
 #[test]
 fn a_rerun_of_a_whole_tree_needs_only_the_listing() {

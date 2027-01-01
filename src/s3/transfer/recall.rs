@@ -146,7 +146,10 @@ impl Engine {
             let open = || self.open_seen(prefix, Some(plan.len()));
             self.seen.get_or_init(open);
         }
-        self.expect_uploads(plan);
+        // All of a new target has been expected.
+        if !self.target_is_new() {
+            self.expect_uploads(plan);
+        }
         // For so few, it only tells which large files need not be read again.
         let Some(seen) = self.seen.get().filter(|_| recalls && !few) else {
             return Ok(false);
@@ -245,7 +248,7 @@ impl Engine {
     }
     /// Have connections opened for the files of `plan` that will be sent at once. Those
     /// that need nothing according to the records will not.
-    fn expect_uploads(&self, plan: &[Source]) {
+    pub(super) fn expect_uploads(&self, plan: &[Source]) {
         // The connections must not take descriptors that the files need.
         let limit = self.object_limit();
         let room = tuning::small_object_capacity(0).unwrap_or(0);
@@ -536,11 +539,13 @@ impl Engine {
     /// Whether to list the destination of a copy beside its source. One that
     /// prunes has another listing for that. If it goes by what exists, it only
     /// makes that one after the copy, and this one can still spare requests. For
-    /// several sources, it would list more than what is pruned.
+    /// several sources, it would list more than what is pruned. Nothing is in a target
+    /// that must be new.
     pub(super) fn lists_both(&self) -> bool {
         let prunes = self.args.delete
             && !(self.goes_by_existence() && self.args.native.locations.len() == 2);
-        self.sources.get().is_some() && !prunes && self.tuning.request_limit() > 3
+        let of_use = !prunes && !self.target_is_new();
+        self.sources.get().is_some() && of_use && self.tuning.request_limit() > 3
     }
     /// What is noted about the objects that a copy reads, if anything.
     pub(super) fn source_records(&self) -> Option<&Arc<Seen>> {
@@ -736,7 +741,9 @@ impl Engine {
         copied: bool,
     ) -> Result<Option<Expected>> {
         let new = |found: &super::DestinationListing| found.keys.len() <= discovery::SAMPLE;
-        let new = self.upload_keys.get().is_some_and(new) || self.empty_destination.get().is_some();
+        let new = self.upload_keys.get().is_some_and(new)
+            || self.empty_destination.get().is_some()
+            || self.target_is_new();
         // --only-existing adds nothing to them.
         let new = new && !self.args.existing;
         if self.sources.get().is_none() || !(new || copied) || plan.len() < FEW {

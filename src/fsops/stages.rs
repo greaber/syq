@@ -145,6 +145,8 @@ pub(super) struct Held {
     pub(super) created: bool,
     /// The size declared for the file, which no write may go past.
     pub(super) declared: u64,
+    /// As `Got::mode_counts`.
+    pub(super) mode_counts: bool,
     used: u64,
 }
 
@@ -165,6 +167,9 @@ pub(super) struct Got {
     pub(super) created: bool,
     /// As `Held::declared`.
     pub(super) declared: u64,
+    /// This copy created the file at its final name, and that got no wider mode than it was to
+    /// have. On some filesystems, all files have the same.
+    pub(super) mode_counts: bool,
 }
 
 /// A request to put a small file at a name that has to be free (`put_request`).
@@ -324,6 +329,19 @@ pub(super) fn hold(
     created: bool,
     declared: u64,
 ) -> io::Result<HeldFile> {
+    hold_as(target, relative, file, opened, created, declared, None)
+}
+
+/// `hold`, with what `Got::mode_counts` is to say, if that is new.
+pub(super) fn hold_as(
+    target: For<'_>,
+    relative: &RelativePath,
+    file: HeldFile,
+    opened: Option<fs::Metadata>,
+    created: bool,
+    declared: u64,
+    mode_counts: Option<bool>,
+) -> io::Result<HeldFile> {
     let scope = target.scope;
     let held = hold_if(
         target.key(),
@@ -332,6 +350,7 @@ pub(super) fn hold(
         opened,
         created,
         declared,
+        mode_counts,
         false,
         |registry| registry.running(scope),
     )?;
@@ -360,6 +379,7 @@ pub(super) fn hold_interrupted(
         Some(opened),
         true,
         declared,
+        None,
         false,
         |r| {
             r.running(key.scope)
@@ -380,6 +400,7 @@ fn hold_if(
     opened: Option<fs::Metadata>,
     created: bool,
     declared: u64,
+    mode_counts: Option<bool>,
     again: bool,
     allowed: impl FnOnce(&Registry) -> bool,
 ) -> io::Result<bool> {
@@ -399,12 +420,17 @@ fn hold_if(
             return Ok(false);
         }
         registry.clock += 1;
+        // A local copy holds the file that it created once more when it is done.
+        let before = registry.held.get(&key);
+        let before = before.filter(|it| created && it.created && it.relative == *relative);
+        let mode_counts = mode_counts.unwrap_or_else(|| before.is_some_and(|it| it.mode_counts));
         let held = Held {
             file,
             opened,
             relative: relative.clone(),
             created,
             declared,
+            mode_counts,
             used: registry.clock,
         };
         registry.forget_published(&key);
@@ -440,6 +466,7 @@ pub(super) fn get(target: For<'_>) -> io::Result<Option<Got>> {
         relative: held.relative.clone(),
         created: held.created,
         declared: held.declared,
+        mode_counts: held.mode_counts,
     }))
 }
 
@@ -515,6 +542,7 @@ impl Finalizing {
         opened: Option<fs::Metadata>,
         created: bool,
         declared: u64,
+        mode_counts: bool,
     ) -> io::Result<()> {
         let key = &self.0;
         hold_if(
@@ -524,6 +552,7 @@ impl Finalizing {
             opened,
             created,
             declared,
+            Some(mode_counts),
             true,
             |registry| registry.finalizing.get(key) == Some(&false),
         )
@@ -898,7 +927,7 @@ mod tests {
                 .recv_timeout(std::time::Duration::from_millis(200))
                 .is_err());
             finalizing
-                .hold_again(&first.relative, &first.file, None, true, u64::MAX)
+                .hold_again(&first.relative, &first.file, None, true, u64::MAX, false)
                 .unwrap();
             drop(finalizing);
             let second = receiver
@@ -944,7 +973,7 @@ mod tests {
                 .is_err());
             release(scope);
             finalizing
-                .hold_again(&first.relative, &first.file, None, true, u64::MAX)
+                .hold_again(&first.relative, &first.file, None, true, u64::MAX, false)
                 .unwrap();
             drop(finalizing);
             let found = receiver

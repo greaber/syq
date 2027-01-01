@@ -3075,13 +3075,28 @@ impl Worker {
                 return true;
             }
         }
-        let replacing = self.replacing(idx, error);
+        let replacing = self.replacing(idx, error) || self.starting_over(idx, error);
         if replacing || self.transport_dead() {
             self.sched.requeue_probed(idx);
         } else {
             self.sched.ranges_ready(idx, vec![]);
         }
         replacing
+    }
+
+    /// Whether `error` says that what an earlier attempt at `idx` wrote in place does not
+    /// count any more. Then the next one begins as if there had been nothing.
+    fn starting_over(&self, idx: usize, error: &anyhow::Error) -> bool {
+        if !crate::fsops::vouch::starts_over(error) {
+            return false;
+        }
+        let mut jobs = self.sched.jobs.lock().unwrap();
+        jobs.only_in_place(idx);
+        jobs.forget_destination(idx);
+        let job = &mut jobs[idx];
+        job.wrote_in_place = false;
+        job.compared = false;
+        true
     }
 
     /// Have the file at `idx` replaced, as the receiver asked for `reason`:
@@ -3105,7 +3120,8 @@ impl Worker {
     /// writes it in place (`Request::Prepare`). A file the scan did not
     /// find is created, without looking for one first.
     pub(super) fn in_place_update(&self, job: &WorkerJob) -> Option<Box<InPlaceUpdate>> {
-        if !(self.opts.inplace_update && job.inplace && job.dst_entry.is_some()) {
+        let is_created = matches!(job.scanned, ScannedDestination::Absent);
+        if !(self.opts.inplace_update && job.inplace && job.dst_entry.is_some()) || is_created {
             return None;
         }
         let mut meta = self.opts.metadata_for(job.rel_bytes(), &job.entry);

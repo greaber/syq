@@ -926,6 +926,11 @@ impl Engine {
             if single_object == Some(false) {
                 self.display().directory.store(true, Relaxed);
             }
+            if self.target_is_new() {
+                // Connections for the files open while the service answers whether
+                // the target is there.
+                self.expect_uploads(&plan);
+            }
             self.check_upload_placement(single_object).await?;
             let listed = self.recall_uploads(&plan).await?;
             let mut unchanged = Vec::new();
@@ -1763,8 +1768,9 @@ impl Engine {
         pruned: &[Vec<u8>],
         key: impl for<'a> Fn(&'a T) -> std::borrow::Cow<'a, str>,
     ) -> Result<()> {
-        // A copy between buckets may have listed all of it beside the source.
-        if !self.args.delete && self.upload_keys.get().is_some() {
+        // A copy between buckets may have listed all of it beside the source. Nor does a
+        // listing tell anything of a new target.
+        if !self.args.delete && (self.upload_keys.get().is_some() || self.target_is_new()) {
             return Ok(());
         }
         if self.args.existing || self.args.ignore_existing {
@@ -2010,6 +2016,12 @@ impl Engine {
             return Ok(());
         }
         let target = local::key_path(&self.args.native.locations.last().unwrap().path)?;
+        if self.target_is_new() {
+            let (requests, bucket) = (&self.tuning.requests, &self.options.bucket);
+            let exists = client::target_exists(&self.client, requests, bucket, &target).await?;
+            anyhow::ensure!(!exists, "S3 destination existence condition failed");
+            return Ok(());
+        }
         let exact = if target.is_empty() {
             false
         } else {
@@ -2022,15 +2034,11 @@ impl Engine {
         } else {
             format!("{target}/")
         };
-        let needs_prefix = self.args.native.target_existence == Existence::Existing
-            && (self.args.native.placement != Placement::As || single_object == Some(false));
+        let needs_prefix =
+            self.args.native.placement != Placement::As || single_object == Some(false);
         let present = (!needs_prefix && exact)
             || client::prefix_exists(&self.client, &self.options.bucket, &prefix).await?;
-        if (self.args.native.target_existence == Existence::New && present)
-            || (self.args.native.target_existence == Existence::Existing && !present)
-        {
-            bail!("S3 destination existence condition failed");
-        }
+        anyhow::ensure!(present, "S3 destination existence condition failed");
         if self.args.native.placement == Placement::As
             && single_object == Some(true)
             && present
@@ -2423,7 +2431,9 @@ impl Engine {
             self.progress.add_bytes(size);
             return Ok(UploadPreparation::Finished(Outcome::Copied(size)));
         }
-        if size > part_size && source.kind() == ObjectKind::File && !self.args.dry_run {
+        // Other versions and settings send smaller files in parts, too.
+        let parts = size > part_size.min(super::tuning::MIN_UPLOAD_PART);
+        if parts && source.kind() == ObjectKind::File && !self.args.dry_run {
             part_size = self.resumable_part(&source.key, size, part_size);
         }
         let algorithm = Algorithm::for_upload(
@@ -2479,18 +2489,16 @@ impl Engine {
             _ => None,
         };
         unread &= comparison_algorithm.is_none() || compared.is_some();
+        let is_file = source.kind() == ObjectKind::File;
+        let small = size <= part_size && size <= HELD_UPLOAD_LIMIT;
         // Storage-authorized uploads prepare all files before sending
         // any, so they must never reserve or wait for these buffers.
-        let reservation = if self.authorization.is_none()
-            && source.kind() == ObjectKind::File
-            && size <= part_size
-            && size <= HELD_UPLOAD_LIMIT
-        {
+        let reservation = if self.authorization.is_none() && is_file && small {
             self.reserve_upload_buffer(size).await?
         } else {
             None
         };
-        let turn = if size > part_size && source.kind() == ObjectKind::File && !unread {
+        let turn = if is_file && !small && !unread {
             self.turn_to_read_first().await?
         } else {
             None
@@ -3231,9 +3239,8 @@ impl Engine {
             }
         }
     }
-    /// The part size to upload `key` with: that of an interrupted upload to
-    /// go on with, or else `planned`. The automatic size depends on the rest
-    /// of the batch, which may have changed since.
+    /// The part size to upload `key` with, after an interrupted upload that is recorded.
+    /// The automatic size depends on the rest of the batch, which may have changed since.
     fn resumable_part(&self, key: &str, size: u64, planned: u64) -> u64 {
         #[derive(Deserialize)]
         struct Recorded {
@@ -3242,10 +3249,11 @@ impl Engine {
         if !self.options.automatic_part_size {
             return planned;
         }
-        State::peek(&self.identity(key, "upload"))
-            .map(|old: Recorded| old.part_size)
-            .filter(|&part| super::tuning::automatic_upload_part(part, size))
-            .unwrap_or(planned)
+        let old = State::peek(&self.identity(key, "upload"));
+        old.map_or(planned, |old: Recorded| {
+            let parts = (planned, self.usual_upload_part());
+            super::tuning::resumable_upload_part(old.part_size, size, parts)
+        })
     }
     async fn prepare_multipart(
         &self,
@@ -5311,6 +5319,7 @@ impl Engine {
         // Writer task and skips creating a partial if a GET or digest fails.
         if object.size <= INLINE_DOWNLOAD {
             let mut chunks = Vec::new();
+            let compared = matches!(body, SingleBody::Compared(..));
             let hash = match body {
                 SingleBody::Compared(body, slot) => {
                     // Hold the GET's request slot through bandwidth pacing,
@@ -5358,6 +5367,10 @@ impl Engine {
                 expected.verify(&hasher.finalize())?;
             }
             self.check_cancelled()?;
+            // One kept from a comparison holds space that others need until it is
+            // written. Without that, their contents are fetched twice.
+            let arrived = (!compared).then(|| self.tuning.requests.arrived());
+            let _arrived = arrived.flatten();
             let engine = self.clone();
             let root = root.clone();
             let path = path.clone();

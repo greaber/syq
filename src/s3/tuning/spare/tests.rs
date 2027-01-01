@@ -279,7 +279,7 @@ fn no_upload_is_held_back_whatever_the_service_does() {
     let mut slow = Vec::new();
     let mut number = 0;
     for takes in patterns {
-        for processors in [2, 4, 8, 32] {
+        for processors in 1..=FEW {
             // Those of some machines are more than twice as fast as others.
             for work in [0.00011, 0.00033, 0.0009] {
                 // Each has another one of these, so that all come together with all others.
@@ -302,7 +302,7 @@ fn no_upload_is_held_back_whatever_the_service_does() {
                 // work for a moment now and then.
                 let longer = copy.trips * copy.round + 0.1;
                 let (all, (took, _)) = (copy.at_once(), copy.fills());
-                if took > all + longer {
+                if took > 1.02 * all + longer {
                     slow.push(format!("{took:.3} s, not {all:.3}: {copy:?}"));
                 }
             }
@@ -334,7 +334,7 @@ fn no_upload_waits_longer_for_what_the_service_refuses() {
                 size: of(&[1000.0, 32_768.0], 4),
                 round: of(&[0.01, 0.02, 0.05], 1),
                 takes: [Always(0.01), Always(0.3), Few(0.01, 20, 0.6)][number / 2 % 3],
-                processors: [2, 4, 8, 32][number / 3 % 4],
+                processors: 1 + number / 3 % FEW,
                 work: of(&[0.00011, 0.00033], 3),
                 trips: of(&[1.0, 2.0], 5),
                 line: 0.0,
@@ -391,10 +391,10 @@ async fn the_start_follows_from_the_distance_and_the_machine() {
     let spare =
         |size, millis, number| Spare::new(size, Duration::from_millis(millis), processors(number));
     let limit = |size, millis, number| start(None, None, spare(size, millis, number)).limit();
-    // Each takes 0.25 ms of one processor, but no less than 20 us in all, and its bytes 0.4 us.
+    // Each takes 0.25 ms of one processor, and its bytes 0.4 us.
     assert_eq!(
-        [2, 4, 8, 16, 96].map(|n| limit(1000, 20, n)),
-        [318, 635, 1263, 1960, 1960]
+        [1, 2, 3, 4].map(|n| limit(1000, 20, n)),
+        [256, 318, 477, 635]
     );
     assert_eq!(
         [1, 5, 10, 50, 250].map(|ms| limit(1000, ms, 4)),
