@@ -576,9 +576,7 @@ async fn connect_to(
             if let Some(turn) = &tcp.turn {
                 turn.is_replaced();
             }
-            if let Some(patience) = &tcp.patience {
-                patience.was_held();
-            }
+            REPLACED.fetch_add(1, Relaxed);
             Ok(stream)
         }
     }
@@ -590,6 +588,12 @@ const LATE: Duration = Duration::from_secs(1);
 /// Over a slow path, hundreds can take that long, and more connections would only add to
 /// that. So one handshake is watched at a time, and there is at most one more in a second.
 static ANOTHER: Semaphore = Semaphore::const_new(1);
+static REPLACED: AtomicU64 = AtomicU64::new(0);
+/// How many connections another one took the place of so far. What a request took says little
+/// of the service if that has changed meanwhile.
+pub(super) fn replaced() -> u64 {
+    REPLACED.load(Relaxed)
+}
 
 async fn certificates(
     https: &OnceLock<Arc<rustls::ClientConfig>>,

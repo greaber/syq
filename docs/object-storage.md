@@ -125,12 +125,13 @@ retried if its connection is dead, for example because your computer changed
 networks. That can take a quarter of an hour to notice; if you don't want to
 wait, interrupt the copy and rerun the command. If the service accepts a
 connection, but doesn't go on to set up encryption within a second, syq opens
-another one beside it. A transfer that keeps making progress has no time limit.
-If 8 requests in a row still fail, syq stops; rerun the command once the service
-is back. If the service refuses requests (HTTP 429 or 503), syq first gives it
-about a minute to answer any other. That time grows with the number of retries.
-In an upload or a download, one object that the service can't store or read
-doesn't stop the others by itself, however many parts it has.
+another one beside it, or several one after another. A transfer that keeps
+making progress has no time limit. If 8 requests in a row still fail, syq stops;
+rerun the command once the service is back. If the service refuses requests
+(HTTP 429 or 503), syq first gives it about a minute to answer any other. That
+time grows with the number of retries. In an upload or a download, one object
+that the service can't store or read doesn't stop the others by itself, however
+many parts it has.
 
 If requests keep failing for about 10 seconds and none succeeds meanwhile, syq
 says so on stderr, with how many it is trying again and the last error. It does

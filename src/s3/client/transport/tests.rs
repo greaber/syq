@@ -9,7 +9,6 @@ use std::{
     thread,
     time::Duration,
 };
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 /// Read a request without a body, unless the client is gone.
 pub(super) fn request(connection: &mut impl Read) -> Option<String> {
@@ -95,37 +94,6 @@ async fn a_handshake_without_an_answer_gets_another_connection() {
     let served = futures_util::future::join_all(served).await;
     assert_eq!(served.iter().filter(|served| served.is_ok()).count(), 1);
     connected.next().await.unwrap().unwrap().unwrap();
-}
-
-/// What a request had to wait for that says nothing of how soon the service answers.
-#[tokio::test]
-async fn the_time_until_a_connection_is_replaced_does_not_count() {
-    let (config, trust) = certified();
-    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("https://{}/", listener.local_addr().unwrap());
-    let client = with_trust(trust);
-    let service = async {
-        let _silent = listener.accept().await.unwrap();
-        let mut connection = tls
-            .accept(listener.accept().await.unwrap().0)
-            .await
-            .unwrap();
-        for _ in 0..2 {
-            let mut head = [0; 1024];
-            assert!(connection.read(&mut head).await.unwrap() > 0);
-            let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
-            connection.write_all(answer).await.unwrap();
-            connection.flush().await.unwrap();
-        }
-    };
-    let requests = async {
-        for held in [true, false] {
-            let response = get(&client, &url).await.unwrap();
-            assert_eq!(response.extension::<Held>().is_some(), held);
-        }
-    };
-    tokio::join!(service, requests);
 }
 
 /// A service cannot have stored an upload before all of it was sent.

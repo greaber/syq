@@ -443,11 +443,11 @@ impl Ahead {
             let few = seen.failed.iter().take(together.go_on.few);
             few.filter(|failed| !**failed).count()
         };
-        let went_on = seen.went_on.iter();
-        let went_on = went_on.filter(|place| !seen.replaced.contains(place));
-        let ready = went_on.map(|place| seen.ready[*place]);
-        let at_once = at_once.saturating_sub(seen.replaced.len());
-        let ready = ready.chain(std::iter::repeat(None)).take(at_once);
+        let went_on = seen.went_on.iter().map(Some);
+        let went_on = went_on.chain(std::iter::repeat(None)).take(at_once);
+        let ready = went_on
+            .filter(|place| place.is_none_or(|place| !seen.replaced.contains(place)))
+            .map(|place| seen.ready[*place?]);
         let all = spread(&ready.collect::<Vec<_>>());
         Some(Cost {
             path: (HANDSHAKE * seen.each).as_secs_f64(),

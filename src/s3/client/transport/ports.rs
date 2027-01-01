@@ -41,8 +41,8 @@ pub(super) const LONGEST: Duration = Duration::from_secs(90);
 /// one to find none begins another wait. Requests that failed are tried again sooner than this.
 const FORGOTTEN: Duration = Duration::from_secs(30);
 
-/// With a response: its request had to wait for a port, for the connection of another, or for
-/// one in place of its own. So the time that it took says nothing about the service.
+/// With a response: its request had to wait for a port or for the connection of another. So
+/// the time that it took says nothing about the service.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::s3) struct Held;
 
@@ -90,10 +90,6 @@ impl Patience {
             waits,
             capture: (!before).then_some(capture),
         }
-    }
-    /// Something else has held the request up.
-    pub fn was_held(&self) {
-        self.held.store(true, Relaxed);
     }
     fn waited(&self) -> Duration {
         let (before, since) = *self.waited.lock().unwrap();
