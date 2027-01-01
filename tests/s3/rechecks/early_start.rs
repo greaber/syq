@@ -479,8 +479,13 @@ fn a_find_starts_over_after_a_first_page_in_another_order() {
 /// that of the one around it. That is then not made before its marker is known.
 #[test]
 fn a_directory_is_never_more_open_than_a_marker_that_comes_after_one_in_it() {
-    let order = ["d/a", "d/z", "d/p/q/", "d/b", "d/p/"];
-    let store = listed(&order, 2);
+    // Nothing is copied of one that is left out.
+    let left_out = ["d/a", "d/p/q/skip", "d/z", "d/p/q/", "d/b", "d/p/"];
+    open_directory(&["d/a", "d/z", "d/p/q/", "d/b", "d/p/"], 2);
+    open_directory(&left_out, 3);
+}
+fn open_directory(order: &[&'static str], page: usize) {
+    let store = listed(order, page);
     store.put("d/p/q/", b"", &PRIVATE);
     store.put("d/p/", b"", &PRIVATE);
     *store.state.order.lock().unwrap() = order.to_vec();
@@ -492,10 +497,11 @@ fn a_directory_is_never_more_open_than_a_marker_that_comes_after_one_in_it() {
         (from.is_none() || out.join("z").exists())
             && (!again || waited() > Duration::from_millis(200))
     });
-    let args = ["--from", "s3://bucket", "d", "--as", "out"];
+    let some = "--where=src.name != 'skip'";
+    let args = ["--from", "s3://bucket", "d", some, "--as", "out"];
     let (output, seen) = modes(&store, "out/p", &args);
     assert!(output.status.success(), "{}", output_text(&output));
-    assert_eq!(seen, [0o700]);
+    assert_eq!(seen, [0o700], "{order:?}");
     store.holds("out", &["d/a", "d/b", "d/z"]);
 }
 
@@ -516,7 +522,14 @@ fn a_find_takes_an_only_page_in_any_order() {
 /// Also if nothing can be listed any more once the order has turned out wrong.
 #[test]
 fn a_marker_that_comes_late_counts_even_if_the_listing_cannot_start_over() {
-    let store = late(&["d/a", "d/p/f", "d/p/", "d/z"], 2);
+    for order in [
+        ["d/a", "d/p/f", "d/p/", "d/z"],
+        ["d/a", "d/p/f", "d/p//", "d/z"],
+    ] {
+        cannot_start_over(late(&order, 2));
+    }
+}
+fn cannot_start_over(store: Store) {
     let first = store.state.held.lock().unwrap().clone().unwrap();
     store.hold_all(move |state, request, from| {
         if request == "LIST d/*" && from.is_none() {

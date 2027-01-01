@@ -139,18 +139,18 @@ impl EarlyStart {
         }
     }
     /// Plan the object that a listing of `contents` has just shown, as
-    /// [`Engine::download_plan`] does, and have it copied. The names of the
-    /// `source` and the `target` are the user's.
+    /// [`Engine::download_plan`] does, and have it copied. Returns whether it is. The
+    /// names of the `source` and the `target` are the user's.
     pub fn plan(
         &mut self,
         engine: &Engine,
         contents: &Contents<'_>,
         (source, target): (&str, &str),
         entry: &Entry,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         engine.check_cancelled()?;
         let Some((path, directory)) = contents.place(&entry.key, entry.size)? else {
-            return Ok(());
+            return Ok(false);
         };
         selection::check_placement(&path, directory)?;
         local::claim(&mut self.claims, &path, directory)?;
@@ -173,7 +173,7 @@ impl EarlyStart {
         )?;
         if judged.excluded() {
             self.excluded += 1;
-            return Ok(());
+            return Ok(false);
         }
         let job = Download {
             expression_path: judged.expression_path,
@@ -189,7 +189,8 @@ impl EarlyStart {
             copy_source: None,
             source_object: None,
         };
-        self.send(engine, (job, service_time))
+        self.send(engine, (job, service_time))?;
+        Ok(true)
     }
     /// Have `planned` copied, within limits that suit all that is planned so far.
     pub fn send(&mut self, engine: &Engine, planned: Planned) -> Result<()> {

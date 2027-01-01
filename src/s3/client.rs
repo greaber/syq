@@ -1899,8 +1899,8 @@ pub(super) struct ListOptions<'a> {
     /// can run beside them.
     pub beside_copies: Option<&'a std::sync::Arc<super::tuning::Budget>>,
 }
-/// What takes the objects of a listing as they arrive.
-pub(super) type Each<'a> = dyn FnMut(&super::listing::engine::Entry) -> Result<()> + Send + 'a;
+/// What takes the objects of a listing as they arrive, and says whether it has one copied.
+pub(super) type Each<'a> = dyn FnMut(&super::listing::engine::Entry) -> Result<bool> + Send + 'a;
 
 /// What a listing gives to `each`, and the keys that it has given.
 struct Given<'a, 'b> {
@@ -1914,6 +1914,8 @@ struct Given<'a, 'b> {
     /// The markers of directories among them. A listing that is out of order can
     /// show one twice before it ends for that.
     markers: std::collections::HashSet<String>,
+    /// The directories that copies have begun in, without their slash.
+    directories: std::collections::HashSet<String>,
     /// Those from before the listing started over, sorted. It shows them again.
     before: Vec<String>,
     /// How many are directly under the prefix, and whether `keys` leaves any out.
@@ -1941,14 +1943,18 @@ impl Given<'_, '_> {
         if marker && self.markers.contains(&entry.key) {
             return Ok(None);
         }
-        let offers = (offers && !self.kept) || (self.any && marker && self.is_in(&entry.key));
+        let offers = (offers && !self.kept)
+            || (marker && self.directories.contains(entry.key.trim_end_matches('/')));
         let Some(each) = self.each.as_mut().filter(|_| offers) else {
             self.kept = true;
             return Ok(Some(entry));
         };
         self.failed = true;
-        each(&entry)?;
+        let begins = each(&entry)?;
         (self.any, self.failed) = (true, false);
+        if begins {
+            self.went_to(&entry.key, marker);
+        }
         if marker {
             self.markers.insert(entry.key.clone());
         }
@@ -1963,16 +1969,24 @@ impl Given<'_, '_> {
         }
         Ok(None)
     }
-    /// Whether it has given anything in this directory.
-    fn is_in(&mut self, directory: &str) -> bool {
-        // There can be many of both. This is only asked once most are given.
-        if self.keys.len() > super::listing::engine::split::PAGE {
-            self.before.append(&mut self.keys);
-            self.before.sort_unstable();
+    /// Note the directories that a copy of `key` makes.
+    fn went_to(&mut self, key: &str, marker: bool) {
+        // A marker can end in several slashes.
+        let path = key.trim_end_matches('/');
+        let above = |path: &str| path.rfind('/');
+        let mut end = if marker {
+            Some(path.len())
+        } else {
+            above(path)
+        };
+        // Those above one that is there are there, too.
+        while let Some(directory) = end.map(|end| &path[..end]) {
+            if self.directories.contains(directory) {
+                break;
+            }
+            self.directories.insert(directory.to_owned());
+            end = above(directory);
         }
-        let at = self.before.partition_point(|key| &**key < directory);
-        let mut keys = self.keys.iter().chain(self.before.get(at));
-        self.forgotten || keys.any(|key| key.starts_with(directory))
     }
     fn start_over(&mut self) {
         self.kept = false;
@@ -2295,6 +2309,7 @@ pub(super) async fn list_limited(
         kept: false,
         keys: Vec::new(),
         markers: Default::default(),
+        directories: Default::default(),
         before: Vec::new(),
         direct: 0,
         forgotten: false,
@@ -3003,7 +3018,7 @@ mod tests {
         let mut got = Vec::new();
         let mut each = |entry: &Entry| {
             got.push(entry.key.clone());
-            Ok(())
+            Ok(true)
         };
         let mut given = Given {
             each: Some(&mut each),
@@ -3012,6 +3027,7 @@ mod tests {
             kept: false,
             keys: Vec::new(),
             markers: Default::default(),
+            directories: Default::default(),
             before: Vec::new(),
             direct: 0,
             forgotten: false,
@@ -3045,7 +3061,7 @@ mod tests {
         let mut each = |entry: &Entry| {
             got.push(entry.key.clone());
             anyhow::ensure!(entry.key != "bad", "refused");
-            Ok(())
+            Ok(entry.key != "x/left out")
         };
         let mut given = Given {
             each: Some(&mut each),
@@ -3054,6 +3070,7 @@ mod tests {
             kept: false,
             keys: Vec::new(),
             markers: Default::default(),
+            directories: Default::default(),
             before: Vec::new(),
             direct: 0,
             forgotten: false,
@@ -3081,24 +3098,28 @@ mod tests {
             ("p/", true, true),
             ("p/a", true, true),
             ("r/s/a", true, true),
+            ("x/left out", true, true),
             ("p/b", false, false),
             ("p/c", true, false),
             ("q/", false, false),
             ("q/a", true, false),
             ("r/", true, true),
             ("r/t/", true, false),
+            ("r/s//", true, true),
+            ("x/", true, false),
         ] {
             assert_eq!(offer(&mut given, key, offers).unwrap(), taken, "{key}");
         }
         // It shows the same again, and the rest.
         given.start_over();
-        for key in ["p/", "p/a", "p/b", "q/", "r/"] {
+        for key in ["p/", "p/a", "p/b", "q/", "r/", "x/"] {
             assert!(offer(&mut given, key, true).unwrap(), "{key}");
         }
         assert!(!given.failed);
         assert!(offer(&mut given, "bad", true).is_err());
         assert!(given.failed);
-        assert_eq!(got, ["p/", "p/a", "r/s/a", "r/", "p/b", "q/", "bad"]);
+        let first = ["p/", "p/a", "r/s/a", "x/left out", "r/", "r/s//"];
+        assert_eq!(got, [&first[..], &["p/b", "q/", "x/", "bad"]].concat());
     }
 
     #[test]
