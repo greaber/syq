@@ -32,6 +32,9 @@ pub(super) const SMALL_PAYLOAD: u64 = 64 << 10;
 /// client memory per added request. This is an estimate, not a bound.
 const REQUEST_MEMORY: u64 = 256 << 10;
 
+/// How many files of a plan to look at for whether most are there already.
+const FIRST_FILES: usize = 1000;
+
 /// How many uploads of `size` bytes keep a fast path busy, if the service answers the
 /// first request without contents after `answer`. An upload takes about twice that, and
 /// what its connection needs to send the file. With fewer the path is idle in part. More
@@ -634,8 +637,15 @@ impl Engine {
         } else {
             self.initial_requests(tiny, small_upload, single_request, capacity)
         };
-        let suits = self.first_uploads(average).filter(|_| single_request);
-        let suits = suits.map(|suits| suits.min(capacity));
+        // For files that are there already, it mostly takes a question.
+        let are_new = || {
+            let there =
+                |i: &usize| matches!(listed(*i), Some(Listed::Present(_) | Listed::Copied(_)));
+            let first = (count as usize).min(FIRST_FILES);
+            2 * (0..first).filter(there).count() <= first
+        };
+        let suits = self.first_uploads(average).map(|suits| suits.min(capacity));
+        let suits = suits.filter(|_| single_request && copying && are_new());
         let (initial, gradual) = match suits {
             Some(suits) if suits <= initial => (suits, true),
             _ => (initial, gradual),
