@@ -337,6 +337,9 @@ impl<W: Write> Finder<'_, W> {
                 ))
                 .await;
         }
+        if self.unlimited && !self.fixed {
+            self.requests.expect_pages();
+        }
         let mut pattern = pattern;
         let mut concurrency = self.concurrency;
         let mut ordered = true;
@@ -1028,6 +1031,10 @@ impl<W: Write> Store for Paced<'_, '_, '_, W> {
 
     fn round_trip(&self) -> Option<std::time::Duration> {
         self.state.finder.requests.round_trip()
+    }
+
+    fn unused(&self) -> usize {
+        self.state.finder.requests.unused()
     }
 
     fn may_tell_order(&self) -> bool {
