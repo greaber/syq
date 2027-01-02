@@ -287,6 +287,8 @@ struct Faults {
     /// others have done to the object since then stays, though the answer is that of a success.
     /// So do AWS and Backblaze B2.
     counts_from_beginning: bool,
+    /// The same for an upload in a single request. So does Backblaze B2.
+    counts_puts_from_beginning: bool,
     /// Once an upload was complete, no HEAD is allowed, and with the second one, no listing.
     fails_look: bool,
     fails_list: bool,
@@ -1531,6 +1533,7 @@ fn serve_store(
                 true => "x-goog-if-generation-match",
                 false => "if-match",
             };
+            let too_late = change.is_some() && faults.lock().unwrap().counts_puts_from_beginning;
             if let Some(md5) = headers.get("content-md5") {
                 assert_eq!(*md5, content_md5(&body));
             }
@@ -1551,15 +1554,15 @@ fn serve_store(
                 );
             }
             let etag = format!("\"{}\"", md5_hex(&body));
-            state.objects.insert(
-                id,
-                Stored {
+            if !too_late {
+                let object = Stored {
                     body,
                     headers: object_headers(&headers),
                     etag: etag.clone(),
                     last_modified: WRITE_TIME,
-                },
-            );
+                };
+                state.objects.insert(id, object);
+            }
             drop(state);
             if lose(&mut faults.lock().unwrap().lose_puts) {
                 let error = b"<Error><Code>InternalError</Code></Error>";

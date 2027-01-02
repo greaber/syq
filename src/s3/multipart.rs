@@ -285,13 +285,14 @@ impl Doubt {
     }
 }
 
-/// An upload in parts was completed, but its object is not there.
+/// The service says that it has stored an object, but that is not there.
 ///
-/// AWS and Backblaze B2 take such an object to be as old as the beginning of its upload. What
-/// someone has written since then counts as newer, and what someone has deleted stays deleted.
-/// Completing the upload succeeds all the same. That makes no difference while a copy is under
-/// way, where others can write or delete right after it as well. But an upload can go on with
-/// what an earlier run has sent, and a move deletes its source. So these look what is there.
+/// AWS and Backblaze B2 take an object that was uploaded in parts to be as old as the beginning of
+/// its upload, and B2 also one that a single request has stored. What someone has written since
+/// then counts as newer, and what someone has deleted stays deleted. The upload succeeds all the
+/// same. That makes no difference while a copy is under way, where others can write or delete right
+/// after it as well. But an upload can go on with what an earlier run has sent, and a move deletes
+/// its source. So these look what is there.
 #[derive(Debug)]
 pub(super) struct Superseded;
 impl std::fmt::Display for Superseded {
@@ -301,7 +302,7 @@ impl std::fmt::Display for Superseded {
 }
 impl std::error::Error for Superseded {}
 
-/// What was uploaded in parts.
+/// An object that the service says it has stored.
 pub(super) struct Uploaded<'a> {
     pub key: &'a str,
     /// What the service has called it, if it did.
@@ -309,7 +310,7 @@ pub(super) struct Uploaded<'a> {
     pub size: u64,
     pub metadata: &'a HashMap<String, String>,
 }
-/// Look whether the object of a completed upload is there, and fail if not.
+/// Look whether an object is there that was uploaded, and fail if not.
 pub(super) async fn is_there(client: &Client, bucket: &str, uploaded: Uploaded<'_>) -> Result<()> {
     let bare = |etag: Option<&str>| {
         let etag = etag.map(|etag| etag.trim_matches('"').to_owned());
