@@ -2706,12 +2706,15 @@ mod tests {
     fn customer_keys_are_refused_only_where_the_service_would_store_without_them() {
         use super::super::{prefix::Service, Header, Options, Route};
         let key = "x-amz-server-side-encryption-customer-key: c2VjcmV0";
+        let source_bucket = "other".to_owned();
         let between = Route::ServerCopy {
-            source_bucket: "other".into(),
+            source_bucket: source_bucket.clone(),
         };
+        let relayed = Route::Relay { source_bucket };
         for (endpoint, route, header, refused) in [
             ("https://t3.storage.dev", Route::Upload, key, true),
             ("https://t3.storage.dev", between, key, true),
+            ("https://t3.storageapi.dev", relayed, key, true),
             ("https://t3.storage.dev", Route::Download, key, false),
             (
                 "https://t3.storage.dev",
