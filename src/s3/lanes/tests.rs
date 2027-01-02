@@ -32,6 +32,10 @@ struct Numbers {
     unreachable: AtomicBool,
     /// What a mistake in syq itself would do.
     panics: bool,
+    /// Dealing with answers takes this long, and so many threads have begun to, or are done.
+    writes: Duration,
+    begun: AtomicUsize,
+    done: AtomicUsize,
 }
 
 fn numbers(count: u32) -> Arc<Numbers> {
@@ -92,6 +96,8 @@ impl Work for Numbers {
     }
     fn finish(&self, answers: &mut Answers<u32>) {
         assert!(!self.panics, "as it should");
+        self.begun.fetch_add(1, Relaxed);
+        std::thread::sleep(self.writes);
         let Answers { bytes, each } = answers;
         let text = |range: std::ops::Range<usize>| String::from_utf8_lossy(&bytes[range]);
         for Answer { job, result } in each.drain(..) {
@@ -111,6 +117,7 @@ impl Work for Numbers {
             self.lost.lock().unwrap().push((job, lost));
             self.waiting.lock().unwrap().push_back(job);
         }
+        self.done.fetch_add(1, Relaxed);
     }
     fn waiting(&self) -> usize {
         self.waiting.lock().unwrap().len()
@@ -956,6 +963,37 @@ async fn a_request_without_an_answer_goes_again() {
     assert_eq!(answered(&work), expected(COUNT));
     let took = started.elapsed();
     assert!(took < Duration::from_secs(12), "{took:?}");
+}
+
+/// A copy can fail for another reason while files are being written. Their temporary files would stay
+/// behind if the process ended then.
+#[tokio::test]
+async fn nobody_writes_any_more_once_they_are_dropped() {
+    let port = service(|mut visitor| async move {
+        while let Some(asked) = visitor.asks().await {
+            visitor.answers(&asked, "").await;
+        }
+    })
+    .await;
+    let work = Arc::new(Numbers {
+        waiting: Mutex::new((0..1_000).collect()),
+        left: AtomicUsize::new(1_000),
+        writes: Duration::from_millis(50),
+        ..Default::default()
+    });
+    let copy = run(&work, port, 16);
+    let some = async {
+        while work.begun.load(Relaxed) < 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::select! {
+        () = copy => panic!("it was to take longer"),
+        () = some => {}
+    }
+    let count = |of: &AtomicUsize| of.load(Relaxed);
+    assert_eq!(count(&work.begun), count(&work.done));
+    assert!(work.answers.lock().unwrap().len() < 1_000);
 }
 
 /// If it may not go again, or not once more, it has as long as it takes, as with the SDK.

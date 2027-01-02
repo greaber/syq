@@ -180,6 +180,7 @@ impl<W: Work> Caller<W> {
 pub(super) struct Lanes<W: Work> {
     shared: Arc<Shared<W>>,
     stop: Arc<AtomicBool>,
+    has_ended: bool,
 }
 
 impl<W: Work> Lanes<W> {
@@ -234,6 +235,7 @@ impl<W: Work> Lanes<W> {
         let lanes = Self {
             shared: start.shared.clone(),
             stop: start.stop.clone(),
+            has_ended: false,
         };
         start.lane(0, Some(runtime))?;
         Ok(lanes)
@@ -258,24 +260,16 @@ impl<W: Work> Lanes<W> {
 
     /// End everything, whether or not it is finished. This may have to `wait` until the last file is
     /// closed, and every connection.
-    pub async fn end(self, wait: bool) {
+    pub async fn end(mut self, wait: bool) {
         self.stop();
-        self.shared.ends();
-        if !wait {
-            return;
+        if wait {
+            let shared = self.shared.clone();
+            let ended = tokio::task::spawn_blocking(move || until_ended(&shared));
+            let _ = ended.await;
+            // One can have failed since.
+            self.shared.ends();
         }
-        let shared = self.shared.clone();
-        let ended = tokio::task::spawn_blocking(move || loop {
-            // Each of them can have started others before it ended.
-            let threads = std::mem::take(&mut *shared.threads.lock().unwrap());
-            if threads.is_empty() {
-                return;
-            }
-            threads.into_iter().for_each(|thread| drop(thread.join()));
-        });
-        let _ = ended.await;
-        // One can have failed since.
-        self.shared.ends();
+        self.has_ended = true;
     }
 }
 
@@ -283,11 +277,29 @@ impl<W: Work> Lanes<W> {
     fn stop(&self) {
         self.stop.store(true, Relaxed);
         self.shared.exchange.give_up();
+        self.shared.ends();
     }
 }
+/// A copy that fails for another reason drops these. The process may end soon after that, and a
+/// thread that still writes a file would leave part of it behind.
 impl<W: Work> Drop for Lanes<W> {
     fn drop(&mut self) {
-        self.stop();
+        if !self.has_ended {
+            self.stop();
+            until_ended(&self.shared);
+        }
+    }
+}
+
+/// Wait for all threads. They do no more than what they are at.
+fn until_ended<W: Work>(shared: &Shared<W>) {
+    loop {
+        // Each of them can have started others before it ended.
+        let threads = std::mem::take(&mut *shared.threads.lock().unwrap());
+        if threads.is_empty() {
+            return;
+        }
+        threads.into_iter().for_each(|thread| drop(thread.join()));
     }
 }
 
