@@ -1576,6 +1576,14 @@ pub(crate) enum WireRequest<Data> {
         /// Fail on unreadable entries instead of treating them as absent.
         strict_metadata: bool,
     },
+    /// Compare directories of the destination that `PrepareDestination` has selected
+    /// with what the sender has read of its source.
+    CompareDirectories {
+        groups: Vec<DirectoryGroup>,
+        rule: CompareRule,
+        /// The most time to spend on it.
+        most: std::time::Duration,
+    },
     /// Inspect and, when requested, create/adjust the write target for `path`.
     /// Returns Prepared with the private size observed before adjustment and
     /// whether donor discovery deferred creation to SeedBasis. A
@@ -2335,6 +2343,7 @@ impl Request {
                 | Request::CreateOperatorDirectory { .. }
                 | Request::AnchorDestination { .. }
                 | Request::PrepareDestination { .. }
+                | Request::CompareDirectories { .. }
                 | Request::PruneLookup { .. }
                 | Request::JudgeNames { .. }
                 | Request::DestinationResults { .. }
@@ -2438,6 +2447,8 @@ pub(crate) enum WireResponse<Data> {
         /// the caller must apply directory changes before inspecting leaves.
         others: Option<Vec<Option<Entry>>>,
     },
+    /// For each group of `CompareDirectories`.
+    DirectoriesCompared(Vec<ComparedGroup>),
     Applied(Vec<ApplyResult>),
     /// `Applied` for small files on a network filesystem.
     AppliedInTurns(Vec<ApplyResult>, DirectoryTurns),
@@ -2988,6 +2999,37 @@ pub(crate) struct FoundEntries {
     pub hashes: Vec<(u32, ExistingHashes)>,
 }
 
+/// What a copy compares of an entry that is there already (`tree_digest`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CompareRule {
+    /// Of files. Their time always counts.
+    pub file_flags: u8,
+    pub link_flags: u8,
+    /// Of the directories themselves.
+    pub directory_flags: u8,
+    /// The time of a file counts more precisely than by the second.
+    pub nanoseconds: bool,
+}
+
+/// Directories that are compared together.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DirectoryGroup {
+    #[serde(with = "crate::wire_budget::budgeted_vec_bytes")]
+    pub directories: Vec<PathBytes>,
+    /// How many entries they have in the source. With more, they are not the same.
+    pub entries: u32,
+    /// Of all of them, in this order.
+    pub digest: crate::tree_digest::TreeDigest,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ComparedGroup {
+    /// The copy has nothing to do in these directories.
+    Same,
+    /// Or it could not be told.
+    Differs,
+}
+
 /// A destination directory that was missing, now registered.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub(crate) struct CreatedDestination {
@@ -3326,6 +3368,10 @@ impl SizeHint for Request {
                 others,
                 ..
             } => plan_batch_size_hint(directories, others),
+            Request::CompareDirectories { groups, .. } => {
+                let paths = groups.iter().flat_map(|group| &group.directories);
+                paths.map(|path| path.len() + 8).sum::<usize>() + groups.len() * 32 + 16
+            }
             Request::WidenDirectories { directories, .. } => {
                 directories
                     .iter()
@@ -3584,6 +3630,7 @@ impl SizeHint for Response {
                 directories,
                 others,
             } => directories.len() * 96 + others.as_ref().map_or(0, |items| items.len() * 96) + 32,
+            Response::DirectoriesCompared(groups) => groups.len() + 16,
             Response::Hashes(v) | Response::HeldHashes { hashes: v, .. } => v.len() * 32 + 24,
             Response::SeededBasis(seed) => seed.hashes.len() * 32 + 24,
             Response::DestinationResults(v) => v.len() + 16,

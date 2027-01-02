@@ -405,58 +405,74 @@ fn is_part(request: &http::Request<SdkBody>) -> bool {
         && !copies.iter().any(|name| headers.contains_key(*name))
 }
 tokio::task_local! {
-    /// How often to double the time for the answer to the part that the current task sends.
-    static DOUBLED: Option<u32>;
+    /// How often to double the time for the answer to the upload that the current task sends, and
+    /// what follows if that fails.
+    static TRY: (Doubled, Next);
 }
-/// Make `call`, which sends a part if it has `failed` so often before. The `last` try has as long
-/// as any, as a copy that fails is worse than a long wait.
-pub(in crate::s3) fn part_try<F: Future>(
-    part: Option<(u32, bool)>,
+/// What follows a try that fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::s3) enum Next {
+    Retries,
+    Nothing,
+    /// The copy sends the file in another way.
+    OtherWay,
+}
+impl Next {
+    pub fn current() -> Self {
+        TRY.try_with(|(_, next)| *next).unwrap_or(Self::Nothing)
+    }
+}
+/// Make `call`, which sends an upload that has `failed` so often before. With `patience`, it has as
+/// long as any.
+pub(in crate::s3) fn upload_try<F: Future>(
+    (failed, patience): (u32, bool),
+    next: Next,
     call: F,
 ) -> impl Future<Output = F::Output> {
-    let doubled = part.map(|(failed, last)| if last { u32::MAX } else { failed });
-    DOUBLED.scope(doubled, call)
+    let doubled = Doubled(if patience { u32::MAX } else { failed });
+    TRY.scope((doubled, next), call)
 }
 /// The same with the request, as a helper needs it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::s3) struct Doubled(pub u32);
 impl Doubled {
     pub fn current() -> Option<Self> {
-        DOUBLED
-            .try_with(|doubled| *doubled)
-            .ok()
-            .flatten()
-            .map(Self)
+        TRY.try_with(|(doubled, _)| *doubled).ok()
     }
 }
 
-/// How many bytes the last parts had, and how long the service has taken to answer them, once a
-/// connection had taken all of them. One without an answer counts like one that took as long.
+/// How many bytes the last uploads had, and how long the service has taken to answer them. For
+/// parts, that is since a connection has taken all of them. One without an answer counts like one
+/// that took as long.
 #[derive(Debug, Default)]
-struct Answers(Mutex<VecDeque<(u64, Duration)>>);
+pub(in crate::s3) struct Answers(Mutex<VecDeque<(u64, Duration)>>);
 /// A part has so many times as long as is usual, if that is more than [`PART_TIMEOUT`].
 const WAITS: u32 = 4;
 impl Answers {
-    fn add(&self, length: u64, took: Duration) {
+    pub fn add(&self, length: u64, took: Duration) {
         let mut last = self.0.lock().unwrap();
         if last.len() == 32 {
             last.pop_front();
         }
         last.push_back((length, took));
     }
-    /// How long one of `length` bytes may take. A proxy can have many, and still be sending them
-    /// on. It is done with a much shorter one long before, so that tells nothing. As long as
-    /// nothing does, the service may take as long as any for all of them.
-    fn limit(&self, length: u64, Doubled(doubled): Doubled) -> Duration {
+    /// How long it usually takes for one of `length` bytes, as far as anybody knows. A proxy can
+    /// have many, and still be sending them on. It is done with a much shorter one long before, so
+    /// that tells nothing.
+    pub fn usual(&self, length: u64) -> Option<Duration> {
         let last = self.0.lock().unwrap();
         let alike = last.iter().filter(|(other, _)| *other >= length / 2);
         let mut took: Vec<_> = alike.map(|(_, took)| *took).collect();
         took.sort_unstable();
-        let usual = took.get(took.len() / 2).filter(|_| doubled < u32::MAX);
+        took.get(took.len() / 2).copied()
+    }
+    /// How long one may take. As long as nobody knows, that is as long as any may.
+    pub fn limit(&self, length: u64, Doubled(doubled): Doubled) -> Duration {
+        let usual = self.usual(length).filter(|_| doubled < u32::MAX);
         let Some(usual) = usual else {
             return LONGEST_TIMEOUT;
         };
-        let first = (*usual * WAITS).clamp(PART_TIMEOUT, LONGEST_TIMEOUT);
+        let first = (usual * WAITS).clamp(PART_TIMEOUT, LONGEST_TIMEOUT);
         let doubled = first.saturating_mul(2_u32.saturating_pow(doubled));
         doubled.min(first.max(STUCK_TIMEOUT))
     }
