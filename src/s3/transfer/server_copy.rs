@@ -1,16 +1,21 @@
 //! Same-service copies never read object bodies through the invoking machine.
 use super::super::{
+    annotations::{self, Annotations},
     authorization::Unsigned,
     metadata_copy::{encode_tags, single_limit, Condition, Desired, Prepared},
-    multipart::Superseded,
+    multipart::{Superseded, Unseen},
     rename::Rename,
 };
 use super::*;
 use crate::cli::CopyCompare;
 use aws_sdk_s3::{
-    operation::head_object::HeadObjectOutput,
+    error::ProvideErrorMetadata as _,
+    operation::{
+        complete_multipart_upload::CompleteMultipartUploadError, head_object::HeadObjectOutput,
+    },
     types::{ChecksumType, Tag, Tagging},
 };
+use std::sync::atomic::{AtomicBool, AtomicU64};
 
 // Compare only fields whose meaning survives a copy. LastModified, encryption,
 // version IDs and ETags are not user metadata.
@@ -216,6 +221,45 @@ enum CopyPreparation {
     Relay(Box<cross_copy::Relay>),
     /// Another key for the source, which the service gives it.
     Rename(Box<Rename>),
+}
+
+/// Whether the service refuses to copy an object in parts, and not because of the object that is
+/// or was there.
+fn refuses_parts(error: &anyhow::Error) -> bool {
+    let failure = error.downcast_ref::<client::RequestFailure>();
+    !error.is::<Unseen>() && failure.is_some_and(client::RequestFailure::refuses_this_way)
+}
+
+/// Whether the service has not kept a part, or another one than it said, as after one that came
+/// twice.
+fn lacks_a_part(error: &anyhow::Error) -> bool {
+    let error = error.downcast_ref::<CompleteMultipartUploadError>();
+    error.is_some_and(|error| error.code() == Some("InvalidPart"))
+}
+
+/// What is known of copies in parts that one request could do.
+#[derive(Default)]
+pub(super) struct PartCopies {
+    /// There are to be no more. The service has refused them, or syq may not see what they lose.
+    stopped: AtomicBool,
+    /// The service has no annotations.
+    lose_nothing: AtomicBool,
+    /// What to tell the user once an object has been copied in one request instead.
+    note: std::sync::Mutex<Option<String>>,
+    /// One for each part that may be in progress.
+    turns: OnceLock<Arc<tokio::sync::Semaphore>>,
+}
+
+/// Of a larger object, a service that [`copies_parts_sooner`](super::super::Options) gets several
+/// requests at the same time. One of this size takes about a second in a single request, and each
+/// further request costs something.
+fn whole_copy() -> u64 {
+    // Tests copy no objects of this size.
+    #[cfg(debug_assertions)]
+    if let Ok(bytes) = std::env::var("SYQ_TEST_S3_WHOLE_COPY") {
+        return bytes.parse().expect("bytes");
+    }
+    128 << 20
 }
 
 impl Engine {
@@ -1055,6 +1099,10 @@ impl Engine {
             slot.run(copy.name_version(&self.client, source)).await?;
         }
         if source.size > self.copy_request_limit(source.size) {
+            if self.options.is_cloudflare() {
+                // It keeps to the ETag that each part names, but doesn't say so.
+                copy.check_last(source_bucket, &source, &self.options.bucket);
+            }
             if self.options.is_tigris() {
                 // It is not known whether that keeps to a version in the copy of a part.
                 anyhow::ensure!(
@@ -1081,6 +1129,9 @@ impl Engine {
                 self.source_tagging(&source, &desired_head, selected_tags.as_deref()),
             ))
             .await?;
+        } else if self.copies_sooner_in_parts(&source, &source_head) {
+            self.divide_copy(&mut copy, &source, &source_head, &desired_head, headers)
+                .await?;
         }
         self.look_for(&mut copy, &desired_head);
         if self.authorization.is_some() {
@@ -1090,6 +1141,120 @@ impl Engine {
             }
         }
         Ok(CopyPreparation::Ready(Box::new(copy)))
+    }
+
+    /// Whether the service copies an object sooner in parts, though one request would do.
+    fn copies_sooner_in_parts(&self, source: &Object, head: &HeadObjectOutput) -> bool {
+        // That is for the source, and only the request that begins an upload would have it.
+        let mut headers = self.options.headers_for("PUT", []);
+        let of_source = |header: &super::super::Header| header.0.starts_with("x-amz-source-");
+        self.options.copies_parts_sooner()
+            && self.options.automatic_part_size
+            && !self.part_copies.stopped.load(Relaxed)
+            && !headers.any(of_source)
+            // Another machine has signed for one or the other.
+            && self.authorization.is_none()
+            && source.size > whole_copy()
+            && self.part_workers().min(self.tuning.request_capacity()) > 1
+            // A single request gives the copy a SHA-256 of its contents if the source has one.
+            && self.args.copy_policy.compare != CopyCompare::Digest(HashAlgorithm::Sha256)
+            // Only a single request can copy a certain version at Tigris, or what HEAD leaves out.
+            && !(self.options.is_tigris() && self.options.source_version.is_some())
+            && head.missing_meta().unwrap_or(0) == 0
+            // The copy gets another ETag. Without a stored time, later copies couldn't tell
+            // that it has the same contents, and would copy it each time.
+            && source.metadata.is_some()
+    }
+
+    /// Begin to copy an object in parts, though one request would do. That still does if this
+    /// fails.
+    async fn divide_copy(
+        &self,
+        copy: &mut Prepared,
+        source: &Object,
+        source_head: &HeadObjectOutput,
+        desired_head: &HeadObjectOutput,
+        headers: BTreeMap<String, String>,
+    ) -> Result<()> {
+        // Twice as many parts as requests keep all of those busy. With more, all objects would take
+        // longer to complete, and an end of syq would leave more parts behind.
+        let most = self.tuning.request_capacity().max(fast::PARTS_IN_PROGRESS) * 2;
+        let turns = self
+            .part_copies
+            .turns
+            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(most)));
+        let part_size = self.part_size(source.size);
+        let parts = source
+            .size
+            .div_ceil(part_size)
+            .min(fast::PARTS_IN_PROGRESS as u64);
+        let turn = turns.clone().acquire_many_owned(parts as u32);
+        let turn = self.unless_cancelled(turn).await??;
+        if self.part_copies.stopped.load(Relaxed) || self.may_have_annotations(source).await? {
+            return Ok(());
+        }
+        let bucket = self.options.route.source_bucket().unwrap();
+        let begun = async {
+            let tags = match self.args.storage.metadata.tags {
+                true => Some(
+                    self.selected_tags(bucket, &source.key, source_head, false)
+                        .await?,
+                ),
+                false => None,
+            };
+            let tagging = self.source_tagging(source, desired_head, tags.as_deref());
+            let slot = self.tuning.requests.acquire().await;
+            self.check_cancelled()?;
+            let (client, to) = (&self.client, &self.options.bucket);
+            slot.run(copy.start_multipart(client, to, part_size, headers, tagging))
+                .await
+        };
+        if begun.await.is_err() {
+            return self.check_cancelled();
+        }
+        // If the user has cancelled meanwhile, the copy still has to abort the upload.
+        copy.turn = Some(Arc::new(turn));
+        // Tigris ignores the ETag that each part names. Cloudflare R2 keeps to it, but doesn't say
+        // so.
+        if self.options.is_tigris() || self.options.is_cloudflare() {
+            copy.check_last(bucket, source, &self.options.bucket);
+        }
+        Ok(())
+    }
+
+    /// Whether an object has annotations, as AWS calls them, or syq can't tell. Only a single
+    /// request copies those.
+    async fn may_have_annotations(&self, source: &Object) -> Result<bool> {
+        let others = self.options.is_tigris() || self.options.is_cloudflare();
+        if others || self.part_copies.lose_nothing.load(Relaxed) {
+            return Ok(false);
+        }
+        let bucket = self.options.route.source_bucket().unwrap();
+        let version = source.version.clone();
+        let slot = self.tuning.requests.acquire().await;
+        self.check_cancelled()?;
+        let asked = annotations::of(self.source_client(), bucket, &source.key, version);
+        let error = match slot.run(asked).await {
+            Ok(Annotations::Unheard) => {
+                self.part_copies.lose_nothing.store(true, Relaxed);
+                return Ok(false);
+            }
+            Ok(found) => return Ok(found == Annotations::Some),
+            Err(error) => error,
+        };
+        let failure = error.downcast_ref::<client::RequestFailure>();
+        if failure.is_some_and(client::RequestFailure::denied)
+            && !self.part_copies.stopped.swap(true, Relaxed)
+        {
+            let permission = match source.version {
+                Some(_) => "s3:ListObjectVersionAnnotations",
+                None => "s3:ListObjectAnnotations",
+            };
+            *self.part_copies.note.lock().unwrap() = Some(format!(
+                "Note: large objects are copied in one request each, which is slow. To copy them in parts, syq has to see whether they have annotations, which needs the {permission} permission."
+            ));
+        }
+        Ok(true)
     }
 
     /// Have a move look whether an object is there that the service has taken a while to copy
@@ -1255,7 +1420,7 @@ impl Engine {
     }
 
     async fn execute_copy(&self, job: &mut Download, work: CopyPreparation) -> Result<Outcome> {
-        let work = match work {
+        let mut work = match work {
             CopyPreparation::Skipped(outcome) | CopyPreparation::Preview(outcome) => {
                 return Ok(outcome)
             }
@@ -1327,28 +1492,53 @@ impl Engine {
             return Err(error);
         }
         let _interval = self.progress.copying_interval();
-        if let Err(error) = work
-            .execute_counted(
-                &self.client,
-                &self.options.bucket,
-                self.part_workers(),
-                || async {
-                    let slot = self.tuning.requests.acquire().await;
-                    self.check_cancelled()?;
-                    Ok(slot)
-                },
-                || self.tuning.requests.acquire(),
-                |slot: &mut super::super::tuning::Permit, bytes| {
-                    slot.completed(bytes);
-                    self.progress.add_bytes(bytes);
-                },
-            )
-            .await
-        {
-            if error.is::<Superseded>() {
-                self.progress.bytes_done.fetch_sub(work.size, Relaxed);
+        let mut refuses = false;
+        loop {
+            let counted = AtomicU64::new(0);
+            let copied = work
+                .execute_counted(
+                    &self.client,
+                    &self.options.bucket,
+                    self.part_workers(),
+                    || async {
+                        let slot = self.tuning.requests.acquire().await;
+                        self.check_cancelled()?;
+                        Ok(slot)
+                    },
+                    || self.tuning.requests.acquire(),
+                    |slot: &mut super::super::tuning::Permit, bytes| {
+                        slot.completed(bytes);
+                        self.progress.add_bytes(bytes);
+                        counted.fetch_add(bytes, Relaxed);
+                    },
+                )
+                .await;
+            let Err(error) = copied else {
+                break;
+            };
+            // A bucket that encrypts with keys of its own asks for another permission to put parts
+            // together, and the user's own key would have to come with each part.
+            let refused = refuses_parts(&error);
+            let again = work.turn.is_some() && (refused || lacks_a_part(&error));
+            if again || error.is::<Superseded>() {
+                let counted = counted.into_inner();
+                self.progress.bytes_done.fetch_sub(counted, Relaxed);
             }
-            return Err(self.archive_error(&job.key, error).await);
+            if !again {
+                return Err(self.archive_error(&job.key, error).await);
+            }
+            work.go_in_one();
+            refuses |= refused;
+        }
+        if refuses {
+            self.part_copies.stopped.store(true, Relaxed);
+        }
+        // Another object can have gone in parts before.
+        if !work.is_multipart() && work.size > whole_copy() {
+            let note = self.part_copies.note.lock().unwrap().take();
+            if let Some(note) = note.filter(|_| !self.args.quiet) {
+                self.progress.eprintln(&note);
+            }
         }
         Ok(Outcome::Copied(work.size))
     }
@@ -1438,7 +1628,8 @@ impl Engine {
         if let Some(tags) = selected {
             return Ok(encode_tags(tags));
         }
-        if head.tag_count() == Some(0) {
+        // Cloudflare R2 has no tags.
+        if head.tag_count() == Some(0) || self.options.is_cloudflare() {
             return Ok(String::new());
         }
         if self.copy_tagging_unsupported.load(Relaxed) {
