@@ -250,8 +250,12 @@ impl Intercept for Doubt {
             let copies = || error.downcast_ref().map(CopyObjectError::meta);
             completes.or_else(copies)?.code()
         });
-        // Answers of this kind say that nothing was done. It can also come after an HTTP 200.
-        let refused = |answer: &HttpResponse| answer.status().is_client_error();
+        // Other answers of this kind say that nothing was done. It can also come after an
+        // HTTP 200.
+        let refused = |answer: &HttpResponse| {
+            let status = answer.status();
+            status.is_client_error() && !super::outage::may_be_done(status.as_u16())
+        };
         let refused = context.response().is_some_and(refused)
             || matches!(code, Some("NoSuchUpload" | "PreconditionFailed"));
         if !refused {
