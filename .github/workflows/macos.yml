@@ -1,10 +1,10 @@
 name: macOS suite
 
-# The native test suite and clippy on macOS, with release tooling and a
-# parallel Python SDK packaging job. Automated validation runs after merges to
-# master and on demand, not on pull requests. Nightly runs, manual runs on
-# master, and runs with `complete` run every job and step; other runs include
-# SDK packaging and release tooling only when their changes affect them.
+# The native test suite and clippy on macOS, with the Python SDK packaging and
+# release tooling suites. Automated validation runs after merges to master and
+# on demand, not on pull requests. Nightly runs, manual runs on master, and runs
+# with `complete` run every step; other runs include SDK packaging and release
+# tooling only when their changes affect them.
 on:
   schedule:
     - cron: "17 2 * * *"
@@ -79,7 +79,10 @@ jobs:
     needs: scope
     if: needs.scope.outputs.needed == 'true'
     runs-on: macos-26
-    timeout-minutes: 90
+    # A full run (clippy, test builds, native tests, release tooling, and two
+    # Python SDK builds) takes roughly an hour on a 3-core macos-26 runner, and
+    # longer when Cargo.lock changes or a runner is slow.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -139,8 +142,8 @@ jobs:
           NEXTEST_TEST_THREADS: "6"
         run: |
           # Build the non-test library, the unit-test library, and the
-          # integration tests in separate phases so multi-GB syq rustc processes
-          # do not overlap on the 7 GB macos-26 runner and thrash swap.
+          # integration tests in separate phases so the two multi-GB syq
+          # compiles do not overlap on the 7 GB macos-26 runner.
           cargo nextest run --locked --no-run --workspace --bins
           cargo nextest run --locked --no-run --workspace --lib
           cargo nextest run --locked --all-targets
@@ -189,77 +192,9 @@ jobs:
           scripts/run-tooling-tests.py --group release orchestration installer || status=1
           scripts/test-homebrew-formula.py || status=1
           exit "$status"
-      # Saved once the lint has shown that everything compiles and the native
-      # tests have run, even if a test or a later step failed: a saved entry is
-      # never replaced. Prune workspace binaries and scratch dirs so the cache
-      # holds only compiled external dependencies.
-      - name: Prune Cargo build output before caching
-        id: prune-cargo-cache
-        if: >-
-          !cancelled() &&
-          github.ref == 'refs/heads/master' &&
-          steps.lint.outcome == 'success' &&
-          (steps.native-tests.outcome == 'success' || steps.native-tests.outcome == 'failure') &&
-          steps.cargo-cache.outputs.cache-hit != 'true'
-        run: |
-          rm -rf -- target/package-identity target/python-cache target/doc target/package
-          cargo clean --locked --workspace
-      - name: Save Cargo dependencies and build output
-        if: >-
-          !cancelled() &&
-          steps.prune-cargo-cache.outcome == 'success'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
-
-  sdk:
-    # Cancel matching automatic checks and earlier manual runs on the same
-    # task branch; manual runs on master keep a unique group.
-    concurrency:
-      group: ${{ github.workflow }}-sdk-${{ (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/master')) && github.ref || github.run_id }}
-      cancel-in-progress: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/master') }}
-    needs: scope
-    if: needs.scope.outputs.needed == 'true' && needs.scope.outputs.sdk == 'true'
-    runs-on: macos-26
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # Cargo caches hold one entry per toolchain and dependency set. Only
-      # master saves them, so task branches neither fill the repository's
-      # cache budget nor replace master's entries.
-      - name: Restore Cargo dependencies and build output
-        id: cargo-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: cargo-macos-sdk-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            cargo-macos-sdk-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
-      # Reuse the suite job's pinned-tools entry; suite runs whenever sdk does
-      # and saves it on master.
-      - name: Restore pinned development tools
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/syq-tools
-          key: pinned-tools-${{ runner.os }}-${{ runner.arch }}-suite-${{ hashFiles('scripts/setup.lock', 'scripts/setup.sh') }}
-      - name: Install pinned development tools
-        env:
-          SYQ_TOOLS_DIR: ${{ runner.temp }}/syq-tools
-        run: scripts/setup.sh github jq uv python
-      - name: Use Homebrew OpenSSL for Ed25519 signing
-        run: echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
+      # Last, because it removes syq's own build output to rebuild it from the sdist.
       - name: Test and package Python SDK
+        if: ${{ (success() || !cancelled() && github.ref == 'refs/heads/master') && steps.build.outcome == 'success' && needs.scope.outputs.sdk == 'true' }}
         env:
           PYTHONPATH: sdk/python/src
           SYQ_CANDIDATE_EXECUTABLE: ${{ github.workspace }}/target/debug/syq
@@ -277,11 +212,9 @@ jobs:
           SOURCE_DATE_EPOCH=$(git show -s --format=%ct "$GITHUB_SHA")
           # Match release packaging by stripping macOS debug symbols.
           output=target/sdk-python-dist
-          # Restored Cargo caches can contain distributions or a binary from an older commit.
+          # Restored Cargo caches can contain distributions from an older SDK.
           rm -rf -- "$output"
-          rm -f -- "$SYQ_CANDIDATE_EXECUTABLE"
           MATURIN_PEP517_ARGS="--profile dev --strip" uv run --project sdk/python --no-sync python -m build sdk/python --sdist --wheel --outdir "$output"
-          test -x "$SYQ_CANDIDATE_EXECUTABLE"
           python scripts/normalize-python-sdist.py \
             --epoch "$SOURCE_DATE_EPOCH" "$output"/*.tar.gz
           set -- target/sdk-python-dist/syq-*-py3-none-*.whl
@@ -312,17 +245,27 @@ jobs:
           env -u PYTHONPATH uv run --isolated --python "$UV_PYTHON" \
             --with "$1" \
             python scripts/check-python-wheel.py --version "$SYQ_CANDIDATE_VERSION"
+      # Saved once the lint has shown that everything compiles and the native
+      # tests have run, even if a test or a later step failed: a saved entry is
+      # never replaced. Prune workspace binaries and scratch dirs so the cache
+      # holds only compiled external dependencies.
       - name: Prune Cargo build output before caching
         id: prune-cargo-cache
         if: >-
+          !cancelled() &&
           github.ref == 'refs/heads/master' &&
+          steps.lint.outcome == 'success' &&
+          (steps.native-tests.outcome == 'success' || steps.native-tests.outcome == 'failure') &&
           steps.cargo-cache.outputs.cache-hit != 'true'
         run: |
-          rm -rf -- target/sdk-python-dist target/sdk-python-from-sdist \
-            target/sdk-python-dev-requirements.txt target/maturin target/wheels
+          rm -rf -- target/package-identity target/python-cache target/sdk-python-dist \
+            target/sdk-python-from-sdist target/sdk-python-dev-requirements.txt \
+            target/maturin target/wheels target/doc target/package
           cargo clean --locked --workspace
       - name: Save Cargo dependencies and build output
-        if: steps.prune-cargo-cache.outcome == 'success'
+        if: >-
+          !cancelled() &&
+          steps.prune-cargo-cache.outcome == 'success'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -396,9 +339,9 @@ jobs:
             target
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
-  # Only a run that executed every job and step certifies a release.
+  # Only a run that executed every step certifies a release.
   release-certification:
-    needs: [scope, suite, sdk]
+    needs: [scope, suite]
     if: >-
       needs.scope.outputs.needed == 'true' &&
       needs.scope.outputs.sdk == 'true' &&
