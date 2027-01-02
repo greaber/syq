@@ -1188,15 +1188,17 @@ impl Engine {
             slot.run(copy.start_multipart(client, to, part_size, headers, tagging))
                 .await
         };
-        if begun.await.is_ok() {
-            copy.turn = Some(Arc::new(turn));
-            // Tigris ignores the ETag that each part names. Cloudflare R2 keeps to it, but doesn't
-            // say so.
-            if self.options.is_tigris() || self.options.is_cloudflare() {
-                copy.check_last(bucket, source, &self.options.bucket);
-            }
+        if begun.await.is_err() {
+            return self.check_cancelled();
         }
-        self.check_cancelled()
+        // If the user has cancelled meanwhile, the copy still has to abort the upload.
+        copy.turn = Some(Arc::new(turn));
+        // Tigris ignores the ETag that each part names. Cloudflare R2 keeps to it, but doesn't say
+        // so.
+        if self.options.is_tigris() || self.options.is_cloudflare() {
+            copy.check_last(bucket, source, &self.options.bucket);
+        }
+        Ok(())
     }
 
     /// Whether an object has annotations, as AWS calls them, or syq can't tell. Only a single
@@ -1225,9 +1227,13 @@ impl Engine {
         if failure.is_some_and(client::RequestFailure::denied)
             && !self.refuses_copy_parts.swap(true, Relaxed)
         {
-            self.progress.eprintln(
-                "Note: large objects are copied in one request each, which is slow. Copies in parts are faster, but lose annotations, and syq may not see whether the objects have any. Allow s3:ListObjectAnnotations, or use --performance-tuning s3-part-size=32M if they have none.",
-            );
+            let permission = match source.version {
+                Some(_) => "s3:ListObjectVersionAnnotations",
+                None => "s3:ListObjectAnnotations",
+            };
+            self.progress.eprintln(&format!(
+                "Note: large objects are copied in one request each, which is slow. Copies in parts are faster, but lose annotations, and syq may not see whether the objects have any. Allow {permission}, or use --performance-tuning s3-part-size=32M if they have none.",
+            ));
         }
         Ok(true)
     }

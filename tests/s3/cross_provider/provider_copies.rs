@@ -330,6 +330,45 @@ fn an_object_with_annotations_is_copied_in_one_request() {
     }
 }
 
+/// The service can have begun the upload when the user cancels, and syq still hears of that.
+#[test]
+fn a_copy_that_is_cancelled_as_it_begins_leaves_no_upload() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let store = store_at(AWS_REGIONAL, &[], &[]);
+    std::fs::write(temp.path().join("file"), vec![b'x'; 6 << 20]).unwrap();
+    let mut command = large_from_1_mb(temp.path(), AWS_REGIONAL, &store.0);
+    command.args([
+        "cp",
+        "--no-progress",
+        "file",
+        "--to",
+        "src://data",
+        "--as",
+        "tree/big",
+    ]);
+    let output = command.capture_output().unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    let answers = Arc::new(AtomicBool::new(false));
+    store.0.faults.lock().unwrap().hold_create = Some(answers.clone());
+    let begun = || !store.0.state.lock().unwrap().uploads.is_empty();
+    let mut command = large_from_1_mb(temp.path(), AWS_REGIONAL, &store.0);
+    command.args(["cp", "--no-progress"]).args(TREE);
+    let (status, text, _) = thread::scope(|scope| {
+        scope.spawn(|| {
+            while !begun() {
+                thread::sleep(Duration::from_millis(10));
+            }
+            // By then it is interrupted.
+            thread::sleep(Duration::from_millis(600));
+            answers.store(true, Ordering::SeqCst);
+        });
+        interrupt(&mut command, temp.path(), begun)
+    });
+    assert!(!status.success(), "{text}");
+    assert!(store.0.state.lock().unwrap().uploads.is_empty(), "{text}");
+    assert!(store.0.object("backup", "tree/big").is_none(), "{text}");
+}
+
 /// What another way of copying can't change is an error at once.
 #[test]
 fn expired_credentials_are_no_refusal_of_parts() {

@@ -625,8 +625,10 @@ you remove them with provider tools or a lifecycle rule. An object of up to 5
 GiB takes one request all the same if:
 
 - AWS says that it has annotations, which a copy in parts loses. For this, your
-  key must allow `s3:ListObjectAnnotations`. If it doesn't, syq says so, and
-  uses one request for each object. Larger objects lose their annotations.
+  key must allow `s3:ListObjectAnnotations`, and
+  `s3:ListObjectVersionAnnotations` in a bucket that keeps versions. If it
+  doesn't, syq says so, and uses one request for each object. Larger objects
+  lose their annotations.
 - Another tool has uploaded it, since syq could not tell later that a copy with
   another ETag has the same contents.
 - You use `--compare sha256`. A single request keeps the kind of checksum that

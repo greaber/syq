@@ -340,7 +340,7 @@ impl Prepared {
             "object exceeds the S3 multipart size limit"
         );
         let tagging = tagging.await?;
-        let created = client
+        let create = client
             .create_multipart_upload()
             .bucket(bucket)
             .key(&self.request.key)
@@ -354,7 +354,9 @@ impl Prepared {
                 }
                 Ok::<_, aws_smithy_runtime_api::http::HttpError>(request)
             })
-            .send()
+            .send();
+        // Only its answer names the upload, which is then aborted, also if the user has cancelled.
+        let created = super::cancel::to_its_end(create)
             .await
             .map_err(|e| client::request_error("S3 CreateMultipartUpload", e))
             .context("prepare multipart server-side copy")?;
