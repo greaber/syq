@@ -3137,6 +3137,16 @@ fn a_request_that_the_service_gave_up_on_is_sent_again() {
             let copied = std::fs::read(store.path(&format!("down/{name}"))).unwrap();
             assert_eq!(copied, name.as_bytes());
         }
+        // Not if the user wants no retries.
+        store.state.log.lock().unwrap().clear();
+        let once = [&from[..], &["--as", "other", "--s3-retries", "0"]].concat();
+        assert!(!store.run(&once).status.success());
+        let mut log = store.log();
+        log.sort();
+        assert!(
+            log.windows(2).all(|two| two[0] != two[1]),
+            "{code}: {log:?}"
+        );
         store.state.log.lock().unwrap().clear();
         let find = ["--on", "s3://bucket", "tree"];
         let output = store.command_of("find", &find).capture_output().unwrap();

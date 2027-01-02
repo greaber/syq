@@ -222,7 +222,7 @@ async fn a_slot_knows_what_its_request_does() {
 #[tokio::test(start_paused = true)]
 async fn a_request_waits_as_long_as_the_service_asks() {
     // The SDK itself takes its cue from this header only with HTTP 429.
-    for refusal in [429, 503] {
+    for refusal in [408, 429, 503] {
         let service = Limited {
             most: 4,
             refusal,

@@ -61,24 +61,21 @@ pub(super) use transport::{client_with, http_client, left};
 pub(super) struct Throttling;
 impl ClassifyRetry for Throttling {
     fn classify_retry(&self, context: &InterceptorContext) -> RetryAction {
-        let status = context
-            .response()
-            .map(|response| response.status().as_u16());
-        if status == Some(408) {
-            RetryAction::transient_error()
-        } else if let Some(response) = context.response().filter(|_| status == Some(429)) {
-            // R2 sends Retry-After seconds; the SDK only reads x-amz-retry-after.
-            super::retry::server_delay(response)
-                // A zero hint must not disable the SDK's normal backoff.
-                .filter(|delay| !delay.is_zero())
-                .map_or_else(RetryAction::throttling_error, |delay| {
-                    RetryAction::retryable_error_with_explicit_delay(
-                        aws_smithy_types::retry::ErrorKind::ThrottlingError,
-                        delay,
-                    )
-                })
-        } else {
-            RetryAction::NoActionIndicated
+        use aws_smithy_types::retry::ErrorKind;
+        let Some(response) = context.response() else {
+            return RetryAction::NoActionIndicated;
+        };
+        let kind = match response.status().as_u16() {
+            408 => ErrorKind::TransientError,
+            429 => ErrorKind::ThrottlingError,
+            _ => return RetryAction::NoActionIndicated,
+        };
+        // R2 sends Retry-After seconds; the SDK only reads x-amz-retry-after.
+        let delay = super::retry::server_delay(response);
+        // A zero hint must not disable the SDK's normal backoff.
+        match delay.filter(|delay| !delay.is_zero()) {
+            Some(delay) => RetryAction::retryable_error_with_explicit_delay(kind, delay),
+            None => RetryAction::retryable_error(kind),
         }
     }
     fn name(&self) -> &'static str {
