@@ -509,16 +509,15 @@ with one HEAD request for the bucket itself.
   than the file's age. `--in-place` is unsupported.
 - **Recovery:** A rerun can resume interrupted uploads and downloads, and
   [copies between buckets](#resume-a-copy-between-buckets). If someone has
-  deleted or replaced the object since a large upload began, AWS and Backblaze B2
-  complete the upload but don't show it. So syq looks for the object at the end of
-  a resumed upload, and uploads the file again if it isn't there. Your key must
-  allow reading it. `syq mv` does this for each object that takes several
-  requests. A resumed
-  download needs room for a second copy of its `.syq-s3-*.partial` file; to
-  start over instead, remove the partial or run
+  deleted or replaced the object since a large upload began, AWS and Backblaze
+  B2 complete the upload but don't show it. So syq looks for the object at the
+  end of a resumed upload, and uploads the file again if it isn't there. Your
+  key must allow reading it. `syq mv` does this for each large object
+  before it removes the source. A resumed download needs room for a second copy
+  of its `.syq-s3-*.partial` file; to start over instead, remove the partial or run
   [`syq clean-partials`](commands/clean-partials.md) on the destination. That
-  also removes what a killed copy leaves of small objects, and of others it
-  had begun in the last 10 seconds, all of which start over. If you abandon an
+  also removes what a killed copy leaves of small objects, and of others it had
+  begun in the last 10 seconds, all of which start over. If you abandon an
   upload, remove its unfinished parts with provider tools or a lifecycle rule.
 
 ### New objects on Google Cloud Storage
