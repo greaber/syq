@@ -298,7 +298,7 @@ impl Socket {
             );
         }
     }
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub fn is_given_up(&self) -> bool {
         self.0.given_up.load(Relaxed)
     }
