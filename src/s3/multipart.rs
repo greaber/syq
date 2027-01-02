@@ -23,6 +23,7 @@ use aws_sdk_s3::{
             CompleteMultipartUploadError, CompleteMultipartUploadOutput as Completed,
         },
         copy_object::{CopyObjectError, CopyObjectOutput},
+        head_object::HeadObjectOutput,
     },
     types::{CompletedMultipartUpload, CompletedPart, StorageClass},
     Client,
@@ -39,6 +40,7 @@ use aws_smithy_runtime_api::{
 use aws_smithy_types::config_bag::ConfigBag;
 use std::{
     borrow::Cow,
+    collections::HashMap,
     ffi::OsStr,
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -270,6 +272,53 @@ impl Doubt {
         let gone = code == Some("NoSuchUpload") && self.maybe_done();
         self.0[0].load(Relaxed) && (gone || super::tuning::fails_condition(error))
     }
+}
+
+/// An upload in parts was completed, but its object is not there.
+///
+/// AWS and Backblaze B2 take such an object to be as old as the beginning of its upload. What
+/// someone has written since then counts as newer, and what someone has deleted stays deleted.
+/// Completing the upload succeeds all the same. That makes no difference while a copy is under
+/// way, where others can write or delete right after it as well. But an upload can go on with
+/// what an earlier run has sent, and a move deletes its source. So these look what is there.
+#[derive(Debug)]
+pub(super) struct Superseded;
+impl std::fmt::Display for Superseded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the service completed the upload, but the object isn't there: someone has deleted or replaced it since the upload began")
+    }
+}
+impl std::error::Error for Superseded {}
+
+/// What was uploaded in parts.
+pub(super) struct Uploaded<'a> {
+    pub key: &'a str,
+    /// What the service has called it, if it did.
+    pub etag: Option<&'a str>,
+    pub size: u64,
+    pub metadata: &'a HashMap<String, String>,
+}
+/// Look whether the object of a completed upload is there, and fail if not.
+pub(super) async fn is_there(client: &Client, bucket: &str, uploaded: Uploaded<'_>) -> Result<()> {
+    let head = client::head_output(client, bucket, uploaded.key, None).await;
+    let head = head.context(
+        "cannot tell whether the uploaded object is there, which takes permission to read it",
+    )?;
+    let is = |head: &HeadObjectOutput| {
+        let bare = |etag: &str| etag.trim_matches('"').to_owned();
+        if let Some((there, ours)) = head.e_tag().zip(uploaded.etag) {
+            return bare(there) == bare(ours);
+        }
+        // If a service leaves it out, the same hash of the contents will do.
+        let same = |name: &str| {
+            let ours = uploaded.metadata.get(name);
+            ours.is_some() && head.metadata().and_then(|there| there.get(name)) == ours
+        };
+        let size = head.content_length().and_then(|n| u64::try_from(n).ok());
+        size == Some(uploaded.size) && ["syq-blake3", "syq-hash"].into_iter().any(same)
+    };
+    anyhow::ensure!(head.as_ref().is_some_and(is), Superseded);
+    Ok(())
 }
 
 /// Whether the service could not complete an upload because it does not have one of the

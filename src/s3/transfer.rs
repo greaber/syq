@@ -418,10 +418,17 @@ fn check_expected_kind(expected: Option<&Digest>, kind: ObjectKind) -> Result<()
     Ok(())
 }
 
+/// A service takes noticeable time to copy more than this, and someone could delete or replace
+/// the object that it is to be meanwhile. That counts as newer at Backblaze B2, also if the copy
+/// takes one request.
+const LASTS: u64 = 8 << 20;
+
 /// What came of sending a file.
 enum Sent {
     Stored(Outcome),
     Refused(Box<Refused>),
+    /// It was stored, but is [not there](multipart::Superseded), or syq can't tell.
+    Lost(Box<Refused>),
 }
 /// The service did not store a file that must be new, as something may have its name.
 struct Refused {
@@ -538,6 +545,9 @@ struct PreparedMultipart {
     recorded: bool,
     /// This run has counted its bytes already.
     counted: bool,
+    /// An earlier run has begun it, and someone may have written or deleted the object since.
+    /// Or the file was sent before, and was [not there](multipart::Superseded).
+    resumed: bool,
     upload: UploadState,
     uploaded: HashMap<i32, (String, Option<String>, Option<u64>)>,
 }
@@ -2554,8 +2564,11 @@ impl Engine {
             self.part_size(size),
             self.copy_request_limit(size),
         );
-        let update = Box::pin(slot.run(update)).await?;
+        let mut update = Box::pin(slot.run(update)).await?;
         drop(slot);
+        if self.may_be_lost(false) && (update.is_multipart() || size > LASTS) {
+            update.look_for_it(metadata.encode());
+        }
         Ok(UploadPreparation::Ready(Box::new(PreparedUpload {
             source,
             size,
@@ -3139,6 +3152,35 @@ impl Engine {
             Sent::Stored(outcome) => Ok(outcome),
             Sent::Refused(refused) if once => Err(refused.error),
             Sent::Refused(refused) => Box::pin(self.settle_refused(*refused)).await,
+            Sent::Lost(lost) => Box::pin(self.send_anew(*lost)).await,
+        }
+    }
+    /// Send a file once more that is not there, as a new upload. That counts from now on.
+    async fn send_anew(self: &Arc<Self>, lost: Refused) -> Result<Outcome> {
+        if !lost.error.is::<multipart::Superseded>() {
+            return Err(lost.error);
+        }
+        if self.authorization.is_some() {
+            let again = "nobody has signed for another upload; rerun the copy";
+            return Err(lost.error.context(again));
+        }
+        let (sent, unchanged) = lost.counted;
+        self.progress.bytes_done.fetch_sub(sent, Relaxed);
+        self.progress.bytes_unchanged.fetch_sub(unchanged, Relaxed);
+        let again = self.prepare_upload(lost.source, Listed::Unknown, 1, None);
+        match again.await? {
+            UploadPreparation::Finished(outcome) => Ok(outcome),
+            UploadPreparation::Ready(mut again) => {
+                // This one is looked for as well.
+                if let Some(parts) = &mut again.multipart {
+                    parts.resumed = true;
+                }
+                match self.send_upload(*again).await? {
+                    Sent::Stored(outcome) => Ok(outcome),
+                    Sent::Refused(refused) => Box::pin(self.settle_refused(*refused)).await,
+                    Sent::Lost(lost) => Err(lost.error),
+                }
+            }
         }
     }
     /// Somebody else may have been faster, or an earlier attempt was stored and the answer to that
@@ -3187,6 +3229,7 @@ impl Engine {
                 return match self.send_upload(*again).await? {
                     Sent::Stored(outcome) => Ok(outcome),
                     Sent::Refused(again) => Err(or_own(again.error, maybe_own || again.maybe_own)),
+                    Sent::Lost(lost) => Err(lost.error),
                 };
             }
             // It needs other metadata, and the machine that signs knew nothing of that.
@@ -3205,6 +3248,7 @@ impl Engine {
             UploadPreparation::Ready(update) => match self.send_upload(*update).await? {
                 Sent::Stored(outcome) => Ok(outcome),
                 Sent::Refused(refused) => Err(refused.error),
+                Sent::Lost(lost) => Err(lost.error),
             },
         }
     }
@@ -3362,6 +3406,7 @@ impl Engine {
             let PreparedMultipart {
                 recorded,
                 counted: counts_already,
+                resumed,
                 upload,
                 uploaded,
             } = multipart.context("multipart preparation missing")?;
@@ -3688,6 +3733,26 @@ impl Engine {
                 (result, _) => result?,
             };
             state.clear()?;
+            if self.may_be_lost(resumed) {
+                let uploaded = multipart::Uploaded {
+                    key: &source.key,
+                    etag: etag.as_deref(),
+                    size,
+                    metadata: &metadata.encode(),
+                };
+                let look = multipart::is_there(&self.client, &self.options.bucket, uploaded);
+                let slot = self.tuning.requests.acquire().await;
+                if let Err(error) = slot.run(look).await {
+                    let [sent, unchanged] = counted.map(std::sync::atomic::AtomicU64::into_inner);
+                    return Ok(Sent::Lost(Box::new(Refused {
+                        source,
+                        error,
+                        maybe_own: false,
+                        recorded: None,
+                        counted: (sent, unchanged),
+                    })));
+                }
+            }
             sending = completing;
             etag
         };
@@ -3704,6 +3769,11 @@ impl Engine {
             seen.uploaded(&source.key, size, etag.as_deref(), &metadata, sent);
         }
         Ok(Sent::Stored(Outcome::Copied(size)))
+    }
+    /// Whether the object of an upload in parts that the service has completed may
+    /// [not be there](multipart::Superseded), and that matters. The upload may be `resumed`.
+    pub(super) fn may_be_lost(&self, resumed: bool) -> bool {
+        self.options.may_count_from_beginning() && (resumed || self.args.copy_policy.moving)
     }
     /// Whether the service itself refuses a new file once something has its name, and syq may
     /// then replace that. Only the default policy does so whatever it is. The others would have
@@ -3919,6 +3989,7 @@ impl Engine {
                 }
             }
         }
+        let resumed = previous.is_some();
         let upload = if let Some(old) = previous {
             old
         } else {
@@ -3966,6 +4037,7 @@ impl Engine {
         Ok(PreparedMultipart {
             recorded: state.has_record(),
             counted: false,
+            resumed,
             upload,
             uploaded,
         })

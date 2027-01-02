@@ -2,6 +2,7 @@
 use super::super::{
     authorization::Unsigned,
     metadata_copy::{encode_tags, single_limit, Condition, Desired, Prepared},
+    multipart::Superseded,
     rename::Rename,
 };
 use super::*;
@@ -675,6 +676,7 @@ impl Engine {
                 must_be_new: self.args.ignore_existing
                     || self.args.native.target_existence == Existence::New
                     || (self.args.protects_existing_contents() && absent),
+                lost: false,
                 tags: None,
                 mapped_size: job.declares_size(),
                 expected_hash: job.expected_hash().cloned(),
@@ -965,6 +967,7 @@ impl Engine {
                     size: source.size,
                 });
             }
+            let desired = desired_head.clone();
             let slot = self.tuning.requests.acquire().await;
             let update = Prepared::prepare_selected(
                 &self.client,
@@ -980,8 +983,9 @@ impl Engine {
                 self.part_size(source.size),
                 self.copy_request_limit(source.size),
             );
-            let update = slot.run(update).await?;
+            let mut update = slot.run(update).await?;
             drop(slot);
+            self.look_for(&mut update, &desired);
             if let Err(error) = self.authorize_requests(update.requests()).await {
                 self.abort_prepared_copy(&update).await;
                 return Err(error);
@@ -1040,6 +1044,7 @@ impl Engine {
                 etag: Some(source.etag.clone()),
                 head: Some(desired_head),
                 must_be_new,
+                lost: false,
                 tags,
                 mapped_size: false,
                 expected_hash: job.expected_hash().cloned(),
@@ -1096,6 +1101,7 @@ impl Engine {
                 .await?;
             }
         }
+        self.look_for(&mut copy, &desired_head);
         if self.authorization.is_some() {
             if let Err(error) = self.authorize_requests(copy.requests()).await {
                 self.abort_prepared_copy(&copy).await;
@@ -1116,6 +1122,13 @@ impl Engine {
             // The copy gets another ETag. Without a stored time, later copies couldn't tell
             // that it has the same contents, and would copy it each time.
             && source.metadata.is_some()
+    }
+
+    /// Have a move look whether an object is there that the service has taken a while to copy.
+    fn look_for(&self, copy: &mut Prepared, desired: &HeadObjectOutput) {
+        if self.may_be_lost(false) && (copy.is_multipart() || copy.size > LASTS) {
+            copy.look_for_it(desired.metadata().cloned().unwrap_or_default());
+        }
     }
 
     /// The single CopyObject request, and the headers CreateMultipartUpload
@@ -1188,7 +1201,7 @@ impl Engine {
         job: &mut Download,
         mut listed: Listed,
     ) -> Result<Outcome> {
-        let error = match self.copy_as_planned(job, listed).await {
+        let error = match self.copy_until_there(job, listed).await {
             Err(error) if job.declares_size() && out_of_date(&error) => error,
             copied => return copied,
         };
@@ -1224,15 +1237,34 @@ impl Engine {
         {
             return Ok(Outcome::Skipped("directory markers disabled"));
         }
-        self.copy_as_planned(job, listed).await
+        self.copy_until_there(job, listed).await
+    }
+
+    /// Copy once more if the service completes the first copy, but it is
+    /// [not there](Superseded). The second one counts from now on.
+    async fn copy_until_there(
+        self: &Arc<Self>,
+        job: &mut Download,
+        listed: Listed,
+    ) -> Result<Outcome> {
+        match self.copy_as_planned(job, listed, false).await {
+            Err(error) if error.is::<Superseded>() => {
+                self.copy_as_planned(job, Listed::Unknown, true).await
+            }
+            copied => copied,
+        }
     }
 
     async fn copy_as_planned(
         self: &Arc<Self>,
         job: &mut Download,
         listed: Listed,
+        lost: bool,
     ) -> Result<Outcome> {
-        let work = self.prepare_copy(job, listed).await?;
+        let mut work = self.prepare_copy(job, listed).await?;
+        if let CopyPreparation::Relay(relay) = &mut work {
+            relay.lost = lost;
+        }
         // A copy between services that leaves the object as it is has no
         // use for a multipart upload an earlier run left unfinished for it.
         if self.options.route.is_relay()
@@ -1338,6 +1370,9 @@ impl Engine {
             )
             .await
         {
+            if error.is::<Superseded>() {
+                self.progress.bytes_done.fetch_sub(work.size, Relaxed);
+            }
             return Err(self.archive_error(&job.key, error).await);
         }
         Ok(Outcome::Copied(work.size))
