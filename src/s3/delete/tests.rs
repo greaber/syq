@@ -502,6 +502,13 @@ async fn deletions_with_etags_leave_replaced_objects_and_do_not_miss_those_that_
             version: None,
             etag: Some("\"first\"".into()),
         };
+        let unconditional = Target {
+            etag: None,
+            ..identify(&"replaced")
+        };
+        let code = Some("PreconditionFailed");
+        let refused = Failure::new("refused".into(), code, Some(412));
+        assert!(!refused.to_delete(&unconditional, code).changed);
         let mut outcomes = Vec::new();
         let note = |key: &&str, outcome: Outcome| {
             outcomes.push((key.to_string(), outcome.map_err(|failure| failure.changed)));
@@ -552,7 +559,22 @@ fn only_services_that_check_etags_are_asked_to() {
             ..Default::default()
         };
         let options = crate::s3::Options::for_bucket("bucket".into(), service);
-        assert_eq!(Checks::of(&options, objects), expected, "{endpoint:?}");
+        let of = |initial, maximum, automatic| {
+            let requests = crate::deletion::Concurrency {
+                initial,
+                maximum,
+                automatic,
+            };
+            Checks::of(&options, objects, &requests)
+        };
+        assert_eq!(of(10, 256, true), expected, "{endpoint:?}");
+        // One at a time takes long if only so few requests may be sent.
+        let few = match expected {
+            Checks::Single if endpoint.is_none() => Checks::Batches,
+            expected => expected,
+        };
+        assert_eq!(of(4, 4, false), few, "{endpoint:?}");
+        assert_eq!(of(4, 4, true), few, "{endpoint:?}");
     }
 }
 

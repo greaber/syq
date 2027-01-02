@@ -120,18 +120,29 @@ With the default of 10, one request can keep retrying for several minutes if the
 service stops answering. A request other than an upload counts as failed, and is
 retried, when the service sends nothing for 60 seconds; a copy inside the
 service, or the request that completes a multipart upload, may take 10 minutes
-to answer. The service may take any time to answer an upload, but the upload is
-retried if its connection is dead, for example because your computer changed
-networks. That can take a quarter of an hour to notice; if you don't want to
-wait, interrupt the copy and rerun the command. If the service accepts a
-connection, but doesn't go on to set up encryption within a second, syq opens
-another one beside it, or several one after another. A transfer that keeps
-making progress has no time limit. If 8 requests in a row still fail, syq stops;
-rerun the command once the service is back. If the service refuses requests
-(HTTP 429 or 503), syq first gives it about a minute to answer any other. That
-time grows with the number of retries. In an upload or a download, one object
-that the service can't store or read doesn't stop the others by itself, however
-many parts it has.
+to answer. The service may take any time to answer an upload in a single
+request. That one is retried if its connection is dead, for example because your
+computer changed networks. That can take a quarter of an hour to notice; if you
+don't want to wait, interrupt the copy and rerun the command. If the service
+accepts a connection, but doesn't go on to set up encryption within a second,
+syq opens another one beside it, or several one after another. A transfer that
+keeps making progress has no time limit. If 8 requests in a row still fail, syq
+stops; rerun the command once the service is back. If the service refuses
+requests (HTTP 429 or 503), syq first gives it about a minute to answer any
+other. That time grows with the number of retries. In an upload or a download,
+one object that the service can't store or read doesn't stop the others by
+itself, however many parts it has.
+
+syq sends a part of a multipart upload again if the service has all of it, but
+doesn't answer for four times as long as usual, and at least 30 seconds. It
+waits up to 20 minutes if it doesn't know yet what's usual, and on the last try.
+It also sends a part again if none of its data moves for 5 minutes. If the
+service never answers, the copy fails after about 40 minutes to a little over an
+hour, or after several hours if it usually takes minutes to answer.
+
+Some proxies take parts whole and send them on slowly. If one needs more than 20
+minutes for all parts that are on their way, [fewer requests at
+once](tuning.md#s3-copies) help.
 
 If requests keep failing for about 10 seconds and none succeeds meanwhile, syq
 says so on stderr, with how many it is trying again and the last error. It does
@@ -199,8 +210,8 @@ A page of a listing shows up to a thousand objects. For a prefix with more, syq
 lists several ranges of keys at the same time, also if they are all in one
 directory. With a million objects that can take seconds instead of minutes, above
 all from far away. Syq guesses from the names it has seen where a range could
-start, so it sends more list requests than there are pages: about twice as many
-for ten thousand objects, and about a third more for a million. Names that are
+start, so it sends more list requests than there are pages: about three times as
+many for ten thousand objects, and a third more for a million. Names that are
 hard to guess can take more.
 
 A download of one prefix whose directory does not exist yet at the destination

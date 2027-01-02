@@ -45,6 +45,7 @@ pub(crate) use diagnostics::finish as finish_diagnostics;
 pub(crate) use stall::{stalled_line, stalled_ms};
 pub(crate) mod state;
 pub(crate) mod stream;
+mod stuck;
 mod transfer;
 pub(crate) use transfer::{out_of_space, seed_download_parts};
 pub(crate) use transfer::{read_mapping, MappingRecord};
@@ -844,10 +845,9 @@ fn threads() -> usize {
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime> {
-    Ok(tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .worker_threads(threads())
-        .build()?)
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    runtime.enable_all().worker_threads(threads());
+    Ok(stuck::count_threads(&mut runtime).build()?)
 }
 
 /// What ran on `runtime` has gone through, and only its `clients` are left. Let go of them. If

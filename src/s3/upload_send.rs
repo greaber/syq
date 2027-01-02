@@ -73,7 +73,7 @@ impl Upload<'_> {
         let mut md5 = Some(md5);
         let mut fallback = None;
         let mut retry_with_md5 = false;
-        let mut attempt = 0;
+        let (mut attempt, mut waited) = (0, false);
         loop {
             if self.algorithm == Algorithm::None
                 && fallback.is_none()
@@ -89,7 +89,10 @@ impl Upload<'_> {
                 .algorithm
                 .header(Algorithm::Md5, self.checksum)
                 .or_else(|| fallback.clone());
-            let call = send(header);
+            let part = self
+                .part
+                .map(|_| (attempt, waited || attempt == self.retries));
+            let call = super::client::part_try(part, send(header));
             let result = match self.slot {
                 Some(slot) => slot.run(call).await?,
                 None => call.await?,
@@ -128,8 +131,14 @@ impl Upload<'_> {
                     self.wait(super::retry::delay(attempt, false)).await;
                     attempt += 1;
                 }
-                Err(e) if attempt < self.retries && super::transfer::retryable(&e) => {
+                // One more such wait is worth it, as just this one may be lost.
+                Err(e)
+                    if attempt < self.retries
+                        && super::transfer::retryable(&e)
+                        && !(waited && super::client::waited_longest(&e)) =>
+                {
                     self.wait(super::retry::error_delay(attempt, &e)).await;
+                    waited |= super::client::waited_longest(&e);
                     attempt += 1;
                 }
                 Err(e) => {
@@ -199,6 +208,75 @@ pub(super) mod tests {
             .unwrap();
         assert_eq!(attempts, 3);
         assert_eq!(result.unwrap_err().code(), Some("BadDigest"));
+    }
+
+    /// A part has longer each time, and the last time as long as any.
+    #[tokio::test(start_paused = true)]
+    async fn each_try_at_a_part_knows_how_many_have_failed() {
+        use crate::s3::client::for_tests::{Doubled, NoAnswer};
+        use aws_smithy_runtime_api::client::result::ConnectorError;
+        use std::time::Duration;
+        /// What the service does with a try.
+        #[derive(Clone, Copy)]
+        enum Does {
+            Stores,
+            Fails,
+            /// It does not answer for so many seconds.
+            Waits(u64),
+        }
+        use Does::*;
+        let last = Some(u32::MAX);
+        let (flag, outage) = (AtomicBool::new(false), Default::default());
+        for (part, retries, does, known) in [
+            (Some(1), 2, &[Fails; 3][..], &[Some(0), Some(1), last][..]),
+            (Some(1), 2, &[Waits(300); 3], &[Some(0), Some(1), last]),
+            (Some(1), 0, &[Fails], &[last]),
+            (None, 1, &[Fails; 2], &[None; 2]),
+            // The longest time is in vain twice at most. Other errors have their usual retries.
+            (Some(1), 10, &[Waits(1200); 2], &[Some(0), last]),
+            (
+                Some(1),
+                4,
+                &[Fails, Waits(1200), Fails, Waits(1200)],
+                &[Some(0), Some(1), last, last],
+            ),
+            (
+                Some(1),
+                4,
+                &[Waits(1200), Fails, Fails, Stores],
+                &[Some(0), last, last, last],
+            ),
+            (
+                Some(1),
+                2,
+                &[Waits(1200), Fails, Fails],
+                &[Some(0), last, last],
+            ),
+        ] {
+            let upload = Upload {
+                part,
+                retries,
+                ..upload(&flag, &outage)
+            };
+            let tries = std::sync::Mutex::new(Vec::new());
+            let send = |_| async {
+                let doubled = Doubled::current().map(|Doubled(doubled)| doubled);
+                let mut tries = tries.lock().unwrap();
+                tries.push(doubled);
+                Ok(match does[tries.len() - 1] {
+                    Stores => Ok(()),
+                    Fails => Err(error(503, "SlowDown")),
+                    Waits(seconds) => {
+                        let waited = NoAnswer::After(Duration::from_secs(seconds));
+                        let error = ConnectorError::timeout(waited.into());
+                        Err(SdkError::dispatch_failure(error))
+                    }
+                })
+            };
+            let sent = upload.send(async { unreachable!() }, send).await.unwrap();
+            assert_eq!(sent.is_ok(), matches!(does.last(), Some(Stores)));
+            assert_eq!(*tries.lock().unwrap(), known);
+        }
     }
 
     /// The parts of an upload that the service cannot store all fail, which

@@ -780,7 +780,7 @@ fn pruning_a_bucket_deletes_nothing_that_the_source_still_has() {
 /// was copied.
 #[test]
 fn a_request_limit_holds_for_a_listing_in_ranges_beside_copies() {
-    let directories = (0..40).flat_map(|d| (0..80).map(move |f| format!("d/e{d:02}/{f:02}")));
+    let directories = (0..40).flat_map(|d| (0..400).map(move |f| format!("d/e{d:02}/{f:03}")));
     let keys: Vec<_> = directories.collect();
     let keys: Vec<_> = keys.iter().map(String::as_str).collect();
     let store = listed(&keys, 0);
@@ -792,14 +792,103 @@ fn a_request_limit_holds_for_a_listing_in_ranges_beside_copies() {
         request != "LIST d/*" || from.is_none() || reads >= 8
     });
     // The first few of each directory.
-    let some = "--where=src.path glob '**/0[0-7]'";
+    let some = "--where=src.path glob '**/00[0-7]'";
     let limit = "--resource-limits=s3-requests=4";
     let counts = store.cp(&["--from", "s3://bucket", "d", some, limit, "--as", "out"]);
     assert_eq!(asked(&counts, "GET"), 40 * 8);
-    let log = store.log();
-    let lists = log.iter().filter(|entry| *entry == "LIST d/*").count();
-    assert!(lists > 4, "not in ranges: {lists}");
+    let ranges = store.state.after_key.load(Ordering::Relaxed);
+    assert!(ranges > 2, "not in ranges: {ranges}");
     assert_eq!(store.state.most.load(Ordering::Relaxed), 4);
+}
+
+/// So does listing the destination to prune it, while the source's service has not yet
+/// answered a request that the copy no longer needs.
+#[test]
+fn a_request_limit_holds_for_pruning_beside_a_late_answer() {
+    let source = (0..1200).map(|f| format!("d/sub/{f:05}"));
+    let there = (0..5400).map(|f| format!("copy/sub/{f:05}"));
+    let keys: Vec<_> = source.chain(there).collect();
+    let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+    for ways in WAYS {
+        let store = listed_in(ways, &keys, 0);
+        store.state.slow.store(20, Ordering::Relaxed);
+        store.hold_all(|state, request, _| {
+            let log = state.log.lock().unwrap();
+            let pages = log.iter().filter(|entry| entry.starts_with("LIST copy/"));
+            request != "LIST d/" || pages.count() >= 4
+        });
+        let prune = ["--prune-before", "--dry-run", "--where=src.name = '00000'"];
+        let limit = "--resource-limits=s3-requests=3";
+        store.between(&[&["--srcs-in", "d", limit][..], &prune].concat());
+        let (log, most) = (store.log(), store.state.most.load(Ordering::Relaxed));
+        assert!(log.iter().any(|entry| entry == "LIST d/"), "{ways} {log:?}");
+        assert!(most <= 3, "{ways}: {most}");
+    }
+}
+
+/// A large prefix gets more requests at a time than other listings, but not more than the
+/// user allows.
+#[test]
+fn a_request_limit_holds_for_a_large_listing_in_ranges() {
+    let keys: Vec<_> = (0..40_000).map(|f| format!("d/{f:05}")).collect();
+    let store = listed(&keys.iter().map(String::as_str).collect::<Vec<_>>(), 0);
+    store.state.slow.store(50, Ordering::Relaxed);
+    std::fs::create_dir(store.path("new")).unwrap();
+    std::fs::write(store.path("new/file"), "x").unwrap();
+    let most = |name: &str, args: &[&str]| {
+        store.state.most.store(0, Ordering::Relaxed);
+        let output = store.command_of(name, args).capture_output().unwrap();
+        assert!(output.status.success(), "{}", output_text(&output));
+        store.state.most.load(Ordering::Relaxed)
+    };
+    let some = "--where=src.name = '00000'";
+    let down = [
+        "--dry-run",
+        "--from",
+        "s3://bucket",
+        "d",
+        some,
+        "--as",
+        "out",
+    ];
+    let find = ["--on", "s3://bucket", "d/", "--where", "name = '00000'"];
+    let up = ["--dry-run", "--srcs-in", "new", "--to", "s3://bucket"];
+    let up = [&up[..], &["--into", "d", "--prune"]].concat();
+    let (limit, fixed) = ("--resource-limits", "--performance-tuning");
+    for (name, args, limits, without) in [
+        // One more looks up the name.
+        ("cp", &down[..], &[limit, fixed][..], 65),
+        ("find", &find, &[fixed], 64),
+        ("cp", &up, &[limit, fixed], 33),
+    ] {
+        let found = most(name, args);
+        assert!(found > 12 && found <= without, "{name} {args:?}: {found}");
+        for option in limits {
+            let limits = format!("{option}=s3-requests=12");
+            let found = most(name, &[args, &[&limits]].concat());
+            assert!(found <= 12, "{name} {args:?} {limits}: {found}");
+        }
+    }
+}
+
+/// Where a policy lets only the prefix itself be listed, `syq find` lists that one page
+/// after another, also where it could list ranges.
+#[test]
+fn a_find_that_starts_over_with_one_request_lists_no_ranges() {
+    let keys: Vec<_> = (0..4000)
+        .map(|f| format!("d/e{}/{f:04}", f / 500))
+        .collect();
+    let store = listed(&keys.iter().map(String::as_str).collect::<Vec<_>>(), 0);
+    *store.state.only.lock().unwrap() = Some("d/");
+    store.state.slow.store(5, Ordering::Relaxed);
+    let args = ["--on", "s3://bucket", "d/", "--where"];
+    let mut find = store.command_of("find", &[&args[..], &["path glob 'd/e3/**'"]].concat());
+    let output = find.capture_output().unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    let found = String::from_utf8_lossy(&output.stdout);
+    let objects = found.lines().filter(|path| path.len() > "d/e3".len());
+    assert_eq!(objects.count(), 500, "{found}");
+    assert_eq!(store.state.after_key.load(Ordering::Relaxed), 0);
 }
 
 /// Checking the name and requesting the first page take a slot each.
