@@ -49,7 +49,7 @@ pub(super) fn goes_again<E: ProvideErrorMetadata>(error: &SdkError<E, HttpRespon
 /// refused with HTTP 503.
 pub(super) fn may_be_stored<E>(error: &SdkError<E, HttpResponse>) -> bool {
     let answer = error.raw_response();
-    answer.is_none_or(|answer| answer.status().is_server_error())
+    answer.is_none_or(|answer| super::outage::may_be_done(answer.status().as_u16()))
 }
 
 impl Upload<'_> {
