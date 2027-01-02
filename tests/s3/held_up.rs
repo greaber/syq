@@ -663,7 +663,8 @@ fn one_slow_answer_among_many_is_no_stall() {
 fn one_of_many_files_that_the_service_does_not_answer_is_a_stall() {
     let (said, stalled_ms) = stalls("held-up-silent", |temp, command| {
         std::fs::create_dir(temp.join("tree")).unwrap();
-        for i in 0..60 {
+        // Each of them has a connection for itself.
+        for i in 0..30 {
             std::fs::write(temp.join(format!("tree/{i}")), "small").unwrap();
         }
         command.env("SYQ_S3_LANES", "all");

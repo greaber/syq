@@ -206,7 +206,7 @@ pub(super) struct Shared<W: Work> {
     line: Line,
     /// How many requests are answered in a millisecond.
     speed: AtomicUsize,
-    pub file_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    pub threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
     /// How many connections may carry requests, how many are to be open, and how many requests may
     /// be on their way.
     allowed: AtomicUsize,
@@ -472,7 +472,7 @@ impl<W: Work> Shared<W> {
             line: Line::new(!W::READS),
             speed: AtomicUsize::new(0),
             bounds,
-            file_threads: Mutex::default(),
+            threads: Mutex::default(),
             open: AtomicUsize::new(0),
             ready: AtomicUsize::new(0),
             busy: AtomicUsize::new(0),
@@ -780,7 +780,7 @@ impl<W: Work> Shared<W> {
             let _alarm = Alarm(shared.clone());
             shared.exchange.deal_with_files();
         })?;
-        self.file_threads.lock().unwrap().push(thread);
+        self.threads.lock().unwrap().push(thread);
         Ok(())
     }
 
@@ -1996,6 +1996,7 @@ pub(super) async fn run<W: Work>(shared: Arc<Shared<W>>, number: usize, stop: &A
     let (mut looked, mut counted) = (Instant::now(), Instant::now());
     let mut kept = 0;
     let exchange = &shared.exchange;
+    exchange.is_hungry(number);
     while !exchange.is_over() && !stop.load(Relaxed) {
         lane.hand_on();
         shared.take_stock();

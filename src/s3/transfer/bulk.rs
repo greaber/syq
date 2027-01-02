@@ -628,7 +628,10 @@ impl Engine {
     /// Then they end.
     async fn until_done<W: Bulk>(&self, work: &W, mut lanes: Lanes<Arc<W>>) -> Result<()> {
         let worked = self.see_to(work, &mut lanes).await;
-        lanes.end().await;
+        // Once all files are done, nobody has to wait for threads that have nothing left to do. But if
+        // there were none, others need the descriptors of the connections.
+        let wait = worked.is_err() || !work.jobs().has_begun();
+        lanes.end(wait).await;
         worked?;
         self.check_cancelled()
     }

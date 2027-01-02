@@ -293,7 +293,16 @@ impl<W: Work> Exchange<W> {
     pub fn arrived(&self) {
         self.state().later = None;
         self.changed.notify_all();
+        if self.is_quick() && self.work.waiting() > 0 {
+            // Lanes make their requests themselves.
+            while self.tell_a_lane() {}
+        }
         self.end_if_over();
+    }
+
+    /// A lane waits for requests.
+    pub fn is_hungry(&self, lane: usize) {
+        self.lanes[lane].1.store(true, SeqCst);
     }
 
     /// Requests that have yet to be sent, whether or not they are made.
@@ -416,13 +425,15 @@ impl<W: Work> Exchange<W> {
         self.arrived();
     }
 
-    /// Have a lane take requests, if one waits for some.
-    fn tell_a_lane(&self) {
+    /// Have a lane take requests, if one waits for some. Returns whether that is so.
+    fn tell_a_lane(&self) -> bool {
         let hungry =
             |(_, hungry): &&(Notify, AtomicBool)| hungry.load(SeqCst) && hungry.swap(false, SeqCst);
-        if let Some((lane, _)) = self.lanes.iter().find(hungry) {
+        let lane = self.lanes.iter().find(hungry);
+        if let Some((lane, _)) = lane {
             lane.notify_one();
         }
+        lane.is_some()
     }
 
     /// Have `answers` dealt with.

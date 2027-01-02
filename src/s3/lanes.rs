@@ -81,9 +81,70 @@ const REQUESTS: usize = 100;
 const AT_ONCE: usize = 1024;
 const AWS_AT_ONCE: usize = 512;
 
+/// What the threads need to start each other.
+struct Start<W: Work> {
+    shared: Arc<Shared<W>>,
+    stop: Arc<AtomicBool>,
+    /// How many there should be of each kind, and how many of the former there are.
+    lanes: usize,
+    file_threads: usize,
+    started: Arc<AtomicUsize>,
+}
+impl<W: Work> Clone for Start<W> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: self.shared.clone(),
+            stop: self.stop.clone(),
+            started: self.started.clone(),
+            ..*self
+        }
+    }
+}
+impl<W: Work> Start<W> {
+    /// Start a thread for connections. It starts two others, and so on, so all are there soon.
+    fn lane(&self, number: usize, runtime: Option<Runtime>) -> io::Result<()> {
+        let start = self.clone();
+        let thread = std::thread::Builder::new().name("syq-s3-lane".into());
+        let thread = thread.spawn(move || {
+            let _alarm = lane::Alarm(start.shared.clone());
+            // Without one of them, this only takes longer.
+            for next in [2 * number + 1, 2 * number + 2] {
+                if next < start.lanes {
+                    let _ = start.lane(next, None);
+                }
+            }
+            // The first thread for files is there already.
+            let first = if number == 0 { start.lanes } else { number };
+            for _ in (first..start.file_threads).step_by(start.lanes) {
+                let _ = start.shared.add_file_thread();
+            }
+            // Their first connections leave together, which shows how fast the line is.
+            start.started.fetch_add(1, Relaxed);
+            let since = Instant::now();
+            while start.started.load(Relaxed) < start.lanes && since.elapsed() < TOGETHER {
+                std::thread::sleep(TOGETHER / 50);
+            }
+            let Some(runtime) = runtime.or_else(|| Runtime::new().ok()) else {
+                return;
+            };
+            let tasks = tokio::task::LocalSet::new();
+            let run = lane::run(start.shared, number, &start.stop);
+            tasks.block_on(runtime.0.as_ref().expect("it is there"), run);
+        })?;
+        self.shared.threads.lock().unwrap().push(thread);
+        Ok(())
+    }
+}
+
 /// One for a thread that the system may not have room for. Then this is dropped where the
 /// thread was to be started, in another runtime, which an ordinary one must not be.
 struct Runtime(Option<tokio::runtime::Runtime>);
+impl Runtime {
+    fn new() -> io::Result<Self> {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        Ok(Self(Some(runtime.enable_all().build()?)))
+    }
+}
 impl Drop for Runtime {
     fn drop(&mut self) {
         if let Some(runtime) = self.0.take() {
@@ -117,11 +178,10 @@ impl<W: Work> Caller<W> {
 pub(super) struct Lanes<W: Work> {
     shared: Arc<Shared<W>>,
     stop: Arc<AtomicBool>,
-    threads: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl<W: Work> Lanes<W> {
-    /// Start to work on what there is to do.
+    /// Start to work on what there is to do. This does not wait for more than the first two threads.
     pub fn start(work: W, template: &Template, setup: Setup) -> io::Result<Self> {
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         let wanted = setup.jobs.div_ceil(JOBS_PER_LANE);
@@ -157,35 +217,22 @@ impl<W: Work> Lanes<W> {
             },
         ));
         shared.begin_with(setup.first);
-        let mut lanes = Self {
+        let few = lane::few_file_threads(cores).min(FILE_THREADS);
+        let start = Start {
             shared,
             stop: Arc::default(),
-            threads: Vec::new(),
+            lanes: count,
+            file_threads: wanted.clamp(1, few),
+            started: Arc::default(),
         };
-        let started = Arc::new(AtomicUsize::new(0));
-        for number in 0..count {
-            let (shared, stop) = (lanes.shared.clone(), lanes.stop.clone());
-            let started = started.clone();
-            let runtime = tokio::runtime::Builder::new_current_thread();
-            let runtime = Runtime(Some({ runtime }.enable_all().build()?));
-            let thread = std::thread::Builder::new().name("syq-s3-lane".into());
-            lanes.threads.push(thread.spawn(move || {
-                let _alarm = lane::Alarm(shared.clone());
-                // Their first connections leave together, which shows how fast the line is.
-                started.fetch_add(1, Relaxed);
-                let since = Instant::now();
-                while started.load(Relaxed) < count && since.elapsed() < TOGETHER {
-                    std::thread::yield_now();
-                }
-                let tasks = tokio::task::LocalSet::new();
-                let run = lane::run(shared, number, &stop);
-                tasks.block_on(runtime.0.as_ref().expect("it is there"), run);
-            })?);
-        }
-        let few = lane::few_file_threads(cores).min(FILE_THREADS);
-        for _ in 0..wanted.clamp(1, few) {
-            lanes.shared.add_file_thread()?;
-        }
+        // If these cannot be there, neither can any others.
+        let runtime = Runtime::new()?;
+        start.shared.add_file_thread()?;
+        let lanes = Self {
+            shared: start.shared.clone(),
+            stop: start.stop.clone(),
+        };
+        start.lane(0, Some(runtime))?;
         Ok(lanes)
     }
 
@@ -206,18 +253,26 @@ impl<W: Work> Lanes<W> {
         Ok(())
     }
 
-    /// End everything, whether or not it is finished, and wait for what deals with files.
-    pub async fn end(mut self) {
+    /// End everything, whether or not it is finished. This may have to `wait` until the last file is
+    /// closed, and every connection.
+    pub async fn end(self, wait: bool) {
         self.stop();
-        let (lanes, shared) = (std::mem::take(&mut self.threads), self.shared.clone());
-        let ended = tokio::task::spawn_blocking(move || {
-            lanes.into_iter().for_each(|thread| drop(thread.join()));
-            // After those, nobody starts others.
-            let files = std::mem::take(&mut *shared.file_threads.lock().unwrap());
-            files.into_iter().for_each(|thread| drop(thread.join()));
-            shared.ends();
+        self.shared.ends();
+        if !wait {
+            return;
+        }
+        let shared = self.shared.clone();
+        let ended = tokio::task::spawn_blocking(move || loop {
+            // Each of them can have started others before it ended.
+            let threads = std::mem::take(&mut *shared.threads.lock().unwrap());
+            if threads.is_empty() {
+                return;
+            }
+            threads.into_iter().for_each(|thread| drop(thread.join()));
         });
         let _ = ended.await;
+        // One can have failed since.
+        self.shared.ends();
     }
 }
 

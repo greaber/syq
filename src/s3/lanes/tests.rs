@@ -251,7 +251,7 @@ async fn run_within(
     let mut lanes = Lanes::start(work.clone(), &template, setup).unwrap();
     let finished = tokio::time::timeout(Duration::from_secs(60), lanes.finished());
     let finished = finished.await.expect("everything is done by then");
-    lanes.end().await;
+    lanes.end(true).await;
     finished
 }
 
