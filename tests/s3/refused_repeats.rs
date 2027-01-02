@@ -22,6 +22,9 @@ fn bucket<T>(with: impl FnOnce(&mut Bucket) -> T) -> T {
 
 /// The name of an object begins with what becomes of the first attempt at it:
 /// - `lost` and `busy` store it, and close the connection or fail;
+/// - `silent` and `mute` store it as well, and do not answer while the connection is open. Nobody may
+///   look what is there of `mute`;
+/// - `done` stores it and says that the upload in parts is gone;
 /// - `vanished` is like `lost`, but the service says later that the upload in parts is gone;
 /// - `missed` closes the connection, and somebody else stores another file;
 /// - `other` finds the file of somebody else there;
@@ -112,7 +115,7 @@ pub(super) fn serve(
         }
         "GET" if query.contains("tagging") => xml(socket, "<Tagging><TagSet></TagSet></Tagging>"),
         "HEAD" | "GET" => match objects.get(&key) {
-            Some(_) if fate(&["blind"]) => reply(socket, 403, &[], b"", method == "HEAD"),
+            Some(_) if fate(&["blind", "mute"]) => reply(socket, 403, &[], b"", method == "HEAD"),
             Some((contents, meta)) => {
                 if fate(&["record", "running"]) {
                     begin_another_copy(&key);
@@ -247,6 +250,15 @@ pub(super) fn serve(
             if first && fate(&["lost", "vanished", "blind", "record", "running"]) {
                 return;
             }
+            if first && fate(&["silent", "mute"]) {
+                drop(bucket);
+                let _ = socket.read(&mut [0]);
+                return;
+            }
+            if completes && fate(&["done"]) {
+                let error = b"<Error><Code>NoSuchUpload</Code></Error>";
+                return reply(socket, 404, &[], error, false);
+            }
             if first && fate(&["busy"]) {
                 let error = b"<Error><Code>SlowDown</Code></Error>";
                 return reply(socket, 503, &[], error, false);
@@ -354,7 +366,7 @@ fn refused(
     assert_eq!(text.contains(OWN), own, "{case}");
     // So it does if syq may not look.
     let looks = policy != ["--as-new"];
-    let blind = fate == "blind" || fate == "unseen" && says.is_some();
+    let blind = matches!(fate, "blind" | "mute") || fate == "unseen" && says.is_some();
     assert_eq!(text.contains(WHY), blind && looks, "{case}");
     assert!(!text.contains(WHY) || text.contains("403"), "{case}");
     let bucket = BUCKET.lock().unwrap_or_else(|e| e.into_inner());
@@ -529,6 +541,7 @@ fn a_stream_that_was_stored_without_an_answer_is_what_is_found_there() {
                 false,
             ),
             (different, "vanished", None, false),
+            (different, "done", None, false),
             (error, "lost", Some(NEW), true),
             (error, "other", Some(NEW), false),
             (error, "quiet", Some(NEW), false),
@@ -685,4 +698,23 @@ fn parts_of_an_earlier_copy_count_once() {
     let all = records.last().unwrap();
     assert_eq!(all["bytes_unchanged"], PARTS, "{all}");
     assert_eq!(all["bytes_transferred"], 0, "{all}");
+}
+
+/// A second attempt beside one without an answer is refused if that was stored. Then it is known,
+/// or the error says what it may be.
+#[test]
+fn what_was_stored_without_an_answer_refuses_the_second_attempt() {
+    let server = Server::start("refused-repeats");
+    let different = &["--if-exists=error-if-different"][..];
+    let raw = Some("PreconditionFailed");
+    thread::scope(|scope| {
+        for (fate, policy, says) in [
+            ("silent", different, None),
+            ("silent", &["--if-exists=keep"], None),
+            ("mute", different, raw),
+        ] {
+            let (server, own) = (&server, says.is_some());
+            scope.spawn(move || refused(server, (SINGLE, false), fate, policy, says, own));
+        }
+    });
 }

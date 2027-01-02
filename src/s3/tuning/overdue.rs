@@ -10,8 +10,8 @@
 //!
 //! An upload has to start over, so what uploads send twice is kept to an eighth
 //! of what the copy has sent. One whose body the connection has taken does not
-//! start over, however long the answer takes: the service may have stored it. Only
-//! for new files can a service make sure that it stores just one (`silent`).
+//! start over here, as the service may have stored it. What becomes of a file that
+//! it does not answer is another question (`silent`).
 //!
 //! At the end of a copy, the path has room again, but a connection takes seconds
 //! to use what the others leave. So a late upload gets a second try there, on a

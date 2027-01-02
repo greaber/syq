@@ -34,6 +34,8 @@ enum Does {
     Waits,
     /// It gets the last of it only after so many milliseconds, and answers after so many more.
     Gets(u64, u64),
+    /// Its answer comes after so many, and takes half a second to get through here.
+    Comes(u64),
 }
 use Does::*;
 
@@ -140,6 +142,11 @@ async fn service(attempt: usize, does: Does) -> Sent<usize, PutObjectError> {
     let after = |ms| tokio::time::sleep(Duration::from_millis(ms));
     match does {
         Answers(ms) => after(ms).await,
+        Comes(ms) => {
+            after(ms).await;
+            upload.is_answered();
+            after(500).await;
+        }
         Gets(sending, ms) => {
             after(sending).await;
             peer.read_exact(&mut vec![0; left])?;
@@ -572,4 +579,8 @@ async fn a_file_can_be_given_up_without_a_second_attempt() {
     let (result, sent, took) = files.upload_in(&slot, IfSilent::GoesAgain, &[Never]).await;
     assert!(result.unwrap_err().contains("no answer for 30 s"));
     assert_eq!((sent, took / 1000), (1, 30));
+    // Unless the answer is just coming.
+    let does = [Comes(29_900)];
+    let (result, ..) = files.upload_in(&slot, IfSilent::GoesAgain, &does).await;
+    assert_eq!(result, Ok(1));
 }

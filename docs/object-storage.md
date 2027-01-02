@@ -146,8 +146,8 @@ It also sends a part again if none of its data moves for 5 minutes. If the
 service never answers, the copy fails after about 40 minutes to a little over an
 hour, or after several hours if it usually takes minutes to answer.
 
-Some proxies take parts whole and send them on slowly. If one needs more than 20
-minutes for all parts that are on their way, [fewer requests at
+Some proxies take files and parts whole and send them on slowly. If one needs
+more than 20 minutes for all that is on its way, [fewer requests at
 once](tuning.md#s3-copies) help.
 
 If requests keep failing for about 10 seconds and none succeeds meanwhile, syq
@@ -207,16 +207,19 @@ for good.
 
 With `--if-exists update-if-older`, `--copy-if`, `--auth-from` or an SSH helper,
 there is no second attempt, but the file can fail and be retried. Small files
-that a helper sends in groups wait for their answer without a limit. So do all
-files with `--if-exists error`, `--as-new` or `--into-new`. All this is about
-files in a single request.
+through a helper can share a request or a connection, and then wait for their
+answer without a limit. So do all files with `--if-exists error`, `--as-new` or
+`--into-new`. All this is about files in a single request.
 
 An upload that syq sends more than once, such as with a second attempt or after
 a broken connection, can arrive twice, and the second time after the copy. The
 contents are the same. But they replace what someone has stored there since, or
-bring back an object that someone has deleted. If that was your own newer file,
-the next copy puts it right. What another program has stored is lost then, and
-syq can't notice it. A versioned bucket keeps one more version.
+bring back an object that someone has deleted. That can also have been your own
+next command, such as `syq rm` within seconds. If you still have the newer file,
+the next copy puts it right, unless a comparison such as `--compare=size` misses
+the difference. Anything else is lost then, and syq can't notice it. A versioned
+bucket keeps one more version. At Backblaze B2, the upload that began last
+counts, so a late one replaces nothing newer.
 
 There is no limit for second requests that help. What files and parts send in
 vain stays within an eighth of the data, plus one file. Some services charge for

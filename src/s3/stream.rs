@@ -248,7 +248,6 @@ impl Session {
             checksum,
             retries: self.options.retries,
             others_follow: false,
-            maybe_stored: None,
             content_md5: &self.content_md5,
             // A stream is one object; a failing request already ends it.
             outage: None,
@@ -916,23 +915,14 @@ async fn upload(
         let checksum = plan.session.checksum(algorithm, &first).await?;
         let comparison = comparison_digest(plan, &first);
         let (mut request, socket) = plan.session.window.data_request(length).await;
-        let maybe_stored = std::sync::atomic::AtomicBool::new(false);
-        let sends = (plan.session).upload_request(
-            &plan.key,
-            None,
-            algorithm,
-            checksum.as_deref(),
-            &request,
-        );
-        let sends = super::upload_send::Upload {
-            maybe_stored: Some(&maybe_stored),
-            ..sends
-        };
-        let published = sends
+        let unsure = super::upload_send::Unsure::default();
+        let published = plan
+            .session
+            .upload_request(&plan.key, None, algorithm, checksum.as_deref(), &request)
             .send(
                 async { Ok(digest(Algorithm::Md5, &first).await?.unwrap()) },
                 |content_md5| {
-                    let (metadata, checksum) = (&metadata, &checksum);
+                    let (metadata, checksum, unsure) = (&metadata, &checksum, &unsure);
                     let body = ByteStream::new(file_body::part(&first));
                     async move {
                         let put = client
@@ -950,7 +940,7 @@ async fn upload(
                             .config_override(client::upload_config())
                             .disable_payload_signing()
                             .send();
-                        Ok(client::callback_request(batched, put).await)
+                        Ok(unsure.follow(client::callback_request(batched, put)).await)
                     }
                 },
             )
@@ -976,7 +966,7 @@ async fn upload(
             } else {
                 let error = anyhow::Error::new(error.into_service_error()).context("upload object");
                 return Err(match refused {
-                    true => super::transfer::not_new(error, maybe_stored.load(Relaxed)),
+                    true => super::transfer::not_new(error, unsure.any()),
                     false => error,
                 });
             }
@@ -1090,11 +1080,12 @@ async fn upload(
     if let Err(error) = published {
         let doubt = doubt.filter(|doubt| doubt.may_be_taken(&error));
         let refused = tuning::fails_condition(&error);
+        // The upload may be complete, although the answer to that was lost. Some services find
+        // that it is gone before they look at the condition.
+        let code = error.as_service_error().and_then(|e| e.meta().code());
+        let gone = code == Some("NoSuchUpload");
         let error = anyhow::Error::new(error.into_service_error()).context(MAY_BE_COMPLETE);
-        let Some(doubt) = doubt else {
-            return Err(error);
-        };
-        if compares(plan) {
+        if compares(plan) && (refused || gone) {
             let hashes = completed
                 .iter()
                 .map(|sent| (sent.comparison.clone(), sent.length))
@@ -1114,7 +1105,10 @@ async fn upload(
             })?;
             plan.session.abort(&plan.key, &id).await?;
         } else {
-            return Err(super::transfer::not_new(error, doubt.maybe_done()));
+            return Err(match doubt {
+                Some(doubt) => super::transfer::not_new(error, doubt.maybe_done()),
+                None => error,
+            });
         }
     }
     *upload_id = None;

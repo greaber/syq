@@ -213,33 +213,24 @@ impl Tries {
     }
     /// End those that are still in flight. The service may have all of one and store it later, and
     /// then replace what somebody has stored since. It does so less often if the connection is gone,
-    /// so this does not wait for a goodbye. A connection that other requests share goes on.
-    pub fn cut(&self) {
+    /// so this does not wait for a goodbye. A connection that other requests share goes on. False if
+    /// an answer to one has just come.
+    pub fn cut(&self) -> bool {
         let in_flight = self.0.lock().unwrap().in_flight.clone();
         let in_flight = in_flight.iter().filter_map(Weak::upgrade);
-        for upload in in_flight.filter(|upload| !upload.over.load(Relaxed)) {
-            let state = upload.state.lock().unwrap();
-            let Some(Line::Captured(connection)) = &state.line else {
-                continue;
-            };
-            let connected = connection.connection_metadata();
-            if let Some(connected) = connected.as_ref() {
-                let cut = |socket: Socket| socket.give_up(socket.received());
-                if Socket::of(connected).is_some_and(cut) {
-                    connected.poison();
-                }
-            }
-        }
+        let in_flight = in_flight.filter(|upload| !upload.over.load(Relaxed));
+        // Each of them, also after one that has its answer.
+        let ended = in_flight.map(|upload| upload.state.lock().unwrap().cut());
+        ended.fold(true, |all, ended| all & ended)
     }
     /// Whether those in flight can only wait for the service, which has confirmed all of them.
     pub fn are_there(&self) -> bool {
         let both = self.0.lock().unwrap();
         let in_flight = both.in_flight.iter().filter_map(Weak::upgrade);
         let in_flight = in_flight.filter(|upload| !upload.over.load(Relaxed));
-        let mut there = in_flight.map(|upload| UploadInFlight(upload).is_there().is_some());
-        there
-            .next()
-            .is_some_and(|first| first && there.all(|other| other))
+        // Each one notes what has come from there.
+        let there = in_flight.map(|upload| UploadInFlight(upload).is_there().is_some());
+        there.reduce(|one, other| one & other).unwrap_or_default()
     }
 }
 #[derive(Debug, Default)]
@@ -247,6 +238,33 @@ struct Sending {
     line: Option<Line>,
     /// Since when a connection has had all of it.
     whole: Option<Instant>,
+    /// How many bytes had come from the other end when that was first seen to have all of it.
+    received: Option<u64>,
+    /// The answer has come. Then the connection can already have the next request.
+    answered: bool,
+}
+impl Sending {
+    /// End the connection, unless an answer has just come.
+    fn cut(&mut self) -> bool {
+        let Some(Line::Captured(connection)) = &self.line else {
+            return !self.answered;
+        };
+        let connected = connection.connection_metadata();
+        let Some(connected) = connected.as_ref() else {
+            return true;
+        };
+        let Some(socket) = Socket::of(connected) else {
+            return true;
+        };
+        let received = socket.received();
+        let ends = socket.give_up(self.received.unwrap_or(received));
+        if ends {
+            connected.poison();
+        }
+        // It may only have been something of TLS.
+        self.received = Some(received);
+        ends
+    }
 }
 /// How to find the connection of a request.
 #[derive(Debug)]
@@ -270,7 +288,13 @@ impl UploadInFlight {
         *self.0.state.lock().unwrap() = Sending {
             line: Some(line),
             whole,
+            ..Sending::default()
         };
+    }
+    /// Its answer has come.
+    pub fn is_answered(&self) {
+        let mut state = self.0.state.lock().unwrap();
+        (state.line, state.answered) = (None, true);
     }
     /// The connection has taken all of it.
     pub fn is_whole(&self) {
@@ -279,7 +303,7 @@ impl UploadInFlight {
     }
     /// Since when it can only have waited for the service, which has confirmed all of it.
     pub fn is_there(&self) -> Option<Instant> {
-        let state = self.0.state.lock().unwrap();
+        let mut state = self.0.state.lock().unwrap();
         let whole = state.whole?;
         let socket = match state.line.as_ref()? {
             Line::Known(socket) => socket.clone(),
@@ -288,7 +312,11 @@ impl UploadInFlight {
                 Socket::of(connected.as_ref()?)?
             }
         };
-        socket.is_confirmed().then_some(whole)
+        if !socket.is_confirmed() {
+            return None;
+        }
+        state.received.get_or_insert_with(|| socket.received());
+        Some(whole)
     }
 }
 static UPLOADS_IN_FLIGHT: Mutex<BTreeMap<usize, UploadInFlight>> = Mutex::new(BTreeMap::new());

@@ -158,12 +158,12 @@ impl HttpConnector for Connector {
         let channel = self.channel.clone();
         let queue = self.queue.clone();
         let pool = Pool::current();
-        let (doubled, may_fail) = (Doubled::current(), tuning::may_fail());
+        let (doubled, whole) = (Doubled::current(), tuning::helper_sees());
         HttpConnectorFuture::new(async move {
             let mut request = request
                 .try_into_http1x()
                 .map_err(|e| ConnectorError::user(e.into()))?;
-            if let Some(doubled) = doubled.filter(|_| may_fail || transport::is_part(&request)) {
+            if let Some(doubled) = doubled.filter(|_| whole || transport::is_part(&request)) {
                 request.extensions_mut().insert(doubled);
             }
             let queue = queue.filter(|_| bulk::eligible(&request, pool));

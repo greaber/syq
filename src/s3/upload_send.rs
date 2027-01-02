@@ -7,7 +7,7 @@ use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use std::{
     future::Future,
-    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
 };
 
 pub(super) struct Upload<'a> {
@@ -21,8 +21,6 @@ pub(super) struct Upload<'a> {
     pub retries: u32,
     /// If all of these have failed, the copy sends it in another way.
     pub others_follow: bool,
-    /// Set once one of these has failed that the service [may have stored](may_be_stored).
-    pub maybe_stored: Option<&'a AtomicBool>,
     /// Set once Content-MD5 fixed a rejection, so later uploads send it.
     pub content_md5: &'a AtomicBool,
     pub outage: Option<&'a super::outage::Outage>,
@@ -44,12 +42,28 @@ pub(super) fn goes_again<E: ProvideErrorMetadata>(error: &SdkError<E, HttpRespon
     super::transfer::retryable(error) || error.code() == Some(conflict)
 }
 
-/// Whether the service may have done what a request asks for, although that failed with this
-/// error: nobody knows its answer, or it has failed itself. AWS has stored some objects that it
-/// refused with HTTP 503.
-pub(super) fn may_be_stored<E>(error: &SdkError<E, HttpResponse>) -> bool {
-    let answer = error.raw_response();
-    answer.is_none_or(|answer| answer.status().is_server_error())
+/// Counts the attempts at an object that the service may have stored, or still may. Of others, its
+/// answer says that it has not. An error can come from it that says nothing of the kind: AWS has
+/// stored some objects that it refused with HTTP 503.
+#[derive(Default)]
+pub(super) struct Unsure(AtomicUsize);
+impl Unsure {
+    pub async fn follow<O, E>(
+        &self,
+        attempt: impl Future<Output = Result<O, SdkError<E, HttpResponse>>>,
+    ) -> Result<O, SdkError<E, HttpResponse>> {
+        // It can also end without an answer, if another one comes first.
+        self.0.fetch_add(1, Relaxed);
+        let result = attempt.await;
+        let answer = result.as_ref().err().and_then(|error| error.raw_response());
+        if answer.is_some_and(|answer| !answer.status().is_server_error()) {
+            self.0.fetch_sub(1, Relaxed);
+        }
+        result
+    }
+    pub fn any(&self) -> bool {
+        self.0.load(Relaxed) > 0
+    }
 }
 
 impl Upload<'_> {
@@ -163,9 +177,6 @@ impl Upload<'_> {
                         && goes_again(&e)
                         && !(waited && super::client::waited_longest(&e)) =>
                 {
-                    if let Some(maybe) = self.maybe_stored.filter(|_| may_be_stored(&e)) {
-                        maybe.store(true, Relaxed);
-                    }
                     self.wait(super::retry::error_delay(attempt, &e)).await;
                     waited |= super::client::waited_longest(&e);
                     attempt += 1;
@@ -208,7 +219,6 @@ pub(super) mod tests {
             checksum: None,
             retries: 2,
             others_follow: false,
-            maybe_stored: None,
             content_md5: flag,
             outage: Some(outage),
             parts: None,

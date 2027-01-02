@@ -116,7 +116,6 @@ async fn service(sim: &mut Sim) {
             checksum: None,
             retries,
             others_follow: false,
-            maybe_stored: None,
             content_md5: &flag,
             outage: Some(&outage),
             parts: None,
