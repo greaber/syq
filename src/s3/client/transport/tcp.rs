@@ -177,6 +177,11 @@ impl Sockets {
     pub fn len(&self) -> usize {
         self.0.lock().unwrap().len()
     }
+    /// As if so many were open.
+    #[cfg(test)]
+    pub fn pretend(&self, connections: RawFd) {
+        *self.0.lock().unwrap() = (1..=connections).map(|one| -one).collect();
+    }
     /// Whether more than these `uploads` would be faster, if the service is `far` away. Only Linux
     /// tells.
     pub fn has_room(&self, uploads: usize, far: Duration) -> bool {
@@ -907,6 +912,7 @@ mod tests {
             round: far,
             lost: false,
             held: true,
+            rounds: 1,
         };
         let (mut free, mut crowded, mut new, mut lost) = (held, held, held, held);
         (free.held, crowded.round, lost.lost) = (false, longer, true);
@@ -947,7 +953,7 @@ mod tests {
             more.unwrap();
         }
         match crate::conn::sending(&stream) {
-            Some(sending) => assert!(sending.held, "{sending:?}"),
+            Some(sending) => assert!(sending.held && sending.rounds > 1, "{sending:?}"),
             None => assert!(!paces(), "only Linux before 5.4 leaves this out"),
         }
     }

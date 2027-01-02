@@ -9,6 +9,11 @@
 //! only for files that were not there, and only where the service itself refuses an upload once
 //! something has its name ([`Options::keeps_what_is_there`]). Then at most one of the two is ever
 //! stored. Parts need no such condition (`overdue`).
+//!
+//! The same helps with files that a distant service holds up. AWS takes 57 kB at a time over a new
+//! connection, and mostly stops that after 3 to 9 round trips, but sometimes only after 18. Over an
+//! ocean, a few files of a megabyte are then under way for a second longer than all others. Over a
+//! connection that has carried a file before, another attempt is there in two or three.
 use super::{
     super::{
         client::{Answers, Doubled, Next, NoAnswer, PART_TIMEOUT},
@@ -17,7 +22,7 @@ use super::{
         upload_send::goes_again,
     },
     overdue::{Report, SECOND_TRY, TRIES},
-    Budget, Permit, State,
+    Budget, Permit, State, HIGH_LATENCY,
 };
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_smithy_runtime_api::client::{orchestrator::HttpResponse, result::ConnectorError};
@@ -45,13 +50,12 @@ const SMALL: u64 = 16 << 20;
 const LOOKS: Duration = Duration::from_millis(250);
 /// So many second attempts at a time.
 const MOST: usize = 3;
-/// The same for files that are held up, and how often to look for those. Another attempt has to
-/// save this much.
+/// The same for files that are held up, and how often to look for those.
 const MOST_HELD_UP: usize = 16;
 const LOOKS_HELD_UP: Duration = Duration::from_millis(50);
+/// Another attempt at one has to save at least this, if it takes so many round trips to send a file
+/// and get its answer over a connection that is up to speed.
 const SAVES: Duration = Duration::from_millis(100);
-/// The round trips that it takes to send a file and get its answer over a connection that is up to
-/// speed.
 const FAST: u32 = 3;
 
 /// What a budget knows of new files.
@@ -142,10 +146,9 @@ impl Permit {
             // Only until it has its answer, as the first one may still wait for its own.
             let mut counted = counted;
             let slot = counted.slot.take().expect("it has just begun");
-            let fresh = !counted.up_to_speed;
             slot.turn.enter_shared().await;
             has_slot.store(true, Relaxed);
-            let sending = SECOND_TRY.scope(fresh, send(Report::default()));
+            let sending = SECOND_TRY.scope(!counted.up_to_speed, send(Report::default()));
             let result = slot.run(TRIES.scope(tries.clone(), sending)).await;
             let helped = match &result {
                 Ok(Ok(_)) => true,
@@ -278,6 +281,9 @@ impl Wait<'_> {
     async fn ends(&mut self) -> Ended {
         let mut look = pin!(tokio::time::sleep(LOOKS));
         let mut look_held_up = pin!(tokio::time::sleep(LOOKS_HELD_UP));
+        // Elsewhere, a few more round trips take no time.
+        let far = self.budget.job.get();
+        let far = far.is_some_and(|job| job.exact_round() >= HIGH_LATENCY);
         loop {
             let may_be_next = !self.had_second && self.waited() >= LEAST;
             tokio::select! {
@@ -297,7 +303,7 @@ impl Wait<'_> {
                     }
                 }
                 () = self.budget.second_done.notified(), if may_be_next => {}
-                () = &mut look_held_up, if !self.had_second => {
+                () = &mut look_held_up, if far && !self.had_second => {
                     look_held_up.as_mut().reset(Instant::now() + LOOKS_HELD_UP);
                     let Some(second) = self.budget.begins_beside(self.length, self.tries) else {
                         continue;
@@ -347,6 +353,8 @@ impl Second {
     fn helped(&self) {
         let mut state = self.budget.state.lock().unwrap();
         match self.vain {
+            // The first one would have been stored as well.
+            Some(_) if self.up_to_speed => {}
             Some(bytes) => state.overdue.was_not_in_vain(bytes),
             None => state.silent.came_twice = false,
         }
@@ -435,7 +443,8 @@ impl Budget {
         let job = self.job.get()?;
         let (now, files) = (Instant::now(), (job.left)().1);
         let mut state = self.state.lock().unwrap();
-        let idle = job.connections() > state.active && files <= state.active as u64;
+        let under_way = state.active.saturating_sub(state.silent.seconds);
+        let idle = job.connections() > state.active && files <= under_way as u64;
         if !idle || state.pressure.is_some() || !state.has_room_beside(MOST_HELD_UP, now) {
             return None;
         }
@@ -443,8 +452,9 @@ impl Budget {
         if !affords && (length > SMALL || state.silent.came_twice) {
             return None;
         }
-        let left = tries.held_up()?;
-        if left < FAST * job.exact_round() + SAVES {
+        let round = job.exact_round();
+        let left = round.saturating_mul(tries.held_up()?);
+        if left < FAST * round + SAVES {
             return None;
         }
         match affords {

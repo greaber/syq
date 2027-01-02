@@ -43,6 +43,8 @@ use Does::*;
 struct Files {
     budget: Arc<Budget>,
     began: Instant,
+    /// A second attempt takes a new connection.
+    takes_new: bool,
 }
 impl Files {
     /// So many others were answered after `usual`.
@@ -61,6 +63,23 @@ impl Files {
         Self {
             budget,
             began: Instant::now(),
+            takes_new: true,
+        }
+    }
+    /// The service is a `round` trip away, and so many connections to it are open. The copy has
+    /// `left` so many files that it has not uploaded.
+    fn far(budget: Budget, round: u64, connections: i32, left: u64) -> Self {
+        let budget = Arc::new(budget);
+        budget.configure(64, 256, false);
+        let (control, round) = (ControlSamples::default(), Duration::from_millis(round));
+        control.observe(round);
+        control.ahead.set_round(round);
+        control.ahead.sockets.pretend(connections);
+        budget.follow(Arc::new(control), move || (0, left));
+        Self {
+            budget,
+            began: Instant::now(),
+            takes_new: false,
         }
     }
     /// Upload one for which the service does this. Returns which attempt was answered, or the
@@ -79,7 +98,7 @@ impl Files {
         let send = |_| {
             let attempt = sent.get() + 1;
             sent.set(attempt);
-            service(attempt, does[attempt - 1])
+            service(attempt, does[attempt - 1], self.takes_new)
         };
         let uploads = slot.run(slot.upload_file(1 << 20, if_there, send));
         let result = match Doubled::current() {
@@ -105,9 +124,8 @@ impl Files {
         self.began.elapsed().as_millis()
     }
 }
-async fn service(attempt: usize, does: Does) -> Sent<usize, PutObjectError> {
-    // That takes a new connection.
-    assert_eq!(is_second_try(), attempt == 2);
+async fn service(attempt: usize, does: Does, takes_new: bool) -> Sent<usize, PutObjectError> {
+    assert_eq!(is_second_try(), attempt == 2 && takes_new);
     if let Changed(ms) = does {
         tokio::time::sleep(Duration::from_millis(ms)).await;
         anyhow::bail!("the source has changed");
@@ -562,4 +580,46 @@ async fn what_is_usual_shows_after_a_refusal() {
     let does = [Answers(day)];
     let upload = files.upload_in(&slot, IfThere::ReplacesAfterRefusal, &does);
     assert_eq!(upload.await.0, Ok(1));
+}
+
+/// Far away, a file that the service holds up has another attempt at once over a connection that
+/// is up to speed, once all others are under way.
+#[tokio::test(start_paused = true)]
+async fn a_file_that_is_held_up_far_away_has_a_second_attempt() {
+    let usual = || Budget::new(None, None);
+    for (budget, round, connections, left, attempts) in [
+        (usual(), 100, 2, 1, 2),
+        // Nearby, a few more round trips take no time.
+        (usual(), 10, 2, 1, 1),
+        // No other connection is idle.
+        (usual(), 100, 1, 1, 1),
+        // Another file still needs that one.
+        (usual(), 100, 2, 2, 1),
+        // The user's own number leaves room, or does not.
+        (Budget::new(Some(2), None), 100, 2, 1, 2),
+        (Budget::new(Some(1), None), 100, 2, 1, 1),
+    ] {
+        let files = Files::far(budget, round, connections, left);
+        let (result, sent, took) = files.upload(&[Gets(2000, 90), Answers(90)]).await;
+        let case = format!("{round} ms, {connections} connections, {left} files");
+        assert_eq!((result, sent), (Ok(attempts), attempts), "{case}");
+        let expected = if attempts == 2 { 140..200 } else { 2090..2400 };
+        assert!(expected.contains(&took), "{case}: {took}");
+        assert_eq!(files.budget.state.lock().unwrap().active, 0, "{case}");
+    }
+}
+
+/// Files that are held up send at most an eighth of the data again, and one file.
+#[tokio::test(start_paused = true)]
+async fn files_that_are_held_up_send_little_twice() {
+    for (others, seconds) in [(0, 1), (16, 3), (80, 8)] {
+        let files = Files::far(Budget::new(None, None), 100, 99, 0);
+        for _ in 0..others {
+            files.budget.new_file_waited(1 << 20, USUAL);
+        }
+        let uploads = (0..8).map(|_| files.upload(&[Gets(2000, 90), Answers(2000)]));
+        let sent = futures_util::future::join_all(uploads).await;
+        let twice = sent.iter().filter(|(_, sent, _)| *sent == 2).count();
+        assert_eq!(twice, seconds, "{others}");
+    }
 }

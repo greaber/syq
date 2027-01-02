@@ -221,8 +221,9 @@ impl Tries {
             .next()
             .is_some_and(|first| first && there.all(|other| other))
     }
-    /// How long the only one in flight still takes, if the service keeps it from going faster.
-    pub fn held_up(&self) -> Option<Duration> {
+    /// How many round trips the only one in flight still takes, if the service keeps it from going
+    /// faster.
+    pub fn held_up(&self) -> Option<u32> {
         let both = self.0.lock().unwrap();
         let in_flight = both.in_flight.iter().filter_map(Weak::upgrade);
         let mut in_flight = in_flight.filter(|upload| !upload.over.load(Relaxed));
@@ -231,7 +232,7 @@ impl Tries {
         };
         let socket = upload.state.lock().unwrap().socket()?;
         let sending = socket.sending()?;
-        sending.held.then_some(sending.left)
+        sending.held.then_some(sending.rounds)
     }
 }
 #[derive(Debug, Default)]
