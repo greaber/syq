@@ -600,6 +600,10 @@ impl RequestFailure {
     pub(super) fn denied(&self) -> bool {
         self.status == Some(403)
     }
+    /// Whether the request had a condition that did not hold.
+    pub(super) fn condition_failed(&self) -> bool {
+        self.status == Some(412)
+    }
     /// Whether the same request would be refused again.
     pub(super) fn turned_down(&self) -> bool {
         self.status

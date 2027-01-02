@@ -4,8 +4,10 @@ use super::*;
 fn names_are_new_once_where_there_are_notes() {
     let temp = crate::test_support::tempdir().unwrap();
     let directory = temp.path().join("notes");
-    let note =
-        |bucket: &str, keys: &[&str]| note(&directory, bucket, keys.iter().copied()).unwrap();
+    let note = |bucket: &str, keys: &[&str]| {
+        let noted = note(&directory, bucket, keys.iter().copied()).unwrap();
+        noted.new && noted.lasting
+    };
     // They must have lasted for a while.
     let age = |by: Duration| {
         for file in std::fs::read_dir(&directory).unwrap() {

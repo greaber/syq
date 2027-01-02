@@ -1155,7 +1155,11 @@ impl Engine {
                 .filter(|source| self.remembered_upload(source).is_none())
                 .filter(|source| !recall::Compared::shown(*source, &self));
             let many = discovery::BACKGROUND_KEYS;
-            if several && !plan.is_empty() && (!listed || unknown.take(many).count() == many) {
+            let all_new = !listed && self.expects_nothing(&plan);
+            if all_new {
+                // The service refuses what is there.
+            } else if several && !plan.is_empty() && (!listed || unknown.take(many).count() == many)
+            {
                 self.discover_destination(&mut plan, &prune.scopes, |source| {
                     source.key.as_str().into()
                 })
@@ -1170,6 +1174,8 @@ impl Engine {
             // not allow is still refused, before anything is pruned.
             let workers = if plan.is_empty() {
                 self.upload_workers(&unchanged, |_| None)?
+            } else if all_new {
+                self.workers_for_new(&plan)?
             } else {
                 self.upload_workers(&plan, self.probably(&plan))?
             };
@@ -1305,10 +1311,16 @@ impl Engine {
                         let kind = source.kind();
                         // Checked after the wait, which can outlast a
                         // cancellation by one listing request.
-                        let listed = listed.await;
+                        let listed = match all_new {
+                            true => Listed::Absent,
+                            false => listed.await,
+                        };
                         engine.check_cancelled()?;
                         let expected = source.expected_hash.as_ref().cloned();
-                        let result = engine.upload(source, listed, multipart_files, index).await;
+                        let result = match all_new {
+                            true => engine.upload_new(source, multipart_files, index).await,
+                            false => engine.upload(source, listed, multipart_files, index).await,
+                        };
                         engine.settle(&label, &key, kind, &result, expected.as_ref());
                         Ok(())
                     }
@@ -2675,10 +2687,7 @@ impl Engine {
         });
         anyhow::ensure!(
             !conflicts || self.args.copy_policy.if_exists != Some(crate::cli::IfExists::Error),
-            CopyProblem::Conflict(format!(
-                "destination already exists: {} (--if-exists=error)",
-                source.key
-            ))
+            already_there(&source.key)
         );
         if self.args.update
             && source.kind() != ObjectKind::Dir
@@ -6654,6 +6663,12 @@ async fn open_source(
 /// Files that are [read again](Attempts::next) can take so much memory beside the usual buffers.
 /// A file takes its share while its request holds a slot, and until it is sent.
 static READ_AGAIN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64 << 20);
+
+/// With `--if-exists=error`.
+fn already_there(key: &str) -> anyhow::Error {
+    let problem = format!("destination already exists: {key} (--if-exists=error)");
+    CopyProblem::Conflict(problem).into()
+}
 
 /// What the attempts at an upload send.
 struct Attempts {

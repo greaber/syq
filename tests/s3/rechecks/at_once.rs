@@ -193,6 +193,106 @@ fn refused_files_are_copied_as_usual() {
     assert_eq!(copy(true), copy(false));
 }
 
+const ERROR: &str = "--if-exists=error";
+
+/// With `--if-exists=error`, nothing should be there. So up to 256 files go without a question
+/// from the first copy on. Those that are there fail as usual, and stay as they are.
+#[test]
+fn files_that_must_be_new_need_no_question() {
+    for store in SERVICES.map(store_of) {
+        store.forget();
+        for i in 0..200 {
+            std::fs::write(store.path(&format!("tree/{i}")), "contents").unwrap();
+        }
+        succeeds(&store, store.upload_to_known(&[ERROR]));
+        let log = store.log();
+        assert!(!log.iter().any(|sent| is_question(sent)), "{log:?}");
+        assert_eq!(store.contents("199"), b"contents");
+        // All of them are there now, and need not be sent again to fail.
+        let output = store.upload_to_known(&[ERROR]);
+        assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+        let log = store.log();
+        assert!(log.iter().all(|sent| is_question(sent)), "{log:?}");
+        // Two of them are there, one with other contents, and so is the directory.
+        let copy = |asks: bool| {
+            store.forget();
+            store.state.objects.lock().unwrap().clear();
+            store.put("backup/", b"", &[]);
+            store.put("backup/a", b"a", &[]);
+            store.put("backup/b", b"other", &[]);
+            // The limit does not change what becomes of them.
+            let options = [ERROR, "--results=results", "--resource-limits=bandwidth=1G"];
+            let output = store.upload_to_known(&options[..2 + usize::from(asks)]);
+            assert_eq!(is_question(&store.log()[0]), asks, "{:?}", store.log());
+            assert_eq!(store.contents("b"), b"other");
+            assert_eq!(store.contents("199"), b"contents");
+            let results = std::fs::read_to_string(store.path("results")).unwrap();
+            std::fs::remove_file(store.path("results")).unwrap();
+            let sorted = |text: &str| {
+                let mut lines: Vec<_> = text.lines().map(str::to_owned).collect();
+                lines.sort();
+                lines
+            };
+            // The records come in any order. Two are about the run itself.
+            let records = results.lines().map(without_times);
+            let records = records.filter(|record| record["type"] != "run");
+            let records = records.filter(|record| record["type"] != "progress");
+            let records = records.map(|mut record| {
+                record.as_object_mut().unwrap().remove("seq");
+                record.to_string()
+            });
+            let mut records: Vec<_> = records.collect();
+            records.sort();
+            let (code, text) = (output.status.code(), sorted(&output_text(&output)));
+            (code, text, records)
+        };
+        let (at_once, asks) = (copy(false), copy(true));
+        assert_eq!(at_once, asks);
+        assert_eq!(at_once.0, Some(23));
+        // So many take long anyway.
+        for i in 200..260 {
+            std::fs::write(store.path(&format!("tree/{i}")), "contents").unwrap();
+        }
+        store.forget();
+        store.state.objects.lock().unwrap().clear();
+        succeeds(&store, store.upload_to_known(&[ERROR]));
+        assert!(is_question(&store.log()[0]), "{:?}", store.log());
+    }
+}
+
+/// These files have the usual attempts, and no more.
+#[test]
+fn files_that_must_be_new_have_the_usual_attempts() {
+    for (retries, attempts) in [("0", 1), ("2", 3)] {
+        let store = store();
+        *store.state.unwritable.lock().unwrap() = Some("backup/b");
+        let output = store.upload_to_known(&[ERROR, "--s3-retries", retries]);
+        assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+        assert_eq!(store.about("b"), vec!["PUT"; attempts]);
+        assert!(!output_text(&output).contains("already exists"));
+        for name in ["a", "c"] {
+            assert_eq!(store.contents(name), name.as_bytes());
+        }
+    }
+}
+
+/// An object that a bucket still has to get from another service only shows if it is asked
+/// about by itself. Nor is there a copy without a question if nothing can be noted.
+#[test]
+fn some_files_that_must_be_new_are_asked_about() {
+    for (service, asks) in [(SERVICES[0], true), (SERVICES[1], false)] {
+        let store = store_of(service);
+        let target = ("tree/a", "single");
+        succeeds(&store, store.to_known("cp", target, &[ERROR]));
+        assert_eq!(is_question(&store.log()[0]), asks, "{:?}", store.log());
+    }
+    let store = store();
+    std::fs::remove_dir_all(store.path("cache/syq/s3-sent")).unwrap();
+    std::fs::write(store.path("cache/syq/s3-sent"), "").unwrap();
+    succeeds(&store, store.upload_to_known(&[ERROR]));
+    assert!(is_question(&store.log()[0]), "{:?}", store.log());
+}
+
 /// A single refused file is looked up as one of several, with a listing.
 #[test]
 fn one_refused_file_is_looked_up_in_the_listing() {
@@ -317,7 +417,7 @@ fn other_copies_ask_first() {
     }
     for option in [
         "--prune",
-        "--if-exists=error",
+        "--if-exists=error-if-different",
         "--if-exists=keep",
         "--if-exists=update-if-older",
         "--resource-limits=bandwidth=100M",

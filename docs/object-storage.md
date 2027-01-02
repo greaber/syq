@@ -439,10 +439,20 @@ with one HEAD request for the bucket itself.
   ones as usual. So nothing is replaced unseen, but if the files are there
   already, syq has sent them in vain. To avoid that, it does so only for names
   that this machine hasn't sent before, starting an hour after its first upload to
-  the bucket. `~/.cache/syq/s3-sent/` holds 8 bytes for each name. Copies with
-  `--prune`, `--auth-from`, `--copy-if`, `--only-existing`, `--compare size`, a
-  bandwidth limit, or any `--if-exists` other than `update` always ask first. So
-  do `syq mv`, and copies to Google with headers of your own.
+  the bucket. `~/.cache/syq/s3-sent/` holds 8 bytes for each name.
+
+  With `--if-exists=error`, where nothing should be there, syq doesn't ask first
+  for up to 256 files with up to 32 MiB in all, from the first upload on. So short
+  uploads are faster if the service takes long to answer. Files that are there
+  fail as usual, and syq has sent them in vain. It still asks first for names that
+  it has sent like this before, if it can't write to its cache, and for a single
+  file to Cloudflare R2 or Tigris, whose bucket can show an object that it still
+  has to get from another service.
+
+  Copies with `--prune`, `--auth-from`, `--copy-if`, `--only-existing`, a
+  bandwidth limit, or `--if-exists=keep`, `error-if-different` or
+  `update-if-older` always ask first. So do updates with `--compare size`,
+  `syq mv`, and copies to Google with headers of your own.
 
   Since it goes by the listing, a repeated copy doesn't notice an object that
   someone else replaces after syq has listed it, or that the listing doesn't

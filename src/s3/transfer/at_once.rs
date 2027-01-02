@@ -14,8 +14,15 @@
 //! The names are noted before that. A copy that is repeated every minute asks first
 //! from the second time on. In containers that do not last, the same copies could be
 //! repeated without notes each time. So syq asks first until the notes are an hour old.
+//!
+//! With `--if-exists=error`, nothing should be there. Then more goes like this, and from the
+//! first copy on. These files are copied as if syq had asked and found nothing, with the usual
+//! attempts, since there is nothing to compare: what is refused has failed.
 use super::*;
-use crate::{cli::CopyCompare, s3::state};
+use crate::{
+    cli::{CopyCompare, IfExists},
+    s3::state,
+};
 use std::{
     collections::HashSet,
     io::{Read as _, Seek as _, SeekFrom, Write as _},
@@ -26,6 +33,10 @@ use std::{
 /// The most files of a copy that does not ask first, and the most bytes in all.
 const FILES: usize = 64;
 const BYTES: u64 = 2 << 20;
+/// The same where nothing should be there. More take so long that the question hardly matters,
+/// and its answer tells how many to send at once.
+const NEW_FILES: usize = 256;
+const NEW_BYTES: u64 = 32 << 20;
 /// Notes start over once they are this long.
 const NOTES: u64 = 128 << 10;
 /// How old they must be to tell that they last.
@@ -37,32 +48,83 @@ type Name = [u8; 8];
 
 impl Engine {
     /// Whether all of `plan` is sent without asking first. Nothing but their names may
-    /// decide whether new files are wanted. A move also needs to know that it can look
-    /// at what it has sent. Files that are sent in vain would use up a bandwidth limit.
+    /// decide whether new files are wanted.
     pub(super) fn sends_at_once(&self, plan: &[Source]) -> bool {
+        self.is_little(plan, (FILES, BYTES))
+            && !self.args.protects_existing_contents()
+            && self.args.copy_policy.compare != CopyCompare::Size
+            // Without notes, each repetition would send them in vain.
+            && self.note(plan).is_ok_and(|noted| noted.new && noted.lasting)
+    }
+    /// Whether all of `plan` is copied as if nothing were there, as nothing should be.
+    pub(super) fn expects_nothing(&self, plan: &[Source]) -> bool {
+        // A bucket can still get its objects from that of another service. Then a question about
+        // a single object finds them there, but the condition does not, and nor does a listing.
+        let migrated = || self.options.is_cloudflare() || self.options.is_tigris();
+        self.args.copy_policy.if_exists == Some(IfExists::Error)
+            && self.is_little(plan, (NEW_FILES, NEW_BYTES))
+            && (plan.len() > 1 || !migrated())
+            // A copy that is repeated, and so fails, need not send it all again.
+            && self.note(plan).is_ok_and(|noted| noted.new)
+    }
+    /// Whether `plan` has at most so many files and bytes, and the service refuses what is
+    /// there. A move also needs to know that it can look at what it has sent. Files that are
+    /// sent in vain would use up a bandwidth limit.
+    fn is_little(&self, plan: &[Source], (files, bytes): (usize, u64)) -> bool {
         self.options.keeps_what_is_there()
             && !plan.is_empty()
-            && plan.len() <= FILES
-            && plan.iter().map(Source::object_size).sum::<u64>() <= BYTES
+            && plan.len() <= files
+            && plan.iter().map(Source::object_size).sum::<u64>() <= bytes
             && plan.iter().all(|source| source.expected_hash.is_none())
             && self.authorization.is_none()
             && !self.args.dry_run
             && !self.args.delete
             && !self.args.copy_policy.moving
-            && !self.args.protects_existing_contents()
-            && self.args.copy_policy.compare != CopyCompare::Size
             && self.args.native.target_existence == Existence::Any
             && discovery::trusts_absence(&self.args)
             && self.bandwidth.is_none()
             && !self.paced_link()
             // A request with Google's condition can have no headers of others.
             && !(self.options.is_google() && self.options.has_headers())
-            // Without notes, each repetition would send them in vain.
-            && self.are_new(plan).unwrap_or(false)
     }
-    /// Whether no upload from this machine has sent anything of `plan` to this bucket,
-    /// as lasting notes tell. Notes these names.
-    fn are_new(&self, plan: &[Source]) -> Result<bool> {
+    /// How many of `plan` to send at once if nothing is expected there.
+    pub(super) fn workers_for_new(
+        &self,
+        plan: &[Source],
+    ) -> Result<crate::s3::admission::Concurrency> {
+        let workers = self.upload_workers(plan, |_| Some(Listed::Absent))?;
+        // No answer has told how many requests to start with. These are few enough for all of
+        // them, except at Tigris, where more were slower.
+        let known = self.tuning.control_latency().is_some();
+        if !known && !self.tuning.tigris() && !self.short_of_memory() {
+            let most = self.tuning.request_capacity();
+            self.tuning.configure(plan.len().min(most), most, false);
+        }
+        Ok(workers)
+    }
+    /// Upload `source` as if nothing were there, where nothing should be.
+    pub(super) async fn upload_new(
+        self: &Arc<Self>,
+        source: Source,
+        multipart_files: usize,
+        index: usize,
+    ) -> Result<Outcome> {
+        let again = source.clone();
+        let sent = self.upload(source, Listed::Absent, multipart_files, index);
+        match sent.await {
+            Err(error) if is_there(&error) => match again.kind() {
+                // A directory can have its marker already, but then that may need an update.
+                ObjectKind::Dir => {
+                    let asks = self.upload(again, Listed::Unknown, multipart_files, index);
+                    asks.await
+                }
+                _ => Err(already_there(&again.key)),
+            },
+            result => result,
+        }
+    }
+    /// What the notes tell of `plan`. Notes these names.
+    fn note(&self, plan: &[Source]) -> Result<Noted> {
         let directory = crate::user_dirs::cache_dir().context("no cache")?;
         let endpoint = self.options.endpoint.as_deref().unwrap_or("AWS");
         let bucket = format!("{endpoint}\n{}", self.options.bucket);
@@ -108,9 +170,21 @@ impl Engine {
     }
 }
 
-/// Note `keys` of `bucket`. Returns whether the notes on it have lasted, and none of
-/// these was among them. They begin with the time of the first, in seconds.
-fn note<'a>(directory: &Path, bucket: &str, keys: impl Iterator<Item = &'a str>) -> Result<bool> {
+/// Whether the service refused an upload since something has its name.
+fn is_there(error: &anyhow::Error) -> bool {
+    let request = error.downcast_ref::<client::RequestFailure>();
+    request.is_some_and(client::RequestFailure::condition_failed)
+}
+
+/// What was noted before.
+struct Noted {
+    /// Whether none of the files was sent to this bucket like this, from this machine.
+    new: bool,
+    /// Whether the notes have lasted for a while.
+    lasting: bool,
+}
+/// Note `keys` of `bucket`. The notes begin with the time of the first, in seconds.
+fn note<'a>(directory: &Path, bucket: &str, keys: impl Iterator<Item = &'a str>) -> Result<Noted> {
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
     let root = state::private_directory(directory)?;
     let name = blake3::hash(bucket.as_bytes()).to_hex();
@@ -149,8 +223,10 @@ fn note<'a>(directory: &Path, bucket: &str, keys: impl Iterator<Item = &'a str>)
         file.seek(SeekFrom::Start(end))?;
         file.write_all(new.as_flattened())?;
     }
-    let lasted = now.as_secs().saturating_sub(first) >= LASTING.as_secs();
-    Ok(lasted && old.is_empty())
+    Ok(Noted {
+        new: old.is_empty(),
+        lasting: now.as_secs().saturating_sub(first) >= LASTING.as_secs(),
+    })
 }
 /// Remove notes to which nothing was added for long.
 fn expire(directory: &Path) {
