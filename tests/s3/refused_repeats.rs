@@ -27,6 +27,8 @@ fn bucket<T>(with: impl FnOnce(&mut Bucket) -> T) -> T {
 ///   look what is there of `mute`;
 /// - `race` and `unclear` wait for two copies, and are then like `lost` for the first one. The other
 ///   one finds something there, or fails once before;
+/// - `taken` fails, as somebody else has completed the upload in parts, with only the first of them;
+/// - `later` is like `gone`, and the next attempt like `lost`;
 /// - `cloned` waits until another run has completed the same upload, and fails then;
 /// - `done` stores it and says that the upload in parts is gone;
 /// - `vanished` is like `lost`, but the service says later that the upload in parts is gone;
@@ -235,6 +237,12 @@ pub(super) fn serve(
             if fate(&["never"]) {
                 return reply(socket, 412, &[], refusal, false);
             }
+            if first && fate(&["taken"]) {
+                let (mut parts, meta) = uploads.remove(&upload).unwrap();
+                objects.insert(key, (parts.remove(&1).unwrap(), meta));
+                let error = b"<Error><Code>SlowDown</Code></Error>";
+                return reply(socket, 503, &[], error, false);
+            }
             if first && fate(&["lapsed", "unseen"]) {
                 uploads.remove(&upload);
                 let error = b"<Error><Code>SlowDown</Code></Error>";
@@ -251,7 +259,7 @@ pub(super) fn serve(
                 objects.insert(key, (vec![byte; size], vec![id]));
                 return;
             }
-            if first && fate(&["gone"]) || new && !first && objects.contains_key(&key) {
+            if first && fate(&["gone", "later"]) || new && !first && objects.contains_key(&key) {
                 return reply(socket, 412, &[], refusal, false);
             }
             if first && fate(&["other", "quiet"]) {
@@ -268,6 +276,9 @@ pub(super) fn serve(
                 false => (body, meta()),
             };
             objects.insert(key.clone(), object);
+            if attempt == 2 && fate(&["later"]) {
+                return;
+            }
             let lost = [
                 "lost", "vanished", "blind", "record", "running", "race", "unclear",
             ];
@@ -415,31 +426,42 @@ fn refused(
     assert_eq!(output.status.success(), says.is_none(), "{case}");
     let keep = policy == ["--if-exists=keep"];
     assert_eq!(text.contains(OWN), own, "{case}");
+    // Nothing was lost then.
+    let sure = matches!(fate, "other" | "quiet");
+    let may_be = text.contains("destination may have completed");
+    assert!(!sure || !may_be, "{case}");
     // So it does if syq may not look.
     let looks = policy != ["--as-new"];
     let blind = matches!(fate, "blind" | "mute") || fate == "unseen" && says.is_some();
     // One that must be new only looks for an ID.
-    let asks = looks || pipe || size == SINGLE;
+    let asks = looks || size == SINGLE;
     assert_eq!(text.contains(WHY), blind && asks, "{case}");
     assert!(!text.contains(WHY) || text.contains("403"), "{case}");
     let bucket = BUCKET.lock().unwrap_or_else(|e| e.into_inner());
     let bucket = bucket.as_ref().unwrap();
     let contents = bucket.objects.get(&key).map(|(contents, _)| contents.len());
-    // Once at first, and once more at most.
+    // Once at first, and once after a refusal. And a resumed upload can be complete without an
+    // object, if somebody has deleted that since it began.
+    let most = match fate {
+        "later" => 3,
+        "gone" if size == PARTS => 3,
+        _ => 2,
+    };
     let asked = bucket.asked.get(&key).copied().unwrap_or_default();
-    assert!(asked <= 2, "{asked} {case}");
+    assert!(asked <= most, "{asked} {case}");
     let fields = bucket.objects.get(&key).map(|(_, fields)| fields);
     let id = |(name, _): &&(String, String)| name == ID;
     let id = fields.and_then(|fields| fields.iter().find(id));
     // Only those have one that syq has to know as its own.
     let creates = matches!(policy, ["--as-new"] | ["--if-exists=error"]);
-    let marks = creates && (pipe || size == SINGLE);
+    let marks = creates && size == SINGLE;
     let marked = marks && contents == Some(size) || matches!(fate, "same" | "size");
     assert_eq!(id.is_some(), marked, "{case}");
     assert!(id.is_none_or(|(_, id)| id.len() == 16), "{id:?}");
     let expected = match fate {
         "other" | "missed" | "quiet" => Some("theirs".len()),
-        "gone" => looks.then_some(size),
+        "gone" | "later" => looks.then_some(size),
+        "taken" => Some(5 << 20),
         "never" => None,
         "absent" if size == PARTS => None,
         "lapsed" | "unseen" => says.is_none().then_some(size),
@@ -542,7 +564,7 @@ fn each(size: usize) {
                     ("lost", there, parts),
                     ("vanished", there, parts),
                     ("busy", there, parts),
-                    ("missed", exists, parts),
+                    ("missed", exists, true),
                     ("other", exists, false),
                     ("quiet", exists, false),
                     ("gone", None, false),
@@ -561,7 +583,7 @@ fn each(size: usize) {
                     ("lost", refused_new, parts),
                     ("vanished", refused_new, parts),
                     ("busy", refused_new, parts),
-                    ("missed", new, parts),
+                    ("missed", new, true),
                     ("other", new, false),
                     ("quiet", new, false),
                     ("gone", new, false),
@@ -627,6 +649,8 @@ fn a_stream_that_was_stored_without_an_answer_is_what_is_found_there() {
             (new, "lost", None, false),
             (new, "blind", Some(NEW), true),
             (new, "other", Some(NEW), false),
+            (new, "taken", Some(NEW), true),
+            (error, "taken", Some(NEW), true),
             // Its contents are gone if they were not stored.
             (keep, "lost", Some(NEW), true),
             (keep, "other", Some(NEW), false),
@@ -640,9 +664,16 @@ fn a_stream_that_was_stored_without_an_answer_is_what_is_found_there() {
             ),
         ] {
             for size in [SINGLE, PARTS] {
-                if fate == "lapsed" && size == SINGLE {
+                if matches!(fate, "lapsed" | "taken") && size == SINGLE {
                     continue;
                 }
+                // Of one in parts, nobody knows whose it is.
+                let creates = policy == error || policy == new;
+                let unknown = creates && matches!(fate, "lost" | "vanished" | "same");
+                let (says, own) = match unknown && size == PARTS {
+                    true => (Some(NEW), true),
+                    false => (says, own),
+                };
                 let server = &server;
                 scope.spawn(move || refused(server, (size, true), fate, policy, says, own));
             }
@@ -834,8 +865,8 @@ fn only_one_of_two_copies_creates_an_object() {
                         let ends = copies.map(|(copy, _temp)| copy.wait_with_output().unwrap());
                         let texts = ends.each_ref().map(output_text);
                         let created = ends.iter().filter(|end| end.status.success()).count();
-                        // Nobody knows who has completed a file in parts.
-                        let known = pipe || size == SINGLE;
+                        // Nobody knows who has completed one in parts.
+                        let known = size == SINGLE;
                         assert_eq!(created, usize::from(known), "{key} {texts:?}");
                         let claims = texts.iter().filter(|text| text.contains(OWN)).count();
                         assert!(!known || claims == 0, "{key} {texts:?}");
@@ -897,4 +928,56 @@ fn what_was_stored_without_an_answer_refuses_the_second_attempt() {
             scope.spawn(move || refused(server, (SINGLE, false), fate, policy, says, own));
         }
     });
+}
+
+/// Symlinks and the markers of directories are objects as well, and so is that of the root.
+#[test]
+fn whatever_is_not_a_file_is_known_as_well() {
+    let temp = test_support::tempdir().unwrap();
+    let tree = temp.path().join("tree");
+    std::fs::create_dir_all(tree.join("directory")).unwrap();
+    std::os::unix::fs::symlink("nowhere", tree.join("link")).unwrap();
+    let server = Server::start("refused-repeats");
+    for (name, source, policy, root) in [
+        ("lost-as", &["tree"][..], &["--as-new"][..], true),
+        ("lost-into", &["--srcs-in", "tree"], &["--into-new"], false),
+        (
+            "lost-error",
+            &["tree"],
+            &["--if-exists=error", "--as"],
+            true,
+        ),
+    ] {
+        let output = server
+            .command_with_retries(temp.path(), 2)
+            .args(["--s3-endpoint", &server.address])
+            .args(source)
+            .args(["--to", "s3://bucket"])
+            .args(policy)
+            .arg(name)
+            .capture_output()
+            .unwrap();
+        let text = output_text(&output);
+        assert!(output.status.success(), "{text}");
+        for object in ["directory/", "link", ""]
+            .into_iter()
+            .take(2 + usize::from(root))
+        {
+            let key = format!("{name}/{object}");
+            bucket(|bucket| {
+                let named = bucket.named.get(&key);
+                assert_eq!(named, Some(&2), "{key} {:?}", bucket.named);
+                let (_, fields) = &bucket.objects[&key];
+                assert!(fields.iter().any(|(name, _)| name == ID), "{key}");
+            });
+        }
+    }
+}
+
+/// A file that is sent once more, as what was there is gone again, can get no answer either.
+#[test]
+fn a_file_that_is_sent_once_more_is_known_as_well() {
+    let server = Server::start("refused-repeats");
+    let policy = &["--if-exists=error"];
+    refused(&server, (SINGLE, false), "later", policy, None, false);
 }

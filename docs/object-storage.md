@@ -207,10 +207,10 @@ for good.
 
 With `--if-exists update-if-older`, `--copy-if` or an SSH helper, there is no
 second attempt, but the file can fail and be retried. The same goes if another
-machine signs the requests, as with `--auth-from`. But files with `--if-exists
-error`, `--as-new` or `--into-new` then wait for their answer without a limit.
-So do small files through a helper if they share a request or a connection. All
-this is about files in a single request.
+machine signs the requests, as with `--auth-from`. If another machine signs,
+files with `--if-exists error`, `--as-new` or `--into-new` wait for their answer
+without a limit. So do small files through a helper if they share a request or a
+connection. All this is about files in a single request.
 
 An upload that syq sends more than once, such as with a second attempt or after
 a broken connection, can arrive twice, and the second time after the copy. The
@@ -504,10 +504,11 @@ with one HEAD request for the bucket itself.
   usual](copy-files.md#choose-which-existing-files-to-update). `keep` keeps it,
   but fails for a stream, whose contents may not be stored. With the others, syq
   knows its own object by a random ID that it stores with it
-  (`x-amz-meta-syq-copy-id`). Files in parts have none, and neither do larger
-  streams to Google Cloud Storage, nor anything if another machine signs the
-  requests, as with `--auth-from`. For these, and if syq may not look, the
-  upload fails, and the error says that the object may be syq's own.
+  (`x-amz-meta-syq-copy-id`), if it sends the object in a single request. Objects
+  in parts have none, and neither have copies between services, nor anything if
+  another machine signs the requests, as with `--auth-from`. For these, and if
+  syq may not look, the copy fails. If it was an upload, the error says that the
+  object may be syq's own.
 
   See [New objects on Google Cloud
   Storage](#new-objects-on-google-cloud-storage) for what is different there.

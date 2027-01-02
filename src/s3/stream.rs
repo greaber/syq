@@ -791,18 +791,6 @@ fn upload_metadata(plan: &Plan<'_>) -> Option<HashMap<String, String>> {
         })
 }
 
-/// The `metadata` of an object that also has its `own` [`copy_id`].
-fn marked(
-    metadata: &Option<HashMap<String, String>>,
-    own: Option<&str>,
-) -> Option<HashMap<String, String>> {
-    let mut fields = metadata.clone();
-    if own.is_some() {
-        copy_id::mark(fields.get_or_insert_default(), own);
-    }
-    fields
-}
-
 enum Body {
     Inline(Bytes),
     Stream(Descriptor),
@@ -880,8 +868,6 @@ async fn upload(
         Some(Prepared::Upload { metadata, .. }) => metadata,
         _ => upload_metadata(plan),
     };
-    let marks = must_create(plan) && plan.session.authorization.is_none();
-    let mut own = marks.then(copy_id::random).flatten();
 
     let size = usize::try_from(options.part_size)?;
     // An offline stream's bytes are unknown when signing. Content-MD5 can
@@ -933,13 +919,19 @@ async fn upload(
         let comparison = comparison_digest(plan, &first);
         let (mut request, socket) = plan.session.window.data_request(length).await;
         let unsure = super::upload_send::Unsure::default();
+        let marks = must_create(plan) && plan.session.authorization.is_none();
+        let own = marks.then(copy_id::random).flatten();
+        let mut fields = metadata.clone();
+        if own.is_some() {
+            copy_id::mark(fields.get_or_insert_default(), own.as_deref());
+        }
         let published = plan
             .session
             .upload_request(&plan.key, None, algorithm, checksum.as_deref(), &request)
             .send(
                 async { Ok(digest(Algorithm::Md5, &first).await?.unwrap()) },
                 |content_md5| {
-                    let fields = marked(&metadata, own.as_deref());
+                    let fields = fields.clone();
                     let (checksum, unsure) = (&checksum, &unsure);
                     let body = ByteStream::new(file_body::part(&first));
                     async move {
@@ -1000,11 +992,9 @@ async fn upload(
         id.clone()
     } else {
         let new = multipart::New::of(options, &plan.key, must_be_new(plan))?;
-        // Under a temporary name, somebody else could copy it.
-        own = own.filter(|_| new.key == plan.key);
         let create = client
             .create_multipart_upload()
-            .set_metadata(marked(&metadata, own.as_deref()))
+            .set_metadata(metadata.clone())
             .bucket(&options.bucket)
             .key(&new.key)
             .set_checksum_algorithm(
@@ -1098,13 +1088,20 @@ async fn upload(
         again.try_collect::<()>().await.context(MAY_BE_COMPLETE)?;
     };
     if let Err(error) = published {
+        // Nothing was stored then.
+        let sure = doubt.as_ref().is_some_and(|doubt| !doubt.maybe_done());
+        let failed = if sure {
+            "complete multipart upload"
+        } else {
+            MAY_BE_COMPLETE
+        };
         let doubt = doubt.filter(|doubt| doubt.may_be_taken(&error));
         let refused = tuning::fails_condition(&error);
         // The upload may be complete, although the answer to that was lost. Some services find
         // that it is gone before they look at the condition.
         let code = error.as_service_error().and_then(|e| e.meta().code());
         let gone = code == Some("NoSuchUpload");
-        let error = anyhow::Error::new(error.into_service_error()).context(MAY_BE_COMPLETE);
+        let error = anyhow::Error::new(error.into_service_error()).context(failed);
         if compares(plan) && (refused || gone) {
             let hashes = completed
                 .iter()
@@ -1125,10 +1122,10 @@ async fn upload(
             })?;
             plan.session.abort(&plan.key, &id).await?;
         } else {
-            let Some(doubt) = doubt else {
-                return Err(error);
-            };
-            created(client, plan, own.as_deref(), doubt.maybe_done(), error).await?;
+            return Err(match doubt {
+                Some(doubt) => not_new(error, doubt.maybe_done()),
+                None => error,
+            });
         }
     }
     *upload_id = None;
@@ -1170,9 +1167,11 @@ async fn created(
     };
     let head = client::head_output(client, &plan.options.bucket, &plan.key, None);
     match plan.session.window.request(head).await {
-        Ok(head) if copy_id::is_on(head.as_ref(), own) => Ok(()),
-        // It is somebody else's.
-        Ok(_) => Err(not_new(error, false)),
+        Ok(head) => match head.as_ref().and_then(copy_id::of) {
+            Some(there) if there == own => Ok(()),
+            // If it has another one, it is somebody else's. The service may have dropped it.
+            there => Err(not_new(error, there.is_none())),
+        },
         Err(look) => Err(not_new(because(error, &could_not(&look), false), maybe_own)),
     }
 }

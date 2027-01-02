@@ -5,12 +5,10 @@
 //! because it has the same contents: two machines can copy the same file, each to be the first. So
 //! such an object has an ID of its own, which nobody else can know before it is there.
 //!
-//! That proves something only if nobody else can have given the object this ID. So there is none:
-//! - for a file in parts, as another run can complete its upload by way of a copy of the recovery
-//!   record. Which of the two has done so is not to be seen.
-//! - for a stream in parts at Google, where the object is there under a temporary name before, and
-//!   somebody can copy it.
-//! - if another machine signs the requests. It would have to approve the ID and the look for it.
+//! That proves something only if nobody else can have given the object this ID. So only one that is
+//! sent in a single request has it. The ID of one in parts would belong to whoever has begun the
+//! upload, and somebody else can complete that. And if another machine signs the requests, it
+//! would have to approve the ID and the look for it.
 use super::multipart;
 use aws_sdk_s3::operation::head_object::HeadObjectOutput;
 use std::collections::HashMap;
@@ -28,10 +26,7 @@ pub(super) fn mark(fields: &mut HashMap<String, String>, id: Option<&str>) {
     fields.extend(id.map(|id| (FIELD.to_owned(), id.to_owned())));
 }
 
-/// Whether what is there is the object with this `id`.
-pub(super) fn is_on(head: Option<&HeadObjectOutput>, id: &str) -> bool {
-    let fields = head.and_then(HeadObjectOutput::metadata);
-    fields
-        .and_then(|fields| fields.get(FIELD))
-        .is_some_and(|there| there == id)
+/// The ID of an object, if it has one.
+pub(super) fn of(head: &HeadObjectOutput) -> Option<&str> {
+    Some(head.metadata()?.get(FIELD)?)
 }

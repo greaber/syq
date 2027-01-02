@@ -446,6 +446,13 @@ struct Refused {
     /// How many bytes of it count as sent and as unchanged.
     counted: (u64, u64),
 }
+/// What a look for one's own object has shown.
+enum Looked {
+    Created(Outcome),
+    /// It is another one, or there is none, or nobody can tell. This is what is there, if somebody
+    /// has looked.
+    Found(Refused, Option<Option<HeadObjectOutput>>),
+}
 const OWN: &str = "an earlier attempt of this copy may have stored it";
 /// What `error` says, and that what is there may be the user's own file.
 fn or_own(error: anyhow::Error, maybe: bool) -> anyhow::Error {
@@ -3223,26 +3230,12 @@ impl Engine {
     /// alone does not prove that there is anything: a proxy or a rule of the bucket can answer the
     /// same, and an upload can be gone because somebody has cancelled it.
     async fn settle_refused(self: &Arc<Self>, refused: Refused) -> Result<Outcome> {
-        let (error, mut maybe_own) = (refused.error, refused.maybe_own);
+        let (refused, known) = match self.look_for_own(refused).await? {
+            Looked::Created(outcome) => return Ok(outcome),
+            Looked::Found(refused, known) => (refused, known),
+        };
+        let (error, maybe_own) = (refused.error, refused.maybe_own);
         let key = refused.source.key.clone();
-        let mut known = None;
-        if let Some(id) = refused.copy_id {
-            let head = match self.upload_head(&key, false, None).await {
-                Ok(head) => head,
-                Err(look) => {
-                    let error = because(error, &could_not(&look), false);
-                    return Err(not_new(error, maybe_own));
-                }
-            };
-            if copy_id::is_on(head.as_ref(), &id) {
-                refused.source.open()?;
-                let size = refused.source.object_size();
-                self.progress.add_bytes(size);
-                return Ok(Outcome::Copied(size));
-            }
-            // So it is somebody else's.
-            (known, maybe_own) = (Some(head), false);
-        }
         if self.target_is_new() {
             // Nothing else tells who has stored it, also if it is the same: others can have wanted
             // to be the first with this file.
@@ -3277,7 +3270,12 @@ impl Engine {
                 }
                 return match self.send_upload(*again).await? {
                     Sent::Stored(outcome) => Ok(outcome),
-                    Sent::Refused(again) => Err(or_own(again.error, maybe_own || again.maybe_own)),
+                    Sent::Refused(again) => match self.look_for_own(*again).await? {
+                        Looked::Created(outcome) => Ok(outcome),
+                        Looked::Found(again, _) => {
+                            Err(or_own(again.error, maybe_own || again.maybe_own))
+                        }
+                    },
                     Sent::Lost(lost) => Err(lost.error),
                 };
             }
@@ -3300,6 +3298,33 @@ impl Engine {
                 Sent::Lost(lost) => Err(lost.error),
             },
         }
+    }
+    /// Look once whether an earlier attempt at an object with an [ID](copy_id) has created what is
+    /// there.
+    async fn look_for_own(&self, mut refused: Refused) -> Result<Looked> {
+        let Some(id) = refused.copy_id.take() else {
+            return Ok(Looked::Found(refused, None));
+        };
+        let there = match self.upload_head(&refused.source.key, false, None).await {
+            Ok(there) => there,
+            Err(look) => {
+                let error = because(refused.error, &could_not(&look), false);
+                return Err(not_new(error, refused.maybe_own));
+            }
+        };
+        match there.as_ref().and_then(copy_id::of) {
+            Some(own) if own == id => {
+                self.check_unchanged(&refused.source)?;
+                let size = refused.source.object_size();
+                self.progress.add_bytes(size);
+                return Ok(Looked::Created(Outcome::Copied(size)));
+            }
+            // It is somebody else's.
+            Some(_) => refused.maybe_own = false,
+            // The service may have dropped it.
+            None => {}
+        }
+        Ok(Looked::Found(refused, Some(there)))
     }
     /// Nobody needs the parts of this `upload` any more, unless another copy goes on with them. That
     /// has the lock of their record then, or has left another record.
