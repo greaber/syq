@@ -1839,9 +1839,11 @@ impl ListedRemover {
         self.child.wait()
     }
 
-    fn commit(mut self) -> (io::Result<()>, io::Result<std::process::ExitStatus>) {
+    /// Have it remove what was copied. `renamed` tells that the service has renamed others.
+    fn commit(mut self, renamed: bool) -> (io::Result<()>, io::Result<std::process::ExitStatus>) {
+        let word = if renamed { b"N" } else { b"R" };
         let sent = match self.control.as_mut() {
-            Some(control) => control.write_all(b"R"),
+            Some(control) => control.write_all(word),
             None => Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "removal control socket closed",
@@ -1934,7 +1936,7 @@ fn run_children(
         );
         return Ok(code);
     }
-    let (sent, status) = remover.commit();
+    let (sent, status) = remover.commit(report.service_renamed);
     let code = finish_removal(status, sent.is_ok(), records, report)?;
     if code != 0 {
         crate::output::diagnostic!(
@@ -2054,6 +2056,7 @@ fn copy(
         .wait()
         .inspect_err(|_| report.copy(&Outcome::default(), 1))?;
     let outcome = records.finish();
+    report.service_renamed = renaming.load(Relaxed);
     if !status.success() {
         let code = status.code().unwrap_or(1);
         let message = match renaming.load(Relaxed) {

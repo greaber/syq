@@ -499,6 +499,13 @@ def mv_case(s3):
         assert left_out.encode() in result.stderr, result.stderr
         OBJECTS.update(there)
     LEFT_OUT.clear()
+    # Also if nothing else was there.
+    OBJECTS.update({'lone/': b'', 'lone/one': b'one'})
+    LISTED.clear()
+    LEFT_OUT['lone/'] = 'lone/one'
+    result = run(['mv', '--from', 's3://bucket', *s3, '--srcs-in', 'lone', '--into', 'lone'])
+    assert OBJECTS['lone/one'] == b'one' and b'lone/one' in result.stderr, result.stderr
+    LEFT_OUT.clear()
     # A prefix that holds nothing but its marker keeps that.
     OBJECTS['hollow/'] = b''
     run(['mv', '--from', 's3://bucket', *s3, '--srcs-in', 'hollow', '--into', 'hollow'])

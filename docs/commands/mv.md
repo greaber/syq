@@ -71,7 +71,7 @@ Tigris renames objects, so syq has it do that when you move them within one buck
 there. This takes one request for an object of any size and copies nothing. The
 object keeps its metadata, tags and storage class, and has either its old or its
 new key at any moment. If someone replaces it right before, it stays and the move
-fails.
+fails. If everything was renamed, syq doesn't look for what was added meanwhile.
 
 Nothing is renamed until everything else has succeeded. But Tigris renames one
 object at a time. So a move that fails or is interrupted after that can leave some

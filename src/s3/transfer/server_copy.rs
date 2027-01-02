@@ -1219,9 +1219,10 @@ impl Engine {
                 let slot = self.tuning.requests.acquire().await;
                 self.check_cancelled()?;
                 let _interval = self.progress.copying_interval();
-                let (retries, bucket) = (self.options.retries, &self.options.bucket);
+                let (limits, bucket) =
+                    ((self.options.retries, &*self.outage), &self.options.bucket);
                 let check = || self.check_cancelled();
-                let renamed = rename.run(&self.client, bucket, &slot, retries, check);
+                let renamed = rename.run(&self.client, bucket, &slot, limits, check);
                 renamed.await?;
                 self.progress.add_bytes(rename.size);
                 return Ok(Outcome::Renamed(rename.size));

@@ -861,9 +861,11 @@ impl ResultsWriter {
     }
 
     /// For `syq mv`, whose copy this is: all operations from now on are renames, which
-    /// make sources go away one by one. There is something at the destinations `replaced`.
+    /// make sources go away one by one. There is something at the destinations `replaced`,
+    /// which only the results for the caller of the move say.
     pub(crate) fn emit_renaming<'a>(&self, replaced: impl Iterator<Item = &'a str>) {
         if self.tells_sources {
+            let replaced = replaced.filter(|_| self.move_results);
             let replaced: Vec<_> = replaced.map(|path| tagged(path.as_bytes())).collect();
             self.write(serde_json::json!({"type": SOURCES, "renaming": replaced}));
         }
