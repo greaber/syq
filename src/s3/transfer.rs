@@ -8234,8 +8234,11 @@ mod tests {
         assert_eq!(expected("--no-progress").await.0, 256);
         add(0..300, 2 << 20);
         assert_eq!(expected("--no-progress").await.0, 165);
-        let tigris = "--s3-endpoint=https://t3.storage.dev";
-        assert_eq!(expected(tigris).await.0, 32);
+        for extra in ["--s3-endpoint=https://t3.storage.dev", "--bwlimit=100M"] {
+            assert_eq!(expected(extra).await.0, 32, "{extra}");
+        }
+        add(0..300, 30 << 20);
+        assert_eq!(expected("--no-progress").await.0, 32);
     }
 
     /// Parts of other files may be ahead of it for as long as their storage

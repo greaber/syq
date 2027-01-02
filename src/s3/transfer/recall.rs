@@ -24,7 +24,6 @@ use super::super::{
 use super::{
     discovery,
     discovery::{predecessor, Listed},
-    fast,
     server_copy::copy_destination_key,
     Download, Engine, Object, ObjectKind,
 };
@@ -260,7 +259,7 @@ impl Engine {
         let first = &plan[..plan.len().min(FIRST)];
         let bytes: u64 = first.iter().map(|source| source.meta.len).sum();
         let average = bytes / first.len().max(1) as u64;
-        let most = fast::uploads_at_once(average, self.tuning.tigris());
+        let most = self.uploads_at_once(average);
         let seen = self.seen.get().filter(|seen| !seen.is_empty());
         let sent = |source: &&Source| {
             !seen.is_some_and(|seen| {

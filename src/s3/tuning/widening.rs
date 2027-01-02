@@ -78,20 +78,30 @@ pub(super) fn speed(plenty: u64, moved: impl Fn() -> u64) -> impl FnMut() -> Pat
     }
 }
 
-/// Tells the same, and once each `round` trip also whether the path `has_room`.
+/// Tells the same, and also whether the path `has_room`, at most once each `round` trip.
 pub(super) fn speed_or_room(
     mut speed: impl FnMut() -> Path,
     round: Duration,
     has_room: impl Fn() -> bool,
 ) -> impl FnMut() -> Path {
-    let mut last: Option<Instant> = None;
-    move || match speed() {
-        // What the last step added shows after a round trip.
-        Path::Unknown if last.is_none_or(|last| last.elapsed() >= round) && has_room() => {
-            last = Some(Instant::now());
-            Path::Roomy
+    let mut next = Instant::now();
+    move || match (speed(), Instant::now()) {
+        (Path::Unknown, now) if now >= next => {
+            let room = has_room();
+            // What one step adds shows after a round trip.
+            next = now
+                + if room {
+                    round
+                } else {
+                    LOOK_LATER.max(round / 8)
+                };
+            if room {
+                Path::Roomy
+            } else {
+                Path::Unknown
+            }
         }
-        path => path,
+        (path, _) => path,
     }
 }
 
