@@ -104,8 +104,13 @@ fn a_file_that_is_held_up_and_replaces_another_goes_once() {
     assert_eq!(copy("old", &[]), 1);
 }
 
-/// This may replace nothing, so syq has to know whether it stored the file itself.
+/// These may replace nothing. So the service refuses one of two attempts at them, and syq would
+/// have to look whose it has.
 #[test]
 fn a_file_that_is_held_up_and_keeps_others_goes_once() {
     assert_eq!(copy("new", &["--if-exists", "keep"]), 1);
+}
+#[test]
+fn a_file_that_is_held_up_and_has_to_be_new_goes_once() {
+    assert_eq!(copy("new", &["--if-exists", "error"]), 1);
 }

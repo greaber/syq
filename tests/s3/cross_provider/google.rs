@@ -415,6 +415,39 @@ fn a_lost_answer_leaves_nothing_behind() {
     }
 }
 
+/// Somebody else can copy the temporary object to its name, with all that goes with it. Then it is
+/// not the copy that has created it, also if that gets no answer at first.
+#[test]
+fn whoever_copies_the_temporary_object_has_created_the_new_one() {
+    static REFUSED: AtomicBool = AtomicBool::new(false);
+    let first_copy: Requests = |request| {
+        request.method == "PUT" && request.key == TARGET && !REFUSED.swap(true, Ordering::SeqCst)
+    };
+    for from in [From::File, From::Stream] {
+        for policy in [POLICIES[1], POLICIES[3]] {
+            REFUSED.store(false, Ordering::SeqCst);
+            let google = Google::holding(&contents(BIG));
+            {
+                let mut faults = google.store.faults.lock().unwrap();
+                faults.before_rename = Some(|state| {
+                    let mut all = state.objects.iter();
+                    let (_, temporary) = all.find(|((_, key), _)| is_temporary(key)).unwrap();
+                    let copy = temporary.clone();
+                    let id = ("backup".to_owned(), TARGET.to_owned());
+                    state.objects.insert(id, copy);
+                });
+                faults.fails_condition = Some((first_copy, 503));
+            }
+            let options = [&["--s3-retries", "src=2"], policy].concat();
+            let output = google.copy(from, &options);
+            let case = format!("{from:?} {policy:?}\n{}", output_text(&output));
+            assert!(REFUSED.load(Ordering::SeqCst), "{case}");
+            assert!(!output.status.success(), "{case}");
+            google.assert_only_target(&case);
+        }
+    }
+}
+
 /// Something may rewrite each new object in the bucket. What it makes of the temporary
 /// one is not what syq is to copy.
 #[test]

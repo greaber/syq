@@ -4,8 +4,13 @@ mod authorization;
 mod window;
 pub(crate) use super::tuning::connection_room;
 use super::{
-    checksum::Algorithm, client, file_body, multipart, source_version::SourceVersion, tuning,
-    Options,
+    checksum::Algorithm,
+    client,
+    copy_id::{self, Whose},
+    file_body, multipart,
+    source_version::SourceVersion,
+    transfer::{because, could_not, not_new},
+    tuning, Options,
 };
 use crate::descriptor_copy::batch::BYTES as SHORT;
 use crate::descriptor_copy::fd::{Descriptor, Source};
@@ -22,7 +27,7 @@ use futures_util::{
     FutureExt, StreamExt, TryFutureExt, TryStreamExt,
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
         Arc,
@@ -751,7 +756,7 @@ fn comparison_digest(plan: &Plan<'_>, data: &[u8]) -> Option<String> {
     })
 }
 
-fn upload_metadata(plan: &Plan<'_>) -> Option<std::collections::HashMap<String, String>> {
+fn upload_metadata(plan: &Plan<'_>) -> Option<HashMap<String, String>> {
     let controls = plan.controls;
     plan.source_meta
         .clone()
@@ -916,18 +921,25 @@ async fn upload(
         let comparison = comparison_digest(plan, &first);
         let (mut request, socket) = plan.session.window.data_request(length).await;
         let unsure = super::upload_send::Unsure::default();
+        let marks = must_create(plan) && plan.session.authorization.is_none();
+        let own = marks.then(copy_id::random).flatten();
+        let mut fields = metadata.clone();
+        if own.is_some() {
+            copy_id::mark(fields.get_or_insert_default(), own.as_deref());
+        }
         let published = plan
             .session
             .upload_request(&plan.key, None, algorithm, checksum.as_deref(), &request)
             .send(
                 async { Ok(digest(Algorithm::Md5, &first).await?.unwrap()) },
                 |content_md5| {
-                    let (metadata, checksum, unsure) = (&metadata, &checksum, &unsure);
+                    let fields = fields.clone();
+                    let (checksum, unsure) = (&checksum, &unsure);
                     let body = ByteStream::new(file_body::part(&first));
                     async move {
                         let put = client
                             .put_object()
-                            .set_metadata(metadata.clone())
+                            .set_metadata(fields)
                             .bucket(&options.bucket)
                             .key(&plan.key)
                             .set_checksum_sha256(
@@ -965,10 +977,10 @@ async fn upload(
                 .await?;
             } else {
                 let error = anyhow::Error::new(error.into_service_error()).context("upload object");
-                return Err(match refused {
-                    true => super::transfer::not_new(error, unsure.any()),
-                    false => error,
-                });
+                if !refused {
+                    return Err(error);
+                }
+                created(client, plan, (own.as_deref(), length), unsure.any(), error).await?;
             }
         }
         controls.add_bytes(length);
@@ -1078,13 +1090,20 @@ async fn upload(
         again.try_collect::<()>().await.context(MAY_BE_COMPLETE)?;
     };
     if let Err(error) = published {
+        // Nothing was stored then.
+        let sure = doubt.as_ref().is_some_and(|doubt| !doubt.maybe_done());
+        let failed = if sure {
+            "complete multipart upload"
+        } else {
+            MAY_BE_COMPLETE
+        };
         let doubt = doubt.filter(|doubt| doubt.may_be_taken(&error));
         let refused = tuning::fails_condition(&error);
         // The upload may be complete, although the answer to that was lost. Some services find
         // that it is gone before they look at the condition.
         let code = error.as_service_error().and_then(|e| e.meta().code());
         let gone = code == Some("NoSuchUpload");
-        let error = anyhow::Error::new(error.into_service_error()).context(MAY_BE_COMPLETE);
+        let error = anyhow::Error::new(error.into_service_error()).context(failed);
         if compares(plan) && (refused || gone) {
             let hashes = completed
                 .iter()
@@ -1106,7 +1125,7 @@ async fn upload(
             plan.session.abort(&plan.key, &id).await?;
         } else {
             return Err(match doubt {
-                Some(doubt) => super::transfer::not_new(error, doubt.maybe_done()),
+                Some(doubt) => not_new(error, doubt.maybe_done()),
                 None => error,
             });
         }
@@ -1136,6 +1155,34 @@ fn protects_existing(plan: &Plan<'_>) -> bool {
     )
 }
 
+/// The service has refused an object that must be new with this `error`. Look whether an earlier
+/// attempt has created what is there, if one may have, and its [`copy_id`] tells.
+async fn created(
+    client: &Client,
+    plan: &Plan<'_>,
+    (own, size): (Option<&str>, u64),
+    maybe_own: bool,
+    error: anyhow::Error,
+) -> Result<()> {
+    let Some(own) = own.filter(|_| maybe_own) else {
+        return Err(not_new(error, maybe_own));
+    };
+    let head = client::head_output(client, &plan.options.bucket, &plan.key, None);
+    match plan.session.window.request(head).await {
+        Ok(there) => match copy_id::whose(there.as_ref(), own, size)? {
+            Whose::Own => Ok(()),
+            Whose::SomebodyElses => Err(not_new(error, false)),
+            Whose::Unknown => Err(not_new(error, maybe_own)),
+        },
+        Err(look) => Err(not_new(because(error, &could_not(&look), false), maybe_own)),
+    }
+}
+
+/// Whether what is there is an error, also if it is the same.
+fn must_create(plan: &Plan<'_>) -> bool {
+    is_new(plan) || plan.controls.metadata.if_exists == Some(crate::cli::IfExists::Error)
+}
+
 /// Whether an object that is there by then is fine if it is the same.
 fn compares(plan: &Plan<'_>) -> bool {
     plan.controls.metadata.if_exists == Some(crate::cli::IfExists::ErrorIfDifferent)
@@ -1146,7 +1193,7 @@ async fn accept_existing(
     client: &Client,
     plan: &Plan<'_>,
     parts: &[(Option<String>, u64)],
-    desired: Option<&std::collections::HashMap<String, String>>,
+    desired: Option<&HashMap<String, String>>,
     metadata_update: &mut Option<Box<super::metadata_copy::Prepared>>,
 ) -> Result<()> {
     use tokio::io::AsyncReadExt;
@@ -1316,8 +1363,8 @@ fn metadata_copy_limit(plan: &Plan<'_>) -> u64 {
 fn metadata_update_fields(
     plan: &Plan<'_>,
     head: &aws_sdk_s3::operation::head_object::HeadObjectOutput,
-    desired: Option<&std::collections::HashMap<String, String>>,
-) -> Result<Option<std::collections::HashMap<String, String>>> {
+    desired: Option<&HashMap<String, String>>,
+) -> Result<Option<HashMap<String, String>>> {
     let flags = metadata_update_flags(plan);
     if flags == 0 {
         return Ok(None);

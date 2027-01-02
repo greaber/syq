@@ -37,6 +37,7 @@ const NAMES: &[&str] = &[
     "x-amz-decoded-content-length",
     "x-amz-expected-bucket-owner",
     "x-amz-meta-syq-blake3",
+    "x-amz-meta-syq-copy-id",
     "x-amz-meta-syq-format",
     "x-amz-meta-syq-gid",
     "x-amz-meta-syq-hash",

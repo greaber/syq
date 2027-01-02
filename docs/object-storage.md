@@ -206,12 +206,13 @@ usual. If there's still no answer, the file counts as failed after as long as a
 [part](#retries), and the usual retries follow. With `--s3-retries 0`, it fails
 for good.
 
-With `--if-exists update-if-older`, `--copy-if`, `--auth-from` or an SSH helper,
-there is no second attempt, but the file can fail and be retried. Small files
-through a helper can share a request or a connection, and then wait for their
-answer without a limit. So do all files with `--if-exists error`, `--as-new` or
-`--into-new`, streams, and copies between services. All this is about what goes
-in a single request.
+With `--if-exists update-if-older`, `--copy-if` or an SSH helper, there is no
+second attempt, but the file can fail and be retried. The same goes if another
+machine signs the requests, as with `--auth-from`. If another machine signs,
+files with `--if-exists error`, `--as-new` or `--into-new` wait for their answer
+without a limit. So do streams, copies between services, and small files through
+a helper if they share a request or a connection. All this is about what goes in
+a single request.
 
 A service far away can also hold some files up, by taking only little of them at
 a time over a new connection. If a round trip takes 20 ms or more, syq sends
@@ -227,10 +228,11 @@ region.
 An upload that syq sends more than once, such as with a second attempt or after
 a broken connection, can arrive twice, and the second time after the copy. The
 contents are the same. But they replace what someone has stored there since, or
-bring back an object that someone has deleted. That can also have been your own
-next command, such as `syq rm` within seconds. If you still have the newer file,
-the next copy puts it right, unless a comparison such as `--compare=size` misses
-the difference. Anything else is lost then, and syq can't notice it. A versioned
+bring back an object that someone has deleted, such as a lock made with
+`--as-new` that was just released. That can also have been your own next
+command, such as `syq rm` within seconds. If you still have the newer file, the
+next copy puts it right, unless a comparison such as `--compare=size` misses the
+difference. Anything else is lost then, and syq can't notice it. A versioned
 bucket keeps one more version. At Backblaze B2, the upload that began last
 counts, so a late one replaces nothing newer.
 
@@ -509,11 +511,20 @@ with one HEAD request for the bucket itself.
   each object only if nothing is there. Whether and how reliably it checks that
   is up to the service, and can differ between uploads and copies inside the
   service, within or between buckets. Without the check, syq's object replaces
-  the other one. If an upload gets no answer and its retry finds an object, that
-  can be syq's own. `error-if-different` then [compares it as
+  the other one.
+
+  If an upload gets no answer and its retry finds an object, that can be syq's
+  own. `error-if-different` then [compares it as
   usual](copy-files.md#choose-which-existing-files-to-update). `keep` keeps it,
-  but fails for a stream, whose contents may not be stored. The others fail with
-  an error that says so. See [New objects on Google Cloud
+  but fails for a stream, whose contents may not be stored. With the others, syq
+  knows its own object by a random ID that it stores with it
+  (`x-amz-meta-syq-copy-id`), if it sends the object in a single request. Objects
+  in parts have none, and neither have copies from S3, nor anything if another
+  machine signs the requests, as with `--auth-from`. For these, and if syq may
+  not look, the copy fails. If it was an upload, the error says that the object
+  may be syq's own.
+
+  See [New objects on Google Cloud
   Storage](#new-objects-on-google-cloud-storage) for what is different there.
   Backblaze B2 has no way to create a file only if nothing is there yet, so syq
   refuses these options there. `--if-exists=update-if-older` compares stored
