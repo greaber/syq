@@ -508,14 +508,16 @@ with one HEAD request for the bucket itself.
   file times, falling back to S3 Last-Modified, which is the upload time rather
   than the file's age. `--in-place` is unsupported.
 - **Updates that look first:** `--if-exists=update-if-older`, `--copy-if` and
-  `--only-existing` decide by what is there. On AWS, Cloudflare R2, Google Cloud
-  Storage and Tigris, syq then only writes if that hasn't changed since. If
-  another program was faster, syq looks and decides again. So it doesn't replace a
-  newer object, and doesn't bring back a deleted one. Tigris checks this reliably
-  only within one region. On Google, it doesn't work for files that are sent in
-  parts, or with headers of your own, and on other services not at all. With
-  `--auth-from`, nobody may be left to sign for a second attempt. Then that file
-  fails, and the next copy decides about it.
+  `--only-existing` decide by what is there. On AWS (general purpose buckets),
+  Cloudflare R2, Google Cloud Storage and Tigris, syq then only writes if the
+  object's contents haven't changed since. If another program was faster, syq
+  looks and decides again. So it doesn't replace newer contents, and doesn't bring
+  back a deleted object. It doesn't notice if only the object's metadata has
+  changed, such as the stored file time. Tigris checks reliably only within one
+  region. On Google, this doesn't work for files that are sent in parts, or with
+  headers of your own, and on other services not at all. With `--auth-from`,
+  nobody may be left to sign for a second attempt. Then that file fails, and the
+  next copy decides about it.
 - **Recovery:** A rerun can resume interrupted uploads and downloads, and
   [copies between buckets](#resume-a-copy-between-buckets). A resumed
   download needs room for a second copy of its `.syq-s3-*.partial` file; to

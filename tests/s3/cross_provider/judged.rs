@@ -218,6 +218,104 @@ fn changes_are_judged(from: Way) {
             );
             assert_eq!(conditions, writes.len(), "{label} {writes:?}");
             assert!(store.state.lock().unwrap().uploads.is_empty(), "{label}");
+            // A file goes on with the parts that the service still has.
+            let log = store.log();
+            let parts = log.iter().filter(|r| r.query.contains_key("partNumber"));
+            let times = match service == CLOUDFLARE || from != Way::File {
+                true => writes.len(),
+                false => 1,
+            };
+            let in_parts = size == BIG && service != GOOGLE;
+            let expected = if in_parts { 2 * times } else { 0 };
+            assert_eq!(parts.count(), expected, "{label}");
+        }
+    }
+}
+
+/// AWS completes an upload no more if someone else has written to its name at the same moment.
+/// So that starts over, if it is still wanted.
+#[test]
+fn an_upload_that_met_another_write_starts_over() {
+    for from in [Way::File, Way::SameService, Way::OtherService] {
+        for (change, kept) in [(None, false), (Some(newer as Change), true)] {
+            let case = Case {
+                from,
+                service: AWS,
+                size: BIG,
+                options: OLDER,
+                there: true,
+                change,
+            };
+            let (found, store, output) = case.copied_with(|faults| faults.conflict = true);
+            let label = format!("{from:?} {kept}\n{}", output_text(&output));
+            assert!(output.status.success(), "{label}");
+            let expected: &[u8] = if kept { b"newer" } else { &[b'x'; 20] };
+            assert_eq!(found.unwrap(), expected, "{label}");
+            let state = store.state.lock().unwrap();
+            assert!(state.uploads.is_empty(), "{label}");
+            assert_eq!(state.next_upload, if kept { 1 } else { 2 }, "{label}");
+        }
+    }
+}
+
+/// With `--prune`, a listing can show that nothing is there. That is no longer so if someone
+/// else writes before the copy does.
+#[test]
+fn what_a_listing_has_shown_to_be_missing_is_judged_too() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let objects: [Seed<'_>; 3] = [
+        ("data", "tree/file", b"old", &[]),
+        ("data", "tree/other", b"other", &[]),
+        ("backup", "tree/there", b"there", &[]),
+    ];
+    for source in ["src://data", "dst://data"] {
+        for service in [AWS, CLOUDFLARE, GOOGLE, TIGRIS] {
+            let (store, known_as) = store_at(service, &objects, &[]);
+            let other = Store::start("destination-key", &objects);
+            let theirs: Change = |state| {
+                for name in ["tree/file", "tree/other"] {
+                    let id = ("backup".to_owned(), name.to_owned());
+                    state.objects.insert(id, object(b"newer", NEW));
+                }
+            };
+            {
+                let mut faults = store.faults.lock().unwrap();
+                (faults.before_put, faults.before_copy) = (Some(theirs), Some(theirs));
+            }
+            let mut command = syq(temp.path());
+            configure(&mut command, &store, &other);
+            if service == AWS {
+                let (at, other) = (aws_named(&store, AWS), &other.address);
+                command
+                    .env("SYQ_S3_ENDPOINT", format!("src={at}|dst={other}"))
+                    .env("SYQ_TEST_S3_AWS_NAMES_ARE_LOOPBACK", "1");
+            }
+            let output = command
+                .env("SYQ_TEST_S3_KNOWN_AS", known_as)
+                .args(["cp", "--no-progress", "--prune"])
+                .args(["--if-exists=update-if-older", "--from", source])
+                .args([
+                    "--srcs-in",
+                    "tree",
+                    "--to",
+                    "src://backup",
+                    "--into",
+                    "tree",
+                ])
+                // One after the other, so that the second is written before its turn.
+                .args(["--performance-tuning", "s3-objects=1"])
+                .capture_output()
+                .unwrap();
+            let label = format!("{source} {service}\n{}", output_text(&output));
+            assert!(output.status.success(), "{label}");
+            for name in ["tree/file", "tree/other"] {
+                assert_eq!(
+                    store.object("backup", name).unwrap().body,
+                    b"newer",
+                    "{label}"
+                );
+            }
+            assert!(store.object("backup", "tree/there").is_none(), "{label}");
         }
     }
 }

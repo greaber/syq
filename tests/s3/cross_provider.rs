@@ -41,6 +41,8 @@ struct State {
     completions: Vec<String>,
     /// The answers to those that were carried out, by upload ID. Google repeats them.
     completed: BTreeMap<String, (Vec<(String, String)>, String)>,
+    /// Those that AWS completes no more, after a conflict.
+    spoiled: BTreeSet<String>,
     /// When the first of them arrived, the keys for which one was refused, and when
     /// each was accepted.
     first_completion: Option<std::time::Instant>,
@@ -186,9 +188,10 @@ fn refusal(
     match there {
         Some(there) if there == *wanted => None,
         None if condition == "if-match" => Some((404, b"<Error><Code>NoSuchKey</Code></Error>")),
-        _ => Some((412, b"<Error><Code>PreconditionFailed</Code></Error>")),
+        _ => Some((412, FAILED)),
     }
 }
+const FAILED: &[u8] = b"<Error><Code>PreconditionFailed</Code></Error>";
 
 /// The name of the object that Cloudflare takes for `key`. Two names are one if they only
 /// differ in how letters with accents are encoded. If a request `renames` the object, it
@@ -288,6 +291,8 @@ struct Faults {
     before_rename: Option<Change>,
     /// The same right before the next CompleteMultipartUpload.
     before_completion: Option<Change>,
+    /// The next one comes at the same moment as another write, which AWS answers with a 409.
+    conflict: bool,
     /// Copies can name a version that was replaced right before.
     keeps_versions: bool,
     /// So many requests of these kinds are carried out, but answered with an error:
@@ -1603,20 +1608,24 @@ fn serve_store(
                 "complete names every uploaded part, in order"
             );
             let id = (bucket, key);
-            let refused = refusal(&state, &id, &headers, "if-match");
-            if let Some((status, error)) = refused.filter(|_| !google) {
+            let taken = must_be_new && state.objects.contains_key(&id);
+            let taken = taken.then_some((412, FAILED));
+            let refused = refusal(&state, &id, &headers, "if-match").filter(|_| !google);
+            let mut refused = refused.or(taken);
+            if std::mem::take(&mut faults.lock().unwrap().conflict) {
+                state.spoiled.insert(query["uploadId"].clone());
+            }
+            if state.spoiled.contains(&query["uploadId"]) {
+                let error = b"<Error><Code>ConditionalRequestConflict</Code></Error>";
+                refused = Some((409, error));
+            }
+            if let Some((status, error)) = refused {
+                // Only Cloudflare drops the upload then.
+                if !cloudflare {
+                    state.uploads.insert(query["uploadId"].clone(), upload);
+                }
                 drop(state);
                 return reply(&mut socket, status, &[], error, false);
-            }
-            if must_be_new && state.objects.contains_key(&id) {
-                drop(state);
-                return reply(
-                    &mut socket,
-                    412,
-                    &[],
-                    b"<Error><Code>PreconditionFailed</Code></Error>",
-                    false,
-                );
             }
             let mut digests = Vec::new();
             let mut contents = Vec::new();

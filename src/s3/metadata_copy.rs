@@ -26,11 +26,12 @@ const IF_MATCH: &str = "x-amz-copy-source-if-match";
 
 /// The headers of a copy request that only a single CopyObject or
 /// UploadPartCopy takes, not CreateMultipartUpload.
-const COPY_HEADERS: [&str; 4] = [
+const COPY_HEADERS: [&str; 5] = [
     "x-amz-copy-source",
     IF_MATCH,
     "x-amz-metadata-directive",
     "x-amz-tagging-directive",
+    "cf-copy-destination-if-match",
 ];
 
 /// The largest object that `options` have copied in one request, where its parts
@@ -200,6 +201,12 @@ impl Prepared {
                 .header("x-amz-tagging", &encode_tags(tags));
         }
         let unchanged = Condition::Etag(request.headers[IF_MATCH].clone());
+        // R2 looks at the source first, and could bring back what someone deletes then.
+        for (name, value) in unchanged.copy_headers(options) {
+            if name.starts_with("cf-") {
+                request = request.header(name, &value);
+            }
+        }
         let mut prepared = Self::new(request, size, Some(unchanged));
         if prepared.needs_version(options) {
             let version = prepared.name_version(client, (bucket, key)).await?;

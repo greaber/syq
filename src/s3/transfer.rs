@@ -3688,13 +3688,14 @@ impl Engine {
                     let doubtful = twice.lock().unwrap().clone();
                     if !unknown || doubtful.is_empty() || resends == 0 {
                         let error = result.as_ref().err();
+                        let conflicts = error.is_some_and(Condition::conflicts);
                         let refuses = |only: &Condition| {
                             error.is_some_and(|error| {
-                                doubt.may_be_taken(error) || only.is_gone(error)
+                                conflicts || doubt.may_be_taken(error) || only.is_gone(error)
                             })
                         };
                         if condition.as_ref().is_some_and(refuses) {
-                            let _ = refused.set(doubt.maybe_done());
+                            let _ = refused.set((doubt.maybe_done(), conflicts));
                         }
                         break result
                             .map_err(|e| client::request_error("S3 CompleteMultipartUpload", e))
@@ -3723,12 +3724,15 @@ impl Engine {
                 Ok((answer.e_tag, completing))
             }
             .await;
-            if result.is_err() && !state.has_record() {
+            let spoiled = matches!(refused.get(), Some((_, true)));
+            if result.is_err() && (spoiled || !state.has_record()) {
                 self.abort_unrecorded_upload(&source.key, &upload.upload_id)
                     .await;
+                // A rerun finds that it is gone.
+                let _ = state.clear();
             }
             let (etag, completing) = match (result, refused.get()) {
-                (Err(error), Some(&maybe_own)) => {
+                (Err(error), Some(&(maybe_own, _))) => {
                     let [sent, unchanged] = counted.map(std::sync::atomic::AtomicU64::into_inner);
                     return Ok(Sent::Refused(Box::new(Refused {
                         source,

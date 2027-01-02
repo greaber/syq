@@ -375,6 +375,8 @@ struct Part<'a> {
     upload: tokio::sync::watch::Receiver<Option<Arc<str>>>,
     /// Set if a try to write one of the parts got no answer.
     unanswered: &'a std::sync::atomic::AtomicBool,
+    /// How many bytes of the object count as copied.
+    counted: &'a std::sync::atomic::AtomicU64,
 }
 
 /// What the destination holds of a multipart upload an earlier run began.
@@ -1268,6 +1270,7 @@ impl Engine {
         let (etag, mut stored) = (started.etag, started.stored);
         let (begun, wait_for_upload) = tokio::sync::watch::channel(None::<Arc<str>>);
         let unanswered = std::sync::atomic::AtomicBool::new(false);
+        let counted = std::sync::atomic::AtomicU64::new(0);
         let mut beginning: Option<BoxFuture<'_, _>> = None;
         match started.upload {
             Upload::Left(id, row) => {
@@ -1321,6 +1324,7 @@ impl Engine {
                 stored,
                 upload: wait_for_upload.clone(),
                 unanswered: &unanswered,
+                counted: &counted,
             };
             let copied = self.relay_part(part, index * part_size, room, answer);
             Box::pin(copied) as BoxFuture<'_, _>
@@ -1473,10 +1477,12 @@ impl Engine {
                 self.uploaded_parts(&relay.key, id).await,
                 Ok(Uploaded::Gone)
             );
+        let transient = !ended && retryable(&error) || other_part;
+        let error = client::request_error("S3 CompleteMultipartUpload", error);
+        self.forget_counted(&error, counted.load(Relaxed));
         Err(Stopped {
-            transient: !ended && retryable(&error) || other_part,
-            error: client::request_error("S3 CompleteMultipartUpload", error)
-                .context("complete multipart upload"),
+            transient,
+            error: error.context("complete multipart upload"),
         })
     }
 
@@ -1642,6 +1648,7 @@ impl Engine {
         }
         slot.completed(part.length);
         self.progress.add_bytes(part.length);
+        part.counted.fetch_add(part.length, Relaxed);
         drop(slot);
         let checksum_sha256 = if algorithm.is_sha256() {
             checksum

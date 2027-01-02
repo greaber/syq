@@ -55,6 +55,13 @@ impl Condition {
         self.is_gone(error) || fails_condition(error)
     }
 
+    /// Whether AWS says that someone else has just written to the same name. It completes an
+    /// upload in parts no more after that.
+    pub fn conflicts<E: ProvideErrorMetadata>(error: &SdkError<E, HttpResponse>) -> bool {
+        let code = error.as_service_error().and_then(|error| error.code());
+        code == Some("ConditionalRequestConflict")
+    }
+
     /// Whether the service says that nothing is there any more, as AWS and Tigris do instead
     /// of saying that the condition does not hold.
     pub fn is_gone<E: ProvideErrorMetadata>(&self, error: &SdkError<E, HttpResponse>) -> bool {

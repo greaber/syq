@@ -685,7 +685,11 @@ impl Engine {
                 size: job.size,
                 etag: None,
                 head: None,
-                condition: must_be_new.then_some(Condition::New),
+                // A policy that judges what is there has only skipped the HEAD if nothing is.
+                condition: match must_be_new {
+                    true => Some(Condition::New),
+                    false => self.as_judged(None, job.size > self.part_size(job.size)),
+                },
                 tags: None,
                 mapped_size: job.declares_size(),
                 expected_hash: job.expected_hash().cloned(),
@@ -1184,19 +1188,22 @@ impl Engine {
         job: &mut Download,
         mut listed: Listed,
     ) -> Result<Outcome> {
-        let (mut looks, mut expected) = (0, None);
+        let mut looks = 0;
+        // What the last attempt expected to find.
+        let mut expects: Option<Expects> = None;
         let error = loop {
-            let mut expects = None;
+            let before = expects.clone();
             match self.copy_as_planned(job, listed, &mut expects).await {
                 // Someone may have changed what this copy has judged. Judge it again. If nothing
                 // has changed, the refusal has another reason, and the next one is the last.
                 Err(error)
-                    if self.judges()
-                        && looks < SETTLES
-                        && expects != expected
+                    if looks < SETTLES
+                        && expects != before
+                        && matches!(expects, Some((_, Some(_))))
+                        && self.judges()
                         && found_something_else(&error) =>
                 {
-                    (looks, listed, expected) = (looks + 1, Listed::Unknown, expects);
+                    (looks, listed) = (looks + 1, Listed::Unknown);
                 }
                 Err(error) if job.declares_size() && out_of_date(&error) => break error,
                 copied => return copied,
@@ -1244,7 +1251,15 @@ impl Engine {
         expects: &mut Option<Expects>,
     ) -> Result<Outcome> {
         let work = self.prepare_copy(job, listed).await?;
-        *expects = work.expects();
+        let before = std::mem::replace(expects, work.expects());
+        if let (Some((before, _)), Some((now, _))) = (before, &expects) {
+            if before != *now {
+                if let CopyPreparation::Ready(work) = &work {
+                    self.abort_prepared_copy(work).await;
+                }
+                return Err(client::source_changed("S3 copy"));
+            }
+        }
         // A copy between services that leaves the object as it is has no
         // use for a multipart upload an earlier run left unfinished for it.
         if self.options.route.is_relay()
@@ -1332,6 +1347,7 @@ impl Engine {
             return Err(error);
         }
         let _interval = self.progress.copying_interval();
+        let counted = std::sync::atomic::AtomicU64::new(0);
         if let Err(error) = work
             .execute_counted(
                 &self.client,
@@ -1346,13 +1362,23 @@ impl Engine {
                 |slot: &mut super::super::tuning::Permit, bytes| {
                     slot.completed(bytes);
                     self.progress.add_bytes(bytes);
+                    counted.fetch_add(bytes, Relaxed);
                 },
             )
             .await
         {
+            self.forget_counted(&error, counted.into_inner());
             return Err(self.archive_error(&job.key, error).await);
         }
         Ok(Outcome::Copied(work.size))
+    }
+
+    /// Take back that so many bytes have been copied, if the copy is refused and may be judged
+    /// again after this `error`.
+    pub(super) fn forget_counted(&self, error: &anyhow::Error, bytes: u64) {
+        if self.judges() && found_something_else(error) {
+            self.progress.bytes_done.fetch_sub(bytes, Relaxed);
+        }
     }
 
     async fn rename(&self, rename: &Rename) -> Result<()> {
