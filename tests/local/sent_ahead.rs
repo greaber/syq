@@ -2204,6 +2204,12 @@ fn a_copy_that_refuses_to_replace_files_takes_one_request() {
 fn push_over_udp(t: &Tmp, args: &[&str], env: &[(&str, &str)]) -> (Output, String) {
     let _ = fs::remove_file(t.path("log"));
     let _ = fs::remove_file(t.path("requests"));
+    let output = over_udp(t, args, env).run().unwrap();
+    let log = fs::read_to_string(t.path("log")).unwrap_or_default();
+    (output, log.trim_end().to_owned())
+}
+
+fn over_udp(t: &Tmp, args: &[&str], env: &[(&str, &str)]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
     command.current_dir(&t.0).args(args);
     if args[0] == "rsync" {
@@ -2212,7 +2218,7 @@ fn push_over_udp(t: &Tmp, args: &[&str], env: &[(&str, &str)]) -> (Output, Strin
         command.args(["--tcp-ports", EPHEMERAL_TCP_PORTS]);
         command.args(["--to", "127.0.0.1", "--syq-path"]);
     }
-    let output = command
+    command
         .args([env!("CARGO_BIN_EXE_syq"), "--rsh"])
         .arg(fake_rsh(t))
         .env("FAKE_REMOTE_HOME", t.path("remote-home"))
@@ -2231,11 +2237,8 @@ fn push_over_udp(t: &Tmp, args: &[&str], env: &[(&str, &str)]) -> (Output, Strin
         .env("SYQ_TEST_NO_INTERFACE_ADDRESSES", "1")
         // Loopback is too near otherwise.
         .env("SYQ_TEST_FILES_ARRIVE", "1")
-        .envs(env.iter().copied())
-        .run()
-        .unwrap();
-    let log = fs::read_to_string(t.path("log")).unwrap_or_default();
-    (output, log.trim_end().to_owned())
+        .envs(env.iter().copied());
+    command
 }
 
 /// Files that are too many for the first request leave together with it all the same, and
@@ -2507,7 +2510,7 @@ fn files_go_ahead_over_udp_for_a_short_time_only() {
 }
 
 /// Files that take long to read go ahead as well, as several read them then, also if they are
-/// named one by one.
+/// named one by one. They read as the copy has to.
 #[cfg(debug_assertions)]
 #[test]
 fn files_that_take_long_to_read_go_ahead_as_well() {
@@ -2517,12 +2520,29 @@ fn files_that_take_long_to_read_go_ahead_as_well() {
     }
     let named: Vec<_> = (0..400).map(|i| format!("src/f{i}")).collect();
     let named: Vec<_> = named.iter().map(String::as_str).collect();
+    let folder = ["--srcs-in", "src"];
+    let accessed = || -> Vec<_> {
+        let of = |i| fs::metadata(t.path(&format!("src/f{i}"))).unwrap();
+        (0..400).map(|i| of(i).atime()).collect()
+    };
     let fed = t.s("fed");
-    for (number, sources) in [&["--srcs-in", "src"][..], &named].into_iter().enumerate() {
+    for (number, (sources, options)) in [
+        (&folder[..], &[][..]),
+        (&named, &[]),
+        (&folder, &["--integrity-checking=transfer=sha256"]),
+        (&folder, &["--open-noatime"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for i in 0..400 {
+            set_mtime(&t.path(&format!("src/f{i}")), 1_600_000_000);
+        }
+        let before = accessed();
         let to = format!("dst{number}");
         fs::create_dir(t.path(&to)).unwrap();
         let target = t.s(&to);
-        let args = [&["cp"], sources, &["--into", &target]].concat();
+        let args = [&["cp"], sources, &["--into", &target], options].concat();
         let _ = fs::remove_dir_all(t.path("cache"));
         let _ = fs::remove_file(&fed);
         // Each reader gets so far at once.
@@ -2531,14 +2551,85 @@ fn files_that_take_long_to_read_go_ahead_as_well() {
             ("SYQ_TEST_LISTED_READING_MS", "25"),
             ("SYQ_TEST_CONTENTS_AHEAD", &fed),
         ];
-        let (output, _) = push_over_udp(&t, &args, &env);
+        let (output, log) = push_over_udp(&t, &args, &env);
         assert_output_ok(&output);
+        // The receiver took them as they came.
+        assert_eq!(log, "wrote 400", "{options:?}");
+        if cfg!(target_os = "linux") && options == ["--open-noatime"] {
+            assert_eq!(accessed(), before);
+        }
         assert_same(&t, "src", &to, false);
         let sent = fs::read_to_string(&fed).unwrap();
         let sent: Vec<usize> = sent.lines().map(|line| line.parse().unwrap()).collect();
         assert_eq!(sent.iter().sum::<usize>(), 400_000, "{number}: {sent:?}");
         assert!(sent.iter().all(|size| *size <= 5000), "{number}: {sent:?}");
     }
+}
+
+/// Nobody reads on for a receiver that is done, also if nothing could be read and so nothing
+/// is sent.
+#[cfg(debug_assertions)]
+#[test]
+fn a_slow_source_is_read_ahead_no_longer_than_the_receiver_waits() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let t = Tmp::new();
+    for i in 0..1000 {
+        let path = format!("src/f{i}");
+        change(&t, &path, b"secret", 1_600_000_000);
+        fs::set_permissions(t.path(&path), fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let (target, read) = (t.s("dst"), t.s("read"));
+    let env = [
+        ("SYQ_TEST_SMALL_READ_MS", "20"),
+        ("SYQ_TEST_LISTED_READING_MS", "25"),
+        ("SYQ_TEST_FILES_ARRIVE", "lost"),
+        ("SYQ_TEST_LISTED_CONTENTS", &read),
+    ];
+    let args = ["cp", "--srcs-in", "src", "--into", &target];
+    let (output, log) = push_over_udp(&t, &args, &env);
+    assert_eq!(output.status.code(), Some(23), "{}", stderr_of(&output));
+    assert_eq!(log, "wrote 0");
+    // Two at a time, and the receiver waits for some milliseconds only.
+    let times = fs::read_to_string(&read).unwrap().lines().count();
+    assert!((1..400).contains(&times), "{times}");
+}
+
+/// No more read a slow source than the copy may have workers.
+#[cfg(debug_assertions)]
+#[test]
+fn no_more_read_a_slow_source_than_the_copy_may_have_workers() {
+    let t = Tmp::new();
+    for i in 0..100 {
+        change(&t, &format!("src/f{i}"), &prng(1000, i), 1_600_000_000);
+    }
+    let told = t.s("readers");
+    let copy = |options: &[&str], descriptors: Option<u64>| {
+        for path in ["dst", "cache", "readers"] {
+            let _ = fs::remove_dir_all(t.path(path));
+            let _ = fs::remove_file(t.path(path));
+        }
+        let target = t.s("dst");
+        let args = ["cp", "--srcs-in", "src", "--into", &target];
+        let env = [
+            ("SYQ_TEST_SMALL_READ_MS", "5"),
+            ("SYQ_TEST_READERS_AHEAD", &told),
+        ];
+        let mut command = over_udp(&t, &[&args, options].concat(), &env);
+        if let Some(descriptors) = descriptors {
+            set_child_nofile_limit(&mut command, descriptors as _);
+        }
+        assert_output_ok(&command.run().unwrap());
+        assert_same(&t, "src", "dst", false);
+        fs::read_to_string(&told).ok()
+    };
+    assert_eq!(copy(&["--resource-limits", "workers=1"], None), None);
+    let three = copy(&["--resource-limits", "workers=3"], None);
+    assert_eq!(three.as_deref(), Some("3\n"));
+    let few: usize = copy(&[], Some(192)).unwrap().trim().parse().unwrap();
+    assert!((2..=5).contains(&few), "{few}");
 }
 
 /// New files that go ahead over UDP are written in place if the copy may do that, and

@@ -49,8 +49,8 @@ const TRY_FOR: (std::time::Duration, u32) = (std::time::Duration::from_secs(1), 
 const MOST_LEFT: f64 = 10.0;
 /// What is on its way by then still arrives, unless that would need as many seconds as this.
 const MOST_ON_ITS_WAY: f64 = 3.0;
-/// What one reader may take for what goes together. With a slower source, so many others read
-/// instead of it, as workers would.
+/// What one reader may take for what goes together. With a slower source, up to so many others
+/// read instead of it, as workers would.
 const FAST_ENOUGH: std::time::Duration = std::time::Duration::from_millis(3);
 const READERS: usize = 16;
 /// How much of them goes together.
@@ -434,12 +434,21 @@ fn chunks(files: &[ChosenFile]) -> impl Iterator<Item = &[ChosenFile]> {
     })
 }
 
+/// Those who read instead of the control connection if the source is slow.
+pub(super) struct Readers {
+    /// How many workers the copy may have here.
+    pub most: usize,
+    pub connector: WorkerConnector,
+}
+
 /// What is left to read, for one or several who do that.
 struct Reading<'a> {
     left: Mutex<std::collections::VecDeque<&'a [ChosenFile]>>,
     wanted: &'a ContentsAhead,
     sources: &'a [RegisteredSourceRoot],
     opts: &'a Opts,
+    /// `Feeding::stop`.
+    stop: &'a AtomicBool,
 }
 
 impl Reading<'_> {
@@ -452,8 +461,12 @@ impl Reading<'_> {
         left.len().min(readers)
     }
 
-    /// Read what goes together next, or a part of it if that takes long. None at the end.
+    /// Read what goes together next, or a part of it if that takes long. None at the end, or if
+    /// nobody wants any more.
     fn next(&self, src: &mut dyn Conn) -> Option<Vec<FileAhead>> {
+        if self.stop.load(Relaxed) {
+            return None;
+        }
         let chunk = self.left.lock().unwrap().pop_front()?;
         let read = read_files(chunk, self.wanted, src, self.sources, self.opts);
         if (1..chunk.len()).contains(&read.count) {
@@ -520,7 +533,7 @@ impl Feed {
             connection: connection.ok()?,
             time_to_try: TRY_FOR.0.max(TRY_FOR.1 * round_trip),
             gone: Default::default(),
-            is_slow: Default::default(),
+            stop: Default::default(),
             read: self.read,
             left: self.left,
             wanted: self.wanted,
@@ -533,8 +546,8 @@ pub(super) struct Feeding {
     connection: FilesAhead,
     time_to_try: std::time::Duration,
     gone: std::sync::Arc<Mutex<Gone>>,
-    /// The others would take too long.
-    is_slow: std::sync::Arc<AtomicBool>,
+    /// No more are to follow, as the request is answered or the others would take too long.
+    stop: std::sync::Arc<AtomicBool>,
     read: Vec<Vec<FileAhead>>,
     left: Vec<ChosenFile>,
     wanted: ContentsAhead,
@@ -544,7 +557,11 @@ impl Feeding {
     /// For when the request is answered, whatever is still on its way then. This also ends a
     /// write that waits.
     pub(super) fn end(&self) -> impl FnOnce() + Send + 'static {
-        self.connection.end()
+        let (stop, end) = (self.stop.clone(), self.connection.end());
+        move || {
+            stop.store(true, Relaxed);
+            end();
+        }
     }
 
     /// How many files there are, and how much is in them.
@@ -567,7 +584,7 @@ impl Feeding {
         use std::sync::mpsc::RecvTimeoutError::Timeout;
         let (files, all) = self.size();
         let (traffic, mut end) = (self.connection.traffic(), Some(self.connection.end()));
-        let (gone, is_slow) = (self.gone.clone(), self.is_slow.clone());
+        let (gone, stop) = (self.gone.clone(), self.stop.clone());
         let (began, time_to_try) = (std::time::Instant::now(), self.time_to_try);
         let (watched, ended) = std::sync::mpsc::channel();
         let watch = move || {
@@ -581,7 +598,7 @@ impl Feeding {
                 let time = began.elapsed();
                 let takes = |bytes: u64| bytes as f64 * time.as_secs_f64() / arrived.max(1) as f64;
                 if time > time_to_try && takes(all.saturating_sub(arrived)) > MOST_LEFT {
-                    is_slow.store(true, Relaxed);
+                    stop.store(true, Relaxed);
                     if takes(written.saturating_sub(arrived)) > MOST_ON_ITS_WAY {
                         end.take().into_iter().for_each(|end| end());
                     }
@@ -594,27 +611,22 @@ impl Feeding {
     }
 
     /// Read and send the files. This returns once all of them are on their way, or nobody
-    /// wants any more. The connection is open until the result is dropped. `another` gives
-    /// the sources to one more reader.
-    pub(super) fn run(
-        mut self,
-        src: &mut dyn Conn,
-        sources: &[RegisteredSourceRoot],
-        opts: &Opts,
-        another: &(dyn Fn() -> Result<Box<dyn Conn>> + Sync),
-    ) -> FilesAhead {
+    /// wants any more. The connection is open until the result is dropped.
+    pub(super) fn run(mut self, src: &mut dyn Conn, readers: &Readers) -> FilesAhead {
         let began = std::time::Instant::now();
         let (read, left) = (
             std::mem::take(&mut self.read),
             std::mem::take(&mut self.left),
         );
-        let wanted = self.wanted.clone();
+        let (wanted, stop) = (self.wanted.clone(), self.stop.clone());
         let reading = Reading {
             left: Mutex::new(chunks(&left).collect()),
             wanted: &wanted,
-            sources,
-            opts,
+            sources: &readers.connector.sources,
+            opts: &readers.connector.opts,
+            stop: &stop,
         };
+        let mut several = readers.most > 1;
         let send = || -> Result<()> {
             for files in read {
                 self.send(files, began)?;
@@ -626,13 +638,13 @@ impl Feeding {
                 };
                 let is_fast = since.elapsed() <= FAST_ENOUGH;
                 self.send(files, began)?;
-                if !is_fast {
-                    self.send_read_by_several(&reading, another, began)?;
+                if !is_fast && std::mem::take(&mut several) {
+                    self.send_read_by_several(&reading, readers, began)?;
                 }
             }
         };
         // The answer to the request tells what has come of this.
-        if send().is_ok() || self.is_slow.load(Relaxed) {
+        if send().is_ok() || stop.load(Relaxed) {
             let _ = self.connection.send(Vec::new());
         }
         self.connection
@@ -641,16 +653,21 @@ impl Feeding {
     fn send_read_by_several(
         &mut self,
         reading: &Reading<'_>,
-        another: &(dyn Fn() -> Result<Box<dyn Conn>> + Sync),
+        readers: &Readers,
         began: std::time::Instant,
     ) -> Result<()> {
         std::thread::scope(|scope| {
-            let (read, files) = std::sync::mpsc::sync_channel(READERS);
-            for _ in 0..reading.share_among(READERS) {
+            let most = readers.most.min(READERS);
+            let (read, files) = std::sync::mpsc::sync_channel(most);
+            let count = reading.share_among(most);
+            #[cfg(debug_assertions)]
+            let _ =
+                crate::fsops::record_test_event("SYQ_TEST_READERS_AHEAD", format_args!("{count}"));
+            for _ in 0..count {
                 let read = read.clone();
                 let reader = move || {
                     // Without any, the first one goes on.
-                    let Ok(mut src) = another() else {
+                    let Ok(mut src) = readers.connector.configured_source() else {
                         return;
                     };
                     while let Some(files) = reading.next(&mut *src) {
@@ -677,6 +694,7 @@ impl Feeding {
 
     /// An error if no more are to follow.
     fn send(&mut self, files: Vec<FileAhead>, began: std::time::Instant) -> Result<()> {
+        ensure!(!self.stop.load(Relaxed), "nobody wants any more");
         // None would say that no more come.
         if files.is_empty() {
             return Ok(());
@@ -700,10 +718,6 @@ impl Feeding {
             Some(how) if how == "slowly" => std::thread::sleep(self.time_to_try),
             _ => {}
         }
-        ensure!(
-            !self.is_slow.load(Relaxed),
-            "the others would take too long"
-        );
         Ok(())
     }
 }
@@ -987,6 +1001,32 @@ mod tests {
         assert_eq!(of(&[50 << 10; 5]), [2, 2, 1]);
         // One that is larger goes by itself.
         assert_eq!(of(&[1, 1 << 20, 1 << 20, 1]), [1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn nobody_reads_on_once_no_more_are_wanted() {
+        let mut worker = super::super::tests::idle_worker();
+        let wanted = ContentsAhead {
+            bytes: u32::MAX,
+            after_pause: u32::MAX,
+            since: None,
+            largest: u64::MAX,
+            only_sources: false,
+            one_link: false,
+        };
+        let stop = AtomicBool::new(false);
+        let reading = Reading {
+            left: Mutex::new([&[][..]; 3].into()),
+            wanted: &wanted,
+            sources: &[],
+            opts: &worker.opts,
+            stop: &stop,
+        };
+        // Nothing could be read of these, so that nobody is asked to send anything.
+        assert!(reading.next(&mut *worker.src).unwrap().is_empty());
+        stop.store(true, Relaxed);
+        assert!(reading.next(&mut *worker.src).is_none());
+        assert_eq!(reading.left.lock().unwrap().len(), 2);
     }
 
     #[test]

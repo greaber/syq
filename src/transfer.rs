@@ -2438,6 +2438,15 @@ impl WorkerConnector {
         )
     }
 
+    /// A connection that reads the sources as the copy has to, for whoever needs one at once.
+    /// A worker starts with less, and sends its hash policy by itself.
+    fn configured_source(&self) -> Result<Box<dyn Conn>> {
+        let mut src = self.source(false, None)?;
+        self.configure_source(&mut *src)?;
+        configure_hashing(&mut *src, self.opts.hash_policy)?;
+        Ok(src)
+    }
+
     /// Log a worker on the copy's shared SSH login in on its own, for the
     /// sides that share it (`source`, `destination`), and configure the new
     /// connections fully, so the worker can move to them between requests.
@@ -2450,10 +2459,7 @@ impl WorkerConnector {
             spec.set_ssh_multiplexing(false);
         }
         let src = if source {
-            let mut src = self.source(false, None)?;
-            self.configure_source(&mut *src)?;
-            configure_hashing(&mut *src, self.opts.hash_policy)?;
-            Some(src)
+            Some(self.configured_source()?)
         } else {
             None
         };
@@ -3625,6 +3631,11 @@ fn run_transfer(
     let local_descriptors = autotune
         .then(crate::resources::Descriptors::current)
         .flatten();
+    // How many workers of this copy that leaves room for.
+    let local_workers = || {
+        let roots = if src_ep.is_remote() { 0 } else { srcs.len() };
+        local_descriptors.map_or(usize::MAX, |budget| budget.source_workers(roots))
+    };
     // Descriptor preflight is an estimate, not a reservation. For automatic
     // copies check the source roots and control session, not every worker the
     // tuner might someday try. Fixed counts retain their up-front estimate.
@@ -5229,26 +5240,34 @@ fn run_transfer(
                 spec.early_udp.no_more_files();
             }
             let mut ahead = ahead;
-            let reader = || {
-                let roots = source_roots.get().expect("source roots registered").clone();
-                let send_budget = None;
-                let role = ConnectionRole::SourceWorker { roots, send_budget };
-                src_ep.connect_worker(false, role, false, None, sched.worker_setups())
-            };
+            // They come before the workers and are gone by then, so they may be as many.
+            let readers = feeding.as_ref().map(|_| ahead::Readers {
+                most: (maximum_workers.min(local_workers())).min(local_estimate().0.workers()),
+                connector: WorkerConnector {
+                    src_ep: src_ep.clone(),
+                    dst_ep: dst_ep.clone(),
+                    compress: args.compress,
+                    sources: source_roots.get().expect("source roots registered").clone(),
+                    destination: None,
+                    copy_sources: Vec::new(),
+                    opts: opts.clone(),
+                    setups: sched.worker_setups().clone(),
+                },
+            });
             let (prepared, fed) = std::thread::scope(|scope| {
                 let end = feeding.as_ref().map(ahead::Feeding::end);
                 let watched = feeding.as_ref().map(|it| it.watch(&progress, scope));
                 // Either files go ahead, which takes all names, or there are too many of these,
                 // and directories are compared.
                 let (mut source, opts) = (Some(&mut *src_ctl), &opts);
-                let fed = feeding.and_then(|feeding| {
-                    let source = source.take()?;
-                    let roots = source_roots.get().expect("source roots registered");
-                    let thread = std::thread::Builder::new().name("syq-files-ahead".into());
-                    let fed =
-                        thread.spawn_scoped(scope, || feeding.run(source, roots, opts, &reader));
-                    fed.ok()
-                });
+                let fed = feeding
+                    .zip(readers.as_ref())
+                    .and_then(|(feeding, readers)| {
+                        let source = source.take()?;
+                        let thread = std::thread::Builder::new().name("syq-files-ahead".into());
+                        let fed = thread.spawn_scoped(scope, || feeding.run(source, readers));
+                        fed.ok()
+                    });
                 if let (None, Some(ahead)) = (&fed, &mut ahead) {
                     ahead.arriving = None;
                 }
@@ -6439,11 +6458,7 @@ fn run_transfer(
                         .is_some_and(|info| !info.failed),
                 });
         if autotune {
-            let mut capacity = local_descriptors
-                .map(|budget| {
-                    budget.source_workers(if src_ep.is_remote() { 0 } else { srcs.len() })
-                })
-                .unwrap_or(usize::MAX);
+            let mut capacity = local_workers();
             // The machine that has the least room, if not this one, and its limit.
             let mut tightest = (None, local_descriptors.map_or(0, |budget| budget.limit));
             let receiver_roots = if opts.copy_policy(bwlimit.is_some()).allows_receiver_copy() {
