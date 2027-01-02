@@ -626,3 +626,26 @@ fn the_record_stays(name: &str) {
         "{records:?}"
     );
 }
+
+/// A rerun uses the parts that are there. They count once, also if syq looks a second time.
+#[test]
+fn parts_of_an_earlier_copy_count_once() {
+    let temp = test_support::tempdir().unwrap();
+    std::fs::write(temp.path().join("file"), vec![b'x'; PARTS]).unwrap();
+    let server = Server::start("refused-repeats");
+    for results in [&[][..], &["--results", "results.jsonl"]] {
+        let output = server
+            .command_with_retries(temp.path(), 2)
+            .args(["--s3-endpoint", &server.address, "file"])
+            .args(["--to", "s3://bucket", "--as", "never"])
+            .arg("--if-exists=error-if-different")
+            .args(results)
+            .capture_output()
+            .unwrap();
+        assert!(!output.status.success(), "{}", output_text(&output));
+    }
+    let records = parsed_results(temp.path());
+    let all = records.last().unwrap();
+    assert_eq!(all["bytes_unchanged"], PARTS, "{all}");
+    assert_eq!(all["bytes_transferred"], 0, "{all}");
+}
