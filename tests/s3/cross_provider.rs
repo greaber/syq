@@ -264,8 +264,9 @@ struct Faults {
     /// others have done to the object since then stays, though the answer is that of a success.
     /// So do AWS and Backblaze B2.
     counts_from_beginning: bool,
-    /// Once an upload was complete, no HEAD is allowed.
+    /// Once an upload was complete, no HEAD is allowed, and with the second one, no listing.
     fails_look: bool,
+    fails_list: bool,
     /// What other clients do right before the next CompleteMultipartUpload.
     before_completion: Option<Change>,
     /// The same right before each, and not only the next.
@@ -849,8 +850,10 @@ fn serve_store(
     match method.as_str() {
         "GET"
             if query.contains_key("list-type") && {
+                let complete = !state.lock().unwrap().completions.is_empty();
                 let faults = faults.lock().unwrap();
                 faults.deny_listing
+                    || faults.fails_list && complete
                     || faults.deny_listing_bucket == Some(bucket.as_str())
                     || bucket == "backup"
                         && faults.list_only.is_some_and(|only| {
