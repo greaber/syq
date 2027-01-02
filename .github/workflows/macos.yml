@@ -140,13 +140,7 @@ jobs:
           # Many tests mostly wait, so run twice as many at once as the runner
           # has cores (3 on macos-26).
           NEXTEST_TEST_THREADS: "6"
-        run: |
-          # Build the non-test library, the unit-test library, and the
-          # integration tests in separate phases so the two multi-GB syq
-          # compiles do not overlap on the 7 GB macos-26 runner.
-          cargo nextest run --locked --no-run --workspace --bins
-          cargo nextest run --locked --no-run --workspace --lib
-          cargo nextest run --locked --all-targets
+        run: cargo nextest run --locked --all-targets
       # These ignored tests need the runner's live network or root. Nightly and
       # manual suites run them; post-merge runs skip them.
       - name: Tests that need a live network or root
