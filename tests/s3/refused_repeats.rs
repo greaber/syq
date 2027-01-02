@@ -33,7 +33,7 @@ fn bucket<T>(with: impl FnOnce(&mut Bucket) -> T) -> T {
 /// - `lapsed` fails and stores nothing, and an upload in parts is gone then;
 /// - `absent` has an upload in parts that is gone when its object is to be stored, as it says in an
 ///   HTTP 200;
-/// - `same` and `size` close the connection, and somebody else stores a file with the same contents
+/// - `same` and `size` close the connection, and another copy stores a file with the same contents
 ///   or just of the same size, at another time;
 /// - `blind` is like `lost`, `unseen` is like `lapsed`, and nobody may look what is there then;
 /// - `record` and `running` are like `lost`. Before syq looks, another copy has begun an upload of its
@@ -226,7 +226,9 @@ pub(super) fn serve(
                     false => body.len(),
                 };
                 let byte = if fate(&["same"]) { b'x' } else { b'y' };
-                objects.insert(key, (vec![byte; size], Vec::new()));
+                // Another copy has done so, which wanted to be the first as well.
+                let id = (ID.to_owned(), THEIRS.to_owned());
+                objects.insert(key, (vec![byte; size], vec![id]));
                 return;
             }
             if first && fate(&["gone"]) || new && !first && objects.contains_key(&key) {
@@ -304,6 +306,8 @@ fn records() -> Vec<std::path::PathBuf> {
 }
 
 const ID: &str = "x-amz-meta-syq-copy-id";
+/// That of an object of another copy.
+const THEIRS: &str = "0123456789abcdef";
 const WHY: &str = "could not go on after that (";
 const NEW: &str = "could not be created as a new object, as something may have its name";
 const OWN: &str = "; an earlier attempt of this copy may have stored it";
@@ -375,7 +379,7 @@ fn refused(
     let id = fields.and_then(|fields| fields.iter().find(id));
     // Only those have one that syq has to know as its own.
     let creates = matches!(policy, ["--as-new"] | ["--if-exists=error"]);
-    let marked = creates && contents == Some(size) && !matches!(fate, "same" | "size");
+    let marked = creates && contents == Some(size) || matches!(fate, "same" | "size");
     assert_eq!(id.is_some(), marked, "{case}");
     assert!(id.is_none_or(|(_, id)| id.len() == 16), "{id:?}");
     let expected = match fate {
@@ -521,7 +525,7 @@ fn each(size: usize) {
     });
     let ids = bucket(|bucket| {
         let fields = bucket.objects.values().flat_map(|(_, fields)| fields);
-        let ids = fields.filter(|(name, _)| name == ID);
+        let ids = fields.filter(|(name, id)| name == ID && id != THEIRS);
         ids.map(|(_, id)| id.clone()).collect::<Vec<_>>()
     });
     let different: std::collections::BTreeSet<_> = ids.iter().collect();
@@ -744,4 +748,35 @@ fn a_new_object_without_an_answer_is_known_as_well() {
             scope.spawn(move || refused(server, (SINGLE, false), "silent", &[policy], None, false));
         }
     });
+}
+
+/// Two machines want to create the same object from the same file. Only one of them does, also if
+/// it gets no answer to that at first. So a program can use it as a lock.
+#[test]
+fn only_one_of_two_copies_creates_an_object() {
+    let server = Server::start("refused-repeats");
+    for size in [SINGLE, PARTS] {
+        for policy in [&["--as-new"][..], &["--if-exists=error", "--as"]] {
+            let copies = [(); 2].map(|()| {
+                let temp = test_support::tempdir().unwrap();
+                std::fs::write(temp.path().join("file"), vec![b'x'; size]).unwrap();
+                let key = format!("lost-{size}-{}", policy.len());
+                let copy = server
+                    .command_with_retries(temp.path(), 2)
+                    .args(["--s3-endpoint", &server.address, "file"])
+                    .args(["--to", "s3://bucket"])
+                    .args(policy)
+                    .arg(key)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn_guarded()
+                    .unwrap();
+                (copy, temp)
+            });
+            let ends = copies.map(|(copy, _temp)| copy.wait_with_output().unwrap());
+            let texts = ends.each_ref().map(output_text);
+            let created = ends.iter().filter(|end| end.status.success()).count();
+            assert_eq!(created, 1, "{size} {policy:?} {texts:?}");
+        }
+    }
 }
