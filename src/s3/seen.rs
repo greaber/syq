@@ -7,7 +7,9 @@
 //! so an object listed with all three as they were when it was read is still
 //! that object. Google Cloud Storage can replace its metadata without one, and give an
 //! object another name without one. But its listings show the [`Revision`] of each
-//! object. HEAD reports whole seconds, though, and an object could be
+//! object. Two objects only have the same one if they were created in the same
+//! microsecond, and one can only take the other's name if someone renames a folder.
+//! HEAD reports whole seconds, though, and an object could be
 //! written, read and written again within one. So an object is remembered only
 //! if it was at least [`SETTLED`] seconds old, by the service's own clock,
 //! when it was read.

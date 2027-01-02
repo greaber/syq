@@ -915,6 +915,10 @@ fn new_metadata_that_a_listing_shows_is_asked_about_once() {
         store.upload(&TIMES);
         assert_eq!(about_files(), [head, head, copy]);
         assert_eq!(store.stored(KEY, "syq-mtime"), sent);
+        // That copy was given metadata, too.
+        store.upload(&TIMES);
+        assert_eq!(about_files(), [head]);
+        only_lists(&store.upload(&TIMES));
     }
     // That is new to a download, too.
     download();

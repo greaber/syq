@@ -426,14 +426,13 @@ pub(super) struct Revision(NonZeroU64);
 impl Revision {
     /// Google's numbers, as they are written.
     pub fn new(generation: &str, metageneration: &str) -> Self {
-        let text = format!("{generation} {metageneration}");
-        Self::from_bytes(
-            *blake3::hash(text.as_bytes())
-                .as_bytes()
-                .first_chunk()
-                .unwrap(),
-        )
-        .unwrap_or(Self(NonZeroU64::MAX))
+        let mut hasher = blake3::Hasher::new();
+        for part in [generation, " ", metageneration] {
+            hasher.update(part.as_bytes());
+        }
+        let hash = hasher.finalize();
+        let bytes = *hash.as_bytes().first_chunk().unwrap();
+        Self::from_bytes(bytes).unwrap_or(Self(NonZeroU64::MAX))
     }
     /// What an answer told by way of [`Answers`]: the SDK calls it when an object `expires`.
     pub fn told(expires: Option<&str>) -> Option<Self> {
