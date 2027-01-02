@@ -160,7 +160,7 @@ pub(crate) struct Prepared {
     /// The user metadata of the copy, if it is to be looked for once it is complete, and whether
     /// that is so even if a single request does not [take long](LASTS).
     looked_for: Option<(HashMap<String, String>, bool)>,
-    /// Held while this is in progress, if only some copies may be.
+    /// Held while this goes in parts, though [one request](Self::go_in_one) would do.
     pub(super) turn: Option<std::sync::Arc<tokio::sync::SemaphorePermit<'static>>>,
 }
 
@@ -366,6 +366,11 @@ impl Prepared {
             part_size,
         });
         Ok(())
+    }
+
+    /// Copy in one request after all.
+    pub(super) fn go_in_one(&mut self) {
+        (self.multipart, self.checked_last, self.turn) = (None, None, None);
     }
 
     pub(super) fn is_multipart(&self) -> bool {

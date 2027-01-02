@@ -293,6 +293,8 @@ struct Faults {
     refuse_delete: bool,
     /// These requests are refused with such a status, as their condition does not hold.
     fails_condition: Option<(Requests, u16)>,
+    /// The key of an object with an annotation, which only AWS has.
+    annotated: Option<&'static str>,
     /// The user may not make these requests, which get such a status.
     denies: Option<(Requests, u16)>,
     /// The class of what is written without one, on Google Cloud Storage.
@@ -1133,6 +1135,16 @@ fn serve_store(
                 "<IsTruncated>{truncated}</IsTruncated><NextPartNumberMarker>{last}</NextPartNumberMarker></ListPartsResult>"
             ));
             drop(state);
+            reply(&mut socket, 200, &[], xml.as_bytes(), false);
+        }
+        "GET" if query.contains_key("annotation") => {
+            assert!(service.ends_with(".amazonaws.com"), "{service}");
+            let annotated = faults.lock().unwrap().annotated == Some(&*key);
+            let one = "<Annotations><AnnotationEntry><AnnotationName>note</AnnotationName></AnnotationEntry></Annotations>";
+            let xml = format!(
+                "<ListObjectAnnotationsOutput>{}</ListObjectAnnotationsOutput>",
+                if annotated { one } else { "" }
+            );
             reply(&mut socket, 200, &[], xml.as_bytes(), false);
         }
         "GET" if query.contains_key("tagging") && cloudflare => {

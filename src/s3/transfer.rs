@@ -324,7 +324,8 @@ pub(super) struct Engine {
     /// The first few keys of the destination, under this prefix.
     sampled: std::sync::Mutex<Option<(String, super::listing::engine::Page)>>,
     checksum_unsupported: std::sync::atomic::AtomicBool,
-    /// Whether the service has refused to copy an object in parts that one request can copy.
+    /// Whether nothing is copied in parts that one request can copy, as the service has refused
+    /// that, or syq may not see what it would lose.
     refuses_copy_parts: std::sync::atomic::AtomicBool,
     first_upload_checksum_head: tokio::sync::OnceCell<()>,
     comparison_buffers: OnceLock<Arc<tokio::sync::Semaphore>>,
