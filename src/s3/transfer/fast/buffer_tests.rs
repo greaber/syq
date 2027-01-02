@@ -1254,6 +1254,68 @@ async fn small_uploads_nearby_start_with_fewer() {
     }
 }
 
+/// Uploads that wait for their answers make room for others if there are many files of a
+/// megabyte and more in one request each, and nobody has set a number.
+#[tokio::test]
+async fn larger_uploads_make_room_while_they_wait() {
+    crate::raise_nofile();
+    const MIB: u64 = 1 << 20;
+    let (example, tigris) = ("https://storage.example", "https://t3.storage.dev");
+    for (endpoint, count, size, flags, leaves_out) in [
+        (example, 1000, MIB, None, true),
+        (example, 100, 8 * MIB, None, true),
+        (example, 1000, MIB - 1, None, false),
+        (example, 40, MIB, None, false),
+        (example, 100, 40 * MIB, None, false),
+        (tigris, 1000, MIB, None, false),
+        (
+            example,
+            1000,
+            MIB,
+            Some("--performance-tuning=s3-requests=100"),
+            false,
+        ),
+        (
+            example,
+            1000,
+            MIB,
+            Some("--performance-tuning=s3-objects=100"),
+            false,
+        ),
+        (
+            example,
+            1000,
+            MIB,
+            Some("--resource-limits=s3-requests=300"),
+            false,
+        ),
+        (
+            example,
+            1000,
+            MIB,
+            Some("--resource-limits=s3-objects=300"),
+            false,
+        ),
+    ] {
+        let flags: Vec<_> = ["--s3-endpoint", endpoint]
+            .into_iter()
+            .chain(flags)
+            .collect();
+        let (engine, _temp) = route_engine("upload", &flags);
+        engine.tuning.observe_control(Duration::from_millis(100));
+        engine.tuning.ahead().set_round(Duration::from_millis(6));
+        let files = || std::iter::repeat_n(size, count);
+        engine.batch_workers(files(), new).unwrap();
+        let case = format!("{count} x {size} {flags:?}");
+        // Only Linux tells what the service has.
+        let leaves_out = leaves_out && cfg!(target_os = "linux");
+        assert_eq!(engine.tuning.requests.leaves_out(), leaves_out, "{case}");
+        // Later batches decide for themselves.
+        engine.batch_workers(files().take(3), new).unwrap();
+        assert!(!engine.tuning.requests.leaves_out(), "{case}");
+    }
+}
+
 #[test]
 fn small_files_beside_a_large_one_leave_it_the_request_limit() {
     crate::raise_nofile();

@@ -670,7 +670,7 @@ impl Budget {
         let round = job.round();
         // While the service refuses requests, how many it takes sets the pace.
         if state.pressure.is_none() {
-            let (left, slots) = ((job.left)().0, (state.active, state.limit));
+            let (left, slots) = ((job.left)().0, (state.counted(), state.limit));
             let rounds = (round.as_secs_f64(), job.round_to_connect().as_secs_f64());
             state.overdue.look(now, rounds, left, slots);
         }
@@ -836,7 +836,7 @@ impl Permit {
             let took = now.saturating_duration_since(place.since);
             place.spent += took;
             state.advance(now);
-            state.leave(&place, now);
+            state.leave(&mut place, now);
             state.tried(&mut place, None, now);
             if place.accepted {
                 state.answered(false, &place, now);

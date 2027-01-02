@@ -638,7 +638,7 @@ mod uploads {
     fn send(tries: Option<&Tries>) -> Sent {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let one = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let in_flight = in_flight(&mut request("PUT", "", &[]), tries.cloned()).unwrap();
+        let in_flight = in_flight(&mut request("PUT", "", &[]), tries.cloned());
         let sent = Sent {
             in_flight,
             ends: [one, listener.accept().unwrap().0],

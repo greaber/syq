@@ -3168,6 +3168,307 @@ fn copied_symlinks_report_their_kind() {
     );
 }
 
+/// If syq loses track of an object, and nothing can happen any more, the copy ends with an
+/// error and asks for a report. What else there was to copy is copied.
+#[cfg(debug_assertions)]
+#[test]
+fn a_copy_ends_when_nothing_can_happen_any_more() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt};
+    let set_mode = |path: &Path, mode| {
+        std::fs::set_permissions(path, PermissionsExt::from_mode(mode)).unwrap()
+    };
+    let routes = [
+        ("upload", ["tree", "dst://backup/tree"], "tree/b"),
+        ("download", ["src://data/tree", "copied"], "tree/b"),
+        // It has this answer, but never reads it.
+        (
+            "download",
+            ["src://data/tree", "copied"],
+            "the answer for tree/b",
+        ),
+        (
+            "between_buckets",
+            ["src://data/tree", "dst://backup/tree"],
+            "tree/b",
+        ),
+    ];
+    thread::scope(|scope| {
+        for (route, [from, to], forgotten) in routes {
+            scope.spawn(move || {
+                let temp = crate::test_support::tempdir().unwrap();
+                std::fs::create_dir(temp.path().join("tree")).unwrap();
+                for name in ["a", "b", "c"] {
+                    std::fs::write(temp.path().join("tree").join(name), name).unwrap();
+                }
+                let objects =
+                    ["tree/a", "tree/b", "tree/c"].map(|key| ("data", key, &b"x"[..], &[][..]));
+                let source = Store::start("source-key", &objects);
+                let destination = Store::start("destination-key", &[]);
+                let mut command = syq(temp.path());
+                configure(&mut command, &source, &destination);
+                command.args(["cp", "--no-progress", "--results", "results.jsonl"]);
+                match route {
+                    "upload" => command.args(["--srcs-in", from, "--to", to]),
+                    "download" => {
+                        // Where syq may write only for the time of the copy.
+                        std::fs::create_dir(temp.path().join(to)).unwrap();
+                        set_mode(&temp.path().join(to), 0o500);
+                        command.args(["--from", from, "--into", to, "--widen-dirs=all"])
+                    }
+                    _ => command.args(["--from", from, "--to", to]),
+                };
+                command.env("SYQ_TEST_S3_FORGETS", forgotten);
+                command.env("SYQ_TEST_S3_STUCK_EVERY_MS", "10");
+                let output = command.capture_output().unwrap();
+                let text = output_text(&output);
+                assert_eq!(output.status.code(), Some(1), "{route}: {text}");
+                let link = "#event=copy-stuck&at=src/s3/transfer.rs:";
+                assert_eq!(text.matches(link).count(), 1, "{route}: {text}");
+                let details = format!("&s3={route}&planned=yes&files=1&tasks=");
+                assert!(text.contains(&details), "{route}: {text}");
+                assert!(
+                    text.contains("another file for --results"),
+                    "{route}: {text}"
+                );
+                let there = |name: &str| match route {
+                    "download" => temp.path().join("copied").join(name).exists(),
+                    _ => destination
+                        .object("backup", &format!("tree/{name}"))
+                        .is_some(),
+                };
+                assert_eq!(
+                    ["a", "b", "c"].map(there),
+                    [true, false, true],
+                    "{route}: {text}"
+                );
+                if route == "download" {
+                    let directory = temp.path().join(to);
+                    let mode = directory.metadata().unwrap().mode() & 0o777;
+                    set_mode(&directory, 0o700);
+                    assert_eq!(mode, 0o500, "{text}");
+                }
+                let records = parsed_results(temp.path());
+                let last = records.last().unwrap();
+                assert_eq!(
+                    (&last["type"], &last["exit_code"]),
+                    (&"result".into(), &1.into())
+                );
+            });
+        }
+    });
+}
+
+/// A copy in which nothing can happen any more ends after a signal as well, even if whoever
+/// writes its mapping goes on. And it is noticed if the answer that nobody reads is to a
+/// request that was refused before.
+#[cfg(debug_assertions)]
+#[test]
+fn a_copy_that_lost_track_ends_after_a_signal_and_after_a_refusal() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let temp = crate::test_support::tempdir().unwrap();
+            let keys: Vec<_> = (0..100).map(|n| format!("{n:03}")).collect();
+            let objects: Vec<Seed<'_>> = (keys.iter())
+                .map(|key| ("data", &**key, &b"x"[..], &[][..]))
+                .collect();
+            let source = Store::start("source-key", &objects);
+            let destination = Store::start("destination-key", &[]);
+            let mut command = syq(temp.path());
+            configure(&mut command, &source, &destination);
+            command.args(["cp", "--no-progress", "--mapping-fd", "0"]);
+            command.args(["--from", "src://data", "--to", "dst://backup"]);
+            command.env("SYQ_TEST_S3_FORGETS", "000");
+            // It begins to copy after so many lines.
+            command.env("SYQ_TEST_S3_MAPPING_WINDOW", "8");
+            command.env("SYQ_TEST_S3_STUCK_EVERY_MS", "10");
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = command.spawn_guarded().unwrap();
+            let mut lines = child.stdin.take().unwrap();
+            for key in &keys {
+                let path = serde_json::json!({"encoding": "utf-8", "value": key});
+                let entry = serde_json::json!({"src": path, "dst": path});
+                writeln!(lines, "{entry}").unwrap();
+            }
+            let began = std::time::Instant::now();
+            while destination.keys("backup").is_empty() {
+                assert!(child.try_wait().unwrap().is_none(), "it ended");
+                assert!(
+                    began.elapsed() < Duration::from_secs(30),
+                    "it did not begin"
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+            // Time enough to end, if it did not await more lines.
+            thread::sleep(Duration::from_millis(1500));
+            assert!(child.try_wait().unwrap().is_none(), "it still awaits lines");
+            assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+            let asked = std::time::Instant::now();
+            while child.try_wait().unwrap().is_none() {
+                assert!(asked.elapsed() < Duration::from_secs(20), "it goes on");
+                thread::sleep(Duration::from_millis(20));
+            }
+            drop(lines);
+            let output = child.wait_with_output().unwrap();
+            let text = output_text(&output);
+            assert_eq!(output.status.code(), Some(1), "{text}");
+            assert!(text.contains("interrupted"), "{text}");
+            assert!(text.contains("#event=copy-stuck&"), "{text}");
+        });
+        scope.spawn(|| {
+            let temp = crate::test_support::tempdir().unwrap();
+            let body = vec![b'x'; 32 << 20];
+            let store = Store::start("source-key", &[("data", "large", &body, &[])]);
+            store.faults.lock().unwrap().refuse_range_once = Some(8 << 20);
+            let mut command = syq(temp.path());
+            configure(&mut command, &store, &store);
+            command.args(["cp", "--no-progress", "--from", "src://data", "large"]);
+            command.args(["--performance-tuning", "s3-part-size=8M", "--s3-retries=3"]);
+            command.env(
+                "SYQ_TEST_S3_FORGETS",
+                "the answer for large after a refusal",
+            );
+            command.env("SYQ_TEST_S3_STUCK_EVERY_MS", "10");
+            let output = command.capture_output().unwrap();
+            let text = output_text(&output);
+            assert_eq!(output.status.code(), Some(1), "{text}");
+            assert!(text.contains("#event=copy-stuck&"), "{text}");
+        });
+    });
+}
+
+/// A copy can do little for long that it could count: here it finds directories that are
+/// there already, which takes no request and finishes no file.
+#[cfg(debug_assertions)]
+#[test]
+fn a_copy_that_only_finds_directories_goes_on() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let keys: Vec<_> = (0..20000).map(|n| format!("tree/{n:05}/")).collect();
+    let objects: Vec<Seed<'_>> = (keys.iter())
+        .map(|key| ("data", &**key, &b""[..], &[][..]))
+        .collect();
+    let store = Store::start("source-key", &objects);
+    for key in &keys {
+        let directory = temp.path().join("copied").join(&key["tree/".len()..]);
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    let mut command = syq(temp.path());
+    configure(&mut command, &store, &store);
+    command.args(["cp", "--no-progress", "--resource-limits", "s3-objects=2"]);
+    command.args(["--from", "src://data/tree", "--into", "copied"]);
+    command.env("SYQ_TEST_S3_STUCK_EVERY_MS", "1");
+    let output = command.capture_output().unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+}
+
+/// Who reads what syq prints may take long. The copy gets on in the meantime, if slowly and
+/// without any request.
+#[cfg(debug_assertions)]
+#[test]
+fn a_copy_that_prints_slowly_goes_on() {
+    use std::io::Read as _;
+    use std::process::Stdio;
+    let temp = crate::test_support::tempdir().unwrap();
+    let keys: Vec<_> = (0..3000).map(|n| format!("tree/{n:0200}")).collect();
+    let objects: Vec<Seed<'_>> = keys
+        .iter()
+        .map(|key| ("data", &**key, &b"x"[..], &[][..]))
+        .collect();
+    let store = Store::start("source-key", &objects);
+    let into = temp.path().join("copied");
+    std::fs::create_dir(&into).unwrap();
+    for key in &keys {
+        std::fs::write(into.join(&key["tree/".len()..]), b"x").unwrap();
+    }
+    let mut command = syq(temp.path());
+    configure(&mut command, &store, &store);
+    command.args(["cp", "--no-progress", "-v", "--if-exists=keep"]);
+    command.args(["--performance-tuning", "s3-objects=1"]);
+    command.args(["--from", "src://data/tree", "--into", "copied"]);
+    // Each wait is shorter than the time between two looks.
+    command.env("SYQ_TEST_S3_STUCK_EVERY_MS", "30");
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn_guarded().unwrap();
+    let mut printed = child.stdout.take().unwrap();
+    let (mut piece, mut text) = (vec![0; 4 << 10], 0);
+    while let Ok(read @ 1..) = printed.read(&mut piece) {
+        text += read;
+        thread::sleep(Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{text} bytes: {}",
+        output_text(&output)
+    );
+    assert!(text > 600_000, "only {text} bytes");
+}
+
+/// A copy may wait on purpose for any time: for a program that writes a mapping, or for its
+/// turn under a bandwidth limit.
+#[cfg(debug_assertions)]
+#[test]
+fn a_copy_that_waits_on_purpose_goes_on() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let pause = Duration::from_millis(1500);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let temp = crate::test_support::tempdir().unwrap();
+            let source = Store::start(
+                "source-key",
+                &[("data", "a", b"x", &[]), ("data", "b", b"y", &[])],
+            );
+            let destination = Store::start("destination-key", &[]);
+            let mut command = syq(temp.path());
+            configure(&mut command, &source, &destination);
+            command.args(["cp", "--no-progress", "--mapping-fd", "0"]);
+            command.args(["--from", "src://data", "--to", "dst://backup"]);
+            command.env("SYQ_TEST_S3_STUCK_EVERY_MS", "5");
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = command.spawn_guarded().unwrap();
+            let mut lines = child.stdin.take().unwrap();
+            for name in ["a", "b"] {
+                let path = serde_json::json!({"encoding": "utf-8", "value": name});
+                let entry = serde_json::json!({"src": path, "dst": path});
+                // If this fails, syq says why it has ended.
+                let _ = writeln!(lines, "{entry}");
+                thread::sleep(pause);
+            }
+            drop(lines);
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success(), "{}", output_text(&output));
+            assert_eq!(destination.keys("backup").len(), 2);
+        });
+        scope.spawn(|| {
+            let temp = crate::test_support::tempdir().unwrap();
+            std::fs::write(temp.path().join("file"), vec![b'x'; 3 << 20]).unwrap();
+            let store = Store::start("destination-key", &[]);
+            let mut command = syq(temp.path());
+            configure(&mut command, &store, &store);
+            command.args([
+                "cp",
+                "--no-progress",
+                "--resource-limits=bandwidth=1M",
+                "file",
+            ]);
+            command.args(["--to", "dst://backup"]);
+            command.env("SYQ_TEST_S3_STUCK_EVERY_MS", "5");
+            let started = std::time::Instant::now();
+            let output = command.capture_output().unwrap();
+            assert!(output.status.success(), "{}", output_text(&output));
+            assert!(started.elapsed() > pause, "nothing held the copy up");
+        });
+    });
+}
+
 /// A symlink in `/proc` reports a size of 0. It is uploaded, compared and reported as
 /// one of its real size.
 #[cfg(target_os = "linux")]

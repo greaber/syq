@@ -56,6 +56,24 @@ pub(super) fn serve(
         }
         return;
     }
+    if case == "file-body-mapped-once" && source.ends_with("mapped") {
+        let mut body = vec![0; length];
+        socket.read_exact(&mut body).unwrap();
+        if gate.0.swap(true, Ordering::AcqRel) {
+            // What it was when it was hashed.
+            assert!(body[1] != CHANGED);
+            reply(socket, 200, &[("ETag".into(), "\"x\"".into())], b"", false);
+            return;
+        }
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while std::fs::read(&source).unwrap() == body {
+            assert!(std::time::Instant::now() < until, "nobody changed it");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let error = b"<Error><Code>SlowDown</Code></Error>";
+        reply(socket, 500, &[], error, false);
+        return;
+    }
     let expected = std::fs::read(&source).unwrap();
     match case {
         "file-body-cut-once" if !gate.0.swap(true, Ordering::AcqRel) => {
@@ -77,6 +95,10 @@ pub(super) fn serve(
             reply(socket, 503, &[], error, false);
             return;
         }
+        "file-body-each-once" if std::fs::File::create_new(seen(&source)).is_ok() => {
+            reply(socket, 500, &[], b"", false);
+            return;
+        }
         "file-body-checksum" => {
             if let Some(md5) = headers.get("content-md5") {
                 assert_eq!(*md5, content_md5(&body));
@@ -93,6 +115,15 @@ pub(super) fn serve(
     }
     gate.1.store(true, Ordering::Release);
     reply(socket, 200, &[("ETag".into(), "\"x\"".into())], b"", false);
+}
+
+/// Is there once the server has had this file.
+fn seen(source: &Path) -> std::path::PathBuf {
+    let name = source.file_name().unwrap().to_str().unwrap();
+    source
+        .parent()
+        .unwrap()
+        .with_file_name(format!("{name}-seen"))
 }
 
 /// Larger than the single-request files syq keeps in memory between hashing
@@ -158,6 +189,103 @@ fn s3_file_body_retries_resend_the_file_from_the_start() {
             })
             .unwrap_or_else(|| panic!("{case}: no control latency: {stderr}"));
         assert!(control >= 0.003, "{case}: took the synchronous path");
+    }
+}
+
+/// Uploads `files` of a megabyte each. From 64 on, they do not stay in memory once they are
+/// sent, where syq can tell that.
+fn upload_many(server: &Server, temp: &Path, files: &[String]) -> Output {
+    for file in files {
+        std::fs::write(temp.join("source").join(file), patterned(1 << 20)).unwrap();
+    }
+    server
+        .command_with_part_size(temp, 3, false)
+        .args(["--s3-endpoint", &server.address])
+        .args([
+            "--srcs-in",
+            "source",
+            "--to",
+            "s3://bucket",
+            "--into",
+            "new",
+        ])
+        .capture_output()
+        .unwrap()
+}
+fn names(count: usize) -> Vec<String> {
+    (0..count).map(|i| format!("file-{i}")).collect()
+}
+
+/// Another attempt reads a file again that has left memory. If there is no room for all of them
+/// at once, some wait.
+#[test]
+fn another_attempt_reads_a_file_that_has_left_memory() {
+    for (case, files, again) in [
+        ("cut-once", 80, 1),
+        ("busy-once", 80, 1),
+        ("busy-once", 20, 1),
+        ("each-once", 100, 100),
+    ] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let server = start(case, temp.path());
+        let output = upload_many(&server, temp.path(), &names(files));
+        let case = format!("{case} {files}");
+        assert!(output.status.success(), "{case}: {}", output_text(&output));
+        // A listing, and one file or all of them twice.
+        let requests = server.requests.load(Ordering::Relaxed);
+        assert_eq!(requests, 1 + files + again, "{case}");
+    }
+}
+
+/// A program can change a file that it has mapped, and its times don't tell. Another attempt
+/// would store that with the hash of what was there before.
+#[cfg(target_os = "linux")]
+#[test]
+fn another_attempt_sends_only_what_was_hashed() {
+    use std::os::fd::AsRawFd as _;
+    for (files, fails) in [(80, true), (20, false)] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let server = start("mapped-once", temp.path());
+        let length = 1 << 20;
+        let path = temp.path().join("source/mapped");
+        std::fs::write(&path, patterned(length)).unwrap();
+        let file = std::fs::File::options().read(true).write(true).open(&path);
+        let file = file.unwrap();
+        let access = libc::PROT_READ | libc::PROT_WRITE;
+        // SAFETY: the file keeps its length while it is mapped.
+        let mapped = unsafe {
+            let start = libc::mmap(
+                std::ptr::null_mut(),
+                length,
+                access,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            );
+            assert_ne!(start, libc::MAP_FAILED);
+            std::slice::from_raw_parts_mut(start.cast::<u8>(), length)
+        };
+        // From here on, this page can be written without a word to the filesystem.
+        mapped[0] = CHANGED;
+        let output = thread::scope(|scope| {
+            let names = names(files);
+            let (server, temp) = (&server, temp.path());
+            let upload = scope.spawn(move || upload_many(server, temp, &names));
+            while !server.gate.0.load(Ordering::Acquire) && !upload.is_finished() {
+                thread::sleep(Duration::from_millis(1));
+            }
+            mapped[1] = CHANGED;
+            upload.join().unwrap()
+        });
+        // SAFETY: nothing uses the mapping any more.
+        unsafe { libc::munmap(mapped.as_mut_ptr().cast(), length) };
+        let text = output_text(&output);
+        // In a small batch, what was hashed has stayed in memory.
+        assert_eq!(!output.status.success(), fails, "{files}: {text}");
+        let says = text.contains("source changed during S3 copy");
+        assert_eq!(says, fails, "{files}: {text}");
+        let sent = files + 2 + usize::from(!fails);
+        assert_eq!(server.requests.load(Ordering::Relaxed), sent, "{files}");
     }
 }
 

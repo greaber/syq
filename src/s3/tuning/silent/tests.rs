@@ -102,7 +102,7 @@ async fn service(attempt: usize, does: Does) -> Sent<usize, PutObjectError> {
     request.set_method("PUT").unwrap();
     request.set_uri("https://service/bucket/file")?;
     let counted = in_flight(&mut request, tries());
-    let Some(InFlight::Upload(upload)) = &counted else {
+    let InFlight::Upload(upload) = &counted else {
         panic!("it is no upload");
     };
     if matches!(does, Waits) {

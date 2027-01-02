@@ -482,6 +482,8 @@ impl Engine {
     }
 
     async fn relay_object(&self, relay: Relay, kind: &mut ObjectKind) -> Result<u64> {
+        #[cfg(debug_assertions)]
+        crate::s3::stuck::forgets(&relay.source_key).await;
         let source = self
             .source
             .as_ref()

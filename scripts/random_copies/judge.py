@@ -2,9 +2,8 @@
 import collections
 
 from .commands import nested
-from .model import expect, identity, linkable, same_time, temporary
+from .model import UMASK, expect, identity, linkable, same_time, temporary
 
-UMASK = 0o022
 # Failures that a random command can deserve although the model does not foresee them.
 REFUSALS = ("same entry", "map to the same destination", "refusing to clobber", "both claim",
             "look like the same file")

@@ -191,11 +191,19 @@ up to 2 MiB on average go on with at least 256 at once as soon as the path
 proves much faster than 10 Gbit/s, from about 20 Gbit/s on. This needs Linux,
 too. Otherwise, the number grows step by step from there.
 
+Some services take long to answer an upload once they have the whole file. If
+most uploads wait for that for 80 ms or more, or for eight round trips if that
+is longer, syq goes on with others meanwhile, so that 96 can send at any time.
+There can be up to twice as many uploads in progress then. That needs Linux,
+files of up to 24 MiB each and of 1 MiB or more on average, and no number or
+limit of your own for requests, objects or the bandwidth. It ends if the service
+refuses requests. Uploads to Tigris and through a storage helper don't do this.
+
 Right beside the service, uploads and downloads of files of up to about 14 KB on
-average start with at least 64 requests for each of the computer's
-processor threads, up to 512. That's so if the service uses HTTPS and its first
-answers take 8 ms or more, and without a bandwidth limit. Uploads to Tigris and
-computers with less than 512 MiB of free memory keep their usual start.
+average start with at least 64 requests for each of the computer's processor
+threads, up to 512. That's so if the service uses HTTPS and its first answers
+take 8 ms or more, and without a bandwidth limit. Uploads to Tigris, and Linux
+computers with less than 512 MiB of free memory, keep their usual start.
 
 Other downloads of files under 1 MiB on average start with at most 256 requests.
 With new files of 200 KiB or more on average, and a round trip of 8 ms or less,

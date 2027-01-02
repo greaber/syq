@@ -247,7 +247,7 @@ impl Budget {
         let mut state = self.state.lock().unwrap();
         let usual = state.silent.answers.usual(length);
         let wait = usual.map_or(UNKNOWN, |usual| usual * WAITS);
-        let has_room = state.silent.seconds < MOST && state.active < state.limit;
+        let has_room = state.silent.seconds < MOST && state.counted() < state.limit;
         let may = state.control.is_some() && state.pressure.is_none();
         if !(waited >= wait && has_room && may) {
             return false;
