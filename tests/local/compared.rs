@@ -11,6 +11,10 @@ use std::collections::BTreeMap;
 
 struct Copies {
     t: Tmp,
+    /// The server's account is not in this group.
+    refused_group: Option<u32>,
+    /// What is copied.
+    source: PathBuf,
     rsh: PathBuf,
     /// When the test began.
     began: i64,
@@ -25,14 +29,22 @@ impl Copies {
         let rsh = fake_rsh(&t);
         write(&t.path("now"), b"");
         let began = t.path("now").metadata().unwrap().mtime();
-        Self { t, rsh, began }
+        let source = t.path("src");
+        Self {
+            t,
+            refused_group: None,
+            source,
+            rsh,
+            began,
+        }
     }
 
     fn run(&self, compare: &str, command: &[&str], to: &str) -> Said {
-        for log in ["compared", "lookups", "metadata"] {
+        for log in ["compared", "lookups", "metadata", "received"] {
             let _ = fs::remove_file(self.t.path(log));
         }
         let native = command[0] == "cp";
+        let refused = self.refused_group.map(|group| group.to_string());
         let output = Command::new(env!("CARGO_BIN_EXE_syq"))
             .args(command)
             .arg("--rsh")
@@ -45,11 +57,14 @@ impl Copies {
             .args(match native {
                 true => vec![
                     "--srcs-in".into(),
-                    self.t.s("src"),
+                    self.source.to_str().unwrap().into(),
                     "--to".into(),
                     "host".into(),
                 ],
-                false => vec![self.t.s("src/"), format!("host:{}/", self.t.s(to))],
+                false => vec![
+                    format!("{}/", self.source.display()),
+                    format!("host:{}/", self.t.s(to)),
+                ],
             })
             .args(
                 native
@@ -67,6 +82,8 @@ impl Copies {
             .env("SYQ_TEST_SCAN_BATCH_ENTRIES", "8")
             .env("SYQ_TEST_COMPARED_DIRECTORIES", self.t.path("compared"))
             .env("SYQ_TEST_DESTINATION_LOOKUPS", self.t.path("lookups"))
+            .env("SYQ_TEST_RECEIVED_REQUESTS", self.t.path("received"))
+            .envs(refused.map(|group| ("SYQ_TEST_REFUSED_GROUP", group)))
             .env(
                 "SYQ_TEST_DIRECTORY_METADATA_REQUESTS",
                 self.t.path("metadata"),
@@ -93,6 +110,14 @@ impl Copies {
 
     fn log(&self, name: &str) -> String {
         fs::read_to_string(self.t.path(name)).unwrap_or_default()
+    }
+
+    /// The server was asked about its directories once, and for nothing else.
+    fn expect_one_request(&self) {
+        let received = self.log("received");
+        let settings = |it: &&str| !it.starts_with("Configure");
+        let asked: Vec<_> = received.lines().filter(settings).collect();
+        assert_eq!(asked, ["PrepareDestination", "CompareDirectories"]);
     }
 
     /// All that is at the destination.
@@ -279,12 +304,7 @@ const IN_SOURCE: &[Change] = &[
     ("a removed directory", |at| {
         fs::remove_dir_all(at.join("a/deep")).unwrap()
     }),
-    ("a fifo", |at| {
-        use std::os::unix::ffi::OsStrExt;
-        let path = std::ffi::CString::new(at.join("b/fifo").as_os_str().as_bytes()).unwrap();
-        // SAFETY: the path lives until it returns.
-        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o644) }, 0);
-    }),
+    ("a fifo", |at| mkfifo(&at.join("b/fifo"))),
 ];
 
 const IN_DESTINATION: &[Change] = &[
@@ -427,6 +447,149 @@ fn an_unchanged_folder_takes_one_request() {
         assert_eq!(compared, "told 8\nsame 1 of 1\n", "{command:?}");
         assert_eq!(lookups, "lookup 1\ncompare 1\n", "{command:?}");
         assert_eq!(copies.log("metadata"), "", "{command:?}");
+        copies.expect_one_request();
+    }
+}
+
+/// What belongs to another user here takes no more requests, as the server cannot give it
+/// that user, and says the same.
+#[test]
+fn an_unchanged_folder_of_another_user_takes_one_request() {
+    let Some(source) = tree_of_another_user() else {
+        return;
+    };
+    let sets_owner_only: &[&str] = &["rsync", "-rlt", "-o"];
+    // macOS does not say which groups an account is in.
+    let others: &[&[&str]] = match cfg!(target_os = "linux") {
+        true => &[
+            RSYNC,
+            &["rsync", "-a", "-v"],
+            &["rsync", "-a", "--stats"],
+            &["cp", "--copy-metadata=ownership,mtime,permissions", "-v"],
+        ],
+        false => &[],
+    };
+    for command in [sets_owner_only].iter().chain(others) {
+        let mut copies = Copies::new();
+        copies.source.clone_from(&source);
+        for to in ["dst", "plain"] {
+            let (said, status) = copies.run("none", command, to);
+            assert_eq!(status, Some(0), "{said:?}");
+        }
+        let (said, status) = copies.expect_no_difference(command, "another user");
+        assert_eq!(status, Some(0), "{said:?}");
+        assert!(
+            said.iter().any(|it| it.contains("owner kept on")),
+            "{said:?}"
+        );
+        let compared = copies.log("compared");
+        let (_, groups) = compared.split_once("same ").unwrap();
+        let (same, all) = groups.trim().split_once(" of ").unwrap();
+        assert_eq!(same, all, "{command:?}");
+        let lookups = copies.log("lookups");
+        assert!(lookups.starts_with("lookup 1\ncompare "), "{lookups}");
+        assert_eq!(lookups.lines().count(), 2, "{command:?}: {lookups}");
+        assert_eq!(copies.log("metadata"), "", "{command:?}");
+        copies.expect_one_request();
+    }
+}
+
+/// So does a group that the server's account isn't in.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unchanged_folder_of_another_group_takes_one_request() {
+    let Some(copies) = copies_of_a_group_that_cannot_be_set(fill_source) else {
+        return;
+    };
+    for command in [RSYNC, &["rsync", "-a", "-v"], &["rsync", "-rlt", "-g"]] {
+        let (said, status) = copies.expect_no_difference(command, "another group");
+        assert_eq!(status, Some(0), "{said:?}");
+        let kept = |it: &String| it.contains("group kept on");
+        assert!(said.iter().any(kept), "{said:?}");
+        copies.expect_one_request();
+        // Without comparing, a link is asked about, and all directories once in the end.
+        copies.run("none", command, "plain");
+        let received = copies.log("received");
+        let changes = received.lines().filter(|it| *it == "Apply").count();
+        assert_eq!(changes, 2, "{command:?}");
+    }
+}
+
+/// To find out whether a link can have another group, the server makes one, which
+/// changes the time of its directory. That is not done in a directory that is the same,
+/// as nobody sets its time again, whatever else the plan takes together with the link.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_directory_that_is_the_same_keeps_its_time() {
+    let fill = |t: &Tmp| {
+        for directory in ["one", "two", "three"] {
+            fs::create_dir_all(t.path("src/a").join(directory)).unwrap();
+        }
+        std::os::unix::fs::symlink("nowhere", t.path("src/a/link")).unwrap();
+        for index in 0..5 {
+            write(&t.path(&format!("src/b/f{index}")), b"");
+        }
+        mkfifo(&t.path("src/b/fifo"));
+        age(&t.path("src"), &mut 1_600_000_000);
+    };
+    let Some(copies) = copies_of_a_group_that_cannot_be_set(fill) else {
+        return;
+    };
+    // This one is closed first, and after that the plan looks again at what it holds.
+    for to in ["dst", "plain"] {
+        change_mode(&copies.t.path(to).join("b"), 0o777);
+    }
+    let (said, status) = copies.expect_no_difference(RSYNC, "a mixed batch");
+    assert_eq!(status, Some(0), "{said:?}");
+    assert!(copies.log("compared").contains("same 1 of 1"));
+    let at = |path: &str| copies.t.path(path).metadata().unwrap().mtime();
+    assert_eq!(at("dst/a"), at("src/a"), "{said:?}");
+}
+
+/// A source that `fill` makes, and two copies of it, by a user who isn't in its group.
+#[cfg(target_os = "linux")]
+fn copies_of_a_group_that_cannot_be_set(fill: impl Fn(&Tmp)) -> Option<Copies> {
+    let mut copies = Copies::new();
+    copies.refused_group = Some(another_group()?);
+    fill(&copies.t);
+    let mut left = vec![copies.source.clone()];
+    while let Some(path) = left.pop() {
+        std::os::unix::fs::lchown(&path, None, copies.refused_group).unwrap();
+        if path.symlink_metadata().unwrap().is_dir() {
+            left.extend(fs::read_dir(&path).unwrap().map(|it| it.unwrap().path()));
+        }
+    }
+    for to in ["dst", "plain"] {
+        let (said, status) = copies.run("none", RSYNC, to);
+        assert_eq!(status, Some(0), "{said:?}");
+    }
+    Some(copies)
+}
+
+/// A link gets another group by being replaced, which changes the time of its directory.
+/// That has to be set again, although nothing else in the directory differs.
+#[test]
+fn a_directory_keeps_its_time_when_a_link_gets_another_group() {
+    let Some(group) = another_group() else {
+        return;
+    };
+    let copies = copied(&["rsync", "-rlt"]);
+    for name in ["b/link", "c/f0"] {
+        std::os::unix::fs::lchown(copies.t.path("src").join(name), None, Some(group)).unwrap();
+    }
+    let command = &["rsync", "-a", "-i"];
+    let (said, status) = copies.expect_no_difference(command, "another group");
+    assert_eq!(status, Some(0), "{said:?}");
+    let at = |path: &str| copies.t.path(path).symlink_metadata().unwrap();
+    for name in ["b/link", "c/f0"] {
+        assert_eq!(at(&format!("dst/{name}")).gid(), group, "{said:?}");
+    }
+    for directory in ["b", "c"] {
+        let (copied, source) = (
+            at(&format!("dst/{directory}")),
+            at(&format!("src/{directory}")),
+        );
+        assert_eq!(copied.mtime(), source.mtime(), "{directory}: {said:?}");
     }
 }
 

@@ -849,6 +849,28 @@ struct SmallFileCopies {
     grouped_from: Option<u64>,
 }
 
+/// The receiver's account on the destination's filesystem, and the device of that
+/// (`DestinationFilesystemInfo::account`).
+struct ReceiverAccount {
+    account: crate::proto::OrdinaryAccount,
+    device: u64,
+}
+
+impl ReceiverAccount {
+    /// Whether this account can make none of these `changes` to `found`, which looks like
+    /// `source` otherwise. This holds for what belongs to it already. The copy may
+    /// replace other entries, and files with other names.
+    fn keeps(&self, changes: u8, source: &Entry, found: &Entry) -> bool {
+        // A new link can have the group from its directory.
+        let may_inherit = found.kind == Kind::Symlink && changes & flags::GROUP != 0;
+        self.account.can_make_none(changes, source.gid)
+            && !may_inherit
+            && found.uid == self.account.uid
+            && found.dev == self.device
+            && (found.nlink == 1 || found.kind == Kind::Dir)
+    }
+}
+
 /// An option that makes the copy act on an entry which looks like its source has to
 /// be known to `compare_rule`, which otherwise leaves such entries out of the plan's
 /// lookups.
@@ -933,6 +955,8 @@ pub struct Opts {
     /// change an existing file's metadata in place. Cleared once a
     /// filesystem that lacks them is known; the receiver decides for itself.
     pub destination_link_counts_trusted: AtomicBool,
+    /// Not set if the copy has to ask the receiver for every change.
+    receiver_account: std::sync::OnceLock<ReceiverAccount>,
     pub inplace: bool,
     /// `--in-place=update`: existing files the receiver can vouch for are
     /// updated in place too.
@@ -1378,6 +1402,17 @@ impl Opts {
         changes
     }
 
+    /// Whether the receiver would change nothing of `found`, which looks like `source`
+    /// except for these `changes` (`ReceiverAccount::keeps`). Then the copy doesn't ask.
+    fn receiver_keeps(&self, changes: u8, source: &Entry, found: &Entry) -> bool {
+        // The receiver has judged that itself (`ComparedGroup::SameButOwner`).
+        if compared::is_like(found) {
+            return changes != 0 && changes & !(flags::OWNER | flags::GROUP) == 0;
+        }
+        let account = self.receiver_account.get();
+        account.is_some_and(|account| account.keeps(changes, source, found))
+    }
+
     fn metadata_matches(
         &self,
         path: &[u8],
@@ -1802,6 +1837,8 @@ fn compare_rule(opts: &Opts) -> Option<CompareRule> {
         },
         // A file that is newer by less than a second is told of, too.
         nanoseconds: opts.precise_mtime || opts.update,
+        // A preview doesn't know yet what the receiver can set.
+        tells_owner: !opts.dry_run,
     })
 }
 
@@ -1881,6 +1918,7 @@ fn configured_control(
         false,
         args.native.interface == Interface::Rsync,
         (false, false, false),
+        false,
     )?;
     Ok(connection)
 }
@@ -1892,6 +1930,7 @@ fn configure_preservation(
     destination: bool,
     follows_rsync: bool,
     (own_links, skips_unmet_conditions, unchecked_keep): (bool, bool, bool),
+    sets_groups: bool,
 ) -> Result<()> {
     if selection.any()
         || selection.open_noatime
@@ -1900,6 +1939,7 @@ fn configure_preservation(
         || own_links
         || skips_unmet_conditions
         || unchecked_keep
+        || sets_groups
     {
         connection.send_expecting_ok(
             Request::ConfigurePreservation {
@@ -1910,6 +1950,7 @@ fn configure_preservation(
                 own_links,
                 skips_unmet_conditions,
                 unchecked_keep,
+                sets_groups,
             },
             "configure inode metadata preservation",
         )?;
@@ -2417,6 +2458,7 @@ impl WorkerConnector {
             false,
             false,
             (false, false, false),
+            false,
         )
     }
 
@@ -2433,6 +2475,7 @@ impl WorkerConnector {
                 opts.skips_unmet_conditions,
                 opts.unchecked_keep,
             ),
+            opts.matching_flags & flags::GROUP != 0,
         )
     }
 
@@ -3506,6 +3549,7 @@ fn run_transfer(
         two_second_mtimes: Default::default(),
         symlink_times: AtomicBool::new(true),
         destination_link_counts_trusted: AtomicBool::new(true),
+        receiver_account: std::sync::OnceLock::new(),
         inplace: args.inplace,
         inplace_update: args.copy_policy.in_place_update,
         new_target: args.native.target_existence == Existence::New,
@@ -3888,6 +3932,7 @@ fn run_transfer(
         || opts.own_links
         || opts.skips_unmet_conditions
         || opts.unchecked_keep
+        || opts.matching_flags & flags::GROUP != 0
     {
         configure_preservation(
             &mut *dst_ctl,
@@ -3900,6 +3945,7 @@ fn run_transfer(
                 opts.skips_unmet_conditions,
                 opts.unchecked_keep,
             ),
+            opts.matching_flags & flags::GROUP != 0,
         )?;
     }
     if debug() {
@@ -5857,6 +5903,14 @@ fn run_transfer(
         .is_some_and(|info| !info.link_counts_trusted)
     {
         opts.destination_link_counts_trusted.store(false, Relaxed);
+    }
+    let found_account = initial_destination_filesystem.as_ref().and_then(|info| {
+        let (account, device) = (info.account.clone()?, info.device);
+        Some(ReceiverAccount { account, device })
+    });
+    // A restricted receiver judges each change by its grant first.
+    if let Some(account) = found_account.filter(|_| !opts.restricted_receiver) {
+        let _ = opts.receiver_account.set(account);
     }
     // Not known when it was not looked up, as under --existing.
     let mut numbered_device = initial_destination_filesystem
