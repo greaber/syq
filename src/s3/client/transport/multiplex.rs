@@ -908,7 +908,7 @@ impl Turn {
         *request.version_mut() = http::Version::HTTP_2;
         let in_flight = request.extensions().get::<UploadInFlight>().cloned();
         if let (Some(in_flight), Some(tcp)) = (&in_flight, &socket.tcp) {
-            in_flight.goes_by(Line::Known(tcp.clone()), upload.is_none());
+            in_flight.goes_by(Line::Shared(tcp.clone()), upload.is_none());
         }
         let (head, body) = request.into_parts();
         let failure = |error: h2::Error| ConnectorError::io(error.into());

@@ -1371,6 +1371,8 @@ impl Engine {
                     self.prune(std::mem::take(&mut prune), None).await?;
                 }
                 let mut position = 0..;
+                let uploads = &self.tuning.requests;
+                uploads.expect_files(plan.len());
                 let copied = parallel(plan, workers, |source| {
                     let index = position.next().unwrap();
                     let listed = self.listed(index, &source.key);
@@ -1385,6 +1387,7 @@ impl Engine {
                         engine.check_cancelled()?;
                         let expected = source.selected.expected_hash.as_ref().cloned();
                         let result = engine.upload(source, listed, multipart_files, index).await;
+                        engine.tuning.requests.file_settled();
                         engine.settle(&label, &key, kind, &result, expected.as_ref());
                         Ok(())
                     }
@@ -3394,7 +3397,7 @@ impl Engine {
                                 Ok(sent.map(|sent| (sent, began.elapsed() >= LASTS)))
                             }
                         };
-                        slot.upload_file(size, if_silent, send)
+                        slot.upload_file(size, if_silent, on_condition, send)
                     },
                 );
                 match sent.await? {

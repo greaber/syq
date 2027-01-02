@@ -1207,7 +1207,7 @@ async fn a_connection_that_goes_on_is_not_cut() {
     // More than it takes at once.
     let next = tokio::spawn(connector(&client).call(service.put(32 << 20)));
     service.came().await;
-    assert!(!tries.cut());
+    tries.end_rest();
     drop(in_flight);
     service.may.send(()).unwrap();
     next.await.unwrap().unwrap();
@@ -1233,7 +1233,7 @@ async fn an_attempt_is_not_cut_once_its_answer_is_there() {
     service.came().await;
     // It may be on its way from the system to the count of what has come.
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(!tries.cut());
+    assert!(tries.hear());
     assert_eq!(first.await.unwrap().status().as_u16(), 200);
 }
 

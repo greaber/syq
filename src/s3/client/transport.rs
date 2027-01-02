@@ -614,11 +614,12 @@ fn ask(
             refused: false.into(),
         })
     });
+    let sends = in_flight.clone();
     let body = match upload.clone() {
         Some(upload) => SdkBody::from_body_1_x(Uploading {
             body,
             upload,
-            in_flight: in_flight.clone(),
+            in_flight,
         }),
         None => body,
     };
@@ -644,8 +645,9 @@ fn ask(
             response = asks.request(response) => response,
             error = ends => return Err(error),
         };
-        if let Some(upload) = in_flight {
-            upload.is_answered();
+        // From here on, the pool can give the connection to another request.
+        if let Some(upload) = sends {
+            upload.lets_go();
         }
         let mut response = response.map_err(classify)?;
         if let Some(upload) = upload.as_deref().filter(|_| is_long) {
