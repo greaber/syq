@@ -163,6 +163,29 @@ fn rsync_human_readable_still_gets_the_copy_heap_settings() {
     assert!(!copying("cp", "-h"));
 }
 
+/// Exit as `--restricted-receiver` does after this, unless it has succeeded.
+pub(crate) fn end_restricted_receiver(served: anyhow::Result<i32>) {
+    match served {
+        Ok(0) => {}
+        Ok(code) => crate::output::exit(code),
+        Err(error) => {
+            if error.is::<server::ClientGone>() {
+                crate::output::exit(1);
+            }
+            let code = if crate::restricted::is_sessions_full(&error) {
+                crate::restricted::SESSIONS_FULL_EXIT
+            } else if crate::restricted::is_other_build(&error) {
+                crate::restricted::OTHER_BUILD_EXIT
+            } else if error.is::<crate::restricted::Refused>() {
+                crate::restricted::REFUSED_EXIT
+            } else {
+                1
+            };
+            crate::output::exit_on_error(&error, code, "syq restricted receiver");
+        }
+    }
+}
+
 /// Tune glibc once, before starting threads. Changing the heap padding
 /// later cannot reliably give back space acquired during startup.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -417,25 +440,7 @@ fn run() {
             crate::output::exit(2);
         }
         fsops::reserve_startup_descriptors();
-        match server::run_checker(enrollment, generation) {
-            Ok(0) => {}
-            Ok(code) => crate::output::exit(code),
-            Err(error) => {
-                if error.is::<server::ClientGone>() {
-                    crate::output::exit(1);
-                }
-                let code = if crate::restricted::is_sessions_full(&error) {
-                    crate::restricted::SESSIONS_FULL_EXIT
-                } else if crate::restricted::is_other_build(&error) {
-                    crate::restricted::OTHER_BUILD_EXIT
-                } else if error.is::<crate::restricted::Refused>() {
-                    crate::restricted::REFUSED_EXIT
-                } else {
-                    1
-                };
-                crate::output::exit_on_error(&error, code, "syq restricted receiver");
-            }
-        }
+        end_restricted_receiver(server::run_checker(enrollment, generation));
         return;
     }
     if argv.get(1).and_then(|arg| arg.to_str()) == Some(ssh_connect::FLAG) {

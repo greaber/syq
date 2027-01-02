@@ -19,6 +19,7 @@ use crate::private_broker::{
 };
 #[cfg(test)]
 use crate::process::CommandExt as _;
+use crate::server::ClientGone;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -50,6 +51,8 @@ const MAX_HANDED_PREFIX: usize = crate::proto::MAX_HANDSHAKE_FRAME + (64 << 10);
 /// How a served connection ended, sent to the process that handed it over.
 const CONNECTION_ENDED: u8 = 0;
 const CONNECTION_FAILED: u8 = 1;
+/// Its client has left (`ClientGone`).
+const CONNECTION_LEFT: u8 = 2;
 /// Longest failure text sent back to the process that handed over a
 /// connection.
 const MAX_ENDING_MESSAGE: usize = 64 << 10;
@@ -376,6 +379,7 @@ impl HandedConnection {
         let mut ending = Vec::new();
         match result {
             Ok(()) => ending.push(CONNECTION_ENDED),
+            Err(error) if error.is::<ClientGone>() => ending.push(CONNECTION_LEFT),
             Err(error) => {
                 let mut message = format!("{error:#}").into_bytes();
                 message.truncate(MAX_ENDING_MESSAGE);
@@ -900,6 +904,7 @@ impl HandedOff {
         }
         match status[0] {
             CONNECTION_ENDED => Ok(()),
+            CONNECTION_LEFT => Err(anyhow::Error::msg(ClientGone)),
             CONNECTION_FAILED => {
                 let mut length = [0u8; 4];
                 self.0.read_exact(&mut length)?;

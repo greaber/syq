@@ -200,6 +200,13 @@ pub(super) fn join(ticket: &str) -> Result<UnixStream> {
     Ok(socket)
 }
 
+/// Have the running copy serve this process's session over `socket` (`join`), and wait
+/// until it has.
+pub(super) fn hand_over_session(socket: UnixStream) -> Result<()> {
+    crate::descriptor_broker::hand_over_standard_streams(socket)
+        .context("hand the restricted SSH worker to the receiver")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,6 +544,79 @@ mod tests {
         drop(workers);
         assert!(!socket_path.exists());
         assert!(first_reader.read_msg::<Response>().is_err());
+    }
+
+    /// Set in the process of a worker's session, to whether its client leaves before an
+    /// answer, and the copy's ticket.
+    const SESSION_CHILD: &str = "SYQ_TEST_SSH_WORKER_SESSION";
+
+    /// A session's process from where it joins its copy until it exits, and its client.
+    fn run_session(ticket: &str, leaves: bool) {
+        let (input, requests) = std::io::pipe().unwrap();
+        let (replies, output) = std::io::pipe().unwrap();
+        for (end, standard) in [(input.as_raw_fd(), 0), (output.as_raw_fd(), 1)] {
+            // SAFETY: nothing in this process uses these two any more.
+            assert!(unsafe { libc::dup2(end, standard) } >= 0);
+        }
+        drop((input, output));
+        std::thread::spawn(move || {
+            let mut raw = requests.try_clone().unwrap();
+            let (reader, mut writer) = hello(requests, replies, role()).unwrap();
+            if leaves {
+                drop(reader);
+                writer.write_msg(&prepare(Path::new("/a"), 1)).unwrap();
+            } else {
+                raw.write_all(&[0xff; 64]).unwrap();
+            }
+            // The process exits before this.
+            std::thread::sleep(Duration::from_secs(60));
+        });
+        let served = hand_over_session(join(ticket).unwrap());
+        let served = served.map(|()| 0).map_err(crate::server::refusal);
+        crate::end_restricted_receiver(served);
+        panic!("the session ended well");
+    }
+
+    /// What the forced command of a worker's session says and how it exits, if its client
+    /// left before an answer, and if something else ended it.
+    #[test]
+    fn a_session_ends_quietly_only_if_its_client_left() {
+        const NAME: &str = "restricted::ssh::tests::a_session_ends_quietly_only_if_its_client_left";
+        if let Ok(session) = std::env::var(SESSION_CHILD) {
+            let (leaves, ticket) = session.split_once(' ').unwrap();
+            return run_session(ticket, leaves == "true");
+        }
+        if !in_receiver_process(NAME) {
+            return;
+        }
+        let root = crate::test_support::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("target")).unwrap();
+        let mut authority = super::super::tests::tcp_test_authority(root.path());
+        authority.rules.copy.options.compressed_transport = false;
+        let checker = crate::restricted::Checker::Destination(Arc::new(authority));
+        let (_workers, ticket) = start(checker).unwrap();
+        let refused = crate::restricted::REFUSED_EXIT;
+        for (leaves, code, says) in [
+            (true, 1, &[][..]),
+            (
+                false,
+                refused,
+                &[
+                    "syq restricted receiver: hand the restricted SSH worker to the receiver: ",
+                    "bad frame length",
+                ],
+            ),
+        ] {
+            let session = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(SESSION_CHILD, format!("{leaves} {ticket}"))
+                .capture_output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&session.stderr);
+            assert_eq!(session.status.code(), Some(code), "{leaves}: {said}");
+            assert_eq!(said.is_empty(), says.is_empty(), "{leaves}: {said}");
+            assert!(says.iter().all(|it| said.contains(it)), "{said}");
+        }
     }
 
     #[test]

@@ -2733,6 +2733,66 @@ fn a_receiver_ends_after_the_workers_handed_to_it_report_their_end() {
     assert_eq!(live.0.load(Relaxed), 0);
 }
 
+/// As a copy leaves its workers that are still starting when it has finished. The process
+/// of such a worker then says nothing, as if it served the connection itself.
+#[test]
+fn a_worker_whose_client_leaves_before_an_answer_ends_quietly() {
+    use std::io::Write as _;
+    use std::os::fd::AsRawFd;
+    let temp = crate::test_support::tempdir().unwrap();
+    let slot = DescriptorSessionSlot::default();
+    let live = HandedWorkers::default();
+    slot.serve_handed_connections(handed_connection_handler(slot.clone(), live.clone()));
+    let directory = std::fs::File::open(temp.path()).unwrap();
+    let ticket = slot.register(directory).unwrap();
+    for leaves in [true, false] {
+        let (input, requests) = std::io::pipe().unwrap();
+        let (replies, output) = std::io::pipe().unwrap();
+        let (input_fd, output_fd) = (input.as_raw_fd(), output.as_raw_fd());
+        let handed = crate::descriptor_broker::hand_off_pipes(&ticket, &[], input_fd, output_fd);
+        let handed = handed.unwrap();
+        // As `release_standard_streams` does it.
+        drop((input, output));
+        let mut raw = requests.try_clone().unwrap();
+        let mut writer = FrameWriter::new(requests, false);
+        let mut reader = FrameReader::new(replies);
+        let destination = Some(DestinationRoot {
+            ticket: ticket.clone(),
+            request_prefix: temp.path().as_os_str().as_bytes().to_vec(),
+        });
+        let hello = Request::Hello {
+            compress: false,
+            debug: false,
+            token: Vec::new(),
+            role: ConnectionRole::DestinationWorker {
+                destination,
+                copy_sources: Vec::new(),
+            },
+            number: None,
+            retire_udp: false,
+        };
+        writer.write_msg(&hello).unwrap();
+        let greeted = reader.read_msg::<Response>().unwrap();
+        assert!(matches!(greeted, Response::HelloOk { .. }));
+        if leaves {
+            drop(reader);
+            let setting = Request::ConfigureHashing(Default::default());
+            writer.write_msg(&setting).unwrap();
+            let error = handed.wait().unwrap_err();
+            assert!(error.is::<super::ClientGone>(), "{error:#}");
+        } else {
+            // Any other failure is told, such as what is no request.
+            raw.write_all(&[0xff; 64]).unwrap();
+            drop((writer, raw));
+            let error = handed.wait().unwrap_err();
+            assert!(!error.is::<super::ClientGone>(), "{error:#}");
+            let said = format!("{error:#}");
+            assert!(said.contains("bad frame length"), "{said}");
+        }
+    }
+    slot.close();
+}
+
 #[test]
 fn only_a_closed_pipe_after_the_client_left_is_quiet() {
     use super::{client_gone_result, ClientGone};
