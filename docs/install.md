@@ -106,6 +106,9 @@ by itself, and the form sends nothing until you press **Send report**. There is
 no link when the system ends syq, for example for lack of memory, or has no more
 threads to give.
 
+Programs that use the [Python SDK](python-results.md#reporting-something-unexpected)
+get the link with the error or the result.
+
 The link holds syq's version, your platform, the place in syq's code, the command
 with its options, and what syq noticed, such as the kind of the service. After a
 crash it also holds the error text and how syq got there. In the command, `_`,

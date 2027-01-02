@@ -688,9 +688,10 @@ unavailable, including on a live copy through a restricted receiver.
 ### MvResult
 
 The overall `status` covers the entire move. A preview describes the
-outcome of planning each step. After a rename-only move, both phases
-remain `NOT_STARTED`. If a rename fails after copying, the copy can be
-`SUCCESS` while removal stays `NOT_STARTED`.
+outcome of planning each step. After a move that only renames local files,
+both phases remain `NOT_STARTED`. If a local rename fails after copying, the
+copy can be `SUCCESS` while removal stays `NOT_STARTED`. Within a bucket of
+Tigris, renames are part of the copy phase.
 
 | Attribute | Type | Meaning |
 |---|---|---|
@@ -738,6 +739,7 @@ removal visits, so a directory selector can account for many entries.
 | `dry_run` | `bool` | Whether this was a preview |
 | `errors` | `int` | Counted errors |
 | `timings` | `Timings` | Time spent in each phase, in milliseconds |
+| `report_url` | `str \| None` | Where to [report something unexpected](#reporting-something-unexpected), which can also happen in a successful run. Not set on the event that `on_event` gets |
 | `protocol` | `ProtocolMetadata` | Automation envelope; also present on every event |
 
 ### Timings
@@ -1071,6 +1073,27 @@ cancellation stays `asyncio.CancelledError`.
 A timeout, cancellation, early exit from a mapping, or stream failure stops
 syq and every process it started locally, including SSH. Completed changes are
 not rolled back.
+
+### Reporting something unexpected
+
+When something happens that never should, such as a crash of syq, every
+`SyqError` has a link in `.report_url`, which is `None` otherwise. It leads to a
+form for telling syq's maintainer. Nothing is sent until a person opens the link
+and presses **Send report**, so show it to someone if your program can:
+
+```python
+try:
+    syq.cp("data", to="s3://bucket", into="backup")
+except syq.SyqError as error:
+    if error.report_url:
+        show_to_user(error.report_url)
+    raise
+```
+
+The text of the error ends with the link as well, so it also shows up in
+tracebacks and logs. Results have a `.report_url` too, since something
+unexpected can also happen in a run that succeeds. See
+[what the link holds](https://greaber.github.io/syq/install.html#if-something-unexpected-happens).
 <!-- ANCHOR_END: results -->
 
 <!-- ANCHOR: execution -->
@@ -1118,6 +1141,7 @@ Frozen dataclass returned by `run()` and held in `SyqProcessError.result`:
 | `returncode` | `int` | Process exit status |
 | `stdout` | `bytes` | Complete captured standard output |
 | `stderr` | `bytes` | Complete captured standard error |
+| `report_url` | `str \| None` | The [link for a report](https://greaber.github.io/syq/python-results.html#reporting-something-unexpected) in it, if any |
 
 <a id="compatibility-and-versioning"></a>
 <a id="syq-language-sdks"></a>

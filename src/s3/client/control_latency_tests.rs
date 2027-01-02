@@ -104,7 +104,7 @@ async fn latency_uses_individual_control_responses_and_ignores_errors_and_data()
         .is_err());
     let start = tokio::time::Instant::now();
     assert_eq!(
-        list(&client, None, "bucket", "data/", 1)
+        list_limited(&client, None, "bucket", "data/", 1, ListOptions::default())
             .await
             .unwrap()
             .into_objects()

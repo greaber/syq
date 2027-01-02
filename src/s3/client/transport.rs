@@ -6,13 +6,14 @@
 //!
 //! It bounds how long a connection takes, by `CONNECT_TIMEOUT` whatever a
 //! request asks for, since all share one pool. `cancel::client` wraps it, and
-//! bounds how long a response takes, except for that to an upload.
+//! bounds how long a response takes, except for that to an upload. The answer to a part
+//! of one has a limit here, from when the service has all of it ([`Patience`]).
 use super::{
     super::{
         dns::CoalescingDns,
         stall::{Line, UploadInFlight},
     },
-    CONNECT_TIMEOUT,
+    CONNECT_TIMEOUT, LONGEST_TIMEOUT, PART_TIMEOUT, STUCK_TIMEOUT,
 };
 use aws_smithy_runtime_api::{
     box_error::BoxError,
@@ -24,7 +25,7 @@ use aws_smithy_runtime_api::{
             SharedHttpClient, SharedHttpConnector,
         },
         orchestrator::{HttpRequest, HttpResponse},
-        result::ConnectorError,
+        result::{ConnectorError, SdkError},
         runtime_components::RuntimeComponents,
     },
 };
@@ -39,13 +40,14 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
 };
 use std::{
+    collections::VecDeque,
     error::Error,
     future::Future,
     net::SocketAddr,
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
-        Arc, OnceLock, Weak,
+        Arc, Mutex, OnceLock, Weak,
     },
     task::{Context, Poll},
     time::Duration,
@@ -162,6 +164,7 @@ fn over(connect: Connect) -> Transport {
         fresh: pool(0),
         small,
         ahead,
+        answers: Arc::default(),
     }
 }
 
@@ -241,6 +244,7 @@ pub(super) struct Transport {
     fresh: legacy::Client<Connect, SdkBody>,
     small: Arc<multiplex::Pools>,
     ahead: Arc<Ahead>,
+    answers: Arc<Answers>,
 }
 impl HttpClient for Transport {
     fn http_connector(
@@ -252,7 +256,10 @@ impl HttpClient for Transport {
     }
 }
 impl HttpConnector for Transport {
-    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+    fn call(&self, mut request: HttpRequest) -> HttpConnectorFuture {
+        if let Some(doubled) = Doubled::current() {
+            request.add_extension(doubled);
+        }
         self.send(request, Pool::current())
     }
 }
@@ -265,6 +272,17 @@ impl Transport {
             }
         };
         say_empty(&mut request);
+        announce(&mut request);
+        if is_part(&request) {
+            let doubled = request.extensions().get().copied();
+            let length = super::path::content_length(request.headers());
+            request.extensions_mut().insert(Patience {
+                // Without that, nothing sends it again.
+                doubled: doubled.unwrap_or(Doubled(u32::MAX)),
+                length: length.unwrap_or_default(),
+                answers: self.answers.clone(),
+            });
+        }
         // A copy can prune through this client too. Keep deletion
         // requests on the usual pool without making them wait.
         let reuse = self.ahead.asked(request.uri()).filter(|_| {
@@ -300,10 +318,41 @@ fn say_empty(request: &mut http::Request<SdkBody>) {
     }
 }
 
+/// Uploads of this size and more are [announced](announce). AWS's SDK for Go does so from here
+/// on, too. With a megabyte, it made no difference.
+const ANNOUNCED: u64 = 2 << 20;
+
+/// Tell AWS with `Expect: 100-continue` that the contents of an upload follow. It answered 4 to
+/// 8 MiB in a fifth less time then, and 2 or 16 MiB in a tenth less. Probably it reads them as
+/// they come, and not only once it has looked at the request. They need not wait for its go-ahead
+/// for that, which would take another round trip. hyper sends them at once, and skips that answer.
+/// Google, Cloudflare and Tigris were no faster.
+fn announce(request: &mut http::Request<SdkBody>) {
+    let length = || super::path::content_length(request.headers());
+    if request.method() == http::Method::PUT
+        && length() >= Some(ANNOUNCED)
+        && request
+            .uri()
+            .host()
+            .is_some_and(crate::s3::aws::is_reached_at)
+    {
+        // The user can have asked for it already, and that is signed.
+        let header = request.headers_mut().entry(http::header::EXPECT);
+        header.or_insert(http::HeaderValue::from_static("100-continue"));
+    }
+}
+
 const CHUNK: u64 = crate::s3::file_body::CHUNK as u64;
 
-/// What a connection still has to take of an upload, and whether the answer came too early.
-struct Upload(AtomicU64, AtomicBool);
+/// What a connection still has to take of an upload, and since when it has all.
+struct Upload {
+    left: AtomicU64,
+    whole: OnceLock<Instant>,
+    /// Whether the connection waits for the next piece.
+    waits: AtomicBool,
+    /// Whether the answer came too early.
+    refused: AtomicBool,
+}
 struct Uploading {
     body: SdkBody,
     upload: Arc<Upload>,
@@ -316,20 +365,25 @@ impl Body for Uploading {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<http_body::Frame<Self::Data>, BoxError>>> {
-        if self.upload.1.load(Relaxed) {
+        if self.upload.refused.load(Relaxed) {
             // The connection would go on with the rest otherwise.
             return Poll::Ready(Some(Err("the upload has failed".into())));
         }
-        let frame = std::task::ready!(Pin::new(&mut self.body).poll_frame(cx));
+        let frame = Pin::new(&mut self.body).poll_frame(cx);
+        self.upload.waits.store(frame.is_pending(), Relaxed);
+        let frame = std::task::ready!(frame);
         if let Some(data) = frame.iter().flatten().find_map(http_body::Frame::data_ref) {
-            let left = self.upload.0.load(Relaxed);
+            let left = self.upload.left.load(Relaxed);
             let left = left.saturating_sub(data.len() as u64);
-            self.upload.0.store(left, Relaxed);
+            self.upload.left.store(left, Relaxed);
         }
         // The last piece can say so itself if nobody knows the length.
-        let all = self.upload.0.load(Relaxed) == 0 || frame.is_none() || self.body.is_end_stream();
-        if let Some(upload) = self.in_flight.as_ref().filter(|_| all) {
-            upload.is_whole();
+        let none_left = self.upload.left.load(Relaxed) == 0;
+        if none_left || frame.is_none() || self.body.is_end_stream() {
+            self.upload.whole.get_or_init(Instant::now);
+            if let Some(upload) = &self.in_flight {
+                upload.is_whole();
+            }
         }
         Poll::Ready(frame)
     }
@@ -338,6 +392,147 @@ impl Body for Uploading {
     }
     fn size_hint(&self) -> http_body::SizeHint {
         self.body.size_hint()
+    }
+}
+
+/// Whether it sends a part of an object, and not one that the service has already.
+fn is_part(request: &http::Request<SdkBody>) -> bool {
+    let (query, headers) = (request.uri().query().unwrap_or_default(), request.headers());
+    let mut query = url::form_urlencoded::parse(query.as_bytes());
+    let copies = ["x-amz-copy-source", "x-goog-copy-source"];
+    request.method() == http::Method::PUT
+        && query.any(|(name, _)| name == "partNumber")
+        && !copies.iter().any(|name| headers.contains_key(*name))
+}
+tokio::task_local! {
+    /// How often to double the time for the answer to the upload that the current task sends, and
+    /// what follows if that fails.
+    static TRY: (Doubled, Next);
+}
+/// What follows a try that fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::s3) enum Next {
+    Retries,
+    Nothing,
+    /// The copy sends the file in another way.
+    OtherWay,
+}
+impl Next {
+    pub fn current() -> Self {
+        TRY.try_with(|(_, next)| *next).unwrap_or(Self::Nothing)
+    }
+}
+/// Make `call`, which sends an upload that has `failed` so often before. With `patience`, it has as
+/// long as any.
+pub(in crate::s3) fn upload_try<F: Future>(
+    (failed, patience): (u32, bool),
+    next: Next,
+    call: F,
+) -> impl Future<Output = F::Output> {
+    let doubled = Doubled(if patience { u32::MAX } else { failed });
+    TRY.scope((doubled, next), call)
+}
+/// The same with the request, as a helper needs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::s3) struct Doubled(pub u32);
+impl Doubled {
+    pub fn current() -> Option<Self> {
+        TRY.try_with(|(doubled, _)| *doubled).ok()
+    }
+}
+
+/// How many bytes the last uploads had, and how long the service has taken to answer them. For
+/// parts, that is since a connection has taken all of them. One without an answer counts like one
+/// that took as long.
+#[derive(Debug, Default)]
+pub(in crate::s3) struct Answers(Mutex<VecDeque<(u64, Duration)>>);
+/// A part has so many times as long as is usual, if that is more than [`PART_TIMEOUT`].
+const WAITS: u32 = 4;
+impl Answers {
+    pub fn add(&self, length: u64, took: Duration) {
+        let mut last = self.0.lock().unwrap();
+        if last.len() == 32 {
+            last.pop_front();
+        }
+        last.push_back((length, took));
+    }
+    /// How long it usually takes for one of `length` bytes, as far as anybody knows. A proxy can
+    /// have many, and still be sending them on. It is done with a much shorter one long before, so
+    /// that tells nothing.
+    pub fn usual(&self, length: u64) -> Option<Duration> {
+        let last = self.0.lock().unwrap();
+        let alike = last.iter().filter(|(other, _)| *other >= length / 2);
+        let mut took: Vec<_> = alike.map(|(_, took)| *took).collect();
+        took.sort_unstable();
+        took.get(took.len() / 2).copied()
+    }
+    /// How long one may take. As long as nobody knows, that is as long as any may.
+    pub fn limit(&self, length: u64, Doubled(doubled): Doubled) -> Duration {
+        let usual = self.usual(length).filter(|_| doubled < u32::MAX);
+        let Some(usual) = usual else {
+            return LONGEST_TIMEOUT;
+        };
+        let first = (usual * WAITS).clamp(PART_TIMEOUT, LONGEST_TIMEOUT);
+        let doubled = first.saturating_mul(2_u32.saturating_pow(doubled));
+        doubled.min(first.max(STUCK_TIMEOUT))
+    }
+}
+
+/// How long to wait for the answer to a part.
+#[derive(Clone, Debug)]
+struct Patience {
+    doubled: Doubled,
+    length: u64,
+    answers: Arc<Answers>,
+}
+/// How often syq looks whether a part moves.
+const LOOKS: Duration = Duration::from_secs(5);
+impl Patience {
+    /// Ends the `connection` of a part once the other end has confirmed all of it, and has sent nothing for
+    /// too long, or if nothing at all has moved for [`STUCK_TIMEOUT`]. Returns the error for that,
+    /// and the part comes again like after any other.
+    async fn ends(&self, part: &Upload, connection: CaptureConnection) -> ConnectorError {
+        // There is none until the part has a connection.
+        let socket = || {
+            let connected = connection.connection_metadata();
+            connected.as_ref().and_then(Socket::of)
+        };
+        let (mut before, mut looks) = (None, 0);
+        let error = loop {
+            tokio::time::sleep(LOOKS).await;
+            let socket = socket();
+            let now = socket
+                .as_ref()
+                .and_then(|socket| Some((socket.confirmed()?, socket.written(), socket.received())))
+                // Once all is there that the connection has got, it is up to syq to go on.
+                .filter(|(confirmed, written, _)| confirmed < written || !part.waits.load(Relaxed));
+            let Some((confirmed, written, received)) = now.filter(|_| now == before) else {
+                (before, looks) = (now, 0);
+                continue;
+            };
+            // If this process was paused, that is one look, and the answer may be there.
+            looks += 1;
+            let waited = LOOKS * looks;
+            let there = part.whole.get().is_some() && confirmed == written;
+            let (limit, error) = if there {
+                let limit = self.answers.limit(self.length, self.doubled);
+                (limit, NoAnswer::After(waited))
+            } else {
+                (STUCK_TIMEOUT, NoAnswer::Stuck)
+            };
+            let gives_up = || socket.is_none_or(|socket| socket.give_up(received));
+            if waited >= limit && gives_up() {
+                break error;
+            }
+        };
+        if let NoAnswer::After(waited) = error {
+            self.answers.add(self.length, waited);
+        }
+        // The pool must not give it to another request, whatever comes now.
+        if let Some(connection) = connection.connection_metadata().as_ref() {
+            connection.poison();
+        }
+        ConnectorError::timeout(error.into())
     }
 }
 
@@ -353,7 +548,7 @@ fn http1(
 }
 /// `connection` tells which one the request gets. With `patience` it waits for a port, and
 /// that tells while it does if somebody wants to know. An upload only succeeds once the
-/// connection has taken all of it.
+/// connection has taken all of it, and a part fails if there is no [`Patience`] left.
 fn ask(
     pool: &legacy::Client<Connect, SdkBody>,
     request: http::Request<SdkBody>,
@@ -378,8 +573,16 @@ fn ask(
     if let Some(upload) = &in_flight {
         upload.goes_by(Line::Captured(connection.clone()), at_once);
     }
-    let upload = (is_long || in_flight.is_some() && !at_once)
-        .then(|| Arc::new(Upload(length.unwrap_or(u64::MAX).into(), false.into())));
+    let patience_for_part = parts.extensions.get::<Patience>().cloned();
+    let is_part = patience_for_part.is_some();
+    let upload = (is_long || is_part || in_flight.is_some() && !at_once).then(|| {
+        Arc::new(Upload {
+            left: length.unwrap_or(u64::MAX).into(),
+            whole: OnceLock::new(),
+            waits: false.into(),
+            refused: false.into(),
+        })
+    });
     let body = match upload.clone() {
         Some(upload) => SdkBody::from_body_1_x(Uploading {
             body,
@@ -395,11 +598,31 @@ fn ask(
             capture: connection,
             patience: patience.map(|waits| (held.clone(), waits)),
         };
-        let mut response = asks.request(response).await.map_err(classify)?;
-        if let Some(Upload(left, refused)) = upload.as_deref().filter(|_| is_long) {
-            if response.status().is_success() && left.load(Relaxed) > 0 {
-                refused.store(true, Relaxed);
+        // This must not look at the connection any more once the pool can give it to another
+        // request.
+        let part = patience_for_part.as_ref().zip(upload.as_deref());
+        let connection = asks.capture.clone();
+        let ends = async {
+            match part {
+                Some((patience, part)) => patience.ends(part, connection).await,
+                None => std::future::pending().await,
+            }
+        };
+        let response = tokio::select! {
+            biased;
+            response = asks.request(response) => response,
+            error = ends => return Err(error),
+        };
+        let mut response = response.map_err(classify)?;
+        if let Some(upload) = upload.as_deref().filter(|_| is_long) {
+            if response.status().is_success() && upload.left.load(Relaxed) > 0 {
+                upload.refused.store(true, Relaxed);
                 return Err(AcceptedEarly::error(response.headers()));
+            }
+        }
+        if let Some((patience, part)) = part.filter(|_| response.status().is_success()) {
+            if let Some(whole) = part.whole.get() {
+                patience.answers.add(patience.length, whole.elapsed());
             }
         }
         if held.load(Relaxed) {
@@ -472,6 +695,39 @@ impl std::fmt::Display for ConnectTimedOut {
     }
 }
 impl Error for ConnectTimedOut {}
+
+/// Why a part has [ended](Patience::ends) without an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::s3) enum NoAnswer {
+    /// The other end had all of it for so long.
+    After(Duration),
+    /// Nothing of it moved for [`STUCK_TIMEOUT`].
+    Stuck,
+}
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::After(waited) => write!(
+                f,
+                "all data was sent and confirmed, but there was no answer for {} s",
+                waited.as_secs()
+            ),
+            Self::Stuck => {
+                let seconds = STUCK_TIMEOUT.as_secs();
+                write!(f, "no data of the upload moved for {seconds} s")
+            }
+        }
+    }
+}
+impl Error for NoAnswer {}
+/// Whether an upload had the longest time there is for its answer, and got none.
+pub(in crate::s3) fn waited_longest<E>(error: &SdkError<E, HttpResponse>) -> bool {
+    let SdkError::DispatchFailure(failure) = error else {
+        return false;
+    };
+    let why = failure.as_connector_error().and_then(|error| source(error));
+    matches!(why, Some(NoAnswer::After(time)) if *time >= LONGEST_TIMEOUT)
+}
 
 type Stream = MaybeHttpsStream<TokioIo<tcp::Listed>>;
 type Config = Arc<OnceLock<Arc<rustls::ClientConfig>>>;

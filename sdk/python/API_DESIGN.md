@@ -41,6 +41,11 @@ and diagnostic attributes remain. Application exceptions, standard type/value
 errors, spawn errors, timeouts, and cancellation are not wrapped. A broad SDK
 catch must not accidentally intercept an application's own callback failure.
 
+All of them have `report_url`, which is `None` unless syq printed a link for
+reporting something that never should happen. The SDK takes it from what syq
+prints, since a crash can keep syq from ending its results stream. Most programs
+don't know of the field, but log their errors, so the text holds the link too.
+
 ## Timeout inheritance
 
 On client methods that accept a timeout, omission inherits the client default;

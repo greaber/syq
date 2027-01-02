@@ -67,7 +67,22 @@ could make a difference, for example with `--copy-metadata=hardlinks`,
 `--widen-dirs`, or `--if-exists=error`. If a rename fails after others
 succeeded, syq says which sources moved and which are still in place.
 
-The copy works as `syq cp` would, and the removal as
+Tigris renames objects, so syq has it do that when you move them within one bucket
+there. This takes one request for an object of any size and copies nothing. The
+object keeps its metadata, tags and storage class, and has either its old or its
+new key at any moment. If someone replaces it right before, it stays and the move
+fails. If everything was renamed, syq doesn't look for what was added meanwhile.
+
+Nothing is renamed until everything else has succeeded. But Tigris renames one
+object at a time. So a move that fails or is interrupted after that can leave some
+objects at the destination and others where they were;
+[move those](#moving-what-is-left).
+
+Syq still copies the markers of directories, objects that go to two places, those
+in a bucket that keeps old versions, and all objects if you set headers for them
+with `--s3-header` or `--s3-write-header`.
+
+Everywhere else, the copy works as `syq cp` would, and the removal as
 [`syq rm`](rm.md) would. Before the copy starts, syq notes what the sources
 hold, and afterwards it removes only those entries; if it cannot read part of
 the sources, it stops before copying anything. It removes nothing unless the
@@ -153,8 +168,17 @@ file, a symlink, or what a directory holds just for the moment in which syq read
 it. USB sticks and memory cards (FAT and exFAT) and FUSE filesystems such as SSHFS
 can give a file another inode number at any time. There, syq goes without that,
 and by the name of a directory, and misses that another one like it has taken its
-place. An S3 object overwritten at the same key is still removed. So don't change
-files while a move runs.
+place.
+
+For objects in a bucket, syq goes by the size, the ETag and the time that the
+service shows after the copy, before syq removes anything. Tigris checks the ETag
+once more as it deletes an object, and so does AWS for up to 2,000 objects in a
+general purpose bucket, unless you limit syq to fewer than 32 S3 requests at a
+time. Otherwise, syq misses an object that is replaced in between, which can take a
+while if there are many. It always misses new tags, and new metadata for the same
+contents that is stored in between.
+
+So don't change files while a move runs.
 
 Moving objects out of a versioned S3 bucket leaves their earlier versions in
 the bucket, where they are still stored and billed until you delete them.

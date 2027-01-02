@@ -11,6 +11,7 @@ from collections.abc import Awaitable, Callable, Mapping
 
 from ._paths import PathArgument
 from ._payload_io import OwnedPayload
+from ._report import StderrTail, tell_of_run, with_report_url
 from .errors import SyqInvocationError, SyqProcessError, SyqProtocolError
 from .models import CpResult
 from .protocol import AutomationDecoder
@@ -109,7 +110,7 @@ class _Process:
         self.cleanup_expired = False
         self.done = threading.Event()
         self.control = None
-        self.stderr = bytearray()
+        self.stderr = StderrTail(8192)
         self._release_lock = threading.Lock()
         self._abort_lock = threading.Lock()
         self._released = False
@@ -154,7 +155,6 @@ class _Process:
     def _drain(self) -> None:
         while chunk := self.process.stderr.read(8192):
             self.stderr.extend(chunk)
-            del self.stderr[:-8192]
 
     def _drain_results(self) -> None:
         with self.results_pipe:
@@ -180,13 +180,17 @@ class _Process:
 
     def wait_prepared(self) -> None:
         self.prepared.wait()
-        if self.results_error is not None:
-            self.abort()
-            raise self.results_error
-        if not self.transfer_ready:
-            self.finish()
-            if not self.skipped and not self.dry_run:
-                raise SyqProtocolError("stream ended without becoming ready")
+        try:
+            if self.results_error is not None:
+                self.abort()
+                raise self.results_error
+            if not self.transfer_ready:
+                self.finish()
+                if not self.skipped and not self.dry_run:
+                    raise SyqProtocolError("stream ended without becoming ready")
+        except SyqProtocolError as error:
+            tell_of_run(error, self)
+            raise
 
     def _deadline(self) -> None:
         if not self.done.wait(self.timeout):
@@ -219,6 +223,8 @@ class _Process:
             # Keep the watchdog active until their owners actually close them.
             self.drain.join()
             self.results_drain.join()
+            if self.result is not None:
+                self.result = with_report_url(self.result, self.report_url)
             self.done.set()
             if self.watchdog is not None:
                 self.watchdog.join()
@@ -228,19 +234,34 @@ class _Process:
                 control.close()
             self.payload.close()
 
+    @property
+    def returncode(self) -> int | None:
+        return self.process.returncode
+
+    @property
+    def report_url(self) -> str | None:
+        return self.stderr.report_url
+
+    def failure(self) -> SyqProcessError:
+        from .client import Result
+        return SyqProcessError(Result(self.argv, self.process.returncode, b"", bytes(self.stderr), self.report_url))
+
     def finish(self) -> None:
         self.process.wait()
         self._release()
         if self.cleanup_expired or (self.expired and self.process.returncode != 0):
             raise subprocess.TimeoutExpired(self.argv, self.timeout, stderr=bytes(self.stderr))
         if self.process.returncode == 0:
-            if self.results_error is not None:
-                raise self.results_error
-            self.decoder.finish(0)
+            try:
+                if self.results_error is not None:
+                    raise self.results_error
+                self.decoder.finish(0)
+            except SyqProtocolError as error:
+                tell_of_run(error, self)
+                raise
             return
         if self.process.returncode:
-            from .client import Result
-            raise SyqProcessError(Result(self.argv, self.process.returncode, b"", bytes(self.stderr)))
+            raise self.failure()
 
     def abort(self) -> None:
         with self._abort_lock:
@@ -346,9 +367,7 @@ class StreamWriter:
             if self._process.expired:
                 raise subprocess.TimeoutExpired(self._process.argv, self._process.timeout,
                                                 stderr=bytes(self._process.stderr)) from None
-            from .client import Result
-            raise SyqProcessError(Result(self._process.argv, self._process.process.returncode,
-                                         b"", bytes(self._process.stderr))) from None
+            raise self._process.failure() from None
         return total
 
     def flush(self) -> None:
@@ -384,9 +403,7 @@ class StreamWriter:
             if self._process.expired:
                 raise subprocess.TimeoutExpired(self._process.argv, self._process.timeout,
                                                 stderr=bytes(self._process.stderr)) from None
-            from .client import Result
-            raise SyqProcessError(Result(self._process.argv, self._process.process.returncode,
-                                         b"", bytes(self._process.stderr))) from None
+            raise self._process.failure() from None
         except BaseException:
             self.abort()
             raise

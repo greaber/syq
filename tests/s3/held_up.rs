@@ -72,12 +72,15 @@ pub(super) fn serve(
         ]
     };
     match method {
+        "HEAD" if target.contains("/tree/old") => reply(socket, 200, &object(9), b"", true),
         "HEAD" if fault != "held-up-download" => reply(socket, 404, &[], b"", true),
         "HEAD" => reply(socket, 200, &object(PARTS * PART), b"", true),
-        "GET" if target.contains("list-type=") => xml(
-            socket,
-            "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
-        ),
+        "GET" if target.contains("list-type=") => {
+            let old = "<Contents><Key>tree/old</Key><Size>9</Size><ETag>\"old\"</ETag><LastModified>2020-09-13T12:26:40.000Z</LastModified></Contents>";
+            let old = if fault == "held-up-hung" { old } else { "" };
+            let list = format!("<ListBucketResult><IsTruncated>false</IsTruncated>{old}</ListBucketResult>");
+            xml(socket, &list)
+        }
         "GET" => {
             let range = headers["range"].strip_prefix("bytes=").unwrap();
             let (start, end) = range.split_once('-').unwrap();
@@ -126,6 +129,51 @@ pub(super) fn serve(
             }
             reply(socket, 200, &[("ETag".into(), "\"put\"".into())], b"", false);
         }
+        // The service has one of several files for 4 seconds before it looks whether something has
+        // that name by now. Another attempt is stored at once. Somebody else has stored another
+        // file since the listing, and one was there before.
+        "PUT" if fault == "held-up-hung" => {
+            let mut body = vec![0; headers["content-length"].parse().unwrap()];
+            socket.read_exact(&mut body).unwrap();
+            let name = target.split('?').next().unwrap().rsplit('/').next().unwrap();
+            let if_new = headers.get("if-none-match").is_some_and(|value| value == "*");
+            if name == "taken" && if_new {
+                let error = b"<Error><Code>PreconditionFailed</Code></Error>";
+                return reply(socket, 412, &[], error, false);
+            }
+            // It is not worth it for the small one.
+            assert_eq!(if_new, !["taken", "old", "small"].contains(&name), "{target}");
+            if name == "hung" {
+                if came.fetch_add(1, Ordering::SeqCst) == 0 {
+                    // To say that the contents may follow is no answer.
+                    assert_eq!(headers["expect"], "100-continue");
+                    socket.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+                    thread::sleep(Duration::from_secs(4));
+                }
+                if gate.0.swap(true, Ordering::SeqCst) {
+                    gate.1.store(true, Ordering::SeqCst);
+                    let error = b"<Error><Code>PreconditionFailed</Code></Error>";
+                    return reply(socket, 412, &[], error, false);
+                }
+            }
+            reply(socket, 200, &[("ETag".into(), "\"put\"".into())], b"", false);
+        }
+        // One of many large files gets stuck on its connection, which stays open until the copy is
+        // over. The next attempt is there in a moment, and gets no answer. Only the third does.
+        "PUT" if fault == "held-up-replaced" => {
+            let attempt = match target.contains("/stuck") {
+                true => came.fetch_add(1, Ordering::SeqCst),
+                false => 2,
+            };
+            if attempt > 0 {
+                let length = headers["content-length"].parse::<u64>().unwrap();
+                std::io::copy(&mut socket.take(length), &mut std::io::sink()).unwrap();
+            }
+            match attempt {
+                2 => reply(socket, 200, &[("ETag".into(), "\"put\"".into())], b"", false),
+                _ => hold(gate),
+            }
+        }
         // The service has one object or part for 15 seconds before it answers, or takes almost
         // as long to read it. Each other one takes a moment.
         "PUT" if matches!(fault, "held-up-silent" | "held-up-slow-line") => {
@@ -153,9 +201,9 @@ pub(super) fn serve(
             thread::sleep(if silent { Duration::from_secs(15) } else { moment });
             reply(socket, 200, &[("ETag".into(), "\"put\"".into())], b"", false);
         }
-        // The first request for one part arrives whole, and is not answered. The second one is,
-        // but the service has the first one in the end, or none.
-        "PUT" if matches!(fault, "held-up-answer" | "held-up-nameless") => {
+        // The first request for one part arrives whole, and is not answered, or its connection
+        // ends. The second one is answered, but the service has the first one in the end, or none.
+        "PUT" if matches!(fault, "held-up-answer" | "held-up-nameless" | "held-up-lost") => {
             let part = target.split("partNumber=").nth(1).unwrap();
             let part: usize = part.split('&').next().unwrap().parse().unwrap();
             let mut body = vec![0; headers["content-length"].parse().unwrap()];
@@ -163,6 +211,9 @@ pub(super) fn serve(
             assert!(body == data((part - 1) * PART, PART), "{target}");
             let third = part == STUCK && gate.1.load(Ordering::SeqCst);
             if stuck(part, gate) {
+                if fault == "held-up-lost" {
+                    return;
+                }
                 hold(gate);
                 // The second one has its answer long before this connection ends.
                 thread::sleep(Duration::from_secs(1));
@@ -286,7 +337,8 @@ pub(super) fn serve(
             let first = parts.contains("part-first");
             let answered = matches!(fault, "held-up-nameless" | "held-up-cut");
             assert_eq!(first, answered, "{parts}");
-            if matches!(fault, "held-up-answer" | "held-up-repair") && !parts.contains("-third") {
+            let lacks = ["held-up-answer", "held-up-repair", "held-up-lost"].contains(&fault);
+            if lacks && !parts.contains("-third") {
                 let error = b"<Error><Code>InvalidPart</Code><Message>none</Message></Error>";
                 return reply(socket, 400, &[], error, false);
             }
@@ -371,6 +423,29 @@ fn a_part_that_is_not_answered_goes_again() {
     let size = Some((PARTS * PART) as u64);
     let copied = |r: &serde_json::Value| r["bytes_transferred"].as_u64() == size;
     assert!(records.iter().any(copied), "{records:?}");
+}
+
+/// The service can store a part whose connection was lost, and do so after the next try.
+#[test]
+fn a_part_whose_answer_was_lost_goes_once_more_if_the_service_lacks_it() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let server = Server::start("held-up-lost");
+    std::fs::write(temp.path().join("file"), data(0, PARTS * PART)).unwrap();
+    let output = server
+        .command_with_part_size(temp.path(), 1, false)
+        .env("SYQ_S3_DIAGNOSTICS", "1")
+        .args(["--s3-endpoint", &server.address])
+        .args(["--performance-tuning", "s3-part-size=8M"])
+        .args(["file", "--to", "s3://bucket", "--as", "object"])
+        .capture_output()
+        .unwrap();
+    let text = output_text(&output);
+    assert!(output.status.success(), "{text}");
+    let answers: Vec<_> = events(&text)
+        .filter(|event| event["operation"] == "CompleteMultipartUpload")
+        .filter_map(|event| event["status"].as_u64())
+        .collect();
+    assert_eq!(answers, [400, 200], "{text}");
 }
 
 /// The second try is answered first, but without the ETag that completing the upload needs. So
@@ -490,6 +565,69 @@ fn a_stream_accepted_before_it_was_sent_fails() {
         assert_eq!(aborted, length > PART, "{text}");
         assert_eq!(server.probes.load(Ordering::SeqCst), 1, "{length}");
     }
+}
+
+/// A service that refuses a new file once something has its name can get another attempt beside
+/// one that it does not answer. Then the first one does no harm, however late it is.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_new_file_that_is_not_answered_comes_twice_and_is_stored_once() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let server = Server::start("held-up-hung");
+    std::fs::create_dir(temp.path().join("tree")).unwrap();
+    // The others are as large, so they tell how long an answer usually takes.
+    for name in ["a", "b", "c", "d", "e", "f", "old", "taken", "hung"] {
+        std::fs::write(temp.path().join("tree").join(name), vec![0; 2 << 20]).unwrap();
+    }
+    std::fs::write(temp.path().join("tree/small"), vec![0; (64 << 10) - 1]).unwrap();
+    let port = server.address.rsplit_once(':').unwrap().1;
+    let started = std::time::Instant::now();
+    let output = server
+        .command_with_part_size(temp.path(), 1, false)
+        .env("SYQ_TEST_S3_AWS_NAMES_ARE_LOOPBACK", "1")
+        .args(["--s3-endpoint"])
+        .arg(format!("http://s3.us-east-1.amazonaws.com:{port}"))
+        .args(["--srcs-in", "tree", "--to", "s3://bucket", "--into", "tree"])
+        .capture_output()
+        .unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(4), "{took:?}");
+    assert_eq!(server.probes.load(Ordering::SeqCst), 2);
+    // The copy is over by then.
+    while !server.gate.1.load(Ordering::SeqCst) {
+        assert!(started.elapsed() < HELD, "the first one was never refused");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A large file that gets stuck has another attempt beside it. Once that has sent all, only its
+/// answer counts. The old connection still has most of the file, and knows of it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_that_was_replaced_and_is_not_answered_comes_again() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let server = Server::start("held-up-replaced");
+    std::fs::create_dir(temp.path().join("tree")).unwrap();
+    for name in (0..119).map(|n| n.to_string()).chain(["stuck".into()]) {
+        let file = std::fs::File::create(temp.path().join("tree").join(name)).unwrap();
+        file.set_len(5 << 20).unwrap();
+    }
+    let port = server.address.rsplit_once(':').unwrap().1;
+    let started = std::time::Instant::now();
+    let output = server
+        .command_with_part_size(temp.path(), 1, false)
+        .env("SYQ_TEST_S3_AWS_NAMES_ARE_LOOPBACK", "1")
+        .args(["--s3-endpoint"])
+        .arg(format!("http://s3.us-east-1.amazonaws.com:{port}"))
+        .args(["--srcs-in", "tree", "--to", "s3://bucket", "--into", "tree"])
+        .capture_output()
+        .unwrap();
+    let took = started.elapsed();
+    server.gate.1.store(true, Ordering::SeqCst);
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert!(took < HELD / 2, "{took:?}");
+    assert_eq!(server.probes.load(Ordering::SeqCst), 3);
 }
 
 /// What a copy to a server with this `fault` says about a stall, and for how long it stood

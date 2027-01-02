@@ -31,6 +31,11 @@ impl Lookups {
         }
     }
 
+    /// How long a round trip to the service takes, once a connection has shown that.
+    pub fn round_trip(&self) -> Option<std::time::Duration> {
+        self.control.ahead.round()
+    }
+
     /// Connect with a client whose refused requests lower the limit. Also
     /// returns a note when the region lookup got no answer.
     pub async fn connect(

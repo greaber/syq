@@ -114,6 +114,8 @@ struct Service {
     fails: bool,
     /// What an earlier listing has noted.
     starts: Starts,
+    /// How long a round trip is said to take. A page takes 100 ms.
+    round: Option<Duration>,
     calls: RefCell<Vec<(bool, Option<String>)>>,
     active: Cell<usize>,
     peak: Cell<usize>,
@@ -143,6 +145,7 @@ impl Service {
             breaks: usize::MAX,
             fails: false,
             starts: Starts::default(),
+            round: None,
             calls: RefCell::default(),
             active: Cell::new(0),
             peak: Cell::new(0),
@@ -248,6 +251,7 @@ impl Service {
                     last_modified: None,
                     etag: None,
                     storage_class: None,
+                    revision: None,
                 }),
             }
             last = Some(key.clone());
@@ -334,6 +338,9 @@ impl Service {
 impl Store for Service {
     fn starts(&self) -> Starts {
         self.starts.clone()
+    }
+    fn round_trip(&self) -> Option<Duration> {
+        self.round
     }
     async fn page(
         &self,
@@ -599,6 +606,7 @@ async fn an_empty_second_answer_hides_nothing() {
                     last_modified: None,
                     etag: None,
                     storage_class: None,
+                    revision: None,
                 };
                 names.iter().map(entry).collect::<Block>().into()
             };
@@ -776,6 +784,7 @@ async fn keys_that_stay_are_listed_once_whatever_comes_together() {
         service.blanks = random.below(4) == 0;
         service.short = random.below(4) == 0;
         service.random = RefCell::new(Random(seed));
+        service.round = [None, Some(1), Some(40)][seed as usize % 3].map(Duration::from_millis);
         let prefix = ["p/", "", "p/1"][random.below(8).saturating_sub(5)];
         if random.below(2) == 0 {
             // Some of these are there, and some are not.
@@ -907,6 +916,7 @@ async fn a_new_key_before_a_range_that_asks_again_is_listed_once() {
                     last_modified: None,
                     etag: None,
                     storage_class: None,
+                    revision: None,
                 };
                 names.iter().map(entry).collect::<Block>().into()
             };
@@ -1061,21 +1071,147 @@ async fn short_listings_take_few_requests_and_long_ones_few_rounds() {
     for kind in KINDS {
         // The pages needed, the most requests, and the most rounds of 100 ms.
         for (count, requests, rounds) in [
-            (900, 1, 1),
-            (1900, 12, 2),
-            (8000, 45, 8),
-            (200_000, 480, 45),
+            (900, [1, 1], 1),
+            (1900, [12, 14], 2),
+            (8000, [45, 50], 8),
+            (200_000, [480, 600], 45),
         ] {
-            let service = Service::new(names(kind, count), bytes);
-            let start = tokio::time::Instant::now();
-            let listed = list(&service, "p/", 32).await.unwrap();
-            exact(&service, "p/", listed, kind);
-            let took = start.elapsed().as_millis() / 100;
-            let calls = service.calls.borrow().len();
-            assert!(
-                calls <= requests && took <= rounds,
-                "{count} {kind}: {calls} requests, {took} rounds"
-            );
+            // Where new connections are known to cost little, there can be more.
+            for (round, requests) in [None, Some(Duration::from_millis(1))]
+                .into_iter()
+                .zip(requests)
+            {
+                let mut service = Service::new(names(kind, count), bytes);
+                service.round = round;
+                let start = tokio::time::Instant::now();
+                let listed = list(&service, "p/", 32).await.unwrap();
+                exact(&service, "p/", listed, kind);
+                let took = start.elapsed().as_millis() / 100;
+                let calls = service.calls.borrow().len();
+                assert!(
+                    calls <= requests && took <= rounds,
+                    "{count} {kind} {round:?}: {calls} requests, {took} rounds"
+                );
+            }
         }
     }
+}
+
+/// A listing in ranges can send more requests at a time than others, if the store says so.
+/// With one at a time, there are no ranges.
+#[tokio::test(start_paused = true)]
+async fn a_large_listing_can_be_wider_than_others() {
+    struct Wide(Service, Option<usize>);
+    impl Store for Wide {
+        fn order(&self) -> Option<Order> {
+            Some(Order::Bytes)
+        }
+        fn most_ranges(&self) -> Option<usize> {
+            self.1
+        }
+        fn round_trip(&self) -> Option<Duration> {
+            self.0.round
+        }
+        async fn page(
+            &self,
+            prefix: &str,
+            delimiter: bool,
+            token: Option<&str>,
+            after: Option<&str>,
+        ) -> Result<Page> {
+            self.0.page(prefix, delimiter, token, after).await
+        }
+        async fn keys(
+            &self,
+            prefix: &str,
+            token: Option<&str>,
+            after: Option<&str>,
+            most: usize,
+            begun: UnboundedSender<Begun>,
+        ) -> Result<Keys> {
+            self.0.keys(prefix, token, after, most, begun).await
+        }
+    }
+    for kind in KINDS {
+        for (wide, concurrency, least, most) in [
+            (Some(64), 32, 33, 64),
+            (None, 32, 17, 32),
+            (Some(64), 1, 1, 1),
+        ] {
+            let mut service = Service::new(names(kind, 120_000), bytes);
+            (service.begins, service.uneven) = (true, true);
+            service.round = Some(Duration::from_millis(1));
+            let store = Wide(service, wide);
+            let mut listed = Vec::new();
+            let all = engine::enumerate_prefix(&store, "p/", concurrency, None, |entry| {
+                listed.push(entry.key);
+                Ok(())
+            });
+            all.await.unwrap();
+            exact(&store.0, "p/", listed, kind);
+            let peak = store.0.peak.get();
+            assert!((least..=most).contains(&peak), "{kind} {wide:?}: {peak}");
+        }
+    }
+}
+
+/// New connections pay if the service takes long for a page, and less if it is far away.
+#[test]
+fn new_connections_are_weighed_by_what_was_measured() {
+    let ms = Duration::from_millis;
+    let weighed = |round: Option<u64>, pages: &[(u64, bool)]| {
+        let mut ranges = Ranges::new("", Order::Bytes, 64, Starts::default());
+        for (took, opened) in pages {
+            ranges.weigh(round.map(ms), ms(*took), *opened);
+        }
+        [ranges.cold, ranges.part].map(|keys| keys.round() as i64)
+    };
+    let most = [4000, 1500];
+    for (round, took, found) in [
+        // Nothing is known, or the page was there already.
+        (None, 200, most),
+        (Some(160), 1, most),
+        (Some(160), 220, most),
+        (Some(160), 650, [1354, 508]),
+        (Some(33), 260, [698, 500]),
+        (Some(55), 950, [500, 500]),
+        (Some(1), 30, [500, 500]),
+    ] {
+        assert_eq!(weighed(round, &[(took, false)]), found, "{round:?} {took}");
+        // It makes no difference if a connection was opened first, or if a later page
+        // takes longer.
+        let opened = (took + 3 * round.unwrap_or(0), true);
+        assert_eq!(weighed(round, &[opened]), found, "{round:?} {took}");
+        for later in [took + 30, 3 * took] {
+            let pages = [(took, false), (later, false)];
+            assert_eq!(weighed(round, &pages), found, "{round:?} {took} {later}");
+        }
+    }
+    let after: Vec<_> = (1..4).map(|k| format!("p/{k}")).collect();
+    let mut ranges = Ranges::new("p/", Order::Bytes, 3, Starts { after, each: 1 });
+    let opens = |ranges: &mut Ranges| -> Vec<_> {
+        let requests = ranges.requests().into_iter();
+        requests
+            .map(|(request, opens)| (request.id, opens))
+            .collect()
+    };
+    // The first request can find a connection, and those that go on have one.
+    let first = opens(&mut ranges);
+    assert_eq!(
+        first.iter().map(|r| r.1).collect::<Vec<_>>(),
+        [false, true, true]
+    );
+    for (at, (id, _)) in first.into_iter().enumerate() {
+        let next = (at == 0).then(|| "p/0".to_owned());
+        let page = Page {
+            complete: next.is_none(),
+            next,
+            ..Default::default()
+        };
+        ranges.page(id, page.into(), &mut Vec::new()).unwrap();
+    }
+    assert!(opens(&mut ranges).starts_with(&[(0, false)]));
+    // A page over an open connection tells more.
+    let pages = [(4 * 55, true), (950, false), (300, true)];
+    assert_eq!(weighed(Some(55), &pages), [500, 500]);
 }

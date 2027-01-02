@@ -149,6 +149,478 @@ async fn an_upload_succeeds_only_once_all_of_it_was_sent() {
     }
 }
 
+/// What a service does with an upload, in a clock that jumps whenever all wait.
+#[derive(Clone, Copy, Debug)]
+enum Serves {
+    /// It answers so many seconds after it has all.
+    Answers(u64),
+    /// It reads the first bytes and no more.
+    Stuck,
+    /// It reads a little every 50 seconds, until the rest fits in the buffers.
+    Slow,
+    /// It says for so many seconds that it is at work.
+    Works(u64),
+    /// It tells the upload to go on, before it has any of it or once it has all, and no more.
+    SaysGo { before: bool },
+}
+impl Serves {
+    /// The clock stands still once the upload has `begun`.
+    async fn serve(
+        self,
+        connection: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+        size: usize,
+        begun: impl FnOnce(),
+    ) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let sleep = |seconds| tokio::time::sleep(Duration::from_secs(seconds));
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(connection.read_u8().await.unwrap());
+        }
+        begun();
+        let go_ahead = b"HTTP/1.1 100 Continue\r\n\r\n";
+        if matches!(self, Self::SaysGo { before: true }) {
+            connection.write_all(go_ahead).await.unwrap();
+        }
+        let (mut left, mut piece) = (size, vec![0; PIECE]);
+        while left > 0 {
+            let most = left.min(PIECE);
+            left -= connection.read_exact(&mut piece[..most]).await.unwrap();
+            match self {
+                Self::Answers(_) | Self::Works(_) | Self::SaysGo { .. } => {}
+                Self::Stuck => std::future::pending().await,
+                Self::Slow => {
+                    // What the system does in real time takes none in this clock.
+                    thread::sleep(Duration::from_millis(50));
+                    if left > 8 * PIECE {
+                        sleep(50).await;
+                    }
+                }
+            }
+        }
+        // The system can take a moment to confirm the last of it.
+        thread::sleep(Duration::from_millis(50));
+        match self {
+            Self::Answers(seconds) => sleep(seconds).await,
+            Self::Works(seconds) => {
+                for _ in 0..seconds / 20 {
+                    sleep(20).await;
+                    let works = b"HTTP/1.1 102 Processing\r\n\r\n";
+                    connection.write_all(works).await.unwrap();
+                }
+            }
+            Self::SaysGo { before } => {
+                if !before {
+                    connection.write_all(go_ahead).await.unwrap();
+                }
+                sleep(3600).await;
+            }
+            Self::Stuck | Self::Slow => {}
+        }
+        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        connection.write_all(answer).await.unwrap();
+    }
+}
+/// What a service reads at once, and about what it takes before that.
+const PIECE: usize = 64 << 10;
+
+/// Whether the system still has the end at `port` of a connection to `service`, in whatever state.
+/// Only Linux tells. The same port can lead elsewhere as well.
+fn is_held(port: SocketAddr, service: SocketAddr) -> bool {
+    let ends = [port, service].map(|end| {
+        let std::net::IpAddr::V4(ip) = end.ip() else {
+            panic!("{end}");
+        };
+        format!("{:08X}:{:04X}", u32::from_ne_bytes(ip.octets()), end.port())
+    });
+    let all = std::fs::read_to_string("/proc/net/tcp").unwrap_or_default();
+    all.contains(&ends.join(" "))
+}
+
+/// How an upload went.
+struct Went {
+    sent: Result<HttpResponse, ConnectorError>,
+    seconds: u64,
+    /// How many bytes the service could read after that, and whether it heard of a reset.
+    after: usize,
+    reset: bool,
+    /// Whether the system keeps the port of the connection.
+    holds_port: bool,
+}
+/// Send `body` as what `query` says, over TLS or not. Then let go of the connection. A usual
+/// answer takes the service so many seconds, if there was any.
+async fn put(
+    query: &str,
+    (size, body): (usize, SdkBody),
+    service: Serves,
+    (tls, usual): (bool, Option<u64>),
+) -> Went {
+    use tokio::io::AsyncReadExt as _;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // Otherwise, all of the upload may fit in the buffers.
+    let small = socket2::SockRef::from(&listener);
+    small.set_recv_buffer_size(PIECE).unwrap();
+    if cfg!(target_os = "linux") {
+        small.set_tcp_mss(1460).unwrap();
+    }
+    let (mut config, trust) = certified();
+    config.alpn_protocols = Vec::new();
+    let scheme = if tls { "https" } else { "http" };
+    let service_address = listener.local_addr().unwrap();
+    let url = format!("{scheme}://{service_address}/b/k{query}");
+    let over = Arc::new(tokio::sync::Notify::new());
+    let is_over = over.clone();
+    let server = tokio::spawn(async move {
+        let (connection, client) = listener.accept().await.unwrap();
+        let mut connection: Box<dyn Wire> = if tls {
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+            Box::new(acceptor.accept(connection).await.unwrap())
+        } else {
+            Box::new(connection)
+        };
+        tokio::select! {
+            () = async {
+                // Until here, the clock could jump over the time that connecting may take.
+                service.serve(&mut connection, size, tokio::time::pause).await;
+                std::future::pending().await
+            } => {}
+            () = is_over.notified() => {}
+        }
+        let (mut after, mut piece) = (0, vec![0; PIECE]);
+        loop {
+            // If a service has no room for more, macOS often does not tell it of a reset.
+            let wait = Duration::from_secs(if cfg!(target_os = "linux") { 60 } else { 1 });
+            let hears = tokio::time::timeout(wait, connection.read(&mut piece));
+            match hears.await {
+                Ok(Ok(0)) | Err(_) => return (after, false, client),
+                Ok(Ok(read)) => after += read,
+                Ok(Err(error)) => {
+                    let reset = error.kind() == std::io::ErrorKind::ConnectionReset;
+                    return (after, reset, client);
+                }
+            }
+        }
+    });
+    let mut upload = http::Request::put(url).header("content-length", size);
+    if matches!(service, Serves::SaysGo { .. }) {
+        upload = upload.header("expect", "100-continue");
+    }
+    if query.contains("copies") {
+        upload = upload.header("x-amz-copy-source", "b/other");
+    }
+    let upload = HttpRequest::try_from(upload.body(body).unwrap()).unwrap();
+    let client = transport(Default::default(), Some(trust), false);
+    if let Some(usual) = usual {
+        client.answers.add(size as u64, Duration::from_secs(usual));
+    }
+    let client = SharedHttpClient::new(client);
+    let began = Instant::now();
+    let sent = connector(&client).call(upload).await;
+    let seconds = began.elapsed().as_secs();
+    if sent.is_err() {
+        // The end of the connection takes time in which the clock would jump.
+        tokio::time::resume();
+    }
+    drop(client);
+    over.notify_one();
+    let (after, reset, port) = server.await.unwrap();
+    if sent.is_ok() {
+        tokio::time::resume();
+    }
+    // It lets go of the port right after the reset, which may be seen before that.
+    let mut looks = 0;
+    while sent.is_err() && is_held(port, service_address) && looks < 100 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        looks += 1;
+    }
+    let holds_port = is_held(port, service_address);
+    Went {
+        sent,
+        seconds,
+        after,
+        reset,
+        holds_port,
+    }
+}
+trait Wire: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Wire for T {}
+const PART: &str = "?partNumber=1&uploadId=u";
+fn zeros(size: usize) -> (usize, SdkBody) {
+    (size, SdkBody::from(vec![0; size]))
+}
+
+/// A part comes again if the service has it and does not answer for long, and if nothing moves for
+/// 5 minutes. What the service does not have by then, it never gets.
+#[tokio::test]
+async fn a_part_ends_once_nothing_moves_for_it() {
+    let silent = Serves::Answers(3600);
+    for tls in [false, true] {
+        for (size, service, usual, doubled, limit) in [
+            (2 << 20, silent, Some(1), 0, 30),
+            (1000, silent, Some(1), 0, 30),
+            (1000, silent, Some(1), 2, 120),
+            (1000, silent, Some(20), 0, 80),
+            // It looks every 5 seconds.
+            (1000, silent, Some(299), 0, 1200),
+            (1000, silent, None, 0, 1200),
+            // That is no answer.
+            (2 << 20, Serves::SaysGo { before: true }, Some(1), 0, 30),
+            (2 << 20, Serves::SaysGo { before: false }, Some(1), 0, 30),
+            (4 << 20, Serves::Stuck, Some(1), 0, 300),
+        ] {
+            let case = format!("{tls} {size} {service:?} {usual:?} {doubled}");
+            let sends = put(PART, zeros(size), service, (tls, usual));
+            let went = upload_try((doubled, false), Next::Retries, sends).await;
+            let error = went.sent.unwrap_err();
+            assert!(error.is_timeout(), "{error:?}");
+            let text = format!("{:?}", anyhow::Error::from(error));
+            let says = match service {
+                Serves::Stuck => "no data of the upload moved for 300 s".to_owned(),
+                _ => format!("but there was no answer for {limit} s"),
+            };
+            assert!(text.contains(&says), "{case} {text}");
+            // The clock can jump while the system is at work.
+            let took = limit..limit + 30;
+            assert!(took.contains(&went.seconds), "{case} {}", went.seconds);
+            let hears = cfg!(target_os = "linux") || !matches!(service, Serves::Stuck);
+            assert!(went.reset || !hears, "{case}");
+            assert!(went.after <= size / 2, "{case} {}", went.after);
+            assert!(!went.holds_port, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_part_has_as_long_as_is_usual_there_and_longer_each_time() {
+    const MIB: u64 = 1 << 20;
+    let answers = Answers::default();
+    let add = |times, length, took| {
+        for _ in 0..times {
+            answers.add(length, Duration::from_secs(took));
+        }
+    };
+    let limits = |length| {
+        let tries = [0, 1, 2, 3, 4, 40, u32::MAX].map(Doubled);
+        tries.map(|doubled| answers.limit(length, doubled).as_secs())
+    };
+    // Nobody knows yet what is usual. Much shorter ones do not tell.
+    assert_eq!(limits(8 * MIB), [1200; 7]);
+    add(3, 3 * MIB, 1);
+    assert_eq!(limits(8 * MIB), [1200; 7]);
+    assert_eq!(limits(6 * MIB), [30, 60, 120, 240, 300, 300, 1200]);
+    add(1, 8 * MIB, 1);
+    assert_eq!(limits(8 * MIB), [30, 60, 120, 240, 300, 300, 1200]);
+    // A few slow ones are not usual.
+    add(2, 8 * MIB, 50);
+    assert_eq!(limits(MIB)[0], 30);
+    add(30, 8 * MIB, 20);
+    assert_eq!(limits(8 * MIB), [80, 160, 300, 300, 300, 300, 1200]);
+    add(32, 8 * MIB, 100);
+    assert_eq!(limits(8 * MIB), [400, 400, 400, 400, 400, 400, 1200]);
+    add(32, 8 * MIB, 500);
+    assert_eq!(limits(8 * MIB), [1200; 7]);
+    // The last try has as long as any.
+    let doubled = |failed, last| {
+        let part = upload_try((failed, last), Next::Retries, async { Doubled::current() });
+        futures_util::FutureExt::now_or_never(part).unwrap()
+    };
+    assert_eq!(doubled(3, false), Some(Doubled(3)));
+    assert_eq!(doubled(0, true), Some(Doubled(u32::MAX)));
+}
+
+/// Parts that a proxy takes at once and sends on slowly, so that they all wait for each other.
+struct Sent {
+    parts: usize,
+    length: usize,
+    /// How often each of them has failed before.
+    failed: u32,
+    /// The answers come after so many seconds, except for the last ones, which get none.
+    answered_after: u64,
+    unanswered: usize,
+    /// So many of them end after so many seconds.
+    end: (usize, u64),
+}
+/// Another try has to start over, so a part has the time that it needs as far as anybody knows.
+#[tokio::test]
+async fn parts_behind_a_slow_proxy_have_the_time_they_need() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/b/k{PART}", listener.local_addr().unwrap());
+    let (all, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let (mut connection, _) = listener.accept().await.unwrap();
+            let all = all.clone();
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                while let Ok(byte) = connection.read_u8().await {
+                    head.push(byte);
+                    if !head.ends_with(b"\r\n\r\n") {
+                        continue;
+                    }
+                    let length = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                    let length = length.split("content-length: ").nth(1).unwrap();
+                    let length = length.lines().next().unwrap().parse().unwrap();
+                    head.clear();
+                    connection.read_exact(&mut vec![0; length]).await.unwrap();
+                    let (answer, when) = tokio::sync::oneshot::channel::<()>();
+                    all.send(answer).unwrap();
+                    if when.await.is_ok() {
+                        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                        let _ = connection.write_all(answer).await;
+                    }
+                }
+            });
+        }
+    });
+    let send = |client: SharedHttpClient, length, failed| {
+        let upload = http::Request::put(&url).header("content-length", length);
+        let upload = upload.body(SdkBody::from(vec![0; length])).unwrap();
+        let upload = HttpRequest::try_from(upload).unwrap();
+        upload_try((failed, false), Next::Retries, async move {
+            connector(&client).call(upload).await
+        })
+    };
+    let usual = |answered_after, unanswered, end| Sent {
+        parts: 8,
+        length: 1000,
+        failed: 0,
+        answered_after,
+        unanswered,
+        end,
+    };
+    for rounds in [
+        // Nobody knows at first how long it takes, and then it takes long, and one is lost.
+        vec![
+            usual(1000, 0, (0, 0)),
+            usual(50, 0, (0, 0)),
+            usual(50, 0, (0, 0)),
+            usual(50, 0, (0, 0)),
+            usual(50, 0, (0, 0)),
+            usual(50, 1, (1, 200)),
+        ],
+        // A short one is answered first.
+        vec![
+            Sent {
+                parts: 1,
+                length: 499,
+                ..usual(1, 0, (0, 0))
+            },
+            usual(200, 0, (0, 0)),
+        ],
+        // The proxy is quick at first. After the ones that end too early, it is clear that it is
+        // not any more.
+        vec![
+            usual(1, 0, (0, 0)),
+            usual(110, 0, (8, 30)),
+            usual(110, 0, (0, 0)),
+            Sent {
+                failed: 1,
+                ..usual(230, 0, (0, 0))
+            },
+        ],
+    ] {
+        let client = http_client();
+        for Sent {
+            parts,
+            length,
+            failed,
+            answered_after,
+            unanswered,
+            end: (ends, after),
+        } in rounds
+        {
+            let began = Instant::now();
+            let sent = futures_util::future::join_all((0..parts).map(|_| async {
+                let sent = send(client.clone(), length, failed).await;
+                (sent, began.elapsed().as_secs())
+            }));
+            let proxy = async {
+                let mut answers = Vec::new();
+                while answers.len() < parts {
+                    answers.push(requests.recv().await.unwrap());
+                }
+                // The system can take a moment to confirm the last of them.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::time::pause();
+                tokio::time::sleep(Duration::from_secs(answered_after)).await;
+                let unanswered = answers.split_off(parts - unanswered);
+                answers
+                    .into_iter()
+                    .for_each(|answer| answer.send(()).unwrap());
+                unanswered
+            };
+            let (went, unanswered) = tokio::join!(sent, proxy);
+            tokio::time::resume();
+            drop(unanswered);
+            let ended: Vec<_> = went.iter().filter(|(sent, _)| sent.is_err()).collect();
+            assert_eq!(ended.len(), ends, "{answered_after} {ended:?}");
+            for (_, took) in ended {
+                assert!((after..after + 30).contains(took), "{after} {took}");
+            }
+        }
+        // The client still works after that.
+        let (sent, ()) = tokio::join!(send(client, 1000, 0), async {
+            requests.recv().await.unwrap().send(()).unwrap();
+        });
+        sent.unwrap();
+    }
+}
+
+/// Also if syq itself has nothing more to send for now.
+#[tokio::test]
+async fn a_part_that_got_stuck_ends_whatever_its_source_does() {
+    // The system takes all of this, and more of it than the service.
+    let some = http_body::Frame::data(bytes::Bytes::from(vec![0; 650_000]));
+    let some = futures_util::stream::iter([Ok::<_, std::io::Error>(some)]);
+    let some = futures_util::StreamExt::chain(some, futures_util::stream::pending());
+    let some = SdkBody::from_body_1_x(http_body_util::StreamBody::new(some));
+    let went = put(PART, (4 << 20, some), Serves::Stuck, (false, Some(1))).await;
+    let text = format!("{:?}", anyhow::Error::from(went.sent.unwrap_err()));
+    assert!(
+        text.contains("no data of the upload moved for 300 s"),
+        "{text}"
+    );
+}
+
+/// It can take any time as long as something moves, or as syq has nothing to send. Other
+/// requests have no such limit, and no connection with an answer ends with a reset.
+#[tokio::test]
+async fn what_moves_goes_on() {
+    // As the file gives it, it takes longer than that.
+    let waits = futures_util::stream::iter(0..4);
+    let waits = futures_util::StreamExt::then(waits, |_| async {
+        tokio::time::sleep(Duration::from_secs(400)).await;
+        let piece = bytes::Bytes::from(vec![0; 1 << 20]);
+        Ok::<_, std::io::Error>(http_body::Frame::data(piece))
+    });
+    let waits = http_body_util::StreamBody::new(waits);
+    let waits = (4 << 20, SdkBody::from_body_1_x(waits));
+    for (query, body, service, least) in [
+        (PART, zeros(2 << 20), Serves::Answers(25), 25),
+        (PART, zeros(2 << 20), Serves::Works(300), 300),
+        (PART, zeros(2 << 20), Serves::Slow, 1000),
+        (PART, waits, Serves::Answers(1), 1600),
+        ("", zeros(2 << 20), Serves::Answers(3600), 3600),
+        (
+            "?partNumber=1&uploadId=u&copies",
+            zeros(0),
+            Serves::Answers(300),
+            300,
+        ),
+    ] {
+        let sends = put(query, body, service, (false, Some(1)));
+        let went = upload_try((0, false), Next::Retries, sends).await;
+        assert!(went.sent.is_ok(), "{query} {service:?} {:?}", went.sent);
+        assert!(
+            went.seconds >= least,
+            "{query} {service:?} {}",
+            went.seconds
+        );
+        assert!(!went.reset, "{query} {service:?}");
+    }
+}
+
 /// A small upload can come in pieces as well, as with a limited rate. The service has it once it
 /// has the last one.
 #[cfg(target_os = "linux")]
@@ -177,7 +649,7 @@ async fn an_upload_is_there_once_its_last_piece_is() {
             upload = upload.header("content-length", 1000 * pieces);
         }
         let mut upload = HttpRequest::try_from(upload.body(body).unwrap()).unwrap();
-        let counted = in_flight(&mut upload, None).unwrap();
+        let counted = in_flight(&mut upload, None);
         let InFlight::Upload(state) = &counted else {
             panic!("it is no upload");
         };
@@ -547,6 +1019,82 @@ async fn a_request_that_could_have_a_body_says_that_it_has_none() {
     let heads = heads.join().unwrap();
     let says = heads.map(|head| head.matches("\r\ncontent-length: 0\r\n").count());
     assert_eq!(says, [1, 1, 0]);
+}
+
+/// AWS hears that the contents of a larger upload follow. Others were no faster with that.
+#[test]
+fn larger_uploads_to_aws_are_announced() {
+    const AWS: &str = "https://s3.eu-central-1.amazonaws.com/bucket/object";
+    // As the SDK names it unless the user names an endpoint.
+    const BUCKET: &str = "https://a.bucket.s3.eu-central-1.amazonaws.com/object";
+    let part = format!("{AWS}?partNumber=1&uploadId=x");
+    for (method, url, length, announced) in [
+        ("PUT", AWS, 2 << 20, true),
+        ("PUT", BUCKET, 2 << 20, true),
+        ("PUT", &part, 8 << 20, true),
+        ("PUT", AWS, (2 << 20) - 1, false),
+        ("POST", AWS, 2 << 20, false),
+        ("PUT", "https://storage.googleapis.com/b/o", 8 << 20, false),
+        ("PUT", "http://127.0.0.1:9000/bucket/object", 8 << 20, false),
+    ] {
+        let request = http::Request::builder().method(method).uri(url);
+        let request = request.header("content-length", length);
+        let mut request = request.body(SdkBody::empty()).unwrap();
+        announce(&mut request);
+        let says = request
+            .headers()
+            .get("expect")
+            .map(|value| value.as_bytes());
+        let go_ahead = announced.then_some(&b"100-continue"[..]);
+        assert_eq!(says, go_ahead, "{method} {url} {length}");
+    }
+    // What the user asks for is signed as it is.
+    let request = http::Request::put(AWS).header("content-length", 2 << 20);
+    let request = request.header("expect", "100-Continue");
+    let mut request = request.body(SdkBody::empty()).unwrap();
+    announce(&mut request);
+    let says: Vec<_> = request.headers().get_all("expect").iter().collect();
+    assert_eq!(says, ["100-Continue"]);
+}
+
+/// The contents of an upload follow at once, also if the service says that it expects them. That
+/// is not its answer, and the connection goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_go_ahead_is_no_answer() {
+    const SIZE: usize = 3 << 20;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/bucket/object", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut connection, _) = listener.accept().unwrap();
+        // It may say so before or after it has all, or not at all.
+        for (before, after) in [(true, false), (false, true), (false, false)] {
+            let head = request(&mut connection).unwrap().to_ascii_lowercase();
+            assert!(head.contains("\r\nexpect: 100-continue\r\n"), "{head}");
+            let go_ahead = b"HTTP/1.1 100 Continue\r\n\r\n";
+            if before {
+                connection.write_all(go_ahead).unwrap();
+            }
+            connection.read_exact(&mut vec![0; SIZE]).unwrap();
+            if after {
+                connection.write_all(go_ahead).unwrap();
+            }
+            let answer = b"HTTP/1.1 200 OK\r\nETag: x\r\nContent-Length: 0\r\n\r\n";
+            connection.write_all(answer).unwrap();
+        }
+    });
+    let client = http_client();
+    for _ in 0..3 {
+        let upload = http::Request::put(&url)
+            .header("content-length", SIZE)
+            .header("expect", "100-continue")
+            .body(SdkBody::from(vec![0; SIZE]))
+            .unwrap();
+        let sent = connector(&client).call(HttpRequest::try_from(upload).unwrap());
+        let answer = sent.await.unwrap();
+        assert_eq!(answer.status().as_u16(), 200);
+        assert_eq!(answer.headers().get("etag"), Some("x"));
+    }
+    server.join().unwrap();
 }
 
 /// Plain HTTP S3 requests must not trigger system certificate loading, while

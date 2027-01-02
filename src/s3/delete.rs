@@ -24,6 +24,36 @@ type Outcome = std::result::Result<u64, Failure>;
 pub(super) struct Target {
     pub key: String,
     pub version: Option<String>,
+    /// Delete the object only if it still has this ETag. Only if it is deleted by itself
+    /// ([`checks_each`]).
+    pub etag: Option<String>,
+}
+
+/// Whether a service is to delete each of so many objects by itself, and only if it has the
+/// ETag that it should. That is only where it takes no longer than batches without.
+///
+/// Tigris and Cloudflare check the ETag for one object, and ignore it in a batch. Tigris is
+/// faster one at a time, but Cloudflare is slower. AWS checks it in both, but takes twice as
+/// long for such a batch: 1.4 s for 1,000 objects, which took 0.6 s one at a time. Google
+/// ignores it, or refuses a batch with any. Backblaze refuses it, but ignores it in a batch.
+/// Directory buckets of AWS have not been tested.
+pub(super) fn checks_each(
+    options: &super::Options,
+    objects: usize,
+    requests: &crate::deletion::Concurrency,
+) -> bool {
+    /// With more objects, one at a time is slower on AWS than batches without a check.
+    const FEW: usize = 2000;
+    let aws = super::listing::aws_bucket(options.endpoint.as_deref(), &options.bucket);
+    requests.maximum >= tuning::INITIAL_REQUESTS && (options.is_tigris() || aws && objects <= FEW)
+}
+
+impl Target {
+    /// Whether an error with this `code` says that there is nothing left to delete. A
+    /// service says so only if it was to check the ETag.
+    fn is_gone(&self, code: Option<&str>) -> bool {
+        self.etag.is_some() && code == Some("NoSuchKey")
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -34,6 +64,8 @@ pub(super) struct Failure {
     pub os_kind: Option<&'static str>,
     // Counts bulk operations; SDK transport retries remain internal.
     pub attempts: u64,
+    /// The object does not have the ETag that it was to be deleted with.
+    pub changed: bool,
     bulk_retry: bool,
     throttled: bool,
 }
@@ -46,9 +78,20 @@ impl Failure {
             retryable,
             os_kind,
             attempts: 1,
+            changed: false,
             bulk_retry: false,
             throttled: super::retry::throttled(code, status),
         }
+    }
+    /// For one object that was to be deleted only if it has an ETag, if that is so.
+    fn for_deletion_of(mut self, target: &Target, code: Option<&str>) -> Self {
+        if target.etag.is_some() {
+            self.changed = code == Some("PreconditionFailed");
+            // Someone replaced or deleted the object at the same time. Another try shows
+            // what is there now.
+            self.bulk_retry |= code == Some("ConditionalRequestConflict");
+        }
+        self
     }
     pub fn preserved_marker() -> Self {
         Self {
@@ -60,6 +103,7 @@ impl Failure {
             retryable: "unknown",
             os_kind: None,
             attempts: 0,
+            changed: false,
             bulk_retry: false,
             throttled: false,
         }
@@ -262,6 +306,7 @@ impl Deleter<'_> {
             .bucket(self.bucket)
             .key(&target.key)
             .set_version_id(target.version.clone())
+            .set_if_match(target.etag.clone())
             .send();
         let result = if self.individual {
             super::authorization::deleting(send).await
@@ -282,11 +327,18 @@ impl Deleter<'_> {
                     Ok(1)
                 }
             }
-            Err(error) => Err(Failure::new(
-                format!("{}: {error}", client::failure("S3 removal", &error)),
-                error.as_service_error().and_then(|e| e.code()),
-                error.raw_response().map(|r| r.status().as_u16()),
-            )),
+            Err(error) => {
+                let code = error.as_service_error().and_then(|e| e.code());
+                if target.is_gone(code) {
+                    return Ok(1);
+                }
+                let failure = Failure::new(
+                    format!("{}: {error}", client::failure("S3 removal", &error)),
+                    code,
+                    error.raw_response().map(|r| r.status().as_u16()),
+                );
+                Err(failure.for_deletion_of(target, code))
+            }
         }
     }
 

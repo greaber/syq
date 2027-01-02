@@ -43,8 +43,12 @@ use std::{
     ops::Bound::{Excluded, Unbounded},
     ops::RangeInclusive,
     pin::Pin,
+    time::Duration,
 };
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+use tokio::{
+    sync::mpsc::{unbounded_channel, UnboundedReceiver},
+    time::Instant,
+};
 
 /// Keys in a full page.
 const PAGE: usize = 1000;
@@ -55,14 +59,24 @@ const SPARE: usize = 16;
 /// The fewest keys to ask for. A smaller page would not arrive any sooner.
 const LEAST: usize = 250;
 /// Guesses that may be open at the start. Each that proves right allows more.
-const GUESSES: usize = 8;
-const MORE_GUESSES: usize = 4;
-/// Keys that a guess should find, if the listing can send enough requests.
-/// More than a page, since the last page of a range is rarely full.
-const PART: f64 = 1.5 * PAGE as f64;
+const GUESSES: usize = 32;
+const MORE_GUESSES: usize = 8;
+/// Guesses that may come to nothing, beside as many as the pages that brought keys.
+const WASTED: usize = 32;
+/// Requests for the names of directories, beside two for each such page.
+const PROBES: usize = 16;
+/// Keys that a guess should find, if the listing can send enough requests. Names are not
+/// spread evenly, so with fewer to each, fewer ranges have to go on for another page.
+/// That pays if new connections do, and otherwise not: the last page of a range is rarely
+/// full.
+const PART: RangeInclusive<f64> = 0.5..=1.5;
 /// Keys that arrive over a connection in use while a new one is opened, and brought
-/// up to speed for its first page.
-const COLD: f64 = 4.0 * PAGE as f64;
+/// up to speed for its first page. From a far and fast service it is several pages, and
+/// less than one from a service that takes its time for each page. That costs more.
+const COLD: RangeInclusive<f64> = 0.5..=4.0;
+/// Round trips to open a connection, and about how many more until it has brought a page.
+const OPENS: f64 = 3.0;
+const SPEEDS_UP: f64 = 2.5;
 /// Keys to a directory, on average, that make a request for its neighbours
 /// worthwhile.
 const DENSE: u32 = 50;
@@ -575,6 +589,13 @@ struct Ranges {
     /// Keys that guesses should have brought lately, and those that came.
     hoped: f64,
     came: f64,
+    /// See [`PART`] and [`COLD`], in keys. Until they are known, new connections are
+    /// taken to cost much.
+    part: f64,
+    cold: f64,
+    /// The shortest time it took until a page began to arrive, in seconds, over a
+    /// connection in use, and without the time to open it over a new one.
+    begins: [f64; 2],
 }
 
 impl Ranges {
@@ -624,7 +645,31 @@ impl Ranges {
             places: Vec::new(),
             hoped: 0.0,
             came: 0.0,
+            part: PART.end() * PAGE as f64,
+            cold: COLD.end() * PAGE as f64,
+            begins: [f64::INFINITY; 2],
         }
+    }
+
+    /// Weigh new connections by how long a round trip takes, and how long the service took
+    /// to begin a page, for which a connection may have been `opened`.
+    fn weigh(&mut self, round: Option<Duration>, took: Duration, opened: bool) {
+        let (round, mut took) = (round.map(|round| round.as_secs_f64()), took.as_secs_f64());
+        // A page that was there already says nothing.
+        let Some(round) = round.filter(|round| took >= *round) else {
+            return;
+        };
+        if opened {
+            took = (took - OPENS * round).max(round);
+        }
+        let shortest = &mut self.begins[usize::from(opened)];
+        *shortest = shortest.min(took);
+        let begins = self.begins.into_iter().find(|begins| begins.is_finite());
+        let pages = (OPENS + SPEEDS_UP) * round / begins.unwrap_or(took).max(1e-3);
+        let cold = pages.clamp(*COLD.start(), *COLD.end());
+        self.cold = cold * PAGE as f64;
+        self.part =
+            PAGE as f64 * (cold * PART.end() / COLD.end()).clamp(*PART.start(), *PART.end());
     }
 
     fn id(&mut self) -> usize {
@@ -704,14 +749,20 @@ impl Ranges {
 
     /// Take objects of a page while the rest is on its way. They are reported at once.
     /// Guesses go on from the first of them, and a marker among these has to come before
-    /// what those find.
-    fn begun(&mut self, turn: (usize, usize), begun: Begun, found: &mut Vec<Piece>) -> Result<()> {
+    /// what those find. Returns whether there can be other requests to send now.
+    fn begun(
+        &mut self,
+        turn: (usize, usize),
+        begun: Begun,
+        found: &mut Vec<Piece>,
+    ) -> Result<bool> {
         let asked = |range: &Range| (range.id, range.turn) == turn;
         // One that is given up leaves its keys to the one before it, as one that ends
         // leaves them to the next.
         let Some(at) = self.ranges.iter().position(asked) else {
-            return Ok(());
+            return Ok(false);
         };
+        let ranges = self.ranges.len();
         let mut objects = begun.objects;
         ensure!(
             objects.keys().all(|key| key.starts_with(&self.prefix)),
@@ -722,7 +773,7 @@ impl Ranges {
         check_size(self.ranges[at].told)?;
         if self.ranges[at].first.is_none() && !self.starts_with(at, &objects) {
             self.drop_guess(at);
-            return Ok(());
+            return Ok(true);
         }
         if self.begins_later(at, &objects) {
             return Err(Misfit::of(&objects, false));
@@ -735,12 +786,12 @@ impl Ranges {
             last.clone_into(&mut range.passed);
         }
         if range.state == State::Ending {
-            return Ok(());
+            return Ok(false);
         }
         range.final_page = !begun.more;
         if !range.held.is_empty() {
             range.held.push(objects);
-            return Ok(());
+            return Ok(false);
         }
         // If the page before had to be asked for again and was shorter, some of these are
         // reported already.
@@ -753,7 +804,7 @@ impl Ranges {
         self.proved(at, own, !over && begun.more);
         if over && own == 0 && at > 0 && self.ranges[at].bare() {
             self.give_up(at);
-            return Ok(());
+            return Ok(true);
         }
         let range = &mut self.ranges[at];
         range.report(objects, found);
@@ -766,7 +817,7 @@ impl Ranges {
             range.learn();
             self.expect_around(at);
         }
-        Ok(())
+        Ok(first || over || self.ranges.len() != ranges)
     }
 
     /// Leave the range `at` its `own` objects, and keep the others while it is unsure
@@ -781,15 +832,16 @@ impl Ranges {
     }
 
     /// Go on with the ranges that hold keys beyond the start of the next one, where that
-    /// has shown its first ones by now, or has failed.
-    fn resume(&mut self, found: &mut Vec<Piece>) -> Result<()> {
+    /// has shown its first ones by now, or has failed. Returns whether any
+    /// has.
+    fn resume(&mut self, found: &mut Vec<Piece>) -> Result<bool> {
         if self.refused {
             // None of the others would be of use.
             let asked = |range: &Range| !range.noted || range.state != State::Ready;
             self.ranges
                 .retain(|range| asked(range) || range.first.is_some());
         }
-        let mut at = 0;
+        let (mut at, mut any) = (0, false);
         while at < self.ranges.len() {
             let waits = |next: &Range| next.noted && next.first.is_none();
             let unsure = self.ranges.get(at + 1).is_some_and(waits);
@@ -797,6 +849,7 @@ impl Ranges {
                 at += 1;
                 continue;
             }
+            any = true;
             let mut over = false;
             for mut objects in std::mem::take(&mut self.ranges[at].held) {
                 if !self.ranges[at].held.is_empty() {
@@ -836,7 +889,7 @@ impl Ranges {
             self.expect_around(at);
             at += 1;
         }
-        Ok(())
+        Ok(any)
     }
 
     /// The listing ends with the range `at`, whose last page had these `objects`. If a
@@ -1311,11 +1364,16 @@ impl Ranges {
             .collect()
     }
 
-    /// The requests there is room for.
-    fn requests(&mut self) -> Vec<Request> {
+    /// The requests there is room for, and whether each needs a new connection. The first
+    /// of all may find that of something before the listing.
+    fn requests(&mut self) -> Vec<(Request, bool)> {
+        let (open, active) = (self.connections.max(1), self.active);
         let requests = self.next_requests();
         self.connections = self.connections.max(self.active);
+        let requests = requests.into_iter().zip(active + 1..);
         requests
+            .map(|(request, active)| (request, active > open))
+            .collect()
     }
 
     fn next_requests(&mut self) -> Vec<Request> {
@@ -1392,7 +1450,7 @@ impl Ranges {
         let goes_on = large && self.ranges.iter().any(|range| range.state == State::Ready);
         for at in 0..self.ranges.len() {
             for (directory, token) in self.unknown(at, large) {
-                let many = self.probes >= 2 * (GUESSES + self.pages);
+                let many = self.probes >= PROBES + 2 * self.pages;
                 if many || self.active + usize::from(goes_on) >= self.most {
                     return;
                 }
@@ -1434,18 +1492,18 @@ impl Ranges {
             .filter(|(_, range)| open(range))
             .map(|(at, range)| (at, range.left))
             .collect();
-        let wasted = self.wrong >= 2 * GUESSES + self.pages;
+        let wasted = self.wrong >= WASTED + self.pages;
         if room == 0 || open.is_empty() || self.refused || wasted {
             return guesses;
         }
         open.sort_by(|a, b| b.1.total_cmp(&a.1));
         let left: f64 = open.iter().map(|(_, left)| left).sum();
         // What is left can come as soon over the connections that are open.
-        let mut known = match left >= COLD * self.connections as f64 {
+        let mut known = match left >= self.cold * self.connections as f64 {
             true => room,
             false => room.min(self.connections.saturating_sub(self.active)),
         };
-        let part = (left / (known + open.len()) as f64).max(PART);
+        let part = (left / (known + open.len()) as f64).max(self.part);
         let (mut levels, mut feelers) = (Vec::new(), Vec::new());
         for (at, left) in open {
             if !self.soon_known(&self.ranges[at]) {
@@ -1472,7 +1530,7 @@ impl Ranges {
         // Few at first, and more once they prove right.
         let unproven = self.ranges.iter().filter(|range| range.hoped > 0.0);
         let allowed = (GUESSES + MORE_GUESSES * self.right)
-            .min((2 * GUESSES + self.pages).saturating_sub(self.wrong))
+            .min((WASTED + self.pages).saturating_sub(self.wrong))
             .saturating_sub(unproven.count());
         let mut room = (room - guesses.len()).min(allowed);
         // Names can be fewer than they seem, as where numbers have no leading
@@ -1539,7 +1597,8 @@ impl std::error::Error for Misfit {}
 enum Answer<F> {
     /// Objects of a page, and the rest of it, which is on its way.
     Begun(Begun, Box<Arriving<F>>),
-    Page(Request, Result<Keys>),
+    /// And when it was asked for, if nothing of it came before.
+    Page(Request, Option<(Instant, bool)>, Result<Keys>),
     Directories(Request, Result<Page>),
 }
 
@@ -1548,6 +1607,8 @@ struct Arriving<F> {
     request: Request,
     told: UnboundedReceiver<Begun>,
     page: Pin<Box<F>>,
+    /// When, and whether a connection was opened for it, until some of it has come.
+    asked: Option<(Instant, bool)>,
     /// What came of it, if objects that were told before have yet to be taken.
     done: Option<Result<Keys>>,
 }
@@ -1566,7 +1627,7 @@ impl<F: Future<Output = Result<Keys>>> Arriving<F> {
                 self.done = done;
                 Answer::Begun(begun, self)
             }
-            (_, Some(page)) => Answer::Page(self.request, page),
+            (_, Some(page)) => Answer::Page(self.request, self.asked, page),
             (_, None) => unreachable!("the page is done"),
         }
     }
@@ -1592,8 +1653,16 @@ pub(super) async fn enumerate(
         let keys = store.keys(prefix, token, after, most, begun).await?;
         check_keys(keys, prefix, token)
     };
+    // Every piece of a page would be far too often to look for more requests to send. But
+    // those that are sent change what is left for others.
+    let mut changed = true;
     while !ranges.done() {
-        for request in ranges.requests() {
+        let requests = match changed {
+            true => ranges.requests(),
+            false => Vec::new(),
+        };
+        changed = !requests.is_empty();
+        for (request, opens) in requests {
             active.push(match &request.directory {
                 Some(_) => Either::Left(async move {
                     let directory = request.directory.as_deref().unwrap_or_default();
@@ -1604,31 +1673,42 @@ pub(super) async fn enumerate(
                     let (begun, told) = unbounded_channel();
                     let (after, token) = (request.after.clone(), request.token.clone());
                     let page = page(after, token, request.most, begun);
+                    let opened = opens || store.round_trip().is_none();
                     let arriving = Arriving {
                         request,
                         told,
                         page: Box::pin(page),
+                        asked: Some((Instant::now(), opened)),
                         done: None,
                     };
                     Either::Right(Box::new(arriving).next())
                 }
             });
         }
-        let Some(answer) = active.next().await else {
+        let Some(mut answer) = active.next().await else {
             break;
         };
+        let asked = match &mut answer {
+            Answer::Begun(_, arriving) => arriving.asked.take(),
+            Answer::Page(_, asked, Ok(_)) => asked.take(),
+            _ => None,
+        };
+        if let Some((asked, opened)) = asked {
+            ranges.weigh(store.round_trip(), asked.elapsed(), opened);
+        }
+        changed |= !matches!(answer, Answer::Begun(..));
         match answer {
             Answer::Begun(begun, arriving) => {
                 let turn = (arriving.request.id, arriving.request.turn);
                 active.push(Either::Right(arriving.next()));
-                ranges.begun(turn, begun, &mut found)?;
+                changed |= ranges.begun(turn, begun, &mut found)?;
             }
             // A policy can refuse these, and nothing depends on them.
             Answer::Directories(request, page) => ranges.named(request.id, page.ok()),
-            Answer::Page(request, Ok(page)) => ranges.page(request.id, page, &mut found)?,
-            Answer::Page(request, Err(error)) => ranges.failed(request.id, error)?,
+            Answer::Page(request, _, Ok(page)) => ranges.page(request.id, page, &mut found)?,
+            Answer::Page(request, _, Err(error)) => ranges.failed(request.id, error)?,
         }
-        ranges.resume(&mut found)?;
+        changed |= ranges.resume(&mut found)?;
         for objects in found.drain(..) {
             emit(objects)?;
         }

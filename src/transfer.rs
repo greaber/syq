@@ -743,6 +743,10 @@ fn initial_fast_workers(
 // receiver-side copy path without shrinking ordinary range requests.
 const LOCAL_FAST_FILE_BYTES: u64 = 64 * 1024;
 
+// A local receiver copies several files up to this size for one request.
+// Copying a larger one takes so long that a request of its own costs little.
+const LOCAL_GROUPED_FILE_BYTES: u64 = 512 * 1024;
+
 // Do not pause a scan waiting for batches on a network or unknown
 // filesystem. The destination's network hint alone can be false for both
 // a local filesystem and an unrecognized one.
@@ -840,6 +844,9 @@ struct SmallFileCopies {
     checked_from: Option<u64>,
     /// Where the receiver may read ordinary files itself, without cloning.
     read_from: Option<u64>,
+    /// Where it copies several files of up to `LOCAL_GROUPED_FILE_BYTES` for
+    /// one request, in the kernel if it can.
+    grouped_from: Option<u64>,
 }
 
 /// The receiver's account on the destination's filesystem, and the device of that
@@ -4346,6 +4353,8 @@ fn run_transfer(
                         cached_clone_staging: false,
                         fast_batch_files,
                         one_request: false,
+                        grouped: false,
+                        grouped_budget: WorkBudget::grouped_files(),
                         staged_apart: false,
                         answered: std::time::Instant::now(),
                         batch_budget: match control {
@@ -5840,26 +5849,26 @@ fn run_transfer(
                         && Some(&source.device) == opts.numbered_destination.get()))
         })
         .map(|source| source.device);
-    // With only one or two workers, sending the data lets us overlap
-    // reading the next files with the receiver's writes of earlier ones.
-    let read_from = local_source
+    let grouped_from = local_source
         .filter(|_| {
-            maximum_workers > 2
-                && initial_destination_filesystem
-                    .as_ref()
-                    .is_some_and(|fs| !fs.synchronous)
+            initial_destination_filesystem
+                .as_ref()
+                .is_some_and(|fs| !fs.synchronous)
                 && opts.copy_policy(bwlimit.is_some()).prefer_whole_files()
-                && !clones_small
                 && !opts.sparse
                 && !opts.inplace
                 && !opts.removes_sources()
         })
         .map(|source| source.device);
-    if clones_small || checked_from.is_some() || read_from.is_some() {
+    // With only one or two workers, sending the data lets us overlap
+    // reading the next files with the receiver's writes of earlier ones.
+    let read_from = grouped_from.filter(|_| maximum_workers > 2 && !clones_small);
+    if clones_small || checked_from.is_some() || grouped_from.is_some() {
         let _ = opts.small_file_copies.set(SmallFileCopies {
             clone_all: clones_small,
             checked_from,
             read_from,
+            grouped_from,
         });
     }
     #[cfg(debug_assertions)]

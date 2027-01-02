@@ -66,6 +66,8 @@ struct Entry {
     version: Option<String>,
     marker: bool,
     selector: u64,
+    /// What a listing or a HEAD showed of it. Only for a move, whose sources can change.
+    looks: Option<Box<client::Looks>>,
 }
 impl Entry {
     fn kind(&self) -> &'static str {
@@ -74,6 +76,22 @@ impl Entry {
         } else {
             "file"
         }
+    }
+    /// A hash of its looks, for `list_for_move`. Some services quote an ETag in one
+    /// answer and not in another.
+    fn state(&self) -> u64 {
+        let looks = self.looks.as_deref();
+        let size = looks.map_or(0, |looks| looks.size);
+        let modified = looks.and_then(|looks| looks.modified);
+        let (seconds, nanoseconds) = modified.unwrap_or_default();
+        let etag = looks.and_then(|looks| looks.etag.as_deref());
+        let etag = etag.unwrap_or_default();
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&size.to_le_bytes());
+        hasher.update(&seconds.to_le_bytes());
+        hasher.update(&nanoseconds.to_le_bytes());
+        hasher.update(etag.trim_matches('"').as_bytes());
+        u64::from_le_bytes(hasher.finalize().as_bytes()[..8].try_into().unwrap())
     }
 }
 
@@ -131,6 +149,7 @@ async fn versions(
                 version: Some(version.into()),
                 marker,
                 selector: 0,
+                looks: None,
             });
         }
         // Versions that are not listed would stay behind unnoticed.
@@ -192,7 +211,7 @@ impl Intercept for SkipUnusedHeaders {
     }
 }
 
-async fn present(client: &Client, bucket: &str, key: &str) -> Result<bool> {
+async fn present(client: &Client, bucket: &str, key: &str) -> Result<Option<client::Looks>> {
     match client
         .head_object()
         .bucket(bucket)
@@ -202,13 +221,17 @@ async fn present(client: &Client, bucket: &str, key: &str) -> Result<bool> {
         .send()
         .await
     {
-        Ok(_) => Ok(true),
+        Ok(head) => Ok(Some(client::Looks {
+            size: head.content_length().unwrap_or(0).try_into().unwrap_or(0),
+            modified: head.last_modified().map(|t| (t.secs(), t.subsec_nanos())),
+            etag: head.e_tag().map(Into::into),
+        })),
         Err(error)
             if error
                 .raw_response()
                 .is_some_and(|r| r.status().as_u16() == 404) =>
         {
-            Ok(false)
+            Ok(None)
         }
         Err(error) => {
             let message = client::failure("resolve S3 removal key", &error);
@@ -250,8 +273,14 @@ struct Lookup<'a> {
     /// The bucket key that selectors are relative to.
     base: String,
     requests: Arc<tuning::Budget>,
+    /// Knows how far away the service is.
+    ahead: &'a client::Ahead,
     /// Another machine signs the requests.
     authorization: Option<&'a Arc<Authorization>>,
+    /// Whether a move has looked up the same before its copy, and whether the service has
+    /// renamed objects for that.
+    again: bool,
+    renamed: bool,
 }
 
 /// What one selector selects.
@@ -266,6 +295,7 @@ impl<'a> Lookup<'a> {
         args: &'a Args,
         client: &'a Client,
         endpoint: Option<&'a str>,
+        control: &'a tuning::ControlSamples,
         authorization: Option<&'a Arc<Authorization>>,
     ) -> Result<Self> {
         let base = local::key_path(
@@ -290,7 +320,10 @@ impl<'a> Lookup<'a> {
             endpoint,
             base,
             requests: Arc::new(requests),
+            ahead: &control.ahead,
             authorization,
+            again: false,
+            renamed: false,
         })
     }
 
@@ -343,6 +376,7 @@ impl<'a> Lookup<'a> {
         } else {
             format!("{key}/")
         };
+        let mut looks = None;
         let exact = !directory
             && if use_versions {
                 listed.iter().any(|e| {
@@ -350,12 +384,15 @@ impl<'a> Lookup<'a> {
                 })
             } else {
                 let slot = self.requests.acquire().await;
-                slot.run(present(client, bucket, &key)).await?
+                looks = slot.run(present(client, bucket, &key)).await?;
+                looks.is_some()
             };
         if use_versions && exact_version.is_none() && !exact {
             listed.extend(versions(client, &self.requests, bucket, &prefix, false).await?);
         }
-        if !directory && !exact && exact_version.is_none() {
+        // After the copy of a move, it is known that the selector named an object. That can
+        // be gone, and something be beneath its name.
+        if !directory && !exact && exact_version.is_none() && !self.again {
             let has_children = if use_versions {
                 listed.iter().any(|e| e.key.starts_with(&prefix))
             } else {
@@ -379,17 +416,23 @@ impl<'a> Lookup<'a> {
                     options.concurrency.min(self.requests.capacity()),
                     client::ListOptions {
                         requests: Some(&self.requests),
+                        // Nothing else has to tell them from others.
+                        retain: match args.native.move_fd {
+                            Some(_) => client::Retain::Looks,
+                            None => client::Retain::Size,
+                        },
+                        ahead: Some(self.ahead),
                         ..Default::default()
                     },
                 )
                 .await?
-                .into_objects()
-                .into_iter()
-                .map(|(key, _)| Entry {
+                .into_looks()
+                .map(|(key, looks)| Entry {
                     key,
                     version: None,
                     marker: false,
                     selector: 0,
+                    looks,
                 })
                 .collect();
                 anyhow::ensure!(
@@ -414,6 +457,9 @@ impl<'a> Lookup<'a> {
                     version: None,
                     marker: false,
                     selector: 0,
+                    looks: looks
+                        .filter(|_| args.native.move_fd.is_some())
+                        .map(Box::new),
                 });
             }
         }
@@ -450,6 +496,10 @@ async fn plan(
             kind,
             entries: selected,
         } = resolved?;
+        if lookup.renamed && !exists {
+            // That is no source that could not be found.
+            continue;
+        }
         if exists {
             summary.selectors_resolved += 1;
         } else {
@@ -545,10 +595,11 @@ fn finished(
     }
 }
 
-/// For `rm --move-fd`: list the keys the selectors select now, then wait for
-/// `syq mv`'s copy. Returns those that it copied, or None when the move gave
-/// up, so nothing is removed.
-fn list_for_move(args: &Args, fd: i32) -> Result<Option<Listed>> {
+/// For `rm --move-fd`: list the objects the selectors select now, then wait for
+/// `syq mv`'s copy. Returns those that it copied, with their [`Entry::state`], or None
+/// when the move gave up, so nothing is removed. Also tells whether the service has
+/// renamed others.
+fn list_for_move(args: &Args, fd: i32) -> Result<Option<(Listed<u64>, bool)>> {
     let socket = crate::rm::move_socket(fd)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -566,7 +617,7 @@ fn list_for_move(args: &Args, fd: i32) -> Result<Option<Listed>> {
         )));
         let (client, _, _) = client::connect_authorized(
             &mut options,
-            control,
+            control.clone(),
             uploads,
             authorization.clone(),
             outage,
@@ -588,14 +639,14 @@ fn list_for_move(args: &Args, fd: i32) -> Result<Option<Listed>> {
             elapsed_ms: 0,
         };
         let endpoint = options.endpoint.as_deref();
-        let lookup = Lookup::new(args, &client, endpoint, authorization.as_ref())?;
+        let lookup = Lookup::new(args, &client, endpoint, &control, authorization.as_ref())?;
         let entries = plan(&lookup, &progress, &mut summary).await?;
         if let Some(authorization) = &authorization {
             authorization.finish().await?;
         }
         let mut keys = Listed::default();
         for entry in entries {
-            keys.insert(object_key(&entry.key));
+            keys.insert_with(object_key(&entry.key), entry.state());
         }
         anyhow::Ok(keys)
     })?;
@@ -604,18 +655,23 @@ fn list_for_move(args: &Args, fd: i32) -> Result<Option<Listed>> {
     crate::rm::listed_then_wait(socket, keys)
 }
 
+/// The keys of the markers of the directories that `key` is in, or is the marker of.
+fn directories_of(key: &str) -> impl Iterator<Item = &str> {
+    key.match_indices('/').map(|(end, _)| &key[..=end])
+}
+
 /// For `rm --move-fd`: split planned entries into those to remove, which
-/// `listed` holds, and the keys created since or not copied, which stay. A
-/// directory marker stays too while it holds such a key.
-fn split_listed(entries: Vec<Entry>, listed: &Listed) -> (Vec<Entry>, Vec<String>) {
+/// `listed` holds, and the keys created or replaced since or not copied, which
+/// stay. A directory marker stays too while it holds such a key.
+///
+/// An object that was replaced between the first listing and the copy stays although
+/// it was copied. If it was replaced after that, the copy has the former contents.
+fn split_listed(entries: Vec<Entry>, listed: &Listed<u64>) -> (Vec<Entry>, Vec<String>) {
     let (listed_entries, new): (Vec<_>, Vec<_>) = entries
         .into_iter()
-        .partition(|entry| listed.contains(&object_key(&entry.key)));
+        .partition(|entry| listed.get(&object_key(&entry.key)) == Some(&entry.state()));
     let new = new.into_iter().map(|entry| entry.key).collect::<Vec<_>>();
-    let holding = new
-        .iter()
-        .flat_map(|key| key.match_indices('/').map(|(end, _)| &key[..=end]))
-        .collect::<HashSet<_>>();
+    let holding: HashSet<_> = new.iter().flat_map(|key| directories_of(key)).collect();
     let remove = listed_entries
         .into_iter()
         .filter(|entry| !holding.contains(entry.key.as_str()))
@@ -625,13 +681,16 @@ fn split_listed(entries: Vec<Entry>, listed: &Listed) -> (Vec<Entry>, Vec<String
 
 pub(super) fn run(args: Args) -> Result<i32> {
     let writer = crate::results::start(&args, RunMode::Rm)?;
-    let listed = match args.native.move_fd {
+    let (listed, renamed) = match args.native.move_fd {
         Some(fd) => match list_for_move(&args, fd)? {
-            Some(listed) => Some(listed),
+            Some((listed, renamed)) => (Some(listed), renamed),
             None => return Ok(0),
         },
-        None => None,
+        None => (None, false),
     };
+    // Nothing is to be removed if the service has renamed everything that was copied.
+    // Otherwise, what is still there has yet to be reported as kept.
+    let nothing_left = renamed && listed.as_ref().is_some_and(Listed::is_empty);
     let mut kept = crate::rm::Kept::default();
     let mut progress = Progress::new(
         !args.quiet && !args.no_progress && !args.dry_run,
@@ -678,8 +737,12 @@ pub(super) fn run(args: Args) -> Result<i32> {
                 progress.println(&note);
             }
             let endpoint = options.endpoint.as_deref();
-            let lookup = Lookup::new(&args, &client, endpoint, authorization.as_ref())?;
-            let planned = plan(&lookup, &progress, &mut summary).await;
+            let mut lookup = Lookup::new(&args, &client, endpoint, &control, authorization.as_ref())?;
+            (lookup.again, lookup.renamed) = (listed.is_some(), renamed);
+            let planned = match nothing_left {
+                true => Ok(Vec::new()),
+                false => plan(&lookup, &progress, &mut summary).await,
+            };
             let mut entries = planned.map_err(listing::before_deleting)?;
             if let Some(listed) = &listed {
                 let (remove, new) = split_listed(entries, listed);
@@ -714,17 +777,30 @@ pub(super) fn run(args: Args) -> Result<i32> {
                 );
                 Ok(())
             };
+            // Another program can still replace an object of a move. Another machine signs
+            // for a deletion without this.
+            let concurrency = crate::deletion::Concurrency::s3(&args);
+            let conditional = listed.is_some()
+                && authorization.is_none()
+                && delete::checks_each(&options, entries.len(), &concurrency);
             let deleter = delete::Deleter {
                 client: &client,
                 bucket: &options.bucket,
-                concurrency: crate::deletion::Concurrency::s3(&args),
-                individual: args.storage.remove.individual_deletes(&options, authorization.is_some()),
+                concurrency,
+                individual: conditional
+                    || args.storage.remove.individual_deletes(&options, authorization.is_some()),
                 retries: options.retries,
             };
             let identify = |entry: &Entry| delete::Target {
                 key: entry.key.clone(),
                 version: entry.version.clone(),
+                etag: entry
+                    .looks
+                    .as_ref()
+                    .filter(|_| conditional)
+                    .and_then(|looks| looks.etag.as_deref().map(Into::into)),
             };
+
             if args.dry_run {
                 for entry in &entries {
                     check()?;
@@ -737,12 +813,62 @@ pub(super) fn run(args: Args) -> Result<i32> {
                 deleting.set(true);
                 outage.start();
                 let split = entries.partition_point(|e| !e.marker);
-                let (data, markers) = entries.split_at(split);
-                deleter
-                    .run(data, identify, &check, |entry, result| {
-                        finished(&args, &progress, &mut summary, entry, result);
-                    })
-                    .await?;
+                let markers = entries.split_off(split);
+                // Whether a directory's marker goes depends on what is in the directory. All
+                // go at once: one that is itself replaced just then leaves those above it
+                // without protection, which would take a round for each level.
+                if conditional {
+                    entries.sort_by_key(|e| e.key.ends_with('/'));
+                }
+                let first = match conditional {
+                    true => entries.partition_point(|e| !e.key.ends_with('/')),
+                    false => entries.len(),
+                };
+                let directories = entries.split_off(first);
+                let mut above_kept = HashSet::new();
+                for mut objects in [entries, directories] {
+                    objects.retain(|e| !above_kept.contains(&e.key));
+                    let mut changed = Vec::new();
+                    let deleted = deleter
+                        .run(&objects, identify, &check, |entry, result| match result {
+                            Err(failure) if failure.changed => changed.push(entry.key.clone()),
+                            result => finished(&args, &progress, &mut summary, entry, result),
+                        })
+                        .await;
+                    // A bucket that keeps old versions says the same of an object that is
+                    // gone. That can be from an attempt whose answer was lost.
+                    let looks = stream::iter(&changed).map(|key| async {
+                        let slot = lookup.requests.acquire().await;
+                        check()?;
+                        slot.run(present(&client, &options.bucket, key)).await
+                    });
+                    let looks = looks.buffered(lookup.requests.capacity());
+                    let looks: Vec<_> = looks.collect().await;
+                    let is_gone = |there: &Result<_>| matches!(there, Ok(None));
+                    let changed: std::collections::HashMap<_, _> =
+                        changed.iter().zip(looks.iter().map(is_gone)).collect();
+                    let settled = match changed.is_empty() {
+                        true => &[][..],
+                        false => &objects,
+                    };
+                    for entry in settled {
+                        match changed.get(&entry.key) {
+                            None => continue,
+                            Some(true) => {
+                                finished(&args, &progress, &mut summary, entry, Ok(1));
+                                continue;
+                            }
+                            Some(false) => {}
+                        }
+                        kept.add(entry.key.as_bytes());
+                        if let Some(writer) = progress.results_writer() {
+                            writer.emit_kept(entry.key.as_bytes());
+                        }
+                        above_kept.extend(directories_of(&entry.key).map(str::to_owned));
+                    }
+                    deleted?;
+                }
+                let markers = &markers;
                 if summary.entries_failed == 0 {
                     deleter
                         .run(markers, identify, &check, |entry, result| {
@@ -825,7 +951,7 @@ pub(super) fn run(args: Args) -> Result<i32> {
     }
     super::diagnostics::finish();
     kept.report(args.quiet);
-    if !args.quiet {
+    if !args.quiet && !nothing_left {
         progress.println(&format!(
             "{} {}, {}, {}",
             if args.dry_run {
@@ -860,10 +986,11 @@ mod tests {
             version: None,
             marker: false,
             selector: 0,
+            looks: None,
         };
         let mut listed = Listed::default();
         for key in ["tree/", "tree/a", "tree/sub/", "tree/sub/b", "tree/other/"] {
-            listed.insert(object_key(key));
+            listed.insert_with(object_key(key), entry(key).state());
         }
         let planned = [
             "tree/",
@@ -883,6 +1010,39 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(remove, ["tree/a", "tree/sub/b", "tree/other/"]);
         assert_eq!(new, ["tree/sub/new", "tree/fresh/"]);
+    }
+
+    /// An object that was replaced since stays, whether by other contents or by the
+    /// same ones with other metadata, and so does the marker above it.
+    #[test]
+    fn a_listed_removal_keeps_objects_replaced_since() {
+        let entry = |key: &str, modified: i64, etag: &str| Entry {
+            key: key.to_owned(),
+            version: None,
+            marker: false,
+            selector: 0,
+            looks: Some(Box::new(client::Looks {
+                size: 3,
+                modified: Some((modified, 0)),
+                etag: Some(etag.into()),
+            })),
+        };
+        let mut listed = Listed::default();
+        for key in ["a/", "a/contents", "a/metadata", "b/", "b/quoted"] {
+            let entry = entry(key, 7, "\"first\"");
+            listed.insert_with(object_key(key), entry.state());
+        }
+        let planned = vec![
+            entry("a/", 7, "\"first\""),
+            entry("a/contents", 7, "\"second\""),
+            entry("a/metadata", 8, "\"first\""),
+            entry("b/", 7, "\"first\""),
+            entry("b/quoted", 7, "first"),
+        ];
+        let (remove, kept) = split_listed(planned, &listed);
+        let remove: Vec<_> = remove.into_iter().map(|entry| entry.key).collect();
+        assert_eq!(remove, ["b/", "b/quoted"]);
+        assert_eq!(kept, ["a/contents", "a/metadata"]);
     }
 
     #[test]

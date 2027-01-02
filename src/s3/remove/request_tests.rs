@@ -100,7 +100,7 @@ async fn removal_ignores_unreadable_metadata_only_for_its_existence_check() {
     let requests = Requests(Arc::new(Mutex::new(Vec::new())));
     let client = client(requests, "https://storage.example");
     for key in ["content-disposition", "x-amz-meta-label"] {
-        assert!(present(&client, "bucket", key).await.unwrap());
+        assert!(present(&client, "bucket", key).await.unwrap().is_some());
         // The same client must still reject unreadable metadata on a copy HEAD.
         assert!(client
             .head_object()
@@ -110,7 +110,10 @@ async fn removal_ignores_unreadable_metadata_only_for_its_existence_check() {
             .await
             .is_err());
     }
-    assert!(!present(&client, "bucket", "missing").await.unwrap());
+    assert!(present(&client, "bucket", "missing")
+        .await
+        .unwrap()
+        .is_none());
     for key in ["denied", "unavailable"] {
         assert!(present(&client, "bucket", key).await.is_err(), "{key}");
     }
@@ -156,6 +159,7 @@ async fn tigris_version_deletion_uses_individual_requests_and_other_deletion_sta
                     .map(|n| delete::Target {
                         key: format!("object{n}"),
                         version: flag.map(|_| format!("v{n}")),
+                        etag: None,
                     })
                     .collect();
                 let deleter = delete::Deleter {
@@ -351,7 +355,8 @@ async fn planned_with(
             .http_client(service)
             .build(),
     );
-    let lookup = Lookup::new(&args, &client, Some(endpoint), signed).unwrap();
+    let control = Default::default();
+    let lookup = Lookup::new(&args, &client, Some(endpoint), &control, signed).unwrap();
     let entries = plan(&lookup, &progress, &mut summary).await;
     let records = std::fs::read_to_string(results).unwrap();
     (

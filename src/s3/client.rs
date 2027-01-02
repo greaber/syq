@@ -45,7 +45,8 @@ pub(super) mod for_tests {
 use transport::http_client_for;
 pub(super) use transport::{
     callback_request, is_shortage, let_close, open_to, pile_up, shares_header, shares_upload,
-    source_metadata, used, whole_object, Ahead, Cost, Socket, Waited,
+    source_metadata, upload_try, used, waited_longest, whole_object, Ahead, Answers, Cost, Doubled,
+    Next, NoAnswer, Socket, Waited,
 };
 #[cfg(test)]
 pub(super) use transport::{client_with, http_client, left};
@@ -128,6 +129,14 @@ pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Waiting for S3 response headers must not stall indefinitely. Uploads and
 /// long server-side operations override this per request.
 pub(super) const HEADER_TIMEOUT: Duration = Duration::from_secs(60);
+/// The least for the answer to a part of an upload, from when the service has all of it. Most
+/// answer within seconds, and if one does not, it may take minutes, or never answer.
+pub(super) const PART_TIMEOUT: Duration = Duration::from_secs(30);
+/// The most for that. A proxy can have many parts whole, and still be sending them on.
+pub(super) const LONGEST_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+/// How long nothing at all may move for a part. One that shares a slow line with many others can
+/// wait long for its turn.
+pub(super) const STUCK_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// Maximum silence while actively awaiting response-body bytes.
 pub(super) const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Server-side copies (up to 5 GiB) and large multipart completions can work on
@@ -182,7 +191,8 @@ pub(super) fn request_timeouts() -> TimeoutConfig {
 /// Uploads stream a request body whose transmission time grows with object or
 /// part size and link bandwidth. Because the HTTP client's `read_timeout`
 /// covers sending the full request body plus awaiting response headers, uploads
-/// disable it while keeping connection setup and response-body idle limits.
+/// disable it while keeping connection setup and response-body idle limits. The
+/// transport ends parts that the service does not answer, or that got stuck.
 pub(super) fn upload_config() -> aws_sdk_s3::config::Builder {
     without_sdk_retries().timeout_config(
         TimeoutConfig::builder()
@@ -556,6 +566,8 @@ pub(super) fn failure_classification(
             ("io", "no", Some("permission_denied"))
         }
         Some("NoSuchBucket") => ("io", "no", Some("not_found")),
+        Some("PreconditionFailed") => ("conflict", "no", None),
+        Some("ConditionalRequestConflict") => ("conflict", "unknown", None),
         Some("InvalidArgument" | "InvalidRequest" | "InvalidBucketName") => {
             ("usage", "no", Some("invalid_input"))
         }
@@ -1006,6 +1018,7 @@ async fn connect_with(
             every: options.headers.clone(),
             write: options.write_headers.clone(),
         });
+    check_customer_keys(options)?;
     if options.is_google() {
         let method = match options.route {
             super::Route::Download => "GET",
@@ -1220,6 +1233,7 @@ pub(super) struct Object {
     pub metadata: Option<Metadata>,
     pub checksums: super::checksum::ProviderChecksums,
     pub mtime: i64,
+    pub revision: Option<super::google::Revision>,
 }
 pub(super) fn is_directory_marker(key: &str, size: u64) -> bool {
     size == 0 && key.ends_with('/')
@@ -1594,6 +1608,7 @@ pub(super) fn from_head(
         metadata,
         checksums: super::checksum::ProviderChecksums::from_head(output),
         mtime: output.last_modified().map_or(0, |t| t.secs()),
+        revision: super::google::Revision::told(output.expiration()),
     })
 }
 
@@ -1762,36 +1777,66 @@ pub(super) struct Listing {
 
 type TimedListingObject = (String, u64, Option<(i64, u32)>);
 
-// Store timestamps with their keys when requested. Plain listings retain the
-// compact pair representation and pay no per-object cost for unused times.
+/// What tells an object from another one with its key, as far as a listing or a HEAD
+/// shows: its size, when it was stored, and its ETag.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Looks {
+    pub size: u64,
+    pub modified: Option<(i64, u32)>,
+    pub etag: Option<Box<str>>,
+}
+
+/// What to keep of each listed object beside its key and size.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) enum Retain {
+    /// Nothing, which costs nothing.
+    #[default]
+    Size,
+    Time,
+    Looks,
+}
+
 enum ListingObjects {
     Plain(Vec<(String, u64)>),
     Timed(Vec<TimedListingObject>),
+    Whole(Vec<(String, Box<Looks>)>),
 }
 impl ListingObjects {
-    fn new(retain_times: bool) -> Self {
-        if retain_times {
-            Self::Timed(Vec::new())
-        } else {
-            Self::Plain(Vec::new())
+    fn new(retain: Retain) -> Self {
+        match retain {
+            Retain::Size => Self::Plain(Vec::new()),
+            Retain::Time => Self::Timed(Vec::new()),
+            Retain::Looks => Self::Whole(Vec::new()),
         }
     }
-    fn push(&mut self, key: String, size: u64, time: Option<(i64, u32)>) {
+    fn push(&mut self, entry: super::listing::engine::Entry) {
+        let (key, size, modified) = (entry.key, entry.size, entry.last_modified);
         match self {
             Self::Plain(objects) => objects.push((key, size)),
-            Self::Timed(objects) => objects.push((key, size, time)),
+            Self::Timed(objects) => objects.push((key, size, modified)),
+            Self::Whole(objects) => {
+                let etag = entry.etag.map(String::into_boxed_str);
+                let looks = Looks {
+                    size,
+                    modified,
+                    etag,
+                };
+                objects.push((key, looks.into()));
+            }
         }
     }
     fn is_empty(&self) -> bool {
         match self {
             Self::Plain(objects) => objects.is_empty(),
             Self::Timed(objects) => objects.is_empty(),
+            Self::Whole(objects) => objects.is_empty(),
         }
     }
     fn sort(&mut self) {
         match self {
             Self::Plain(objects) => objects.sort_unstable_by(|a, b| a.0.cmp(&b.0)),
             Self::Timed(objects) => objects.sort_unstable_by(|a, b| a.0.cmp(&b.0)),
+            Self::Whole(objects) => objects.sort_unstable_by(|a, b| a.0.cmp(&b.0)),
         }
     }
     /// Where these objects are, once sorted, and those with the keys `taken`.
@@ -1799,10 +1844,12 @@ impl ListingObjects {
         let count = match self {
             Self::Plain(objects) => objects.len(),
             Self::Timed(objects) => objects.len(),
+            Self::Whole(objects) => objects.len(),
         };
         let key = |at: usize| match self {
             Self::Plain(objects) => objects[at].0.as_str(),
             Self::Timed(objects) => objects[at].0.as_str(),
+            Self::Whole(objects) => objects[at].0.as_str(),
         };
         if taken.is_empty() {
             return Expected::new(store, store.order(), prefix, count, key);
@@ -1821,75 +1868,57 @@ impl Listing {
                 .into_iter()
                 .map(|(key, size, _)| (key, size))
                 .collect(),
+            ListingObjects::Whole(objects) => objects
+                .into_iter()
+                .map(|(key, looks)| (key, looks.size))
+                .collect(),
         }
     }
     pub fn into_entries(self) -> impl Iterator<Item = TimedListingObject> {
-        let (plain, timed) = match self.objects {
-            ListingObjects::Plain(objects) => (objects, Vec::new()),
-            ListingObjects::Timed(objects) => (Vec::new(), objects),
-        };
+        let (mut plain, mut timed, mut whole) = (Vec::new(), Vec::new(), Vec::new());
+        match self.objects {
+            ListingObjects::Plain(objects) => plain = objects,
+            ListingObjects::Timed(objects) => timed = objects,
+            ListingObjects::Whole(objects) => whole = objects,
+        }
+        let plain = plain.into_iter().map(|(key, size)| (key, size, None));
+        let whole = whole.into_iter();
         plain
-            .into_iter()
-            .map(|(key, size)| (key, size, None))
             .chain(timed)
+            .chain(whole.map(|(key, looks)| (key, looks.size, looks.modified)))
+    }
+    /// The keys, with the looks of the objects if the listing was to keep those.
+    pub fn into_looks(self) -> impl Iterator<Item = (String, Option<Box<Looks>>)> {
+        let (whole, others) = match self.objects {
+            ListingObjects::Whole(objects) => (objects, None),
+            others => (
+                Vec::new(),
+                Some(Self {
+                    objects: others,
+                    ..self
+                }),
+            ),
+        };
+        let whole = whole.into_iter().map(|(key, looks)| (key, Some(looks)));
+        let others = others.into_iter().flat_map(Self::into_entries);
+        whole.chain(others.map(|(key, _, _)| (key, None)))
     }
 }
 
 /// The most requests one listing sends at a time.
 pub(super) const LISTING_REQUESTS: usize = 32;
-
-/// List every object under a literal prefix with the bounded parallel engine.
-/// `endpoint` is the custom endpoint the client uses, if any: it decides
-/// whether a listing may be divided (`listing::lists_in_byte_order`).
-pub(super) async fn list(
-    client: &Client,
-    endpoint: Option<&str>,
-    bucket: &str,
-    prefix: &str,
-    concurrency: usize,
-) -> Result<Listing> {
-    list_limited(
-        client,
-        endpoint,
-        bucket,
-        prefix,
-        concurrency,
-        ListOptions::default(),
-    )
-    .await
-}
-
-/// Like [`list`], as one of several listings that run at once. Their
-/// requests share `slots`, so together they send no more requests at a time
-/// than `slots` allows.
-pub(super) async fn list_sharing(
-    client: &Client,
-    endpoint: Option<&str>,
-    bucket: &str,
-    prefix: &str,
-    concurrency: usize,
-    slots: &tokio::sync::Semaphore,
-    seen: Option<&super::seen::Seen>,
-) -> Result<Listing> {
-    list_limited(
-        client,
-        endpoint,
-        bucket,
-        prefix,
-        concurrency,
-        ListOptions {
-            slots: Some(slots),
-            seen,
-            ..Default::default()
-        },
-    )
-    .await
+/// The same if it is in ranges, and there can be enough open files. Small prefixes do not
+/// need so many. With more than this, the processor core that takes the names in is the
+/// limit.
+pub(super) fn range_requests() -> usize {
+    let room = super::tuning::small_object_capacity(0).unwrap_or(0);
+    (2 * LISTING_REQUESTS).min(room.max(LISTING_REQUESTS))
 }
 
 #[derive(Default)]
 pub(super) struct ListOptions<'a> {
     pub matcher: Option<&'a ignore::gitignore::Gitignore>,
-    pub retain_times: bool,
+    pub retain: Retain,
     pub slots: Option<&'a tokio::sync::Semaphore>,
     /// The request limit its pages count against, if any.
     pub requests: Option<&'a std::sync::Arc<super::tuning::Budget>>,
@@ -1910,6 +1939,10 @@ pub(super) struct ListOptions<'a> {
     /// last page has to show that it is the last beyond doubt
     /// ([`super::listing::engine::Page::ensure_decided`]).
     pub decided: bool,
+    /// Whether there can be up to [`range_requests`] at a time, as nothing limits them.
+    pub wide: bool,
+    /// Knows how far away the service is.
+    pub ahead: Option<&'a Ahead>,
     /// Whether not to list in ranges.
     pub without_ranges: bool,
     /// Whether everything is listed again before something is deleted, if this was in
@@ -2016,11 +2049,14 @@ impl std::error::Error for OtherService {}
 /// turn a flat listing into an unbounded walk.
 const LOOKAHEAD_PROBES: usize = 4;
 
-/// Like [`list`], optionally keeping each object's LIST timestamp. With
-/// `matcher`, ignored objects are left out and counted, and an ignored
-/// directory counts once however many objects it holds, as in a filesystem
-/// walk. The listing can then skip ignored directories without enumerating
-/// them.
+/// List every object under a literal prefix with the bounded parallel engine.
+/// `endpoint` is the custom endpoint the client uses, if any: it decides
+/// whether a listing may be divided (`listing::lists_in_byte_order`).
+///
+/// This can keep more of what the listing shows of each object. With `matcher`,
+/// ignored objects are left out and counted, and an ignored directory counts once however many
+/// objects it holds, as in a filesystem walk. The listing can then skip ignored
+/// directories without enumerating them.
 pub(super) async fn list_limited(
     client: &Client,
     endpoint: Option<&str>,
@@ -2031,7 +2067,7 @@ pub(super) async fn list_limited(
 ) -> Result<Listing> {
     let ListOptions {
         matcher,
-        retain_times,
+        retain,
         slots,
         requests,
         pending,
@@ -2040,6 +2076,8 @@ pub(super) async fn list_limited(
         again,
         beside,
         decided,
+        wide,
+        ahead,
         without_ranges,
         checked_again,
         each,
@@ -2071,6 +2109,8 @@ pub(super) async fn list_limited(
         order: Option<engine::Order>,
         told_at: Option<&'a str>,
         starts: engine::Starts,
+        most_ranges: Option<usize>,
+        ahead: Option<&'a Ahead>,
         /// Whether its listings have kept to that, and whether there are ranges.
         ordered: AtomicBool,
         ranges: AtomicBool,
@@ -2142,6 +2182,12 @@ pub(super) async fn list_limited(
         }
         fn starts(&self) -> engine::Starts {
             self.starts.clone()
+        }
+        fn most_ranges(&self) -> Option<usize> {
+            self.most_ranges
+        }
+        fn round_trip(&self) -> Option<std::time::Duration> {
+            self.ahead?.round()
         }
         async fn page(
             &self,
@@ -2308,6 +2354,8 @@ pub(super) async fn list_limited(
         order: listing::order(endpoint, bucket).filter(|_| !without_ranges),
         told_at: endpoint.filter(|_| !without_ranges && listing::may_tell_order(endpoint, bucket)),
         starts: engine::Starts::default(),
+        most_ranges: wide.then(|| concurrency.min(range_requests())),
+        ahead,
         ordered: AtomicBool::new(true),
         ranges: AtomicBool::new(false),
         first: std::sync::Mutex::new(first),
@@ -2362,7 +2410,8 @@ pub(super) async fn list_limited(
     }
     let in_ranges = store.order.is_some() && concurrency > 1 && given.each.is_none();
     if in_ranges && !(checked_again && plan.is_some()) {
-        let starts = expected.map(|expected| expected.starts(width));
+        let most = store.most_ranges.filter(|_| !beside).unwrap_or(width);
+        let starts = expected.map(|expected| expected.starts(most));
         store.starts = starts.unwrap_or_default();
     }
     if !store.starts.after.is_empty() {
@@ -2384,7 +2433,7 @@ pub(super) async fn list_limited(
             subtree: &subtree,
             probes: AtomicUsize::new(if fallback { 0 } else { LOOKAHEAD_PROBES }),
         });
-        let mut objects = ListingObjects::new(retain_times);
+        let mut objects = ListingObjects::new(retain);
         store.ranges.store(false, Relaxed);
         if plan.is_some() || ahead {
             let mut emit = |entry: engine::Entry| {
@@ -2394,7 +2443,7 @@ pub(super) async fn list_limited(
                     seen.listed(&entry);
                 }
                 if let Some(entry) = given.offer(entry, prefix, store.offers())? {
-                    objects.push(entry.key, entry.size, entry.last_modified);
+                    objects.push(entry);
                 }
                 store.began.store(given.any, Relaxed);
                 Ok(())
@@ -2444,7 +2493,7 @@ pub(super) async fn list_limited(
                     }
                 }
             }
-            objects = ListingObjects::new(retain_times);
+            objects = ListingObjects::new(retain);
         }
         let mut excluded = 0;
         let mut subtrees = HashSet::new();
@@ -2476,7 +2525,7 @@ pub(super) async fn list_limited(
                             seen.listed(&entry);
                         }
                         if let Some(entry) = given.offer(entry, prefix, store.offers())? {
-                            objects.push(entry.key, entry.size, entry.last_modified);
+                            objects.push(entry);
                         }
                         store.began.store(given.any, Relaxed);
                     }
@@ -2577,6 +2626,7 @@ pub(super) fn from_get(
         metadata: Metadata::decode(output.metadata())?,
         checksums: Default::default(),
         mtime: output.last_modified().map_or(0, |t| t.secs()),
+        revision: super::google::Revision::told(output.expiration()),
     };
     check_marker_kind(key, size, object.metadata.as_ref())?;
     Ok(object)
@@ -2696,8 +2746,60 @@ fn merge_metadata_encryption(
     Ok(())
 }
 
+/// Tigris reports success for an upload with a customer's encryption key, and stores what
+/// can be read without that. For a download, such a header does no harm there.
+fn check_customer_keys(options: &super::Options) -> Result<()> {
+    if !options.is_tigris() || options.route == super::Route::Download {
+        return Ok(());
+    }
+    let mut headers = options.headers_for("PUT", []);
+    anyhow::ensure!(
+        !headers.any(|header| header.0.starts_with("x-amz-server-side-encryption-customer-")),
+        "Tigris ignores customer-provided encryption keys, so syq doesn't store objects with them there; remove these headers, or encrypt the files before you upload them"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn customer_keys_are_refused_only_where_the_service_would_store_without_them() {
+        use super::super::{prefix::Service, Header, Options, Route};
+        let key = "x-amz-server-side-encryption-customer-key: c2VjcmV0";
+        let source_bucket = "other".to_owned();
+        let between = Route::ServerCopy {
+            source_bucket: source_bucket.clone(),
+        };
+        let relayed = Route::Relay { source_bucket };
+        for (endpoint, route, header, refused) in [
+            ("https://t3.storage.dev", Route::Upload, key, true),
+            ("https://t3.storage.dev", between, key, true),
+            ("https://t3.storageapi.dev", relayed, key, true),
+            ("https://t3.storage.dev", Route::Download, key, false),
+            (
+                "https://t3.storage.dev",
+                Route::Upload,
+                "x-amz-server-side-encryption: AES256",
+                false,
+            ),
+            ("https://storage.example", Route::Upload, key, false),
+        ] {
+            let service = Service {
+                endpoint: Some(endpoint.into()),
+                ..Default::default()
+            };
+            let mut options = Options::for_bucket("bucket".into(), service);
+            (options.route, options.headers) = (route, vec![header.parse::<Header>().unwrap()]);
+            let checked = super::check_customer_keys(&options);
+            assert_eq!(
+                checked.is_err(),
+                refused,
+                "{endpoint} {:?} {header}",
+                options.route
+            );
+        }
+    }
+
     #[test]
     fn resumed_upload_refusals_keep_the_provider_code() {
         use aws_sdk_s3::{
@@ -3094,6 +3196,7 @@ mod tests {
                     last_modified: None,
                     etag: None,
                     storage_class: None,
+                    revision: None,
                 };
                 assert!(given.offer(entry, "p/", true).unwrap().is_none());
             }
@@ -3134,6 +3237,7 @@ mod tests {
                 last_modified: None,
                 etag: None,
                 storage_class: None,
+                revision: None,
             };
             given.offer(entry, "", offers).map(|left| left.is_none())
         };

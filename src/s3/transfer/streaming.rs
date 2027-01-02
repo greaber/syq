@@ -95,17 +95,6 @@ fn directory_prefix(path: &str) -> String {
     }
 }
 
-/// Whether two of `paths` are the same or lie one beneath the other.
-fn related(paths: &[String]) -> bool {
-    let unique: HashSet<&str> = paths.iter().map(String::as_str).collect();
-    unique.len() != paths.len()
-        || (paths.len() > 1 && unique.contains(""))
-        || paths.iter().any(|path| {
-            path.match_indices('/')
-                .any(|(slash, _)| unique.contains(&path[..slash]))
-        })
-}
-
 /// Whether `path` lies beneath `ancestor`, both relative to one directory.
 fn lies_beneath(path: &str, ancestor: &str) -> bool {
     !path.is_empty()
@@ -420,7 +409,7 @@ impl Engine {
             .iter()
             .map(|location| local::upload_destination(&self.args, target, location))
             .collect();
-        paths.is_ok_and(|paths| !related(&paths))
+        paths.is_ok_and(|paths| !local::related(&paths))
     }
 
     /// Each source's key, destination path and selection, as

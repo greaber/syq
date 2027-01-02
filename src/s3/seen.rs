@@ -5,7 +5,11 @@
 //! metadata stored with it: the source file's time, and whether it was a file
 //! or a symlink. Every write of an object gives it a new Last-Modified time,
 //! so an object listed with all three as they were when it was read is still
-//! that object. HEAD reports whole seconds, though, and an object could be
+//! that object. Google Cloud Storage can replace its metadata without one, and give an
+//! object another name without one. But its listings show the [`Revision`] of each
+//! object. Two objects only have the same one if they were created in the same
+//! microsecond, and one can only take the other's name if someone renames a folder.
+//! HEAD reports whole seconds, though, and an object could be
 //! written, read and written again within one. So an object is remembered only
 //! if it was at least [`SETTLED`] seconds old, by the service's own clock,
 //! when it was read.
@@ -20,6 +24,7 @@
 //! The records are a cache. Without them, or when they cannot be read or
 //! written, a copy asks about each object as it otherwise would.
 use super::client::{Metadata, Object, ObjectKind};
+use super::google::Revision;
 use super::listing::engine::{split::Expected, Entry};
 use super::state;
 use crate::hashing::HashAlgorithm;
@@ -63,11 +68,13 @@ const MATCHED: usize = usize::MAX;
 pub(super) const UNKNOWN: usize = 900_000;
 /// Prefixes to note the places of the objects under, at the most.
 const PLACES: usize = 16;
-const MAGIC: &[u8; 16] = b"syq s3 seen v4\n\0";
-const RECORD: usize = 112;
+const MAGIC: &[u8; 16] = b"syq s3 seen v5\n\0";
+const RECORD: usize = 120;
 
+/// The object is the one recorded, or only its contents surely are, or it is another.
 const SAME: u8 = 1;
-const CHANGED: u8 = 2;
+const SAME_CONTENTS: u8 = 2;
+const CHANGED: u8 = 3;
 
 /// An object's size and ETag, in 8 bytes.
 type Tag = [u8; 8];
@@ -150,6 +157,7 @@ struct Record {
     /// Whether only a listing has shown the object, so that what is stored with
     /// it is unknown.
     listed: bool,
+    revision: Option<Revision>,
 }
 impl Record {
     fn new(
@@ -177,7 +185,16 @@ impl Record {
                 .and_then(|m| Some(*blake3::Hash::from_hex(m.hash.as_deref()?).ok()?.as_bytes())),
             file: None,
             listed: false,
+            revision: None,
         }
+    }
+    /// What a request reported.
+    fn reported(object: &Object) -> Option<Self> {
+        let (when, tag) = ((object.mtime, 0), (object.size, &*object.etag));
+        has_etag(object).then(|| Self {
+            revision: object.revision,
+            ..Self::new(&object.key, tag, when, object.metadata.as_ref())
+        })
     }
     /// Whether a listed object is still the one recorded.
     fn shows(&self, entry: &Entry) -> bool {
@@ -213,6 +230,7 @@ impl Record {
             }),
             checksums: Default::default(),
             mtime: self.modified,
+            revision: self.revision,
         }
     }
     /// Whether its last use is long enough ago to note another.
@@ -241,6 +259,7 @@ impl Record {
             &[self.span, flags],
             &self.hash.unwrap_or_default(),
             &self.file.unwrap_or_default(),
+            &Revision::to_bytes(self.revision),
         ] {
             rest.write_all(field).expect("the fields fill a record");
         }
@@ -268,8 +287,9 @@ impl Record {
             },
             stored: bytes[63] >> 7 != 0,
             hash: (bytes[63] >> 6 & 1 != 0).then(|| bytes[64..96].try_into().unwrap()),
-            file: (bytes[63] >> 5 & 1 != 0).then(|| bytes[96..].try_into().unwrap()),
+            file: (bytes[63] >> 5 & 1 != 0).then(|| bytes[96..112].try_into().unwrap()),
             listed: bytes[63] >> 4 & 1 != 0,
+            revision: Revision::from_bytes(bytes[112..].try_into().unwrap()),
         }
     }
 }
@@ -436,7 +456,7 @@ pub(super) struct Seen {
     found: Mutex<Vec<(String, Option<Expected>)>>,
     likely: OnceLock<Expected>,
     /// What listings have shown of the object of each record: nothing,
-    /// [`SAME`] or [`CHANGED`].
+    /// [`SAME`], [`SAME_CONTENTS`] or [`CHANGED`].
     current: Box<[AtomicU8]>,
     learned: Mutex<Vec<Record>>,
     /// Listed objects, where [`Self::compare`] asked for them. What comes of
@@ -632,7 +652,7 @@ impl Seen {
             let last = Record::decode(self.at(index));
             last.kind == ObjectKind::File
                 && last.file == Some(file_id(file))
-                && (!listed || self.current[index].load(Relaxed) == SAME)
+                && (!listed || self.still(index, false))
         };
         self.find(key).is_some_and(same)
     }
@@ -660,10 +680,7 @@ impl Seen {
         clock: i64,
     ) {
         let record = match reported {
-            Some(object) => has_etag(object).then(|| {
-                let (when, tag) = ((object.mtime, 0), (object.size, &*object.etag));
-                Record::new(key, tag, when, object.metadata.as_ref())
-            }),
+            Some(object) => Record::reported(object),
             None => self.find(key).map(|index| Record::decode(self.at(index))),
         };
         if let Some(record) = record {
@@ -699,14 +716,20 @@ impl Seen {
     pub fn listed(&self, entry: &Entry) -> bool {
         let id = key_id(&entry.key);
         let known = self.find_id(id);
-        let same = known.is_some_and(|index| Record::decode(self.at(index)).shows(entry));
-        if let Some(index) = known {
+        let record = known.map(|index| Record::decode(self.at(index)));
+        let same = record.is_some_and(|record| record.shows(entry));
+        if let Some((index, record)) = known.zip(record) {
+            let shown = match same {
+                true if record.revision == entry.revision => SAME,
+                true => SAME_CONTENTS,
+                false => CHANGED,
+            };
             // Of two pages that show different objects, one is out of date.
-            self.current[index].fetch_max(if same { SAME } else { CHANGED }, Relaxed);
+            self.current[index].fetch_max(shown, Relaxed);
         }
         if self.compares() {
             // What is remembered to be a symlink is no copy of a file.
-            let kind = known.map(|index| Record::decode(self.at(index)).kind);
+            let kind = record.map(|record| record.kind);
             let link = same && kind == Some(ObjectKind::Symlink);
             let limit = self.compares.load(Relaxed);
             // Only an ETag that can be an MD5 says something about a file.
@@ -769,7 +792,9 @@ impl Seen {
     /// them did not hold, and another one follows.
     pub fn forget(&self) {
         for current in &self.current {
-            let _ = current.compare_exchange(SAME, 0, Relaxed, Relaxed);
+            for same in [SAME, SAME_CONTENTS] {
+                let _ = current.compare_exchange(same, 0, Relaxed, Relaxed);
+            }
         }
         self.forget_unknown();
     }
@@ -779,8 +804,17 @@ impl Seen {
     }
     /// [`Self::object`], if a listing has shown that it is still there.
     pub fn current(&self, key: &str, metadata: bool) -> Option<Object> {
-        let same = self.current[self.find(key)?].load(Relaxed) == SAME;
-        same.then(|| self.object(key, metadata))?
+        let still = self.still(self.find(key)?, metadata);
+        still.then(|| self.object(key, metadata))?
+    }
+    /// Whether a listing has shown that the object of this record is still there. With
+    /// `metadata`, that has to be the same too.
+    fn still(&self, index: usize, metadata: bool) -> bool {
+        match self.current[index].load(Relaxed) {
+            SAME => true,
+            SAME_CONTENTS => !metadata,
+            _ => false,
+        }
     }
     /// Remember what a request reported about `object`, if a later object at
     /// its key would look different in a listing. `clock` is the service's
@@ -788,14 +822,8 @@ impl Seen {
     pub fn learn(&self, object: &Object, clock: i64) {
         // No service omits the time; without it there is nothing to compare.
         if object.mtime != 0 && clock >= object.mtime.saturating_add(SETTLED) {
-            let when = (object.mtime, 0);
-            if has_etag(object) {
-                self.add(Record::new(
-                    &object.key,
-                    (object.size, &object.etag),
-                    when,
-                    object.metadata.as_ref(),
-                ));
+            if let Some(record) = Record::reported(object) {
+                self.add(record);
             }
         }
     }
@@ -852,7 +880,7 @@ impl Seen {
     pub fn save(&self) {
         let learned = std::mem::take(&mut *self.learned.lock().unwrap());
         let today = today();
-        let used = |index: usize| self.current[index].load(Relaxed) == SAME;
+        let used = |index: usize| self.still(index, false);
         let fading = (0..self.len())
             .any(|index| used(index) && Record::decode(self.at(index)).fading(today));
         // A copy that names many directories lists each a page at a time.
@@ -924,7 +952,7 @@ impl Seen {
         let mut old = old
             .map(|index| {
                 let record = Record::decode(self.at(index));
-                match self.current[index].load(Relaxed) == SAME {
+                match self.still(index, false) {
                     true => Record {
                         day: today,
                         ..record
@@ -973,6 +1001,7 @@ mod tests {
             metadata: Some(metadata(-5)),
             checksums: Default::default(),
             mtime: modified,
+            revision: None,
         }
     }
     fn entry(key: &str, etag: &str, modified: i64) -> Entry {
@@ -982,6 +1011,7 @@ mod tests {
             last_modified: Some((modified, 999_000_000)),
             etag: Some(etag.into()),
             storage_class: None,
+            revision: None,
         }
     }
     /// Among enough others to be worth keeping.
@@ -1015,6 +1045,54 @@ mod tests {
             size,
             ..entry(key, etag, NOW)
         }
+    }
+
+    /// All else can be the same: at Google Cloud Storage, metadata can be replaced in place,
+    /// and a folder that gets another name brings objects with the times that they had.
+    #[test]
+    fn metadata_is_the_same_only_if_a_listing_shows_it() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let revision = |generation, count| Some(Revision::new(generation, count));
+        let seen = open(temp.path());
+        let known = Object {
+            revision: revision("5", "1"),
+            ..object("k", "x", NOW)
+        };
+        seen.learn(&known, NOW + SETTLED);
+        seen.learn(&object("unknown", "x", NOW), NOW + SETTLED);
+        save(&seen);
+        let shown = |key: &str, listed: &[Option<Revision>]| {
+            let seen = open(temp.path());
+            let list = || {
+                for revision in listed {
+                    let same = seen.listed(&Entry {
+                        revision: *revision,
+                        ..entry(key, "x", NOW)
+                    });
+                    assert!(same);
+                }
+            };
+            list();
+            assert!(seen.current(key, false).is_some());
+            seen.forget();
+            assert!(seen.current(key, false).is_none());
+            list();
+            seen.current(key, true)
+        };
+        let same = shown("k", &[revision("5", "1")]).unwrap();
+        assert_eq!(same.revision, known.revision);
+        // The SDK doesn't tell, and of two pages one is out of date.
+        for listed in [
+            &[revision("5", "2")][..],
+            &[revision("6", "1")],
+            &[None],
+            &[revision("5", "1"), None],
+            &[revision("5", "2"), revision("5", "1")],
+        ] {
+            assert!(shown("k", listed).is_none(), "{listed:?}");
+        }
+        assert!(shown("unknown", &[revision("5", "1")]).is_none());
+        assert_eq!(shown("unknown", &[None]).unwrap().revision, None);
     }
 
     #[test]
@@ -1160,6 +1238,7 @@ mod tests {
                 last_modified: Some((modified, 0)),
                 etag: Some(etag.into()),
                 storage_class: None,
+                revision: None,
             })
         };
         let source = shown(5 << 30, "\"abc-2\"", NOW).unwrap();
@@ -1437,6 +1516,26 @@ mod tests {
         seen.learn(&object("b", "1", NOW), NOW + SETTLED);
         seen.save();
         assert_eq!(day("b"), today());
+    }
+
+    /// Also by a copy that needs only its contents, if its metadata may be new.
+    #[test]
+    fn a_record_of_the_same_contents_is_renewed() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let seen = open(temp.path());
+        seen.learn(&object("a", "1", NOW), NOW + SETTLED);
+        seen.learned.lock().unwrap()[0].day -= KEEP_DAYS / 2 + 1;
+        save(&seen);
+        let seen = open(temp.path());
+        let revised = Entry {
+            revision: Some(Revision::new("5", "2")),
+            ..entry("a", "1", NOW)
+        };
+        assert!(seen.listed(&revised) && seen.current("a", true).is_none());
+        seen.save();
+        let seen = open(temp.path());
+        let record = Record::decode(seen.at(seen.find("a").unwrap()));
+        assert_eq!(record.day, today());
     }
 
     #[test]

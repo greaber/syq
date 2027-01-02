@@ -30,6 +30,7 @@ pub(crate) mod outage;
 pub(crate) mod part_sum;
 pub(crate) mod prefix;
 mod remove;
+mod rename;
 pub(crate) use remove::RemoveFlags;
 mod prune;
 mod read_recovery;
@@ -45,6 +46,7 @@ pub(crate) use diagnostics::finish as finish_diagnostics;
 pub(crate) use stall::{stalled_line, stalled_ms};
 pub(crate) mod state;
 pub(crate) mod stream;
+mod stuck;
 mod transfer;
 pub(crate) use transfer::{out_of_space, seed_download_parts};
 pub(crate) use transfer::{read_mapping, MappingRecord};
@@ -470,6 +472,8 @@ impl Options {
     pub fn is_tigris(&self) -> bool {
         self.endpoint_host().is_some_and(|host| {
             host == "t3.storage.dev"
+                // Railway's buckets.
+                || host == "t3.storageapi.dev"
                 || host == "fly.storage.tigris.dev"
                 || host.ends_with(".tigris.dev")
         })
@@ -844,10 +848,9 @@ fn threads() -> usize {
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime> {
-    Ok(tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .worker_threads(threads())
-        .build()?)
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    runtime.enable_all().worker_threads(threads());
+    Ok(stuck::count_threads(&mut runtime).build()?)
 }
 
 /// What ran on `runtime` has gone through, and only its `clients` are left. Let go of them. If

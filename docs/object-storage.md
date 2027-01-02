@@ -49,10 +49,16 @@ variable; see [Other storage services](#other-storage-services).
 
 Pass customer-provided encryption key headers
 (`x-amz-server-side-encryption-customer-*`, or `x-goog-encryption-*` for Google
-Cloud Storage) with `--s3-header`, since reads need them too. Google also takes
+Cloud Storage) with `--s3-header`, since reads need them too. Tigris ignores such
+keys and would store objects that anyone with access can read without them. So syq
+doesn't copy anything to Tigris with the `x-amz-` headers, if it recognizes the
+service by its own address. Google also takes
 other headers of its own, such as `--s3-header 'x-goog-user-project: PROJECT'`
 for a bucket whose readers pay. See [S3 copies](tuning.md#s3-copies) for
 concurrency and part sizes.
+
+Uploads to AWS, and parts of them, carry the header `Expect: 100-continue` from
+2 MiB on, as AWS answers sooner then. Their contents follow at once.
 
 Syq needs a service that accepts HTTP/1.1. Over HTTPS it can also
 [share HTTP/2 connections](tuning.md#s3-copies) for small objects.
@@ -120,18 +126,29 @@ With the default of 10, one request can keep retrying for several minutes if the
 service stops answering. A request other than an upload counts as failed, and is
 retried, when the service sends nothing for 60 seconds; a copy inside the
 service, or the request that completes a multipart upload, may take 10 minutes
-to answer. The service may take any time to answer an upload, but the upload is
-retried if its connection is dead, for example because your computer changed
-networks. That can take a quarter of an hour to notice; if you don't want to
-wait, interrupt the copy and rerun the command. If the service accepts a
-connection, but doesn't go on to set up encryption within a second, syq opens
-another one beside it, or several one after another. A transfer that keeps
-making progress has no time limit. If 8 requests in a row still fail, syq stops;
-rerun the command once the service is back. If the service refuses requests
-(HTTP 429 or 503), syq first gives it about a minute to answer any other. That
-time grows with the number of retries. In an upload or a download, one object
-that the service can't store or read doesn't stop the others by itself, however
-many parts it has.
+to answer. The service may take any time to answer an upload in a single
+request, except for some [new files](#late-uploads). That one is retried if its
+connection is dead, for example because your computer changed networks. That can
+take a quarter of an hour to notice; if you don't want to wait, interrupt the
+copy and rerun the command. If the service accepts a connection, but doesn't go
+on to set up encryption within a second, syq opens another one beside it, or
+several one after another. A transfer that keeps making progress has no time
+limit. If 8 requests in a row still fail, syq stops; rerun the command once the
+service is back. If the service refuses requests (HTTP 429 or 503), syq first
+gives it about a minute to answer any other. That time grows with the number of
+retries. In an upload or a download, one object that the service can't store or
+read doesn't stop the others by itself, however many parts it has.
+
+syq sends a part of a multipart upload again if the service has all of it, but
+doesn't answer for four times as long as usual, and at least 30 seconds. It
+waits up to 20 minutes if it doesn't know yet what's usual, and on the last try.
+It also sends a part again if none of its data moves for 5 minutes. If the
+service never answers, the copy fails after about 40 minutes to a little over an
+hour, or after several hours if it usually takes minutes to answer.
+
+Some proxies take parts whole and send them on slowly. If one needs more than 20
+minutes for all parts that are on their way, [fewer requests at
+once](tuning.md#s3-copies) help.
 
 If requests keep failing for about 10 seconds and none succeeds meanwhile, syq
 says so on stderr, with how many it is trying again and the last error. It does
@@ -179,9 +196,38 @@ of it and takes much longer than usual to answer. An upload can send up to an
 eighth more data that way. If the service then can't complete it with one of
 these parts, syq sends them again, twice at most.
 
-Some services charge for these requests, but none of them is one of the retries.
-There are none with `--s3-retries 0`, a bandwidth limit or a fixed
-[request count](tuning.md#s3-copies).
+<a id="late-uploads"></a>
+
+Now and then, a service has all of a file but never answers. If a copy to AWS,
+Cloudflare R2, Google Cloud Storage or Tigris only waits for such files, syq may
+send them a second time: after four times as long as usual, and at least a
+second, or after 5 seconds if it doesn't know what's usual. If there's still no
+answer, the file counts as failed after as long as a [part](#retries), and the
+usual retries follow. With `--s3-retries 0`, it fails for good.
+
+This is only for files that the destination doesn't have and that take a single
+request, with the default, `--if-exists update`. They must have at least 64 KiB,
+unless they're among the few small files that syq [sends without asking
+first](#filesystem-differences). It needs Linux, and isn't used with
+`--copy-if`, `--as-new`, `--into-new`, `--auth-from`, an SSH helper, or headers
+of your own for Google. All other files wait for their answer without a limit.
+
+An upload that syq sends again, for example after a broken connection, can
+arrive twice, and the second time after the copy. It then replaces what someone
+has stored there since, or brings back an object that someone has deleted.
+
+These second attempts hardly add to that, as syq tells the service to store such
+a file only if nothing has its name (`If-None-Match: *`). Tigris checks that
+reliably only within one region. If something has the name by then, which can be
+the first attempt, syq sends the file once more without that condition and
+replaces it, like any object that was there before. A versioned bucket keeps one
+more version.
+
+There is no limit for second requests that help. What files and parts send in
+vain stays within an eighth of the data, plus one file. Some services charge for
+these requests, and they don't count as retries. Nothing is sent beside another
+attempt with `--s3-retries 0`, a bandwidth limit or a fixed [request
+count](tuning.md#s3-copies).
 
 When a service refuses requests because there are too many (HTTP 429 or 503),
 syq finds how many it accepts, keeps to about that many, and tries a few more
@@ -199,8 +245,8 @@ A page of a listing shows up to a thousand objects. For a prefix with more, syq
 lists several ranges of keys at the same time, also if they are all in one
 directory. With a million objects that can take seconds instead of minutes, above
 all from far away. Syq guesses from the names it has seen where a range could
-start, so it sends more list requests than there are pages: about twice as many
-for ten thousand objects, and about a third more for a million. Names that are
+start, so it sends more list requests than there are pages: about three times as
+many for ten thousand objects, and a third more for a million. Names that are
 hard to guess can take more.
 
 A download of one prefix whose directory does not exist yet at the destination
@@ -410,8 +456,7 @@ with one HEAD request for the bucket itself.
   with `--auth-from`, `--compare hash`, `--integrity-checking`, `--copy-if`,
   `--only-existing` or any `--if-exists` other than `update`, and `syq mv`,
   look at each object. So does the first repeat after an upload with
-  `--copy-metadata`, and on Google Cloud Storage each copy with that option:
-  if only an object's metadata changes there, listings don't show it.
+  `--copy-metadata`.
 
   To save time over long distances, a repeated copy of a directory with 500
   objects or more asks for its directories' listings at the same time. On AWS,
@@ -437,10 +482,14 @@ with one HEAD request for the bucket itself.
   someone else replaces after syq has listed it, or that the listing doesn't
   show as replaced yet; the next copy does. If someone else stores the same
   contents with other metadata within seconds of syq's own upload, later copies
-  can miss that too. A repeated copy doesn't report an object that you may no
-  longer read while it stays the same. Once it changes, a download reports it.
+  can miss that too. In a Google bucket with a hierarchical namespace, they can
+  also miss new metadata after someone has renamed one folder to the name of
+  another. That takes a file with the same name and contents in both folders,
+  which Google created in the same microsecond. A repeated copy doesn't report an
+  object that you may no longer read while it stays the same. Once it changes, a
+  download reports it.
   An upload replaces it if your file changed. What syq remembers is in
-  `~/.cache/syq/s3-seen/`, which holds 112 bytes per object and the names of
+  `~/.cache/syq/s3-seen/`, which holds 120 bytes per object and the names of
   some directories and objects, and which you can delete.
 - **Updates:** `--if-exists=keep`, `error` and `error-if-different`, `--as-new`,
   and `--into-new` also keep an object that another program creates during the
@@ -961,7 +1010,7 @@ for a versioned bucket, as with `--auth-from` or when you
 [copy from a bucket to a server](#copy-between-a-server-and-a-bucket).
 
 A key with no matching version fails. Prefixes, multiple keys and mappings
-cannot share a version ID. For Glacier Flexible Retrieval or Deep Archive,
+cannot share a version ID. Inside Tigris, syq copies a version only up to 5 GiB. For Glacier Flexible Retrieval or Deep Archive,
 request a restore through the provider and retry after the restore completes.
 
 In a versioned bucket, `rm` and `cp --prune` keep older versions. Use
@@ -971,6 +1020,6 @@ reveal an older version. Preview version deletions with `--dry-run -v`. When
 deleting an exact directory-marker version, keep the trailing `/` in its key.
 
 On Tigris, permanent version deletion needs a Tigris endpoint
-(`t3.storage.dev` or under `tigris.dev`). Through a custom proxy hostname it
+(`t3.storage.dev`, `t3.storageapi.dev`, or under `tigris.dev`). Through a custom proxy hostname it
 fails and can add delete markers that hide current objects; remove them with
 `--s3-version-id` through a Tigris endpoint.

@@ -809,6 +809,8 @@ fn pipeline_worker(
         cached_clone_staging: false,
         fast_batch_files: 1,
         one_request: false,
+        grouped: false,
+        grouped_budget: WorkBudget::grouped_files(),
         staged_apart: false,
         answered: std::time::Instant::now(),
         batch_budget: WorkBudget::default(),
@@ -4033,6 +4035,7 @@ fn a_mixed_batch_keeps_timed_reads_on_the_sender() {
         .set(SmallFileCopies {
             read_from: Some(1),
             checked_from: None,
+            grouped_from: None,
             clone_all: false
         })
         .is_ok());
@@ -4049,6 +4052,180 @@ fn a_mixed_batch_keeps_timed_reads_on_the_sender() {
     assert_eq!(puts.len(), 12);
     assert!(puts.iter().all(|put| put.clone_of.is_none()));
     assert_eq!(worker.progress.files_done.load(Relaxed), 12);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_local_receiver_copies_larger_files_in_groups_of_their_own() {
+    let size = 100 << 10;
+    // If a request takes longer than it should, each file gets its own.
+    for latency in [None, Some(std::time::Duration::from_millis(8))] {
+        let sched = Arc::new(Sched::new(1 << 20, 1 << 20));
+        for i in 0..12 {
+            sched.push_file(pipeline_job(format!("large{i}").as_bytes(), size));
+        }
+        let small = sched.push_file(pipeline_job(b"small", 4096));
+        sched.scan_done();
+        // The sender reads on this machine, and for these files not at all.
+        let src = Arc::new(Mutex::new(PipelineState {
+            synchronous: true,
+            ..Default::default()
+        }));
+        let dst = Arc::new(Mutex::new(PipelineState {
+            latency,
+            auto_small_size: Some(size),
+            ..Default::default()
+        }));
+        let mut worker = pipeline_worker(&sched, &src, &dst, true);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.same_host = true;
+        opts.same_machine = true;
+        opts.dst_remote = false;
+        opts.block = 1 << 20;
+        let _ = opts.small_file_copies.set(SmallFileCopies {
+            clone_all: false,
+            checked_from: None,
+            read_from: None,
+            grouped_from: Some(1),
+        });
+        worker.gate = Gate::new(1);
+        worker.fast_batch_files = 64;
+        let item = sched.next();
+        worker.process_item(item).unwrap();
+        let dst = dst.lock().unwrap();
+        let sent: Vec<_> = dst
+            .requests
+            .iter()
+            .map(|request| {
+                let Request::PutSmallBatch(puts) = request else {
+                    panic!("unexpected request")
+                };
+                let method = |put: &SmallPut| put.clone_of.as_ref().unwrap().method;
+                assert!(puts.iter().all(|put| method(put) == SmallCopy::InKernel));
+                puts.len()
+            })
+            .collect();
+        // The others stay in the queue, in its order.
+        assert_eq!((sent[0], sent.iter().sum::<usize>()), (1, 8), "{sent:?}");
+        let most = sent.iter().max().unwrap();
+        assert!(
+            if latency.is_some() {
+                *most == 1
+            } else {
+                (2..=8).contains(most)
+            },
+            "{sent:?}"
+        );
+        // Idle workers can take what this one has not sent yet.
+        assert_eq!(dst.max_pending, 1);
+        assert!(src.lock().unwrap().requests.is_empty());
+        assert_eq!(worker.progress.files_done.load(Relaxed), 8);
+        for i in 0..5 {
+            assert!(matches!(sched.next(), Item::File(idx) if (idx == small) == (i == 4)));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_group_of_larger_files_leaves_existing_ones_to_other_workers() {
+    let sched = Arc::new(Sched::new(1 << 20, 1 << 20));
+    for i in 0..8 {
+        let mut job = pipeline_job(format!("file{i}").as_bytes(), (100 << 10) - i);
+        if i % 2 == 1 {
+            job.dst_entry = Some(job.entry.to_entry());
+        }
+        sched.push_file(job);
+    }
+    sched.set_mixed_small_limit(LOCAL_FAST_FILE_BYTES);
+    sched.scan_done();
+    let src = Arc::new(Mutex::new(PipelineState::default()));
+    let dst = Arc::new(Mutex::new(PipelineState {
+        auto_small_size: Some(100 << 10),
+        ..Default::default()
+    }));
+    let mut worker = pipeline_worker(&sched, &src, &dst, true);
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.same_host = true;
+    opts.same_machine = true;
+    opts.dst_remote = false;
+    opts.block = 1 << 20;
+    let _ = opts.small_file_copies.set(SmallFileCopies {
+        clone_all: false,
+        checked_from: None,
+        read_from: None,
+        grouped_from: Some(1),
+    });
+    worker.gate = Gate::new(1);
+    worker.fast_batch_files = 64;
+    let item = sched.next();
+    worker.process_item(item).unwrap();
+    // The new ones are copied, and nothing was done about the others.
+    assert!(worker.grouped);
+    assert_eq!(worker.progress.files_done.load(Relaxed), 4);
+    let sent = dst.lock().unwrap().requests.len();
+    assert!((1..=4).contains(&sent), "{sent}");
+    let mut left: Vec<_> = (0..4)
+        .map(|_| match sched.next() {
+            Item::File(idx) => idx,
+            _ => panic!("missing a file"),
+        })
+        .collect();
+    left.sort();
+    assert_eq!(left, [1, 3, 5, 7]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn only_plain_new_files_on_the_source_device_are_copied_in_groups() {
+    type Change = fn(&mut FileJob, &mut Opts);
+    let changes: [(&str, Change); 11] = [
+        ("plain", |_, _| ()),
+        ("largest", |job, _| {
+            job.entry.size = LOCAL_GROUPED_FILE_BYTES
+        }),
+        ("too large", |job, _| {
+            job.entry.size = LOCAL_GROUPED_FILE_BYTES + 1
+        }),
+        ("other device", |job, _| job.entry.dev = 2),
+        ("refused before", |job, _| job.not_cloned = true),
+        ("retried", |job, _| job.attempt = 1),
+        ("in place", |job, _| job.inplace = true),
+        ("conditional", |job, _| {
+            job.target_condition = TargetCondition::Absent
+        }),
+        ("replaced", |job, _| {
+            job.dst_entry = Some(job.entry.to_entry())
+        }),
+        ("ranges", |_, opts| {
+            opts.tuning.copy_path = Some(crate::transfer_tuning::CopyPath::Ranges)
+        }),
+        ("small batches", |_, opts| {
+            opts.tuning.batch_bytes = Some(64 << 10)
+        }),
+    ];
+    for (name, change) in changes {
+        let sched = Arc::new(Sched::new(1 << 20, 1 << 20));
+        let mut job = pipeline_job(b"file", 100 << 10);
+        let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.same_host = true;
+        opts.same_machine = true;
+        opts.dst_remote = false;
+        opts.block = 1 << 20;
+        let _ = opts.small_file_copies.set(SmallFileCopies {
+            clone_all: false,
+            checked_from: None,
+            read_from: None,
+            grouped_from: Some(1),
+        });
+        change(&mut job, opts);
+        sched.push_file(job);
+        assert!(!worker.fast_eligible(0), "{name}, the only file");
+        sched.push_file(pipeline_job(b"other", 1));
+        let expected = ["plain", "largest"].contains(&name);
+        assert_eq!(worker.fast_eligible(0), expected, "{name}");
+    }
 }
 
 #[test]
@@ -7384,6 +7561,7 @@ fn a_checked_copy_below_a_mount_must_be_on_the_planned_source_device() {
         clone_all: false,
         checked_from: Some(1),
         read_from: None,
+        grouped_from: None,
     });
     assert!(worker.fast_eligible(0));
     // Both devices are local, but only device 1 is the source root.

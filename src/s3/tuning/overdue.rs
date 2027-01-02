@@ -10,7 +10,8 @@
 //!
 //! An upload has to start over, so what uploads send twice is kept to an eighth
 //! of what the copy has sent. One whose body the connection has taken does not
-//! start over, however long the answer takes: the service may have stored it.
+//! start over, however long the answer takes: the service may have stored it. Only
+//! for new files can a service make sure that it stores just one (`silent`).
 //!
 //! At the end of a copy, the path has room again, but a connection takes seconds
 //! to use what the others leave. So a late upload gets a second try there, on a
@@ -23,11 +24,13 @@
 //! the part goes once more. So the first answer counts for parts. They also get a
 //! second try if the service has everything and does not answer. Some services
 //! take ten seconds for one part in a thousand, and a tenth of a second for the
-//! others.
+//! others. With or without a second try, a part for which nothing moves fails after
+//! a while, and comes again (`client::transport`).
 use super::{super::stall, Budget, ControlSamples, InLine, Permit, Status};
 use aws_sdk_s3::{error::SdkError, primitives::ByteStream};
 use aws_smithy_runtime_api::box_error::BoxError;
 use aws_smithy_types::body::SdkBody;
+use futures_util::future::{Fuse, FutureExt as _};
 use std::{
     collections::VecDeque,
     future::Future,
@@ -504,8 +507,20 @@ impl Overdue {
             }
         }
     }
+    /// An upload of so many `bytes` that it did not follow has succeeded.
+    pub fn sent(&mut self, bytes: u64) {
+        self.done += if bytes < LONG { bytes } else { 0 };
+    }
+    /// An upload sends so many `bytes` again.
+    pub fn sends_again(&mut self, bytes: u64) {
+        self.vain += bytes;
+    }
+    /// So many of them were stored, and not those of the attempt before.
+    pub fn was_not_in_vain(&mut self, bytes: u64) {
+        self.vain = self.vain.saturating_sub(bytes);
+    }
     /// Whether uploads may send so many more `bytes` in vain.
-    fn affords(&self, bytes: u64) -> bool {
+    pub fn affords(&self, bytes: u64) -> bool {
         self.vain + bytes <= self.done / TWICE
     }
     /// Give the upload that will take longest a second try with this share of the
@@ -658,7 +673,7 @@ impl Budget {
         let round = job.round();
         // While the service refuses requests, how many it takes sets the pace.
         if state.pressure.is_none() {
-            let (left, slots) = ((job.left)().0, (state.active, state.limit));
+            let (left, slots) = ((job.left)().0, (state.counted(), state.limit));
             let rounds = (round.as_secs_f64(), job.round_to_connect().as_secs_f64());
             state.overdue.look(now, rounds, left, slots);
         }
@@ -723,7 +738,9 @@ impl Permit {
                 Some(Part { again, helper, .. }) => self.attempt(length, !again).through(helper),
                 None => self.attempt(length, false),
             };
-            let sent = TRIES.scope(Default::default(), self.send_once(&attempt, &send));
+            // Whoever gives a whole file another attempt beside this one has said so.
+            let tries = tries().unwrap_or_default();
+            let sent = TRIES.scope(tries, self.send_once(&attempt, &send));
             let sent = sent.await;
             if let Some(part) = part.filter(|_| attempt.had_second_try()) {
                 part.second_try.store(true, Relaxed);
@@ -770,6 +787,7 @@ impl Permit {
             budget.answers(sent, matches!(result, Ok(Ok(_))));
             result
         };
+        let first = first.fuse();
         tokio::pin!(first);
         tokio::select! {
             // An answer that is there comes first.
@@ -792,8 +810,11 @@ impl Permit {
         });
         Some(tokio::select! {
             biased;
-            // The second one has sent all.
-            () = attempt.overdue() => second.await,
+            // The second one has sent all. The first one is over, and may never be by itself.
+            () = attempt.overdue() => {
+                first.set(Fuse::terminated());
+                second.await
+            }
             result = &mut first => {
                 // Without a slot, the second one might wait for the one that this one has.
                 let failed = attempt.is_part() && !matches!(result, Ok(Ok(_)));
@@ -822,7 +843,7 @@ impl Permit {
             let took = now.saturating_duration_since(place.since);
             place.spent += took;
             state.advance(now);
-            state.leave(&place, now);
+            state.leave(&mut place, now);
             state.tried(&mut place, None, now);
             if place.accepted {
                 state.answered(false, &place, now);
@@ -850,7 +871,8 @@ impl Permit {
 pub(in crate::s3) struct Part<'a> {
     /// One of them has failed.
     pub failed: &'a watch::Sender<bool>,
-    /// This one had a second try, so the service may get it twice.
+    /// This one had a second try, so the service may get it twice. That can also happen after a
+    /// try without an answer.
     pub second_try: &'a AtomicBool,
     /// It came twice before, and the service must not get it whole twice again.
     pub again: bool,
@@ -860,9 +882,9 @@ pub(in crate::s3) struct Part<'a> {
 
 tokio::task_local! {
     /// The current task makes the second try of an upload.
-    static SECOND_TRY: ();
+    pub(super) static SECOND_TRY: ();
     /// What it has in common with the first one.
-    static TRIES: stall::Tries;
+    pub(super) static TRIES: stall::Tries;
 }
 /// If the current task makes one of the tries at an upload, this is the same for the other one.
 pub(in crate::s3) fn tries() -> Option<stall::Tries> {
@@ -972,7 +994,8 @@ impl Attempt {
     }
 }
 
-/// Reports what the connection takes of an upload's body.
+/// Reports what the connection takes of an upload's body, if anybody wants to know.
+#[derive(Default)]
 pub(in crate::s3) struct Report {
     moving: Option<Arc<Moving>>,
     sent: Option<u64>,

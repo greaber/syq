@@ -81,6 +81,7 @@
         "suppress-summary",
         "relay-results",
         "compare-contents",
+        "rename-sources",
         "move-results"
       ],
       "aliases": {

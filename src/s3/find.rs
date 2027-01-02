@@ -1022,6 +1022,14 @@ impl<W: Write> Store for Paced<'_, '_, '_, W> {
         order.filter(|order| finder.unlimited && settled(*order) && self.ordered)
     }
 
+    fn most_ranges(&self) -> Option<usize> {
+        (!self.state.finder.fixed).then(client::range_requests)
+    }
+
+    fn round_trip(&self) -> Option<std::time::Duration> {
+        self.state.finder.requests.round_trip()
+    }
+
     fn may_tell_order(&self) -> bool {
         let finder = self.state.finder;
         finder.unlimited
@@ -1095,6 +1103,7 @@ mod tests {
             last_modified: None,
             etag: Some("abc".into()),
             storage_class: Some(aws_sdk_s3::types::ObjectStorageClass::Standard),
+            revision: None,
         };
         let policy = Policy::compile_listing(Some("etag = 'abc' and storage_class = 'STANDARD' and has_s3_tag('x') and s3_meta('y') = 'v'")).unwrap();
         let check = |meta, tags| select_object(&policy, &entry, b"logs/a", None, meta, tags);
@@ -1120,6 +1129,7 @@ mod tests {
             last_modified: None,
             etag: None,
             storage_class: None,
+            revision: None,
         };
         let need = |text: &str| {
             let policy = Policy::compile_listing(Some(text)).unwrap();

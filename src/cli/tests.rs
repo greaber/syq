@@ -2520,6 +2520,7 @@ mod coordinator_argv_roundtrip {
                     copy_mtime_metadata,
                     prune_before,
                     moving,
+                    renames,
                     snapshots,
                 },
             transfer:
@@ -2920,6 +2921,8 @@ mod coordinator_argv_roundtrip {
         assert_eq!(*relay_results, topology.relay_results, "{}", ctx());
         // The coordinator of a move's copy has to tell what it copies.
         assert_eq!(*moving, original.copy_policy.moving, "{}", ctx());
+        // Only within a bucket, and then there is no coordinator.
+        assert!(!*renames);
         assert_eq!(*move_results, original.output.move_results, "{}", ctx());
         assert_eq!(
             results_token.as_deref(),
@@ -3331,6 +3334,7 @@ mod coordinator_argv_roundtrip {
             let mut args = os(&[
                 "cp",
                 "--compare-contents",
+                "--rename-sources",
                 comparison,
                 "--from",
                 "hosta",
@@ -3396,6 +3400,8 @@ mod coordinator_argv_roundtrip {
             "stream-commit-fd",
             "stream-mapping-fd",
             "stream-concurrency",
+            // Only within one bucket, where no other machine takes part.
+            "rename-sources",
             // Kept on the invoking machine's S3 signer, never sent to the server.
             "s3-endpoint",
             "s3-region",
