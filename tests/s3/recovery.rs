@@ -110,6 +110,17 @@ pub(super) fn serve_upload(
             assert_eq!(headers["if-none-match"], "*");
             return reply(socket, 412, &[], b"", false);
         }
+        // Nothing is there any more, so the parts can be completed once more.
+        ("recovery-upload-conflict", "GET") if target.contains("uploadId=") => {
+            let part = |number, size| {
+                format!("<Part><PartNumber>{number}</PartNumber><ETag>\"part\"</ETag><Size>{size}</Size></Part>")
+            };
+            let parts = part(1, 5 << 20) + &part(2, SIZE - (5 << 20));
+            let list = format!(
+                "<ListPartsResult><IsTruncated>false</IsTruncated>{parts}</ListPartsResult>"
+            );
+            return reply(socket, 200, &[], list.as_bytes(), false);
+        }
         _ => {}
     }
     match method {

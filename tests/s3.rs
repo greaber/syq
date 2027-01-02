@@ -54,6 +54,8 @@ mod file_body;
 
 #[path = "s3/held_up.rs"]
 mod held_up;
+#[path = "s3/refused_repeats.rs"]
+mod refused_repeats;
 
 #[path = "s3/directory_permissions.rs"]
 mod directory_permissions;
@@ -502,6 +504,11 @@ fn serve(
             &headers,
             &gate,
         );
+        return;
+    }
+    if fault == "refused-repeats" {
+        let target = first.split_whitespace().nth(1).unwrap();
+        refused_repeats::serve(&mut socket, method, target, &headers);
         return;
     }
     if fault.starts_with("held-up-") {

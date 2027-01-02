@@ -21,6 +21,8 @@ pub(super) struct Upload<'a> {
     pub retries: u32,
     /// If all of these have failed, the copy sends it in another way.
     pub others_follow: bool,
+    /// Set once one of these has failed that the service [may have stored](may_be_stored).
+    pub maybe_stored: Option<&'a AtomicBool>,
     /// Set once Content-MD5 fixed a rejection, so later uploads send it.
     pub content_md5: &'a AtomicBool,
     pub outage: Option<&'a super::outage::Outage>,
@@ -40,6 +42,14 @@ pub(super) struct Upload<'a> {
 pub(super) fn goes_again<E: ProvideErrorMetadata>(error: &SdkError<E, HttpResponse>) -> bool {
     let conflict = "ConditionalRequestConflict";
     super::transfer::retryable(error) || error.code() == Some(conflict)
+}
+
+/// Whether the service may have done what a request asks for, although that failed with this
+/// error: nobody knows its answer, or it has failed itself. AWS has stored some objects that it
+/// refused with HTTP 503.
+pub(super) fn may_be_stored<E>(error: &SdkError<E, HttpResponse>) -> bool {
+    let answer = error.raw_response();
+    answer.is_none_or(|answer| answer.status().is_server_error())
 }
 
 impl Upload<'_> {
@@ -153,6 +163,9 @@ impl Upload<'_> {
                         && goes_again(&e)
                         && !(waited && super::client::waited_longest(&e)) =>
                 {
+                    if let Some(maybe) = self.maybe_stored.filter(|_| may_be_stored(&e)) {
+                        maybe.store(true, Relaxed);
+                    }
                     self.wait(super::retry::error_delay(attempt, &e)).await;
                     waited |= super::client::waited_longest(&e);
                     attempt += 1;
@@ -195,6 +208,7 @@ pub(super) mod tests {
             checksum: None,
             retries: 2,
             others_follow: false,
+            maybe_stored: None,
             content_md5: flag,
             outage: Some(outage),
             parts: None,

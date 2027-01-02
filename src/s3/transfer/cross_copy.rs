@@ -1437,6 +1437,7 @@ impl Engine {
         let slot = self.tuning.requests.acquire().await;
         self.check_cancelled()?;
         let (id, _) = upload.as_ref().context("a completed upload has begun")?;
+        let doubt = relay.must_be_new.then(multipart::Doubt::default);
         let complete = multipart::complete(
             &self.client,
             &self.options,
@@ -1444,7 +1445,7 @@ impl Engine {
             &relay.key,
             id,
             completed,
-            relay.must_be_new,
+            doubt.as_ref(),
         );
         let result = slot.run(complete).await;
         // A rerun sends the parts again of which the service has others than it has confirmed.
