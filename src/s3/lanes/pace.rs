@@ -326,8 +326,9 @@ impl Pace {
     /// How many requests may be on their way on all of them.
     pub fn requests(&self) -> usize {
         // This ends at the largest number there is.
-        self.limit
-            .map_or(usize::MAX, |limit| (limit.at(self.now) + self.late) as usize)
+        self.limit.map_or(usize::MAX, |limit| {
+            (limit.at(self.now) + self.late) as usize
+        })
     }
 
     /// The round that requests are sent in from now on.
