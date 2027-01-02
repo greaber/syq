@@ -113,6 +113,9 @@ struct State {
     looked: Option<Instant>,
     /// When the first bytes of handshakes came, and how many those are by now.
     came: Option<(Instant, u64)>,
+    /// When the first handshake was done, and how many are. And the seconds from one to the next.
+    done: Option<(Instant, usize)>,
+    each: Option<f64>,
     /// On a slow line, when the next one may go on.
     next: Option<Instant>,
     /// What may be on its way, if the line cannot take everything at once. When somebody asked last, and
@@ -170,6 +173,8 @@ impl Line {
                 is_sure: false,
                 looked: None,
                 came: None,
+                done: None,
+                each: None,
                 next: None,
                 flow: None,
                 asked: Instant::now(),
@@ -244,8 +249,14 @@ impl Line {
     /// The one at `place` can take requests. Returns whether that shows something new.
     pub fn is_ready(&self, place: usize) -> bool {
         let mut state = self.state.lock().unwrap();
+        let (first, done) = state.done.get_or_insert_with(|| (Instant::now(), 0));
+        *done += 1;
+        let tells = *done == FEW;
+        if tells {
+            state.each = Some(first.elapsed().as_secs_f64() / (FEW - 1) as f64);
+        }
         if state.is_sure {
-            return false;
+            return tells;
         }
         let before = state.cost;
         state.first[place].is_ready = true;
@@ -256,7 +267,12 @@ impl Line {
             state.has_told = true;
             self.tells(&mut state, cost, "hellos");
         }
-        state.cost != before
+        tells || state.cost != before
+    }
+
+    /// How many seconds there were between two of the first handshakes, once that is known.
+    pub fn handshakes(&self) -> Option<f64> {
+        self.state.lock().unwrap().each
     }
 
     /// Go by the first `few` that went on to TLS, once the system knows of most of them.

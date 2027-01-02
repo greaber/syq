@@ -54,13 +54,15 @@ const FIRST_DEPTH: usize = 5;
 /// two others do.
 const APART: usize = 512;
 const SHARE: usize = 3;
-/// Connections that are opened at once, and as many as there are at first with a service that
-/// is near.
+/// Connections that are opened at once.
 const EARLY: usize = 64;
 /// With a service this near, few connections are as good as many, and it soon shows if more
-/// would help. Further away, a file that has a connection of its own saves the time that the
-/// service works on others.
+/// would help. Each costs a small server as much as several files. Further away, a file that has a
+/// connection of its own saves the time that the service works on others.
 const NEAR: Duration = Duration::from_millis(2);
+const BESIDE: usize = 32;
+/// Seconds from one handshake to the next with a service that is more than a few machines.
+const CHEAP: f64 = 4e-4;
 /// But if it takes this long to answer, it makes no difference how near it is. Some are near
 /// everywhere, and have to ask another machine that is far away.
 const SLOW: Duration = Duration::from_millis(5);
@@ -122,11 +124,11 @@ fn depth(round: Duration, serves: f64) -> usize {
 /// far `away`, and `serves` a request in that time, or in none as long as that is not known. Before
 /// there are any jobs, their number is a `guess`.
 ///
-/// Only with TLS, it shows what each costs a service that is near ([`Line`]). Without, that can be a
-/// small machine.
-fn enough_at_first(away: Duration, serves: Duration, guess: bool, tls: bool) -> usize {
-    if away < NEAR && (serves < SLOW || !tls) {
-        EARLY
+/// A service that is near can be a small machine. It is none if it does handshakes soon after each
+/// other ([`Line::handshakes`]), and still takes its time for a request.
+fn enough_at_first(away: Duration, serves: Duration, guess: bool, each: Option<f64>) -> usize {
+    if away < NEAR && (serves < SLOW || each.is_none_or(|each| each > CHEAP)) {
+        BESIDE
     } else if serves >= SLOWER {
         usize::MAX
     } else if guess {
@@ -680,20 +682,29 @@ impl<W: Work> Shared<W> {
         let first = self.first.load(SeqCst);
         let serves = match self.has_answered.load(SeqCst) {
             true => self.served_first(),
-            false => self.serves(),
+            false => self.served_others(),
         };
         let enough = match self.nearest.load(SeqCst) {
             u64::MAX => USUAL,
             away => {
                 let away = Duration::from_micros(away);
+                // If it has answered something else soon, a service that is near only takes long for
+                // these because it has so much to do.
+                let serves = if away < NEAR {
+                    self.served_others()
+                } else {
+                    serves
+                };
                 let guess = self.guess.load(SeqCst);
-                enough_at_first(away, serves, guess, self.tls.is_some())
+                enough_at_first(away, serves, guess, self.line.handshakes())
             }
         };
         let room = self.line.room(Some(serves).filter(|time| !time.is_zero()));
         // Those that are there have cost what they do.
         let room = room.max(self.ready.load(Relaxed));
-        pace.begin_with(first.min(enough).min(room), self.line.is_slow());
+        // With so few, each has to prove that it helps.
+        let costly = enough == BESIDE || self.line.is_slow();
+        pace.begin_with(first.min(enough).min(room), costly);
         self.follow(pace);
     }
 
@@ -718,11 +729,16 @@ impl<W: Work> Shared<W> {
 
     /// About how long the service takes for a request, or nothing if that is not known.
     fn serves(&self) -> Duration {
-        if self.has_answered.load(SeqCst) {
-            return self.serving.get().unwrap_or_default();
+        match self.has_answered.load(SeqCst) {
+            true => self.serving.get().unwrap_or_default(),
+            false => self.served_others(),
         }
-        // What it took for something else can have been the way there, and that several times if it
-        // was for the first request on a connection.
+    }
+
+    /// The same for something else than files.
+    fn served_others(&self) -> Duration {
+        // That can have been the way there, and several times if it was for the first request on a
+        // connection.
         let away = self.nearest.load(SeqCst);
         let answers = self.answers.load(SeqCst);
         Duration::from_micros(answers.saturating_sub(away.saturating_mul(4)))
