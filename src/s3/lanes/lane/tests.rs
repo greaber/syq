@@ -76,9 +76,10 @@ fn connections_follow_each_other_at_a_steady_rate() {
 #[test]
 fn a_service_that_takes_its_time_is_not_near() {
     let ms = Duration::from_millis;
-    let enough = |away, serves, guess| enough_at_first(ms(away), ms(serves), guess, Some(1e-4));
+    let enough =
+        |away, serves, guess| enough_at_first(ms(away), ms(serves), None, guess, Some(1e-4));
     assert_eq!([enough(1, 0, false), enough(1, 2, false)], [BESIDE; 2]);
-    assert_eq!([enough(1, 20, false), enough(150, 0, false)], [USUAL; 2]);
+    assert_eq!([enough(1, 80, false), enough(150, 0, false)], [USUAL; 2]);
     assert_eq!(
         [enough(1, 150, false), enough(150, 150, false)],
         [usize::MAX; 2]
@@ -87,9 +88,14 @@ fn a_service_that_takes_its_time_is_not_near() {
     assert_eq!([enough(5, 0, true), enough(80, 0, true)], [EARLY, 240]);
     // A small machine takes long for each handshake. Without any, nobody knows.
     for each in [Some(2e-3), None] {
-        assert_eq!(enough_at_first(ms(1), ms(20), false, each), BESIDE);
-        assert_eq!(enough_at_first(ms(20), ms(20), false, each), USUAL);
+        assert_eq!(enough_at_first(ms(1), ms(80), None, false, each), BESIDE);
+        assert_eq!(enough_at_first(ms(20), ms(80), None, false, each), USUAL);
     }
+    // One with eight processors is soon done with each of them, but all together keep it busy for so long
+    // that other requests wait. What is done for files shows it then.
+    let first = |quickest| enough_at_first(ms(1), ms(20), quickest, false, Some(2e-4));
+    assert_eq!([first(None), first(Some(ms(1)))], [BESIDE; 2]);
+    assert_eq!(first(Some(ms(14))), USUAL);
 }
 
 /// With a single connection that may carry requests, a copy once stood still for ever: the

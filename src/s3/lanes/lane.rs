@@ -68,6 +68,9 @@ const CHEAP: f64 = 1e-3;
 /// But if it takes this long to answer, it makes no difference how near it is. Some are near
 /// everywhere, and have to ask another machine that is far away.
 const SLOW: Duration = Duration::from_millis(5);
+/// A small machine has the first of several answers sooner than this. Those of large services take two or
+/// three times as long.
+const SOONER: Duration = Duration::from_millis(8);
 /// Connections to begin with in other cases, and how long a service has to take for that not to be
 /// enough.
 const USUAL: usize = 2 << 10;
@@ -140,9 +143,21 @@ fn depth(round: Duration, serves: f64) -> usize {
 /// there are any jobs, their number is a `guess`.
 ///
 /// A service that is near can be a small machine. It is none if it does handshakes soon after each
-/// other ([`Line::handshakes`]), and still takes its time for a request.
-fn enough_at_first(away: Duration, serves: Duration, guess: bool, each: Option<f64>) -> usize {
-    if away < NEAR && (serves < SLOW || each.is_none_or(|each| each > CHEAP)) {
+/// other ([`Line::handshakes`]), and still takes its time for a request. That shows by the first ones
+/// for files, of which the `quickest` took so long. Others say less. They may have waited for all the
+/// handshakes.
+fn enough_at_first(
+    away: Duration,
+    serves: Duration,
+    quickest: Option<Duration>,
+    guess: bool,
+    each: Option<f64>,
+) -> usize {
+    let handshakes = Duration::from_secs_f64(CHEAP * 2.0 * BESIDE as f64);
+    let is_small = |each: f64| {
+        each > CHEAP || serves < SLOW + handshakes && quickest.is_none_or(|time| time < SOONER)
+    };
+    if away < NEAR && each.is_none_or(is_small) {
         BESIDE
     } else if serves >= SLOWER {
         usize::MAX
@@ -693,9 +708,14 @@ impl<W: Work> Shared<W> {
     /// before there could be too many.
     fn begin(&self, pace: &mut Pace) {
         let first = self.first.load(SeqCst);
-        let serves = match self.has_answered.load(SeqCst) {
+        let has_answered = self.has_answered.load(SeqCst);
+        let serves = match has_answered {
             true => self.served_first(),
             false => self.served_others(),
+        };
+        let quickest = || {
+            let times = self.first_times.iter().map(|time| time.load(SeqCst));
+            Duration::from_micros(times.min().unwrap_or_default())
         };
         let enough = match self.nearest.load(SeqCst) {
             u64::MAX => USUAL,
@@ -709,7 +729,8 @@ impl<W: Work> Shared<W> {
                     serves
                 };
                 let guess = self.guess.load(SeqCst);
-                enough_at_first(away, serves, guess, self.line.handshakes())
+                let quickest = has_answered.then(quickest);
+                enough_at_first(away, serves, quickest, guess, self.line.handshakes())
             }
         };
         let room = self.line.room(Some(serves).filter(|time| !time.is_zero()));
