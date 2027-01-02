@@ -155,6 +155,8 @@ pub(crate) struct Prepared {
     complete: Option<Condition>,
     multipart: Option<Multipart>,
     checked_last: Option<Box<CheckedLast>>,
+    /// The user metadata of the copy, if it is to be looked for once it is complete.
+    looked_for: Option<HashMap<String, String>>,
 }
 
 impl Prepared {
@@ -259,6 +261,7 @@ impl Prepared {
             complete,
             multipart: None,
             checked_last: None,
+            looked_for: None,
         }
     }
 
@@ -273,6 +276,12 @@ impl Prepared {
             head: Unsigned::new("HEAD", &source.key).bucket(bucket, own),
             stored: source.mtime,
         }));
+    }
+
+    /// Fail if the copy, which gets this user `metadata`, is complete, but
+    /// [not there](super::multipart::Superseded).
+    pub(super) fn look_for_it(&mut self, metadata: HashMap<String, String>) {
+        self.looked_for = Some(metadata);
     }
 
     /// Whether the service cannot tell the source by its ETag. Google Cloud Storage
@@ -360,7 +369,9 @@ impl Prepared {
 
     pub(super) fn requests(&self) -> Vec<Unsigned> {
         let Some(Multipart { id, part_size }) = &self.multipart else {
-            return vec![self.request.clone()];
+            let look = self.looked_for.iter();
+            let look = look.map(|_| Unsigned::new("HEAD", &self.request.key));
+            return std::iter::once(self.request.clone()).chain(look).collect();
         };
         let key = &self.request.key;
         let mut requests = vec![Unsigned::new("DELETE", key).query("uploadId", id)];
@@ -381,6 +392,7 @@ impl Prepared {
             Some(Condition::New) => complete.header("if-none-match", "*"),
             None => complete,
         });
+        requests.extend(self.looked_for.iter().map(|_| Unsigned::new("HEAD", key)));
         requests
     }
 
@@ -437,20 +449,15 @@ impl Prepared {
     {
         let Some(Multipart { id, part_size }) = &self.multipart else {
             let mut permit = acquire().await?;
-            permit
-                .run(copy_object(
-                    client,
-                    bucket,
-                    self.request.clone(),
-                    self.by_version,
-                ))
-                .await?;
+            let copy = copy_object(client, bucket, self.request.clone(), self.by_version);
+            let etag = permit.run(copy).await?;
             copied(&mut permit, self.size);
-            return Ok(());
+            drop(permit);
+            return self.look(client, bucket, etag.as_deref(), acquire).await;
         };
         let key = &self.request.key;
         let failed = AtomicBool::new(false);
-        let result: Result<()> = async {
+        let result = async {
             let mut parts = stream::iter(parts(self.size, *part_size))
                 .take_while(|_| std::future::ready(!failed.load(Relaxed)))
                 .map(|(number, start, end)| {
@@ -536,34 +543,57 @@ impl Prepared {
                 .customize()
                 .config_override(super::client::long_response_timeouts())
                 .send();
-            permit
-                .run(complete)
-                .await
-                .map_err(|e| client::request_error("S3 server-side copy", e))?;
-            Ok(())
+            let completed = permit.run(complete).await;
+            completed.map_err(|e| client::request_error("S3 server-side copy", e))
         }
         .await;
         if result.is_err() {
             cleanup().await.run(self.abort(client, bucket)).await;
         }
-        result
+        self.look(client, bucket, result?.e_tag(), acquire).await
+    }
+
+    /// Whether the copy is there, which has this `etag`, if that is to be seen to.
+    async fn look<F, A, P>(
+        &self,
+        client: &Client,
+        bucket: &str,
+        etag: Option<&str>,
+        acquire: F,
+    ) -> Result<()>
+    where
+        F: Fn() -> A,
+        A: Future<Output = Result<P>>,
+        P: Slot,
+    {
+        let Some(metadata) = &self.looked_for else {
+            return Ok(());
+        };
+        let uploaded = super::multipart::Uploaded {
+            key: &self.request.key,
+            etag,
+            size: self.size,
+            metadata,
+        };
+        let look = super::multipart::is_there(client, bucket, uploaded);
+        acquire().await?.run(look).await
     }
 }
 
-/// Send a single CopyObject with exactly the described headers.
+/// Send a single CopyObject with exactly the described headers. Returns the copy's ETag.
 async fn copy_object(
     client: &Client,
     bucket: &str,
     request: Unsigned,
     by_version: bool,
-) -> Result<()> {
+) -> Result<Option<String>> {
     // If both ends have preconditions, a 412 could be a destination
     // policy refusal. Only identify a changed source when unambiguous.
     let source_only =
         !request.headers.contains_key("if-none-match") && !request.headers.contains_key("if-match");
     // The object is its own source then.
     let updates = request.headers.contains_key(IF_GENERATION);
-    client
+    let copied = client
         .copy_object()
         .bucket(bucket)
         .key(&request.key)
@@ -588,7 +618,7 @@ async fn copy_object(
             }
             copy_error(error, source_only)
         })?;
-    Ok(())
+    Ok(copied.copy_object_result.and_then(|result| result.e_tag))
 }
 
 /// A copy cannot read an archived source until it is restored.

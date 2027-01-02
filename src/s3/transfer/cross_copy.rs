@@ -296,6 +296,8 @@ struct Started {
     /// The source's ETag, which every read names.
     etag: String,
     upload: Upload,
+    /// The user metadata of the destination object.
+    metadata: HashMap<String, String>,
     /// The hash the source stores, which the whole contents must match.
     check: Option<Digest>,
     /// The first part, when asking for it is what showed the source's
@@ -959,6 +961,7 @@ impl Engine {
         Ok(Started {
             etag,
             upload: Upload::New(self.relay_headers(&head, relay.tags.as_deref())),
+            metadata: head.metadata().cloned().unwrap_or_default(),
             check,
             first,
             stored: HashMap::new(),
@@ -1164,6 +1167,7 @@ impl Engine {
         Ok(Some(Started {
             etag,
             upload: Upload::Left(saved.upload_id, row),
+            metadata: head.metadata().cloned().unwrap_or_default(),
             check,
             first: None,
             stored: held,
@@ -1256,6 +1260,7 @@ impl Engine {
         let count = size.div_ceil(part_size);
         let length = move |index: u64| part_size.min(size - index * part_size);
         let (etag, mut stored) = (started.etag, started.stored);
+        let resumed = matches!(started.upload, Upload::Left(..));
         let (begun, wait_for_upload) = tokio::sync::watch::channel(None::<Arc<str>>);
         let unanswered = std::sync::atomic::AtomicBool::new(false);
         let mut beginning: Option<BoxFuture<'_, _>> = None;
@@ -1452,8 +1457,20 @@ impl Engine {
         let other_part = unanswered.load(Relaxed) && multipart::lacks_a_part(&result);
         // The request below takes another, and there may be no more.
         drop(slot);
-        let Err(error) = result else {
-            return Ok(());
+        let error = match result {
+            Err(error) => error,
+            Ok(answer) if self.may_be_lost(resumed) => {
+                let uploaded = multipart::Uploaded {
+                    key: &relay.key,
+                    etag: answer.e_tag(),
+                    size,
+                    metadata: &started.metadata,
+                };
+                let look = multipart::is_there(&self.client, &self.options.bucket, uploaded);
+                let slot = self.tuning.requests.acquire().await;
+                return Ok(slot.run(look).await?);
+            }
+            Ok(_) => return Ok(()),
         };
         // One with a temporary name may be complete, but not have got its own.
         let temporary = multipart::Place::of(&relay.key, id).is_temporary();

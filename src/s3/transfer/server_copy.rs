@@ -2,6 +2,7 @@
 use super::super::{
     authorization::Unsigned,
     metadata_copy::{encode_tags, single_limit, Condition, Desired, Prepared},
+    multipart::Superseded,
     rename::Rename,
 };
 use super::*;
@@ -10,6 +11,11 @@ use aws_sdk_s3::{
     operation::head_object::HeadObjectOutput,
     types::{ChecksumType, Tag, Tagging},
 };
+
+/// A service takes noticeable time to copy more than this, and someone could delete or replace
+/// the object that it is to be meanwhile. That counts as newer at Backblaze B2, also if the copy
+/// takes one request.
+const LASTS: u64 = 8 << 20;
 
 // Compare only fields whose meaning survives a copy. LastModified, encryption,
 // version IDs and ETags are not user metadata.
@@ -1042,6 +1048,9 @@ impl Engine {
             must_be_new,
         );
         let mut copy = Prepared::new(request, source.size, must_be_new.then_some(Condition::New));
+        if source.size > LASTS && self.may_be_lost(false) {
+            copy.look_for_it(desired_head.metadata().cloned().unwrap_or_default());
+        }
         if copy.needs_version(&self.options) {
             let slot = self.tuning.requests.acquire().await;
             self.check_cancelled()?;
@@ -1155,7 +1164,13 @@ impl Engine {
         job: &mut Download,
         mut listed: Listed,
     ) -> Result<Outcome> {
-        let error = match self.copy_as_planned(job, listed).await {
+        let mut copied = self.copy_as_planned(job, listed).await;
+        if matches!(&copied, Err(error) if error.is::<Superseded>()) {
+            // A new upload counts from now on.
+            listed = Listed::Unknown;
+            copied = self.copy_as_planned(job, listed).await;
+        }
+        let error = match copied {
             Err(error) if job.declares_size() && out_of_date(&error) => error,
             copied => return copied,
         };

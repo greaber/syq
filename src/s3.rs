@@ -486,6 +486,12 @@ impl Options {
             .is_some_and(|host| host.ends_with(".backblazeb2.com"))
     }
 
+    /// Whether an upload in parts may count from when it began, and not from when it was
+    /// completed ([`multipart::is_there`]). These services go by the completion.
+    fn may_count_from_beginning(&self) -> bool {
+        !(self.is_cloudflare() || self.is_google() || self.is_tigris())
+    }
+
     /// Whether the service is known to refuse an upload that must not replace
     /// anything (`If-None-Match: *`, or what [`google`] makes of it) where there is
     /// something. Not every bucket of AWS is known to: some stand for something else,
