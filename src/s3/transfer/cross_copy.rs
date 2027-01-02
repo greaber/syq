@@ -112,6 +112,8 @@ pub(super) struct Relay {
     pub head: Option<HeadObjectOutput>,
     /// What has to have the destination key, if that matters.
     pub condition: Option<Condition>,
+    /// An upload of it was completed already, but the object was not there.
+    pub lost: bool,
     /// The tags to give the destination, encoded, when selected.
     pub tags: Option<String>,
     /// Whether `size` is a mapping's word for it, which no request has seen
@@ -303,6 +305,8 @@ struct Started {
     /// The source's ETag, which every read names.
     etag: String,
     upload: Upload,
+    /// The user metadata of the destination object.
+    metadata: HashMap<String, String>,
     /// The hash the source stores, which the whole contents must match.
     check: Option<Digest>,
     /// The first part, when asking for it is what showed the source's
@@ -375,8 +379,8 @@ struct Part<'a> {
     upload: tokio::sync::watch::Receiver<Option<Arc<str>>>,
     /// Set if a try to write one of the parts got no answer.
     unanswered: &'a std::sync::atomic::AtomicBool,
-    /// How many bytes of the object count as copied.
-    counted: &'a std::sync::atomic::AtomicU64,
+    /// How many bytes of the object count as copied, and as unchanged.
+    counted: &'a [std::sync::atomic::AtomicU64; 2],
 }
 
 /// What the destination holds of a multipart upload an earlier run began.
@@ -901,13 +905,7 @@ impl Engine {
             .relay_upload(source, &relay, started, part_size, checkpoints, &mut upload)
             .await;
         match (result, upload) {
-            (Ok(()), Some((_, row))) => {
-                if let Some(row) = row {
-                    checkpoints.remove_upload(row);
-                }
-                Ok(size)
-            }
-            (Ok(()), None) => unreachable!("a completed upload has begun"),
+            (Ok(()), _) => Ok(size),
             (Err(stopped), None) => Err(stopped.error),
             (Err(stopped), Some((upload_id, row))) => {
                 // A saved upload stays for a rerun that could go on with
@@ -971,6 +969,7 @@ impl Engine {
         Ok(Started {
             etag,
             upload: Upload::New(self.relay_headers(&head, relay.tags.as_deref())),
+            metadata: head.metadata().cloned().unwrap_or_default(),
             check,
             first,
             stored: HashMap::new(),
@@ -1176,6 +1175,7 @@ impl Engine {
         Ok(Some(Started {
             etag,
             upload: Upload::Left(saved.upload_id, row),
+            metadata: head.metadata().cloned().unwrap_or_default(),
             check,
             first: None,
             stored: held,
@@ -1268,9 +1268,10 @@ impl Engine {
         let count = size.div_ceil(part_size);
         let length = move |index: u64| part_size.min(size - index * part_size);
         let (etag, mut stored) = (started.etag, started.stored);
+        let resumed = matches!(started.upload, Upload::Left(..));
         let (begun, wait_for_upload) = tokio::sync::watch::channel(None::<Arc<str>>);
         let unanswered = std::sync::atomic::AtomicBool::new(false);
-        let counted = std::sync::atomic::AtomicU64::new(0);
+        let counted: [std::sync::atomic::AtomicU64; 2] = Default::default();
         let mut beginning: Option<BoxFuture<'_, _>> = None;
         match started.upload {
             Upload::Left(id, row) => {
@@ -1355,6 +1356,7 @@ impl Engine {
                 self.progress
                     .bytes_unchanged
                     .fetch_add(length(next), Relaxed);
+                counted[1].fetch_add(length(next), Relaxed);
                 parts.push(completed_part(next, done));
                 next += 1;
             }
@@ -1450,7 +1452,7 @@ impl Engine {
         completed.sort_by_key(|part| part.part_number());
         let slot = self.tuning.requests.acquire().await;
         self.check_cancelled()?;
-        let (id, _) = upload.as_ref().context("a completed upload has begun")?;
+        let (id, _) = &upload.clone().context("a completed upload has begun")?;
         let doubt = multipart::Doubt::default();
         let complete = multipart::complete(
             &self.client,
@@ -1466,8 +1468,31 @@ impl Engine {
         let other_part = unanswered.load(Relaxed) && multipart::lacks_a_part(&result);
         // The request below takes another, and there may be no more.
         drop(slot);
-        let Err(error) = result else {
-            return Ok(());
+        if result.is_ok() {
+            // There is nothing left to go on with or to abort.
+            if let Some((_, Some(row))) = upload.take() {
+                checkpoints.remove_upload(row);
+            }
+        }
+        let error = match result {
+            Err(error) => error,
+            Ok(answer) if self.may_be_lost(resumed || relay.lost) => {
+                let uploaded = multipart::Uploaded {
+                    key: &relay.key,
+                    etag: answer.e_tag(),
+                    size,
+                    metadata: &started.metadata,
+                };
+                let look = multipart::is_there(&self.client, &self.options.bucket, uploaded);
+                let slot = self.tuning.requests.acquire().await;
+                let there = slot.run(look).await;
+                if let Err(error) = &there {
+                    // All of it is copied again.
+                    self.forget_counted(error, counted.each_ref().map(|count| count.load(Relaxed)));
+                }
+                return Ok(there?);
+            }
+            Ok(_) => return Ok(()),
         };
         // One with a temporary name may be complete, but not have got its own.
         let temporary = multipart::Place::of(&relay.key, id).is_temporary();
@@ -1479,7 +1504,7 @@ impl Engine {
             );
         let transient = !ended && retryable(&error) || other_part;
         let error = client::request_error("S3 CompleteMultipartUpload", error);
-        self.forget_counted(&error, counted.load(Relaxed));
+        self.forget_counted(&error, counted.each_ref().map(|count| count.load(Relaxed)));
         Err(Stopped {
             transient,
             error: error.context("complete multipart upload"),
@@ -1555,6 +1580,7 @@ impl Engine {
                         self.progress
                             .bytes_unchanged
                             .fetch_add(part.length, Relaxed);
+                        part.counted[1].fetch_add(part.length, Relaxed);
                     }
                     return Ok((part.index, written, held));
                 }
@@ -1648,7 +1674,7 @@ impl Engine {
         }
         slot.completed(part.length);
         self.progress.add_bytes(part.length);
-        part.counted.fetch_add(part.length, Relaxed);
+        part.counted[0].fetch_add(part.length, Relaxed);
         drop(slot);
         let checksum_sha256 = if algorithm.is_sha256() {
             checksum

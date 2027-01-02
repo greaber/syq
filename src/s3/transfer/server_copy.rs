@@ -3,6 +3,7 @@ use super::super::{
     authorization::Unsigned,
     condition::Condition,
     metadata_copy::{encode_tags, single_limit, Desired, Prepared},
+    multipart::Superseded,
     rename::Rename,
 };
 use super::*;
@@ -690,6 +691,7 @@ impl Engine {
                     true => Some(Condition::New),
                     false => self.as_judged(None, job.size > self.part_size(job.size)),
                 },
+                lost: false,
                 tags: None,
                 mapped_size: job.declares_size(),
                 expected_hash: job.expected_hash().cloned(),
@@ -980,6 +982,7 @@ impl Engine {
                     size: source.size,
                 });
             }
+            let desired = desired_head.clone();
             let slot = self.tuning.requests.acquire().await;
             let update = Prepared::prepare_selected(
                 &self.client,
@@ -995,8 +998,9 @@ impl Engine {
                 self.part_size(source.size),
                 self.copy_request_limit(source.size),
             );
-            let update = slot.run(update).await?;
+            let mut update = slot.run(update).await?;
             drop(slot);
+            self.look_for(&mut update, &desired);
             if let Err(error) = self.authorize_requests(update.requests()).await {
                 self.abort_prepared_copy(&update).await;
                 return Err(error);
@@ -1063,6 +1067,7 @@ impl Engine {
                 etag: Some(source.etag.clone()),
                 head: Some(desired_head),
                 condition,
+                lost: false,
                 tags,
                 mapped_size: false,
                 expected_hash: job.expected_hash().cloned(),
@@ -1110,6 +1115,7 @@ impl Engine {
             ))
             .await?;
         }
+        self.look_for(&mut copy, &desired_head);
         if self.authorization.is_some() {
             if let Err(error) = self.authorize_requests(copy.requests()).await {
                 self.abort_prepared_copy(&copy).await;
@@ -1117,6 +1123,13 @@ impl Engine {
             }
         }
         Ok(CopyPreparation::Ready(Box::new(copy)))
+    }
+
+    /// Have a move look whether an object is there that the service has taken a while to copy.
+    fn look_for(&self, copy: &mut Prepared, desired: &HeadObjectOutput) {
+        if self.may_be_lost(false) && (copy.is_multipart() || copy.size > LASTS) {
+            copy.look_for_it(desired.metadata().cloned().unwrap_or_default());
+        }
     }
 
     /// The single CopyObject request, and the headers CreateMultipartUpload
@@ -1188,27 +1201,9 @@ impl Engine {
         job: &mut Download,
         mut listed: Listed,
     ) -> Result<Outcome> {
-        let mut looks = 0;
-        // What the last attempt expected to find.
-        let mut expects: Option<Expects> = None;
-        let error = loop {
-            let before = expects.clone();
-            match self.copy_as_planned(job, listed, &mut expects).await {
-                // Someone may have changed what this copy has judged. Judge it again. If nothing
-                // has changed, the refusal has another reason, and the next one is the last.
-                Err(error)
-                    if looks < SETTLES
-                        && expects != before
-                        && matches!(expects, Some((_, Some(_))))
-                        && self.judges()
-                        && !self.target_is_new()
-                        && found_something_else(&error) =>
-                {
-                    (looks, listed) = (looks + 1, Listed::Unknown);
-                }
-                Err(error) if job.declares_size() && out_of_date(&error) => break error,
-                copied => return copied,
-            }
+        let error = match self.copy_until_there(job, listed).await {
+            Err(error) if job.declares_size() && out_of_date(&error) => error,
+            copied => return copied,
         };
         let source = match job.copy_source.take() {
             Some(source) => *source,
@@ -1242,16 +1237,54 @@ impl Engine {
         {
             return Ok(Outcome::Skipped("directory markers disabled"));
         }
-        self.copy_as_planned(job, listed, &mut None).await
+        self.copy_until_there(job, listed).await
+    }
+
+    /// Copy `job`, and judge it again if someone may have changed what this copy has judged. Copy
+    /// it once more if the service completes the first copy, but it is [not there](Superseded).
+    /// The second one counts from now on.
+    async fn copy_until_there(
+        self: &Arc<Self>,
+        job: &mut Download,
+        mut listed: Listed,
+    ) -> Result<Outcome> {
+        let (mut looks, mut lost) = (0, false);
+        // What the last attempt expected to find.
+        let mut expects: Option<Expects> = None;
+        loop {
+            let before = expects.clone();
+            match self.copy_as_planned(job, listed, lost, &mut expects).await {
+                Err(error) if !lost && error.is::<Superseded>() => {
+                    (lost, listed, expects) = (true, Listed::Unknown, None);
+                }
+                // If nothing has changed, the refusal has another reason, and the next one is the
+                // last.
+                Err(error)
+                    if looks < SETTLES
+                        && expects != before
+                        && matches!(expects, Some((_, Some(_))))
+                        && self.judges()
+                        && !self.target_is_new()
+                        && found_something_else(&error) =>
+                {
+                    (looks, listed) = (looks + 1, Listed::Unknown);
+                }
+                copied => return copied,
+            }
+        }
     }
 
     async fn copy_as_planned(
         self: &Arc<Self>,
         job: &mut Download,
         listed: Listed,
+        lost: bool,
         expects: &mut Option<Expects>,
     ) -> Result<Outcome> {
-        let work = self.prepare_copy(job, listed).await?;
+        let mut work = self.prepare_copy(job, listed).await?;
+        if let CopyPreparation::Relay(relay) = &mut work {
+            relay.lost = lost;
+        }
         let before = std::mem::replace(expects, work.expects());
         if let (Some((before, _)), Some((now, _))) = (before, &expects) {
             if before != *now {
@@ -1368,17 +1401,19 @@ impl Engine {
             )
             .await
         {
-            self.forget_counted(&error, counted.into_inner());
+            self.forget_counted(&error, [counted.into_inner(), 0]);
             return Err(self.archive_error(&job.key, error).await);
         }
         Ok(Outcome::Copied(work.size))
     }
 
-    /// Take back that so many bytes have been copied, if the copy is refused and may be judged
-    /// again after this `error`.
-    pub(super) fn forget_counted(&self, error: &anyhow::Error, bytes: u64) {
-        if self.judges() && found_something_else(error) {
-            self.progress.bytes_done.fetch_sub(bytes, Relaxed);
+    /// Take back that so many bytes have been copied, and so many were unchanged, if the copy may
+    /// be tried again after this `error`.
+    pub(super) fn forget_counted(&self, error: &anyhow::Error, [done, unchanged]: [u64; 2]) {
+        let judged_again = self.judges() && found_something_else(error);
+        if judged_again || error.is::<Superseded>() {
+            self.progress.bytes_done.fetch_sub(done, Relaxed);
+            self.progress.bytes_unchanged.fetch_sub(unchanged, Relaxed);
         }
     }
 
