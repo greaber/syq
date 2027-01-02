@@ -441,6 +441,8 @@ struct Refused {
     maybe_own: bool,
     /// The [ID](copy_id) of the object then, if it has one.
     copy_id: Option<String>,
+    /// What is there, if syq has looked since.
+    there: Option<Option<HeadObjectOutput>>,
     /// The upload whose parts a rerun would use.
     recorded: Option<String>,
     /// How many bytes of it count as sent and as unchanged.
@@ -449,9 +451,8 @@ struct Refused {
 /// What a look for one's own object has shown.
 enum Looked {
     Created(Outcome),
-    /// It is another one, or there is none, or nobody can tell. This is what is there, if somebody
-    /// has looked.
-    Found(Refused, Option<Option<HeadObjectOutput>>),
+    /// It is another one, or there is none, or nobody can tell.
+    Found(Box<Refused>),
 }
 const OWN: &str = "an earlier attempt of this copy may have stored it";
 /// What `error` says, and that what is there may be the user's own file.
@@ -3192,7 +3193,7 @@ impl Engine {
         match self.send_upload(*prepared).await? {
             Sent::Stored(outcome) => Ok(outcome),
             Sent::Refused(refused) if once => Err(refused.error),
-            Sent::Refused(refused) => Box::pin(self.settle_refused(*refused)).await,
+            Sent::Refused(refused) => Box::pin(self.settle_refused(refused)).await,
             Sent::Lost(lost) => Box::pin(self.send_anew(*lost)).await,
         }
     }
@@ -3219,7 +3220,7 @@ impl Engine {
                 }
                 match self.send_upload(*again).await? {
                     Sent::Stored(outcome) => Ok(outcome),
-                    Sent::Refused(refused) => Box::pin(self.settle_refused(*refused)).await,
+                    Sent::Refused(refused) => Box::pin(self.settle_refused(refused)).await,
                     Sent::Lost(lost) => Err(lost.error),
                 }
             }
@@ -3229,10 +3230,10 @@ impl Engine {
     /// got lost. So look what is there, and go on as if it had been there at first. The refusal
     /// alone does not prove that there is anything: a proxy or a rule of the bucket can answer the
     /// same, and an upload can be gone because somebody has cancelled it.
-    async fn settle_refused(self: &Arc<Self>, refused: Refused) -> Result<Outcome> {
-        let (refused, known) = match self.look_for_own(refused).await? {
+    async fn settle_refused(self: &Arc<Self>, refused: Box<Refused>) -> Result<Outcome> {
+        let refused = match self.look_for_own(refused).await? {
             Looked::Created(outcome) => return Ok(outcome),
-            Looked::Found(refused, known) => (refused, known),
+            Looked::Found(refused) => *refused,
         };
         let (error, maybe_own) = (refused.error, refused.maybe_own);
         let key = refused.source.key.clone();
@@ -3242,7 +3243,7 @@ impl Engine {
             return Err(not_new(error, maybe_own));
         }
         let recorded = refused.recorded.as_ref();
-        let there = self.prepare_known(refused.source, Listed::Unknown, 1, None, known);
+        let there = self.prepare_known(refused.source, Listed::Unknown, 1, None, refused.there);
         let settled = match there.await {
             Ok(settled) => settled,
             // It may have been compared, and then it is not this file.
@@ -3270,9 +3271,9 @@ impl Engine {
                 }
                 return match self.send_upload(*again).await? {
                     Sent::Stored(outcome) => Ok(outcome),
-                    Sent::Refused(again) => match self.look_for_own(*again).await? {
+                    Sent::Refused(again) => match self.look_for_own(again).await? {
                         Looked::Created(outcome) => Ok(outcome),
-                        Looked::Found(again, _) => {
+                        Looked::Found(again) => {
                             Err(or_own(again.error, maybe_own || again.maybe_own))
                         }
                     },
@@ -3301,9 +3302,9 @@ impl Engine {
     }
     /// Look once whether an earlier attempt at an object with an [ID](copy_id) has created what is
     /// there.
-    async fn look_for_own(&self, mut refused: Refused) -> Result<Looked> {
+    async fn look_for_own(&self, mut refused: Box<Refused>) -> Result<Looked> {
         let Some(id) = refused.copy_id.take() else {
-            return Ok(Looked::Found(refused, None));
+            return Ok(Looked::Found(refused));
         };
         let there = match self.upload_head(&refused.source.key, false, None).await {
             Ok(there) => there,
@@ -3324,7 +3325,8 @@ impl Engine {
             // The service may have dropped it.
             None => {}
         }
-        Ok(Looked::Found(refused, Some(there)))
+        refused.there = Some(there);
+        Ok(Looked::Found(refused))
     }
     /// Nobody needs the parts of this `upload` any more, unless another copy goes on with them. That
     /// has the lock of their record then, or has left another record.
@@ -3467,6 +3469,7 @@ impl Engine {
                             error: client::put_error(error),
                             maybe_own,
                             copy_id: id.filter(|_| maybe_own),
+                            there: None,
                             recorded: None,
                             counted: (0, 0),
                         })));
@@ -3802,6 +3805,7 @@ impl Engine {
                         error,
                         maybe_own,
                         copy_id: None,
+                        there: None,
                         recorded: state.has_record().then(|| upload.upload_id.clone()),
                         counted: (sent, unchanged),
                     })));
@@ -3825,6 +3829,7 @@ impl Engine {
                         error,
                         maybe_own: false,
                         copy_id: None,
+                        there: None,
                         recorded: None,
                         counted: (sent, unchanged),
                     })));

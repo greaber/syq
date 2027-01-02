@@ -649,6 +649,8 @@ fn a_stream_that_was_stored_without_an_answer_is_what_is_found_there() {
             (new, "lost", None, false),
             (new, "blind", Some(NEW), true),
             (new, "other", Some(NEW), false),
+            (new, "missed", Some(NEW), true),
+            (error, "missed", Some(NEW), true),
             (new, "taken", Some(NEW), true),
             (error, "taken", Some(NEW), true),
             // Its contents are gone if they were not stored.
