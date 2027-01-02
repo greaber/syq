@@ -77,7 +77,7 @@ use pressure::{Change, Next, Pressure};
 use relief::Relief;
 pub(super) use relief::{Flight, Piece, VAIN};
 use silent::Silent;
-pub(super) use silent::{has_taken_name, IfThere};
+pub(super) use silent::{fails_condition, IfThere};
 use std::{
     collections::VecDeque,
     future::Future,
@@ -458,10 +458,15 @@ impl Tuning {
         };
         let most = widening::Most { fast, faster };
         let speed = widening::speed(plenty, moved);
+        let tells = upload && fast.is_some() && cfg!(target_os = "linux");
         match self.control.ahead.round() {
-            Some(round) if upload && fast.is_some() && round >= HIGH_LATENCY => {
+            Some(round) if tells && round >= HIGH_LATENCY => {
                 let sockets = self.control.ahead.sockets.clone();
-                let has_room = move || sockets.has_room();
+                let requests = Arc::downgrade(&self.requests);
+                let has_room = move || {
+                    let requests = requests.upgrade().map(|requests| requests.limit());
+                    requests.is_some_and(|requests| sockets.has_room(requests, HIGH_LATENCY))
+                };
                 let speed = widening::speed_or_room(speed, round, has_room);
                 self.requests.widen_if(speed, most);
             }

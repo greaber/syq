@@ -219,8 +219,8 @@ has stored there since, or brings back an object that someone has deleted.
 These second attempts hardly add to that, as syq tells the service to store such
 a file only if nothing has its name (`If-None-Match: *`). Tigris checks that
 reliably only within one region. If something has the name by then, which can be
-the first attempt, syq sends the file once more without that condition and
-replaces it, like any object that was there before. A versioned bucket keeps one
+the first attempt, syq may send the file once more without that condition and
+replace it, like any object that was there before. A versioned bucket keeps one
 more version.
 
 There is no limit for second requests that help. What files and parts send in
@@ -497,13 +497,16 @@ with one HEAD request for the bucket itself.
   each object only if nothing is there. Whether and how reliably it checks that
   is up to the service, and can differ between uploads and copies inside the
   service, within or between buckets. Without the check, syq's object replaces
-  the other one. See
-  [New objects on Google Cloud Storage](#new-objects-on-google-cloud-storage)
-  for what is different there. Backblaze B2 has no way to create a file only if
-  nothing is there yet, so syq refuses these options there.
-  `--if-exists=update-if-older` compares stored file times, falling back to S3
-  Last-Modified, which is the upload time rather than the file's age.
-  `--in-place` is unsupported.
+  the other one. If an upload gets no answer and its retry finds an object, that
+  can be syq's own. `error-if-different` then [compares it as
+  usual](copy-files.md#choose-which-existing-files-to-update). `keep` keeps it,
+  but fails for a stream, whose contents may not be stored. The others fail with
+  an error that says so. See [New objects on Google Cloud
+  Storage](#new-objects-on-google-cloud-storage) for what is different there.
+  Backblaze B2 has no way to create a file only if nothing is there yet, so syq
+  refuses these options there. `--if-exists=update-if-older` compares stored
+  file times, falling back to S3 Last-Modified, which is the upload time rather
+  than the file's age. `--in-place` is unsupported.
 - **Recovery:** A rerun can resume interrupted uploads and downloads, and
   [copies between buckets](#resume-a-copy-between-buckets). A resumed
   download needs room for a second copy of its `.syq-s3-*.partial` file; to

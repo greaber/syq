@@ -1053,21 +1053,21 @@ impl Engine {
             && !self.short_of_memory();
         self.suits(size, waits).filter(|_| applies)
     }
-    /// How many connections to open for uploads of this average size if the service is some way
-    /// off, while it answers what is there. A small file is then sent over each. Of larger ones,
-    /// a copy goes on with so many if the path is fast.
-    pub(super) fn uploads_at_once(&self, average: u64) -> usize {
-        let small = average < SMALL_UPLOAD;
-        if let (false, Some(fixed)) = (small, self.request_limits().0) {
+    /// How many connections to open for uploads of this average and `largest` size if the service
+    /// is some way off, while it answers what is there. A small file is then sent over each. Of
+    /// larger ones, a copy goes on with so many if the path is fast.
+    pub(super) fn uploads_at_once(&self, average: u64, largest: u64) -> usize {
+        if let (false, Some(fixed)) = (average < SMALL_UPLOAD, self.request_limits().0) {
             return fixed.min(tuning::FAR_SMALL_REQUESTS);
         }
         let limited = self.bandwidth.is_some() || self.paced_link() || self.short_of_memory();
-        match small {
+        // `first_uploads` has nothing for these.
+        let long = average > tuning::WHOLE_UPLOAD || !self.single_requests(largest);
+        let as_usual = self.tuning.tigris() || limited || long;
+        match average < SMALL_UPLOAD {
             true if self.tuning.tigris() => MULTIPART_REQUESTS,
             true => tuning::FAR_SMALL_REQUESTS,
-            false if self.tuning.tigris() || limited || average > tuning::WHOLE_UPLOAD => {
-                tuning::INITIAL_REQUESTS
-            }
+            false if as_usual => tuning::INITIAL_REQUESTS,
             false => in_flight(average, UPLOAD_WAITS, FAR_ANSWER).min(tuning::FAR_SMALL_REQUESTS),
         }
     }

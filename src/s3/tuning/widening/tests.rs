@@ -50,14 +50,15 @@ async fn only_a_fast_path_gets_more_requests_at_once() {
 }
 
 /// Over a long distance, the number doubles each round trip while the path has room, and the
-/// path can still prove fast.
+/// path can still prove fast. It goes on growing as before, and slowly once there are as many as
+/// a fast path takes.
 #[tokio::test(start_paused = true)]
 async fn uploads_double_while_a_long_path_has_room() {
     const ROUND: Duration = Duration::from_millis(100);
-    for (room, gigabits, limits) in [
-        ([true, true, true, true], 0, [64, 128, 150, 150]),
-        ([false, true, false, false], 0, [32, 64, 64, 64]),
-        ([true, false, false, false], 2, [150; 4]),
+    for (room, gigabits, limits, slowly) in [
+        ([true, true, true, true], 0, [64, 128, 150, 150], true),
+        ([false, true, false, false], 0, [32, 64, 64, 64], false),
+        ([true, false, false, false], 2, [150; 4], true),
     ] {
         let budget = Arc::new(Budget::new(None, None));
         budget.configure(INITIAL_REQUESTS, 256, false);
@@ -85,6 +86,7 @@ async fn uploads_double_while_a_long_path_has_room() {
             }
         }
         assert_eq!(found, limits, "{room:?}");
+        assert_eq!(budget.gradual(), slowly, "{room:?}");
     }
 }
 

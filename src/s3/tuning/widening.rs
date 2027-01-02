@@ -180,7 +180,8 @@ impl Budget {
         let widens = after > before;
         if widens {
             // What was seen with fewer requests may have been of others, such as questions.
-            control.policy.restart(path != Path::Roomy);
+            // Until there are as many as a fast path takes, their number grows as before.
+            control.policy.restart(!unknown);
             widening.growth = control.policy.growth;
         }
         if after < last {
