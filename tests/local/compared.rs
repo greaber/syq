@@ -488,7 +488,10 @@ fn names_that_the_copy_leaves_out_are_not_sent() {
             real.display()
         );
         executable(&rsh, script.as_bytes());
-        let (said, status) = copies.run("all", command, "dst");
+        // A request of more than 512 bytes goes compressed, as with the long paths of
+        // macOS. Then a name can be there without all its letters in a row.
+        let plain = [command, &["--no-compress"]].concat();
+        let (said, status) = copies.run("all", &plain, "dst");
         let case = format!("{name} {command:?}: {said:?}");
         assert!(copies.log("compared").contains("told "), "{case}");
         let sent = read(&sent);
