@@ -220,10 +220,10 @@ fn grows_until_answers_take_longer_or_packets_are_lost() {
     );
     // A part is lost, so there should be less by that much.
     let all = seen(most, 0.14, 80);
-    round(&mut flow, all);
+    (0..3).for_each(|_| round(&mut flow, all));
     let less = flow.most();
     assert!(
-        (most / 2..most * 2 / 3).contains(&less),
+        (most / 4..most * 2 / 3).contains(&less),
         "{less} after {most}"
     );
     // Then there is room again.

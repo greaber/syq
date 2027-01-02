@@ -209,6 +209,14 @@ async fn service<F: Future<Output = ()> + Send + 'static>(
     port
 }
 
+/// A port on which nobody listens, and what keeps others from doing so.
+fn nobody() -> (tokio::net::TcpSocket, u16) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    (socket, port)
+}
+
 /// Have lanes do this `work` over at most so many connections to `port`.
 async fn run(work: &Arc<Numbers>, port: u16, most: usize) {
     run_within(work, port, most, |_| ()).await.unwrap();
@@ -847,9 +855,7 @@ async fn waits_for_a_service_that_was_there() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn says_so_if_nobody_is_there() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
+    let (_keeps, port) = nobody();
     let work = numbers(100);
     run(&work, port, 8).await;
     assert!(work.unreachable.load(Relaxed));
@@ -862,9 +868,7 @@ async fn says_so_if_nobody_is_there() {
 async fn whoever_watches_the_copy_knows_that_it_waits() {
     use crate::s3::{stall::waits, stuck::is_any_at_work};
     let goes_on = || waits() || is_any_at_work();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let nobody = listener.local_addr().unwrap().port();
-    drop(listener);
+    let (_keeps, nobody) = nobody();
     let slow = service(|mut visitor| async move {
         while let Some(asked) = visitor.asks().await {
             tokio::time::sleep(Duration::from_millis(400)).await;
@@ -893,8 +897,12 @@ async fn whoever_watches_the_copy_knows_that_it_waits() {
             }
         }
         // That begins and ends with other things.
-        assert!(started.elapsed() > Duration::from_millis(300), "{port}");
-        assert!(idle < 100, "{port}: it did not say so {idle} times");
+        let took = started.elapsed();
+        assert!(took > Duration::from_millis(300), "{port}, {reads:?}");
+        assert!(
+            idle < 100,
+            "{port}, {reads:?}: it did not say so {idle} times in {took:?}"
+        );
         assert!(!goes_on(), "{port}: it has ended");
     }
 }

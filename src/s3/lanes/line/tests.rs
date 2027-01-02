@@ -197,7 +197,7 @@ fn answers_show_a_slow_line_but_no_fast_one() {
     let starts = |each: f64, known: usize| {
         let first = (0..TOGETHER).map(|n| Times {
             started: Some(began + Duration::from_micros(2 * n as u64)),
-            answer: (n < known).then(|| 0.15 + each * n as f64),
+            answer: (n < known).then_some(0.15 + each * n as f64),
             ..Times::default()
         });
         line.state.lock().unwrap().first = first.collect();
