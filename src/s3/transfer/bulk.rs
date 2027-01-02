@@ -111,6 +111,8 @@ struct Job<T, S> {
     damaged: bool,
     /// An answer may have been for another one, so the next has to be for this one beyond doubt.
     alone: bool,
+    /// An earlier request may have stored it, although it has failed or nobody has heard of it again.
+    maybe_stored: bool,
     /// The template of its last request, when that was signed, and what else is to know of it. The
     /// machine can have slept since.
     template: u32,
@@ -134,6 +136,10 @@ trait Bulk: Work<Job = Job<Self::What, Self::Sent>> {
     async fn error(&self, what: &Self::What, ending: Ending) -> anyhow::Error;
     /// It has failed for good.
     fn failed(&self, what: &Self::What, error: anyhow::Error);
+    /// The same because something has its name, which may be from an earlier request for it.
+    fn failed_as_taken(&self, what: &Self::What, error: anyhow::Error, _maybe_own: bool) {
+        self.failed(what, error);
+    }
 
     /// Deal with an answer that is no success, or with none. Returns whether the service has
     /// at least responded.
@@ -180,7 +186,7 @@ trait Bulk: Work<Job = Job<Self::What, Self::Sent>> {
             }
             Verdict::Disputed => jobs.dispute(job, ending),
             Verdict::TheUsualWay => jobs.does_not_suit(job),
-            Verdict::Final => jobs.fail(job, ending),
+            Verdict::Taken | Verdict::Final => jobs.fail(job, ending),
         }
         true
     }
@@ -214,9 +220,10 @@ struct Jobs<T, S> {
     /// How often requests are sent again.
     retries: u32,
     outage: Arc<Outage>,
-    /// Those that have to go the usual way, and those that failed for good or whose requests may
-    /// have to look different.
+    /// Those that have to go the usual way, those of them that may be stored already, and those that
+    /// failed for good or whose requests may have to look different.
     left: Mutex<Vec<T>>,
+    maybe_stored: Mutex<Vec<T>>,
     failed: Mutex<Vec<(Job<T, S>, Ending)>>,
     disputed: Mutex<Vec<(Job<T, S>, Ending)>>,
     /// Requests by this template to which the service said this fail for good.
@@ -302,6 +309,7 @@ impl<T: Clone, S: Default> Jobs<T, S> {
             retries,
             outage: outage.clone(),
             left: Mutex::default(),
+            maybe_stored: Mutex::default(),
             failed: Mutex::default(),
             disputed: Mutex::default(),
             settled: Mutex::default(),
@@ -381,6 +389,7 @@ impl<T: Clone, S: Default> Jobs<T, S> {
                 unread: 0,
                 damaged: false,
                 alone: false,
+                maybe_stored: false,
                 template: 0,
                 signed: None,
                 sent: S::default(),
@@ -463,6 +472,9 @@ impl<T: Clone, S: Default> Jobs<T, S> {
             // It would not look at checksums, and say that all is well.
             return self.fail(job, Ending::OtherContents);
         }
+        if job.maybe_stored {
+            self.maybe_stored.lock().unwrap().push(job.what().clone());
+        }
         self.left.lock().unwrap().push(job.what().clone());
         self.done(1);
     }
@@ -509,6 +521,7 @@ impl<T: Clone, S: Default> Jobs<T, S> {
         // go again as soon as after any other failure. The others may be done by then.
         let usual = retry::delay(job.tries, false);
         job.tries += 1;
+        job.maybe_stored |= ending.may_be_stored();
         job.again.get_or_insert_with(stall::again);
         let after = wait.unwrap_or_default().max(usual);
         self.put_back_until(job, Some(after), wait);
@@ -522,6 +535,7 @@ impl<T: Clone, S: Default> Jobs<T, S> {
         }
         let usual = retry::delay(job.tries, false);
         job.tries += 1;
+        job.maybe_stored |= ending.may_be_stored();
         self.put_back(job, Some(usual));
     }
 
@@ -654,7 +668,12 @@ impl Engine {
             let event = self.watch(lanes, jobs, expires).await?;
             let failed = std::mem::take(&mut *jobs.failed.lock().unwrap());
             for (job, ending) in failed {
-                work.failed(job.what(), work.error(job.what(), ending).await);
+                let is_taken = ending.verdict() == Verdict::Taken;
+                let error = work.error(job.what(), ending).await;
+                match is_taken {
+                    true => work.failed_as_taken(job.what(), error, job.maybe_stored),
+                    false => work.failed(job.what(), error),
+                }
                 jobs.done(1);
                 // That may have been the last one.
                 caller.arrived();

@@ -299,10 +299,10 @@ const OWN: &str = "an earlier attempt of this copy may have stored it";
 
 /// Copy a file of `size` bytes, or what comes out of a pipe, to an object that is named like its
 /// `fate`, and say how that ends. `says` is in the error, if it fails, and `own` if it may be the
-/// user's own file.
+/// user's own file. It can go over the `lanes` of many small files.
 fn refused(
     server: &Server,
-    (size, pipe): (usize, bool),
+    (size, pipe, lanes): (usize, bool, bool),
     fate: &str,
     policy: &[&str],
     says: Option<&str>,
@@ -330,8 +330,11 @@ fn refused(
         ["--as-new"] => "--as-new",
         _ => "--as",
     };
-    let output = server
-        .command_with_retries(temp.path(), 2)
+    let mut command = server.command_with_retries(temp.path(), 2);
+    if lanes {
+        command.env("SYQ_S3_LANES", "all");
+    }
+    let output = command
         .args([
             "--s3-endpoint",
             &server.address,
@@ -406,7 +409,7 @@ fn refused(
 const SINGLE: usize = 100;
 const PARTS: usize = (5 << 20) + 100;
 
-fn each(size: usize) {
+fn each(size: usize, lanes: bool) {
     let server = Server::start("refused-repeats");
     let differ = Some("destination contents differ");
     let exists = Some("destination already exists");
@@ -494,7 +497,8 @@ fn each(size: usize) {
         ] {
             for (fate, says, own) in cases {
                 let server = &server;
-                scope.spawn(move || refused(server, (size, false), fate, policy, says, own));
+                let what = (size, false, lanes);
+                scope.spawn(move || refused(server, what, fate, policy, says, own));
             }
         }
     });
@@ -502,12 +506,19 @@ fn each(size: usize) {
 
 #[test]
 fn a_file_that_was_stored_without_an_answer_is_what_is_found_there() {
-    each(SINGLE);
+    each(SINGLE, false);
+}
+
+/// Requests of syq's own do not look what is there, but have to know that somebody should.
+#[cfg(debug_assertions)]
+#[test]
+fn one_of_many_small_files_that_was_stored_without_an_answer_is_what_is_found_there() {
+    each(SINGLE, true);
 }
 
 #[test]
 fn a_large_file_that_was_stored_without_an_answer_is_what_is_found_there() {
-    each(PARTS);
+    each(PARTS, false);
 }
 
 #[test]
@@ -546,7 +557,8 @@ fn a_stream_that_was_stored_without_an_answer_is_what_is_found_there() {
                     continue;
                 }
                 let server = &server;
-                scope.spawn(move || refused(server, (size, true), fate, policy, says, own));
+                let what = (size, true, false);
+                scope.spawn(move || refused(server, what, fate, policy, says, own));
             }
         }
     });

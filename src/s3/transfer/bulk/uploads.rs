@@ -25,6 +25,8 @@ struct Uploads {
     template: RwLock<Arc<Template>>,
     receipts: lanes::Receipts,
     jobs: Jobs<Source, Sent>,
+    /// Somebody has to look what is there.
+    refused: Mutex<Vec<Refused>>,
 }
 
 impl Uploads {
@@ -317,6 +319,22 @@ impl Bulk for Uploads {
     fn failed(&self, source: &Source, error: anyhow::Error) {
         self.settle(source, &Err(error));
     }
+    fn failed_as_taken(&self, source: &Source, error: anyhow::Error, maybe_own: bool) {
+        let kind = self.template.read().unwrap().kind;
+        let Kind::Put {
+            must_be_new: true, ..
+        } = kind
+        else {
+            return self.failed(source, error);
+        };
+        self.refused.lock().unwrap().push(Refused {
+            source: source.clone(),
+            error,
+            maybe_own,
+            recorded: None,
+            counted: (0, 0),
+        });
+    }
 }
 
 /// Where files had been in the plan before others were taken out of it, if any were.
@@ -539,6 +557,7 @@ impl Engine {
             template: RwLock::new(template.clone()),
             receipts: lanes::Receipts::new(!must_be_new && self.options.retries > 0),
             jobs: Jobs::new(self.options.retries, &self.outage, files),
+            refused: Mutex::default(),
         });
         let lanes = Lanes::start(work.clone(), &template, setup).ok()?;
         self.in_bulk.store(true, Relaxed);
@@ -616,20 +635,26 @@ impl Engine {
     }
 
     /// Upload `files` in bulk, and the rest of those that have gone ahead. Returns what has to
-    /// go the usual way.
+    /// go the usual way, and those that had to be new, but something has their names.
     pub(in crate::s3::transfer) async fn upload_in_bulk(
         &self,
         uploading: Option<Uploading>,
         files: Vec<Source>,
-    ) -> Result<Vec<Source>> {
+    ) -> Result<(Vec<Source>, Vec<Refused>)> {
         let Some(Uploading(uploading)) = uploading else {
-            return Ok(files);
+            return Ok((files, Vec::new()));
         };
         let _interval = self.progress.copying_interval();
         // By now, the service has answered something.
         let latency = self.tuning.control_latency();
         uploading.lanes.begin_with(files.len().min(FIRST), latency);
         uploading.work.jobs.add(files);
-        uploading.end().await
+        let work = uploading.work.clone();
+        let left = uploading.end().await?;
+        let maybe = std::mem::take(&mut *work.jobs.maybe_stored.lock().unwrap());
+        let keys = maybe.into_iter().map(|source| source.key);
+        self.maybe_stored.lock().unwrap().extend(keys);
+        let refused = std::mem::take(&mut *work.refused.lock().unwrap());
+        Ok((left, refused))
     }
 }

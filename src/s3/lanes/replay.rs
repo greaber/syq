@@ -29,6 +29,8 @@ pub(in crate::s3) enum Verdict {
     /// The SDK, or syq's usual way with it, can do something about it: look for the bucket in
     /// another region or get other credentials.
     TheUsualWay,
+    /// Something has the name of an object that must be new.
+    Taken,
     /// That is the answer.
     Final,
 }
@@ -70,6 +72,15 @@ impl Ending {
         }
     }
 
+    /// Whether the service may have stored an upload in spite of this. Nobody knows the rest of an answer,
+    /// or it says itself that it has failed ([`crate::s3::upload_send::may_be_stored`]).
+    pub fn may_be_stored(&self) -> bool {
+        match self {
+            Self::Reply { status, .. } => !(300..500).contains(status),
+            Self::Lost(_) | Self::OtherContents => true,
+        }
+    }
+
     /// The same for whoever watches if the copy stands still.
     pub fn failure(&self) -> stall::Failure {
         match self {
@@ -103,7 +114,8 @@ impl Ending {
                 wait: response.as_ref().and_then(retry::server_delay),
             };
         }
-        if DAMAGED.contains(&code) {
+        // Another upload to the same name was under way, and this one was not stored.
+        if DAMAGED.contains(&code) || code == "ConditionalRequestConflict" {
             return Verdict::Again {
                 throttled: false,
                 wait: None,
@@ -135,6 +147,7 @@ impl Ending {
                 | "AccessDeniedException",
             ) => Verdict::Disputed,
             (400, _) if elsewhere() => Verdict::TheUsualWay,
+            (412, _) | (_, "PreconditionFailed") => Verdict::Taken,
             _ => Verdict::Final,
         }
     }
@@ -250,8 +263,8 @@ mod tests {
             (400, "Throttling", "", again(true, None)),
             (403, "AccessDenied", "", Verdict::Final),
             (404, "NoSuchKey", "", Verdict::Final),
-            (412, "PreconditionFailed", "", Verdict::Final),
-            (409, "ConditionalRequestConflict", "", Verdict::Final),
+            (412, "PreconditionFailed", "", Verdict::Taken),
+            (409, "ConditionalRequestConflict", "", again(false, None)),
             (403, "InvalidAccessKeyId", "", Verdict::Final),
             (400, "EntityTooLarge", "", Verdict::Final),
             (400, "BadDigest", "", again(false, None)),
@@ -273,6 +286,11 @@ mod tests {
         }
         let lost = Ending::Lost(Arc::new(io::ErrorKind::ConnectionReset.into()));
         assert_eq!(lost.verdict(), again(false, None));
+        // AWS has stored some that it answered with HTTP 503. And an answer can end in the middle.
+        for (status, may_be) in [(503, true), (200, true), (409, false), (429, false)] {
+            assert_eq!(reply(status, "", "").may_be_stored(), may_be, "{status}");
+        }
+        assert!(lost.may_be_stored());
         assert_eq!(code(b"<Error><Code> A </Code><Code>B</Code>"), Some("A"));
         assert_eq!(code(b"<html>429</html>"), None);
     }

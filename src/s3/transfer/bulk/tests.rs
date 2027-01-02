@@ -324,6 +324,28 @@ fn a_request_goes_again_if_that_can_help() {
     }
 }
 
+/// Some are stored although nobody hears of that. Whoever gets one of these later has to know.
+#[test]
+fn those_that_may_be_stored_stay_known_when_they_leave() {
+    let jobs = jobs(3, 0);
+    jobs.add(names(0..3));
+    let (taken, _) = jobs.take(3);
+    let mut taken = taken.into_iter();
+    jobs.leave(taken.next().unwrap());
+    let refused = |status| Ending::Reply {
+        status,
+        head: b"HTTP/1.1 503 X\r\n\r\n".to_vec(),
+        body: Vec::new(),
+    };
+    // One that was refused for good measure is not there, and one with a failure of the service may be.
+    for status in [429, 503] {
+        jobs.try_again(taken.next().unwrap(), refused(status), true, None);
+    }
+    jobs.give_up(ALL);
+    assert_eq!(*jobs.left.lock().unwrap(), names(0..3));
+    assert_eq!(*jobs.maybe_stored.lock().unwrap(), names(2..3));
+}
+
 /// If one connection ends again and again, others can still get through.
 #[test]
 fn requests_that_were_lost_together_are_no_outage() {

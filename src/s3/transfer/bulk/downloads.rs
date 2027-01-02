@@ -48,6 +48,8 @@ pub(super) struct Downloads {
     directories: Arc<Directories>,
     /// Explains why a file could not be written.
     fills_destination: bool,
+    /// The service has some names of its own for headers.
+    google: bool,
     /// The filesystem cannot create files without a name.
     #[cfg(target_os = "linux")]
     needs_names: AtomicBool,
@@ -99,7 +101,8 @@ impl Downloads {
         if !etags.into_iter().all(is_listed) {
             return Err(Odd::Another);
         }
-        let object = client::from_headers(&job.key, job.size, lanes::headers(head));
+        let headers = lanes::headers(head);
+        let object = client::from_headers(&job.key, job.size, self.google, headers);
         let object = object.map_err(Odd::Fails)?;
         if object.kind() != ObjectKind::File {
             return Err(Odd::NoFile);
@@ -470,6 +473,7 @@ impl Engine {
             destination: destination.clone(),
             directories: directories.clone(),
             fills_destination,
+            google: self.options.is_google(),
             #[cfg(target_os = "linux")]
             needs_names: AtomicBool::new(false),
             template: RwLock::new(template.clone()),

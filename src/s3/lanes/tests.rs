@@ -58,7 +58,9 @@ impl Work for Numbers {
         if most > 0 {
             std::thread::sleep(self.reads);
         }
+        let lost = self.lost.lock().unwrap().clone();
         for job in waiting.drain(..most) {
+            let tries = lost.iter().filter(|it| it.0 == job && it.1 == "unknown");
             let start = requests.bytes.len();
             let length = self.contents;
             let head = format!("PUT /{job} HTTP/1.1\r\ncontent-length: {length}\r\n\r\n");
@@ -71,7 +73,7 @@ impl Work for Numbers {
                 head,
                 body,
                 alone: self.alone > 0 && job % self.alone == 0,
-                tries: 0,
+                tries: tries.count() as u32,
             });
         }
         match waiting.is_empty() {
@@ -949,20 +951,58 @@ async fn a_request_without_an_answer_goes_again() {
     .await;
     let work = numbers(COUNT);
     let started = Instant::now();
-    run(&work, port, 16).await;
+    let limit = |setup: &mut Setup| setup.retries = 10;
+    run_within(&work, port, 16, limit).await.unwrap();
     assert_eq!(answered(&work), expected(COUNT));
     let took = started.elapsed();
     assert!(took < Duration::from_secs(12), "{took:?}");
+}
+
+/// If it may not go again, or not once more, it has as long as it takes, as with the SDK.
+#[tokio::test]
+async fn the_last_try_has_time_for_a_late_answer() {
+    for retries in [0, 1] {
+        const COUNT: u32 = 100;
+        let asked = Arc::new(AtomicUsize::new(0));
+        let often = asked.clone();
+        let port = service(move |mut visitor| {
+            let asked = asked.clone();
+            async move {
+                while let Some(one) = visitor.asks().await {
+                    if one.number == 7 {
+                        asked.fetch_add(1, Relaxed);
+                        tokio::time::sleep(Duration::from_millis(2_500)).await;
+                    }
+                    visitor.answers(&one, "").await;
+                }
+            }
+        })
+        .await;
+        let work = numbers(COUNT);
+        let limit = |setup: &mut Setup| setup.retries = retries;
+        run_within(&work, port, 16, limit).await.unwrap();
+        assert_eq!(answered(&work), expected(COUNT));
+        assert_eq!(often.load(Relaxed), retries as usize + 1);
+    }
 }
 
 /// Something that takes long is no reason to ask for it again and again.
 #[test]
 fn a_late_answer_has_more_time_with_each_try() {
     use crate::s3::client::HEADER_TIMEOUT;
-    let patience = |usual: u64, tries| lane::patience(Duration::from_millis(usual), tries);
+    let of = |usual: u64, tries, retries| {
+        let usual = Duration::from_millis(usual);
+        lane::patience(usual, tries, retries)
+    };
+    let patience = |usual, tries| of(usual, tries, 10);
     assert_eq!(patience(0, 0), patience(50, 0));
     assert_eq!(patience(50, 1), 2 * patience(50, 0));
     assert_eq!(patience(600, 0), Duration::from_secs(6));
     assert_eq!(patience(600, 2), Duration::from_secs(24));
     assert_eq!(patience(600, 9), HEADER_TIMEOUT);
+    // The last one has all the time that anything else has.
+    for retries in 0..3 {
+        assert_eq!(of(50, retries, retries), HEADER_TIMEOUT);
+    }
+    assert!(of(50, 1, 2) < HEADER_TIMEOUT / 2);
 }

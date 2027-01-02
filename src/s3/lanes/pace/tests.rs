@@ -328,34 +328,40 @@ fn is_soon_back_after_a_service_has_refused_everything() {
 }
 
 /// It took Backblaze two seconds from refusing everything to taking everything again. What is
-/// refused meanwhile says nothing about how many it takes then. And a few that it never answers keep
-/// no others back.
+/// refused meanwhile says nothing about how many it takes then. And those that it never answers keep
+/// no others back, whether they were sent before that or later.
 #[test]
 fn is_as_soon_back_if_a_service_opens_up_bit_by_bit() {
-    for lost in [0.0, 6.0] {
+    fn rate<L: Fn(f64) -> f64>(service: &mut Service<L>, pace: &mut Pace, until: f64) -> f64 {
+        let (before, began, mut files) = (service.came().0, service.time, f64::INFINITY);
+        while service.time < until {
+            service.stray = match service.time {
+                ..8.0 => 0.0,
+                time => (15.0 - time / 2.0).clamp(0.0, 1.0),
+            };
+            service.turn(pace, &mut files);
+        }
+        (service.came().0 - before) / (service.time - began)
+    }
+    for (lost, later) in [(0.0, false), (6.0, false), (40.0, false), (0.0, true)] {
         let mut service = service(|_| 1e9);
         (service.serves, service.deepest, service.closes) = (0.36, 1.0, true);
-        let (mut pace, mut files) = (Pace::new(750, 750), f64::INFINITY);
-        let mut rate = |until: f64, lost: f64| {
-            let (before, began) = (service.came().0, service.time);
-            service.on_the_way += lost;
-            while service.time < until {
-                service.stray = match service.time {
-                    ..8.0 => 0.0,
-                    time => (15.0 - time / 2.0).clamp(0.0, 1.0),
-                };
-                service.turn(&mut pace, &mut files);
-            }
-            (service.came().0 - before) / (service.time - began)
-        };
-        rate(3.0, 0.0);
-        let before = rate(8.0, lost);
-        rate(30.0, 0.0);
-        let after = [rate(35.0, 0.0), rate(40.0, 0.0)];
+        let mut pace = Pace::new(750, 750);
+        rate(&mut service, &mut pace, 3.0);
+        service.on_the_way += lost;
+        let before = rate(&mut service, &mut pace, 8.0);
+        rate(&mut service, &mut pace, 20.0);
+        if later {
+            // Nobody hears of any that are on their way now.
+            service.there.clear();
+            service.waiting.clear();
+            service.back.clear();
+        }
+        let after = [30.0, 35.0, 40.0].map(|until| rate(&mut service, &mut pace, until));
         assert!(
-            after[0] > 0.5 * before && after[1] > 0.95 * before,
-            "{lost} lost: {before:.0} a second before, and {after:.0?} in two times five seconds \
-             after that"
+            after[1] > 0.5 * before && after[2] > 0.95 * before,
+            "{lost} lost, also later: {later}. {before:.0} a second before, and {after:.0?} until it \
+             takes everything again and in two times five seconds after that"
         );
     }
 }

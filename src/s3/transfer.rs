@@ -344,6 +344,8 @@ pub(super) struct Engine {
     authorization: Option<Arc<super::authorization::Authorization>>,
     /// Small files have connections of their own (`bulk`).
     in_bulk: std::sync::atomic::AtomicBool,
+    /// The keys of those that come from there, and may have been stored already.
+    maybe_stored: std::sync::Mutex<std::collections::HashSet<String>>,
     /// The destination rejected an upload without a checksum; send Content-MD5.
     content_md5: std::sync::atomic::AtomicBool,
     /// What new downloaded files' directories let them have.
@@ -969,6 +971,7 @@ impl Engine {
             first_upload_checksum_head: Default::default(),
             comparison_buffers: Default::default(),
             in_bulk: Default::default(),
+            maybe_stored: Default::default(),
             content_md5: content_md5.into(),
             file_permissions: Default::default(),
             gathering: Default::default(),
@@ -1408,10 +1411,10 @@ impl Engine {
                         .upload_one(source, listed, multipart_files, index)
                 });
                 let settled = self.settle_unchanged(unchanged);
-                let left = if self.object_limit().is_some() {
+                let (left, refused) = if self.object_limit().is_some() {
                     settled.await?;
                     copied.await?;
-                    bulk
+                    (bulk, Vec::new())
                 } else {
                     // Changed files need not wait for the others to be opened.
                     let bulk = self.upload_in_bulk(uploading, bulk);
@@ -1420,6 +1423,14 @@ impl Engine {
                     copied?;
                     left?
                 };
+                if !refused.is_empty() {
+                    let sizes = refused.iter().map(|refused| refused.source.meta.len);
+                    let workers = self.batch_workers(sizes, |_| Some(Listed::Absent))?;
+                    parallel(refused, workers, |refused| {
+                        self.clone().settle_one_refused(refused)
+                    })
+                    .await?;
+                }
                 if !left.is_empty() {
                     let workers = self.upload_workers(&left, |_| Some(Listed::Absent))?;
                     parallel(left, workers, |source| {
@@ -3269,6 +3280,17 @@ impl Engine {
         Ok(())
     }
 
+    /// The same for one that was sent in bulk, and `refused`.
+    async fn settle_one_refused(self: Arc<Self>, refused: Refused) -> Result<()> {
+        let source = &refused.source;
+        let (key, label, kind) = (source.key.clone(), source.label(), source.kind());
+        self.check_cancelled()?;
+        let expected = source.selected.expected_hash.clone();
+        let result = self.settle_refused(refused).await;
+        self.settle(&label, &key, kind, &result, expected.as_ref());
+        Ok(())
+    }
+
     async fn execute_upload(self: &Arc<Self>, prepared: UploadPreparation) -> Result<Outcome> {
         let prepared = match prepared {
             UploadPreparation::Finished(outcome) => return Ok(outcome),
@@ -3440,7 +3462,8 @@ impl Engine {
             let mut slot = self.tuning.requests.acquire().await;
             sending = self.tuning.service_clock();
             let mut request = self.upload_request(&source.key, None, algorithm, checksum, &slot);
-            let maybe_stored = std::sync::atomic::AtomicBool::new(false);
+            let may_be = || self.maybe_stored.lock().unwrap().contains(&source.key);
+            let maybe_stored = std::sync::atomic::AtomicBool::new(must_be_new && may_be());
             request.maybe_stored = Some(&maybe_stored);
             if once {
                 (request.retries, request.outage) = (0, None);
@@ -7595,6 +7618,7 @@ mod tests {
             first_upload_checksum_head: Default::default(),
             comparison_buffers: Default::default(),
             in_bulk: Default::default(),
+            maybe_stored: Default::default(),
             content_md5: Default::default(),
             file_permissions: Default::default(),
             gathering: Default::default(),

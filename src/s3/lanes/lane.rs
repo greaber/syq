@@ -89,7 +89,8 @@ const EXPLANATION: usize = 256 << 10;
 const BUFFER: usize = 256 << 10;
 /// A download should have its answer after so many times as long as is usual, and has this long in
 /// any case. Otherwise the service, or something in front of it, may have lost the request. So it goes
-/// again, and has twice as long each time, as some objects just take their time.
+/// again, and has twice as long each time, as some objects just take their time. The last time, it has
+/// as long as any other request.
 ///
 /// An upload has all the time. If it were sent again, and the service got to the first one after
 /// that, it could replace something that is newer than both.
@@ -120,8 +121,12 @@ fn on_line(bytes: usize) -> usize {
 }
 
 /// How long the service has for an answer that `usual`ly takes so long, where that was tried in vain so
-/// often before.
-pub(super) fn patience(usual: Duration, tries: u32) -> Duration {
+/// often before, of so many times after the first. Giving up the last one is final, so it has as long as
+/// anything else.
+pub(super) fn patience(usual: Duration, tries: u32, retries: u32) -> Duration {
+    if tries >= retries {
+        return HEADER_TIMEOUT;
+    }
     let first = (usual * LATE).max(SOONEST);
     (first * (1 << tries.min(6))).min(HEADER_TIMEOUT)
 }
@@ -1997,8 +2002,8 @@ impl<W: Work> Lane<W> {
             }
             let patience = match W::READS {
                 true => {
-                    let usual = self.shared.answering.get();
-                    patience(usual.unwrap_or_default(), watch.tries.get())
+                    let usual = self.shared.answering.get().unwrap_or_default();
+                    patience(usual, watch.tries.get(), self.shared.bounds.patience)
                 }
                 false => HEADER_TIMEOUT,
             };

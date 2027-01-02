@@ -2745,11 +2745,12 @@ pub(super) fn from_get(
     Ok(object)
 }
 
-/// As [`from_get`], from the headers of a whole object that syq asked for without the SDK. Google
-/// may have names of its own for metadata ([`super::google::Answers`]).
+/// As [`from_get`], from the headers of a whole object that syq asked for without the SDK. At `google`,
+/// metadata may have names of its own ([`super::google::Answers`]). Nobody else gives these a meaning.
 pub(super) fn from_headers<'a>(
     key: &str,
     size: u64,
+    google: bool,
     headers: impl Iterator<Item = (&'a [u8], &'a [u8])>,
 ) -> Result<Object> {
     const META: [&[u8]; 2] = [b"x-amz-meta-", b"x-goog-meta-"];
@@ -2758,7 +2759,8 @@ pub(super) fn from_headers<'a>(
         let starts = |start: &&&[u8]| {
             name.len() > start.len() && name[..start.len()].eq_ignore_ascii_case(start)
         };
-        META.iter().find(starts).map(|start| start.len())
+        let known = META.iter().take(1 + usize::from(google));
+        known.copied().find(|start| starts(&start)).map(<[u8]>::len)
     };
     let (mut etag, mut version, mut modified, mut length) = (None, None, None, None);
     let (mut generation, mut metageneration) = (None, None);
@@ -2775,8 +2777,8 @@ pub(super) fn from_headers<'a>(
             }
             14 if is("content-length") => length = text()?.parse().ok(),
             16 if is("x-amz-version-id") => version = Some(text()?),
-            17 if is("x-goog-generation") => generation = Some(text()?),
-            21 if is("x-goog-metageneration") => metageneration = Some(text()?),
+            17 if google && is("x-goog-generation") => generation = Some(text()?),
+            21 if google && is("x-goog-metageneration") => metageneration = Some(text()?),
             _ => {
                 // Others can put anything into theirs.
                 let own = in_metadata(name).map(|start| &name[start..]);
@@ -2971,7 +2973,12 @@ mod tests {
             ];
             let headers = || ours.iter().chain(&others);
             let headers = || headers().map(|(name, value)| (name.as_bytes(), *value));
-            let object = super::from_headers("key", 3, headers()).unwrap();
+            let object = |google| super::from_headers("key", 3, google, headers());
+            // Other services only pass on what somebody has said with names like Google's.
+            let elsewhere = object(false).unwrap();
+            assert_eq!(elsewhere.revision, None);
+            assert_eq!(elsewhere.metadata.is_some(), start == "x-amz-meta-");
+            let object = object(true).unwrap();
             let metadata = object.metadata.unwrap();
             assert_eq!(
                 (metadata.mode, metadata.uid, metadata.gid),
@@ -2986,7 +2993,7 @@ mod tests {
             let revision = super::super::google::Revision::new("1700000001000005", "2");
             assert_eq!(object.revision, Some(revision));
             // The listing had another size.
-            assert!(super::from_headers("key", 4, headers()).is_err());
+            assert!(super::from_headers("key", 4, true, headers()).is_err());
         }
     }
 

@@ -195,7 +195,7 @@ pub(super) struct Pace {
     /// The limit since the last turn.
     in_force: f64,
     /// Requests on their way that should have had their answers long ago. They are none of those that
-    /// the limit is for, or a few that the service never answers would keep all others back.
+    /// the limit is for, or those that the service never answers would keep all others back.
     late: f64,
     /// Requests are sent in this round now. It ends when any of them has an answer, and most of
     /// those of the round before have theirs.
@@ -513,7 +513,14 @@ impl Pace {
             let answers = self.rounds[n].answers;
             answers.sent.saturating_sub(answers.all()) as f64
         });
-        self.late = (on_the_way - missing[0] - missing[1]).clamp(0.0, HARMLESS);
+        let waits = self.limit.is_some_and(|limit| limit.waits);
+        // While it answers slowly altogether, there should not be many times as many.
+        let most_late = if waits {
+            f64::INFINITY
+        } else {
+            most.max(HARMLESS)
+        };
+        self.late = (on_the_way - missing[0] - missing[1]).clamp(0.0, most_late);
         let (answers, counts) = (self.rounds[last].answers, self.round > self.first);
         if self.limit.is_none()
             && answers.refused >= MANY
@@ -530,10 +537,11 @@ impl Pace {
                 returns: false,
             });
         }
-        let tells = answers.all() as f64 >= ENOUGH_OF_THEM * answers.sent as f64
-            || self.now - self.round_began
-                > TOO_LONG + TOO_MANY_TRIPS * observed.answer.as_secs_f64();
-        if self.rounds[this].answers.all() > 0 && tells {
+        let is_long =
+            self.now - self.round_began > TOO_LONG + TOO_MANY_TRIPS * observed.answer.as_secs_f64();
+        let tells = is_long || answers.all() as f64 >= ENOUGH_OF_THEM * answers.sent as f64;
+        // The few that are sent while nothing is accepted may all get no answer.
+        if tells && self.rounds[this].answers.all() > 0 || is_long && waits {
             (self.round, self.round_began) = (self.round + 1, self.now);
             let next = self.round % ROUNDS;
             let ended = self.rounds[last];
@@ -579,7 +587,7 @@ impl Pace {
         if let Some(limit) = back.filter(|limit| limit.waits || limit.returns) {
             // After it has refused everything, a service can take seconds until it takes everything
             // again. What it refuses meanwhile says nothing about how many it takes then.
-            let takes = refused <= CROWDED * all;
+            let takes = answers.answered > 0 && refused <= CROWDED * all;
             let goes_on = limit.returns && takes;
             (limit.waits, limit.returns) = (!takes, takes && !goes_on);
             if !goes_on {
