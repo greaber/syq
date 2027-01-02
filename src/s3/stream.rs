@@ -5,7 +5,9 @@ mod window;
 pub(crate) use super::tuning::connection_room;
 use super::{
     checksum::Algorithm,
-    client, copy_id, file_body, multipart,
+    client,
+    copy_id::{self, Whose},
+    file_body, multipart,
     source_version::SourceVersion,
     transfer::{because, could_not, not_new},
     tuning, Options,
@@ -978,7 +980,7 @@ async fn upload(
                 if !refused {
                     return Err(error);
                 }
-                created(client, plan, own.as_deref(), unsure.any(), error).await?;
+                created(client, plan, (own.as_deref(), length), unsure.any(), error).await?;
             }
         }
         controls.add_bytes(length);
@@ -1158,7 +1160,7 @@ fn protects_existing(plan: &Plan<'_>) -> bool {
 async fn created(
     client: &Client,
     plan: &Plan<'_>,
-    own: Option<&str>,
+    (own, size): (Option<&str>, u64),
     maybe_own: bool,
     error: anyhow::Error,
 ) -> Result<()> {
@@ -1167,10 +1169,10 @@ async fn created(
     };
     let head = client::head_output(client, &plan.options.bucket, &plan.key, None);
     match plan.session.window.request(head).await {
-        Ok(head) => match head.as_ref().and_then(copy_id::of) {
-            Some(there) if there == own => Ok(()),
-            // If it has another one, it is somebody else's. The service may have dropped it.
-            there => Err(not_new(error, there.is_none())),
+        Ok(there) => match copy_id::whose(there.as_ref(), own, size)? {
+            Whose::Own => Ok(()),
+            Whose::SomebodyElses => Err(not_new(error, false)),
+            Whose::Unknown => Err(not_new(error, maybe_own)),
         },
         Err(look) => Err(not_new(because(error, &could_not(&look), false), maybe_own)),
     }

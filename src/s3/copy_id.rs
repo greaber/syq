@@ -10,6 +10,7 @@
 //! upload, and somebody else can complete that. And if another machine signs the requests, it
 //! would have to approve the ID and the look for it.
 use super::multipart;
+use anyhow::Result;
 use aws_sdk_s3::operation::head_object::HeadObjectOutput;
 use std::collections::HashMap;
 
@@ -26,7 +27,27 @@ pub(super) fn mark(fields: &mut HashMap<String, String>, id: Option<&str>) {
     fields.extend(id.map(|id| (FIELD.to_owned(), id.to_owned())));
 }
 
-/// The ID of an object, if it has one.
-pub(super) fn of(head: &HeadObjectOutput) -> Option<&str> {
-    Some(head.metadata()?.get(FIELD)?)
+/// Who has created what is there.
+pub(super) enum Whose {
+    Own,
+    SomebodyElses,
+    /// Nothing is there, or the service may have dropped its ID.
+    Unknown,
+}
+/// Whether the object that is `there` is the one with this `id`. Then it has to have all of its
+/// `size` bytes: a service may keep what it has of an attempt whose connection breaks.
+pub(super) fn whose(there: Option<&HeadObjectOutput>, id: &str, size: u64) -> Result<Whose> {
+    let its = |there: &HeadObjectOutput| there.metadata()?.get(FIELD).cloned();
+    let Some((there, its)) = there.and_then(|there| Some((there, its(there)?))) else {
+        return Ok(Whose::Unknown);
+    };
+    if its != id {
+        return Ok(Whose::SomebodyElses);
+    }
+    let stored = there.content_length().unwrap_or_default();
+    anyhow::ensure!(
+        u64::try_from(stored) == Ok(size),
+        "the service has stored only {stored} of the {size} bytes of this object: delete it, and run the copy again"
+    );
+    Ok(Whose::Own)
 }

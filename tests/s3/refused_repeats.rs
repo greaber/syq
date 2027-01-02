@@ -27,6 +27,7 @@ fn bucket<T>(with: impl FnOnce(&mut Bucket) -> T) -> T {
 ///   look what is there of `mute`;
 /// - `race` and `unclear` wait for two copies, and are then like `lost` for the first one. The other
 ///   one finds something there, or fails once before;
+/// - `half` stores only the first half of it, and closes the connection;
 /// - `taken` fails, as somebody else has completed the upload in parts, with only the first of them;
 /// - `later` is like `gone`, and the next attempt like `lost`;
 /// - `cloned` waits until another run has completed the same upload, and fails then;
@@ -266,6 +267,10 @@ pub(super) fn serve(
                 return reply(socket, 412, &[], refusal, false);
             }
             if first && fate(&["missed"]) {
+                return;
+            }
+            if first && fate(&["half"]) {
+                objects.insert(key, (body[..body.len() / 2].to_vec(), meta()));
                 return;
             }
             let object = match completes {
@@ -817,7 +822,7 @@ fn parts_of_an_earlier_copy_count_once() {
 fn start(
     server: &Server,
     temp: &std::path::Path,
-    (size, pipe): (usize, bool),
+    (verb, size, pipe): (&str, usize, bool),
     options: &[&str],
 ) -> std::process::Child {
     let file = temp.join("file");
@@ -828,7 +833,7 @@ fn start(
     opened.set_modified(time).unwrap();
     let source: &[&str] = if pipe { &["--src-fd", "0"] } else { &["file"] };
     server
-        .command_with_retries(temp, 2)
+        .command_mode(temp, verb, 2)
         .args(["--s3-endpoint", &server.address])
         .args(source)
         .args(["--to", "s3://bucket"])
@@ -862,7 +867,10 @@ fn only_one_of_two_copies_creates_an_object() {
                         let options = [policy, &[&key]].concat();
                         let copies = [(); 2].map(|()| {
                             let temp = test_support::tempdir().unwrap();
-                            (start(server, temp.path(), (size, pipe), &options), temp)
+                            (
+                                start(server, temp.path(), ("cp", size, pipe), &options),
+                                temp,
+                            )
                         });
                         let ends = copies.map(|(copy, _temp)| copy.wait_with_output().unwrap());
                         let texts = ends.each_ref().map(output_text);
@@ -889,7 +897,7 @@ fn a_clone_that_completes_an_upload_is_the_only_one_to_create_it() {
         let options = [policy, &[&key]].concat();
         let temps = [(); 2].map(|()| test_support::tempdir().unwrap());
         let [one, other] = temps.each_ref().map(tempfile::TempDir::path);
-        let first = start(&server, one, (PARTS, false), &options);
+        let first = start(&server, one, ("cp", PARTS, false), &options);
         let began = std::time::Instant::now();
         while !CAME.lock().unwrap().contains_key(&key) {
             assert!(began.elapsed() < Duration::from_secs(20));
@@ -898,7 +906,7 @@ fn a_clone_that_completes_an_upload_is_the_only_one_to_create_it() {
         let (from, to) = (one.join("cache"), other.join("cache"));
         let cloned = Command::new("cp").arg("-a").arg(from).arg(to).status();
         assert!(cloned.unwrap().success());
-        let clone = start(&server, other, (PARTS, false), &options);
+        let clone = start(&server, other, ("cp", PARTS, false), &options);
         let clone = clone.wait_with_output().unwrap();
         assert!(clone.status.success(), "{}", output_text(&clone));
         let first = first.wait_with_output().unwrap();
@@ -982,4 +990,27 @@ fn a_file_that_is_sent_once_more_is_known_as_well() {
     let server = Server::start("refused-repeats");
     let policy = &["--if-exists=error"];
     refused(&server, (SINGLE, false), "later", policy, None, false);
+}
+
+/// A service that keeps what it has of a broken upload has not stored the file. A move keeps it
+/// then.
+#[test]
+fn half_an_object_is_not_the_file() {
+    let server = Server::start("refused-repeats");
+    for pipe in [false, true] {
+        for policy in [&["--as-new"][..], &["--if-exists=error", "--as"]] {
+            let verbs: &[&str] = if pipe { &["cp"] } else { &["cp", "mv"] };
+            for verb in verbs {
+                let temp = test_support::tempdir().unwrap();
+                let key = format!("half-{pipe}-{}-{verb}", policy.len());
+                let options = [policy, &[&key]].concat();
+                let copy = start(&server, temp.path(), (verb, SINGLE, pipe), &options);
+                let output = copy.wait_with_output().unwrap();
+                let text = output_text(&output);
+                assert!(!output.status.success(), "{key} {text}");
+                assert!(text.contains("only 50 of the 100 bytes"), "{key} {text}");
+                assert!(temp.path().join("file").exists(), "{key} {text}");
+            }
+        }
+    }
 }

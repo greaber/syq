@@ -26,7 +26,7 @@ use super::{
     admission::{parallel, parallel_waiting, Spread, Waiting},
     checksum::{Algorithm, ComparisonAlgorithm, ComparisonDigest},
     client::{self, Metadata, Object, ObjectKind},
-    copy_id,
+    copy_id::{self, Whose},
     file_body::SentSum,
     listing::engine::Page,
     local::{self, Destination, Source},
@@ -3313,17 +3313,15 @@ impl Engine {
                 return Err(not_new(error, refused.maybe_own));
             }
         };
-        match there.as_ref().and_then(copy_id::of) {
-            Some(own) if own == id => {
+        let size = refused.source.object_size();
+        match copy_id::whose(there.as_ref(), &id, size)? {
+            Whose::Own => {
                 self.check_unchanged(&refused.source)?;
-                let size = refused.source.object_size();
                 self.progress.add_bytes(size);
                 return Ok(Looked::Created(Outcome::Copied(size)));
             }
-            // It is somebody else's.
-            Some(_) => refused.maybe_own = false,
-            // The service may have dropped it.
-            None => {}
+            Whose::SomebodyElses => refused.maybe_own = false,
+            Whose::Unknown => {}
         }
         refused.there = Some(there);
         Ok(Looked::Found(refused))

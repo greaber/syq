@@ -507,10 +507,10 @@ with one HEAD request for the bucket itself.
   but fails for a stream, whose contents may not be stored. With the others, syq
   knows its own object by a random ID that it stores with it
   (`x-amz-meta-syq-copy-id`), if it sends the object in a single request. Objects
-  in parts have none, and neither have copies between services, nor anything if
-  another machine signs the requests, as with `--auth-from`. For these, and if
-  syq may not look, the copy fails. If it was an upload, the error says that the
-  object may be syq's own.
+  in parts have none, and neither have copies from S3, nor anything if another
+  machine signs the requests, as with `--auth-from`. For these, and if syq may
+  not look, the copy fails. If it was an upload, the error says that the object
+  may be syq's own.
 
   See [New objects on Google Cloud
   Storage](#new-objects-on-google-cloud-storage) for what is different there.
