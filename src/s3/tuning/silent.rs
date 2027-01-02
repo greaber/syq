@@ -44,8 +44,8 @@ const UNKNOWN: Duration = Duration::from_secs(5);
 const SMALL: u64 = 16 << 20;
 /// How often to look whether the service has a file. Most are done by then.
 const LOOKS: Duration = Duration::from_millis(250);
-/// So many looks later, an answer that had begun to come is there, or comes no further.
-const COMES: u32 = 20;
+/// After so long, an answer that had begun to come is there, or comes no further.
+const COMES: Duration = Duration::from_secs(5);
 /// So many second attempts at a time.
 const MOST: usize = 3;
 
@@ -303,7 +303,7 @@ impl Wait<'_> {
                         let waited = self.waited();
                         if !self.tries.cut() {
                             // An answer is just coming.
-                            self.looks = self.looks.saturating_sub(COMES);
+                            look.as_mut().reset(Instant::now() + COMES);
                             continue;
                         }
                         let silent = &self.budget.state.lock().unwrap().silent;

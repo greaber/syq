@@ -597,6 +597,9 @@ async fn an_answer_that_has_begun_to_come_has_time_to_get_here() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/b/k", listener.local_addr().unwrap());
+    // So it has 40 seconds.
+    let files = Files::new(50, Duration::from_secs(10));
+    let budget = files.budget.clone();
     let service = tokio::spawn(async move {
         let mut connection = listener.accept().await.unwrap().0;
         let mut head = Vec::new();
@@ -607,15 +610,18 @@ async fn an_answer_that_has_begun_to_come_has_time_to_get_here() {
         // The system can take a moment to confirm the last of it.
         std::thread::sleep(Duration::from_millis(50));
         tokio::time::pause();
-        tokio::time::sleep(Duration::from_millis(29_900)).await;
+        tokio::time::sleep(Duration::from_millis(39_900)).await;
         connection.write_all(b"HTTP/1.1 200 OK\r\n").await.unwrap();
+        // It also has that time if others show meanwhile that less is usual.
+        for _ in 0..50 {
+            budget.new_file_waited(1 << 20, USUAL);
+        }
         tokio::time::sleep(Duration::from_secs(2)).await;
         let rest = b"Content-Length: 0\r\n\r\n";
         // The client may be gone.
         let _ = connection.write_all(rest).await;
         std::future::pending::<()>().await;
     });
-    let files = Files::new(50, USUAL);
     let client = crate::s3::client::http_client();
     let components = RuntimeComponentsBuilder::for_tests().build().unwrap();
     let client = client.http_connector(&HttpConnectorSettings::builder().build(), &components);
