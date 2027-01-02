@@ -185,7 +185,10 @@ files are new and the service takes about 8 ms or more to answer. If a round
 trip takes more than 8 ms, the files have to be 256 KiB or more on average.
 Files under 1 MiB start with no more than that. Larger ones start with 32
 uploads, and go on with that many as soon as the first ones show that the path
-is fast, which takes more than 1 Gbit/s. This needs Linux.
+is fast, which takes more than 1 Gbit/s. Over a long distance, uploads can be
+slow because the service takes only little at a time from a new connection. Then
+their number doubles with each round trip while the path has room. Both need
+Linux.
 
 Right beside the service, where a round trip takes 2 ms or less, such uploads of
 up to 2 MiB on average go on with at least 256 at once as soon as the path

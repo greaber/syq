@@ -7,6 +7,10 @@
 //! answers does. Where the files themselves take long to read, more requests would not
 //! help either.
 //!
+//! Far away, the service can hold an upload up that the path would not: on a new connection,
+//! AWS takes 57 kB at a time for the first 3 to 18 round trips. Only more uploads at once
+//! help then. So their number doubles each round trip for as long as the path has room.
+//!
 //! That number suits a path of 10 Gbit/s. If the path turns out to be faster, a copy goes
 //! on with more again. Downloads of small files begin with what suits 10 Gbit/s.
 use super::{Budget, Growth};
@@ -35,6 +39,8 @@ const LOOK_LATER: Duration = Duration::from_millis(10);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Path {
     Unknown,
+    /// It has room, but the service does not take more at a time.
+    Roomy,
     Fast,
     /// Faster than what the number of requests was worked out for.
     Faster,
@@ -69,6 +75,23 @@ pub(super) fn speed(plenty: u64, moved: impl Fn() -> u64) -> impl FnMut() -> Pat
             true if arrives(ENOUGH) => Path::Fast,
             _ => Path::Unknown,
         }
+    }
+}
+
+/// Tells the same, and once each `round` trip also whether the path `has_room`.
+pub(super) fn speed_or_room(
+    mut speed: impl FnMut() -> Path,
+    round: Duration,
+    has_room: impl Fn() -> bool,
+) -> impl FnMut() -> Path {
+    let mut last: Option<Instant> = None;
+    move || match speed() {
+        // What the last step added shows after a round trip.
+        Path::Unknown if last.is_none_or(|last| last.elapsed() >= round) && has_room() => {
+            last = Some(Instant::now());
+            Path::Roomy
+        }
+        path => path,
     }
 }
 
@@ -139,6 +162,7 @@ impl Budget {
         let fast = widening.most.fast.map(|fast| fast.min(last));
         let after = match path {
             Path::Unknown => before,
+            Path::Roomy => fast.unwrap_or(before).clamp(before, 2 * before),
             Path::Fast => fast.unwrap_or(before).max(before),
             Path::Faster => last,
         };

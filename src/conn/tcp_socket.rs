@@ -332,6 +332,33 @@ pub(crate) fn tcp_socket_info(stream: &TcpStream) -> Option<TcpSocketStats> {
     })
 }
 
+/// How sending on a connection goes.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub(crate) struct Sending {
+    /// How much longer a round trip takes than it did at best.
+    pub longer: std::time::Duration,
+    pub lost: bool,
+    /// What the other end takes at a time keeps it from sending faster, or will in a round trip.
+    pub held: bool,
+}
+/// The same for a connection that has sent more than a short request, if this system tells.
+#[cfg(target_os = "linux")]
+pub(crate) fn sending(socket: &impl AsRawFd) -> Option<Sending> {
+    let (info, length) = linux_info(socket)?;
+    // An older system leaves the last of these out.
+    let all = std::mem::offset_of!(libc::tcp_info, tcpi_snd_wnd) + size_of::<u32>();
+    (length >= all && info.tcpi_bytes_acked > 10_000).then(|| {
+        let longer = info.tcpi_rtt.saturating_sub(info.tcpi_min_rtt);
+        let at_a_time = u64::from(info.tcpi_snd_cwnd) * u64::from(info.tcpi_snd_mss);
+        Sending {
+            longer: std::time::Duration::from_micros(longer.into()),
+            lost: info.tcpi_total_retrans > 0,
+            held: u64::from(info.tcpi_snd_wnd) <= 2 * at_a_time,
+        }
+    })
+}
+
 /// How long a round trip over a connection has taken of late.
 #[cfg(target_os = "linux")]
 pub(crate) fn round_trip(socket: &impl AsRawFd) -> Option<std::time::Duration> {

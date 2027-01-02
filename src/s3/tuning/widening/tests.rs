@@ -49,6 +49,42 @@ async fn only_a_fast_path_gets_more_requests_at_once() {
     assert_eq!(limit(5000, 0, (Some(8), None), as_usual).await, 8);
 }
 
+/// Over a long distance, the number doubles each round trip while the path has room, and the
+/// path can still prove fast.
+#[tokio::test(start_paused = true)]
+async fn uploads_double_while_a_long_path_has_room() {
+    const ROUND: Duration = Duration::from_millis(100);
+    for (room, gigabits, limits) in [
+        ([true, true, true, true], 0, [64, 128, 150, 150]),
+        ([false, true, false, false], 0, [32, 64, 64, 64]),
+        ([true, false, false, false], 2, [150; 4]),
+    ] {
+        let budget = Arc::new(Budget::new(None, None));
+        budget.configure(INITIAL_REQUESTS, 256, false);
+        let moved = Arc::new(AtomicU64::new(0));
+        let counter = moved.clone();
+        let speed = speed(PLENTY_SENT, move || counter.load(Relaxed));
+        let (began, round) = (Instant::now(), ROUND.as_millis());
+        let has_room = move || room[(began.elapsed().as_millis() / round) as usize];
+        let most = Most {
+            fast: Some(150),
+            faster: 200,
+        };
+        budget.widen_if(speed_or_room(speed, ROUND, has_room), most);
+        let mut found = Vec::new();
+        for _ in limits {
+            for ms in 0..ROUND.as_millis() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                moved.fetch_add(gigabits * 125_000, Relaxed);
+                if ms == 50 {
+                    found.push(budget.limit());
+                }
+            }
+        }
+        assert_eq!(found, limits, "{room:?}");
+    }
+}
+
 /// After a first step, the path can still prove faster for a while, unless the service refuses
 /// requests.
 #[tokio::test(start_paused = true)]
