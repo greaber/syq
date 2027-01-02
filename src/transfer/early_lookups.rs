@@ -363,7 +363,7 @@ impl Planner<'_> {
             };
             let path = join(&base, &entry.path);
             // As `inspect_destination_batch`.
-            if self.compared_entry(&path, entry).is_none() {
+            if !self.is_known(&path, entry) {
                 list.push(path);
             }
         }

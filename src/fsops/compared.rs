@@ -12,9 +12,9 @@ const WIDE: usize = 1024;
 
 impl FsOps {
     /// Whether the directories of each group are the same. After the time in `most`, the
-    /// rest counts as different, as the sender then finds out sooner by its lookups.
-    /// Nothing is kept of what is read, and no more is read than each group has in the
-    /// source.
+    /// rest counts as different, as the sender then finds out sooner by its lookups. What
+    /// the filesystem is doing by then is not interrupted. Nothing is kept of what is
+    /// read, and of each group hardly more is listed than it has in the source.
     pub(super) fn compare_directories(
         &self,
         groups: &[DirectoryGroup],
@@ -53,10 +53,14 @@ fn compare_group(
     rule: CompareRule,
     is_late: &(dyn Fn() -> bool + Sync),
 ) -> Result<ComparedGroup> {
+    let in_time = || {
+        anyhow::ensure!(!is_late(), "it takes too long");
+        Ok(())
+    };
     let mut digests = Vec::new();
     let mut left = group.entries as usize;
-    let mut linked = false;
     for path in &group.directories {
+        in_time()?;
         let relative = RelativePath::new(path)?;
         let seen = root.metadata(&relative)?;
         // As for the lookups of `plan_batch`.
@@ -64,17 +68,18 @@ fn compare_group(
             return Ok(ComparedGroup::Differs);
         }
         let file = root.open_directory_verified(&relative, seen)?;
-        let listing = root.start_listing(&file, left + 1)?;
+        let listing = root.start_listing(&file, left.saturating_add(1))?;
         if listing.count() > left || !listing.is_finished() {
             return Ok(ComparedGroup::Differs);
         }
+        in_time()?;
         let names = crate::scan::sorted_directory_entries(root.finish_listing(listing)?);
         left -= names.len();
         let directory = entry_from_root_metadata(Vec::new(), seen, Kind::Dir, None);
         let mut digester = Digester::new(rule, &directory);
         for names in names.chunks(TOGETHER) {
             let found = parallel_map_from(WIDE, names, |listed| {
-                anyhow::ensure!(!is_late(), "it takes too long");
+                in_time()?;
                 let seen = match listed.metadata() {
                     Some(seen) => seen,
                     None => root.metadata_in_directory(&file, &listed.name)?,
@@ -86,13 +91,12 @@ fn compare_group(
                 if !digester.add(&listed.name, &entry) {
                     return Ok(ComparedGroup::Differs);
                 }
-                linked |= entry.kind != Kind::Dir && entry.nlink > 1;
             }
         }
         digests.extend(digester.finish());
     }
     Ok(match crate::tree_digest::of_all(&digests) == group.digest {
-        true => ComparedGroup::Same { linked },
+        true => ComparedGroup::Same,
         false => ComparedGroup::Differs,
     })
 }
@@ -147,8 +151,7 @@ mod tests {
             panic!("the directories were not compared");
         };
         let letter = |group: &ComparedGroup| match group {
-            ComparedGroup::Same { linked: false } => 's',
-            ComparedGroup::Same { linked: true } => 'l',
+            ComparedGroup::Same => 's',
             ComparedGroup::Differs => 'd',
         };
         groups.iter().map(letter).collect()
@@ -184,7 +187,7 @@ mod tests {
             all(&["late", "wide"]),
             all(&["wide"]),
         ];
-        assert_eq!(compare(&mut ops, told.clone(), LONG), "sslssss");
+        assert_eq!(compare(&mut ops, told.clone(), LONG), "sssssss");
         // The sender asks for the rest itself.
         let none = "d".repeat(told.len());
         assert_eq!(compare(&mut ops, told.clone(), Duration::ZERO), none);
@@ -200,6 +203,18 @@ mod tests {
         fs::remove_dir_all(at("linked")).unwrap();
         assert_eq!(compare(&mut ops, told, LONG), "ddddd".to_owned() + "ds");
         fs::set_permissions(at("closed"), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn empty_directories_take_time_as_well() {
+        let temp = crate::test_support::tempdir().unwrap();
+        for directory in ["a", "b"] {
+            fill(&temp.path().join(directory), 0);
+        }
+        let mut ops = FsOps::rooted_for_test(temp.path());
+        let told = || vec![group(temp.path(), &["a", "b"])];
+        assert_eq!(compare(&mut ops, told(), LONG), "s");
+        assert_eq!(compare(&mut ops, told(), Duration::ZERO), "d");
     }
 
     /// However much more a destination holds, no more is read than the source has.

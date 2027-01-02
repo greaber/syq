@@ -3022,11 +3022,7 @@ pub(crate) struct DirectoryGroup {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ComparedGroup {
     /// The copy has nothing to do in these directories.
-    Same {
-        /// A file in them has another name, which can be anywhere. So a change elsewhere
-        /// can change one here.
-        linked: bool,
-    },
+    Same,
     /// Or it could not be told.
     Differs,
 }
@@ -3631,7 +3627,7 @@ impl SizeHint for Response {
                 directories,
                 others,
             } => directories.len() * 96 + others.as_ref().map_or(0, |items| items.len() * 96) + 32,
-            Response::DirectoriesCompared(groups) => groups.len() * 2 + 16,
+            Response::DirectoriesCompared(groups) => groups.len() + 16,
             Response::Hashes(v) | Response::HeldHashes { hashes: v, .. } => v.len() * 32 + 24,
             Response::SeededBasis(seed) => seed.hashes.len() * 32 + 24,
             Response::DestinationResults(v) => v.len() + 16,

@@ -19,8 +19,9 @@
 //! What a later request of the same copy changes is not in there, either. That does
 //! not matter. Each request is about an entry that is planned then, and no other entry
 //! depends on it: the lookup fails if anything could hide an entry from it, and no
-//! entry that differs is in a directory that is the same. Only a file with several
-//! names can be changed by another one. So what is known of one counts only until
+//! entry that differs is in a directory that is the same. A file with several names is
+//! never changed in place (`fsops::vouch`), so that another name keeps what it has. But
+//! it has fewer names after that. So what was looked up of one counts only until
 //! something else was requested, as with early lookups.
 
 use super::*;
@@ -28,20 +29,23 @@ use crate::conn::PendingReply;
 use crate::proto::{CompareRule, ComparedGroup, DirectoryGroup};
 use crate::scan::{PeekedPart, Shown};
 use crate::tree_digest::Digester;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 /// Directories are compared together until they have so many entries, so that the
 /// digests of small ones take less than the names of these.
-const GROUP: u32 = 128;
+const GROUP: usize = 128;
 /// The entries that the first request is about, and the others, about. There can only be
 /// a few at once (`Conn::reply_queue`).
 const FIRST: usize = 2 * crate::scan::BATCH;
 const NEXT: usize = 4 * FIRST;
-/// The most bytes of names in a request, about.
+/// The most bytes of names in a request, about. A group ends with as many, too.
 const REQUEST_BYTES: usize = 1 << 20;
-/// About the most memory for entries that are read before the plan begins.
+/// About the most memory for what is read before the plan begins.
 const MOST_BYTES: usize = 32 << 20;
+/// What a directory takes besides its entry and its path at the destination, in the
+/// request and then in the table.
+const DIRECTORY_BYTES: usize = 128;
 /// Entries that the planner looks up in one round trip.
 const PER_ROUND_TRIP: usize = crate::scan::AHEAD * crate::scan::BATCH;
 /// A server so near answers lookups about as fast as they are made.
@@ -66,6 +70,8 @@ pub(super) enum Takes {
     OtherSize,
     /// That depends on more than what is compared.
     OnlyByPlan,
+    /// The plan may leave it out. Until then the receiver must not learn its name.
+    PerhapsNothing,
 }
 
 /// Tells what the copy does with an entry.
@@ -80,11 +86,13 @@ pub(super) fn takes(opts: &Opts, root: &[u8], entry: &Entry) -> Takes {
         Ok(true) => {}
         Ok(false) => return Takes::Nothing,
         // The plan reports that.
-        Err(_) => return Takes::OnlyByPlan,
+        Err(_) => return Takes::PerhapsNothing,
     }
-    let is_partial = is_partial_name(OsStr::from_bytes(split_name(&entry.path).1));
+    if is_partial_name(OsStr::from_bytes(split_name(&entry.path).1)) {
+        return Takes::PerhapsNothing;
+    }
     match entry.kind {
-        _ if opts.hardlinks && entry.nlink > 1 || is_partial => Takes::OnlyByPlan,
+        _ if opts.hardlinks && entry.nlink > 1 => Takes::OnlyByPlan,
         Kind::File if !opts.takes_size(entry.size) => Takes::OtherSize,
         Kind::File => Takes::It,
         Kind::Symlink if opts.links => Takes::It,
@@ -119,6 +127,7 @@ struct Groups<'a> {
     reading: BTreeMap<PathBytes, Read>,
     current: PathBytes,
     group: DirectoryGroup,
+    group_bytes: usize,
     digests: Vec<u8>,
     ready: VecDeque<DirectoryGroup>,
     ready_entries: usize,
@@ -145,6 +154,7 @@ impl<'a> Groups<'a> {
             reading: BTreeMap::new(),
             current: PathBytes::new(),
             group: no_group(),
+            group_bytes: 0,
             digests: Vec::new(),
             ready: VecDeque::new(),
             ready_entries: 0,
@@ -172,11 +182,11 @@ impl<'a> Groups<'a> {
             let read = read.expect("the scan shows a directory once, and what it holds after it");
             read.more = false;
             let takes = (self.how.takes)(entry);
-            read.entries += u32::from(matches!(takes, Takes::It | Takes::OnlyByPlan));
+            read.entries += u32::from(!matches!(takes, Takes::Nothing | Takes::OtherSize));
             read.special |= match takes {
                 Takes::It => !read.description.add(split_name(&entry.path).1, entry),
                 Takes::Nothing | Takes::OtherSize => false,
-                Takes::OnlyByPlan => true,
+                Takes::OnlyByPlan | Takes::PerhapsNothing => true,
             };
         }
         if entry.kind == Kind::Dir {
@@ -225,11 +235,11 @@ impl<'a> Groups<'a> {
         }
         self.told += entries;
         let path = join(self.how.target, path);
-        self.ready_bytes += path.len();
+        self.group_bytes += path.len();
         self.group.directories.push(path);
         self.group.entries += read.entries;
         self.digests.extend(read.description.finish());
-        if self.group.entries + self.group.directories.len() as u32 >= GROUP {
+        if group_entries(&self.group) >= GROUP || self.group_bytes >= REQUEST_BYTES {
             self.end_group();
         }
     }
@@ -241,6 +251,7 @@ impl<'a> Groups<'a> {
         let mut group = std::mem::replace(&mut self.group, no_group());
         group.digest = crate::tree_digest::of_all(&std::mem::take(&mut self.digests));
         self.ready_entries += group_entries(&group);
+        self.ready_bytes += std::mem::take(&mut self.group_bytes);
         self.ready.push_back(group);
     }
 
@@ -277,9 +288,8 @@ fn group_entries(group: &DirectoryGroup) -> usize {
 #[derive(Default)]
 pub(super) struct Told {
     unanswered: VecDeque<(Vec<DirectoryGroup>, PendingReply)>,
-    /// The directories that are the same, each with whether a file in its group has
-    /// other names.
-    same: HashMap<PathBytes, bool>,
+    /// The directories that are the same.
+    same: HashSet<PathBytes>,
     /// Groups that are the same, and all that were answered.
     groups: (usize, usize),
     /// How much of the scan was read.
@@ -324,10 +334,9 @@ impl Told {
         };
         self.groups.1 += groups.len();
         for (told, group) in told.into_iter().zip(groups) {
-            if let ComparedGroup::Same { linked } = group {
+            if let ComparedGroup::Same = group {
                 self.groups.0 += 1;
-                let directories = told.directories.into_iter();
-                self.same.extend(directories.map(|path| (path, linked)));
+                self.same.extend(told.directories);
             }
         }
         Ok(())
@@ -370,13 +379,16 @@ impl Told {
                 let Shown::Entry(entry) = it else {
                     continue;
                 };
-                let list = match takes(entry) {
-                    Takes::Nothing => continue,
+                let what = takes(entry);
+                let list = match what {
+                    Takes::Nothing | Takes::PerhapsNothing => continue,
                     _ if entry.kind == Kind::Dir => &mut directories,
                     _ => &mut others,
                 };
                 let path = join(target, &entry.path);
-                if self.same.contains_key(directory_of(&path, entry)) {
+                // A file of another size is not compared there.
+                let is_compared = !matches!(what, Takes::OtherSize);
+                if is_compared && self.same.contains(directory_of(&path, entry)) {
                     continue;
                 }
                 bytes += path.len();
@@ -400,21 +412,27 @@ impl Told {
             }
             let request = Request::plan_batch(&directories, &others, true);
             let response = request.map(|request| dst.call(request)).transpose()?;
-            // Otherwise the planner asks itself, and reports what fails.
-            if let Some(Response::BatchPlan {
-                directories: found,
-                others: found_others,
-            }) = response
-            {
-                let is_all = found_others
-                    .as_ref()
-                    .is_none_or(|it| it.len() == others.len());
-                ensure!(
-                    found.len() == directories.len() && is_all,
-                    "a lookup left out names"
-                );
-                let found = found.into_iter().chain(found_others.into_iter().flatten());
-                looked_up.extend(directories.into_iter().chain(others).zip(found));
+            match response {
+                Some(Response::BatchPlan {
+                    directories: found,
+                    others: found_others,
+                }) => {
+                    let is_all = found_others
+                        .as_ref()
+                        .is_none_or(|it| it.len() == others.len());
+                    ensure!(
+                        found.len() == directories.len() && is_all,
+                        "a lookup left out names"
+                    );
+                    let found = found.into_iter().chain(found_others.into_iter().flatten());
+                    looked_up.extend(directories.into_iter().chain(others).zip(found));
+                }
+                // The planner asks itself, and reports what fails.
+                None
+                | Some(
+                    Response::BatchPlanDeferred | Response::Err(_) | Response::EndpointError(_),
+                ) => {}
+                Some(other) => bail!("unexpected response {other:?}"),
             }
         }
         Ok(Compared {
@@ -427,7 +445,7 @@ impl Told {
 
 /// What is known of the destination before the planner looks anything up.
 pub(super) struct Compared {
-    same: HashMap<PathBytes, bool>,
+    same: HashSet<PathBytes>,
     looked_up: HashMap<PathBytes, Option<Entry>>,
     /// How many requests the destination had been sent by then.
     sent: u64,
@@ -441,22 +459,28 @@ impl Compared {
 
     /// What is at `dst`, where `source` goes, if that is known. `sent` is how many
     /// other requests the destination has been sent by now, unless these change nothing.
-    pub(super) fn entry(
+    pub(super) fn known(
         &self,
         dst: &[u8],
         source: &Entry,
         takes_size: impl FnOnce() -> bool,
         sent: Option<u64>,
-    ) -> Option<Option<Entry>> {
-        let counts = |linked: bool| !linked || sent.is_none_or(|sent| sent == self.sent);
-        if let Some(linked) = self.same.get(directory_of(dst, source)) {
-            let found = || (source.kind == Kind::Dir || takes_size()).then(|| like(source));
-            return counts(*linked).then(found);
+    ) -> Option<Known<'_>> {
+        if self.same.contains(directory_of(dst, source)) && takes_size() {
+            return Some(Known::Like);
         }
-        let found = self.looked_up.get(dst)?;
-        let linked = |found: &Entry| found.kind != Kind::Dir && found.nlink > 1;
-        counts(found.as_ref().is_some_and(linked)).then(|| found.clone())
+        let found = self.looked_up.get(dst)?.as_ref();
+        let has_names = found.is_some_and(|it| it.kind != Kind::Dir && it.nlink > 1);
+        let counts = !has_names || sent.is_none_or(|sent| sent == self.sent);
+        counts.then_some(Known::LookedUp(found))
     }
+}
+
+/// What is known of a place at the destination.
+pub(super) enum Known<'c> {
+    /// It looks like its source.
+    Like,
+    LookedUp(Option<&'c Entry>),
 }
 
 /// The directory whose comparison tells of this entry. One that is a directory is told
@@ -470,7 +494,7 @@ fn directory_of<'p>(path: &'p [u8], source: &Entry) -> &'p [u8] {
 
 /// The entry at the destination of `source` in a directory that is the same, as far
 /// as the copy compares it. It has an identity that no other one has (`is_like`).
-fn like(source: &Entry) -> Entry {
+pub(super) fn like(source: &Entry) -> Entry {
     Entry {
         path: PathBytes::new(),
         kind: source.kind,
@@ -533,15 +557,22 @@ pub(super) fn compare_ahead(
     let (mut groups, mut told) = (Groups::new(how), Told::default());
     // The reply about the destination is one of those that wait.
     let places = dst.reply_queue().unwrap_or(1).saturating_sub(1);
+    if places == 0 {
+        return Ok((dst.take_reply(prepared)?, None));
+    }
     let mut waiting = Some(prepared);
     let mut reply = None;
     let mut round_trip = None;
     let (mut entries, mut bytes) = (0, 0);
     // Nothing more is read.
     let mut done = false;
+    // There is nothing to do until the next reply.
+    let mut waits = false;
+    // Comparing more would take longer than looking it up.
+    let mut enough = false;
     loop {
         if let Some(pending) = waiting.take() {
-            if dst.reply_has_arrived(&pending)? {
+            if std::mem::take(&mut waits) || dst.reply_has_arrived(&pending)? {
                 let response = dst.take_reply(pending)?;
                 round_trip = Some(began.elapsed());
                 if !holds_something(&response) {
@@ -554,7 +585,7 @@ pub(super) fn compare_ahead(
             }
         }
         while let Some((_, pending)) = told.unanswered.front() {
-            if !dst.reply_has_arrived(pending)? {
+            if !std::mem::take(&mut waits) && !dst.reply_has_arrived(pending)? {
                 break;
             }
             told.take(dst)?;
@@ -571,13 +602,14 @@ pub(super) fn compare_ahead(
         if let Some(round_trip) = round_trip.filter(|_| !all) {
             let pace = entries as f64 * round_trip.as_secs_f64();
             let is_fast = pace > PER_ROUND_TRIP as f64 * began.elapsed().as_secs_f64();
-            if is_near(round_trip) || !is_fast || told.mostly_differs() {
+            enough = is_near(round_trip) || !is_fast || told.mostly_differs();
+            if enough {
                 break;
             }
         }
         if done {
-            // Until there is room for the next request.
-            std::thread::sleep(LOOK_EVERY);
+            // There is no room for the next request.
+            waits = true;
             continue;
         }
         match src.peek_scan_part(told.parts, Instant::now() + LOOK_EVERY) {
@@ -588,6 +620,9 @@ pub(super) fn compare_ahead(
                         Shown::Entry(entry) => {
                             entries += 1;
                             bytes += entry.size_hint();
+                            if entry.kind == Kind::Dir {
+                                bytes += how.target.len() + entry.path.len() + DIRECTORY_BYTES;
+                            }
                             groups.see(entry);
                         }
                         Shown::More(directory) => groups.has_more(directory),
@@ -617,7 +652,7 @@ pub(super) fn compare_ahead(
         }
     };
     groups.end_group();
-    if all || !round_trip.is_some_and(is_near) {
+    if !enough && (all || !round_trip.is_some_and(is_near)) {
         while told.unanswered.len() < places {
             let Some(next) = groups.next_request(true) else {
                 break;
@@ -664,6 +699,11 @@ mod tests {
         scan: Vec<Entry>,
         requests: Vec<Request>,
         taken: usize,
+        /// Entries in a part of the scan, how often a reply has not arrived yet, and how
+        /// many can wait.
+        part: usize,
+        late: usize,
+        places: usize,
     }
 
     impl Conn for Peer {
@@ -691,8 +731,18 @@ mod tests {
         fn requests_sent(&self) -> Option<u64> {
             Some(self.requests.len() as u64)
         }
+        fn reply_has_arrived(&mut self, _: &PendingReply) -> Result<bool> {
+            self.late = self.late.saturating_sub(1);
+            Ok(self.late == 0)
+        }
+        fn reply_queue(&self) -> Option<usize> {
+            Some(self.places)
+        }
         fn peek_scan_part(&mut self, number: usize, _: Instant) -> PeekedPart<'_> {
-            let shown = self.scan.chunks(4).nth(number).unwrap();
+            let mut parts = self.scan.chunks(self.part.max(4)).skip(number);
+            let Some(shown) = parts.next() else {
+                return PeekedPart::NotYet;
+            };
             PeekedPart::Shown(shown.iter().map(Shown::Entry).collect(), false)
         }
         fn scan(
@@ -723,10 +773,10 @@ mod tests {
         }
     }
 
-    fn compared(same: &[Option<bool>]) -> Response {
-        let group = |same: &Option<bool>| match same {
-            Some(linked) => ComparedGroup::Same { linked: *linked },
-            None => ComparedGroup::Differs,
+    fn compared(same: &[bool]) -> Response {
+        let group = |same: &bool| match same {
+            true => ComparedGroup::Same,
+            false => ComparedGroup::Differs,
         };
         Response::DirectoriesCompared(same.iter().map(group).collect())
     }
@@ -784,9 +834,9 @@ mod tests {
         let (twice, file) = (entry("", Kind::File), entry("", Kind::File));
         let twice = Entry { nlink: 2, ..twice };
         let (settled, dst) = settled(vec![
-            compared(&[Some(false)]),
-            compared(&[None]),
-            compared(&[Some(true)]),
+            compared(&[true]),
+            compared(&[false]),
+            compared(&[true]),
             Response::BatchPlan {
                 directories: vec![Some(entry("", Kind::Dir)), None],
                 others: Some(vec![Some(twice), Some(file)]),
@@ -796,8 +846,11 @@ mod tests {
         let compared = settled.unwrap();
         assert_eq!(compared.found().count(), 3);
         let find = |path: &str, kind, sent| {
-            let found = compared.entry(path.as_bytes(), &entry("", kind), || true, sent);
-            found.map(|found| found.map(|it| is_like(&it)))
+            let known = compared.known(path.as_bytes(), &entry("", kind), || true, sent);
+            known.map(|known| match known {
+                Known::Like => Some(true),
+                Known::LookedUp(found) => found.map(|_| false),
+            })
         };
         let same = Some(Some(true));
         let differs = Some(Some(false));
@@ -808,19 +861,19 @@ mod tests {
             assert_eq!(find("to", Kind::Dir, sent), differs);
             assert_eq!(find("to/b", Kind::Dir, sent), Some(None));
             assert_eq!(find("to/b/two", Kind::File, sent), differs);
-            // These have other names.
+            // This one has other names.
             assert_eq!(
                 find("to/b/one", Kind::File, sent),
                 differs.filter(|_| counts)
             );
-            assert_eq!(find("to/c/one", Kind::File, sent), same.filter(|_| counts));
+            assert_eq!(find("to/c/one", Kind::File, sent), same);
             // Nobody was asked about these.
             assert_eq!(find("to/b/three", Kind::File, sent), None);
             assert_eq!(find("elsewhere/one", Kind::File, sent), None);
         }
-        // One that the copy doesn't take for its size isn't there.
-        let found = compared.entry(b"to/a/one", &entry("", Kind::File), || false, Some(4));
-        assert!(found.unwrap().is_none());
+        // One that the copy doesn't take for its size was not compared.
+        let known = compared.known(b"to/a/one", &entry("", Kind::File), || false, Some(4));
+        assert!(known.is_none());
     }
 
     /// Where most has changed, no more is looked up than the planner would begin with.
@@ -836,7 +889,7 @@ mod tests {
                 parts: src.scan.chunks(4).count(),
                 ..Default::default()
             };
-            told.same.insert("elsewhere".into(), false);
+            told.same.insert("elsewhere".into());
             let mut dst = Peer {
                 next: [Response::BatchPlanDeferred].into(),
                 ..Default::default()
@@ -850,13 +903,7 @@ mod tests {
 
     #[test]
     fn the_planner_asks_what_the_lookup_cannot_tell() {
-        let all = || {
-            vec![
-                compared(&[Some(false)]),
-                compared(&[None]),
-                compared(&[None]),
-            ]
-        };
+        let all = || vec![compared(&[true]), compared(&[false]), compared(&[false])];
         for failed in [
             Response::Err("denied".into()),
             Response::BatchPlanDeferred,
@@ -869,12 +916,8 @@ mod tests {
             let (settled, _) = settled_with(all(), failed);
             let settled = settled.unwrap();
             let file = entry("", Kind::File);
-            assert!(settled
-                .entry(b"to/b/one", &file, || true, Some(4))
-                .is_none());
-            assert!(settled
-                .entry(b"to/a/one", &file, || true, Some(4))
-                .is_some());
+            let known = |path: &[u8]| settled.known(path, &file, || true, Some(4)).is_some();
+            assert!(!known(b"to/b/one") && known(b"to/a/one"));
         }
     }
 
@@ -888,12 +931,12 @@ mod tests {
     fn an_answer_about_other_groups_is_an_error() {
         for wrong in [
             compared(&[]),
-            compared(&[None, None]),
+            compared(&[false, false]),
             Response::Ok,
             Response::Err("no".into()),
         ] {
             for place in 0..2 {
-                let mut answers = vec![compared(&[Some(false)]); 3];
+                let mut answers = vec![compared(&[true]); 3];
                 answers[place] = wrong.clone();
                 let (settled, _) = settled(answers);
                 assert!(settled.is_err(), "{wrong:?} at {place}");
@@ -907,14 +950,85 @@ mod tests {
             (short(2, 2), true),
             (short(1, 3), false),
             (short(2, 1), false),
+            (Response::Ok, false),
+            (compared(&[]), false),
         ] {
-            let answers = vec![
-                compared(&[Some(false)]),
-                compared(&[Some(false)]),
-                compared(&[None]),
-            ];
+            let answers = vec![compared(&[true]), compared(&[true]), compared(&[false])];
             assert_eq!(settled_with(answers, answer).0.is_ok(), is_right);
         }
+    }
+
+    /// What a receiver answers about a destination that holds something.
+    fn prepared() -> Response {
+        let temp = crate::test_support::tempdir().unwrap();
+        std::fs::write(temp.path().join("something"), b"").unwrap();
+        crate::fsops::FsOps::new().handle(&Request::PrepareDestination {
+            root: temp.path().as_os_str().as_bytes().to_vec(),
+            within: DestinationDirectory::Root,
+            symlink_policy: OperatorSymlinkPolicy::Refuse,
+            require_search: false,
+            create: None,
+            names: None,
+            ahead: None,
+        })
+    }
+
+    /// The first answer comes when more is read than one request is about, but too
+    /// little for the time that has passed. Then the planner asks about the rest.
+    #[test]
+    fn nothing_more_is_compared_once_lookups_are_faster() {
+        let directories = FIRST / GROUP + 20;
+        let mut src = Peer {
+            part: FIRST + 10 * GROUP + directories,
+            ..Default::default()
+        };
+        src.scan.push(entry("", Kind::Dir));
+        let name = |directory| format!("{directory:03}");
+        src.scan
+            .extend((0..directories).map(|it| entry(&name(it), Kind::Dir)));
+        for directory in (0..directories).map(name) {
+            let files = (0..GROUP - 1).map(|file| format!("{directory}/{file}"));
+            src.scan.extend(files.map(|file| entry(&file, Kind::File)));
+        }
+        for (late, places) in [(3, 4), (3, 1)] {
+            let comparing = Comparing {
+                rule: RULE,
+                target: b"to",
+                takes: &|_| Takes::It,
+            };
+            let mut dst = Peer {
+                late,
+                places,
+                next: [compared(&[true; FIRST / GROUP])].into(),
+                ..Default::default()
+            };
+            let prepared = PendingReply::Ready(prepared());
+            let (reply, told) = compare_ahead(&mut src, &mut dst, prepared, &comparing).unwrap();
+            assert!(matches!(reply, Response::DestinationPrepared(_)));
+            // Without room for more than one reply nothing can be told meanwhile.
+            let requests = if places == 1 { 0 } else { 1 };
+            assert_eq!(dst.requests.len(), requests);
+            assert_eq!(told.is_some(), places > 1);
+        }
+    }
+
+    /// The names of directories count as what the scan has read, and so they do in a
+    /// group, which goes in one message.
+    #[test]
+    fn a_group_ends_before_its_names_take_too_much() {
+        let comparing = Comparing {
+            rule: RULE,
+            target: &vec![b'x'; REQUEST_BYTES / 4],
+            takes: &|_| Takes::It,
+        };
+        let mut groups = Groups::new(&comparing);
+        for name in ["", "a", "b", "c", "d", "e", "f"] {
+            groups.see(&entry(name, Kind::Dir));
+        }
+        groups.end();
+        let sizes = groups.ready.iter().map(|group| group.directories.len());
+        assert_eq!(sizes.collect::<Vec<_>>(), [4, 3]);
+        assert!(groups.ready_bytes > 7 * REQUEST_BYTES / 4);
     }
 
     /// However many directories a scan finds, each is told once, in requests that fit

@@ -1,3 +1,4 @@
+use super::compared::Known;
 use super::spelling::spelling;
 use super::*;
 use crate::native_rm::{source_key, source_lookalike_key};
@@ -2826,6 +2827,7 @@ impl Planner<'_> {
         self.created_dirs = std::collections::HashSet::new();
         self.missing_dirs = std::collections::HashSet::new();
         self.blocked_directory_paths = std::collections::HashSet::new();
+        self.compared = None;
         // Dry-run traces need every directory identity. Live copies only need
         // identities for deferred metadata failures; retire the leaf mappings.
         if self.mapping_mode && !self.opts.dry_run {
@@ -3714,7 +3716,7 @@ impl Planner<'_> {
             && !self.opts.dry_run
             && self.opts.expressions.update.is_none()
             && !self.destination_children_known_missing
-            && self.compared_leaves(leaves).is_none();
+            && !self.knows_all(leaves);
         match bytes.sum() {
             1..=SOURCE_BATCH_PATH_BYTES if is_plain => {
                 LookupBehind::Wanted(paths.cloned().collect())
@@ -6079,28 +6081,36 @@ impl Planner<'_> {
 
     /// What the receiver has found at `dst`, where this entry of the only source goes,
     /// when it compared directories.
-    pub(super) fn compared_entry(&self, dst: &[u8], source: &Entry) -> Option<Option<Entry>> {
+    fn known(&self, dst: &[u8], source: &Entry) -> Option<Known<'_>> {
         let takes = || source.kind != Kind::File || self.opts.takes_size(source.size);
         let compared = self.compared.as_ref()?;
         // No request of a preview changes anything.
         let sent = (!self.opts.dry_run).then(|| self.other_requests());
-        compared.entry(dst, source, takes, sent)
+        compared.known(dst, source, takes, sent)
     }
 
-    /// The same for all of these, if it is known of each.
-    fn compared_entries<'e>(
-        &self,
-        mut entries: impl Iterator<Item = (&'e PathBytes, &'e Entry)>,
-    ) -> Option<Vec<Option<Entry>>> {
-        self.compared.as_ref()?;
-        entries.try_fold(Vec::new(), |mut found, (dst, source)| {
-            found.push(self.compared_entry(dst, source)?);
-            Some(found)
+    pub(super) fn is_known(&self, dst: &[u8], source: &Entry) -> bool {
+        self.known(dst, source).is_some()
+    }
+
+    fn compared_entry(&self, dst: &[u8], source: &Entry) -> Option<Option<Entry>> {
+        Some(match self.known(dst, source)? {
+            Known::Like => Some(super::compared::like(source)),
+            Known::LookedUp(found) => found.cloned(),
         })
     }
 
+    fn knows_all(&self, leaves: &[MappedLeaf]) -> bool {
+        let mut leaves = leaves.iter();
+        self.compared.is_some() && leaves.all(|leaf| self.is_known(&leaf.dst, &leaf.e))
+    }
+
+    /// The same for all of these, if it is known of each.
     fn compared_leaves(&self, leaves: &[MappedLeaf]) -> Option<Vec<Option<Entry>>> {
-        self.compared_entries(leaves.iter().map(|leaf| (&leaf.dst, &leaf.e)))
+        self.compared.as_ref()?;
+        let leaves = leaves.iter();
+        let found = leaves.map(|leaf| self.compared_entry(&leaf.dst, &leaf.e));
+        found.collect()
     }
 
     fn looks_up_in_steps(&self) -> bool {

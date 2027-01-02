@@ -426,8 +426,53 @@ fn an_unchanged_folder_takes_one_request() {
         let (compared, lookups) = (copies.log("compared"), copies.log("lookups"));
         // All eight are in one group.
         assert_eq!(compared, "told 8\nsame 1 of 1\n", "{command:?}");
-        assert_eq!(lookups, "lookup 1\ncompare 1\n", "{command:?}");
+        // The files that are left out for their size are looked up.
+        let others = match command.contains(&"--max-size=3") {
+            true => "batch 0 10 true\n",
+            false => "",
+        };
+        let expected = format!("lookup 1\ncompare 1\n{others}");
+        assert_eq!(lookups, expected, "{command:?}");
         assert_eq!(copies.log("metadata"), "", "{command:?}");
+    }
+}
+
+/// The server learns no name of a file that the copy leaves out, even if it is the plan
+/// that finds this out.
+#[test]
+fn names_that_the_copy_leaves_out_are_not_sent() {
+    for (command, left_out) in [
+        // A link that is named like a temporary file of syq is skipped.
+        (&["rsync", "-rt"][..], ".sample.syq-tmp.abcdefghijklmnop"),
+        (&["cp", "--where", "1KiB / src.size > 0"], "empty-file"),
+    ] {
+        let copies = Copies::new();
+        fill_source(&copies.t);
+        write(&copies.t.path("src/sub/taken-file"), b"contents");
+        copies.run("none", &["cp"], "dst");
+        append(&copies.t.path("src/sub/taken-file"));
+        let path = copies.t.path("src/sub").join(left_out);
+        match command[0] {
+            "cp" => write(&path, b""),
+            _ => std::os::unix::fs::symlink("nowhere", path).unwrap(),
+        }
+        // Keep what goes to the server.
+        let (rsh, sent) = (copies.t.path("fake-rsh"), copies.t.path("sent"));
+        let real = copies.t.path("real-rsh");
+        fs::rename(&rsh, &real).unwrap();
+        let script = format!(
+            "#!/bin/sh\ntee -a '{}' | '{}' \"$@\"\n",
+            sent.display(),
+            real.display()
+        );
+        executable(&rsh, script.as_bytes());
+        let (said, status) = copies.run("all", command, "dst");
+        assert!(copies.log("compared").contains("told "), "{said:?}");
+        let sent = read(&sent);
+        let learns = |name: &str| sent.windows(name.len()).any(|it| it == name.as_bytes());
+        assert!(learns("taken-file"), "{said:?}");
+        assert!(!learns(left_out), "{said:?} {}", copies.log("lookups"));
+        assert_eq!(status == Some(0), command[0] == "rsync", "{said:?}");
     }
 }
 
