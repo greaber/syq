@@ -74,6 +74,9 @@ pub(super) struct Waits {
     /// were, and how long they do of late.
     first: (Duration, u32),
     lately: Duration,
+    /// They once took `SLOWER` times as long. With fewer they may get faster, and slower again with
+    /// more, so that holds for the rest of the batch.
+    slower: bool,
     /// Whether they make room.
     makes_room: bool,
     watch: AbortHandle,
@@ -99,9 +102,8 @@ impl Drop for Waits {
 impl Waits {
     /// How many others there can be under this `limit`.
     fn most_of(&self, limit: usize) -> usize {
-        let (all, count) = self.first;
-        let slower = self.lately * count > SLOWER * all;
-        self.most.min(if slower { limit } else { WAITING * limit })
+        let times = if self.slower { 1 } else { WAITING };
+        self.most.min(times * limit)
     }
     /// The service has all of these uploads by `now`.
     fn arrive(&mut self, uploads: &[Sending], now: Instant) {
@@ -129,6 +131,7 @@ impl Waits {
             self.lately = self.first.0 / self.first.1;
         } else if late {
             self.lately = (self.lately * 15 + waited) / 16;
+            self.slower |= self.lately * self.first.1 > SLOWER * self.first.0;
         }
     }
     fn count(&mut self, late: bool) {
@@ -260,6 +263,7 @@ impl Budget {
             late: 0,
             first: (Duration::ZERO, 0),
             lately: Duration::ZERO,
+            slower: false,
             makes_room: false,
             watch: watch.abort_handle(),
         });

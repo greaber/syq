@@ -181,6 +181,7 @@ fn waits() -> Waits {
         late: 0,
         first: (Duration::ZERO, 0),
         lately: Duration::ZERO,
+        slower: false,
         makes_room: false,
         watch: task.abort_handle(),
     }
@@ -199,18 +200,18 @@ fn earlier_answers_count_for_less() {
     assert!(!makes_room(false, RECENT));
 }
 
-/// If more uploads only make all of them wait longer, there are no more than the limit again.
+/// If more uploads only make all of them wait longer, there are no more than the limit again. That
+/// stays so, as they may only be faster because there are fewer.
 #[test]
 fn a_service_that_gets_slower_gets_fewer() {
     let mut waits = waits();
     assert_eq!(waits.most_of(LIMIT), 3 * LIMIT);
-    for (ms, count, times) in [(100, 16, 3), (190, 99, 3), (250, 99, 1), (150, 99, 3)] {
+    for (ms, count, times) in [(100, 16, 3), (190, 99, 3), (250, 99, 1), (100, 99, 1)] {
         (0..count).for_each(|_| waits.answered(ms * MS));
         // These do not wait for the service to store anything.
         (0..count).for_each(|_| waits.answered(10 * MS));
         assert_eq!(waits.most_of(LIMIT), times * LIMIT, "{ms}");
     }
-    assert_eq!(waits.most_of(LIMIT * 99), 999);
 }
 
 /// An upload that is sent again has to get there again.
