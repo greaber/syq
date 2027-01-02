@@ -32,9 +32,9 @@ pub(super) const SENDING: usize = 96;
 /// half as many, copies took up to a fifth longer.
 pub(super) const SENDING_SMALL: usize = 192;
 /// Small files take a tenth of the time to send that they wait for their answers. With as many as
-/// the limit, copies took up to a tenth longer. That is all there can be once answers take
-/// `SLOWER` times as long as at first: a service may store only so much at a time, and others
-/// would just wait in line there.
+/// the limit, copies took up to a tenth longer. That is all there can be until as many as the limit
+/// have their answers, and once those take `SLOWER` times as long as these did: a service may store
+/// only so much at a time, and others would just wait in line there.
 const WAITING: usize = 3;
 const SLOWER: u32 = 2;
 /// So many have to have waited for that long before it says anything.
@@ -70,9 +70,11 @@ pub(super) struct Waits {
     /// How many had their answers sooner than after a `long` wait, and how many did not.
     soon: usize,
     late: usize,
-    /// How long the first `ENOUGH` of those that were late waited in all, how many of them there
-    /// were, and how long they do of late.
+    /// How long the first of those that were late waited in all, how many of them there are, and how
+    /// many it takes. The very first ones are the quickest, and tell little.
     first: (Duration, u32),
+    wave: u32,
+    /// How long others have waited since then.
     lately: Duration,
     /// They once took `SLOWER` times as long. With fewer they may get faster, and slower again with
     /// more, so that holds for the rest of the batch.
@@ -102,8 +104,8 @@ impl Drop for Waits {
 impl Waits {
     /// How many others there can be under this `limit`.
     fn most_of(&self, limit: usize) -> usize {
-        let times = if self.slower { 1 } else { WAITING };
-        self.most.min(times * limit)
+        let more = self.first.1 == self.wave && !self.slower;
+        self.most.min(if more { WAITING * limit } else { limit })
     }
     /// The service has all of these uploads by `now`.
     fn arrive(&mut self, uploads: &[Sending], now: Instant) {
@@ -126,7 +128,7 @@ impl Waits {
     fn answered(&mut self, waited: Duration) {
         let late = waited >= self.long;
         self.count(late);
-        if late && (self.first.1 as usize) < ENOUGH {
+        if late && self.first.1 < self.wave {
             self.first = (self.first.0 + waited, self.first.1 + 1);
             self.lately = self.first.0 / self.first.1;
         } else if late {
@@ -262,6 +264,7 @@ impl Budget {
             soon: 0,
             late: 0,
             first: (Duration::ZERO, 0),
+            wave: u32::try_from(state.limit).unwrap_or(u32::MAX),
             lately: Duration::ZERO,
             slower: false,
             makes_room: false,

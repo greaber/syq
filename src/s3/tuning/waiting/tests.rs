@@ -96,14 +96,22 @@ async fn uploads_that_wait_make_room() {
         let others = service.fill().len() + usize::from(next.is_ok());
         assert_eq!(others, more, "{case}");
     }
-    // No more than three times the limit.
+    // No more than the limit again until as many have their answers, and then three times as many.
     let service = Service::new(999);
     let mut sent = service.fill();
-    for more in [LIMIT, LIMIT, LIMIT, 0] {
+    for (answered, more) in [
+        (0, LIMIT),
+        (0, 0),
+        (LIMIT, LIMIT),
+        (0, LIMIT),
+        (0, LIMIT),
+        (0, 0),
+    ] {
+        sent.drain(..answered);
         service.gets(&sent);
         tokio::time::sleep(90 * MS).await;
         let others = service.fill();
-        assert_eq!(others.len(), more);
+        assert_eq!(others.len(), more, "{}", sent.len());
         sent.extend(others);
     }
 }
@@ -180,6 +188,7 @@ fn waits() -> Waits {
         soon: 0,
         late: 0,
         first: (Duration::ZERO, 0),
+        wave: LIMIT as u32,
         lately: Duration::ZERO,
         slower: false,
         makes_room: false,
@@ -205,8 +214,13 @@ fn earlier_answers_count_for_less() {
 #[test]
 fn a_service_that_gets_slower_gets_fewer() {
     let mut waits = waits();
-    assert_eq!(waits.most_of(LIMIT), 3 * LIMIT);
-    for (ms, count, times) in [(100, 16, 3), (190, 99, 3), (250, 99, 1), (100, 99, 1)] {
+    for (ms, count, times) in [
+        (90, LIMIT / 2, 1),
+        (110, LIMIT / 2, 3),
+        (190, 99, 3),
+        (250, 99, 1),
+        (100, 99, 1),
+    ] {
         (0..count).for_each(|_| waits.answered(ms * MS));
         // These do not wait for the service to store anything.
         (0..count).for_each(|_| waits.answered(10 * MS));
