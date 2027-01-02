@@ -4,7 +4,9 @@
 //! and the same description is authorized and executed, so receivers whose
 //! requests must all be authorized before the source connection closes sign
 //! exactly what is later sent.
-use super::{authorization::Unsigned, client, google::IF_GENERATION, tuning::Slot};
+use super::{
+    authorization::Unsigned, client, google::IF_GENERATION, transfer::LASTS, tuning::Slot,
+};
 use anyhow::{Context, Result};
 use aws_sdk_s3::{
     operation::head_object::HeadObjectOutput,
@@ -155,7 +157,8 @@ pub(crate) struct Prepared {
     complete: Option<Condition>,
     multipart: Option<Multipart>,
     checked_last: Option<Box<CheckedLast>>,
-    /// The user metadata of the copy, if it is to be looked for once it is complete.
+    /// The user metadata of the copy, if it is to be looked for once it is complete. A single
+    /// request has to [take a while](super::transfer::LASTS) for that.
     looked_for: Option<HashMap<String, String>>,
 }
 
@@ -450,9 +453,14 @@ impl Prepared {
         let Some(Multipart { id, part_size }) = &self.multipart else {
             let mut permit = acquire().await?;
             let copy = copy_object(client, bucket, self.request.clone(), self.by_version);
+            let began = std::time::Instant::now();
             let etag = permit.run(copy).await?;
+            let lasted = began.elapsed() >= LASTS;
             copied(&mut permit, self.size);
             drop(permit);
+            if !lasted {
+                return Ok(());
+            }
             return self.look(client, bucket, etag.as_deref(), acquire).await;
         };
         let key = &self.request.key;

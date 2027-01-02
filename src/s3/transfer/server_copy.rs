@@ -1091,9 +1091,10 @@ impl Engine {
         Ok(CopyPreparation::Ready(Box::new(copy)))
     }
 
-    /// Have a move look whether an object is there that the service has taken a while to copy.
+    /// Have a move look whether an object is there that the service has taken a while to copy
+    /// ([`LASTS`]).
     fn look_for(&self, copy: &mut Prepared, desired: &HeadObjectOutput) {
-        if self.may_be_lost(false) && (copy.is_multipart() || copy.size > LASTS) {
+        if self.may_be_lost(false) {
             copy.look_for_it(desired.metadata().cloned().unwrap_or_default());
         }
     }
