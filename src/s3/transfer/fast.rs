@@ -51,6 +51,13 @@ const FASTER_AVERAGE: u64 = 2 << 20;
 /// From this average size on, uploads that wait for their answers make room for others.
 /// Smaller ones start with enough, and more of them would mostly open more connections.
 const LEAST_WAITING: u64 = 128 << 10;
+/// How many of them may wait at most if so many more files can be open and so much `memory` is
+/// free. Their contents have left memory by then, but each keeps a connection. The most that were
+/// seen to help were about 600.
+fn waiting_room(files: usize, memory: u64) -> usize {
+    let connections = usize::try_from(memory / 8 / REQUEST_MEMORY).unwrap_or(usize::MAX);
+    files.min(connections).min(1024)
+}
 /// At least so many tiny files at once at first [right beside a service that takes its time](
 /// Engine::beside_but_slow), for each processor and in all. Opening a connection takes a
 /// processor about as long as all else that there is to do for such a file.
@@ -844,6 +851,7 @@ impl Engine {
                     if average >= LEAST_WAITING && single_request && as_it_likes {
                         let files = tuning::small_object_capacity_reserving(0, reserve);
                         let more = files.unwrap_or(0).saturating_sub(objects);
+                        let more = waiting_room(more, tuning::initial_memory());
                         self.tuning.leave_out_waiting(more, average < SMALL_UPLOAD);
                     }
                 }

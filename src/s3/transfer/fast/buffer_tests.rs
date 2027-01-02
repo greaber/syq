@@ -1023,6 +1023,21 @@ fn transfers_start_by_route_endpoint_and_explicit_limits() {
     }
 }
 
+/// Uploads that wait keep their connections, which have to fit into memory.
+#[test]
+fn uploads_that_wait_need_memory() {
+    const GIB: u64 = 1 << 30;
+    for (files, memory, most) in [
+        (4000, 64 * GIB, 1024),
+        (4000, u64::MAX, 1024),
+        (300, 64 * GIB, 300),
+        (4000, GIB, 512),
+        (4000, 0, 0),
+    ] {
+        assert_eq!(waiting_room(files, memory), most, "{files} {memory}");
+    }
+}
+
 /// How many uploads Tigris gets at once at most goes by the average file. A few large ones among
 /// small ones change little.
 #[test]

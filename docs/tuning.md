@@ -200,7 +200,8 @@ Some services take long to answer an upload once they have the whole file. If
 most uploads wait for that for 80 ms or more, or for eight round trips if that
 is longer, syq goes on with others meanwhile, so that 96 can send at any time,
 or 192 if the files are under 1 MiB on average. There can be up to four times as
-many uploads in progress then. That needs Linux, files of up to 24 MiB each and
+many uploads in progress then, but at most 1,024 more, and fewer with less than
+2 GiB of free memory. That needs Linux, files of up to 24 MiB each and
 of 128 KiB or more on average (256 KiB if a round trip takes more than 8 ms), and
 no number or limit of your own for requests, objects or the bandwidth. If
 answers then take twice as long as at first, there are fewer again. It ends if
