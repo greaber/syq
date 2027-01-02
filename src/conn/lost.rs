@@ -1057,6 +1057,20 @@ mod tests {
         assert_eq!(gives_up(), usual, "after a stop");
     }
 
+    #[test]
+    fn a_copy_finds_the_server_where_its_last_login_went() {
+        let listeners = [(); 2].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+        let watched = Watched::default();
+        assert!(watched.server().is_none());
+        // The first one has found no helper there, and has ended.
+        for listener in &listeners {
+            watched.hold(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+            drop(listener.accept().unwrap());
+        }
+        let (address, _) = watched.server().unwrap();
+        assert_eq!(address, listeners[1].local_addr().unwrap());
+    }
+
     /// It is told of once, and nothing asks any more.
     #[test]
     fn a_connection_that_has_ended_is_not_watched() {
