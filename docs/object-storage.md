@@ -627,15 +627,17 @@ GiB takes one request all the same if:
 - AWS says that it has annotations, which a copy in parts loses. For this, your
   key must allow `s3:ListObjectAnnotations`, and
   `s3:ListObjectVersionAnnotations` in a bucket that keeps versions. If it
-  doesn't, syq says so, and uses one request for each object. Larger objects
+  doesn't, syq uses one request for each object, and says so. Larger objects
   lose their annotations.
 - Another tool has uploaded it, since syq could not tell later that a copy with
   another ETag has the same contents.
 - You use `--compare sha256`. A single request keeps the kind of checksum that
   the service stores with the object, such as a SHA-256, and a copy in parts can
   have another or none.
-- You use `--performance-tuning s3-part-size=5G`. A smaller size copies every
-  larger object in such parts, whatever it loses.
+- You use `--performance-tuning s3-part-size=5G`. With a smaller size, syq
+  copies every larger object in such parts without asking for annotations. Such
+  a copy fails if the service refuses parts, for example because your key may
+  not use the encryption key of the bucket to decrypt.
 
 Inside Google Cloud Storage, syq copies an object of any size in one request,
 which can take too long for a very large one between two locations or storage

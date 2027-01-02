@@ -324,9 +324,7 @@ pub(super) struct Engine {
     /// The first few keys of the destination, under this prefix.
     sampled: std::sync::Mutex<Option<(String, super::listing::engine::Page)>>,
     checksum_unsupported: std::sync::atomic::AtomicBool,
-    /// Whether nothing is copied in parts that one request can copy, as the service has refused
-    /// that, or syq may not see what it would lose.
-    refuses_copy_parts: std::sync::atomic::AtomicBool,
+    part_copies: server_copy::PartCopies,
     first_upload_checksum_head: tokio::sync::OnceCell<()>,
     comparison_buffers: OnceLock<Arc<tokio::sync::Semaphore>>,
     copy_tagging_unsupported: std::sync::atomic::AtomicBool,
@@ -962,7 +960,7 @@ impl Engine {
             pending_listings: Default::default(),
             sampled: Default::default(),
             checksum_unsupported: Default::default(),
-            refuses_copy_parts: Default::default(),
+            part_copies: Default::default(),
             first_upload_checksum_head: Default::default(),
             comparison_buffers: Default::default(),
             content_md5: content_md5.into(),
@@ -7522,7 +7520,7 @@ mod tests {
             sampled: Default::default(),
             authorization: None,
             checksum_unsupported: Default::default(),
-            refuses_copy_parts: Default::default(),
+            part_copies: Default::default(),
             first_upload_checksum_head: Default::default(),
             comparison_buffers: Default::default(),
             content_md5: Default::default(),

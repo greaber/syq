@@ -295,6 +295,8 @@ struct Faults {
     fails_condition: Option<(Requests, u16)>,
     /// The key of an object with an annotation, which only AWS has.
     annotated: Option<&'static str>,
+    /// A question for annotations gets the object, as in some regions of AWS.
+    ignores_annotations: bool,
     /// The user may not make these requests, which get such a status and error.
     denies: Option<(Requests, u16, &'static str)>,
     /// The class of what is written without one, on Google Cloud Storage.
@@ -815,6 +817,7 @@ fn serve_store(
     };
     let object_fields = |stored: &Stored| {
         let mut fields = vec![
+            ("Accept-Ranges".to_owned(), "bytes".to_owned()),
             ("ETag".to_owned(), stored.etag.clone()),
             ("Last-Modified".to_owned(), stored.last_modified.to_owned()),
         ];
@@ -1137,7 +1140,9 @@ fn serve_store(
             drop(state);
             reply(&mut socket, 200, &[], xml.as_bytes(), false);
         }
-        "GET" if query.contains_key("annotation") => {
+        "GET"
+            if query.contains_key("annotation") && !faults.lock().unwrap().ignores_annotations =>
+        {
             assert!(service.ends_with(".amazonaws.com"), "{service}");
             let annotated = faults.lock().unwrap().annotated == Some(&*key);
             let one = "<Annotations><AnnotationEntry><AnnotationName>note</AnnotationName></AnnotationEntry></Annotations>";

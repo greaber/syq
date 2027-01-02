@@ -161,7 +161,7 @@ pub(crate) struct Prepared {
     /// that is so even if a single request does not [take long](LASTS).
     looked_for: Option<(HashMap<String, String>, bool)>,
     /// Held while this goes in parts, though [one request](Self::go_in_one) would do.
-    pub(super) turn: Option<std::sync::Arc<tokio::sync::SemaphorePermit<'static>>>,
+    pub(super) turn: Option<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>>,
 }
 
 impl Prepared {

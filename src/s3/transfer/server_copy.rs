@@ -1,5 +1,6 @@
 //! Same-service copies never read object bodies through the invoking machine.
 use super::super::{
+    annotations::{self, Annotations},
     authorization::Unsigned,
     metadata_copy::{encode_tags, single_limit, Condition, Desired, Prepared},
     multipart::{Superseded, Unseen},
@@ -14,7 +15,7 @@ use aws_sdk_s3::{
     },
     types::{ChecksumType, Tag, Tagging},
 };
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 
 // Compare only fields whose meaning survives a copy. LastModified, encryption,
 // version IDs and ETags are not user metadata.
@@ -234,6 +235,19 @@ fn refuses_parts(error: &anyhow::Error) -> bool {
 fn lacks_a_part(error: &anyhow::Error) -> bool {
     let error = error.downcast_ref::<CompleteMultipartUploadError>();
     error.is_some_and(|error| error.code() == Some("InvalidPart"))
+}
+
+/// What is known of copies in parts that one request could do.
+#[derive(Default)]
+pub(super) struct PartCopies {
+    /// There are to be no more. The service has refused them, or syq may not see what they lose.
+    stopped: AtomicBool,
+    /// The service has no annotations.
+    lose_nothing: AtomicBool,
+    /// What to tell the user once an object has been copied in one request instead.
+    note: std::sync::Mutex<Option<String>>,
+    /// One for each part that may be in progress.
+    turns: OnceLock<Arc<tokio::sync::Semaphore>>,
 }
 
 /// Of a larger object, a service that [`copies_parts_sooner`](super::super::Options) gets several
@@ -1135,7 +1149,7 @@ impl Engine {
         let of_source = |header: &super::super::Header| header.0.starts_with("x-amz-source-");
         self.options.copies_parts_sooner()
             && self.options.automatic_part_size
-            && !self.refuses_copy_parts.load(Relaxed)
+            && !self.part_copies.stopped.load(Relaxed)
             && !headers.any(of_source)
             // Another machine has signed for one or the other.
             && self.authorization.is_none()
@@ -1161,15 +1175,21 @@ impl Engine {
         desired_head: &HeadObjectOutput,
         headers: BTreeMap<String, String>,
     ) -> Result<()> {
-        // So many parts keep all requests busy. With more, all objects would take longer to
-        // complete, and an end of syq would leave more parts behind.
-        const PARTS: usize = 2 * fast::PARTS_IN_PROGRESS;
-        static TURNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(PARTS);
+        // Twice as many parts as requests keep all of those busy. With more, all objects would take
+        // longer to complete, and an end of syq would leave more parts behind.
+        let most = self.tuning.request_capacity().max(fast::PARTS_IN_PROGRESS) * 2;
+        let turns = self
+            .part_copies
+            .turns
+            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(most)));
         let part_size = self.part_size(source.size);
-        let parts = source.size.div_ceil(part_size).min(PARTS as u64);
-        let turn = TURNS.acquire_many(parts as u32);
+        let parts = source
+            .size
+            .div_ceil(part_size)
+            .min(fast::PARTS_IN_PROGRESS as u64);
+        let turn = turns.clone().acquire_many_owned(parts as u32);
         let turn = self.unless_cancelled(turn).await??;
-        if self.refuses_copy_parts.load(Relaxed) || self.may_have_annotations(source).await? {
+        if self.part_copies.stopped.load(Relaxed) || self.may_have_annotations(source).await? {
             return Ok(());
         }
         let bucket = self.options.route.source_bucket().unwrap();
@@ -1204,35 +1224,33 @@ impl Engine {
     /// Whether an object has annotations, as AWS calls them, or syq can't tell. Only a single
     /// request copies those.
     async fn may_have_annotations(&self, source: &Object) -> Result<bool> {
-        let bucket = self.options.route.source_bucket().unwrap();
         let others = self.options.is_tigris() || self.options.is_cloudflare();
-        if others {
+        if others || self.part_copies.lose_nothing.load(Relaxed) {
             return Ok(false);
         }
-        let list = self
-            .source_client()
-            .list_object_annotations()
-            .bucket(bucket)
-            .key(&source.key)
-            .set_version_id(source.version.clone())
-            .max_annotation_results(1)
-            .send();
+        let bucket = self.options.route.source_bucket().unwrap();
+        let version = source.version.clone();
         let slot = self.tuning.requests.acquire().await;
         self.check_cancelled()?;
-        let error = match slot.run(list).await {
-            Ok(list) => return Ok(!list.annotations().is_empty()),
-            Err(error) => client::request_error("S3 ListObjectAnnotations", error),
+        let asked = annotations::of(self.source_client(), bucket, &source.key, version);
+        let error = match slot.run(asked).await {
+            Ok(Annotations::Unheard) => {
+                self.part_copies.lose_nothing.store(true, Relaxed);
+                return Ok(false);
+            }
+            Ok(found) => return Ok(found == Annotations::Some),
+            Err(error) => error,
         };
         let failure = error.downcast_ref::<client::RequestFailure>();
         if failure.is_some_and(client::RequestFailure::denied)
-            && !self.refuses_copy_parts.swap(true, Relaxed)
+            && !self.part_copies.stopped.swap(true, Relaxed)
         {
             let permission = match source.version {
                 Some(_) => "s3:ListObjectVersionAnnotations",
                 None => "s3:ListObjectAnnotations",
             };
-            self.progress.eprintln(&format!(
-                "Note: large objects are copied in one request each, which is slow. Copies in parts are faster, but lose annotations, and syq may not see whether the objects have any. Allow {permission}, or use --performance-tuning s3-part-size=32M if they have none.",
+            *self.part_copies.note.lock().unwrap() = Some(format!(
+                "Note: large objects are copied in one request each, which is slow. To copy them in parts, syq has to see whether they have annotations, which needs the {permission} permission."
             ));
         }
         Ok(true)
@@ -1512,7 +1530,11 @@ impl Engine {
             refuses |= refused;
         }
         if refuses {
-            self.refuses_copy_parts.store(true, Relaxed);
+            self.part_copies.stopped.store(true, Relaxed);
+        }
+        let note = self.part_copies.note.lock().unwrap().take();
+        if let Some(note) = note.filter(|_| !self.args.quiet) {
+            self.progress.eprintln(&note);
         }
         Ok(Outcome::Copied(work.size))
     }

@@ -279,7 +279,14 @@ fn copies_in_parts(host: &'static str) {
 /// it says so once, and copies everything in one request.
 #[test]
 fn an_object_with_annotations_is_copied_in_one_request() {
-    for may_look in [true, false] {
+    let all: &[&str] = &["tree/a", "tree/b", "tree/c"];
+    for (case, asks, whole, notes) in [
+        ("one has them", 3, &["tree/b"][..], 0),
+        ("not allowed", 1, all, 1),
+        ("not allowed, quiet", 1, all, 0),
+        // Then nothing can have any, and the answer is the object itself.
+        ("not known", 1, &[], 0),
+    ] {
         let temp = crate::test_support::tempdir().unwrap();
         let store = store_at(AWS_REGIONAL, &[], &[]);
         std::fs::create_dir(temp.path().join("tree")).unwrap();
@@ -305,28 +312,35 @@ fn an_object_with_annotations_is_copied_in_one_request() {
         {
             let mut faults = store.0.faults.lock().unwrap();
             faults.annotated = Some("tree/b");
-            if !may_look {
+            faults.ignores_annotations = case == "not known";
+            if case.starts_with("not allowed") {
                 let lists: Requests = |request| request.query.contains_key("annotation");
                 faults.denies = Some((lists, 403, "AccessDenied"));
             }
         }
-        let text = run(TREE);
-        let notes = text.matches("s3:ListObjectAnnotations").count();
-        assert_eq!(notes, usize::from(!may_look), "{text}");
+        let quiet: &[&str] = if case.ends_with("quiet") {
+            &["--quiet"]
+        } else {
+            &[]
+        };
+        let text = format!("{case} {}", run(&[TREE, quiet].concat()));
+        let noted = text.matches("s3:ListObjectAnnotations").count();
+        assert_eq!(noted, notes, "{text}");
         let log = store.0.log();
         let asked = log.iter().filter(|r| r.query.contains_key("annotation"));
-        assert_eq!(asked.count(), if may_look { 3 } else { 1 }, "{text}");
-        let whole = log.iter().filter(|request| {
-            request.copy_source().is_some() && !request.query.contains_key("uploadId")
-        });
-        let mut whole: Vec<_> = whole.map(|request| &*request.key).collect();
-        whole.sort_unstable();
-        let expected: &[&str] = if may_look {
-            &["tree/b"]
-        } else {
-            &["tree/a", "tree/b", "tree/c"]
-        };
-        assert_eq!(whole, expected, "{text}");
+        assert_eq!(asked.count(), asks, "{text}");
+        let copies = log.iter().filter(|request| request.copy_source().is_some());
+        let single = copies.filter(|request| !request.query.contains_key("uploadId"));
+        let mut single: Vec<_> = single.map(|request| &*request.key).collect();
+        single.sort_unstable();
+        assert_eq!(single, whole, "{text}");
+        for name in all {
+            assert_eq!(
+                store.0.object("backup", name).unwrap().body.len(),
+                6 << 20,
+                "{text}"
+            );
+        }
     }
 }
 
