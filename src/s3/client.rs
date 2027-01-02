@@ -55,11 +55,18 @@ pub(super) use transport::{client_with, http_client, left};
 // responses have no body, and some providers send HTTP 429 with other codes,
 // so classify the status itself for every operation. A 429 response means the
 // request was not processed, so a retry within the bounded budget is safe.
+// HTTP 408 is as good as the server errors that the SDK retries, but it only
+// does so with Amazon's code. Tigris sends another one while it has much to do.
 #[derive(Debug)]
 pub(super) struct Throttling;
 impl ClassifyRetry for Throttling {
     fn classify_retry(&self, context: &InterceptorContext) -> RetryAction {
-        if let Some(response) = context.response().filter(|r| r.status().as_u16() == 429) {
+        let status = context
+            .response()
+            .map(|response| response.status().as_u16());
+        if status == Some(408) {
+            RetryAction::transient_error()
+        } else if let Some(response) = context.response().filter(|_| status == Some(429)) {
             // R2 sends Retry-After seconds; the SDK only reads x-amz-retry-after.
             super::retry::server_delay(response)
                 // A zero hint must not disable the SDK's normal backoff.
@@ -75,7 +82,7 @@ impl ClassifyRetry for Throttling {
         }
     }
     fn name(&self) -> &'static str {
-        "S3 HTTP 429 throttling"
+        "S3 HTTP 408 and 429"
     }
     fn priority(&self) -> RetryClassifierPriority {
         // Run after AWS error-code and modeled-error classification so known
