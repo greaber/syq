@@ -511,6 +511,12 @@ struct PreparedMultipart {
 /// files together. That keeps fast storage busy, and leaves threads to read
 /// what is sent meanwhile.
 const PART_CHECKS: usize = 16;
+/// New files from this size on are sent on the condition that nothing has their name, so that they
+/// can have a [second attempt](super::tuning::IfThere). Of smaller ones, about one in 400,000 waited
+/// for seconds or for ever. But with the condition, AWS and Cloudflare take some milliseconds longer
+/// to answer each, and Google needs another kind of signature. Copies of tiny files took up to 8%
+/// longer.
+const WITH_CONDITION: u64 = 64 << 10;
 
 /// Whether a read, or a whole attempt to send a part, took so long that the
 /// storage may be slow. A request brings nothing while it waits for storage,
@@ -3136,7 +3142,9 @@ impl Engine {
             let makes_room = source.kind() == ObjectKind::File && self.tuning.leaves_out_waiting();
             let payload = Attempts::new(payload, makes_room);
             // An attempt that the service stores late, even after this copy, then replaces nothing.
-            let mut if_there = match is_new && self.refuses_late_uploads() {
+            // The few that do not ask first have the condition anyway.
+            let may_come_late = is_new && (size >= WITH_CONDITION || once);
+            let mut if_there = match may_come_late && self.refuses_late_uploads() {
                 true => IfThere::IsRefused,
                 false => IfThere::Replaces,
             };

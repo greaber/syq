@@ -141,7 +141,8 @@ pub(super) fn serve(
                 let error = b"<Error><Code>PreconditionFailed</Code></Error>";
                 return reply(socket, 412, &[], error, false);
             }
-            assert_eq!(if_new, !["taken", "old"].contains(&name), "{target}");
+            // It is not worth it for the small one.
+            assert_eq!(if_new, !["taken", "old", "small"].contains(&name), "{target}");
             if name == "hung" {
                 if came.fetch_add(1, Ordering::SeqCst) == 0 {
                     // To say that the contents may follow is no answer.
@@ -562,6 +563,7 @@ fn a_new_file_that_is_not_answered_comes_twice_and_is_stored_once() {
     for name in ["a", "b", "c", "d", "e", "f", "old", "taken", "hung"] {
         std::fs::write(temp.path().join("tree").join(name), vec![0; 2 << 20]).unwrap();
     }
+    std::fs::write(temp.path().join("tree/small"), vec![0; (64 << 10) - 1]).unwrap();
     let port = server.address.rsplit_once(':').unwrap().1;
     let started = std::time::Instant::now();
     let output = server

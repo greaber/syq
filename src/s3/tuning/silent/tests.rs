@@ -517,6 +517,24 @@ async fn a_second_attempt_keeps_to_the_limit_of_the_user() {
     assert_eq!(most.get(), 3);
 }
 
+/// Where each answer takes longer than a file waits that nobody knows about, the first attempt is
+/// still answered first. That tells how long it takes.
+#[tokio::test(start_paused = true)]
+async fn a_first_attempt_that_is_answered_late_tells_what_is_usual() {
+    let files = Files::new(0, USUAL);
+    // Many more could go twice.
+    for _ in 0..30 {
+        files.budget.state.lock().unwrap().overdue.sent(3 << 20);
+    }
+    let mut twice = 0;
+    for _ in 0..8 {
+        let (result, sent, _) = files.upload(&[Answers(8000), Answers(8000)]).await;
+        assert_eq!(result, Ok(1));
+        twice += sent - 1;
+    }
+    assert_eq!(twice, 1);
+}
+
 /// Some services store a file at once and answer late. Then each second attempt is refused, and only
 /// the third request tells how long it takes.
 #[tokio::test(start_paused = true)]
