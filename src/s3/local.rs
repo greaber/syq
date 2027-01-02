@@ -1356,8 +1356,10 @@ mod tests {
         std::fs::write(temp.path().join("tree/in/file"), b"x").unwrap();
         let mapping = temp.path().join("mapping");
         let text = |value: &str| serde_json::json!({"encoding": "utf-8", "value": value});
-        let entry = serde_json::json!({"src": text("tree/in/file"), "dst": text("a/b")});
-        std::fs::write(&mapping, entry.to_string()).unwrap();
+        let entry = |src, dst| serde_json::json!({"src": text(src), "dst": text(dst)});
+        let entries = [entry("tree/in/file", "a/b"), entry("tree/in", "c")];
+        std::fs::write(&mapping, entries.map(|it| format!("{it}\n")).concat()).unwrap();
+        std::os::unix::fs::symlink("tree", temp.path().join("link")).unwrap();
         let base = temp.path().to_str().unwrap();
         // Of each source its key after `to`, where it was named and is, and its path in
         // expressions.
@@ -1389,9 +1391,12 @@ mod tests {
         check(&["--srcs-in", "tree", "--into", "."], "", &[within, file]);
         let named = ["", "tree/in/file", "file", "file"];
         check(&["tree/in/file", "--as", "a/b"], "a/b", &[named]);
-        let mapped = ["", "tree/in/file", "file", "tree/in/file"];
+        let words = ["--src-non-dir", "link", "--into", "to"];
+        check(&words, "to/", &[["link", "link", "link", "link"]]);
+        let mapped = ["a/b", "tree/in/file", "file", "tree/in/file"];
+        let directory = ["c/", "tree/in", "", "tree/in"];
         let words = ["--mapping", mapping.to_str().unwrap(), "--into", "to"];
-        check(&words, "to/a/b", &[mapped]);
+        check(&words, "to/", &[mapped, directory]);
     }
 
     /// Two sources cannot fill one key, whichever of them has a directory for it.
