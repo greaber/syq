@@ -165,13 +165,14 @@ fn over(connect: Connect) -> Transport {
     }
 }
 
-/// A TCP connection for requests that do not go through the SDK. Connections spread over the
-/// addresses of the service, and leave some local ports to other programs, as others do.
+/// A TCP connection for requests that do not go through the SDK, and when that was started.
+/// Connections spread over the addresses of the service, and leave some local ports to other
+/// programs, as others do.
 pub(in crate::s3) async fn connect_directly(
     names: &CoalescingDns,
     host: &str,
     port: u16,
-) -> std::io::Result<TcpStream> {
+) -> std::io::Result<(TcpStream, std::time::Instant)> {
     static LOWEST: OnceLock<Option<u16>> = OnceLock::new();
     let lowest = *LOWEST.get_or_init(|| ports::Ports::of_syq().lowest);
     let found = match host.parse() {
@@ -182,7 +183,8 @@ pub(in crate::s3) async fn connect_directly(
         }
     };
     let addresses = found.into_iter().map(|ip| SocketAddr::new(ip, port));
-    tcp::connect(addresses.collect(), lowest).await
+    let started = std::time::Instant::now();
+    Ok((tcp::connect(addresses.collect(), lowest).await?, started))
 }
 
 /// What the kernel takes of an upload before it can send it, where memory is

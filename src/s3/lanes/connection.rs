@@ -29,6 +29,8 @@ pub(super) struct Connection {
     used: usize,
     /// It sends nothing more.
     ended: bool,
+    /// What has come from there in all.
+    received: u64,
 }
 
 impl Connection {
@@ -58,6 +60,7 @@ impl Connection {
             input: Vec::new(),
             used: 0,
             ended: false,
+            received: 0,
         })
     }
 
@@ -69,6 +72,17 @@ impl Connection {
     /// Whether the service sends nothing more.
     pub fn has_ended(&self) -> bool {
         self.ended
+    }
+
+    /// Nobody needs it after all. So nothing more goes out for it, not even what was lost, and it does
+    /// not keep its local port.
+    pub fn cut_off(&self) {
+        let _ = socket2::SockRef::from(&self.tcp).set_linger(Some(std::time::Duration::ZERO));
+    }
+
+    /// How many bytes have come from the service so far.
+    pub fn received(&self) -> u64 {
+        self.received
     }
 
     /// What the service has sent and nobody has used yet.
@@ -94,6 +108,7 @@ impl Connection {
         let mut read = ReadBuf::new(buffer);
         ready!(Pin::new(&mut self.tcp).poll_read(cx, &mut read))?;
         let mut read = read.filled();
+        self.received += read.len() as u64;
         if self.used > 0 {
             // Little is left here: the start of an answer.
             self.input.drain(..self.used);

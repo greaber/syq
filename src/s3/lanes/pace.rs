@@ -163,6 +163,8 @@ pub(super) struct Pace {
     /// As many as there may ever be, and until when there is only room for `most` of them.
     ever: f64,
     tight: f64,
+    /// A connection costs a good part of what the line or the service can do.
+    costly: bool,
     phase: Phase,
     /// The time in seconds, and until when what arrives was sent before the last change.
     now: f64,
@@ -281,6 +283,7 @@ impl Pace {
             most: most as f64,
             ever: most as f64,
             tight: 0.0,
+            costly: false,
             phase: Phase::Rising,
             now: 0.0,
             settles: 0.0,
@@ -332,7 +335,7 @@ impl Pace {
         // The number can double twice while those for the next time are being opened. But not
         // before the service has shown that it takes the first ones.
         let ahead = match self.phase {
-            _ if self.limit.is_some() => 1,
+            _ if self.limit.is_some() || self.costly => 1,
             // A handshake takes as much of a processor as several requests.
             Phase::Rising if self.computes > 0.5 || self.strained => 1,
             Phase::Rising if self.blind > 0 => 4,
@@ -342,10 +345,12 @@ impl Pace {
         (self.allowed() * ahead).min(self.most as usize).max(1)
     }
 
-    /// Begin with `first` connections after all, unless more or less has turned out to be right.
-    pub fn begin_with(&mut self, first: usize) {
+    /// Begin with `first` connections after all, unless more or less has turned out to be right. If
+    /// each of them is `costly`, no others are opened before it is known that they help.
+    pub fn begin_with(&mut self, first: usize, costly: bool) {
         if self.phase == Phase::Rising && self.blind == 0 {
             self.allowed = (first as f64).min(self.most);
+            self.costly = costly;
         }
     }
 
@@ -456,7 +461,7 @@ impl Pace {
                 speed * busy > was * had * (1.0 + (busy / had - 1.0) * GAIN)
             }
             (None, Some(_)) => true,
-            (_, None) => self.blind < BLIND && !self.strained,
+            (_, None) => self.blind < BLIND && !self.strained && !self.costly,
         };
         if self.answered == 0 || (self.allowed >= self.most || self.is_busy()) && helps {
             // Nothing is known yet, or there can be no more.

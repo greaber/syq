@@ -15,6 +15,7 @@ use super::{
         BATCH, BATCH_BYTES,
     },
     http1::{self, Body},
+    line::{GoesOn, Line},
     pace::{self, Observed, Pace, Tally, OLD_ROUNDS, ROUNDS},
     template::Service,
 };
@@ -110,11 +111,14 @@ fn depth(round: Duration, serves: f64) -> usize {
 /// How many connections are enough to begin with, however many files there are. The service is so
 /// far `away`, and `serves` a request in that time, or in none as long as that is not known. Before
 /// there are any jobs, their number is a `guess`.
-fn enough_at_first(away: Duration, serves: Duration, guess: bool) -> usize {
-    if serves >= SLOWER {
-        usize::MAX
-    } else if serves < SLOW && away < NEAR {
+///
+/// Only with TLS, it shows what each costs a service that is near ([`Line`]). Without, that can be a
+/// small machine.
+fn enough_at_first(away: Duration, serves: Duration, guess: bool, tls: bool) -> usize {
+    if away < NEAR && (serves < SLOW || !tls) {
         EARLY
+    } else if serves >= SLOWER {
+        usize::MAX
     } else if guess {
         // Others can be there in little more than a round trip, once they are needed.
         EARLY.max((away.as_secs_f64() * 1e3 * OPENINGS) as usize)
@@ -187,6 +191,7 @@ pub(super) struct Shared<W: Work> {
     has_answered: AtomicBool,
     answers: AtomicU64,
     openings: Mutex<Openings>,
+    line: Line,
     /// How many requests are answered in a millisecond.
     speed: AtomicUsize,
     pub file_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
@@ -206,6 +211,9 @@ pub(super) struct Shared<W: Work> {
     /// About how many bytes those are, with what is expected in return, and how many are still here.
     bytes: AtomicUsize,
     unsent: AtomicUsize,
+    /// How many there should be at a time, and how many have got through.
+    bytes_at_once: AtomicUsize,
+    bytes_done: AtomicU64,
     /// Those that have carried requests for some round trips.
     warm: AtomicUsize,
     warm_answered: AtomicU64,
@@ -316,6 +324,8 @@ struct Came {
 pub(super) struct Counted {
     answered: u64,
     warm_answered: u64,
+    /// Bytes that had got through, and when.
+    carried: (u64, Instant),
     /// The processor time of all threads, and about how much of the processors that is.
     computed: Duration,
     computes: f64,
@@ -365,6 +375,7 @@ impl<W: Work> Shared<W> {
                 Counted {
                     answered: 0,
                     warm_answered: 0,
+                    carried: (0, Instant::now()),
                     computed: processor_time(),
                     computes: 0.0,
                 },
@@ -375,6 +386,7 @@ impl<W: Work> Shared<W> {
             has_answered: AtomicBool::new(false),
             answers: AtomicU64::new(0),
             openings: Mutex::new(Openings::new(bounds.at_once)),
+            line: Line::new(),
             speed: AtomicUsize::new(0),
             bounds,
             file_threads: Mutex::default(),
@@ -385,6 +397,8 @@ impl<W: Work> Shared<W> {
             sent: AtomicUsize::new(0),
             bytes: AtomicUsize::new(0),
             unsent: AtomicUsize::new(0),
+            bytes_at_once: AtomicUsize::new(usize::MAX),
+            bytes_done: AtomicU64::new(0),
             panicked: AtomicBool::new(false),
             warm: AtomicUsize::new(0),
             warm_answered: AtomicU64::new(0),
@@ -446,6 +460,7 @@ impl<W: Work> Shared<W> {
         let now = Counted {
             answered,
             warm_answered: self.warm_answered.load(Relaxed),
+            carried: self.note_speed(counted.carried),
             computed,
             // A moment tells little.
             computes: counted.computes * 0.75 + share.min(1.0) * 0.25,
@@ -493,6 +508,11 @@ impl<W: Work> Shared<W> {
                     "idle": self.idle.load(Relaxed), "warm": observed.warm,
                 },
                 "requests": { "sent": sent, "answered": answered, "refused": refused },
+                "bytes": {
+                    "sent": self.bytes.load(Relaxed),
+                    "most": self.bytes_at_once.load(Relaxed),
+                    "done": self.bytes_done.load(Relaxed),
+                },
                 "left": self.exchange.left(),
                 "files": self.exchange.stock(),
                 "computes": observed.computes,
@@ -501,6 +521,23 @@ impl<W: Work> Shared<W> {
                 "serves_s": observed.serves.map(|time| time.as_secs_f64()),
             })
         });
+    }
+
+    /// See how many bytes have got through since some had at another time. Returns what the next time
+    /// goes by.
+    fn note_speed(&self, since: (u64, Instant)) -> (u64, Instant) {
+        let round = self.round.get().unwrap_or(Duration::from_millis(100));
+        let answer = round + self.served_first();
+        self.bytes_at_once.store(self.line.holds(answer), Relaxed);
+        let took = since.1.elapsed();
+        // They come in waves as long as a round trip.
+        if took < (2 * answer).max(Duration::from_millis(100)) {
+            return since;
+        }
+        let done = self.bytes_done.load(Relaxed);
+        self.line
+            .carries((done - since.0) as f64 / took.as_secs_f64());
+        (done, Instant::now())
     }
 
     fn follow(&self, pace: &Pace) {
@@ -562,10 +599,14 @@ impl<W: Work> Shared<W> {
             u64::MAX => USUAL,
             away => {
                 let away = Duration::from_micros(away);
-                enough_at_first(away, serves, self.guess.load(SeqCst))
+                let guess = self.guess.load(SeqCst);
+                enough_at_first(away, serves, guess, self.tls.is_some())
             }
         };
-        pace.begin_with(first.min(enough));
+        let room = self.line.room(Some(serves).filter(|time| !time.is_zero()));
+        // Those that are there have cost what they do.
+        let room = room.max(self.ready.load(Relaxed));
+        pace.begin_with(first.min(enough).min(room), self.line.is_slow());
         self.follow(pace);
     }
 
@@ -871,6 +912,9 @@ struct Link<W: Work> {
     busy: bool,
     waits: bool,
     opened: Instant,
+    received: u64,
+    /// Nothing more goes out for it.
+    cuts_off: bool,
     /// Since when it has carried requests, and whether that is long enough to be warm.
     began: Option<Instant>,
     warm: bool,
@@ -882,6 +926,9 @@ struct Link<W: Work> {
 
 impl<W: Work> Drop for Link<W> {
     fn drop(&mut self) {
+        if self.cuts_off {
+            self.connection.cut_off();
+        }
         self.count_unsent(0);
         self.retire();
         if std::mem::take(&mut self.counts_as_ready) {
@@ -925,6 +972,12 @@ impl<W: Work> Link<W> {
                 let mut buffer = self.lane.buffer.borrow_mut();
                 self.connection.poll_fill(cx, &mut buffer)
             };
+            if self.total == 0 {
+                // These are handshakes.
+                let received = self.connection.received();
+                let new = received - std::mem::replace(&mut self.received, received);
+                self.lane.shared.line.receives(new);
+            }
             let filled = match filled {
                 Poll::Ready(Ok(())) => true,
                 Poll::Ready(Err(error)) => {
@@ -1117,6 +1170,7 @@ impl<W: Work> Link<W> {
             }
             shared.sent.fetch_sub(1, Relaxed);
             shared.bytes.fetch_sub(sent.bytes, Relaxed);
+            shared.bytes_done.fetch_add(sent.bytes as u64, Relaxed);
             let reply = Reply {
                 status: head.status,
                 head: start..start + head.length,
@@ -1200,7 +1254,8 @@ impl<W: Work> Link<W> {
         let most = shared.most_requests.load(Relaxed);
         let over = match self.busy {
             true => shared.busy.load(Relaxed) > shared.allowed.load(Relaxed),
-            false => shared.open.load(Relaxed) > shared.to_open.load(Relaxed),
+            // Others that are still being opened can go instead.
+            false => shared.ready.load(Relaxed) > shared.to_open.load(Relaxed),
         };
         if self.total >= most || shared.exchange.is_over() || over && !self.retired {
             self.closing = true;
@@ -1251,11 +1306,14 @@ impl<W: Work> Link<W> {
             .min(most - self.total);
         let mut wanted = room.min(shared.room());
         let bounds = &shared.bounds;
+        let bytes = shared.bytes.load(Relaxed);
         if wanted < room && wanted == 0
             || shared.unsent.load(Relaxed) > bounds.unsent
-            || !self.sent.is_empty() && shared.bytes.load(Relaxed) > bounds.on_the_way
+            || !self.sent.is_empty() && bytes > bounds.on_the_way
+            || bytes > shared.bytes_at_once.load(Relaxed)
         {
-            // All of that can be in the memory of this machine, if the line is slow.
+            // All of that can be in the memory of this machine, if the line is slow. And what such a
+            // line cannot carry soon gets lost.
             self.waits = true;
             return Ok(false);
         }
@@ -1482,17 +1540,39 @@ impl<W: Work> Lane<W> {
         let shared = self.shared.clone();
         let started = Instant::now();
         let service = &shared.service;
+        let place = shared.tls.as_ref().and_then(|_| shared.line.starts());
         let connecting = connect_directly(&shared.names, &service.host, service.port);
-        let tcp = match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
-            Ok(Ok(tcp)) => tcp,
-            Ok(Err(error)) => return self.failed(error),
-            Err(_) => return self.failed(io::ErrorKind::TimedOut.into()),
+        let connected = tokio::time::timeout(CONNECT_TIMEOUT, connecting).await;
+        let (tcp, left) = match connected.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())) {
+            Ok(tcp) => tcp,
+            Err(error) => {
+                if let Some(place) = place {
+                    shared.line.fails(place);
+                }
+                return self.failed(error);
+            }
         };
         // Without TLS, requests go out a round trip after this began, and otherwise two or three.
         let round = started.elapsed();
         shared.reached(round);
         use std::os::fd::AsRawFd as _;
         let socket = tcp.as_raw_fd();
+        if let Some(place) = place {
+            let round = crate::conn::round_trip(&socket).unwrap_or(round);
+            if shared.line.comes(place, left, round) {
+                shared.begin_with(0);
+            }
+        }
+        if shared.tls.is_some() {
+            let Some(together) = self.goes_on(round).await else {
+                shared.has_opened(None);
+                shared.open.fetch_sub(1, Relaxed);
+                return;
+            };
+            if let Some(place) = place {
+                shared.line.begins(place, together);
+            }
+        }
         let connection = match Connection::new(tcp, shared.tls.clone()) {
             Ok(connection) => connection,
             Err(error) => return self.failed(error),
@@ -1516,6 +1596,8 @@ impl<W: Work> Lane<W> {
             busy: false,
             waits: false,
             opened: started,
+            received: 0,
+            cuts_off: false,
             began: None,
             warm: false,
             round,
@@ -1526,7 +1608,20 @@ impl<W: Work> Lane<W> {
             Poll::Pending if link.connection.is_ready() => Poll::Ready(Ok(())),
             result => result,
         });
-        let opened = match tokio::time::timeout(CONNECT_TIMEOUT, handshake).await {
+        let handshake = tokio::time::timeout(CONNECT_TIMEOUT, handshake);
+        let handshake = tokio::select! {
+            biased;
+            handshake = handshake => handshake,
+            () = self.is_too_many() => {
+                // It has given up its place already.
+                link.retired = true;
+                link.cuts_off = true;
+                shared.has_opened(None);
+                shared.line.ends();
+                return;
+            }
+        };
+        let opened = match handshake {
             Ok(Ok(())) if link.connection.is_ready() && !link.connection.has_ended() => Ok(()),
             Ok(Ok(())) => Err(io::ErrorKind::UnexpectedEof.into()),
             Ok(Err(error)) => Err(error),
@@ -1534,6 +1629,11 @@ impl<W: Work> Lane<W> {
         };
         let is_open = opened.is_ok().then(Instant::now);
         shared.has_opened(is_open.map(|at| at - started));
+        if let Some(place) = place.filter(|_| opened.is_ok()) {
+            if shared.line.is_ready(place) {
+                shared.begin_with(0);
+            }
+        }
         let ended = match opened {
             Ok(()) => {
                 if let Some(round) = crate::conn::round_trip(&socket) {
@@ -1566,8 +1666,40 @@ impl<W: Work> Lane<W> {
         };
         link.end(ended);
         drop(link);
+        if shared.tls.is_some() {
+            shared.line.ends();
+        }
         if was_no_use {
             self.was_no_use(why);
+        }
+    }
+
+    /// Wait until a connection may go on to TLS, which costs much more than what it took so far.
+    /// Returns whether others do at the same time, or nothing if it is not worth it.
+    async fn goes_on(&self, round: Duration) -> Option<bool> {
+        let (shared, since) = (&self.shared, Instant::now());
+        loop {
+            let most = shared.to_open.load(Relaxed);
+            match shared.line.goes_on(most, since.elapsed(), round) {
+                GoesOn::Yes { together } => return Some(together),
+                GoesOn::Later(after) => tokio::time::sleep(after).await,
+                GoesOn::No => return None,
+            }
+        }
+    }
+
+    /// Wait until a connection that is being opened turns out to be one too many for a slow line, and
+    /// give up its place.
+    async fn is_too_many(&self) {
+        let shared = &self.shared;
+        loop {
+            tokio::time::sleep(TICK).await;
+            let most = shared.to_open.load(Relaxed);
+            let fewer = |open: usize| (open > most).then(|| open - 1);
+            let is_slow = shared.line.is_slow();
+            if is_slow && shared.open.fetch_update(Relaxed, Relaxed, fewer).is_ok() {
+                return;
+            }
         }
     }
 

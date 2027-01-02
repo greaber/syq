@@ -18,6 +18,7 @@ mod exchange;
 mod http1;
 mod intact;
 mod lane;
+mod line;
 mod pace;
 mod replay;
 mod sign;
@@ -38,10 +39,10 @@ use pace::Pace;
 use std::{
     io,
     sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// How the lanes are to work.
@@ -69,6 +70,8 @@ const FILE_THREADS: usize = 64;
 const LANES: usize = 32;
 /// Few jobs need few threads.
 const JOBS_PER_LANE: usize = 64;
+/// How long the first threads wait for the others at most.
+const TOGETHER: Duration = Duration::from_millis(3);
 /// AWS and Backblaze end a connection with the answer to this many requests. Google, Cloudflare
 /// and Tigris go on for a thousand at least.
 const REQUESTS: usize = 100;
@@ -158,13 +161,21 @@ impl<W: Work> Lanes<W> {
             stop: Arc::default(),
             threads: Vec::new(),
         };
+        let started = Arc::new(AtomicUsize::new(0));
         for number in 0..count {
             let (shared, stop) = (lanes.shared.clone(), lanes.stop.clone());
+            let started = started.clone();
             let runtime = tokio::runtime::Builder::new_current_thread();
             let runtime = Runtime(Some({ runtime }.enable_all().build()?));
             let thread = std::thread::Builder::new().name("syq-s3-lane".into());
             lanes.threads.push(thread.spawn(move || {
                 let _alarm = lane::Alarm(shared.clone());
+                // Their first connections leave together, which shows how fast the line is.
+                started.fetch_add(1, Relaxed);
+                let since = Instant::now();
+                while started.load(Relaxed) < count && since.elapsed() < TOGETHER {
+                    std::thread::yield_now();
+                }
                 let tasks = tokio::task::LocalSet::new();
                 let run = lane::run(shared, number, &stop);
                 tasks.block_on(runtime.0.as_ref().expect("it is there"), run);

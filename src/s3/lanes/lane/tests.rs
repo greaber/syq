@@ -75,7 +75,7 @@ fn connections_follow_each_other_at_a_steady_rate() {
 #[test]
 fn a_service_that_takes_its_time_is_not_near() {
     let ms = Duration::from_millis;
-    let enough = |away, serves, guess| enough_at_first(ms(away), ms(serves), guess);
+    let enough = |away, serves, guess| enough_at_first(ms(away), ms(serves), guess, true);
     assert_eq!([enough(1, 0, false), enough(1, 2, false)], [EARLY; 2]);
     assert_eq!([enough(1, 20, false), enough(150, 0, false)], [USUAL; 2]);
     assert_eq!(
@@ -84,6 +84,9 @@ fn a_service_that_takes_its_time_is_not_near() {
     );
     // Before it is known how many files there are.
     assert_eq!([enough(5, 0, true), enough(80, 0, true)], [EARLY, 240]);
+    // Without TLS, a service that is near can be a small machine.
+    assert_eq!(enough_at_first(ms(1), ms(20), false, false), EARLY);
+    assert_eq!(enough_at_first(ms(20), ms(20), false, false), USUAL);
 }
 
 /// With a single connection that may carry requests, a copy once stood still for ever: the
