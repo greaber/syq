@@ -47,40 +47,33 @@ When it is unclear whether a change affects performance, measure it or discuss
 it rather than assuming it does not. Behavior that costs performance for some
 other benefit is opt-in unless the maintainer decides otherwise.
 
-## Safety and speed are weighed by what users can rely on
+## A weaker guarantee is not the same as a likelier mishap
 
-When more safety costs speed, or more speed costs safety, consider how bad the
-outcome is, how often it happens, how much time is at stake and in which copies.
+Say first whether a change weakens a guarantee or only makes something more
+likely that can already happen. Weakening a guarantee needs an explicit
+decision. Making a rare, already possible problem slightly more likely is fine
+if it brings a big speed win.
+
+A guarantee is anything a correctly designed program can rely on: what syq
+documents, including its checks and limits, and what has always held so that
+people would expect it. A new exception weakens it, such as a file size above
+which it no longer holds, because few people will remember that. Before you
+propose to weaken a guarantee, look for a way to keep it without losing much
+speed, even if syq gets more complex inside.
+
+"Can already happen" means with the same options and the same kind of storage,
+and not through a bug. Programs have to cope with that anyway, so making it
+slightly more likely breaks no correct program. For the same reason, making it
+less likely without ruling it out is usually worth doing only where it is free.
+
 If one side clearly outweighs the other, such as a tiny slowdown that prevents a
 serious loss, recommend that side. The rules on when to discuss a change still
 apply.
-
-If it is at all close, ask whether a correctly designed program could rely on
-the bad thing not happening:
-
-- **It couldn't, because syq already allows it** with the same options and the
-  same kind of storage. Programs have to cope with it anyway, so making it more
-  common breaks no correct program. That is usually acceptable for a real gain
-  in speed. Making it rarer without ruling it out is usually worth doing only
-  where it is free.
-- **It could, because syq promises it, or because it has always held and people
-  would expect it to.** Then the change weakens a guarantee, and correct programs
-  become harder to write. Look first for a way to keep the guarantee without
-  losing much speed, even if syq gets more complex inside. If there is none, the
-  maintainer decides.
-
-Documented checks and limits are promises too, and a bug that breaks a promise
-doesn't cancel it. A new exception weakens a guarantee, even a documented one
-such as a file size above which it no longer holds, because few people will
-remember it.
 
 For example, syq doesn't promise that a finished copy survives an immediate
 power loss, so a faster download may leave more data waiting to reach the disk.
 But where the destination supports it, programs can use `--as-new` as a lock,
 because only one of them can create the file. A faster upload should keep that.
-
-This doesn't relax the other principles here. Security in particular follows the
-next section, because an attacker can make a rare case happen on purpose.
 
 ## Security guarantees change only by explicit decision
 

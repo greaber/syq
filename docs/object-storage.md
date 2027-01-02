@@ -49,7 +49,10 @@ variable; see [Other storage services](#other-storage-services).
 
 Pass customer-provided encryption key headers
 (`x-amz-server-side-encryption-customer-*`, or `x-goog-encryption-*` for Google
-Cloud Storage) with `--s3-header`, since reads need them too. Google also takes
+Cloud Storage) with `--s3-header`, since reads need them too. Tigris ignores such
+keys and would store objects that anyone with access can read without them. So syq
+doesn't copy anything to Tigris with the `x-amz-` headers, if it recognizes the
+service by its own address. Google also takes
 other headers of its own, such as `--s3-header 'x-goog-user-project: PROJECT'`
 for a bucket whose readers pay. See [S3 copies](tuning.md#s3-copies) for
 concurrency and part sizes.
@@ -975,7 +978,7 @@ for a versioned bucket, as with `--auth-from` or when you
 [copy from a bucket to a server](#copy-between-a-server-and-a-bucket).
 
 A key with no matching version fails. Prefixes, multiple keys and mappings
-cannot share a version ID. For Glacier Flexible Retrieval or Deep Archive,
+cannot share a version ID. Inside Tigris, syq copies a version only up to 5 GiB. For Glacier Flexible Retrieval or Deep Archive,
 request a restore through the provider and retry after the restore completes.
 
 In a versioned bucket, `rm` and `cp --prune` keep older versions. Use
@@ -985,6 +988,6 @@ reveal an older version. Preview version deletions with `--dry-run -v`. When
 deleting an exact directory-marker version, keep the trailing `/` in its key.
 
 On Tigris, permanent version deletion needs a Tigris endpoint
-(`t3.storage.dev` or under `tigris.dev`). Through a custom proxy hostname it
+(`t3.storage.dev`, `t3.storageapi.dev`, or under `tigris.dev`). Through a custom proxy hostname it
 fails and can add delete markers that hide current objects; remove them with
 `--s3-version-id` through a Tigris endpoint.
