@@ -333,10 +333,11 @@ pub(crate) fn tcp_socket_info(stream: &TcpStream) -> Option<TcpSocketStats> {
 }
 
 /// How sending on a connection goes.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Sending {
-    /// A round trip takes more than a tenth longer than it did at best.
-    pub crowded: bool,
+    /// How long a round trip took at best, and how long it takes now.
+    pub best: std::time::Duration,
+    pub round: std::time::Duration,
     pub lost: bool,
     /// What the other end takes at a time keeps it from sending faster, or will in a round trip.
     pub held: bool,
@@ -351,10 +352,11 @@ pub(crate) fn sending(socket: &impl AsRawFd) -> Option<Sending> {
     let lost = info.tcpi_total_retrans > 0;
     let tells = lost || info.tcpi_bytes_acked > 10_000;
     (length >= all && info.tcpi_notsent_bytes > 0 && tells).then(|| {
-        let longer = info.tcpi_rtt.saturating_sub(info.tcpi_min_rtt);
+        let time = |micros: u32| std::time::Duration::from_micros(micros.into());
         let at_a_time = u64::from(info.tcpi_snd_cwnd) * u64::from(info.tcpi_snd_mss);
         Sending {
-            crowded: longer > info.tcpi_min_rtt / 10,
+            best: time(info.tcpi_min_rtt),
+            round: time(info.tcpi_rtt),
             lost,
             held: u64::from(info.tcpi_snd_wnd) <= 2 * at_a_time,
         }
