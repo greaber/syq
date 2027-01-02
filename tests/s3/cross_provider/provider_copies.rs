@@ -369,11 +369,9 @@ fn a_copy_that_is_cancelled_as_it_begins_leaves_no_upload() {
     command.args(["cp", "--no-progress"]).args(TREE);
     let (status, text, _) = thread::scope(|scope| {
         scope.spawn(|| {
-            while !begun() {
-                thread::sleep(Duration::from_millis(10));
-            }
+            parts::wait_until("no upload begins", begun);
             // By then it is interrupted.
-            thread::sleep(Duration::from_millis(600));
+            thread::sleep(Duration::from_secs(1));
             answers.store(true, Ordering::SeqCst);
         });
         interrupt(&mut command, temp.path(), begun)

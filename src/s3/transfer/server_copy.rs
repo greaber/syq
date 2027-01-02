@@ -1532,9 +1532,12 @@ impl Engine {
         if refuses {
             self.part_copies.stopped.store(true, Relaxed);
         }
-        let note = self.part_copies.note.lock().unwrap().take();
-        if let Some(note) = note.filter(|_| !self.args.quiet) {
-            self.progress.eprintln(&note);
+        // Another object can have gone in parts before.
+        if !work.is_multipart() && work.size > whole_copy() {
+            let note = self.part_copies.note.lock().unwrap().take();
+            if let Some(note) = note.filter(|_| !self.args.quiet) {
+                self.progress.eprintln(&note);
+            }
         }
         Ok(Outcome::Copied(work.size))
     }

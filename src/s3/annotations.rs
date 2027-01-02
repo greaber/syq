@@ -52,6 +52,9 @@ pub(super) async fn of(
     })
 }
 
+/// More than an answer with one name has, and less than any object that syq asks about.
+const LONG: u64 = 1 << 20;
+
 /// A service that doesn't know the question takes it for one for the object, and sends all of it.
 /// The SDK would read that into memory.
 #[derive(Clone, Debug, Default)]
@@ -67,9 +70,9 @@ impl Intercept for Ignored {
         _: &mut ConfigBag,
     ) -> Result<(), BoxError> {
         let response = context.response_mut();
-        let headers = response.headers();
-        let is_object = headers.contains_key("accept-ranges") && headers.contains_key("etag");
-        if response.status().is_success() && is_object {
+        let length = response.headers().get("content-length");
+        let length = length.and_then(|length| length.parse::<u64>().ok());
+        if response.status().is_success() && length.is_some_and(|length| length > LONG) {
             self.0.store(true, Relaxed);
             *response.body_mut() = SdkBody::from("<ListObjectAnnotationsOutput/>");
         }

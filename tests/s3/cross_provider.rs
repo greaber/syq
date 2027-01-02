@@ -817,7 +817,6 @@ fn serve_store(
     };
     let object_fields = |stored: &Stored| {
         let mut fields = vec![
-            ("Accept-Ranges".to_owned(), "bytes".to_owned()),
             ("ETag".to_owned(), stored.etag.clone()),
             ("Last-Modified".to_owned(), stored.last_modified.to_owned()),
         ];
