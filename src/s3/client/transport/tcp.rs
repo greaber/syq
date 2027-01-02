@@ -508,7 +508,7 @@ async fn open(address: SocketAddr, lowest: Option<u16>) -> io::Result<TcpStream>
     let stream = socket.connect(address).await?;
     let _ = stream.set_nodelay(true);
     #[cfg(target_os = "linux")]
-    if crate::conn::round_trip(&stream).is_some_and(|round| SPREADS.contains(&round)) && paces() {
+    if paces() && crate::conn::round_trip(&stream).is_some_and(|round| SPREADS.contains(&round)) {
         spread_out(&stream);
     }
     Ok(stream)
@@ -551,8 +551,9 @@ fn is_from_5_6_on(release: &str) -> bool {
 #[cfg(target_os = "linux")]
 fn spread_out(stream: &TcpStream) {
     use std::os::fd::AsRawFd as _;
-    // Any limit has this effect, so this is the highest: 4 GB/s. One more would mean none.
-    let most = u32::MAX - 1;
+    // Any limit has this effect. This is the highest one of 32 bits, 4 GB/s, as Linux does not
+    // take longer ones everywhere.
+    let most = libc::c_ulong::from(u32::MAX - 1);
     // SAFETY: the option takes a number of this size, which lives until the call ends.
     let _ = unsafe {
         libc::setsockopt(
@@ -630,8 +631,8 @@ mod tests {
     async fn a_connection_can_spread_out_what_it_sends() {
         use std::os::fd::AsRawFd as _;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let stream = TcpStream::connect(listener.local_addr().unwrap()).await;
-        let stream = stream.unwrap();
+        let address = listener.local_addr().unwrap();
+        let stream = open(address, None).await.unwrap();
         let limit = || {
             let mut limit = 0_u32;
             let mut size = size_of_val(&limit) as libc::socklen_t;
@@ -648,11 +649,16 @@ mod tests {
             assert_eq!(result, 0);
             limit
         };
-        assert_eq!(limit(), u32::MAX);
+        // A very busy machine can be slow to answer itself, too.
+        if !SPREADS.contains(&crate::conn::round_trip(&stream).unwrap()) {
+            assert_eq!(limit(), u32::MAX);
+        }
         spread_out(&stream);
         assert_eq!(limit(), u32::MAX - 1);
-        // By itself, it only does so if it goes farther.
-        assert!(!SPREADS.contains(&crate::conn::round_trip(&stream).unwrap()));
+        for (round, spreads) in [(999, false), (1000, true), (8000, true), (8001, false)] {
+            let round = Duration::from_micros(round);
+            assert_eq!(SPREADS.contains(&round), spreads, "{round:?}");
+        }
         for (release, paces) in [
             ("5.6.0-generic", true),
             ("5.10.0-28-amd64", true),
