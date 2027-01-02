@@ -204,7 +204,7 @@ struct Both {
     /// Since when one of them has waited for its answer.
     since: Option<Instant>,
     in_flight: Vec<Weak<Flying>>,
-    /// The second one goes beside the first while that is still being sent.
+    /// The first one has another beside it, or is about to.
     beside: bool,
 }
 impl Tries {
@@ -226,6 +226,9 @@ impl Tries {
     /// How many round trips the only one in flight still takes, if the service takes only
     /// [`LITTLE`] of it at a time.
     pub fn held_up(&self) -> Option<u32> {
+        if self.has_one_beside() {
+            return None;
+        }
         let in_flight = self.in_flight();
         let [upload] = &in_flight[..] else {
             return None;
@@ -233,8 +236,9 @@ impl Tries {
         let sending = upload.socket()?.sending()?;
         (sending.held && sending.takes <= LITTLE).then_some(sending.rounds)
     }
-    /// End those that are still in flight, as the file is stored. None of them has an answer, and
-    /// they must be too large to share a connection.
+    /// End those that are still in flight, as the file is stored. They must be too large to share a
+    /// connection. Nothing happens to one that has its answer. Whoever calls this has to be the
+    /// task that waits for all of them, or an answer could come just now.
     pub fn end_rest(&self) {
         for upload in self.in_flight() {
             if let Some(socket) = upload.socket() {
@@ -251,6 +255,9 @@ impl Tries {
     }
     pub fn goes_beside(&self) {
         self.0.lock().unwrap().beside = true;
+    }
+    pub fn goes_alone(&self) {
+        self.0.lock().unwrap().beside = false;
     }
     pub fn has_one_beside(&self) -> bool {
         self.0.lock().unwrap().beside
@@ -304,6 +311,10 @@ impl UploadInFlight {
             line: Some(line),
             whole,
         };
+    }
+    /// It has its answer, or failed. Another request may use its connection now.
+    pub fn lets_go(&self) {
+        self.0.state.lock().unwrap().line = None;
     }
     /// The connection has taken all of it.
     pub fn is_whole(&self) {

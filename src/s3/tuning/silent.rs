@@ -181,7 +181,10 @@ impl Permit {
                         ("second", result)
                     }
                     // The first one is well on its way.
-                    Ok(Err(_)) if beside => ("first", first.await),
+                    Ok(Err(_)) if beside => {
+                        budget.failed_beside(&tries);
+                        ("first", first.await)
+                    }
                     // Another retry comes after a pause, and is better than one that is silent. But
                     // that is better than none.
                     Ok(Err(error)) if goes_again(&error) => match is_last {

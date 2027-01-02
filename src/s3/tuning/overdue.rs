@@ -559,6 +559,7 @@ impl Overdue {
         }
         self.vain += moving.size;
         progress.second_try = true;
+        moving.tries.goes_beside();
         moving.late.notify_one();
         crate::s3::diagnostics::record(serde_json::json!({
             "phase": "request_late",

@@ -75,10 +75,13 @@ impl Files {
         control.observe(round);
         control.ahead.set_round(round);
         budget.follow(Arc::new(control), || (0, 0));
-        budget.expect_files(0);
-        for _ in 0..others {
+        budget.expect_files(others);
+        let under_way: Vec<_> = (0..others).map(|_| budget.file_under_way()).collect();
+        for other in under_way {
             budget.new_file_waited(1 << 20, Some(USUAL));
             budget.carried(1 << 20);
+            drop(other);
+            budget.file_settled();
         }
         budget.unfinished.store(left, Relaxed);
         Self {
@@ -671,17 +674,68 @@ async fn files_that_are_held_up_send_little_twice() {
     }
 }
 
-/// Where the other attempts are no faster, there are no more of them.
+/// Where the other attempts are no faster or fail, there are no more of them.
 #[tokio::test(start_paused = true)]
 async fn files_that_are_held_up_go_once_if_that_does_not_help() {
     if !tells() {
         return;
     }
-    let files = Files::far(Budget::new(None, None), 100, 80, 1);
-    for (second, attempts) in [(Answers(90), 2), (Never, 2), (Never, 2), (Never, 1)] {
-        let (_, sent, _) = files.upload(&[Gets(1000, 90), second]).await;
-        assert_eq!(sent, attempts, "{second:?}");
+    for fails in [Never, Conflicts(50)] {
+        let files = Files::far(Budget::new(None, None), 100, 80, 1);
+        for (second, attempts) in [
+            (Answers(90), 2),
+            (fails, 2),
+            (fails, 2),
+            (fails, 2),
+            (fails, 1),
+        ] {
+            let (_, sent, _) = files.upload(&[Gets(1000, 90), second]).await;
+            assert_eq!(sent, attempts, "{second:?}");
+        }
     }
+}
+
+/// The last of the others may need no upload, or go in parts.
+#[tokio::test(start_paused = true)]
+async fn a_file_is_helped_once_the_last_of_the_others_is_done() {
+    if !tells() {
+        return;
+    }
+    let files = Files::far(Budget::new(None, None), 100, 0, 3);
+    files.budget.new_file_waited(8 << 20, Some(USUAL));
+    files.budget.carried(8 << 20);
+    files.budget.file_settled();
+    let other = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        files.budget.file_settled();
+    };
+    let upload = files.upload(&[Gets(3000, 90), Answers(90)]);
+    let ((result, sent, took), ()) = tokio::join!(upload, other);
+    assert_eq!((result, sent), (Ok(2), 2));
+    assert!((590..700).contains(&took), "{took}");
+}
+
+/// Several files can be done before any of them is settled.
+#[tokio::test(start_paused = true)]
+async fn connections_count_once_only_these_files_are_left() {
+    let files = Files::far(Budget::new(None, None), 100, 0, 4);
+    let budget = &files.budget;
+    let idle = || budget.state.lock().unwrap().held_up.idle();
+    let first = budget.file_under_way();
+    // Another one has not begun.
+    let (second, third) = (budget.file_under_way(), budget.file_under_way());
+    budget.carried(1 << 20);
+    drop(first);
+    assert_eq!(idle(), None);
+    let fourth = budget.file_under_way();
+    budget.carried(1 << 20);
+    drop(second);
+    budget.carried(1 << 20);
+    drop(third);
+    assert_eq!(idle(), Some(2));
+    (0..3).for_each(|_| budget.file_settled());
+    assert_eq!(idle(), Some(2));
+    drop(fourth);
 }
 
 /// Nothing more of the attempt that did not count gets to the service.
@@ -703,8 +757,16 @@ fn an_attempt_that_does_not_count_is_reset() {
     while let Ok(more) = stream.write(&[0; 1 << 20]) {
         written += more;
     }
-    upload.goes_by(Line::Known(Socket::on(&stream)), true);
+    let socket = Socket::on(&stream);
+    let line = || Line::Known(socket.clone());
+    // Another request may use the connection of one that has its answer.
+    upload.goes_by(line(), true);
+    upload.lets_go();
     tries.end_rest();
+    assert!(!socket.is_given_up());
+    upload.goes_by(line(), true);
+    tries.end_rest();
+    assert!(socket.is_given_up());
     drop(stream);
     let mut got = Vec::new();
     let end = peer.read_to_end(&mut got).unwrap_err();

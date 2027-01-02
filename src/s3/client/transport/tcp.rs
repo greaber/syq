@@ -288,6 +288,10 @@ impl Socket {
         }
         true
     }
+    #[cfg(test)]
+    pub fn is_given_up(&self) -> bool {
+        self.0.given_up.load(Relaxed)
+    }
     fn unconfirmed(&self) -> Option<u64> {
         // Another connection can only get its number once this lets go of it.
         let socket = self.0.socket.lock().unwrap();
