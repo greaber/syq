@@ -2803,9 +2803,10 @@ fn owners_that_stay_are_reported_if_files_go_ahead() {
         for what in ["new", "unchanged", "changed in part"] {
             if what == "changed in part" {
                 for to in ["plain", "ahead"] {
-                    let target = t.path(to);
-                    let paths = walk_files(&target).into_iter().enumerate();
-                    paths.for_each(|(i, path)| match i % 5 {
+                    let files = all_in(&t.path(to)).into_keys();
+                    let files = files.map(|path| t.path(to).join(path));
+                    let files = files.filter(|path| path.symlink_metadata().unwrap().is_file());
+                    files.enumerate().for_each(|(i, path)| match i % 5 {
                         0 => fs::remove_file(path).unwrap(),
                         1 => change(&t, path.to_str().unwrap(), b"older", 1_500_000_000),
                         _ => {}
@@ -2815,7 +2816,7 @@ fn owners_that_stay_are_reported_if_files_go_ahead() {
             let (plain, _) = copy("plain");
             let (ahead, log) = copy("ahead");
             assert_eq!(ahead, plain, "{what} {option} {source:?}");
-            assert_same(&t, "plain", "ahead", true);
+            assert_eq!(all_in(&t.path("ahead")), all_in(&t.path("plain")), "{what}");
             let kept = ahead.iter().any(|it| it.contains(" kept on "));
             assert_eq!(kept, what != "new", "{what}: {ahead:?}");
             // A folder of the system can hold something that does not go ahead.
@@ -2842,19 +2843,26 @@ fn owners_that_stay_are_reported_if_files_go_ahead() {
     }
 }
 
-/// The paths of all regular files in there, in order.
-fn walk_files(root: &Path) -> Vec<PathBuf> {
-    let (mut left, mut files) = (vec![root.to_owned()], Vec::new());
+/// Everything in there, by its path from there.
+fn all_in(root: &Path) -> std::collections::BTreeMap<PathBuf, String> {
+    let (mut left, mut all) = (vec![root.to_owned()], std::collections::BTreeMap::new());
     while let Some(path) = left.pop() {
-        match path.symlink_metadata().unwrap().file_type() {
-            kind if kind.is_dir() => {
-                let entries = fs::read_dir(&path).unwrap();
-                left.extend(entries.map(|it| it.unwrap().path()));
-            }
-            kind if kind.is_file() => files.push(path),
-            _ => {}
+        let metadata = path.symlink_metadata().unwrap();
+        let kind = metadata.file_type();
+        let mut holds = Vec::new();
+        if kind.is_dir() {
+            let entries = fs::read_dir(&path).unwrap();
+            left.extend(entries.map(|it| it.unwrap().path()));
+        } else if kind.is_symlink() {
+            holds = fs::read_link(&path).unwrap().into_os_string().into_vec();
+        } else {
+            holds = fs::read(&path).unwrap();
         }
+        // The system may not keep the time of a link.
+        let time = (!kind.is_symlink()).then(|| (metadata.mtime(), metadata.mtime_nsec()));
+        let owner = (metadata.uid(), metadata.gid());
+        let what = (metadata.mode(), owner, time, holds);
+        all.insert(path.strip_prefix(root).unwrap().into(), format!("{what:?}"));
     }
-    files.sort();
-    files
+    all
 }
