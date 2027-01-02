@@ -325,10 +325,16 @@ pub(super) fn serve(
             let etag = vec![("ETag".into(), format!("\"part-{part}{held}\""))];
             reply(socket, 200, &etag, b"", false);
         }
-        "POST" if fault == "held-up-silent" => xml(
-            socket,
-            "<CompleteMultipartUploadResult><ETag>done</ETag></CompleteMultipartUploadResult>",
-        ),
+        "POST" if fault == "held-up-silent" => {
+            // What nobody has read would end the connection with a reset, and the answer with it.
+            let parts = headers.get("content-length");
+            let parts = parts.map_or(0, |length| length.parse().unwrap());
+            socket.read_exact(&mut vec![0; parts]).unwrap();
+            xml(
+                socket,
+                "<CompleteMultipartUploadResult><ETag>done</ETag></CompleteMultipartUploadResult>",
+            )
+        }
         "POST" => {
             let mut parts = vec![0; headers["content-length"].parse().unwrap()];
             socket.read_exact(&mut parts).unwrap();
