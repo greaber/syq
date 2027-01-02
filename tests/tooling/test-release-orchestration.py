@@ -103,6 +103,13 @@ class WorkflowTextTests(unittest.TestCase):
         self.assertIn("SYQ_CI_COMPLETE: ${{ inputs.complete }}", workflow)
         for output in ("needed", "sdk", "release_tooling"):
             self.assertIn(f"{output}: ${{{{ steps.changes.outputs.macos_{output} }}}}", workflow)
+        sdk_job = workflow.split("\n  sdk:\n", 1)[1].split("\n  clone-benchmark:\n", 1)[0]
+        self.assertIn(
+            "if: needs.scope.outputs.needed == 'true' && needs.scope.outputs.sdk == 'true'",
+            sdk_job,
+        )
+        cert_job = workflow.split("\n  release-certification:\n", 1)[1].split("\n  nightly-unchanged:\n", 1)[0]
+        self.assertIn("needs: [scope, suite, sdk]", cert_job)
 
     def test_after_merge_runs_the_core_real_ssh_jobs(self):
         spec = importlib.util.spec_from_file_location("ci_scope", SCRIPTS / "ci-scope.py")
