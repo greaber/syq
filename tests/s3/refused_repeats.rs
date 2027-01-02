@@ -294,8 +294,9 @@ fn records() -> Vec<std::path::PathBuf> {
         .collect()
 }
 
-const WHY: &str = "cannot tell what is there now";
-const OWN: &str = "an earlier attempt of this copy may have stored it";
+const WHY: &str = "could not go on after that (";
+const NEW: &str = "could not be created as a new object, as something may have its name";
+const OWN: &str = "; an earlier attempt of this copy may have stored it";
 
 /// Copy a file of `size` bytes, or what comes out of a pipe, to an object that is named like its
 /// `fate`, and say how that ends. `says` is in the error, if it fails, and `own` if it may be the
@@ -350,9 +351,7 @@ fn refused(
     let case = format!("{key}: {text}");
     assert_eq!(output.status.success(), says.is_none(), "{case}");
     let keep = policy == ["--if-exists=keep"];
-    // A stream in parts says it in its own way there.
-    let other_words = pipe && size == PARTS && (keep || policy == ["--as-new"]);
-    assert!(text.contains(OWN) == own || other_words, "{case}");
+    assert_eq!(text.contains(OWN), own, "{case}");
     // So it does if syq may not look.
     let looks = policy != ["--as-new"];
     let blind = fate == "blind" || fate == "unseen" && says.is_some();
@@ -372,6 +371,10 @@ fn refused(
     assert_eq!(contents, expected, "{case}");
     if let Some(says) = says {
         assert!(text.contains(says), "{case}");
+        // What the service said is there as well.
+        let codes = ["PreconditionFailed", "NoSuchUpload"];
+        let said = codes.iter().any(|code| text.contains(code));
+        assert!(says != NEW || said, "{case}");
         let records = parsed_results(temp.path());
         let error = records.iter().find(|r| r["type"] == "error").unwrap();
         let conflict = error["class"] == "conflict";
@@ -411,7 +414,7 @@ fn each(size: usize) {
     let differ = Some("destination contents differ");
     let exists = Some("destination already exists");
     let raw = Some("PreconditionFailed");
-    let new = Some("as a new object, as something may have its name");
+    let new = Some(NEW);
     thread::scope(|scope| {
         let lapsed = (size == PARTS).then_some("NoSuchUpload");
         for (policy, cases) in [
@@ -525,17 +528,19 @@ fn a_stream_that_was_stored_without_an_answer_is_what_is_found_there() {
                 Some("destination contents differ"),
                 false,
             ),
-            (error, "lost", Some("destination already exists"), true),
-            (error, "other", Some("destination already exists"), false),
-            (new, "lost", Some("PreconditionFailed"), true),
-            (new, "other", Some("PreconditionFailed"), false),
+            (different, "vanished", None, false),
+            (error, "lost", Some(NEW), true),
+            (error, "other", Some(NEW), false),
+            (error, "quiet", Some(NEW), false),
+            (new, "lost", Some(NEW), true),
+            (new, "other", Some(NEW), false),
             // Its contents are gone if they were not stored.
-            (keep, "lost", Some("PreconditionFailed"), true),
-            (keep, "other", Some("PreconditionFailed"), false),
-            (error, "quiet", Some("destination already exists"), false),
+            (keep, "lost", Some(NEW), true),
+            (keep, "other", Some(NEW), false),
             // Nobody knows whether it is there.
+            (keep, "lapsed", Some(NEW), true),
             (
-                keep,
+                different,
                 "lapsed",
                 Some("destination may have completed"),
                 false,

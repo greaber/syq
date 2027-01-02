@@ -434,19 +434,31 @@ struct Refused {
     /// How many bytes of it count as sent and as unchanged.
     counted: (u64, u64),
 }
-/// Say that what is there may be the user's own file.
-pub(super) fn or_own(error: anyhow::Error, maybe: bool) -> anyhow::Error {
+const OWN: &str = "an earlier attempt of this copy may have stored it";
+/// What `error` says, and that what is there may be the user's own file.
+fn or_own(error: anyhow::Error, maybe: bool) -> anyhow::Error {
     if !maybe {
         return error;
     }
-    let says = "an earlier attempt of this copy may have stored it";
     match error.downcast::<CopyProblem>() {
         Ok(CopyProblem::Conflict(problem)) => {
-            CopyProblem::Conflict(format!("{problem}; {says}")).into()
+            CopyProblem::Conflict(format!("{problem}; {OWN}")).into()
         }
         Ok(other) => other.into(),
-        Err(error) => error.context(says),
+        Err(error) => error.context(OWN),
     }
+}
+/// The same of an `error` because of which something `says` that it did not work.
+fn because(error: anyhow::Error, says: &str, maybe_own: bool) -> anyhow::Error {
+    match maybe_own {
+        true => error.context(format!("{says}; {OWN}")),
+        false => error.context(says.to_owned()),
+    }
+}
+/// The service refused to store an object that must be new. That does not prove that there is one.
+pub(super) fn not_new(error: anyhow::Error, maybe_own: bool) -> anyhow::Error {
+    let says = "could not be created as a new object, as something may have its name";
+    because(error, says, maybe_own)
 }
 
 /// What was read of a source directory before its turn in the plan.
@@ -3151,8 +3163,7 @@ impl Engine {
         if self.target_is_new() {
             // Nothing tells who has stored it, also if it is the same: others can have wanted to be
             // the first with this file.
-            let says = "could not be created as a new object, as something may have its name";
-            return Err(or_own(error.context(says), maybe_own));
+            return Err(not_new(error, maybe_own));
         }
         let recorded = refused.recorded.as_ref();
         let there = self.prepare_upload(refused.source, Listed::Unknown, 1, None);
@@ -3163,10 +3174,10 @@ impl Engine {
                 let error = self.args.copy_policy.if_exists == Some(crate::cli::IfExists::Error);
                 return Err(or_own(found, maybe_own && error));
             }
-            // Syq may not be allowed to look.
-            Err(look) => {
-                let error = error.context(format!("cannot tell what is there now ({look:#})"));
-                return Err(or_own(error, maybe_own));
+            // Syq may not be allowed to look, for example.
+            Err(then) => {
+                let says = format!("could not go on after that ({then:#})");
+                return Err(because(error, &says, maybe_own));
             }
         };
         let forget_counted = || {

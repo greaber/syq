@@ -331,7 +331,7 @@ with tempfile.TemporaryDirectory(prefix='syq-stream-') as temp, Server(('127.0.0
                     STATE.update(existing=b'protected', published=None, parts={})
                     response = run(put + ['--if-exists=error'], input=payload, env=env)
                     failure(response)
-                    assert b'destination already exists' in response.stderr
+                    assert b'could not be created as a new object' in response.stderr, response.stderr
                     assert STATE['published'] is None, 'conditional publication lost race protection'
             # New-container inspection already establishes child absence.
             # Do not HEAD that child again, but retain conditional publication
