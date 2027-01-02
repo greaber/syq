@@ -1215,7 +1215,8 @@ impl Engine {
         listed: Listed,
     ) -> Result<Outcome> {
         match self.copy_as_planned(job, listed, false).await {
-            Err(error) if error.is::<Superseded>() => {
+            // What someone else has created is not to be replaced if the target must be new.
+            Err(error) if error.is::<Superseded>() && !self.target_is_new() => {
                 self.copy_as_planned(job, Listed::Unknown, true).await
             }
             copied => copied,

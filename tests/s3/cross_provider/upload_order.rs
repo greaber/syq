@@ -66,6 +66,12 @@ impl Case {
         self.run_to("src://backup", TARGET, verb, options)
     }
     fn run_to(&self, bucket: &str, target: &str, verb: &str, options: &[&str]) -> Output {
+        self.command(&["--to", bucket, "--as", target], verb, options)
+    }
+    fn run_as(&self, placement: &str, verb: &str, options: &[&str]) -> Output {
+        self.command(&["--to", "src://backup", placement, TARGET], verb, options)
+    }
+    fn command(&self, target: &[&str], verb: &str, options: &[&str]) -> Output {
         let source: &[&str] = match self.from {
             Way::File => &["file"],
             Way::SameService => &["--from", "src://data", "--src-non-dir", "file"],
@@ -79,7 +85,7 @@ impl Case {
             .env("SYQ_TEST_S3_KNOWN_AS", known_as)
             .args([verb, "--no-progress"])
             .args(source)
-            .args(["--to", bucket, "--as", target])
+            .args(target)
             .args(options)
             .capture_output()
             .unwrap()
@@ -246,6 +252,27 @@ fn an_object_that_only_looks_the_same_is_another_one() {
         let output = case.run("mv", &PARTS);
         let label = format!("{from:?} {}", output_text(&output));
         assert!(output.status.success() && case.is_there(), "{label}");
+    }
+}
+
+/// A service can ignore that an object must be new. Then what someone else has created meanwhile
+/// stays all the same.
+#[test]
+fn a_target_that_must_be_new_is_not_sent_again() {
+    for from in [Way::File, Way::SameService, Way::OtherService] {
+        let case = Case::new(from);
+        deleted(&mut case.store.state.lock().unwrap());
+        {
+            let mut faults = case.faults();
+            faults.ignore_conditions = true;
+            faults.before_completion = Some(replaced);
+        }
+        let output = case.run_as("--as-new", "mv", &PARTS);
+        let label = format!("{from:?} {}", output_text(&output));
+        assert_eq!(output.status.code(), Some(23), "{label}");
+        assert!(case.source_is_there(), "{label}");
+        let there = case.store.object("backup", TARGET).unwrap();
+        assert_eq!(there.body, b"theirs", "{label}");
     }
 }
 
