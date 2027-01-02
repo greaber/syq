@@ -503,10 +503,11 @@ with one HEAD request for the bucket itself.
   own. `error-if-different` then [compares it as
   usual](copy-files.md#choose-which-existing-files-to-update). `keep` keeps it,
   but fails for a stream, whose contents may not be stored. With the others, syq
-  stores a random ID with each object (`x-amz-meta-syq-copy-id`), by which it
-  knows its own. It can't do that if another machine signs the requests, as with
-  `--auth-from`, and may not be allowed to look. The upload then fails, and the
-  error says that the object may be syq's own.
+  knows its own object by a random ID that it stores with it
+  (`x-amz-meta-syq-copy-id`). Files in parts have none, and neither do larger
+  streams to Google Cloud Storage, nor anything if another machine signs the
+  requests, as with `--auth-from`. For these, and if syq may not look, the
+  upload fails, and the error says that the object may be syq's own.
 
   See [New objects on Google Cloud
   Storage](#new-objects-on-google-cloud-storage) for what is different there.
