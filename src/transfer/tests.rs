@@ -4220,6 +4220,8 @@ fn only_plain_new_files_on_the_source_device_are_copied_in_groups() {
         });
         change(&mut job, opts);
         sched.push_file(job);
+        assert!(!worker.fast_eligible(0), "{name}, the only file");
+        sched.push_file(pipeline_job(b"other", 1));
         let expected = ["plain", "largest"].contains(&name);
         assert_eq!(worker.fast_eligible(0), expected, "{name}");
     }

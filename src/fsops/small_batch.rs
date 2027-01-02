@@ -2893,9 +2893,9 @@ impl FsOps {
         let in_kernel = grouped || checked;
         // A file can have few blocks because it is compressed, too.
         #[cfg(target_os = "linux")]
-        let dense = || {
+        let dense = std::cell::LazyCell::new(|| {
             crate::sparse::seek_extent(&source, 0, libc::SEEK_HOLE).is_ok_and(|hole| hole >= size)
-        };
+        });
         let copying = unobserved.is_none().then(|| {
             self.operation
                 .span(crate::transfer_observations::Stage::FilesystemCopy)
@@ -2914,7 +2914,7 @@ impl FsOps {
             && opened_file_system(&source).map_or(true, |(_, fs)| {
                 crate::sparse::Spans::worthwhile(&source, fs.file_system_type, &metadata)
             })
-            && !(grouped && dense())
+            && !(grouped && *dense)
         {
             return Err(NotCloned::ThisFile.into());
         }
@@ -2953,7 +2953,7 @@ impl FsOps {
                 cloned = Ok(());
             } else if metadata.blocks().saturating_mul(512) < size
                 && crate::sparse::reliable_extent_map(&source, &metadata)
-                && !(grouped && (self.ignores_holes(&source, stage, size) || dense()))
+                && !(grouped && (self.ignores_holes(&source, stage, size) || *dense))
             {
                 // When the kernel refuses, the individual transfer can
                 // still find holes on the range path (notably from ZFS).

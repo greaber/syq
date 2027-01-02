@@ -1175,7 +1175,8 @@ impl Worker {
             && self.batches_expected(j, jobs.destination(idx))
             && !self.opts.tuning.force_ranges()
             && (j.entry.size <= fast_file_size_limit(&self.opts, self.bwlimit.as_deref())
-                || self.copies_grouped(j, jobs.destination(idx)))
+                // `CopyLocal` looks more closely for holes in an only file.
+                || jobs.multiple_files() && self.copies_grouped(j, jobs.destination(idx)))
             && !j.compare_per_file
             && jobs.destination(idx).map_or_else(
                 || !self.streams_new_file(j),

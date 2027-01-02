@@ -556,6 +556,15 @@ fn larger_files_copied_together_keep_their_holes() {
         file.write_all_at(b"data", 200 << 10).unwrap();
         file.set_len(size).unwrap();
     }
+    // The only file of a copy keeps to its own path, too.
+    let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .args(["cp", "--no-progress", &t.s("src/a"), "--into", &t.s("one")])
+        .env("SYQ_TEST_SMALL_CLONES", t.path("clones"))
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert_same_tree(&t.path("src/a"), &t.path("one/a"));
+    assert_eq!(taken_and_read(&t)[0], 0);
     write(&t.path("src/dense"), &prng(size as usize, 3));
     // Where a filesystem compresses this one, it has few blocks as well.
     write(&t.path("src/text"), &b"words ".repeat(50_000));
