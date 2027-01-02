@@ -2,6 +2,7 @@
 use super::super::{
     authorization::Unsigned,
     metadata_copy::{encode_tags, single_limit, Condition, Desired, Prepared},
+    rename::Rename,
 };
 use super::*;
 use crate::cli::CopyCompare;
@@ -198,6 +199,8 @@ enum CopyPreparation {
     },
     /// A copy between services, through this machine.
     Relay(Box<cross_copy::Relay>),
+    /// Another key for the source, which the service gives it.
+    Rename(Box<Rename>),
 }
 
 impl Engine {
@@ -421,6 +424,8 @@ impl Engine {
                 }
             })
             .await?;
+        } else if self.renames_objects() {
+            self.move_within_bucket(plan).await?;
         } else {
             if self.args.copy_policy.prune_before {
                 self.prune(std::mem::take(&mut prune), None).await?;
@@ -458,6 +463,67 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// Whether this moves objects to other keys of their bucket, which the service does
+    /// by itself. A header for what is written asks for something else than what is
+    /// there, so that takes a copy.
+    fn renames_objects(&self) -> bool {
+        let same_bucket = self.options.route.source_bucket() == Some(&self.options.bucket);
+        self.args.copy_policy.moving
+            && !self.args.dry_run
+            && self.options.renames()
+            && self.options.route.is_server_copy()
+            && same_bucket
+            && self.authorization.is_none()
+            && self.args.storage.authorization.is_none()
+            && self.options.headers_for("PUT", []).next().is_none()
+    }
+
+    /// Have the service rename what it can. It does so only once everything else has
+    /// succeeded, so that what is found out before leaves all sources where they are.
+    async fn move_within_bucket(self: &Arc<Self>, plan: Vec<Download>) -> Result<()> {
+        let workers = self.object_workers(plan.iter().map(|job| job.size))?;
+        let renames = Arc::new(Mutex::new(Vec::new()));
+        let mut position = 0..;
+        parallel(plan, workers, |mut job| {
+            let listed = self.listed(position.next().unwrap(), &copy_destination_key(&job));
+            let (engine, renames) = (self.clone(), renames.clone());
+            async move {
+                let listed = listed.await;
+                engine.check_cancelled()?;
+                let result = match engine.prepare_copy(&mut job, listed).await {
+                    Ok(work @ CopyPreparation::Rename(_)) => {
+                        renames.lock().await.push((job, work));
+                        return Ok(());
+                    }
+                    Ok(work) => engine.execute_copy(&mut job, work).await,
+                    Err(error) => Err(error),
+                };
+                engine.settle_copy(&job, &result.map_err(|error| engine.copy_error(error)));
+                Ok(())
+            }
+        })
+        .await?;
+        let renames = std::mem::take(&mut *renames.lock().await);
+        if renames.is_empty() || self.progress.errors.load(Relaxed) != 0 {
+            return Ok(());
+        }
+        self.check_cancelled()?;
+        let workers = self.object_workers(renames.iter().map(|(job, _)| job.size))?;
+        if let Some(writer) = self.progress.results_writer() {
+            writer.emit_renaming();
+        }
+        parallel(renames, workers, |(mut job, work)| {
+            let engine = self.clone();
+            async move {
+                engine.check_cancelled()?;
+                let result = engine.execute_copy(&mut job, work).await;
+                engine.settle_copy(&job, &result.map_err(|error| engine.copy_error(error)));
+                Ok(())
+            }
+        })
+        .await
     }
 
     pub(super) fn settle_copy(&self, job: &Download, result: &Result<Outcome>) {
@@ -918,6 +984,22 @@ impl Engine {
                 expected_hash: job.expected_hash().cloned(),
             })));
         }
+        // A marker that is moved this way would leave what someone puts into the
+        // directory meanwhile without it. Of an object with old versions, it is not
+        // known what becomes of those.
+        if self.renames_objects()
+            && source.kind() != ObjectKind::Dir
+            && source.version.is_none()
+            && explicit.flags() == 0
+        {
+            return Ok(CopyPreparation::Rename(Box::new(Rename {
+                source: source.key.clone(),
+                key,
+                etag: source.etag.clone(),
+                size: source.size,
+                must_be_new,
+            })));
+        }
         let (request, headers) = self.copy_request(
             &key,
             &source,
@@ -1098,6 +1180,15 @@ impl Engine {
             CopyPreparation::Relay(relay) => {
                 // A GET, not a HEAD, finds what syq stored at the source.
                 return Ok(Outcome::Copied(self.relay(*relay, &mut job.kind).await?));
+            }
+            CopyPreparation::Rename(rename) => {
+                let slot = self.tuning.requests.acquire().await;
+                self.check_cancelled()?;
+                let _interval = self.progress.copying_interval();
+                slot.run(rename.run(&self.client, &self.options.bucket))
+                    .await?;
+                self.progress.add_bytes(rename.size);
+                return Ok(Outcome::Copied(rename.size));
             }
             CopyPreparation::Ready(work) => work,
             CopyPreparation::Tags {

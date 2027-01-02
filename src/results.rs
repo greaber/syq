@@ -860,6 +860,13 @@ impl ResultsWriter {
         }));
     }
 
+    /// For `syq mv`, whose copy this is: from now on, sources go away one by one.
+    pub(crate) fn emit_renaming(&self) {
+        if self.tells_sources {
+            self.write(serde_json::json!({"type": SOURCES, "renaming": true}));
+        }
+    }
+
     pub fn emit_selection_result(&self, selection: &SelectionResultRecord) {
         self.write(typed("selection_result", selection));
     }

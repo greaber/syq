@@ -30,6 +30,7 @@ pub(crate) mod outage;
 pub(crate) mod part_sum;
 pub(crate) mod prefix;
 mod remove;
+mod rename;
 pub(crate) use remove::RemoveFlags;
 mod prune;
 mod read_recovery;

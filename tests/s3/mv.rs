@@ -52,6 +52,13 @@ fn mv_keeps_objects_that_were_replaced_after_they_were_copied() {
     scenario("replaced");
 }
 
+/// Only a debug build takes the bucket for one of Tigris.
+#[cfg(debug_assertions)]
+#[test]
+fn mv_has_the_service_rename_objects_in_their_bucket_once_all_else_succeeded() {
+    scenario("renamed");
+}
+
 /// Not only for moves: every command that copies or removes what it lists.
 #[test]
 fn a_listing_that_does_not_say_whether_it_goes_on_loses_nothing() {

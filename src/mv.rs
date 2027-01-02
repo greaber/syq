@@ -49,7 +49,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -2040,13 +2040,17 @@ fn copy(
         signals::Running::start(&mut command, signals::COPY).context("start syq cp")?;
     drop(writer);
     let records = read_records(reader, removal, report, "copy");
+    let renaming = records.renaming.clone();
     let status = process
         .wait()
         .inspect_err(|_| report.copy(&Outcome::default(), 1))?;
     let outcome = records.finish();
     if !status.success() {
         let code = status.code().unwrap_or(1);
-        let message = "syq mv: the copy did not finish, so no source was removed";
+        let message = match renaming.load(Relaxed) {
+            false => "syq mv: the copy did not finish, so no source was removed",
+            true => "syq mv: the move did not finish. The service moves one object at a time, so some can be at the destination already and the others where they were. Run syq mv again for these",
+        };
         crate::output::diagnostic!("{message}");
         report.copy(&outcome, code);
         if outcome.errors.unwrap_or(0) == 0 {
@@ -2070,6 +2074,9 @@ struct Records {
     // Odd during a write to the caller. A changed value also tells us
     // we were draining the pipe rather than waiting for missing evidence.
     writes: Arc<AtomicU64>,
+    /// Whether the copy has begun to have the service rename sources. Also known where
+    /// the rest of its report is not.
+    renaming: Arc<AtomicBool>,
 }
 
 impl Records {
@@ -2112,15 +2119,22 @@ fn read_records(
     let writer = report.writer.clone();
     let writes = Arc::new(AtomicU64::new(0));
     let progress = writes.clone();
+    let renaming = Arc::new(AtomicBool::new(false));
+    let begun = renaming.clone();
     let (sender, done) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = sender.send(read_outcome(
             reader,
             removal,
             writer.as_deref().map(|w| (w, phase, &*progress)),
+            &begun,
         ));
     });
-    Records { done, writes }
+    Records {
+        done,
+        writes,
+        renaming,
+    }
 }
 
 /// What `syq mv` does with SIGINT, SIGTERM and SIGHUP while its children
@@ -2257,6 +2271,7 @@ fn read_outcome(
     reader: io::PipeReader,
     mut removal: Option<UnixStream>,
     relay: Option<(&crate::results::ResultsWriter, &str, &AtomicU64)>,
+    renaming: &AtomicBool,
 ) -> Outcome {
     let mut kept = 0;
     let mut told_sources = false;
@@ -2266,6 +2281,10 @@ fn read_outcome(
             continue;
         };
         if record["type"] == crate::results::SOURCES {
+            if record["renaming"] == true {
+                renaming.store(true, Relaxed);
+                continue;
+            }
             let Some(removal) = &mut removal else {
                 continue;
             };
@@ -2382,7 +2401,7 @@ mod tests {
             writeln!(writer, "{result}").unwrap();
             drop(writer);
             let (ours, mut removal) = UnixStream::pair().unwrap();
-            let outcome = read_outcome(reader, Some(ours), None);
+            let outcome = read_outcome(reader, Some(ours), None, &AtomicBool::new(false));
             assert_eq!(outcome.refusal(false).is_none(), told, "{keys:?}");
             let mut heard = Vec::new();
             removal.read_to_end(&mut heard).unwrap();
@@ -2413,7 +2432,8 @@ mod tests {
             )
             .unwrap();
         });
-        assert_eq!(read_outcome(reader, Some(ours), None).refusal(false), None);
+        let outcome = read_outcome(reader, Some(ours), None, &AtomicBool::new(false));
+        assert_eq!(outcome.refusal(false), None);
         telling.join().unwrap();
         assert!(control.write_all(b"R").is_err());
         let mut heard = Vec::new();

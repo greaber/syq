@@ -38,6 +38,11 @@ UPLOADS = {}
 ON_GET = {}
 # The objects that were stored a second after the others.
 LATER = set()
+# Whether the service renames objects, as Tigris does. Another one may take the request
+# for an upload of nothing, so nobody may send it there. Which objects it has renamed,
+# what it does to some: 'lose' the answer, or 'fail' (by the key of the source), and
+# functions that it calls before it renames some.
+RENAMES = {'known': False, 'done': [], 'trouble': {}, 'before': {}}
 # A prefix whose second listing leaves out an object: its key. Of a move's
 # sources, the removal asks for the first and the third, and the copy for that.
 LEFT_OUT = {}
@@ -193,6 +198,9 @@ class Handler(fake_s3.Handler):
     def do_PUT(self):
         key, query = self.target()
         data = self.body()
+        if 'renameObject' in query:
+            self.rename(key)
+            return
         if 'uploadId' in query:
             assert not self.headers.get('x-amz-copy-source'), 'part copies are not modeled'
             with LOCK:
@@ -212,6 +220,33 @@ class Handler(fake_s3.Handler):
             OBJECTS[key] = data
             META[key] = metadata(self.headers)
         self.reply(200, headers={'ETag': etag(data)})
+
+    def rename(self, key):
+        assert RENAMES['known'], 'this service does not rename objects'
+        source = urllib.parse.unquote(self.headers['x-amz-rename-source'])
+        assert not source.startswith('/'), source
+        refuse = lambda status, code: self.reply(status, f'<Error><Code>{code}</Code></Error>'.encode())
+        RENAMES['before'].pop(source, lambda: None)()
+        with LOCK:
+            trouble = RENAMES['trouble'].get(source)
+            if trouble == 'fail':
+                refuse(403, 'AccessDenied')
+                return
+            if source not in OBJECTS:
+                refuse(404, 'NoSuchKey')
+                return
+            if self.headers['x-amz-rename-source-if-match'] != etag(OBJECTS[source]) or (
+                    self.headers.get('If-None-Match') == '*' and key in OBJECTS):
+                refuse(412, 'PreconditionFailed')
+                return
+            OBJECTS[key] = OBJECTS.pop(source)
+            META[key] = META.pop(source, {})
+            RENAMES['done'].append(source)
+            if trouble == 'lose':
+                del RENAMES['trouble'][source]
+                refuse(503, 'ServiceUnavailable')
+                return
+        self.reply(200)
 
     def copy(self, key):
         """CopyObject within this bucket; part copies are not modeled."""
@@ -601,6 +636,76 @@ def replaced_during_move(s3):
             assert moved == b'replaced', moved
 
 
+def renamed_in_bucket(s3):
+    """Within a bucket of a service that can, objects are renamed, and nothing is before
+    everything else has succeeded."""
+    ENV['SYQ_TEST_S3_KNOWN_AS'] = f'{s3[1]}=t3.storage.dev'
+    RENAMES['known'] = True
+    sent = {'x-amz-meta-note': 'kept'}
+    objects = {'tree/a b+c': b'one', 'tree/sub/two': b'two', 'tree/caf\u00e9%': b'three'}
+
+    def begin(more=()):
+        for store in OBJECTS, META, RENAMES['trouble'], RENAMES['before']:
+            store.clear()
+        DELETED.clear()
+        RENAMES['done'].clear()
+        OBJECTS.update({**objects, **dict(more)})
+        META.update({key: dict(sent) for key in objects})
+
+    def move(*args, success=True):
+        result = run(['mv', '--from', 's3://bucket', *s3, *args, '--to', 's3://bucket', '--results-fd=1'],
+                     success=success)
+        return result, [json.loads(line) for line in result.stdout.splitlines()]
+
+    moved = {key.replace('tree', 'to', 1): data for key, data in objects.items()}
+    # A marker is copied and then deleted. What is at the destination is replaced.
+    begin({'tree/': b'', 'to/sub/two': b'former'})
+    result, records = move('--src-dir', 'tree', '--as', 'to')
+    assert OBJECTS == {**moved, 'to/': b''}, OBJECTS
+    assert all(META[key] == sent for key in moved), META
+    assert sorted(RENAMES['done']) == sorted(objects) and DELETED == ['tree/'], (RENAMES, DELETED)
+    assert all(r['schema_version'] == 6 and r['type'] != 'move_sources' for r in records)
+    assert sorted(r['src']['value'] for r in records if r['type'] == 'operation_result') == ['tree/', *sorted(objects)], records
+    assert records[-1]['files_transferred'] == 3 and records[-1]['removal_status'] == 'success', records
+    # Named ones, one of which the service renames without being heard.
+    begin()
+    RENAMES['trouble']['tree/a b+c'] = 'lose'
+    result, records = move('--src-non-dirs', *objects, '--into-new', 'to')
+    assert OBJECTS == {f'to/{key.rsplit("/", 1)[1]}': data for key, data in objects.items()}, OBJECTS
+    assert not DELETED, DELETED
+    assert b'missing' not in result.stderr + result.stdout, result
+    # A preview, other metadata, and another bucket's rules need a copy.
+    begin()
+    run(['mv', '--from', 's3://bucket', *s3, '--src-dir', 'tree', '--to', 's3://bucket', '--as', 'to', '-n'])
+    assert OBJECTS == objects and not RENAMES['done'], OBJECTS
+    move('--src-dir', 'tree', '--as', 'to', '--s3-header=x-amz-storage-class: GLACIER_IR')
+    assert OBJECTS == moved and not RENAMES['done'] and sorted(DELETED) == sorted(objects), (OBJECTS, RENAMES)
+    # One that may not be replaced is found before any source goes away.
+    begin({'to/sub/two': b'former'})
+    result, records = move('--src-dir', 'tree', '--as', 'to', '--if-exists=error-if-different', success=False)
+    assert OBJECTS == {**objects, 'to/sub/two': b'former'} and not RENAMES['done'], OBJECTS
+    assert b'no source was removed' in result.stderr, result.stderr
+    # One that someone replaces or creates just before stays, as does the source.
+    for changed, options in ('tree/sub/two', []), ('to/sub/two', ['--if-exists=error-if-different']):
+        begin()
+        RENAMES['before']['tree/sub/two'] = lambda: OBJECTS.update({changed: b'newer'})
+        result, records = move('--src-dir', 'tree', '--as', 'to', *options, success=False)
+        assert OBJECTS[changed] == b'newer', OBJECTS
+        assert OBJECTS['tree/sub/two'] == (b'newer' if changed.startswith('tree') else b'two'), OBJECTS
+        assert ('to/sub/two' in OBJECTS) == changed.startswith('to'), OBJECTS
+    # Where the service fails at one, nothing is lost, and what is left can be moved.
+    begin()
+    RENAMES['trouble']['tree/sub/two'] = 'fail'
+    result, records = move('--src-dir', 'tree', '--as', 'to', success=False)
+    assert sorted(OBJECTS.values()) == sorted(objects.values()) and 'tree/sub/two' in OBJECTS, OBJECTS
+    assert b'no source was removed' not in result.stderr, result.stderr
+    assert b'some can be at the destination already' in result.stderr, result.stderr
+    assert records[-1]['status'] == 'partial' and records[-1]['removal_status'] == 'not_started', records
+    RENAMES['trouble'].clear()
+    move('--src-dir', 'tree', '--as', 'to')
+    assert OBJECTS == moved, OBJECTS
+
+
 def written_to_after_upload(s3):
     """Write to files that have been uploaded and wait to be removed: they stay,
     also if they are as large as before. Only a debug build waits for this."""
@@ -921,7 +1026,7 @@ with tempfile.TemporaryDirectory(prefix='syq-mv-') as TEMP, \
                AWS_SHARED_CREDENTIALS_FILE=os.devnull, HOME=TEMP, SYQ_NO_UPDATE_CHECK='1',
                XDG_CACHE_HOME=os.path.join(TEMP, 'cache'), XDG_CONFIG_HOME=os.path.join(TEMP, 'config'))
     {'mv': mv_case, 'denied-removal': denied_removal, 'away': away_during_upload, 'written': written_to_after_upload,
-     'replaced': replaced_during_move,
+     'replaced': replaced_during_move, 'renamed': renamed_in_bucket,
      'changed': changed_during_comparison, 'linked-results': linked_results,
      'undecided': undecided, 'unread': unread, 'one-entry': one_entry,
      'pruned-places': pruned_places, 'mounted-places': mounted_places}[CASE](connection(server.server_port))
