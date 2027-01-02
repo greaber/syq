@@ -250,6 +250,25 @@ fn handshakes_follow_each_other_on_a_slow_line() {
     assert_eq!(found, GoesOn::Yes { together: false });
 }
 
+/// If too many were on by the time that it turned out to be slow, some of them end, but not all. Otherwise
+/// those that have waited so far would go through the same one after another.
+#[test]
+fn some_of_too_many_give_up() {
+    let line = Line::new(true);
+    for _ in 0..TOGETHER {
+        line.goes_on(4_000, Duration::ZERO, Duration::from_millis(20));
+    }
+    assert!(!line.gives_up(FEW), "it may be fast");
+    line.state.lock().unwrap().cost = Cost::Speed(MEGABIT);
+    for (most, left) in [(40, 40), (20, 20), (1, FEW)] {
+        while line.gives_up(most) {}
+        assert_eq!(line.on.load(Relaxed), left);
+    }
+    // There is no room for others.
+    let others = line.goes_on(FEW, Duration::ZERO, Duration::from_millis(20));
+    assert_eq!(others, GoesOn::No);
+}
+
 /// Something between here and the service can hold a line to a speed that no handshake shows.
 #[test]
 fn a_line_that_loses_many_packets_gets_a_limit() {

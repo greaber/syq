@@ -148,16 +148,19 @@ fn usual_and_worst(mut of: Vec<f64>) -> (f64, f64) {
     (of[of.len() / 2], of[of.len() - 1])
 }
 
-/// Lines of all kinds, with so much time that the first limit is wrong by a lot makes no difference.
+/// Lines of all kinds. Some lose packets whatever is on them, which are no reason to send less and less.
 #[test]
 fn finds_what_a_line_can_take() {
-    // How many files, a first limit of so many times what fits, and how many times as long as it has to
-    // that takes, as usual and at worst.
-    for (files, first, usual, worst) in [
-        (3_000, 1.0, 1.05, 1.9),
-        (3_000, 0.3, 1.15, 2.5),
-        (3_000, 3.0, 1.1, 2.6),
-        (300, 1.0, 1.1, 2.7),
+    // How many files, a first limit of so many times what fits, the share of packets that is lost anyway,
+    // and how many times as long as it has to that takes, as usual and at worst.
+    for (files, first, loses, usual, worst) in [
+        (3_000, 1.0, 0.0, 1.05, 1.6),
+        (3_000, 0.3, 0.0, 1.25, 2.2),
+        (3_000, 3.0, 0.0, 1.15, 2.8),
+        (300, 1.0, 0.0, 1.1, 2.9),
+        (3_000, 1.0, 0.03, 1.5, 2.6),
+        (3_000, 0.3, 0.03, 2.1, 4.5),
+        (3_000, 0.3, 0.06, 3.2, 7.0),
     ] {
         let (mut took, mut lost) = (Vec::new(), Vec::new());
         for speed in [10.0, 50.0, 100.0] {
@@ -169,7 +172,7 @@ fn finds_what_a_line_can_take() {
                         round,
                         queue: f64::max(queue * speed, 15_000.0),
                         serves: 0.022,
-                        loses: 0.0,
+                        loses,
                     };
                     let copied = line.copies(files, first * speed * (round + line.serves));
                     took.push(copied.took / line.needs(files));
@@ -178,9 +181,9 @@ fn finds_what_a_line_can_take() {
             }
         }
         let (took, lost) = (usual_and_worst(took), usual_and_worst(lost));
-        let what = format!("{files} files from {first}: {took:?}, lost {lost:?}");
+        let what = format!("{files} files from {first}, {loses} lost: {took:?}, lost {lost:?}");
         assert!(took.0 < usual && took.1 < worst, "{what}");
-        assert!(lost.0 < 0.1, "{what}");
+        assert!(lost.0 < 0.15, "{what}");
     }
 }
 
@@ -225,9 +228,9 @@ fn grows_until_answers_take_longer_or_packets_are_lost() {
         (before..before * 5 / 2).contains(&most),
         "{most} after {before}"
     );
-    // A part is lost, so there should be less by that much.
+    // A part is lost, so there should be less by that much. It takes some rounds until all of it has shown.
     let all = seen(most, 0.17, 80);
-    (0..3).for_each(|_| round(&mut flow, all));
+    (0..5).for_each(|_| round(&mut flow, all));
     let less = flow.most();
     assert!(
         (most / 4..most * 2 / 3).contains(&less),

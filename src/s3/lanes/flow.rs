@@ -75,9 +75,10 @@ pub(super) struct Flow {
     /// It does not grow before this time, and for so many rounds if packets are lost again.
     rests: f64,
     calm: f64,
-    /// The share of packets that was lost when it became lower, and how many of how many were lost since.
+    /// The share of packets that was lost when it became lower, and how many of how many were lost in so
+    /// many rounds since.
     lowered: Option<f64>,
-    since: (u64, u64),
+    since: (u64, u64, u32),
     /// The share that is lost whatever the limit is.
     others: f64,
     now: f64,
@@ -118,11 +119,12 @@ const GROWS: f64 = 1.5;
 const LONGEST: f64 = 64.0;
 /// It takes so many rounds until the system has noticed what was lost.
 const NOTICES: f64 = 2.5;
-/// If half of the share that was lost still is with a lower limit, and more than this, by what becomes of so
-/// many packets, it has nothing to do with the limit. Then it takes so many times that share, and more, to
-/// lower it again.
+/// If half of the share that was lost still is with a lower limit, and more than this, it has nothing to do
+/// with the limit. It takes so many packets and rounds to tell. Then it takes so many times that share, and
+/// more, to lower it again.
 const FEW: f64 = 0.01;
 const ENOUGH: u64 = 300;
+const ROUNDS: u32 = 4;
 const MORE: f64 = 1.5;
 /// So many times what the line should carry may leave in a time, and no more than this at once, or in
 /// this time.
@@ -142,7 +144,7 @@ impl Flow {
             rests: 0.0,
             calm: CALM,
             lowered: None,
-            since: (0, 0),
+            since: (0, 0, 0),
             others: 0.0,
             now: 0.0,
             round: Round::begins(0.0),
@@ -227,11 +229,16 @@ impl Flow {
         if self.now < self.settles {
             return;
         }
-        self.since = (self.since.0 + ended.lost, self.since.1 + ended.packets);
-        if self.since.1 >= ENOUGH {
-            let (lost, all) = std::mem::take(&mut self.since);
+        let (lost, all, rounds) = self.since;
+        self.since = (lost + ended.lost, all + ended.packets, rounds + 1);
+        if self.since.1 >= ENOUGH && self.since.2 >= ROUNDS {
+            let (lost, all, _) = std::mem::take(&mut self.since);
             let share = lost as f64 / all as f64;
-            if self.lowered.take().is_some_and(|was| share > FEW.max(was / 2.0)) {
+            if self
+                .lowered
+                .take()
+                .is_some_and(|was| share > FEW.max(was / 2.0))
+            {
                 (self.others, self.calm, self.rests) = (share, CALM, self.now);
                 return;
             }
@@ -241,7 +248,7 @@ impl Flow {
             // So much got through. And at first, twice as much is on its way by now as when they were lost.
             let share = ended.lost as f64 / packets as f64;
             if self.lowered.is_none() {
-                (self.lowered, self.since) = (Some(share), (0, 0));
+                (self.lowered, self.since) = (Some(share), (0, 0, 0));
             }
             self.most = match self.starts {
                 Some(_) => self.most * 0.7 * LESS.min(1.0 - share),
