@@ -267,13 +267,15 @@ fn a_restricted_receiver_compares_no_directories() {
     let group = crate::proto::DirectoryGroup {
         directories: vec![temporary.path().as_os_str().as_bytes().to_vec()],
         entries: 0,
-        digest: Default::default(),
+        digests: Default::default(),
+        gids: Default::default(),
     };
     let rule = crate::proto::CompareRule {
         file_flags: 0,
         link_flags: 0,
         directory_flags: 0,
         nanoseconds: false,
+        tells_owner: false,
     };
     let groups = vec![group];
     let most = std::time::Duration::from_secs(1);
@@ -10364,6 +10366,7 @@ fn signed_grants_authorize_only_their_inode_metadata() {
         own_links: false,
         skips_unmet_conditions: false,
         unchecked_keep: false,
+        sets_groups: false,
         sparse,
         selection,
         destination: true,
@@ -10428,6 +10431,7 @@ fn signed_grants_authorize_only_their_inode_metadata() {
         own_links: false,
         skips_unmet_conditions: false,
         unchecked_keep: false,
+        sets_groups: false,
         sparse: false,
         selection: acls_only,
         destination: true,
@@ -16315,6 +16319,7 @@ fn restricted_receivers_refuse_unchecked_keeps() {
         own_links: false,
         skips_unmet_conditions: true,
         unchecked_keep: true,
+        sets_groups: false,
     };
     let Err(error) = authority.authorize(&mut request, false) else {
         panic!("an unchecked keep was authorized")
@@ -17337,6 +17342,7 @@ fn a_write_sent_again_takes_nothing_back() {
                     own_links: false,
                     skips_unmet_conditions: false,
                     unchecked_keep: false,
+                    sets_groups: false,
                 };
                 assert!(matches!(ops.handle(&configure), proto::Response::Ok));
                 ops

@@ -1023,6 +1023,43 @@ fn transfers_start_by_route_endpoint_and_explicit_limits() {
     }
 }
 
+/// Uploads that wait keep their connections, which have to fit into memory.
+#[test]
+fn uploads_that_wait_need_memory() {
+    const GIB: u64 = 1 << 30;
+    for (files, memory, most) in [
+        (4000, 64 * GIB, 1024),
+        (4000, u64::MAX, 1024),
+        (300, 64 * GIB, 300),
+        (4000, GIB, 512),
+        (4000, 0, 0),
+    ] {
+        assert_eq!(waiting_room(files, memory), most, "{files} {memory}");
+    }
+}
+
+/// How many uploads Tigris gets at once at most goes by the average file. A few large ones among
+/// small ones change little.
+#[test]
+fn a_few_large_files_leave_the_others_their_requests_at_tigris() {
+    crate::raise_nofile();
+    const MIB: u64 = 1 << 20;
+    let (engine, _temp) = route_engine("upload", &["--s3-endpoint", "https://t3.storage.dev"]);
+    engine.tuning.observe_control(Duration::from_millis(10));
+    for (large, small, most) in [
+        ((4, 8 * MIB), (996, MIB / 2), 256),
+        ((500, 8 * MIB), (500, MIB / 2), 60),
+        ((1000, 4 * MIB), (0, 0), 64),
+        ((1000, 8 * MIB), (0, 0), 32),
+        ((1000, 12 * MIB), (0, 0), 32),
+    ] {
+        let of = |(count, size)| std::iter::repeat_n(size, count);
+        engine.object_workers(of(large).chain(of(small))).unwrap();
+        let capacity = engine.tuning.request_capacity();
+        assert_eq!(capacity, most, "{large:?} {small:?}");
+    }
+}
+
 /// Downloads of small files that are new here start with no more requests than suit their
 /// size and how soon the service answers, if that is not far away. They go on with the usual
 /// number if the path is faster, or if most files turn out to be tiny. Others start with that.
@@ -1254,17 +1291,18 @@ async fn small_uploads_nearby_start_with_fewer() {
     }
 }
 
-/// Uploads that wait for their answers make room for others if there are many files of a
-/// megabyte and more in one request each, and nobody has set a number.
+/// Uploads that wait for their answers make room for others if there are many files in one
+/// request each that are not too small, and nobody has set a number.
 #[tokio::test]
-async fn larger_uploads_make_room_while_they_wait() {
+async fn uploads_make_room_while_they_wait() {
     crate::raise_nofile();
     const MIB: u64 = 1 << 20;
     let (example, tigris) = ("https://storage.example", "https://t3.storage.dev");
     for (endpoint, count, size, flags, leaves_out) in [
         (example, 1000, MIB, None, true),
         (example, 100, 8 * MIB, None, true),
-        (example, 1000, MIB - 1, None, false),
+        (example, 2000, 128 << 10, None, true),
+        (example, 2000, (128 << 10) - 1, None, false),
         (example, 40, MIB, None, false),
         (example, 100, 40 * MIB, None, false),
         (tigris, 1000, MIB, None, false),
@@ -1307,8 +1345,9 @@ async fn larger_uploads_make_room_while_they_wait() {
         let files = || std::iter::repeat_n(size, count);
         engine.batch_workers(files(), new).unwrap();
         let case = format!("{count} x {size} {flags:?}");
-        // Only Linux tells what the service has.
-        let leaves_out = leaves_out && cfg!(target_os = "linux");
+        // Only Linux tells what the service has. It also takes more open files.
+        let more = tuning::small_object_capacity(0).unwrap() > engine.tuning.request_capacity();
+        let leaves_out = leaves_out && cfg!(target_os = "linux") && more;
         assert_eq!(engine.tuning.requests.leaves_out(), leaves_out, "{case}");
         // Later batches decide for themselves.
         engine.batch_workers(files().take(3), new).unwrap();

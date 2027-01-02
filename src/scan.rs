@@ -141,8 +141,9 @@ enum ScanEvent {
     Entry(Entry),
     Ignored(PathBytes),
     Warning(ScanWarning),
-    /// There is more to come of this directory, which is a large one: at least so many
-    /// names. What is in any other follows without a break.
+    /// There is more to come of this directory, which is a large one: so many names were
+    /// not looked at yet, of which some can be left out. What is in any other follows
+    /// without a break.
     More(PathBytes, usize),
     /// The scan is complete, and left out so many entries.
     End(u64),
@@ -732,11 +733,12 @@ pub(crate) enum PeekedPart<'a> {
     No,
 }
 
+#[derive(Clone)]
 pub(crate) enum Shown<'a> {
     Entry(&'a Entry),
-    /// The scan comes back to this directory for at least so many more names, before it
-    /// shows what is in others. Of any other, it has shown all once it shows something
-    /// that is not in it.
+    /// The scan comes back to this directory, before it shows what is in others. So many
+    /// names were not looked at yet, of which some can be left out. Of any other, it has
+    /// shown all once it shows something that is not in it.
     More(&'a [u8], usize),
 }
 

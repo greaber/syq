@@ -129,6 +129,11 @@ pub(crate) fn warm_unmapped_ids() {
     let _ = unmapped_ids();
 }
 
+/// Whether every group is one of its own here (`unmapped_ids`).
+pub(super) fn maps_all_groups() -> bool {
+    unmapped_ids().1 == UnmappedId::None
+}
+
 /// Inside a Linux user namespace that does not map every account, the
 /// owner and group `stat` shows for accounts it does not map
 /// (`/proc/sys/kernel/overflowuid` and `overflowgid`); `UnmappedId::None`
