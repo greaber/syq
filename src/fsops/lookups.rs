@@ -114,14 +114,14 @@ impl<S: BuildHasher> PlanningLookups<S> {
         }
     }
 
-    /// Look `path` up for the planner, as `stat_with_parent` does, and
+    /// Look `path` up for the planner, as `lookup_with_parent` does, and
     /// record what was found where this copy needs it.
     pub(super) fn look_up(
         &self,
         root: &Arc<Root>,
         parent: &mut Option<HeldMetadataParent>,
         path: &[u8],
-    ) -> Option<Entry> {
+    ) -> Lookup {
         let found = lookup_with_parent(root, parent, path);
         let looked = match (&found, self.recording) {
             (Lookup::Missing, Recording::Keep) => Some(Looked::Absent),
@@ -138,10 +138,7 @@ impl<S: BuildHasher> PlanningLookups<S> {
         if let Some(looked) = looked.filter(|_| self.needed_for(root, parent.as_ref(), path)) {
             self.record(path, looked);
         }
-        match found {
-            Lookup::Found(entry) => Some(entry),
-            Lookup::Missing | Lookup::Unknown => None,
-        }
+        found
     }
 
     /// Whether the directory holding `path` is on a filesystem where this

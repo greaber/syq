@@ -2540,6 +2540,14 @@ pub(crate) enum WireResponse<Data> {
     PublishedBesideEarlierPartials(Option<(u64, u64)>),
     /// Non-final fragment of a rich-metadata stat response.
     StatsMore(Vec<Option<Entry>>),
+    /// The answer to a lookup at the destination where some places could not be looked at.
+    /// In `found` these are missing. Anything can be there, so who doesn't know this
+    /// answer must not go on (`conn::ok`). Who does takes it apart (`transfer::LookedUp`).
+    SomeUnread {
+        found: Box<Response>,
+        /// By their number in the request.
+        unread: Vec<(u32, WireError)>,
+    },
     NativeMapData(Vec<u8>),
     NativeMapDone,
     /// Output of `syq find` or `syq ls`.
@@ -3505,6 +3513,17 @@ impl SizeHint for Request {
 }
 
 impl Response {
+    /// This answer, if all of it could be looked at.
+    pub(crate) fn with_unread(self, unread: Vec<(u32, WireError)>) -> Self {
+        match unread.is_empty() {
+            true => self,
+            false => Self::SomeUnread {
+                found: Box::new(self),
+                unread,
+            },
+        }
+    }
+
     /// The reply to `Request::writes_small_files`, if none of them failed.
     pub(crate) fn wrote_every_file(&self) -> bool {
         match self {
@@ -3669,6 +3688,10 @@ impl SizeHint for Response {
                     .map(|entry| entry.name.len() + 8)
                     .sum::<usize>()
                     + 16
+            }
+            Response::SomeUnread { found, unread } => {
+                let unread = unread.iter().map(|(_, error)| error.message.len() + 32);
+                found.size_hint() + unread.sum::<usize>()
             }
             Response::Stats(v) | Response::StatsMore(v) => {
                 v.iter()

@@ -48,6 +48,7 @@ mod hardlinks;
 mod itemize;
 mod last_listing;
 pub(crate) mod lookalikes;
+mod looked_up;
 mod metadata_report;
 mod planner;
 mod previews;
@@ -63,6 +64,7 @@ mod worker;
 use diagnostics::*;
 use dry_run::*;
 use itemize::Update;
+use looked_up::{look_up_many, looked_up, LookedUp};
 use metadata_report::{MetadataChanges, MetadataReport};
 use planner::*;
 use work_budget::{WorkBudget, WorkSize};
@@ -8409,7 +8411,8 @@ fn helpers_hold_the_only_tcp_port(tcp_ports: Option<(u16, u16)>) -> bool {
     matches!(tcp_ports, Some((lo, hi)) if lo == hi && lo != 0)
 }
 
-/// lstat (or stat, with `follow`) each path on `conn`.
+/// lstat (or stat, with `follow`) each path on `conn`. This fails if one of them cannot
+/// be looked at (`looked_up::look_up_many`).
 fn stat_many(
     conn: &mut dyn Conn,
     paths: Vec<PathBytes>,

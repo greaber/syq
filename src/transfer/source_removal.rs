@@ -18,6 +18,7 @@
 //! The copy of a `syq mv` settles its files at the same points, but only tells
 //! which they are (`ResultsWriter::emit_sources`).
 
+use super::looked_up::LookedUp;
 use super::Opts;
 use crate::deletion::DirectoryBatch;
 use crate::descriptor_broker::RegisteredRootId;
@@ -246,7 +247,7 @@ impl Opts {
             return Ok(());
         }
         let targets = files.iter().map(|file| file.destination.clone()).collect();
-        let there = super::stat_many(destination, targets, false)?;
+        let there = super::looked_up::look_up_many(destination, targets)?;
         #[cfg(debug_assertions)]
         crate::fsops::test_race_barrier(
             "SYQ_TEST_SECOND_LOOK_READY_FILE",
@@ -261,8 +262,21 @@ impl Opts {
         // A named one that is gone by now fails the lookup of all. Then all stay.
         let now = now.unwrap_or_else(|_| vec![None; files.len()]);
         for (file, looks) in files.iter().zip(now.iter().zip(&there)) {
-            let (Some(now), Some(there)) = looks else {
-                continue;
+            let (now, there) = match looks {
+                (Some(now), LookedUp::Found(there)) => (now, there),
+                (_, LookedUp::Unread(error)) => {
+                    progress.error_classified(
+                        &format!(
+                            "syq: keeping {}: cannot inspect destination {}: {error}",
+                            crate::output::display_name(&file.path),
+                            crate::output::display_name(&file.destination)
+                        ),
+                        Some("io"),
+                        None,
+                    );
+                    continue;
+                }
+                (None, _) | (_, LookedUp::Absent) => continue,
             };
             match self.judge(file, now, there) {
                 Verdict::Itself if !self.quiet => progress.eprintln(&format!(

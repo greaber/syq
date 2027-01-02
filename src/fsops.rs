@@ -1901,10 +1901,12 @@ impl FsOps {
                 others.len()
             ),
         )?;
-        let mut dir_entries = if strict_metadata {
-            self.prune_lookup(directories)?
-        } else {
-            self.stat_many(directories, false)
+        let (mut dir_entries, mut unread) = match strict_metadata {
+            true => (self.prune_lookup(directories)?, Vec::new()),
+            false => {
+                let Lookups { found, unread } = self.look_up_many(directories, false);
+                (found, unread)
+            }
         };
         let mut bytes = 0;
         if self.preserving_inode_metadata()
@@ -1912,15 +1914,20 @@ impl FsOps {
         {
             return Ok(Response::BatchPlanDeferred);
         }
-        let safe_to_stat_others = dir_entries
-            .iter()
-            .flatten()
-            .all(|entry| entry.kind == Kind::Dir && entry.mode & 0o700 == 0o700);
+        let mut found = dir_entries.iter().flatten();
+        let safe_to_stat_others = unread.is_empty()
+            && found.all(|entry| entry.kind == Kind::Dir && entry.mode & 0o700 == 0o700);
         let others = if safe_to_stat_others {
             let mut entries = if strict_metadata {
                 self.prune_lookup(others)?
             } else {
-                self.stat_many(others, false)
+                let lookups = self.look_up_many(others, false);
+                unread = lookups.unread;
+                // By their number in the request.
+                unread
+                    .iter_mut()
+                    .for_each(|it| it.0 += directories.len() as u32);
+                lookups.found
             };
             if self.preserving_inode_metadata()
                 && !self.capture_plan_entries(others, &mut entries, &mut bytes)
@@ -1931,10 +1938,11 @@ impl FsOps {
         } else {
             None
         };
-        Ok(Response::BatchPlan {
+        let found = Response::BatchPlan {
             directories: dir_entries,
             others,
-        })
+        };
+        Ok(found.with_unread(unread))
     }
 
     /// The directory a copy to a root found as `entry` writes into, or None
@@ -3184,15 +3192,21 @@ impl FsOps {
 
     /// Batches are statted on several threads: on network filesystems each
     /// lstat is a round trip and the planner would otherwise starve the workers.
-    pub fn stat_many(&mut self, paths: &[PathBytes], follow: bool) -> Vec<Option<Entry>> {
+    pub(crate) fn look_up_many(&mut self, paths: &[PathBytes], follow: bool) -> Lookups {
         self.stat_many_in(Parallelism::PoolForLookups, paths, follow)
     }
 
-    /// `stat_many` without following symlinks, on threads that end before it
-    /// returns ([`Parallelism::Scoped`]): for a restricted receiver's
+    /// What of this was found.
+    #[cfg(test)]
+    pub(crate) fn stat_many(&mut self, paths: &[PathBytes], follow: bool) -> Vec<Option<Entry>> {
+        self.look_up_many(paths, follow).found
+    }
+
+    /// What `look_up_many` finds without following symlinks, on threads that end
+    /// before it returns ([`Parallelism::Scoped`]): for a restricted receiver's
     /// admission, which runs before the receiver confines itself.
     pub(crate) fn stat_many_scoped(&mut self, paths: &[PathBytes]) -> Vec<Option<Entry>> {
-        self.stat_many_in(Parallelism::Scoped, paths, false)
+        self.stat_many_in(Parallelism::Scoped, paths, false).found
     }
 
     fn stat_many_in(
@@ -3200,10 +3214,13 @@ impl FsOps {
         parallelism: Parallelism,
         paths: &[PathBytes],
         follow: bool,
-    ) -> Vec<Option<Entry>> {
+    ) -> Lookups {
         if let Some(root) = self.destination_root.clone() {
             if follow {
-                return vec![None; paths.len()];
+                return Lookups {
+                    found: vec![None; paths.len()],
+                    unread: Vec::new(),
+                };
             }
             #[cfg(target_os = "linux")]
             list_nfs_directories_before_stats(
@@ -3222,11 +3239,13 @@ impl FsOps {
                 || None,
                 |parent, path| match lookups {
                     Some(lookups) => lookups.look_up(&root, parent, path),
-                    None => stat_with_parent(&root, parent, path),
+                    None => lookup_with_parent(&root, parent, path),
                 },
-            );
+            )
+            .into_iter()
+            .collect();
         }
-        parallel_map_init_in(
+        let found = parallel_map_init_in(
             parallelism,
             PAR_MIN,
             paths,
@@ -3240,7 +3259,9 @@ impl FsOps {
                 };
                 md.ok().map(|md| entry_from_meta(Vec::new(), &full, &md))
             },
-        )
+        );
+        let unread = Vec::new();
+        Lookups { found, unread }
     }
 
     fn prune_lookup(&mut self, paths: &[PathBytes]) -> Result<Vec<Option<Entry>>> {
@@ -3315,7 +3336,7 @@ impl FsOps {
         sources: Option<&[RegisteredPath]>,
         follow: bool,
         read_here: bool,
-    ) -> Result<Vec<Option<Entry>>> {
+    ) -> Result<Lookups> {
         if let Some(sources) = sources {
             if self.destination_root.is_some() {
                 bail!("source stat is not valid on a destination worker");
@@ -3376,12 +3397,15 @@ impl FsOps {
             for ((_, index, ..), result) in targets.into_iter().zip(results) {
                 ordered[index] = result;
             }
-            return ordered.into_iter().collect();
+            return Ok(Lookups {
+                found: ordered.into_iter().collect::<Result<_>>()?,
+                unread: Vec::new(),
+            });
         }
         if self.destination_root.is_none() && !self.source_roots.is_empty() {
             bail!("source stat omitted its registered source references");
         }
-        Ok(self.stat_many(paths, follow))
+        Ok(self.look_up_many(paths, follow))
     }
 
     fn annotate_permission_failure(&self, path: &[u8], access: u32, error: &mut WireError) {
@@ -3878,7 +3902,13 @@ fn strict_stat_with_parent(
             .downcast_ref::<io::Error>()
             .is_some_and(|error| matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)))
     };
-    let lookup = |relative: &RelativePath| match root.metadata(relative) {
+    let metadata = |relative: &RelativePath| {
+        let found = root.metadata(relative)?;
+        #[cfg(debug_assertions)]
+        fail_look_for_test("SYQ_TEST_FAIL_LOOKUP", path)?;
+        Ok(found)
+    };
+    let lookup = |relative: &RelativePath| match metadata(relative) {
         Ok(metadata) => rooted_entry(root, relative, Vec::new(), metadata).map(Some),
         Err(error) if absent(&error) => Ok(None),
         Err(error) => Err(error),
@@ -3911,7 +3941,11 @@ fn strict_stat_with_parent(
         }
     }
     let directory = &parent.as_ref().expect("held parent").directory;
-    match root.metadata_in_directory(directory, name) {
+    let metadata = root.metadata_in_directory(directory, name);
+    #[cfg(debug_assertions)]
+    let metadata =
+        metadata.and_then(|found| fail_look_for_test("SYQ_TEST_FAIL_LOOKUP", path).map(|()| found));
+    match metadata {
         Ok(metadata) => {
             rooted_entry_in_directory(root, directory, name, Vec::new(), metadata, true).map(Some)
         }
@@ -3950,6 +3984,7 @@ fn stat_registered(
     Ok(Some(entry))
 }
 
+/// What a registered source is now, if it can be looked at. What cannot is not copied.
 fn stat_with_parent(
     root: &Arc<Root>,
     parent: &mut Option<HeldMetadataParent>,
@@ -3957,7 +3992,7 @@ fn stat_with_parent(
 ) -> Option<Entry> {
     match lookup_with_parent(root, parent, path) {
         Lookup::Found(entry) => Some(entry),
-        Lookup::Missing | Lookup::Unknown => None,
+        Lookup::Missing | Lookup::Unreachable | Lookup::Unread(_) => None,
     }
 }
 
@@ -3966,8 +4001,59 @@ enum Lookup {
     Found(Entry),
     /// No entry: the name, or a directory on the way to it, does not exist.
     Missing,
-    /// Anything else: an error other than a missing entry.
-    Unknown,
+    /// Nothing can be found or changed there: a directory on the way is none, or is
+    /// closed to this account, or there can be no such name.
+    Unreachable,
+    /// Any other error. Something may be there.
+    Unread(anyhow::Error),
+}
+
+/// What a batch of lookups found. What could not be looked at is missing there, and is
+/// `unread` by its number.
+pub(crate) struct Lookups {
+    pub(crate) found: Vec<Option<Entry>>,
+    pub(crate) unread: Vec<(u32, WireError)>,
+}
+
+impl FromIterator<Lookup> for Lookups {
+    fn from_iter<I: IntoIterator<Item = Lookup>>(lookups: I) -> Self {
+        let mut unread = Vec::new();
+        let found = lookups.into_iter().enumerate();
+        let found = found.map(|(index, lookup)| match lookup {
+            Lookup::Found(entry) => Some(entry),
+            Lookup::Missing | Lookup::Unreachable => None,
+            Lookup::Unread(error) => {
+                unread.push((index as u32, wire_error(&error)));
+                None
+            }
+        });
+        let found = found.collect();
+        Self { found, unread }
+    }
+}
+
+/// Fail a look at `path` as the variable `name` says: with this error number, after so
+/// many looks that succeed, for so many, at this path.
+#[cfg(debug_assertions)]
+fn fail_look_for_test(name: &str, path: &[u8]) -> Result<()> {
+    static LOOKS: AtomicU64 = AtomicU64::new(0);
+    let Some(what) = std::env::var_os(name) else {
+        return Ok(());
+    };
+    let mut what = what.as_bytes().splitn(4, |byte| *byte == b' ');
+    let mut number = || -> Option<u64> { std::str::from_utf8(what.next()?).ok()?.parse().ok() };
+    let (error, after, times) = (number(), number(), number());
+    let (Some(error), Some(after), Some(times)) = (error, after, times) else {
+        bail!("{name} is not understood");
+    };
+    if what.next() != Some(path) {
+        return Ok(());
+    }
+    let look = LOOKS.fetch_add(1, Relaxed);
+    match (after..after + times).contains(&look) {
+        true => Err(io::Error::from_raw_os_error(error as i32).into()),
+        false => Ok(()),
+    }
 }
 
 /// Look `path` up beneath `root`, holding its parent open in `parent` for
@@ -3977,40 +4063,55 @@ fn lookup_with_parent(
     parent: &mut Option<HeldMetadataParent>,
     path: &[u8],
 ) -> Lookup {
-    let missing_or_unknown = |error: &anyhow::Error| {
-        if error_is_kind(error, io::ErrorKind::NotFound) {
-            Lookup::Missing
-        } else {
-            Lookup::Unknown
+    look_once(root, parent, path)
+        // The directory held open can be gone on a server, and the entry can have been
+        // replaced between two looks at it.
+        .or_else(|_| {
+            *parent = None;
+            look_once(root, parent, path)
+        })
+        .unwrap_or_else(Lookup::Unread)
+}
+
+/// The same with one try. An error if it doesn't tell what is there.
+fn look_once(
+    root: &Arc<Root>,
+    parent: &mut Option<HeldMetadataParent>,
+    path: &[u8],
+) -> Result<Lookup> {
+    let failed = |error: anyhow::Error, is_closed: bool| {
+        let mut causes = error
+            .chain()
+            .filter_map(|it| it.downcast_ref::<io::Error>());
+        match causes.find_map(io::Error::raw_os_error) {
+            Some(libc::ENOENT) => Ok(Lookup::Missing),
+            Some(libc::ENOTDIR | libc::ELOOP | libc::ENAMETOOLONG) => Ok(Lookup::Unreachable),
+            Some(libc::EACCES | libc::EPERM) if is_closed => Ok(Lookup::Unreachable),
+            _ => Err(error),
         }
     };
-    if path.starts_with(b"/") {
-        return Lookup::Unknown;
-    }
-    let Some(separator) = path.iter().rposition(|byte| *byte == b'/') else {
-        *parent = None;
-        let Ok(relative) = RelativePath::new(path) else {
-            return Lookup::Unknown;
-        };
-        return match root.metadata(&relative) {
-            Ok(metadata) => rooted_entry(root, &relative, Vec::new(), metadata)
-                .map_or(Lookup::Unknown, Lookup::Found),
-            Err(error) => missing_or_unknown(&error),
-        };
+    // Whether the name itself may not be looked at, rather than anything in its directory.
+    let is_closed =
+        |directory: &File| crate::rooted::metadata_at(directory.as_raw_fd(), c".").is_err();
+    let (parent_path, name) = match path.iter().rposition(|byte| *byte == b'/') {
+        Some(separator) => (&path[..separator], &path[separator + 1..]),
+        None => (&path[..0], path),
     };
-    let parent_path = &path[..separator];
-    let name = &path[separator + 1..];
+    let is_name = !matches!(name, b"" | b"." | b"..") && !name.contains(&0);
+    if path.starts_with(b"/") || !is_name && !path.is_empty() {
+        return Ok(Lookup::Unreachable);
+    }
     if parent
         .as_ref()
         .is_none_or(|held| !Arc::ptr_eq(&held.root, root) || held.path != parent_path)
     {
         *parent = None;
         let Ok(relative) = RelativePath::new(parent_path) else {
-            return Lookup::Unknown;
+            return Ok(Lookup::Unreachable);
         };
         let directory = match root.open_directory(&relative) {
             Ok(directory) => directory,
-            Err(error) => return missing_or_unknown(&error),
+            Err(error) => return failed(error, true),
         };
         *parent = Some(HeldMetadataParent {
             root: root.clone(),
@@ -4021,16 +4122,37 @@ fn lookup_with_parent(
     }
     // The held parent's key was validated when opened. This operation validates
     // the leaf, so siblings do not need an allocated RelativePath for validation.
-    let Some(held) = parent.as_ref() else {
-        return Lookup::Unknown;
-    };
+    let held = parent.as_ref().context("the directory is not held")?;
     let directory = &held.directory;
-    match root.metadata_in_directory(directory, name) {
-        Ok(metadata) => {
-            rooted_entry_in_directory(root, directory, name, Vec::new(), metadata, true)
-                .map_or(Lookup::Unknown, Lookup::Found)
-        }
-        Err(error) => missing_or_unknown(&error),
+    // This is the root.
+    if path.is_empty() {
+        let itself = RelativePath::new(path)?;
+        let entry = root
+            .metadata(&itself)
+            .and_then(|metadata| rooted_entry(root, &itself, Vec::new(), metadata));
+        return entry
+            .map(Lookup::Found)
+            .or_else(|error| failed(error, false));
+    }
+    let metadata = root.metadata_in_directory(directory, name);
+    #[cfg(debug_assertions)]
+    let metadata =
+        metadata.and_then(|found| fail_look_for_test("SYQ_TEST_FAIL_LOOKUP", path).map(|()| found));
+    let metadata = match metadata {
+        Ok(metadata) => metadata,
+        Err(error) => return failed(error, is_closed(directory)),
+    };
+    let entry = rooted_entry_in_directory(root, directory, name, Vec::new(), metadata, true);
+    #[cfg(debug_assertions)]
+    let entry = entry.and_then(|found| match found.kind {
+        Kind::Symlink => fail_look_for_test("SYQ_TEST_FAIL_READ_LINK", path).map(|()| found),
+        _ => Ok(found),
+    });
+    match entry {
+        Ok(entry) => Ok(Lookup::Found(entry)),
+        // It went away between two looks.
+        Err(error) if error_is_kind(&error, io::ErrorKind::NotFound) => Ok(Lookup::Missing),
+        Err(error) => Err(error),
     }
 }
 

@@ -3157,13 +3157,13 @@ impl FsOps {
             });
             let entries = self.stat_sources_request(&paths, sources.as_deref(), false, true);
             let entries: Vec<Result<_>> = match entries {
-                Ok(entries) => entries.into_iter().map(Ok).collect(),
+                Ok(lookups) => lookups.found.into_iter().map(Ok).collect(),
                 Err(error) if paths.len() == 1 => vec![Err(error)],
                 Err(_) => (0..paths.len())
                     .map(|i| {
                         let source = sources.as_ref().map(|sources| &sources[i..=i]);
                         self.stat_sources_request(&paths[i..=i], source, false, true)
-                            .map(|mut entries| entries.pop().flatten())
+                            .map(|mut lookups| lookups.found.pop().flatten())
                     })
                     .collect(),
             };
@@ -4709,8 +4709,8 @@ impl FsOps {
                 sources,
                 follow,
             } => self
-                .stat_many_request(paths, sources.as_deref(), *follow)
-                .map(Response::Stats),
+                .stat_sources_request(paths, sources.as_deref(), *follow, false)
+                .map(|lookups| Response::Stats(lookups.found).with_unread(lookups.unread)),
             Request::CheckOperatorDirectory {
                 path,
                 allow_missing,

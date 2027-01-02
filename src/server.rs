@@ -3335,6 +3335,12 @@ impl<W: Write> ObservedWriter<W> {
             Response::BatchPlan { .. } if response.oversized_metadata()? => {
                 self.write_owned(Response::BatchPlanDeferred)
             }
+            // This is not sent in parts. Without it, the copy ends with the error.
+            Response::SomeUnread { found, mut unread }
+                if found.size_hint() > METADATA_BATCH_BYTES =>
+            {
+                self.write_owned(Response::EndpointError(unread.swap_remove(0).1))
+            }
             _ => self.write_owned(response),
         }
     }

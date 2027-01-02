@@ -455,16 +455,19 @@ impl FsOps {
         Readers::of(self.destination_on_network_file_system(&mounted))
     }
 
+    /// What of this was found.
+    #[cfg(test)]
     pub(super) fn stat_many_request(
         &mut self,
         paths: &[PathBytes],
         sources: Option<&[RegisteredPath]>,
         follow: bool,
     ) -> Result<Vec<Option<Entry>>> {
-        self.stat_sources_request(paths, sources, follow, false)
+        let lookups = self.stat_sources_request(paths, sources, follow, false)?;
+        Ok(lookups.found)
     }
 
-    /// `stat_many_request`, where `read_here` says that this thread has just
+    /// `Request::StatMany`, where `read_here` says that this thread has just
     /// read every registered source named: those are statted on it as well.
     pub(super) fn stat_sources_request(
         &mut self,
@@ -472,7 +475,7 @@ impl FsOps {
         sources: Option<&[RegisteredPath]>,
         follow: bool,
         read_here: bool,
-    ) -> Result<Vec<Option<Entry>>> {
+    ) -> Result<Lookups> {
         #[cfg(debug_assertions)]
         if sources.is_none() {
             crate::fsops::record_test_event(
@@ -485,7 +488,8 @@ impl FsOps {
                 format_args!("{}", paths.len()),
             )?;
         }
-        let mut entries = self.stat_many_unadorned_request(paths, sources, follow, read_here)?;
+        let lookups = self.stat_many_unadorned_request(paths, sources, follow, read_here)?;
+        let (mut entries, unread) = (lookups.found, lookups.unread);
         if let Some(sources) = sources {
             for (source, entry) in sources.iter().zip(&entries) {
                 if let Some(entry) = entry.as_ref().filter(|entry| entry.size == 0) {
@@ -494,7 +498,10 @@ impl FsOps {
             }
         }
         if !self.inode_preservation.any() {
-            return Ok(entries);
+            return Ok(Lookups {
+                found: entries,
+                unread,
+            });
         }
         // As for the stats, sources this thread has just read are captured
         // on it too.
@@ -507,7 +514,10 @@ impl FsOps {
             None => self.destination_readers(paths, &entries),
         };
         self.capture_found(paths, sources, follow, readers, &mut entries)?;
-        Ok(entries)
+        Ok(Lookups {
+            found: entries,
+            unread,
+        })
     }
 }
 
