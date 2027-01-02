@@ -30,6 +30,7 @@ use super::{super::stall, Budget, ControlSamples, InLine, Permit, Status};
 use aws_sdk_s3::{error::SdkError, primitives::ByteStream};
 use aws_smithy_runtime_api::box_error::BoxError;
 use aws_smithy_types::body::SdkBody;
+use futures_util::future::{Fuse, FutureExt as _};
 use std::{
     collections::VecDeque,
     future::Future,
@@ -786,6 +787,7 @@ impl Permit {
             budget.answers(sent, matches!(result, Ok(Ok(_))));
             result
         };
+        let first = first.fuse();
         tokio::pin!(first);
         tokio::select! {
             // An answer that is there comes first.
@@ -808,8 +810,11 @@ impl Permit {
         });
         Some(tokio::select! {
             biased;
-            // The second one has sent all.
-            () = attempt.overdue() => second.await,
+            // The second one has sent all. The first one is over, and may never be.
+            () = attempt.overdue() => {
+                first.set(Fuse::terminated());
+                second.await
+            }
             result = &mut first => {
                 // Without a slot, the second one might wait for the one that this one has.
                 let failed = attempt.is_part() && !matches!(result, Ok(Ok(_)));

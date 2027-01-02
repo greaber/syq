@@ -69,14 +69,25 @@ impl Silent {
 
 type Sent<O, E> = anyhow::Result<Result<O, SdkError<E, HttpResponse>>>;
 
+/// What an upload of a whole file does if something has its name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::s3) enum IfThere {
+    Replaces,
+    /// The service does not store it then.
+    IsRefused,
+    /// It was refused before, and replaces what is there. Some services only store a file at once,
+    /// and take long to answer. This tells how long.
+    ReplacesAfterRefusal,
+}
+
 impl Permit {
-    /// Upload a whole file of `length` bytes with calls of `send`. `if_new` if the service stores
-    /// it only if it has none of that name. Then it can have a second attempt beside the first. If
-    /// it is refused, something has the name by now, and that may be an earlier attempt at it.
+    /// Upload a whole file of `length` bytes with calls of `send`. If it is refused should something
+    /// have its name, it can have a second attempt beside the first. Then what has the name may be
+    /// an earlier attempt at it.
     pub async fn upload_file<O, E, F>(
         &self,
         length: u64,
-        if_new: bool,
+        if_there: IfThere,
         send: impl Fn(Report) -> F,
     ) -> Sent<O, E>
     where
@@ -87,9 +98,10 @@ impl Permit {
         let began = Instant::now();
         let first = TRIES.scope(tries.clone(), self.upload(length, None, &send));
         tokio::pin!(first);
-        if !if_new {
+        if if_there == IfThere::Replaces {
             return first.await;
         }
+        let may_end = if_there == IfThere::IsRefused;
         let mut wait = Wait {
             budget,
             doubled: Doubled::current().unwrap_or(Doubled(u32::MAX)),
@@ -98,7 +110,9 @@ impl Permit {
             length,
             missing: began,
             looks: 0,
-            had_second: false,
+            first_looks: 0,
+            had_second: !may_end,
+            may_end,
         };
         let is_last = wait.next == Next::Nothing;
         let counted = tokio::select! {
@@ -168,8 +182,14 @@ impl Permit {
                 Ended::GivenUp(waited) => ("none", given_up(waited)),
             },
         };
-        if last == "second" && matches!(result, Ok(Ok(_))) {
-            budget.new_file_waited(length, wait.at_most());
+        if matches!(result, Ok(Ok(_))) {
+            budget.new_file_waited(
+                length,
+                match last {
+                    "first" => LOOKS * (wait.first_looks + 1),
+                    _ => wait.at_most(),
+                },
+            );
         }
         crate::s3::diagnostics::record(serde_json::json!({
             "phase": "file_sent_twice",
@@ -224,7 +244,11 @@ struct Wait<'a> {
     /// How often it was seen to have it since then, or since the second attempt began. Count looks
     /// rather than time, which also passes while this process is paused.
     looks: u32,
+    /// How often since the first attempt was there.
+    first_looks: u32,
     had_second: bool,
+    /// Whether it is ever given up, or has a second attempt.
+    may_end: bool,
 }
 impl Wait<'_> {
     /// The service has had it for at least as long.
@@ -242,12 +266,16 @@ impl Wait<'_> {
             tokio::select! {
                 () = &mut look => {
                     look.as_mut().reset(Instant::now() + LOOKS);
+                    self.first_looks += 1;
                     if !self.tries.are_there() {
                         (self.missing, self.looks) = (Instant::now(), 0);
+                        if !self.had_second {
+                            self.first_looks = 0;
+                        }
                         continue;
                     }
                     self.looks += 1;
-                    if self.gives_up() {
+                    if self.may_end && self.gives_up() {
                         return Ended::GivenUp(self.waited());
                     }
                 }
@@ -304,19 +332,13 @@ impl Drop for Second {
     }
 }
 impl State {
-    /// The limit says how many requests pay, and a silent one sends nothing. But it may be the
-    /// user's own.
-    fn may_exceed_limit(&self) -> bool {
+    /// Whether a silent file may have a second attempt beside it. The limit says how many requests
+    /// pay, and the silent one sends nothing. If as many are silent as may be in flight, there is no
+    /// room within it. But one that the user has set holds.
+    fn has_room_beside(&self, now: Instant) -> bool {
         let control = self.control.as_ref();
-        control.is_some_and(|control| control.ceiling.is_none())
-    }
-    /// How many silent files have a second attempt beside them, for which they make room. If as
-    /// many were silent as may be in flight, there would be none for it.
-    pub(super) fn silent_ones(&self) -> usize {
-        match self.may_exceed_limit() {
-            true => self.silent.seconds,
-            false => 0,
-        }
+        let own = control.is_some_and(|control| control.ceiling.is_none());
+        self.silent.seconds < MOST && (own || self.admits(now))
     }
 }
 impl Budget {
@@ -332,9 +354,9 @@ impl Budget {
         if waited < LEAST || self.job.get().is_none() {
             return None;
         }
+        let now = Instant::now();
         let mut state = self.state.lock().unwrap();
-        let has_room = state.may_exceed_limit() || state.counted() < state.limit;
-        let has_room = has_room && state.silent.seconds < MOST;
+        let has_room = state.has_room_beside(now);
         let may = state.control.is_some() && state.pressure.is_none();
         let (affords, small) = (state.overdue.affords(length), length <= SMALL);
         if !(has_room && may && (affords || small && !state.silent.came_twice)) {
@@ -346,7 +368,6 @@ impl Budget {
         }
         // While others go on beside it, it holds nothing up. That takes a look at each of their
         // connections, so all files share what one of them finds.
-        let now = Instant::now();
         let looked = state.silent.looked.filter(|(at, _)| now - *at < LOOKS);
         let (at, only) = looked.unwrap_or_else(|| (now, stall::only_unanswered().is_some()));
         state.silent.looked = Some((at, only));
@@ -364,8 +385,7 @@ impl Budget {
             "waited_s": waited.as_secs_f64(),
             "usual_s": usual.map(|usual| usual.as_secs_f64()),
         }));
-        // Another file must not get the room that the first attempt makes. If all in flight are
-        // silent, it would take long until there is some again.
+        // At once, as all others in flight may be silent, and would leave no room for it.
         state.advance(now);
         let mut slot = self.admit(&mut state, now);
         // The first one counts as the request.

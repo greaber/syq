@@ -67,12 +67,12 @@ impl Files {
     /// error, how many there were, and after how many milliseconds.
     async fn upload(&self, does: &[Does]) -> (Result<usize, String>, usize, u128) {
         let slot = self.budget.acquire().await;
-        self.upload_in(&slot, true, does).await
+        self.upload_in(&slot, IfThere::IsRefused, does).await
     }
     async fn upload_in(
         &self,
         slot: &Permit,
-        if_new: bool,
+        if_there: IfThere,
         does: &[Does],
     ) -> (Result<usize, String>, usize, u128) {
         let sent = Cell::new(0);
@@ -81,7 +81,7 @@ impl Files {
             sent.set(attempt);
             service(attempt, does[attempt - 1])
         };
-        let uploads = slot.run(slot.upload_file(1 << 20, if_new, send));
+        let uploads = slot.run(slot.upload_file(1 << 20, if_there, send));
         let result = match Doubled::current() {
             Some(_) => uploads.await,
             None => upload_try((0, false), Next::Retries, uploads).await,
@@ -400,7 +400,7 @@ async fn nothing_else_has_a_second_attempt() {
     let slow = tokio::time::timeout(day, files.upload(&[Waits]));
     assert!(slow.await.is_err());
     let slot = files.budget.acquire().await;
-    let other = files.upload_in(&slot, false, &[Never]);
+    let other = files.upload_in(&slot, IfThere::Replaces, &[Never]);
     assert!(tokio::time::timeout(day, other).await.is_err());
     drop(slot);
 
@@ -471,4 +471,77 @@ async fn few_files_are_sent_twice() {
         let last = uploads.iter().map(|(_, _, took)| *took).max().unwrap();
         assert!(last < 9000, "{others} {last}");
     }
+}
+
+/// Those that were refused count towards a limit of the user's, as they come back.
+#[tokio::test(start_paused = true)]
+async fn a_second_attempt_keeps_to_the_limit_of_the_user() {
+    let files = Files::with(Budget::new(None, Some(3)), 50, USUAL);
+    let refused = async {
+        let slot = files.budget.acquire().await;
+        let wait = Duration::from_secs(20);
+        slot.run(async {
+            crate::s3::tuning::attempted(Some(503), wait);
+            // The service takes as many as before again.
+            {
+                let mut state = files.budget.state.lock().unwrap();
+                (state.pressure, state.limit) = (None, 3);
+            }
+            slot.back_off(wait).await;
+        })
+        .await;
+    };
+    let most = Cell::new(0);
+    let counts = async {
+        loop {
+            let (now, waits) = {
+                let state = files.budget.state.lock().unwrap();
+                (state.active + state.refused, state.refused > 0)
+            };
+            most.set(most.get().max(now));
+            assert!(!waits || now <= 3);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let does = [Never, Answers(40)];
+    let uploads = async {
+        // The other one goes first.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        tokio::join!(files.upload(&does), files.upload(&does))
+    };
+    let ((first, second), ()) = tokio::select! {
+        done = async { tokio::join!(uploads, refused) } => done,
+        () = counts => unreachable!(),
+    };
+    assert_eq!((first.0, second.0), (Ok(2), Ok(2)));
+    assert_eq!(most.get(), 3);
+}
+
+/// Some services store a file at once and answer late. Then each second attempt is refused, and only
+/// the third request tells how long it takes.
+#[tokio::test(start_paused = true)]
+async fn what_is_usual_shows_after_a_refusal() {
+    let files = Files::new(0, USUAL);
+    let twice = Cell::new(0);
+    for _ in 0..8 {
+        let uploads = (0..4).map(|_| async {
+            let slot = files.budget.acquire().await;
+            let does = [Answers(20_000), Refuses(40)];
+            let (result, sent, _) = files.upload_in(&slot, IfThere::IsRefused, &does).await;
+            twice.set(twice.get() + sent - 1);
+            if result.is_err() {
+                let after = IfThere::ReplacesAfterRefusal;
+                let (result, sent, _) = files.upload_in(&slot, after, &[Answers(20_000)]).await;
+                assert_eq!((result, sent), (Ok(1), 1));
+            }
+        });
+        futures_util::future::join_all(uploads).await;
+    }
+    assert!(twice.get() <= 4, "{}", twice.get());
+    // That one has any time.
+    let slot = files.budget.acquire().await;
+    let day = 24 * 60 * 60 * 1000;
+    let does = [Answers(day)];
+    let upload = files.upload_in(&slot, IfThere::ReplacesAfterRefusal, &does);
+    assert_eq!(upload.await.0, Ok(1));
 }

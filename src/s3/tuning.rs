@@ -76,8 +76,8 @@ pub(super) use peers::Peers;
 use pressure::{Change, Next, Pressure};
 use relief::Relief;
 pub(super) use relief::{Flight, Piece, VAIN};
-pub(super) use silent::has_taken_name;
 use silent::Silent;
+pub(super) use silent::{has_taken_name, IfThere};
 use std::{
     collections::VecDeque,
     future::Future,

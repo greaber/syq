@@ -216,9 +216,11 @@ can be the first attempt, syq sends the file again without the condition and
 replaces it. Like for any file that replaces another, a late attempt can then
 also replace something newer. A versioned bucket keeps one more version.
 
-Some services charge for these requests, and they don't count as retries.
-Nothing is sent beside another attempt with `--s3-retries 0`, a bandwidth limit
-or a fixed [request count](tuning.md#s3-copies).
+There is no limit for second requests that help. What files and parts send in
+vain stays within an eighth of the data, plus one file. Some services charge for
+these requests, and they don't count as retries. Nothing is sent beside another
+attempt with `--s3-retries 0`, a bandwidth limit or a fixed [request
+count](tuning.md#s3-copies).
 
 When a service refuses requests because there are too many (HTTP 429 or 503),
 syq finds how many it accepts, keeps to about that many, and tries a few more

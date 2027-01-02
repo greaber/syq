@@ -762,6 +762,39 @@ async fn the_second_try_counts_once_it_has_sent_all() {
     );
 }
 
+/// It may never be over by itself. As long as it was there, the service would not have all of the
+/// upload.
+#[tokio::test(start_paused = true)]
+async fn the_first_try_ends_once_the_second_has_sent_all() {
+    struct Gone<'a>(&'a std::cell::Cell<bool>);
+    impl Drop for Gone<'_> {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+    let gone = std::cell::Cell::new(false);
+    let copy = Fixture::new(4, 1000 * MIB);
+    let permit = copy.budget.acquire().await;
+    let result = permit.upload(8 * MIB, None, |report| {
+        let gone = &gone;
+        async move {
+            let moving = report.moving.clone().unwrap();
+            if !is_second_try() {
+                let _gone = Gone(gone);
+                moving.late.notify_one();
+                std::future::pending::<()>().await;
+            }
+            moving.progress().again = true;
+            moving.overdue.notify_one();
+            assert!(!gone.get());
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(gone.get());
+            Ok(Ok::<_, SdkError<(), ()>>(()))
+        }
+    });
+    result.await.unwrap().unwrap();
+}
+
 /// The first of two answers counts for a part, and the other try goes on if one fails.
 #[tokio::test(start_paused = true)]
 async fn the_first_answer_counts_for_a_part() {

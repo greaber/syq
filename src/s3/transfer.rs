@@ -21,6 +21,7 @@ mod subtrees;
 mod upload_hashes;
 
 use super::seen::Seen;
+use super::tuning::IfThere;
 use super::{
     admission::{parallel, parallel_waiting, Spread, Waiting},
     checksum::{Algorithm, ComparisonAlgorithm, ComparisonDigest},
@@ -3135,7 +3136,10 @@ impl Engine {
             let makes_room = source.kind() == ObjectKind::File && self.tuning.leaves_out_waiting();
             let payload = Attempts::new(payload, makes_room);
             // An attempt that the service stores late, even after this copy, then replaces nothing.
-            let mut guarded = is_new && self.refuses_late_uploads();
+            let mut if_there = match is_new && self.refuses_late_uploads() {
+                true => IfThere::IsRefused,
+                false => IfThere::Replaces,
+            };
             let sent = loop {
                 let sent = request.send(
                     async {
@@ -3144,7 +3148,7 @@ impl Engine {
                     },
                     |content_md5: Option<String>| {
                         let (source, payload, metadata) = (&source, &payload, &metadata);
-                        let only_new = must_be_new || guarded;
+                        let only_new = must_be_new || if_there == IfThere::IsRefused;
                         let send = move |report: super::tuning::Report| {
                             let content_md5 = content_md5.clone();
                             async move {
@@ -3183,14 +3187,18 @@ impl Engine {
                                 })
                             }
                         };
-                        slot.upload_file(size, guarded, send)
+                        slot.upload_file(size, if_there, send)
                     },
                 );
                 match sent.await? {
                     // Somebody else was faster, or an earlier attempt at this file whose answer
                     // got lost. This replaces either, like anything that was there before.
-                    Err(error) if guarded && !once && super::tuning::has_taken_name(&error) => {
-                        guarded = false;
+                    Err(error)
+                        if if_there == IfThere::IsRefused
+                            && !once
+                            && super::tuning::has_taken_name(&error) =>
+                    {
+                        if_there = IfThere::ReplacesAfterRefusal;
                     }
                     sent => break sent.map_err(client::put_error)?,
                 }

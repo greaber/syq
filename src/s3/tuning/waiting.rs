@@ -145,11 +145,9 @@ impl State {
     fn waits_of(&mut self, batch: u64) -> Option<&mut Waits> {
         self.waits.as_mut().filter(|waits| waits.batch == batch)
     }
-    /// How many requests in flight count towards the limit. A silent upload does not while it has
-    /// a second attempt.
+    /// How many requests in flight count towards the limit.
     pub(super) fn counted(&self) -> usize {
-        let others = self.active.saturating_sub(self.waiting());
-        others.saturating_sub(self.silent_ones())
+        self.active.saturating_sub(self.waiting())
     }
     /// How many do not.
     pub(super) fn waiting(&self) -> usize {
