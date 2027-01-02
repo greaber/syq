@@ -287,6 +287,7 @@ fn a_request_goes_again_if_that_can_help() {
             status,
             head: 0..head.len(),
             body: head.len()..all.len(),
+            in_doubt: false,
         };
         (reply, all.into_bytes())
     };
@@ -306,6 +307,20 @@ fn a_request_goes_again_if_that_can_help() {
             expected,
             "{status} {code} after {age} s"
         );
+    }
+    // Maybe these are for another request. But nobody has to know what they mean to try again.
+    for (status, code, expected) in [
+        (503, "SlowDown", ("later", 1)),
+        (400, "Throttling", ("later", 1)),
+        (400, "BadDigest", ("later", 1)),
+        (403, "AccessDenied", ("at once", 0)),
+        (403, "RequestTimeTooSkewed", ("at once", 0)),
+        (301, "PermanentRedirect", ("at once", 0)),
+    ] {
+        let (mut answer, bytes) = reply(status, code);
+        answer.in_doubt = true;
+        let found = ends::<false>(Ok(answer), &bytes, 0);
+        assert_eq!(found, expected, "{status} {code} in doubt");
     }
 }
 

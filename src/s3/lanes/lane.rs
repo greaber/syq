@@ -22,7 +22,6 @@ use super::{
 use crate::s3::{
     client::{connect_directly, is_shortage, CONNECT_TIMEOUT, HEADER_TIMEOUT},
     dns::CoalescingDns,
-    outage::transient_status,
     stall::{self, on_a_lane, unanswered, waits_on_purpose, InFlight, Unanswered},
     surprises::{accepted_early, names_what_is_stored},
 };
@@ -264,12 +263,12 @@ impl<W: Work> Drop for Alarm<W> {
 }
 
 /// Something that connections were no use for, and how often in a row. Several that were under way at
-/// the same time count once.
+/// the same time count once. Until one is of use, they are tried one at a time and less and less often.
 #[derive(Default)]
 struct InVain {
     times: AtomicU32,
-    /// When to try again, and as of when it counts once more.
-    next: Mutex<Option<Instant>>,
+    /// When to try again, and as of when it counts once more. And when somebody did so.
+    next: Mutex<(Option<Instant>, Option<Instant>)>,
 }
 impl InVain {
     /// How long to wait before the next try.
@@ -282,32 +281,41 @@ impl InVain {
     /// One more that was `started` then. Returns how often that was by now.
     fn add(&self, started: Instant) -> u32 {
         let mut next = self.next.lock().unwrap();
-        if next.is_some_and(|next| started < next) {
+        if next.0.is_some_and(|next| started < next) {
             return self.times.load(Relaxed);
         }
         let times = self.times.load(Relaxed) + 1;
         self.times.store(times, Relaxed);
-        *next = Some(Instant::now() + Self::pause(times));
+        *next = (Some(Instant::now() + Self::pause(times)), None);
         times
     }
 
-    /// Whether whoever `tried` last at that time should wait before they do again. None if nothing was
-    /// in vain lately.
-    fn waits(&self, tried: Instant) -> Option<bool> {
+    fn is_there(&self) -> bool {
+        self.times.load(Relaxed) > 0
+    }
+
+    /// Whether whoever asks may try again. Others may not for a while then.
+    fn may_try(&self) -> bool {
         let times = self.times.load(Relaxed);
         if times == 0 {
-            return None;
+            return true;
         }
-        let next = self.next.lock().unwrap().unwrap_or(tried);
-        Some(Instant::now() < next.max(tried + Self::pause(times)))
+        let (now, mut next) = (Instant::now(), self.next.lock().unwrap());
+        let (next, tried) = &mut *next;
+        let waits = tried.map(|tried| tried + Self::pause(times)).max(*next);
+        let may = waits.is_none_or(|until| now >= until);
+        if may {
+            *tried = Some(now);
+        }
+        may
     }
 
     /// One was of use. Returns whether that is news.
     fn is_over(&self) -> bool {
         // Nobody writes this while all goes well.
-        let news = self.times.load(Relaxed) > 0;
+        let news = self.is_there();
         if news {
-            *self.next.lock().unwrap() = None;
+            *self.next.lock().unwrap() = (None, None);
             self.times.store(0, Relaxed);
         }
         news
@@ -1250,14 +1258,11 @@ impl<W: Work> Link<W> {
                 status: head.status,
                 head: start..start + head.length,
                 body: start + head.length..end,
+                in_doubt: self.doubtful && !good,
             };
             answers.each.push(Answer {
                 job: sent.job,
-                // Those that are tried again in any case can be believed: then they wait as they should.
-                result: match good || !self.doubtful || transient_status(head.status) {
-                    true => Ok(reply),
-                    false => Err(Lost::Unread),
-                },
+                result: Ok(reply),
             });
             let (many, bytes) = (answers.each.len(), answers.bytes.len());
             drop(answers);
@@ -1492,6 +1497,7 @@ impl<W: Work> Link<W> {
                     status: head.status,
                     head: start..start + head.length,
                     body: start + head.length..answers.bytes.len(),
+                    in_doubt: false,
                 })
             });
         for (place, sent) in self.sent.drain(..).enumerate() {
@@ -1915,7 +1921,7 @@ pub(super) async fn run<W: Work>(shared: Arc<Shared<W>>, number: usize, stop: &A
     });
     let mut ticks = tokio::time::interval(TICK);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let (mut looked, mut tried) = (Instant::now(), Instant::now());
+    let mut looked = Instant::now();
     let mut kept = 0;
     let exchange = &shared.exchange;
     while !exchange.is_over() && !stop.load(Relaxed) {
@@ -1926,17 +1932,12 @@ pub(super) async fn run<W: Work>(shared: Arc<Shared<W>>, number: usize, stop: &A
         }
         let wanted = shared.wanted();
         let now = Instant::now();
-        // Where one could not be opened, each lane only tries one at a time, and less and less often.
-        let lacks = wanted.saturating_sub(shared.open.load(Relaxed)).min(64);
-        let waits = shared.failed.waits(tried).max(shared.unused.waits(tried));
-        let mut may_open = match waits {
-            None => shared.may_open(lacks),
-            Some(false) => shared.may_open(lacks.min(1)),
-            Some(true) => 0,
-        };
-        if may_open > 0 {
-            tried = now;
+        let mut lacks = wanted.saturating_sub(shared.open.load(Relaxed)).min(64);
+        let in_vain = [&shared.failed, &shared.unused];
+        if lacks > 0 && in_vain.iter().any(|it| it.is_there()) {
+            lacks = in_vain.iter().all(|it| it.may_try()).into();
         }
+        let mut may_open = shared.may_open(lacks);
         let another = |open: usize| (open < wanted).then_some(open + 1);
         while may_open > 0 {
             may_open -= 1;

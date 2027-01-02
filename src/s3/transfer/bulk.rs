@@ -142,6 +142,9 @@ trait Bulk: Work<Job = Job<Self::What, Self::Sent>> {
         let free = match &answer.result {
             Err(Lost::Unread) => true,
             Err(Lost::Behind(_)) => Self::READS,
+            // An error that may be meant for another one is believed if this one is tried again in
+            // any case. Then it counts as a try, and waits for as long as the service wants.
+            Ok(reply) => reply.in_doubt && !matches!(ending.verdict(), Verdict::Again { .. }),
             _ => false,
         };
         if free && job.unread < UNREAD {

@@ -93,6 +93,7 @@ impl Work for Numbers {
         let text = |range: std::ops::Range<usize>| String::from_utf8_lossy(&bytes[range]);
         for Answer { job, result } in each.drain(..) {
             let lost = match result {
+                Ok(reply) if reply.in_doubt => "in doubt".into(),
                 Ok(reply) => {
                     let answer = (job, reply.status, text(reply.body).into());
                     self.answers.lock().unwrap().push(answer);
@@ -609,7 +610,7 @@ async fn a_connection_in_doubt_gets_nothing_new_and_loses_nothing() {
     assert_eq!(answered(&work), expected(COUNT));
     let lost = work.lost.lock().unwrap();
     assert!(
-        lost.iter().all(|(_, how)| how == "unread") && lost.len() < 60,
+        lost.iter().all(|(_, how)| how == "in doubt") && lost.len() < 60,
         "{lost:?}"
     );
     assert!(behind.load(Relaxed) > 10, "others were behind them");

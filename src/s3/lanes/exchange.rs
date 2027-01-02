@@ -49,6 +49,8 @@ pub(in crate::s3) struct Reply {
     pub status: u16,
     pub head: Range<usize>,
     pub body: Range<usize>,
+    /// It is an error, and may be meant for another request ([`Order::Doubtful`]).
+    pub in_doubt: bool,
 }
 
 /// Why there is no answer.
@@ -100,8 +102,8 @@ pub(in crate::s3) enum Order {
     /// Nothing speaks against it.
     Kept,
     /// It may not be kept. So the connection gets no other requests. What is on its way still has its
-    /// answers, and each success shows for itself whether it can be believed. Errors do not, so
-    /// requests that have failed for good are sent once more.
+    /// answers, and each success shows for itself whether it can be believed. Errors do not
+    /// ([`Reply::in_doubt`]).
     Doubtful,
     /// This one was for another request.
     Broken,
