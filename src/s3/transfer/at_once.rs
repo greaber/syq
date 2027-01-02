@@ -44,7 +44,7 @@ impl Engine {
             && !plan.is_empty()
             && plan.len() <= FILES
             && plan.iter().map(Source::object_size).sum::<u64>() <= BYTES
-            && plan.iter().all(|source| source.expected_hash.is_none())
+            && plan.iter().all(|source| source.selected.expected_hash.is_none())
             && self.authorization.is_none()
             && !self.args.dry_run
             && !self.args.delete
@@ -85,7 +85,7 @@ impl Engine {
                 }
                 match engine.send_if_new(source.clone()).await {
                     Ok(outcome) => {
-                        let (label, key) = (&source.label, &source.key);
+                        let (label, key) = (&source.label(), &source.key);
                         engine.settle(label, key, source.kind(), &Ok(outcome), None);
                     }
                     Err(_) => left.lock().await.push(source),

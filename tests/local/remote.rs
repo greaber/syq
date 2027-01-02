@@ -4709,7 +4709,10 @@ if [ "$(wc -l < "$LOGINS")" -ne 2 ]; then
     exec /bin/sh -c "$1"
 fi
 mkfifo "$LOGINS.in" "$LOGINS.out"
-/bin/sh -c "$1" < "$LOGINS.in" > "$LOGINS.out" &
+# Take what is still sent to a source that has ended. If sending failed, syq
+# would give the connection up without the answers that it has not read yet,
+# and might never get to the request that the receiver is to hold.
+{ /bin/sh -c "$1"; exec cat > /dev/null; } < "$LOGINS.in" > "$LOGINS.out" &
 cat < "$LOGINS.out" &
 echo $! $$ > "$LOGINS.relay"
 exec cat > "$LOGINS.in"
