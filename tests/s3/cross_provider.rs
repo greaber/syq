@@ -279,6 +279,8 @@ struct Faults {
     /// temporary object once that is there.
     before_put: Option<Change>,
     before_rename: Option<Change>,
+    /// The same right after the next part is copied inside the store.
+    after_part_copy: Option<Change>,
     /// Copies can name a version that was replaced right before.
     keeps_versions: bool,
     /// So many requests of these kinds are carried out, but answered with an error:
@@ -291,6 +293,12 @@ struct Faults {
     refuse_delete: bool,
     /// These requests are refused with such a status, as their condition does not hold.
     fails_condition: Option<(Requests, u16)>,
+    /// The key of an object with an annotation, which only AWS has.
+    annotated: Option<&'static str>,
+    /// A question for annotations gets the object, as in some regions of AWS.
+    ignores_annotations: bool,
+    /// The user may not make these requests, which get such a status and error.
+    denies: Option<(Requests, u16, &'static str)>,
     /// The class of what is written without one, on Google Cloud Storage.
     default_class: Option<&'static str>,
     /// Listings of the bucket `backup` that ask for objects name the directories
@@ -764,6 +772,11 @@ fn serve_store(
         );
         return;
     }
+    let denies = faults.lock().unwrap().denies;
+    if let Some((_, status, code)) = denies.filter(|(denies, ..)| denies(&request)) {
+        let error = format!("<Error><Code>{code}</Code></Error>");
+        return reply(&mut socket, status, &[], error.as_bytes(), method == "HEAD");
+    }
     let fails = faults.lock().unwrap().fails_condition;
     if let Some((_, status)) = fails.filter(|(refuses, _)| refuses(&request)) {
         let error = b"<Error><Code>PreconditionFailed</Code></Error>";
@@ -1126,6 +1139,22 @@ fn serve_store(
             drop(state);
             reply(&mut socket, 200, &[], xml.as_bytes(), false);
         }
+        "GET"
+            if query.contains_key("annotation") && !faults.lock().unwrap().ignores_annotations =>
+        {
+            assert!(service.ends_with(".amazonaws.com"), "{service}");
+            let annotated = faults.lock().unwrap().annotated == Some(&*key);
+            let one = "<Annotations><AnnotationEntry><AnnotationName>note</AnnotationName></AnnotationEntry></Annotations>";
+            let xml = format!(
+                "<ListObjectAnnotationsOutput>{}</ListObjectAnnotationsOutput>",
+                if annotated { one } else { "" }
+            );
+            reply(&mut socket, 200, &[], xml.as_bytes(), false);
+        }
+        "GET" if query.contains_key("tagging") && cloudflare => {
+            let error = b"<Error><Code>NotImplemented</Code></Error>";
+            reply(&mut socket, 501, &[], error, false);
+        }
         "GET" if query.contains_key("tagging") => {
             reply(
                 &mut socket,
@@ -1283,6 +1312,9 @@ fn serve_store(
             let upload = state.uploads.get_mut(&query["uploadId"]).unwrap();
             let number = query["partNumber"].parse().unwrap();
             upload.parts.insert(number, part);
+            if let Some(change) = faults.lock().unwrap().after_part_copy.take() {
+                change(&mut state);
+            }
             drop(state);
             let result = format!(
                 "<CopyPartResult><ETag>{}</ETag></CopyPartResult>",
