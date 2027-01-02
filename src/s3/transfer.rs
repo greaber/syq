@@ -418,10 +418,12 @@ fn check_expected_kind(expected: Option<&Digest>, kind: ObjectKind) -> Result<()
     Ok(())
 }
 
-/// A service takes noticeable time to copy more than this, and someone could delete or replace
-/// the object that it is to be meanwhile. That counts as newer at Backblaze B2, also if the copy
-/// takes one request.
-const LASTS: u64 = 8 << 20;
+/// In a request that takes longer, someone could well delete or replace the object that it stores.
+/// Backblaze B2 takes that to be newer, as it counts the request from its beginning. So a move
+/// looks for such an object ([`multipart::is_there`]).
+pub(super) const LASTS: std::time::Duration = std::time::Duration::from_secs(1);
+/// A move looks for a copy inside a service of more than this in any case.
+const LARGE: u64 = 8 << 20;
 
 /// What came of sending a file.
 enum Sent {
@@ -541,6 +543,8 @@ struct PreparedUpload {
     is_new: bool,
     /// Try only once, as others will follow.
     once: bool,
+    /// An earlier attempt was [not there](multipart::Superseded), so this one is looked for.
+    looked_for: bool,
     multipart: Option<PreparedMultipart>,
     metadata_update: Option<super::metadata_copy::Prepared>,
 }
@@ -2577,8 +2581,8 @@ impl Engine {
         );
         let mut update = Box::pin(slot.run(update)).await?;
         drop(slot);
-        if self.may_be_lost(false) && (update.is_multipart() || size > LASTS) {
-            update.look_for_it(metadata.encode());
+        if self.may_be_lost(false) {
+            update.look_for_it(metadata.encode(), size > LARGE);
         }
         Ok(UploadPreparation::Ready(Box::new(PreparedUpload {
             source,
@@ -2595,6 +2599,7 @@ impl Engine {
             must_be_new: false,
             is_new: false,
             once: false,
+            looked_for: false,
             multipart: None,
             metadata_update: Some(update),
         })))
@@ -3131,6 +3136,7 @@ impl Engine {
             must_be_new,
             is_new: existing.is_none(),
             once: false,
+            looked_for: false,
             multipart,
             metadata_update: None,
         };
@@ -3183,9 +3189,9 @@ impl Engine {
         match again.await? {
             UploadPreparation::Finished(outcome) => Ok(outcome),
             UploadPreparation::Ready(mut again) => {
-                // This one is looked for as well.
-                if let Some(parts) = &mut again.multipart {
-                    parts.resumed = true;
+                again.looked_for = true;
+                if let Some(update) = &mut again.metadata_update {
+                    update.look_in_any_case();
                 }
                 match self.send_upload(*again).await? {
                     Sent::Stored(outcome) => Ok(outcome),
@@ -3310,6 +3316,7 @@ impl Engine {
             must_be_new,
             is_new,
             once,
+            looked_for,
             multipart,
             metadata_update: _,
         } = prepared;
@@ -3336,7 +3343,7 @@ impl Engine {
                 && if_silent == IfSilent::GoesTwice
                 && size >= WITH_CONDITION
                 && self.refuses_late_uploads();
-            let sent = loop {
+            let (sent, lasted) = loop {
                 let sent = request.send(
                     async {
                         let body = request_payload(payload.look().as_ref(), &source).await?;
@@ -3360,6 +3367,7 @@ impl Engine {
                                     payload => upload_body(&payload, 0, size, None),
                                 });
                                 self.pace(size).await?;
+                                let began = std::time::Instant::now();
                                 let put = self
                                     .client
                                     .put_object()
@@ -3378,10 +3386,12 @@ impl Engine {
                                     .disable_payload_signing()
                                     .send();
                                 // Keep local read failures on the streaming path.
-                                Ok(match in_memory {
+                                let sent = match in_memory {
                                     true => unsure.follow(client::whole_object(size, put)).await,
                                     false => unsure.follow(put).await,
-                                })
+                                };
+                                // Whether the attempt took long that was answered.
+                                Ok(sent.map(|sent| (sent, began.elapsed() >= LASTS)))
                             }
                         };
                         slot.upload_file(size, if_silent, send)
@@ -3408,6 +3418,21 @@ impl Engine {
                 }
             };
             slot.completed(size);
+            drop(slot);
+            if looked_for || lasted && self.may_be_lost_at_once() {
+                let etag = sent.e_tag();
+                let fields = metadata.encode();
+                let found = self.find_stored(&source.key, etag, size, &fields).await;
+                if let Err(error) = found {
+                    return Ok(Sent::Lost(Box::new(Refused {
+                        source,
+                        error,
+                        maybe_own: false,
+                        recorded: None,
+                        counted: (0, 0),
+                    })));
+                }
+            }
             self.progress.add_bytes(size);
             sent.e_tag
         } else {
@@ -3741,16 +3766,10 @@ impl Engine {
                 (result, _) => result?,
             };
             state.clear()?;
-            if self.may_be_lost(resumed) {
-                let uploaded = multipart::Uploaded {
-                    key: &source.key,
-                    etag: etag.as_deref(),
-                    size,
-                    metadata: &metadata.encode(),
-                };
-                let look = multipart::is_there(&self.client, &self.options.bucket, uploaded);
-                let slot = self.tuning.requests.acquire().await;
-                if let Err(error) = slot.run(look).await {
+            if self.may_be_lost(resumed || looked_for) {
+                let (etag, fields) = (etag.as_deref(), metadata.encode());
+                let found = self.find_stored(&source.key, etag, size, &fields).await;
+                if let Err(error) = found {
                     let [sent, unchanged] = counted.map(std::sync::atomic::AtomicU64::into_inner);
                     return Ok(Sent::Lost(Box::new(Refused {
                         source,
@@ -3782,6 +3801,28 @@ impl Engine {
     /// [not be there](multipart::Superseded), and that matters. The upload may be `resumed`.
     pub(super) fn may_be_lost(&self, resumed: bool) -> bool {
         self.options.may_count_from_beginning() && (resumed || self.args.copy_policy.moving)
+    }
+    /// The same for an object that a single request has stored, if that [took long](LASTS).
+    fn may_be_lost_at_once(&self) -> bool {
+        self.options.may_count_requests_from_beginning() && self.args.copy_policy.moving
+    }
+    /// Look whether an object is there that the service says it has stored.
+    async fn find_stored(
+        &self,
+        key: &str,
+        etag: Option<&str>,
+        size: u64,
+        metadata: &HashMap<String, String>,
+    ) -> Result<()> {
+        let uploaded = multipart::Uploaded {
+            key,
+            etag,
+            size,
+            metadata,
+        };
+        let look = multipart::is_there(&self.client, &self.options.bucket, uploaded);
+        let slot = self.tuning.requests.acquire().await;
+        slot.run(look).await
     }
     /// What becomes of a file that the service does not answer.
     fn if_silent(&self) -> IfSilent {

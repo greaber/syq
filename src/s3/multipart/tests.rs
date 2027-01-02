@@ -33,6 +33,26 @@ fn only_google_needs_another_name_for_what_must_be_new() {
     }
 }
 
+/// Each of these was tried ([`is_there`]). It isn't known how others count.
+#[test]
+fn services_count_uploads_from_their_beginning_or_their_end() {
+    for (endpoint, in_parts, in_one) in [
+        ("https://s3.eu-central-1.amazonaws.com", true, false),
+        ("https://s3.eu-central-003.backblazeb2.com", true, true),
+        ("https://s3.example", true, true),
+        ("https://account.r2.cloudflarestorage.com", false, false),
+        ("https://storage.googleapis.com", false, false),
+        ("https://t3.storage.dev", false, false),
+    ] {
+        let options = options(endpoint);
+        let counts = (
+            options.may_count_from_beginning(),
+            options.may_count_requests_from_beginning(),
+        );
+        assert_eq!(counts, (in_parts, in_one), "{endpoint}");
+    }
+}
+
 /// Like the file of an unfinished copy, whose name syq knows.
 #[test]
 fn a_temporary_name_is_beside_the_one_it_is_for() {
