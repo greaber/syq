@@ -505,9 +505,42 @@ async fn open(address: SocketAddr, lowest: Option<u16>) -> io::Result<TcpStream>
     if let Some(lowest) = lowest {
         ports::stay_above(&socket, lowest);
     }
+    let started = std::time::Instant::now();
     let stream = socket.connect(address).await?;
     let _ = stream.set_nodelay(true);
+    if started.elapsed() >= SPREADS {
+        spread_out(&stream);
+    }
     Ok(stream)
+}
+
+/// From this round trip on, connections [spread out](spread_out) what they send. Inside a data
+/// center, that changed nothing but the processor time, which was up to a tenth more.
+const SPREADS: Duration = Duration::from_millis(1);
+
+/// Have Linux spread out what `stream` sends over each round trip. It otherwise sends as much as
+/// it may in one burst, at the speed of the line. If many connections do that at once, a queue
+/// builds up on the way. That loses packets, or some of the connections take it for a full path
+/// and stop speeding up, long before they are fast. A copy then waits for the last of them.
+fn spread_out(stream: &TcpStream) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd as _;
+        // Any limit has this effect, so this is the highest. One more would mean none.
+        let most = libc::c_ulong::MAX - 1;
+        // SAFETY: the option takes a number of this size, which lives until the call ends.
+        let _ = unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_MAX_PACING_RATE,
+                (&raw const most).cast(),
+                size_of_val(&most) as libc::socklen_t,
+            )
+        };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = stream;
 }
 
 /// An address that refuses connections, as long as the connection that it is one end of is
@@ -567,6 +600,35 @@ mod tests {
         assert!(sockets.sent() < taken, "{taken}");
         drop(stream);
         assert_eq!(sockets.sent(), 0);
+    }
+
+    /// Nothing but the option itself shows that Linux does it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_connection_can_spread_out_what_it_sends() {
+        use std::os::fd::AsRawFd as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).await;
+        let stream = stream.unwrap();
+        let limit = || {
+            let mut limit: libc::c_ulong = 0;
+            let mut size = size_of_val(&limit) as libc::socklen_t;
+            // SAFETY: both live until the call ends, and `size` is that of `limit`.
+            let result = unsafe {
+                libc::getsockopt(
+                    stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_MAX_PACING_RATE,
+                    (&raw mut limit).cast(),
+                    &raw mut size,
+                )
+            };
+            assert_eq!(result, 0);
+            limit
+        };
+        assert_eq!(limit(), libc::c_ulong::MAX);
+        spread_out(&stream);
+        assert_eq!(limit(), libc::c_ulong::MAX - 1);
     }
 
     /// Two ends of a connection over TLS that waits for so long at the `end` of its client.
