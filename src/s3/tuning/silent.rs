@@ -45,6 +45,14 @@ const SMALL: u64 = 16 << 20;
 const LOOKS: Duration = Duration::from_millis(250);
 /// So many second attempts at a time.
 const MOST: usize = 3;
+/// The same for files that are held up, and how often to look for those. Another attempt has to
+/// save this much.
+const MOST_HELD_UP: usize = 16;
+const LOOKS_HELD_UP: Duration = Duration::from_millis(50);
+const SAVES: Duration = Duration::from_millis(100);
+/// The round trips that it takes to send a file and get its answer over a connection that is up to
+/// speed.
+const FAST: u32 = 3;
 
 /// What a budget knows of new files.
 #[derive(Default)]
@@ -134,9 +142,10 @@ impl Permit {
             // Only until it has its answer, as the first one may still wait for its own.
             let mut counted = counted;
             let slot = counted.slot.take().expect("it has just begun");
+            let fresh = !counted.up_to_speed;
             slot.turn.enter_shared().await;
             has_slot.store(true, Relaxed);
-            let sending = SECOND_TRY.scope((), send(Report::default()));
+            let sending = SECOND_TRY.scope(fresh, send(Report::default()));
             let result = slot.run(TRIES.scope(tries.clone(), sending)).await;
             let helped = match &result {
                 Ok(Ok(_)) => true,
@@ -262,6 +271,7 @@ impl Wait<'_> {
     }
     async fn ends(&mut self) -> Ended {
         let mut look = pin!(tokio::time::sleep(LOOKS));
+        let mut look_held_up = pin!(tokio::time::sleep(LOOKS_HELD_UP));
         loop {
             let may_be_next = !self.had_second && self.waited() >= LEAST;
             tokio::select! {
@@ -281,6 +291,14 @@ impl Wait<'_> {
                     }
                 }
                 () = self.budget.second_done.notified(), if may_be_next => {}
+                () = &mut look_held_up, if !self.had_second => {
+                    look_held_up.as_mut().reset(Instant::now() + LOOKS_HELD_UP);
+                    let Some(second) = self.budget.begins_beside(self.length, self.tries) else {
+                        continue;
+                    };
+                    (self.had_second, self.missing, self.looks) = (true, Instant::now(), 0);
+                    return Ended::SecondBegins(second);
+                }
             }
             if self.had_second {
                 continue;
@@ -311,6 +329,8 @@ struct Second {
     budget: Arc<Budget>,
     /// Until it is sent.
     slot: Option<Permit>,
+    /// It gets a connection that is up to speed.
+    up_to_speed: bool,
     /// The bytes that it has of what uploads may send in vain. None if it is the one that may
     /// always go.
     vain: Option<u64>,
@@ -336,10 +356,10 @@ impl State {
     /// Whether a silent file may have a second attempt beside it. The limit says how many requests
     /// pay, and the silent one sends nothing. If as many are silent as may be in flight, there is no
     /// room within it. But one that the user has set holds.
-    fn has_room_beside(&self, now: Instant) -> bool {
+    fn has_room_beside(&self, most: usize, now: Instant) -> bool {
         let control = self.control.as_ref();
         let own = control.is_some_and(|control| control.ceiling.is_none());
-        self.silent.seconds < MOST && (own || self.admits(now))
+        self.silent.seconds < most && (own || self.admits(now))
     }
 }
 impl Budget {
@@ -357,7 +377,7 @@ impl Budget {
         }
         let now = Instant::now();
         let mut state = self.state.lock().unwrap();
-        let has_room = state.has_room_beside(now);
+        let has_room = state.has_room_beside(MOST, now);
         let may = state.control.is_some() && state.pressure.is_none();
         let (affords, small) = (state.overdue.affords(length), length <= SMALL);
         if !(has_room && may && (affords || small && !state.silent.came_twice)) {
@@ -386,17 +406,52 @@ impl Budget {
             "waited_s": waited.as_secs_f64(),
             "usual_s": usual.map(|usual| usual.as_secs_f64()),
         }));
+        Some(self.second(&mut state, affords.then_some(length), false))
+    }
+    /// It has to be counted as one that is under way.
+    fn second(self: &Arc<Self>, state: &mut State, vain: Option<u64>, up_to_speed: bool) -> Second {
         // At once, as all others in flight may be silent, and would leave no room for it.
+        let now = Instant::now();
         state.advance(now);
-        let mut slot = self.admit(&mut state, now);
+        let mut slot = self.admit(state, now);
         // The first one counts as the request.
         slot.unused = true;
-        drop(state);
-        Some(Second {
+        Second {
             budget: self.clone(),
             slot: Some(slot),
-            vain: affords.then_some(length),
-        })
+            up_to_speed,
+            vain,
+        }
+    }
+    /// A file of `length` bytes gets another attempt beside the one among `tries` if the service
+    /// holds that one up, all others are on their way, and a connection is idle that is up to speed.
+    fn begins_beside(self: &Arc<Self>, length: u64, tries: &stall::Tries) -> Option<Second> {
+        let job = self.job.get()?;
+        let (now, files) = (Instant::now(), (job.left)().1);
+        let mut state = self.state.lock().unwrap();
+        let idle = job.connections() > state.active && files <= state.active as u64;
+        if !idle || state.pressure.is_some() || !state.has_room_beside(MOST_HELD_UP, now) {
+            return None;
+        }
+        let affords = state.overdue.affords(length);
+        if !affords && (length > SMALL || state.silent.came_twice) {
+            return None;
+        }
+        let left = tries.held_up()?;
+        if left < FAST * job.exact_round() + SAVES {
+            return None;
+        }
+        match affords {
+            true => state.overdue.sends_again(length),
+            false => state.silent.came_twice = true,
+        }
+        state.silent.seconds += 1;
+        crate::s3::diagnostics::record(serde_json::json!({
+            "phase": "file_held_up",
+            "bytes": length,
+            "left_s": left.as_secs_f64(),
+        }));
+        Some(self.second(&mut state, affords.then_some(length), true))
     }
 }
 

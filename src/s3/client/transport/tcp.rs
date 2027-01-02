@@ -174,6 +174,9 @@ impl Sockets {
     pub fn sent(&self) -> u64 {
         self.all(crate::conn::sent_without_gaps)
     }
+    pub fn len(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
     /// Whether more uploads would be faster. Only Linux tells.
     pub fn has_room(&self) -> bool {
         let open = self.0.lock().unwrap();
@@ -230,6 +233,11 @@ impl Socket {
     /// tells.
     pub fn is_confirmed(&self) -> bool {
         cfg!(target_os = "linux") && self.unconfirmed() == Some(0)
+    }
+    /// How sending goes, while there is something to send.
+    pub fn sending(&self) -> Option<Sending> {
+        let socket = self.0.socket.lock().unwrap();
+        crate::conn::sending(&(*socket)?)
     }
     /// How many bytes it has confirmed. Nobody knows once the connection is closed.
     pub fn confirmed(&self) -> Option<u64> {

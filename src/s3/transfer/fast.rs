@@ -1058,6 +1058,9 @@ impl Engine {
     /// a copy goes on with so many if the path is fast.
     pub(super) fn uploads_at_once(&self, average: u64) -> usize {
         let small = average < SMALL_UPLOAD;
+        if let (false, Some(fixed)) = (small, self.request_limits().0) {
+            return fixed.min(tuning::FAR_SMALL_REQUESTS);
+        }
         let limited = self.bandwidth.is_some() || self.paced_link() || self.short_of_memory();
         match small {
             true if self.tuning.tigris() => MULTIPART_REQUESTS,

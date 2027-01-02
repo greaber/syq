@@ -590,6 +590,10 @@ impl Job {
     pub fn round(&self) -> Duration {
         self.control.round_trip().unwrap_or(UNKNOWN_ROUND)
     }
+    /// How many connections are open.
+    pub fn connections(&self) -> usize {
+        self.control.ahead.sockets.len()
+    }
     /// The same for a new connection. An upload of a stream may send nothing that shows how long
     /// a round trip takes, except that it opens the first one.
     fn round_to_connect(&self) -> Duration {
@@ -803,7 +807,7 @@ impl Permit {
             has_slot.store(true, Relaxed);
             // The first one counts as the request.
             slot.unused = true;
-            let sending = SECOND_TRY.scope((), send(attempt.report_second()));
+            let sending = SECOND_TRY.scope(true, send(attempt.report_second()));
             let result = slot.run(sending).await;
             attempt.over(1);
             result
@@ -881,8 +885,9 @@ pub(in crate::s3) struct Part<'a> {
 }
 
 tokio::task_local! {
-    /// The current task makes the second try of an upload.
-    pub(super) static SECOND_TRY: ();
+    /// The current task makes the second try of an upload, and whether that takes a new
+    /// connection.
+    pub(super) static SECOND_TRY: bool;
     /// What it has in common with the first one.
     pub(super) static TRIES: stall::Tries;
 }
@@ -893,7 +898,7 @@ pub(in crate::s3) fn tries() -> Option<stall::Tries> {
 /// Whether the current task makes the second try of an upload. That takes a new
 /// connection.
 pub(in crate::s3) fn is_second_try() -> bool {
-    SECOND_TRY.try_with(|()| ()).is_ok()
+    SECOND_TRY.try_with(|new| *new).unwrap_or(false)
 }
 
 /// One attempt at a request, which reports what it moves if it is a long one.

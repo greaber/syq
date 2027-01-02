@@ -221,12 +221,35 @@ impl Tries {
             .next()
             .is_some_and(|first| first && there.all(|other| other))
     }
+    /// How long the only one in flight still takes, if the service keeps it from going faster.
+    pub fn held_up(&self) -> Option<Duration> {
+        let both = self.0.lock().unwrap();
+        let in_flight = both.in_flight.iter().filter_map(Weak::upgrade);
+        let mut in_flight = in_flight.filter(|upload| !upload.over.load(Relaxed));
+        let (upload, None) = (in_flight.next()?, in_flight.next()) else {
+            return None;
+        };
+        let socket = upload.state.lock().unwrap().socket()?;
+        let sending = socket.sending()?;
+        sending.held.then_some(sending.left)
+    }
 }
 #[derive(Debug, Default)]
 struct Sending {
     line: Option<Line>,
     /// Since when a connection has had all of it.
     whole: Option<Instant>,
+}
+impl Sending {
+    fn socket(&self) -> Option<Socket> {
+        match self.line.as_ref()? {
+            Line::Known(socket) => Some(socket.clone()),
+            Line::Captured(connection) => {
+                let connected = connection.connection_metadata();
+                Socket::of(connected.as_ref()?)
+            }
+        }
+    }
 }
 /// How to find the connection of a request.
 #[derive(Debug)]
@@ -261,14 +284,7 @@ impl UploadInFlight {
     pub fn is_there(&self) -> Option<Instant> {
         let state = self.0.state.lock().unwrap();
         let whole = state.whole?;
-        let socket = match state.line.as_ref()? {
-            Line::Known(socket) => socket.clone(),
-            Line::Captured(connection) => {
-                let connected = connection.connection_metadata();
-                Socket::of(connected.as_ref()?)?
-            }
-        };
-        socket.is_confirmed().then_some(whole)
+        state.socket()?.is_confirmed().then_some(whole)
     }
 }
 static UPLOADS_IN_FLIGHT: Mutex<BTreeMap<usize, UploadInFlight>> = Mutex::new(BTreeMap::new());
