@@ -1388,12 +1388,17 @@ fn serve_store(
             };
             let changed = change.is_some();
             let mut older = None;
+            // Such a copy has read its source by then, which can be the same object.
+            let mut at_first = None;
             if let Some(change) = change {
                 let mut state = state.lock().unwrap();
-                if faults.lock().unwrap().keeps_versions {
-                    let id = (source_bucket.to_owned(), source_key.to_owned());
-                    older = state.objects.get(&id).cloned();
+                let id = (source_bucket.to_owned(), source_key.to_owned());
+                let source = state.objects.get(&id).cloned();
+                let faults = faults.lock().unwrap().clone();
+                if faults.keeps_versions {
+                    older = source.clone();
                 }
+                at_first = source.filter(|_| faults.counts_from_beginning);
                 change(&mut state);
             }
             let etag = headers.get("x-amz-copy-source-if-match");
@@ -1411,11 +1416,8 @@ fn serve_store(
             };
             let mut state = state.lock().unwrap();
             let there = state.objects.contains_key(&(bucket.clone(), key.clone()));
-            let Some(mut copy) = state
-                .objects
-                .get(&(source_bucket.to_owned(), source_key.to_owned()))
-                .cloned()
-            else {
+            let source = (source_bucket.to_owned(), source_key.to_owned());
+            let Some(mut copy) = at_first.or_else(|| state.objects.get(&source).cloned()) else {
                 drop(state);
                 return not_found(&mut socket);
             };

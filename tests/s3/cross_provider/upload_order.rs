@@ -63,6 +63,9 @@ impl Case {
         }
     }
     fn run(&self, verb: &str, options: &[&str]) -> Output {
+        self.run_to("src://backup", TARGET, verb, options)
+    }
+    fn run_to(&self, bucket: &str, target: &str, verb: &str, options: &[&str]) -> Output {
         let source: &[&str] = match self.from {
             Way::File => &["file"],
             Way::SameService => &["--from", "src://data", "--src-non-dir", "file"],
@@ -76,7 +79,7 @@ impl Case {
             .env("SYQ_TEST_S3_KNOWN_AS", known_as)
             .args([verb, "--no-progress"])
             .args(source)
-            .args(["--to", "src://backup", "--as", TARGET])
+            .args(["--to", bucket, "--as", target])
             .args(options)
             .capture_output()
             .unwrap()
@@ -137,13 +140,9 @@ fn a_resumed_upload_is_looked_for() {
                 assert!(output.status.success(), "{label}");
                 assert!(case.is_there(), "{label}");
                 assert_eq!(case.source_is_there(), verb == "cp", "{label}");
-                // A new upload counts from now on. A move makes sure of that as well, after it has
-                // looked what is there for the new one.
-                let expected = match (change, verb) {
-                    (None, _) => (0, 1),
-                    (_, "cp") => (1, 2),
-                    _ => (1, 3),
-                };
+                // A new upload counts from now on. Syq looks what is there for it, and looks for it
+                // as well.
+                let expected = if change.is_some() { (1, 3) } else { (0, 1) };
                 assert_eq!(case.uploads_and_looks(), expected, "{label}");
                 assert!(
                     case.store.state.lock().unwrap().uploads.is_empty(),
@@ -197,8 +196,60 @@ fn a_move_keeps_its_source_until_the_object_is_there() {
     }
 }
 
-/// If syq may not look, it can't tell. Then the file is sent again by another run, and a source
-/// that is to be moved stays.
+/// The bytes of an attempt that was for nothing are not counted.
+#[test]
+fn an_object_that_is_copied_again_counts_once() {
+    for from in [Way::File, Way::SameService, Way::OtherService] {
+        let case = Case::new(from);
+        case.faults().before_completion = Some(deleted);
+        let results = ["--results", "results.json"];
+        let output = case.run("mv", &[&PARTS[..], &results].concat());
+        let label = format!("{from:?} {}", output_text(&output));
+        assert!(output.status.success() && case.is_there(), "{label}");
+        let text = std::fs::read_to_string(case.temp.path().join("results.json")).unwrap();
+        let last: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        let counted = |name: &str| last[name].as_u64();
+        assert_eq!(
+            counted("bytes_transferred"),
+            Some(BIG as u64),
+            "{label}{last}"
+        );
+        assert_eq!(counted("bytes_unchanged"), Some(0), "{label}{last}");
+        // A complete upload is not aborted.
+        assert!(
+            case.store.state.lock().unwrap().aborted.is_empty(),
+            "{label}"
+        );
+    }
+}
+
+/// Another object of the same size and time is not taken for the one that was uploaded.
+#[test]
+fn an_object_that_only_looks_the_same_is_another_one() {
+    fn alike(state: &mut State) {
+        let upload = state.uploads.values().next();
+        let headers = upload.map(|upload| upload.headers.clone());
+        let mut headers = headers.unwrap_or_default();
+        headers.remove("x-amz-meta-syq-blake3");
+        let object = Stored {
+            body: vec![b'?'; BIG],
+            headers,
+            etag: format!("\"{}-3\"", "0".repeat(32)),
+            last_modified: WRITE_TIME,
+        };
+        state.objects.insert(target(), object);
+    }
+    for from in [Way::File, Way::SameService, Way::OtherService] {
+        let case = Case::new(from);
+        case.faults().before_completion = Some(alike);
+        let output = case.run("mv", &PARTS);
+        let label = format!("{from:?} {}", output_text(&output));
+        assert!(output.status.success() && case.is_there(), "{label}");
+    }
+}
+
+/// If syq may not look, it can't tell, and says what it would need. A source that is to be moved
+/// stays.
 #[test]
 fn what_syq_may_not_look_for_is_an_error() {
     for verb in ["cp", "mv"] {
@@ -215,7 +266,7 @@ fn what_syq_may_not_look_for_is_an_error() {
             label.contains("cannot tell whether the uploaded object is there"),
             "{label}"
         );
-        assert!(label.contains("rerun the copy"), "{label}");
+        assert!(label.contains("permission to read it"), "{label}");
         assert!(case.source_is_there(), "{label}");
         assert!(
             case.store.state.lock().unwrap().uploads.is_empty(),
@@ -240,5 +291,73 @@ fn services_that_go_by_the_completion_are_not_asked() {
         let label = format!("{known_as} {}", output_text(&output));
         assert!(output.status.success() && case.is_there(), "{label}");
         assert_eq!(case.uploads_and_looks(), (1, 0), "{label}");
+    }
+}
+
+/// An object can also be copied in small parts, and only get other metadata. Both take a move as
+/// long as anything else.
+#[test]
+fn a_move_looks_for_small_parts_and_new_metadata() {
+    let small: &'static [u8] = vec![b's'; 7 << 20].leak();
+    for (from, same) in [
+        (Way::SameService, false),
+        (Way::SameService, true),
+        (Way::File, true),
+    ] {
+        for always in [false, true] {
+            let mut case = Case::new(from);
+            {
+                let mut state = case.store.state.lock().unwrap();
+                let source = state.objects.get_mut(&("data".into(), "file".into()));
+                let source = source.unwrap();
+                if !same {
+                    (source.body, source.etag) = (small.to_vec(), "\"small\"".to_owned());
+                }
+            }
+            // The contents are there already, with another time and a stored hash.
+            if same {
+                let hashed = ["--integrity-checking", "transfer=blake3"];
+                let file = Case {
+                    from: Way::File,
+                    ..case
+                };
+                for (bucket, key) in [("src://data", "file"), ("src://backup", TARGET)] {
+                    let output = file.run_to(bucket, key, "cp", &hashed);
+                    assert!(output.status.success(), "{}", output_text(&output));
+                }
+                case = Case { from, ..file };
+                let mut state = case.store.state.lock().unwrap();
+                let there = state.objects.get_mut(&target()).unwrap();
+                let time = ("x-amz-meta-syq-mtime".to_owned(), "5".to_owned());
+                there.headers.extend([time]);
+            }
+            {
+                let change = Some(if always { rewritten } else { deleted } as Change);
+                let mut faults = case.faults();
+                faults.changes_always = always;
+                (faults.before_copy, faults.before_completion) = match same {
+                    true => (change, None),
+                    false => (None, change),
+                };
+            }
+            let options = [
+                &["--copy-metadata=mtime"][..],
+                if same { &[] } else { &PARTS[..] },
+            ];
+            let output = case.run("mv", &options.concat());
+            let label = format!("{from:?} {same} {always} {}", output_text(&output));
+            // Another run has to see to what was only to get other metadata.
+            let moved = output.status.success();
+            assert_eq!(case.source_is_there(), !moved, "{label}");
+            let there = case.store.object("backup", TARGET);
+            let expected = if same { big() } else { small.to_vec() };
+            let there = there.is_some_and(|object| object.body == expected);
+            assert!(there || !moved, "{label}");
+            assert!(!(always && moved), "{label}");
+            if from == Way::SameService && !always {
+                assert!(moved, "{label}");
+            }
+            assert_eq!(label.contains("the object isn't there"), !moved, "{label}");
+        }
     }
 }

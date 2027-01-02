@@ -12,11 +12,6 @@ use aws_sdk_s3::{
     types::{ChecksumType, Tag, Tagging},
 };
 
-/// A service takes noticeable time to copy more than this, and someone could delete or replace
-/// the object that it is to be meanwhile. That counts as newer at Backblaze B2, also if the copy
-/// takes one request.
-const LASTS: u64 = 8 << 20;
-
 // Compare only fields whose meaning survives a copy. LastModified, encryption,
 // version IDs and ETags are not user metadata.
 fn same_metadata(a: &HeadObjectOutput, b: &HeadObjectOutput) -> bool {
@@ -670,6 +665,7 @@ impl Engine {
                 must_be_new: self.args.ignore_existing
                     || self.args.native.target_existence == Existence::New
                     || (self.args.protects_existing_contents() && absent),
+                lost: false,
                 tags: None,
                 mapped_size: job.declares_size(),
                 expected_hash: job.expected_hash().cloned(),
@@ -960,6 +956,7 @@ impl Engine {
                     size: source.size,
                 });
             }
+            let desired = desired_head.clone();
             let slot = self.tuning.requests.acquire().await;
             let update = Prepared::prepare_selected(
                 &self.client,
@@ -975,8 +972,9 @@ impl Engine {
                 self.part_size(source.size),
                 self.copy_request_limit(source.size),
             );
-            let update = slot.run(update).await?;
+            let mut update = slot.run(update).await?;
             drop(slot);
+            self.look_for(&mut update, &desired);
             if let Err(error) = self.authorize_requests(update.requests()).await {
                 self.abort_prepared_copy(&update).await;
                 return Err(error);
@@ -1035,6 +1033,7 @@ impl Engine {
                 etag: Some(source.etag.clone()),
                 head: Some(desired_head),
                 must_be_new,
+                lost: false,
                 tags,
                 mapped_size: false,
                 expected_hash: job.expected_hash().cloned(),
@@ -1048,9 +1047,6 @@ impl Engine {
             must_be_new,
         );
         let mut copy = Prepared::new(request, source.size, must_be_new.then_some(Condition::New));
-        if source.size > LASTS && self.may_be_lost(false) {
-            copy.look_for_it(desired_head.metadata().cloned().unwrap_or_default());
-        }
         if copy.needs_version(&self.options) {
             let slot = self.tuning.requests.acquire().await;
             self.check_cancelled()?;
@@ -1085,6 +1081,7 @@ impl Engine {
             ))
             .await?;
         }
+        self.look_for(&mut copy, &desired_head);
         if self.authorization.is_some() {
             if let Err(error) = self.authorize_requests(copy.requests()).await {
                 self.abort_prepared_copy(&copy).await;
@@ -1092,6 +1089,13 @@ impl Engine {
             }
         }
         Ok(CopyPreparation::Ready(Box::new(copy)))
+    }
+
+    /// Have a move look whether an object is there that the service has taken a while to copy.
+    fn look_for(&self, copy: &mut Prepared, desired: &HeadObjectOutput) {
+        if self.may_be_lost(false) && (copy.is_multipart() || copy.size > LASTS) {
+            copy.look_for_it(desired.metadata().cloned().unwrap_or_default());
+        }
     }
 
     /// The single CopyObject request, and the headers CreateMultipartUpload
@@ -1164,13 +1168,7 @@ impl Engine {
         job: &mut Download,
         mut listed: Listed,
     ) -> Result<Outcome> {
-        let mut copied = self.copy_as_planned(job, listed).await;
-        if matches!(&copied, Err(error) if error.is::<Superseded>()) {
-            // A new upload counts from now on.
-            listed = Listed::Unknown;
-            copied = self.copy_as_planned(job, listed).await;
-        }
-        let error = match copied {
+        let error = match self.copy_until_there(job, listed).await {
             Err(error) if job.declares_size() && out_of_date(&error) => error,
             copied => return copied,
         };
@@ -1206,15 +1204,34 @@ impl Engine {
         {
             return Ok(Outcome::Skipped("directory markers disabled"));
         }
-        self.copy_as_planned(job, listed).await
+        self.copy_until_there(job, listed).await
+    }
+
+    /// Copy once more if the service completes the first copy, but it is
+    /// [not there](Superseded). The second one counts from now on.
+    async fn copy_until_there(
+        self: &Arc<Self>,
+        job: &mut Download,
+        listed: Listed,
+    ) -> Result<Outcome> {
+        match self.copy_as_planned(job, listed, false).await {
+            Err(error) if error.is::<Superseded>() => {
+                self.copy_as_planned(job, Listed::Unknown, true).await
+            }
+            copied => copied,
+        }
     }
 
     async fn copy_as_planned(
         self: &Arc<Self>,
         job: &mut Download,
         listed: Listed,
+        lost: bool,
     ) -> Result<Outcome> {
-        let work = self.prepare_copy(job, listed).await?;
+        let mut work = self.prepare_copy(job, listed).await?;
+        if let CopyPreparation::Relay(relay) = &mut work {
+            relay.lost = lost;
+        }
         // A copy between services that leaves the object as it is has no
         // use for a multipart upload an earlier run left unfinished for it.
         if self.options.route.is_relay()
@@ -1320,6 +1337,9 @@ impl Engine {
             )
             .await
         {
+            if error.is::<Superseded>() {
+                self.progress.bytes_done.fetch_sub(work.size, Relaxed);
+            }
             return Err(self.archive_error(&job.key, error).await);
         }
         Ok(Outcome::Copied(work.size))

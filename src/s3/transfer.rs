@@ -418,6 +418,11 @@ fn check_expected_kind(expected: Option<&Digest>, kind: ObjectKind) -> Result<()
     Ok(())
 }
 
+/// A service takes noticeable time to copy more than this, and someone could delete or replace
+/// the object that it is to be meanwhile. That counts as newer at Backblaze B2, also if the copy
+/// takes one request.
+const LASTS: u64 = 8 << 20;
+
 /// What came of sending a file.
 enum Sent {
     Stored(Outcome),
@@ -541,6 +546,7 @@ struct PreparedMultipart {
     /// This run has counted its bytes already.
     counted: bool,
     /// An earlier run has begun it, and someone may have written or deleted the object since.
+    /// Or the file was sent before, and was [not there](multipart::Superseded).
     resumed: bool,
     upload: UploadState,
     uploaded: HashMap<i32, (String, Option<String>, Option<u64>)>,
@@ -2558,8 +2564,11 @@ impl Engine {
             self.part_size(size),
             self.copy_request_limit(size),
         );
-        let update = Box::pin(slot.run(update)).await?;
+        let mut update = Box::pin(slot.run(update)).await?;
         drop(slot);
+        if self.may_be_lost(false) && (update.is_multipart() || size > LASTS) {
+            update.look_for_it(metadata.encode());
+        }
         Ok(UploadPreparation::Ready(Box::new(PreparedUpload {
             source,
             size,
@@ -3148,11 +3157,12 @@ impl Engine {
     }
     /// Send a file once more that is not there, as a new upload. That counts from now on.
     async fn send_anew(self: &Arc<Self>, lost: Refused) -> Result<Outcome> {
-        // Nobody has signed for another upload, or syq can't tell. Another run begins a new one.
-        if self.authorization.is_some() || !lost.error.is::<multipart::Superseded>() {
-            return Err(lost
-                .error
-                .context("rerun the copy to upload the file again"));
+        if !lost.error.is::<multipart::Superseded>() {
+            return Err(lost.error);
+        }
+        if self.authorization.is_some() {
+            let again = "nobody has signed for another upload; rerun the copy";
+            return Err(lost.error.context(again));
         }
         let (sent, unchanged) = lost.counted;
         self.progress.bytes_done.fetch_sub(sent, Relaxed);
@@ -3160,11 +3170,17 @@ impl Engine {
         let again = self.prepare_upload(lost.source, Listed::Unknown, 1, None);
         match again.await? {
             UploadPreparation::Finished(outcome) => Ok(outcome),
-            UploadPreparation::Ready(again) => match self.send_upload(*again).await? {
-                Sent::Stored(outcome) => Ok(outcome),
-                Sent::Refused(refused) => Box::pin(self.settle_refused(*refused)).await,
-                Sent::Lost(lost) => Err(lost.error),
-            },
+            UploadPreparation::Ready(mut again) => {
+                // This one is looked for as well.
+                if let Some(parts) = &mut again.multipart {
+                    parts.resumed = true;
+                }
+                match self.send_upload(*again).await? {
+                    Sent::Stored(outcome) => Ok(outcome),
+                    Sent::Refused(refused) => Box::pin(self.settle_refused(*refused)).await,
+                    Sent::Lost(lost) => Err(lost.error),
+                }
+            }
         }
     }
     /// Somebody else may have been faster, or an earlier attempt was stored and the answer to that

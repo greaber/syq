@@ -301,23 +301,24 @@ pub(super) struct Uploaded<'a> {
 /// Look whether the object of a completed upload is there, and fail if not.
 pub(super) async fn is_there(client: &Client, bucket: &str, uploaded: Uploaded<'_>) -> Result<()> {
     let head = client::head_output(client, bucket, uploaded.key, None).await;
-    let head = head.context("cannot tell whether the uploaded object is there")?;
-    let bare = |etag: &str| etag.trim_matches('"').to_owned();
+    let head = head.context(
+        "cannot tell whether the uploaded object is there, which takes permission to read it",
+    )?;
     let is = |head: &HeadObjectOutput| {
-        let etags = head.e_tag().zip(uploaded.etag);
-        let same = etags.is_some_and(|(there, ours)| bare(there) == bare(ours));
-        // Not every service may use the same ETag for both answers. An object that syq would
-        // take for unchanged will do.
-        let there = head.metadata();
-        let as_sent = |name: &str| there.and_then(|m| m.get(name)) == uploaded.metadata.get(name);
+        let bare = |etag: Option<&str>| etag.map(|etag| etag.trim_matches('"').to_owned());
+        let (there, ours) = (bare(head.e_tag()), bare(uploaded.etag));
+        let length = |etag: &Option<String>| etag.as_ref().map_or(0, String::len);
+        if length(&there) == length(&ours) && there.is_some() {
+            return there == ours;
+        }
+        // Not every service may use the same kind of ETag for both answers. The same hash of the
+        // contents will do then.
+        let same = |name: &str| {
+            let ours = uploaded.metadata.get(name);
+            ours.is_some() && head.metadata().and_then(|there| there.get(name)) == ours
+        };
         let size = head.content_length().and_then(|n| u64::try_from(n).ok());
-        same || size == Some(uploaded.size)
-            && uploaded.metadata.contains_key("syq-mtime")
-            && uploaded
-                .metadata
-                .keys()
-                .filter(|name| name.starts_with("syq-"))
-                .all(|name| as_sent(name))
+        size == Some(uploaded.size) && ["syq-blake3", "syq-hash"].into_iter().any(same)
     };
     anyhow::ensure!(head.as_ref().is_some_and(is), Superseded);
     Ok(())

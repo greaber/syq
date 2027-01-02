@@ -111,6 +111,8 @@ pub(super) struct Relay {
     /// HEAD found them; otherwise the first GET supplies them.
     pub head: Option<HeadObjectOutput>,
     pub must_be_new: bool,
+    /// An upload of it was completed already, but the object was not there.
+    pub lost: bool,
     /// The tags to give the destination, encoded, when selected.
     pub tags: Option<String>,
     /// Whether `size` is a mapping's word for it, which no request has seen
@@ -370,6 +372,8 @@ struct Part<'a> {
     upload: tokio::sync::watch::Receiver<Option<Arc<str>>>,
     /// Set if a try to write one of the parts got no answer.
     unanswered: &'a std::sync::atomic::AtomicBool,
+    /// How many bytes of the object count as copied, and as unchanged.
+    counted: &'a [std::sync::atomic::AtomicU64; 2],
 }
 
 /// What the destination holds of a multipart upload an earlier run began.
@@ -891,13 +895,7 @@ impl Engine {
             .relay_upload(source, &relay, started, part_size, checkpoints, &mut upload)
             .await;
         match (result, upload) {
-            (Ok(()), Some((_, row))) => {
-                if let Some(row) = row {
-                    checkpoints.remove_upload(row);
-                }
-                Ok(size)
-            }
-            (Ok(()), None) => unreachable!("a completed upload has begun"),
+            (Ok(()), _) => Ok(size),
             (Err(stopped), None) => Err(stopped.error),
             (Err(stopped), Some((upload_id, row))) => {
                 // A saved upload stays for a rerun that could go on with
@@ -1263,6 +1261,7 @@ impl Engine {
         let resumed = matches!(started.upload, Upload::Left(..));
         let (begun, wait_for_upload) = tokio::sync::watch::channel(None::<Arc<str>>);
         let unanswered = std::sync::atomic::AtomicBool::new(false);
+        let counted: [std::sync::atomic::AtomicU64; 2] = Default::default();
         let mut beginning: Option<BoxFuture<'_, _>> = None;
         match started.upload {
             Upload::Left(id, row) => {
@@ -1316,6 +1315,7 @@ impl Engine {
                 stored,
                 upload: wait_for_upload.clone(),
                 unanswered: &unanswered,
+                counted: &counted,
             };
             let copied = self.relay_part(part, index * part_size, room, answer);
             Box::pin(copied) as BoxFuture<'_, _>
@@ -1346,6 +1346,7 @@ impl Engine {
                 self.progress
                     .bytes_unchanged
                     .fetch_add(length(next), Relaxed);
+                counted[1].fetch_add(length(next), Relaxed);
                 parts.push(completed_part(next, done));
                 next += 1;
             }
@@ -1441,7 +1442,7 @@ impl Engine {
         completed.sort_by_key(|part| part.part_number());
         let slot = self.tuning.requests.acquire().await;
         self.check_cancelled()?;
-        let (id, _) = upload.as_ref().context("a completed upload has begun")?;
+        let (id, _) = &upload.clone().context("a completed upload has begun")?;
         let doubt = relay.must_be_new.then(multipart::Doubt::default);
         let complete = multipart::complete(
             &self.client,
@@ -1457,9 +1458,15 @@ impl Engine {
         let other_part = unanswered.load(Relaxed) && multipart::lacks_a_part(&result);
         // The request below takes another, and there may be no more.
         drop(slot);
+        if result.is_ok() {
+            // There is nothing left to go on with or to abort.
+            if let Some((_, Some(row))) = upload.take() {
+                checkpoints.remove_upload(row);
+            }
+        }
         let error = match result {
             Err(error) => error,
-            Ok(answer) if self.may_be_lost(resumed) => {
+            Ok(answer) if self.may_be_lost(resumed || relay.lost) => {
                 let uploaded = multipart::Uploaded {
                     key: &relay.key,
                     etag: answer.e_tag(),
@@ -1468,7 +1475,14 @@ impl Engine {
                 };
                 let look = multipart::is_there(&self.client, &self.options.bucket, uploaded);
                 let slot = self.tuning.requests.acquire().await;
-                return Ok(slot.run(look).await?);
+                let there = slot.run(look).await;
+                if matches!(&there, Err(error) if error.is::<multipart::Superseded>()) {
+                    // All of it is copied again.
+                    let [done, unchanged] = counted.each_ref().map(|count| count.load(Relaxed));
+                    self.progress.bytes_done.fetch_sub(done, Relaxed);
+                    self.progress.bytes_unchanged.fetch_sub(unchanged, Relaxed);
+                }
+                return Ok(there?);
             }
             Ok(_) => return Ok(()),
         };
@@ -1556,6 +1570,7 @@ impl Engine {
                         self.progress
                             .bytes_unchanged
                             .fetch_add(part.length, Relaxed);
+                        part.counted[1].fetch_add(part.length, Relaxed);
                     }
                     return Ok((part.index, written, held));
                 }
@@ -1649,6 +1664,7 @@ impl Engine {
         }
         slot.completed(part.length);
         self.progress.add_bytes(part.length);
+        part.counted[0].fetch_add(part.length, Relaxed);
         drop(slot);
         let checksum_sha256 = if algorithm.is_sha256() {
             checksum
