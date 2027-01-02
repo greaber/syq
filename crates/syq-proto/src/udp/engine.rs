@@ -226,13 +226,6 @@ impl Engine {
         self.adopt(connection)
     }
 
-    /// So many bytes are all that goes over the connection in this `slot`, and it is the only
-    /// one.
-    pub(super) fn expect(&mut self, slot: usize, bytes: u64) {
-        self.connection(slot).expect(bytes);
-        self.path().hurry();
-    }
-
     /// Hand a connection over to another thread's engine.
     pub(super) fn release(&mut self, slot: usize) -> Connection {
         let connection = self.connections[slot].take().expect("an open connection");
@@ -553,7 +546,7 @@ impl Engine {
             connection.push_ping(now, out, self.segment, &mut path, keys);
             return Some(slot);
         }
-        let limit = path.quantum(now, self.segment).min(path.allowance()) as usize;
+        let limit = path.quantum(now).min(path.allowance()) as usize;
         let (mut bytes, mut packets) = (0, 0);
         connection.begin_burst();
         loop {

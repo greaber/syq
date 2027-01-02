@@ -7,7 +7,7 @@
 
 mod paths;
 
-use super::engine::{Engine, Received, SMALL_SEGMENT};
+use super::engine::{Engine, Received};
 use super::packet::Side;
 use super::rate::Speed;
 use super::{Time, MILLISECOND, SECOND};
@@ -597,25 +597,17 @@ impl Copy {
         let round_trip = there.delay + back.delay;
         let mut links = [back, there];
         let mut engines = [
-            Engine::new(
-                Side::Client,
-                &[9; 32],
-                0,
-                Some(round_trip),
-                speed,
-                // Nobody has found out yet what gets through then.
-                if expected { SMALL_SEGMENT } else { 1472 },
-            ),
+            Engine::new(Side::Client, &[9; 32], 0, Some(round_trip), speed, 1472),
             Engine::new(Side::Server, &[9; 32], 0, None, None, 1472),
         ];
         // The receiver's clock has an origin of its own.
         let skew = 1_000_000 * SECOND;
         for id in 0..connections {
             assert_eq!(engines[0].open(0, id as u32 + 1), id);
-            if expected {
-                engines[0].expect(id, bytes);
-            }
             engines[0].connection(id).send_once(sends_once);
+            if expected {
+                engines[0].connection(id).expect(bytes);
+            }
         }
         let mut cubic: Vec<Cubic> = rivals.iter().map(|began| Cubic::new(*began)).collect();
         let mut events = BinaryHeap::new();

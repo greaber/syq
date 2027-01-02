@@ -40,7 +40,6 @@
 //! again and again (`Turns`). Where that shows, only the quickest packets tell how long the queue
 //! is, and more is under way, as also where only acknowledgements have to wait (`Bunches`).
 
-use super::connection::ACK_EVERY;
 use super::packet::Ack;
 use super::{Time, MILLISECOND, SECOND};
 use std::collections::VecDeque;
@@ -58,7 +57,7 @@ const LEAST_AT_FIRST: u64 = 16 * PACKET;
 const ROUND_TRIPS: [Duration; 2] = [Duration::from_micros(100), Duration::from_secs(5)];
 /// What one connection sends of it at once, and the most it sends at once of
 /// the pulses that follow.
-const FIRST_QUANTUM: u64 = ACK_EVERY as u64 * PACKET;
+const FIRST_QUANTUM: u64 = 32 * PACKET;
 /// Until the path's capacity is known, packets go out in pulses, to see how
 /// they spread out. A rate limiter passes the start of a pulse at full speed,
 /// so only the later half counts, and a pulse should be long.
@@ -147,9 +146,6 @@ const OFTEN: Time = 2 * SECOND;
 /// 10 Gbit/s for a fifth of a second.
 pub(super) const MOST_IN_FLIGHT: u64 = 256 << 20;
 const SENSING_BURST: u64 = 16 * PACKET;
-/// How much of the first window has to arrive after the first of it did, to tell how fast the
-/// path is.
-const LEAST_OF_FLIGHT: u64 = FIRST_WINDOW / 3;
 /// Who wakes up late makes up at once for at least so much time and so many packets. Less
 /// would not be enough where a round trip is short, or on a slow path.
 const LEAST_LATE: Time = 5 * MILLISECOND;
@@ -351,10 +347,6 @@ pub(super) struct Controller {
     bursts: Bursts,
     /// When one that says something about the link was last sent or seen.
     burst_at: Time,
-    /// There is only a little to send, so it is worth more to send that soon than to find out
-    /// what the path carries for good. Then the first answers alone may tell how fast to go on.
-    hurried: bool,
-    first_flight: FirstFlight,
     arrivals: Arrivals,
     /// Data has arrived that `arrivals` does not know of.
     arrivals_due: bool,
@@ -382,8 +374,6 @@ pub(super) struct Controller {
     outage_over: Time,
 
     next_send: Time,
-    /// When the last pulse began for which it pauses until then, and how much that was.
-    paused_for: Option<(Time, u64)>,
     /// Since when there has been data to send, and room for it in flight, all the time.
     could_send_since: Time,
     /// When the current pulse began, bytes of it sent so far, and in all.
@@ -502,8 +492,6 @@ impl Controller {
             grown: 0.0,
             bursts: Bursts::default(),
             burst_at: now,
-            hurried: false,
-            first_flight: FirstFlight::default(),
             arrivals: Arrivals::default(),
             arrivals_due: false,
             proven: 0.0,
@@ -519,7 +507,6 @@ impl Controller {
             outage: false,
             outage_over: 0,
             next_send: now,
-            paused_for: None,
             could_send_since: Time::MAX,
             pulse_began: now,
             pulse_sent: 0,
@@ -559,11 +546,6 @@ impl Controller {
         } else {
             FIRST_WINDOW.min(self.first_window)
         };
-    }
-
-    /// All that there is to send is known, and no more than `MOST_AT_FIRST`.
-    pub(super) fn hurry(&mut self) {
-        self.hurried = true;
     }
 
     /// Whether anything that was sent has arrived.
@@ -766,13 +748,8 @@ impl Controller {
         }
         let first = self.first_rate().min(self.usual_first_rate());
         let grown = self.grown_from(measured.max(first));
-        let most = self.link().map_or(f64::INFINITY, |link| 0.95 * link);
+        let most = self.bursts.rate().map_or(f64::INFINITY, |link| 0.95 * link);
         grown.max(self.grown.min(most))
-    }
-
-    /// How much the path carries, as far as what was sent together tells.
-    fn link(&self) -> Option<f64> {
-        self.bursts.rate().or(self.first_flight.link)
     }
 
     /// The same for a path of which nothing is known.
@@ -787,16 +764,12 @@ impl Controller {
         } else {
             FIRST_LEAP
         };
-        // Pulses can still flatter the path. So first go only half way, and all the way
-        // once that much is seen to arrive.
-        let far_from = |link: f64| (leap * measured).min(0.5 * link);
-        match (self.link(), self.first_flight.least) {
-            (Some(link), _) if measured < 0.3 * link => far_from(link),
-            (Some(link), _) => (START_GAIN * measured).min(0.95 * link),
-            (None, Some(least)) if measured < 0.3 * least => {
-                far_from(least).max(START_GAIN * measured)
-            }
-            _ => START_GAIN * measured,
+        match self.bursts.rate() {
+            // Pulses can still flatter the path. So first go only half way,
+            // and all the way once that much is seen to arrive.
+            Some(link) if measured < 0.3 * link => (leap * measured).min(0.5 * link),
+            Some(link) => (START_GAIN * measured).min(0.95 * link),
+            None => START_GAIN * measured,
         }
     }
 
@@ -847,12 +820,11 @@ impl Controller {
         2 * self.cap()
     }
 
-    /// How much to send at once, in packets of this `size`.
-    pub(super) fn quantum(&mut self, now: Time, size: usize) -> u64 {
+    /// How much to send at once.
+    pub(super) fn quantum(&mut self, now: Time) -> u64 {
         let now = self.in_order(now);
         if self.pulsing() {
-            // More packets than are acknowledged together would not tell how fast they arrived.
-            return FIRST_QUANTUM.min(u64::from(ACK_EVERY) * size as u64);
+            return FIRST_QUANTUM;
         }
         // Shorter bursts than this say nothing about the link they arrive
         // over, which matters once something queues for it, or drops packets
@@ -1006,7 +978,8 @@ impl Controller {
         self.phase == Phase::Start
             && !is_slow
             && self
-                .link()
+                .bursts
+                .rate()
                 .is_none_or(|link| self.measured_rate() < 0.3 * link)
     }
 
@@ -1032,29 +1005,13 @@ impl Controller {
         }
         // Pause for what the whole pulse should have taken.
         let sent = std::mem::take(&mut self.pulse_sent);
-        self.next_send = self.pulse_began + self.time_for(sent);
-        self.paused_for = Some((self.pulse_began, sent)).filter(|_| self.phase == Phase::Start);
+        self.next_send = self.pulse_began + (sent as f64 / self.rate() * SECOND as f64) as Time;
         if self.smooth {
             self.pulse = 0;
         } else if !self.untried() {
             let round = self.rate() * self.min_round_trip as f64 / SECOND as f64;
             self.pulse = (round as u64 / 4).clamp(*PULSES.start(), *PULSES.end());
         }
-    }
-
-    /// How long this many bytes take at the present rate.
-    fn time_for(&self, bytes: u64) -> Time {
-        (bytes as f64 / self.rate() * SECOND as f64) as Time
-    }
-
-    /// The path has just turned out to be faster while this pauses for what a pulse would have
-    /// taken before.
-    fn shorten_pause(&mut self) {
-        let is_growing = self.hurried && self.phase == Phase::Start;
-        let Some((began, sent)) = self.paused_for.filter(|_| is_growing) else {
-            return;
-        };
-        self.next_send = self.next_send.min(began + self.time_for(sent));
     }
 
     /// The writers had nothing to send although the path had room.
@@ -1256,9 +1213,6 @@ impl Controller {
             self.recover(now);
         }
         self.measure(now, &newest);
-        if self.hurried && newest.delivered == 0 {
-            (self.first_flight).add(newest.at, self.arrived_at, self.delivered);
-        }
         self.bunches
             .add(self.round, now, self.delivered, self.measured_rate());
         // Loss may have halved it.
@@ -1283,7 +1237,6 @@ impl Controller {
             }
         }
         self.advance(now, &newest);
-        self.shorten_pause();
     }
 
     /// The path answers again after an outage. It may be a different one, so
@@ -1297,7 +1250,6 @@ impl Controller {
         self.proven = 0.0;
         self.ceiling = f64::INFINITY;
         self.bursts = Bursts::default();
-        self.first_flight = FirstFlight::default();
         self.queueing = Queueing::new(now);
         self.full_rate = 0.0;
         self.full_rounds = 0;
@@ -1962,35 +1914,6 @@ impl Bursts {
     /// were held up and then released together make some look too fast.
     fn rate(&self) -> Option<f64> {
         self.rate
-    }
-}
-
-/// How fast what was sent before the first answer arrived, as a whole. Over a fast path, the
-/// other end takes all of it at once, and acknowledges several bursts together. Then none of
-/// these tell anything by themselves.
-#[derive(Default)]
-struct FirstFlight {
-    /// When the newest packet of the first acknowledgement left and arrived, and how much had
-    /// arrived by then.
-    from: Option<(Time, Time, u64)>,
-    /// The path carries at least this much.
-    least: Option<f64>,
-    /// And no more, as it took much longer to arrive than to send.
-    link: Option<f64>,
-}
-
-impl FirstFlight {
-    /// A packet that had left at `sent` arrived `at` that time, with so much `delivered`.
-    fn add(&mut self, sent: Time, at: Time, delivered: u64) {
-        let (left, from, before) = *self.from.get_or_insert((sent, at, delivered));
-        let (time, bytes) = (at.saturating_sub(from), delivered - before);
-        // A few packets can arrive together that were sent apart.
-        if from == 0 || time == 0 || bytes < LEAST_OF_FLIGHT {
-            return;
-        }
-        let rate = bytes as f64 * SECOND as f64 / time as f64;
-        let is_slowed = time > 2 * sent.saturating_sub(left);
-        (self.least, self.link) = (Some(rate), Some(rate).filter(|_| is_slowed));
     }
 }
 

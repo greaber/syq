@@ -62,6 +62,9 @@ impl Bound {
             let (token, session, pacing) =
                 (token.clone(), descriptor_session.clone(), pacing.clone());
             let (checker, arriving) = (checker.clone(), arriving.clone());
+            if let Some(arriving) = &arriving {
+                arriving.open();
+            }
             let served = live.clone();
             let started = std::thread::Builder::new().spawn(move || {
                 let served_as = (checker, arriving);
@@ -89,55 +92,39 @@ impl Bound {
     }
 }
 
-/// A listener that a Hello asked for. Its answer tells the client where that is, and also the
-/// secret, as others may see the Hello.
-pub(super) struct Early {
-    bound: Bound,
-    client_ports: Vec<u16>,
-    pub(super) told: crate::proto::EarlyUdpListener,
-}
-
-impl Early {
-    /// None if there is none. Then the client asks again when it needs one, and hears why.
-    pub(super) fn new(asked: crate::proto::EarlyUdp, loopback_only: bool) -> Option<Self> {
-        #[cfg(debug_assertions)]
-        if std::env::var_os("SYQ_TEST_NO_EARLY_UDP").is_some() {
-            return None;
-        }
-        let bound = Bound::new((asked.port_lo, asked.port_hi), loopback_only).ok()?;
-        let random = crate::tcp_records::random_bytes;
-        let told = crate::proto::EarlyUdpListener {
-            port: bound.port,
-            secret: random(udp::SECRET_LEN),
-            token: random(16),
-        };
-        // It has no use for more.
-        let client_ports = asked.client_ports.into_iter().take(2).collect();
-        Some(Self {
-            bound,
-            client_ports,
-            told,
-        })
-    }
-
-    pub(super) fn listen(
-        self,
-        debug: bool,
-        descriptor_session: DescriptorSessionSlot,
-        arriving: Arc<crate::fsops::arriving::Arriving>,
-    ) -> Result<()> {
-        let crate::proto::EarlyUdpListener { secret, token, .. } = self.told;
-        let served_as = (None, descriptor_session);
-        let ports = &self.client_ports;
-        self.bound.listen(
-            (&secret, token),
-            ports,
-            debug,
-            None,
-            served_as,
-            Some(arriving),
-        )
-    }
+/// Open a listener that a Hello asked for, which can bring files that are `arriving`. The answer
+/// tells the client where that is, and also the secret, as others may see the Hello. If it
+/// fails, the client asks again when it needs one, and hears why.
+pub(super) fn listen_early(
+    asked: crate::proto::EarlyUdp,
+    loopback_only: bool,
+    debug: bool,
+    descriptor_session: DescriptorSessionSlot,
+    arriving: Arc<crate::fsops::arriving::Arriving>,
+) -> Result<crate::proto::EarlyUdpListener> {
+    #[cfg(debug_assertions)]
+    anyhow::ensure!(
+        std::env::var_os("SYQ_TEST_NO_EARLY_UDP").is_none(),
+        "no UDP in this test"
+    );
+    let bound = Bound::new((asked.port_lo, asked.port_hi), loopback_only)?;
+    let random = crate::tcp_records::random_bytes;
+    let told = crate::proto::EarlyUdpListener {
+        port: bound.port,
+        secret: random(udp::SECRET_LEN),
+        token: random(16),
+    };
+    // It has no use for more.
+    let client_ports = &asked.client_ports[..asked.client_ports.len().min(2)];
+    bound.listen(
+        (&told.secret, told.token.clone()),
+        client_ports,
+        debug,
+        None,
+        (None, descriptor_session),
+        Some(arriving),
+    )?;
+    Ok(told)
 }
 
 /// Tests of a firewall: for how many milliseconds it remembers whom it let in,
@@ -211,20 +198,24 @@ pub(super) fn receive_files<R: Read>(
         bail!("no files are to come over this connection");
     };
     stream.set_read_deadline(None);
-    let arrived = move || stream.report().counters.packets_received;
-    anyhow::ensure!(arriving.begin(arrived), "nobody waits for these files");
+    let (counts, stops) = (stream.clone(), stream.clone());
+    let begins = arriving.begin(
+        move || counts.report().counters.packets_received,
+        move || stops.abort(),
+    );
+    anyhow::ensure!(begins, "nobody waits for these files");
     let connection = crate::fsops::arriving::Connection(arriving);
-    reader.set_limit(MAX_FRAME);
+    reader.set_limit(crate::fsops::arriving::MOST_TOGETHER);
+    reader.charge_expansion(crate::wire_budget::ExpansionCharge {
+        budget: crate::wire_budget::ExpansionBudget::shared(),
+        closed: Box::new(move || stream.is_closed()),
+    });
     // It ends without a word.
     while let Ok(message) = reader.read_budgeted::<Request>() {
-        let goes_on = match message.into_parts() {
-            (Request::NamesAhead(names), hold) => connection.0.tell(names, hold),
-            (Request::FilesAhead(files), hold) => {
-                !files.is_empty() && connection.0.add(files, hold)
-            }
-            _ => bail!("unexpected request on a connection for files"),
+        let (Request::FilesAhead(files), hold) = message.into_parts() else {
+            bail!("unexpected request on a connection for files");
         };
-        if !goes_on {
+        if files.is_empty() || !connection.0.add(files, hold) {
             break;
         }
     }

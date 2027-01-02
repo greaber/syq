@@ -24,8 +24,8 @@ use crate::scan::Peeked;
 /// paths that are looked up together.
 pub(super) const ENTRIES: usize = 2048;
 const PATH_BYTES: usize = 64 << 10;
-/// The same if the files can leave together with them. Most of each path is as in the one
-/// before, and takes little on the way.
+/// The same if the files can leave at once. Most of each path is as in the one before, and
+/// takes little on the way.
 const PATH_BYTES_TO_SEND: usize = 512 << 10;
 
 /// The most that these paths take on the way. Together with the requests
@@ -231,38 +231,28 @@ pub(super) fn scan_ahead(
         names.unchanged = Some(crate::proto::stamps(unchanged.into_iter()));
     }
     let most = if again { SENT_BYTES_AGAIN } else { SENT_BYTES };
-    // If the files leave together with these names, it does not matter that there are more.
-    let goes_over_udp = |offer: &&ahead::Offer| offer.over_udp.is_some() && !again;
-    let over_udp = telling.ahead.as_ref().filter(goes_over_udp);
-    if sent > most && (over_udp.is_none() || sent > SENT_BYTES_AGAIN) {
-        return None;
-    }
     // Only the names would be sent later in any case.
     let few = sent + stamps <= SENT_BYTES || again && stamps <= SENT_BYTES / 4;
     let room = most.checked_sub(sent + stamps).filter(|_| few);
+    let choose = |offer: &ahead::Offer, goes| {
+        offer.choose(&directories, &others, &names, sent + stamps, goes)
+    };
+    // Files that go over UDP save more than it costs if the names take another round trip.
+    let over_udp = (telling.ahead.as_ref())
+        .filter(|_| sent <= SENT_BYTES_AGAIN)
+        .and_then(|offer| choose(offer, ahead::Goes::OverUdp(room.unwrap_or(0))));
+    if over_udp.is_none() && sent > most {
+        return None;
+    }
+    let hashes = over_udp.is_some() || room.is_some();
+    let chosen = over_udp.or_else(|| choose(telling.ahead.as_ref()?, ahead::Goes::Within(room?)));
     names.hashing = telling
         .hash_block
-        .filter(|_| room.is_some())
+        .filter(|_| hashes)
         .map(|block| HashingAhead {
             block,
             most: time_for_hashing(dst.timed_round_trip()),
         });
-    let choose = |offer: &ahead::Offer, taken, room| {
-        offer.choose(&directories, &others, &names, (taken, room))
-    };
-    let with_names = telling.ahead.as_ref().zip(room);
-    let mut chosen = with_names.and_then(|(offer, room)| choose(offer, sent + stamps, room));
-    if let Some(offer) = over_udp.filter(|_| !chosen.as_ref().is_some_and(|it| it.sends())) {
-        // The names take the same way as the files then. So the request is as short as without
-        // them if that leads nowhere.
-        let apart = choose(offer, 0, SENT_BYTES_AGAIN);
-        let fit = room.is_some();
-        chosen = apart.and_then(|it| it.and_names(fit)).or(chosen);
-    }
-    let is_apart = chosen.as_ref().is_some_and(|it| it.takes_names());
-    if sent > most && !is_apart {
-        return None;
-    }
     if names.hashing.is_none() && chosen.is_none() {
         names.sources = Vec::new();
         names.unchanged = None;

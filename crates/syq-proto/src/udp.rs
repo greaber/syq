@@ -163,9 +163,11 @@ impl Client {
     /// The same from the port of these `sockets`, which [`bind`] gave, for about so many
     /// `bytes` to the server. That can have been asked over SSH to have this port let in
     /// ([`let_in`]).
-    pub fn connect_from(&self, sockets: &[UdpSocket], bytes: u64) -> io::Result<Stream> {
-        let socket = probe::of_family(sockets, &self.address);
-        let socket = socket.ok_or(io::ErrorKind::AddrNotAvailable)?.try_clone()?;
+    #[doc(hidden)]
+    pub fn connect_from(&self, sockets: Vec<UdpSocket>, bytes: u64) -> io::Result<Stream> {
+        let mut sockets = sockets.into_iter();
+        let socket = sockets.find(|socket| probe::is_of_family(socket, &self.address));
+        let socket = socket.ok_or(io::ErrorKind::AddrNotAvailable)?;
         socket.connect(self.address)?;
         self.open_from(socket, bytes)
     }

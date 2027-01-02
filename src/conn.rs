@@ -3463,8 +3463,8 @@ impl Distance {
         self.0.may_hear_of_files()
     }
 
-    pub(crate) fn note_files_ahead(&self, heard: bool) {
-        self.0.note_files_ahead(heard);
+    pub(crate) fn note_files_unheard(&self) {
+        self.0.note_files_unheard();
     }
 
     /// A download from there ends.

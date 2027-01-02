@@ -39,6 +39,7 @@ pub struct Route {
 impl Route {
     /// One to an `address` that nobody has asked yet, with datagrams that nearly every path
     /// takes.
+    #[doc(hidden)]
     pub fn untried(address: SocketAddr, round_trip: Duration) -> Self {
         Self {
             address,
@@ -189,15 +190,13 @@ impl Sockets {
     }
 }
 
-pub(super) fn of_family<'a>(
-    sockets: &'a [UdpSocket],
-    address: &SocketAddr,
-) -> Option<&'a UdpSocket> {
-    sockets.iter().find(|socket| {
-        socket
-            .local_addr()
-            .is_ok_and(|local| local.is_ipv4() == address.is_ipv4())
-    })
+pub(super) fn is_of_family(socket: &UdpSocket, address: &SocketAddr) -> bool {
+    let local = socket.local_addr();
+    local.is_ok_and(|local| local.is_ipv4() == address.is_ipv4())
+}
+
+fn of_family<'a>(sockets: &'a [UdpSocket], address: &SocketAddr) -> Option<&'a UdpSocket> {
+    (sockets.iter()).find(|socket| is_of_family(socket, address))
 }
 
 struct Candidate {

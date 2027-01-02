@@ -1444,8 +1444,6 @@ pub(crate) enum WireRequest<Data> {
     /// Some of the files that the copy's `SentAhead` says come this way
     /// (`ConnectionRole::FilesAhead`), or none once there are no more. Not answered.
     FilesAhead(Vec<FileAhead>),
-    /// Before these: what `PrepareDestination` would say of names if there were fewer.
-    NamesAhead(Box<NamesAhead>),
     /// `ignore`: gitignore-style patterns relative to `root` (see scan.rs).
     /// `report_ignored`: also send the paths the patterns pruned (ScanIgnored).
     Scan {
@@ -2936,20 +2934,10 @@ impl GoesOn {
     }
 }
 
-/// What does not fit into the request that prepares the destination.
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub(crate) struct NamesAhead {
-    pub names: PlannedNames,
-    /// `SentAhead::directories`.
-    pub directories: Vec<DirectoryAhead>,
-}
-
 /// What the receiver has to know of files that come another way than `SentAhead`.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug)]
 pub(crate) struct FilesArriving {
     pub files: u32,
-    /// So do `NamesAhead`, and they come first, in place of what the request says.
-    pub names: bool,
     /// Where something is at the place of a larger file than this, the sender compares its
     /// blocks. So what has come is of no use.
     pub compared_above: u64,
@@ -2994,6 +2982,9 @@ pub(crate) struct DoneAhead {
     /// If the copy prunes and nothing else is left to do: what is in the
     /// directories of its sources, by the place of each.
     pub listed: Option<ListedAhead>,
+    /// It waited for files that were to come another way (`FilesArriving`), and heard nothing
+    /// from there.
+    pub unheard: bool,
 }
 
 /// What has become of a target that must be new, with its device and inode.

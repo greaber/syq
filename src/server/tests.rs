@@ -3349,7 +3349,9 @@ fn an_ordinary_copy_gets_a_udp_port_with_its_hello() {
     let authority = Arc::new(crate::restricted::tests::tcp_test_authority(
         temporary.path(),
     ));
+    let source = source_tests::approved_source(temporary.path());
     let ask = |allow_tcp, checker, udp| {
+        let compress = !matches!(checker, Some(Checker::Source { .. }));
         let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
         let served = std::thread::spawn(move || {
             serve(
@@ -3368,7 +3370,8 @@ fn an_ordinary_copy_gets_a_udp_port_with_its_hello() {
         writer
             .write_msg(&Request::Hello {
                 udp,
-                compress: true,
+                // That source does not allow it.
+                compress,
                 debug: false,
                 token: Vec::new(),
                 role: ConnectionRole::Control,
@@ -3393,8 +3396,9 @@ fn an_ordinary_copy_gets_a_udp_port_with_its_hello() {
     };
     assert_eq!(ask(true, None, None), None);
     assert_eq!(ask(false, None, asked()), None);
-    let restricted = Some(Checker::Destination(authority));
-    assert_eq!(ask(true, restricted, asked()), None);
+    for checker in [Checker::Destination(authority), source] {
+        assert_eq!(ask(true, Some(checker), asked()), None);
+    }
     let first = ask(true, None, asked()).unwrap();
     let second = ask(true, None, asked()).unwrap();
     assert!(first.port != 0 && first.secret.len() == syq_proto::udp::SECRET_LEN);
@@ -3426,4 +3430,56 @@ fn a_connection_for_files_is_refused_where_nobody_waits_for_them() {
     );
     let error = error.unwrap_err().to_string();
     assert!(error.contains("no files are to come"), "{error}");
+}
+
+/// Nothing of a connection that brings files stays once nobody wants them, even if its other end
+/// neither goes on nor hears of that.
+#[test]
+fn a_connection_for_files_that_stalls_ends_with_the_request() {
+    use crate::fsops::arriving::{Arriving, Taken};
+    use syq_proto::udp as transport;
+    let arriving = Arc::<Arriving>::default();
+    let session = DescriptorSessionSlot::default();
+    let asked = crate::proto::EarlyUdp {
+        port_lo: 0,
+        port_hi: 0,
+        client_ports: Vec::new(),
+    };
+    let told = udp::listen_early(asked, true, false, session.clone(), arriving.clone()).unwrap();
+    // The listener has one, too.
+    let idle = Arc::strong_count(&arriving);
+    let address = (std::net::Ipv4Addr::LOCALHOST, told.port).into();
+    let route = transport::Route::untried(address, Duration::from_millis(1));
+    let speeds = Default::default();
+    let client = transport::Client::new(route, &told.secret, None, speeds, || true, || ());
+    let client = client.unwrap();
+    let own = transport::bind(0, 0, true).unwrap().1;
+    let (_reader, writer) = client.connect_from(own, 1 << 20).unwrap().split();
+    let mut writer = FrameWriter::new(writer, false);
+    let mut hello = tcp_test_hello(&told.token);
+    if let Request::Hello { role, .. } = &mut hello {
+        *role = ConnectionRole::FilesAhead;
+    }
+    writer.write_msg(&hello).unwrap();
+    let file = FileAhead {
+        index: 0,
+        data: vec![1; 1000],
+        hash: [0; 32],
+        meta: Default::default(),
+    };
+    writer.write_owned(Request::FilesAhead(vec![file])).unwrap();
+    let is_busy = || Arc::strong_count(&arriving) > idle;
+    let wait_until = |what: &str, is_so: &dyn Fn() -> bool| {
+        let began = Instant::now();
+        while !is_so() {
+            assert!(began.elapsed() < Duration::from_secs(20), "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait_until("the connection did not begin", &is_busy);
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(is_busy());
+    drop(Taken(arriving.clone()));
+    wait_until("the connection did not end", &|| !is_busy());
+    session.close();
 }

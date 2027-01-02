@@ -13,11 +13,15 @@
 //! be near, nor use one that turns out to be.
 
 use super::*;
-use crate::proto::{EarlyUdp, EarlyUdpListener, FileAhead, NamesAhead};
+use crate::proto::{EarlyUdp, EarlyUdpListener, FileAhead};
 use std::net::UdpSocket;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use syq_proto::udp;
+
+/// The server closes the listener if nothing comes for half a minute. Workers that begin later
+/// than this ask for another one.
+const LASTS: Duration = Duration::from_secs(20);
 
 /// The listener of one copy.
 #[derive(Debug, Default)]
@@ -30,7 +34,8 @@ struct State {
     /// Ports of ours that the server was asked to have its firewall let in: for the probes
     /// of the way, and for the files that leave before these. None before the first Hello.
     own: Option<[OwnPort; 2]>,
-    open: Option<EarlyUdpListener>,
+    /// The listener, and when the answer came.
+    open: Option<(EarlyUdpListener, Instant)>,
 }
 
 #[derive(Debug, Default)]
@@ -75,7 +80,7 @@ impl Early {
             it.secret.len() == udp::SECRET_LEN
                 && ports.is_some_and(|ports| is_requested_port(it.port, ports))
         };
-        state.open = listener.filter(is_as_asked);
+        state.open = listener.filter(is_as_asked).map(|it| (it, Instant::now()));
     }
 
     /// For workers that want one of these `ports`: the listener, and our port that it lets in.
@@ -86,10 +91,19 @@ impl Early {
         if state.ports != Some(ports) {
             return None;
         }
-        let open = state.open.clone()?;
+        let (open, since) = state.open.clone()?;
         let [own, _] = state.own.as_mut()?;
         let own = std::mem::take(own);
-        own.number.map(|_| (open, own.sockets))
+        let is_of_use = own.number.is_some() && since.elapsed() < LASTS;
+        is_of_use.then_some((open, own.sockets))
+    }
+
+    /// Close our port for the files that leave before the workers do. None leave after this.
+    pub(crate) fn no_more_files(&self) {
+        let mut state = self.0.lock().unwrap();
+        if let Some([_, own]) = &mut state.own {
+            *own = OwnPort::default();
+        }
     }
 }
 
@@ -105,6 +119,7 @@ pub(crate) struct FilesAhead {
     writer: FrameWriter<udp::Writer>,
     stream: udp::Stream,
     client: udp::Client,
+    label: String,
 }
 
 impl FilesAhead {
@@ -112,12 +127,6 @@ impl FilesAhead {
     /// that they do not get through.
     pub(crate) fn send(&mut self, files: Vec<FileAhead>) -> Result<()> {
         Ok(self.writer.write_owned(Request::FilesAhead(files))?)
-    }
-
-    /// Send these before the files.
-    pub(crate) fn tell(&mut self, names: NamesAhead) -> Result<()> {
-        let names = Request::NamesAhead(Box::new(names));
-        Ok(self.writer.write_owned(names)?)
     }
 
     /// Whether the server has answered anything that came this way.
@@ -130,13 +139,22 @@ impl FilesAhead {
         let stream = self.stream.clone();
         move || stream.abort()
     }
+
+    /// For `--stats`.
+    pub(crate) fn stats(&self) -> TcpPairStats {
+        TcpPairStats {
+            label: self.label.clone(),
+            local: DataSocket::Udp(self.stream.clone()).stats(),
+            peer: None,
+        }
+    }
 }
 
 impl RemoteSpec {
     /// None if the copy has no listener yet, if the server is too near, or if ssh has made its
     /// connection by itself, perhaps through another machine.
     pub(crate) fn way_ahead(&self) -> Option<WayAhead> {
-        let listener = self.early_udp.0.lock().unwrap().open.clone()?;
+        let (listener, _) = self.early_udp.0.lock().unwrap().open.clone()?;
         #[cfg(debug_assertions)]
         if let Some(how) = crate::fsops::arriving::test_arrives() {
             // Its ssh is no real one. Nobody listens at port 9.
@@ -176,11 +194,12 @@ impl RemoteSpec {
             || true,
             || (),
         )?;
-        let stream = {
-            let state = self.early_udp.0.lock().unwrap();
-            let own = state.own.as_ref().context("no port for it")?;
-            client.connect_from(&own[1].sockets, bytes)?
+        let own = {
+            let mut state = self.early_udp.0.lock().unwrap();
+            let [_, own] = state.own.as_mut().context("no port for it")?;
+            std::mem::take(own)
         };
+        let stream = client.connect_from(own.sockets, bytes)?;
         let (_, writer) = stream.clone().split();
         let mut writer = FrameWriter::new(writer, compress).over(self.link.clone());
         writer.write_msg(&hello_request(
@@ -195,6 +214,7 @@ impl RemoteSpec {
             writer,
             stream,
             client,
+            label: self.label(),
         })
     }
 }
@@ -237,6 +257,14 @@ mod tests {
         assert_eq!(Some(taken), listener(47_650));
         assert!(!let_in.is_empty());
         // A second client with a port that is let in would repeat packet numbers.
+        assert!(early.take((47_600, 47_699)).is_none());
+
+        // The server may have closed it since.
+        let early = Early::default();
+        early.want((47_600, 47_699));
+        early.ask();
+        early.answered(listener(47_650));
+        early.0.lock().unwrap().open.as_mut().unwrap().1 -= LASTS;
         assert!(early.take((47_600, 47_699)).is_none());
     }
 }

@@ -103,6 +103,12 @@ fn registration(policy: &SourcePolicy) -> Request {
     }
 }
 
+/// Checks that only what is at `path` is read.
+pub(super) fn approved_source(path: &Path) -> Checker {
+    let until = Instant::now() + Duration::from_secs(30);
+    Checker::source(SourceAuthority::new(source_policy(path), until).unwrap())
+}
+
 #[test]
 fn restricted_controls_report_only_requested_capacity_after_authorization() {
     let dir = crate::test_support::tempdir().unwrap();

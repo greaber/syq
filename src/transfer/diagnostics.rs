@@ -310,7 +310,8 @@ pub(super) fn format_connection_stats(pairs: &[TcpPairStats], has_ssh_data: bool
     output
 }
 
-fn format_udp_stats(pairs: &[TcpPairStats]) -> String {
+/// The part of them about UDP, or nothing.
+pub(super) fn format_udp_stats(pairs: &[TcpPairStats]) -> String {
     let ends: Vec<&TcpSocketStats> = pairs
         .iter()
         .flat_map(|pair| [&pair.local, &pair.peer].into_iter().flatten())

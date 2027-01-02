@@ -2121,9 +2121,8 @@ fn print_timings(args: &Args, progress: &Progress) {
 const COPIED_ON_CONTROL: &str = "none (small files sent on the control connection)";
 const NO_DATA_CONNECTION: &str =
     "\n  tcp statistics: unavailable (data used the control connection)";
-/// The same if the files went along with the first request (`ahead::Feed`).
+/// If all files went along with the first request (`ahead::Feed`).
 const COPIED_AHEAD: &str = "1 over UDP (small files sent along with the first request)";
-const NO_TCP_CONNECTION: &str = "\n  tcp statistics: unavailable (data used UDP)";
 
 /// The `--stats` block after the summary line: the counters that line
 /// renders, plus how the data travelled. `connections` and `tcp_stats` come
@@ -3925,6 +3924,8 @@ fn run_transfer(
         Arc::new(Mutex::new(Vec::new()));
     let connect_after_file_plan = Arc::new(AtomicBool::new(false));
     let transport_stats: Arc<Mutex<Vec<TcpPairStats>>> = Arc::new(Mutex::new(Vec::new()));
+    // How many files the receiver has published that came over UDP with the first request.
+    let over_udp_ahead = std::cell::Cell::new(0);
     let any_connected = Arc::new(AtomicBool::new(false));
     let spawn_worker: Arc<dyn Fn(usize) + Send + Sync> = {
         let (
@@ -5157,7 +5158,6 @@ fn run_transfer(
                 directories: ahead.directories.clone(),
                 new_target: ahead.new_target,
                 files: files.unwrap_or_default(),
-                over_udp: ahead.arriving.is_some(),
             });
             // Only file data is paced, as in the workers' connections.
             let budget = transport_budget.as_ref();
@@ -5165,18 +5165,19 @@ fn run_transfer(
             let paced = budget
                 .map(|budget| dst_ctl.pace_outgoing(budget.clone(), Arc::downgrade(&sched)))
                 .transpose()?;
-            let (mut ahead, mut told_names) = (ahead, names.clone());
-            let feed = feed.map(|mut feed| {
-                feed.take_names(&mut told_names, &mut ahead);
-                feed
-            });
-            let feeding = real_remote_spec(&dst_ep).zip(feed);
-            let feeding = feeding.map(|(spec, feed)| feed.open(spec, args.compress));
-            // If that fails, the next copy need not try it either.
-            let cannot_send = matches!(feeding, Some(None)).then_some(false);
-            let feeding = feeding.flatten();
-            let (prepared, heard) = std::thread::scope(|scope| {
+            let spec = real_remote_spec(&dst_ep);
+            let feeding = spec.zip(feed);
+            let feeding = feeding.and_then(|(spec, feed)| feed.open(spec, args.compress));
+            if let Some(spec) = spec {
+                spec.early_udp.no_more_files();
+            }
+            let mut ahead = ahead;
+            if let (None, Some(ahead)) = (&feeding, &mut ahead) {
+                ahead.arriving = None;
+            }
+            let (prepared, fed) = std::thread::scope(|scope| {
                 let end = feeding.as_ref().map(ahead::Feeding::end);
+                let shown = feeding.as_ref().map(|it| it.show(&progress, scope));
                 let (source, opts) = (&mut src_ctl, &opts);
                 let fed = feeding.and_then(|feeding| {
                     let roots = source_roots.get().expect("source roots registered");
@@ -5195,14 +5196,14 @@ fn run_transfer(
                         mode: new_directory_mode,
                         require_absent: root_create_condition == TargetCondition::Absent,
                     }),
-                    (told_names, ahead),
+                    (names.clone(), ahead),
                 );
+                drop(shown);
                 // What is still on its way came in vain.
                 if let Some(end) = end {
                     end();
                 }
-                let fed = fed.and_then(|fed| fed.join().ok());
-                (prepared, fed.map(|fed| fed.is_heard()).or(cannot_send))
+                (prepared, fed.and_then(|fed| fed.join().ok()))
             });
             if let Some(paced) = paced {
                 dst_ctl.end_outgoing_pacing(paced);
@@ -5210,10 +5211,15 @@ fn run_transfer(
             prepared.map(|mut prepared| {
                 let selected = prepared.selected.as_mut();
                 let done = selected.and_then(|selected| selected.ahead.take());
-                // So the next copy need not wait for nothing.
-                if let (Some(heard), Some(spec)) = (heard, real_remote_spec(&dst_ep)) {
-                    let has_come = done.as_ref().is_some_and(|done| !done.files.is_empty());
-                    spec.distance().note_files_ahead(heard || has_come);
+                if let (Some(fed), Some(done), Some(spec)) = (&fed, &done, spec) {
+                    // So the next copy need not wait for nothing.
+                    if done.unheard && !fed.is_heard() {
+                        spec.distance().note_files_unheard();
+                    }
+                    if !done.files.is_empty() {
+                        over_udp_ahead.set(done.files.len() as u64);
+                        transport_stats.lock().unwrap().push(fed.stats());
+                    }
                 }
                 let found = prepared.selected.as_mut().and_then(|s| s.found.take());
                 let is_root = prepared.selected.as_ref().is_none_or(|s| s.is_root);
@@ -7587,9 +7593,16 @@ fn run_transfer(
                     if args.verbose >= 2 && !args.quiet {
                         crate::output::diagnostic!(
                             "syq: small copy: {}",
-                            match opts.done_ahead.went_over_udp() {
-                                true => "files went over UDP along with the first request",
-                                false => "one worker sends the files on the control connection",
+                            match (over_udp_ahead.get(), file_jobs as u64) {
+                                (0, _) => "one worker sends the files on the control connection".into(),
+                                (ahead, all) => format!(
+                                    "{ahead} of {all} files went over UDP along with the first request{}",
+                                    if ahead < all {
+                                        ", and one worker sends the others on the control connection"
+                                    } else {
+                                        ""
+                                    }
+                                ),
                             }
                         );
                     }
@@ -8133,7 +8146,6 @@ fn run_transfer(
                     && !opts.dry_run
                     && !any_connected.load(Relaxed));
         let connections = match &tuned {
-            _ if on_control && opts.done_ahead.went_over_udp() => COPIED_AHEAD.to_owned(),
             _ if on_control => COPIED_ON_CONTROL.to_owned(),
             // Its worker is the only one, and has opened another one.
             _ if was_lost => "1 (instead of the control connection)".to_owned(),
@@ -8150,20 +8162,32 @@ fn run_transfer(
             ),
             None => connections.get().to_string(),
         };
+        let ahead = over_udp_ahead.get();
+        let all_ahead = on_control && ahead > 0 && ahead == progress.files_done.load(Relaxed);
+        let connections = match ahead {
+            0 => connections,
+            _ if all_ahead => COPIED_AHEAD.to_owned(),
+            _ => format!(
+                "1 over UDP for {} sent along with the first request, then {connections}",
+                count_label(ahead, "file", "files")
+            ),
+        };
         let has_ssh_data = was_lost || [&src_ep, &dst_ep].into_iter().any(|endpoint| {
             matches!(endpoint, Endpoint::Remote(spec) if !spec.local_process && spec.data_transport() == DataTransport::Ssh)
         });
-        let tcp_stats = if on_control && opts.done_ahead.went_over_udp() {
-            NO_TCP_CONNECTION.to_owned()
+        let stats = transport_stats.lock().unwrap();
+        let tcp_stats = if all_ahead {
+            format_connection_stats(&stats, false)
         } else if on_control {
-            NO_DATA_CONNECTION.to_owned()
+            format!("{}{NO_DATA_CONNECTION}", format_udp_stats(&stats))
         } else if sent_nothing {
             "\n  tcp statistics: unavailable (no data was sent)".to_owned()
         } else if !args.route.file_paths.is_empty() {
             "\n  tcp statistics: unavailable (explicit data path)".to_owned()
         } else {
-            format_connection_stats(&transport_stats.lock().unwrap(), has_ssh_data)
+            format_connection_stats(&stats, has_ssh_data)
         };
+        drop(stats);
         print_statistics(&opts, &progress, &connections, &tcp_stats);
     }
     if opts.dry_run && !args.quiet && !aborted && !args.output.suppress_summary {

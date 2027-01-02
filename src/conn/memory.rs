@@ -442,9 +442,6 @@ impl Memory {
         if known.map(|it| it.thin) != now.map(|it| it.thin) {
             self.note(|facts| facts.afar = now);
         }
-        if it_can {
-            self.note_files_ahead(true);
-        }
     }
 
     /// Whether files that go to the server over UDP at once may get there, as far as is known.
@@ -452,12 +449,10 @@ impl Memory {
         !self.facts.files_unheard.is_some_and(|it| it.is_within(DAY))
     }
 
-    /// Whether it `heard` of some.
-    pub(super) fn note_files_ahead(&self, heard: bool) {
-        // Not with every copy.
-        if self.may_hear_of_files() != heard {
-            self.note(|facts| facts.files_unheard = (!heard).then(Moment::now));
-        }
+    /// It heard nothing of some. That UDP gets through to workers says nothing else, as these
+    /// can have found another address, or another port at this end.
+    pub(super) fn note_files_unheard(&self) {
+        self.note(|facts| facts.files_unheard = Some(Moment::now()));
     }
 
     /// Whether a download ended so lately that the login still sends as much at once as it did
@@ -1195,19 +1190,15 @@ mod tests {
     }
 
     #[test]
-    fn files_go_ahead_again_after_a_day_or_once_udp_gets_through() {
+    fn files_go_ahead_again_after_a_day() {
         let cache = crate::test_support::tempdir().unwrap();
         let look_up = || Memory::for_test(cache.path(), "box");
         assert!(look_up().may_hear_of_files());
-        look_up().note_files_ahead(true);
-        // Nothing is written for what is usual.
-        assert!(look_up().place.unwrap().read().is_none());
-        look_up().note_files_ahead(false);
+        look_up().note_files_unheard();
+        assert!(!look_up().may_hear_of_files());
+        look_up().note_udp_from_afar(true, None);
         assert!(!look_up().may_hear_of_files());
         shift(&look_up(), -seconds(DAY));
-        assert!(look_up().may_hear_of_files());
-        look_up().note_files_ahead(false);
-        look_up().note_udp_from_afar(true, None);
         assert!(look_up().may_hear_of_files());
     }
 

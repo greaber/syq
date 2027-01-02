@@ -757,7 +757,7 @@ fn print_report(part: usize) {
     }
 }
 
-/// Follow one copy: `SIM="megabits,round trip ms,queue ms,loss,MiB,connections"`, or the
+/// Follow one copy: `SIM="megabits,round trip ms,queue ms,loss,MiB"`, or the
 /// name of a hard path.
 #[test]
 #[ignore = "prints a trace"]
@@ -784,12 +784,9 @@ fn trace() {
     )
     .loss(part[3]);
     copy.trace = true;
-    copy.connections = part
-        .get(5)
-        .map_or(copy.connections, |count| *count as usize);
     let outcome = copy.run();
     println!(
-        "{:.3}s, {:.1}% of the path",
+        "{:.2}s, {:.1}% of the path",
         outcome.seconds,
         100.0 * outcome.rate / best(part[0], part[3])
     );
@@ -2089,32 +2086,22 @@ fn a_wrong_speed_costs_little() {
 }
 
 /// Where one connection carries all of a small copy, and the sender knows from the start how much
-/// that is, it takes fewer round trips, and no longer on a slow path.
+/// that is, it need not wait for room at the other end.
 #[test]
-fn what_is_known_from_the_start_takes_fewer_round_trips() {
-    // Megabits, the round trip and the queue in milliseconds, KiB, how many round trips that
-    // takes at most, and how many fewer at least than without knowing.
-    for (megabits, round_trip, queue, size, most, fewer) in [
-        (4352.0, 112, 50, 2048, 2.2, 0.5),
-        (1000.0, 50, 20, 2048, 2.3, 0.5),
-        (1000.0, 112, 20, 400, 1.7, 0.0),
-        (100.0, 112, 100, 2048, 4.0, 0.0),
-        (100.0, 50, 20, 400, 2.5, 0.0),
-        (50.0, 50, 100, 2048, 9.0, 0.0),
-        (20.0, 112, 100, 400, 4.0, 0.0),
-    ] {
+fn what_is_known_from_the_start_takes_less_time() {
+    for (megabits, fewer) in [(4352.0, 0.3), (1000.0, 0.3), (100.0, 0.0), (20.0, 0.0)] {
         let run = |expected| {
-            let times = [round_trip, queue].map(|time| time * MILLISECOND);
-            let mut copy = Copy::new(size << 10, megabits, times[0], times[1]);
+            let round_trip = 112 * MILLISECOND;
+            let mut copy = Copy::new(2 << 20, megabits, round_trip, 50 * MILLISECOND);
             (copy.connections, copy.expected) = (1, expected);
             let outcome = copy.run();
             assert_eq!(outcome.failed, None);
-            outcome.seconds * 1000.0 / round_trip as f64
+            outcome.seconds * SECOND as f64 / round_trip as f64
         };
         let (usual, known) = (run(false), run(true));
         assert!(
-            known < most && known < usual - fewer + 0.1,
-            "{size} KiB at {megabits} Mbit/s, {round_trip} ms, {queue} ms queue: {known:.2} round trips, {usual:.2} without knowing"
+            known <= usual - fewer,
+            "{megabits} Mbit/s: {known:.2} round trips, {usual:.2} without knowing"
         );
     }
 }

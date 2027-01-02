@@ -1622,7 +1622,22 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
     // Only a copy's own control connection asks for it, and one with a grant may not.
     let early_udp = asked_for_udp
         .filter(|_| is_control && over_ssh && allow_tcp && checker.is_none())
-        .and_then(|asked| udp::Early::new(asked, loopback_only));
+        .and_then(|asked| {
+            let arriving = Arc::<crate::fsops::arriving::Arriving>::default();
+            let session = descriptor_session.clone();
+            match udp::listen_early(asked, loopback_only, debug, session, arriving.clone()) {
+                Ok(told) => {
+                    ops.arriving = Some(arriving);
+                    Some(told)
+                }
+                Err(error) => {
+                    if debug {
+                        crate::output::diagnostic!("syq server (udp): {error:#}");
+                    }
+                    None
+                }
+            }
+        });
     // Configure the data phase before acknowledging Hello. The peer may
     // send its final requests and close as soon as it sees HelloOk.
     if let Some(socket) = &data_socket {
@@ -1642,18 +1657,8 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         platform: crate::identity::platform(),
         supports_confined_socket_nodes: crate::identity::supports_confined_socket_nodes(),
         ssh_worker_ticket: if is_control { ssh_worker_ticket } else { None },
-        udp: early_udp.as_ref().map(|early| early.told.clone()),
+        udp: early_udp,
     })?;
-    if let Some(early) = early_udp {
-        // The client waits for the answer, and needs some time to send something there.
-        let arriving = Arc::<crate::fsops::arriving::Arriving>::default();
-        ops.arriving = Some(arriving.clone());
-        if let Err(error) = early.listen(debug, descriptor_session.clone(), arriving) {
-            if debug {
-                crate::output::diagnostic!("syq server (udp): {error:#}");
-            }
-        }
-    }
 
     if let Some(pending) = handshake_pending {
         pending.store(false, std::sync::atomic::Ordering::Release);

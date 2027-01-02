@@ -2882,7 +2882,6 @@ impl FsOps {
             | Request::TcpListen { .. }
             | Request::UdpListen { .. }
             | Request::FilesAhead(_)
-            | Request::NamesAhead(_)
             | Request::ListDir { .. }
             | Request::NativeMap(_)
             | Request::NativeFind(_)
