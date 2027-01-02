@@ -262,6 +262,8 @@ struct Faults {
     /// temporary object once that is there.
     before_put: Option<Change>,
     before_rename: Option<Change>,
+    /// The same right after the next part is copied inside the store.
+    after_part_copy: Option<Change>,
     /// Copies can name a version that was replaced right before.
     keeps_versions: bool,
     /// So many requests of these kinds are carried out, but answered with an error:
@@ -1235,6 +1237,31 @@ fn serve_store(
                 object.etag = format!("\"{}\"", md5_hex(&object.body));
             }
             reply(&mut socket, status, &fields, &bytes, false);
+        }
+        "PUT" if headers.contains_key("x-amz-copy-source-range") => {
+            let named = percent_encoding::percent_decode_str(&headers["x-amz-copy-source"]);
+            let named = named.decode_utf8().unwrap().into_owned();
+            let (bucket, key) = named.split_once('/').unwrap();
+            let range = headers["x-amz-copy-source-range"].strip_prefix("bytes=");
+            let (from, to) = range.unwrap().split_once('-').unwrap();
+            let range = from.parse().unwrap()..to.parse::<usize>().unwrap() + 1;
+            let mut state = state.lock().unwrap();
+            let source = &state.objects[&(bucket.to_owned(), key.to_owned())];
+            assert_eq!(headers["x-amz-copy-source-if-match"], source.etag);
+            let part = source.body[range].to_vec();
+            let etag = format!("\"{}\"", md5_hex(&part));
+            let upload = state.uploads.get_mut(&query["uploadId"]).unwrap();
+            let number = query["partNumber"].parse().unwrap();
+            upload.parts.insert(number, part);
+            if let Some(change) = faults.lock().unwrap().after_part_copy.take() {
+                change(&mut state);
+            }
+            drop(state);
+            let result = format!(
+                "<CopyPartResult><ETag>{}</ETag></CopyPartResult>",
+                xml_escape(&etag)
+            );
+            reply(&mut socket, 200, &[], result.as_bytes(), false);
         }
         "PUT" if query.contains_key("partNumber") => {
             let number: u32 = query["partNumber"].parse().unwrap();

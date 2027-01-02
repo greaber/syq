@@ -193,3 +193,90 @@ fn cloudflare_keeps_an_object_that_appears_before_the_copy() {
         b"theirs"
     );
 }
+
+/// Tigris takes long to copy a large object in one request, so its parts go at the same time.
+/// What only one request can copy goes in one, and so does what a later copy could not
+/// recognize with the other ETag that it gets from parts.
+#[test]
+fn tigris_copies_a_large_object_of_syq_in_parts() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let big: &'static [u8] = vec![b'x'; 6 << 20].leak();
+    let objects: [Seed<'_>; 2] = [
+        ("data", "tree/others", big, &[]),
+        ("data", "tree/small", b"small", &[]),
+    ];
+    let store = store_at("t3.storage.dev", &objects, &[]);
+    std::fs::write(temp.path().join("ours"), big).unwrap();
+    let run = |args: &[&str]| {
+        store.0.clear_log();
+        let mut command = syq(temp.path());
+        configure(&mut command, &store.0, &store.0);
+        let output = command
+            .env("SYQ_TEST_S3_KNOWN_AS", &store.1)
+            .env("SYQ_TEST_S3_TIGRIS_WHOLE_COPY", "1000000")
+            .args(["cp", "--no-progress"])
+            .args(args)
+            .capture_output()
+            .unwrap();
+        assert!(output.status.success(), "{}", output_text(&output));
+        // What was copied in parts, and what in one request.
+        let log = store.0.log();
+        let copies = log.iter().filter(|request| request.copy_source().is_some());
+        let (parts, whole): (Vec<_>, Vec<_>) =
+            copies.partition(|request| request.query.contains_key("uploadId"));
+        [parts, whole].map(|copies| {
+            let mut keys: Vec<_> = copies.iter().map(|copy| copy.key.clone()).collect();
+            keys.sort();
+            keys
+        })
+    };
+    run(&["ours", "--to", "src://data", "--into", "tree"]);
+    let source = store.0.object("data", "tree/ours").unwrap();
+    let [parts, whole] = run(TREE);
+    assert_eq!(parts, ["tree/ours"]);
+    assert_eq!(whole, ["tree/others", "tree/small"]);
+    let copy = store.0.object("backup", "tree/ours").unwrap();
+    assert!(copy.body == source.body && copy.etag != source.etag);
+    assert_eq!(syq_metadata(&copy), syq_metadata(&source));
+    // All are recognized.
+    assert_eq!(run(TREE), [vec![String::new(); 0], vec![]]);
+    // The user's size is for all.
+    let sized = [&["--performance-tuning", "s3-part-size=5M"], TREE].concat();
+    store.0.remove("backup", "tree/ours");
+    store.0.remove("backup", "tree/others");
+    let [parts, whole] = run(&sized);
+    assert_eq!(
+        parts,
+        ["tree/others", "tree/others", "tree/ours", "tree/ours"]
+    );
+    assert!(whole.is_empty(), "{whole:?}");
+}
+
+/// An object that is replaced while its parts are copied is not taken for the one that was
+/// planned.
+#[test]
+fn tigris_copies_no_parts_of_another_object() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let store = store_at("t3.storage.dev", &[], &[]);
+    std::fs::write(temp.path().join("file"), vec![b'x'; 6 << 20]).unwrap();
+    let run = |args: &[&str]| {
+        let mut command = syq(temp.path());
+        configure(&mut command, &store.0, &store.0);
+        command
+            .env("SYQ_TEST_S3_KNOWN_AS", &store.1)
+            .env("SYQ_TEST_S3_TIGRIS_WHOLE_COPY", "1000000")
+            .args(["cp", "--no-progress"])
+            .args(args)
+            .capture_output()
+            .unwrap()
+    };
+    let output = run(&["file", "--to", "src://data", "--as", "tree/big"]);
+    assert!(output.status.success(), "{}", output_text(&output));
+    store.0.faults.lock().unwrap().after_part_copy = Some(|state| replace(state, "data"));
+    let output = run(TREE);
+    let text = output_text(&output);
+    assert_eq!(output.status.code(), Some(23), "{text}");
+    assert!(text.contains("changed"), "{text}");
+    assert!(store.0.object("backup", "tree/big").is_none(), "{text}");
+    assert!(store.0.state.lock().unwrap().uploads.is_empty(), "{text}");
+}

@@ -217,6 +217,16 @@ enum CopyPreparation {
     Rename(Box<Rename>),
 }
 
+/// The largest object that Tigris copies in one request, if syq has the choice. MEASURED
+fn tigris_whole_copy() -> u64 {
+    // Tests copy no objects of this size.
+    #[cfg(debug_assertions)]
+    if let Ok(bytes) = std::env::var("SYQ_TEST_S3_TIGRIS_WHOLE_COPY") {
+        return bytes.parse().expect("bytes");
+    }
+    256 << 20
+}
+
 impl Engine {
     pub(super) fn copy_error(&self, error: anyhow::Error) -> anyhow::Error {
         if self.options.route.is_server_copy()
@@ -1048,15 +1058,13 @@ impl Engine {
             let source = (source_bucket, source.key.as_str());
             slot.run(copy.name_version(&self.client, source)).await?;
         }
-        if source.size > self.copy_request_limit(source.size) {
-            if self.options.is_tigris() {
-                // It is not known whether that keeps to a version in the copy of a part.
-                anyhow::ensure!(
-                    self.options.source_version.is_none(),
-                    "--s3-version-id: syq can't be sure that Tigris copies this version of an object that is too large for one request; download it, and upload it from there"
-                );
-                copy.check_last(source_bucket, &source, &self.options.bucket);
-            }
+        let too_large = source.size > self.copy_request_limit(source.size);
+        if too_large || self.copies_sooner_in_parts(&source, &source_head) {
+            // It is not known whether Tigris keeps to a version in the copy of a part.
+            anyhow::ensure!(
+                self.options.source_version.is_none() || !self.options.is_tigris(),
+                "--s3-version-id: syq can't be sure that Tigris copies this version of an object that is too large for one request; download it, and upload it from there"
+            );
             let selected_tags = if self.args.storage.metadata.tags {
                 Some(
                     self.selected_tags(source_bucket, &source.key, &source_head, false)
@@ -1067,14 +1075,25 @@ impl Engine {
             };
             let slot = self.tuning.requests.acquire().await;
             self.check_cancelled()?;
-            slot.run(copy.start_multipart(
-                &self.client,
-                &self.options.bucket,
-                self.part_size(source.size),
-                headers,
-                self.source_tagging(&source, &desired_head, selected_tags.as_deref()),
-            ))
-            .await?;
+            let tagging = self.source_tagging(&source, &desired_head, selected_tags.as_deref());
+            // A single request copies tags that syq may not read.
+            let tagging = match slot.run(tagging).await {
+                Err(error) if too_large => return Err(error),
+                tagging => tagging.ok(),
+            };
+            if let Some(tagging) = tagging {
+                if self.options.is_tigris() {
+                    copy.check_last(source_bucket, &source, &self.options.bucket);
+                }
+                slot.run(copy.start_multipart(
+                    &self.client,
+                    &self.options.bucket,
+                    self.part_size(source.size),
+                    headers,
+                    async { Ok(tagging) },
+                ))
+                .await?;
+            }
         }
         if self.authorization.is_some() {
             if let Err(error) = self.authorize_requests(copy.requests()).await {
@@ -1083,6 +1102,19 @@ impl Engine {
             }
         }
         Ok(CopyPreparation::Ready(Box::new(copy)))
+    }
+
+    /// Whether the service copies an object sooner in parts, though one request would do.
+    fn copies_sooner_in_parts(&self, source: &Object, head: &HeadObjectOutput) -> bool {
+        self.options.is_tigris()
+            && self.options.automatic_part_size
+            && source.size > tigris_whole_copy()
+            // Only a single request can copy a certain version, or what HEAD leaves out.
+            && self.options.source_version.is_none()
+            && head.missing_meta().unwrap_or(0) == 0
+            // The copy gets another ETag. Without a stored time, later copies couldn't tell
+            // that it has the same contents, and would copy it each time.
+            && source.metadata.is_some()
     }
 
     /// The single CopyObject request, and the headers CreateMultipartUpload
