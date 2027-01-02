@@ -347,11 +347,11 @@ async fn a_burst_uses_one_stream_per_full_group_and_a_final_short_group() {
 /// that may fail. It does not do so because its link is slow.
 #[tokio::test(start_paused = true)]
 async fn a_helper_gives_up_what_does_not_move() {
-    for query in ["?partNumber=1&uploadId=u", ""] {
-        a_helper_gives_it_up(query).await;
+    for (query, pieces) in [("?partNumber=1&uploadId=u", 4), ("", 4), ("", 0)] {
+        a_helper_gives_it_up(query, pieces).await;
     }
 }
-async fn a_helper_gives_it_up(query: &str) {
+async fn a_helper_gives_it_up(query: &str, pieces: usize) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let (client, mut streams) = link().await;
@@ -363,7 +363,7 @@ async fn a_helper_gives_it_up(query: &str) {
         ] {
             let mut conn = BufReader::new(listener.accept().await.unwrap().0);
             header(&mut conn).await;
-            conn.read_exact(&mut vec![0; 4 << 20]).await.unwrap();
+            conn.read_exact(&mut vec![0; pieces << 20]).await.unwrap();
             conn.write_all(answer.as_bytes()).await.unwrap();
             if answer.is_empty() {
                 std::future::pending::<()>().await;
@@ -380,18 +380,21 @@ async fn a_helper_gives_it_up(query: &str) {
         std::future::pending::<()>().await;
     };
     let send = || async {
-        let pieces = futures_util::stream::unfold(0, |sent| async move {
+        let slowly = futures_util::stream::unfold(0, move |sent| async move {
             tokio::time::sleep(std::time::Duration::from_secs(100)).await;
             let piece = Frame::data(Bytes::from(vec![0; 1 << 20]));
-            (sent < 4).then_some((Ok::<_, std::io::Error>(piece), sent + 1))
+            (sent < pieces).then_some((Ok::<_, std::io::Error>(piece), sent + 1))
         });
-        let pieces = futures_util::StreamExt::fuse(pieces);
-        let body = http_body_util::StreamBody::new(pieces);
+        let slowly = futures_util::StreamExt::fuse(slowly);
+        let body = match pieces {
+            0 => SdkBody::empty(),
+            _ => SdkBody::from_body_1_x(http_body_util::StreamBody::new(slowly)),
+        };
         let upload = Request::put(format!("{endpoint}/bucket/a{query}"))
-            .header("content-length", 4 << 20)
+            .header("content-length", pieces << 20)
             // It has failed once before.
             .extension(Doubled(1))
-            .body(SdkBody::from_body_1_x(body))
+            .body(body)
             .unwrap();
         let began = tokio::time::Instant::now();
         let sent = individual(client.clone(), upload, Pool::Usual).await;
@@ -410,7 +413,8 @@ async fn a_helper_gives_it_up(query: &str) {
     assert!(error.is_timeout(), "{error:?}");
     let text = format!("{:?}", anyhow::Error::from(error));
     assert!(text.contains("there was no answer for 60 s"), "{text}");
-    assert!((460..520).contains(&seconds), "{seconds}");
+    let sent = pieces as u64 * 100;
+    assert!((sent + 60..sent + 120).contains(&seconds), "{seconds}");
 }
 
 #[tokio::test]

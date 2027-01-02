@@ -40,7 +40,7 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
 };
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     error::Error,
     future::Future,
     net::SocketAddr,
@@ -442,26 +442,40 @@ impl Doubled {
 
 /// How many bytes the last uploads had, and how long the service has taken to answer them. For
 /// parts, that is since a connection has taken all of them. One without an answer counts like one
-/// that took as long.
+/// that took as long. Many tiny ones must not push out what is known of larger ones, so there are
+/// the last ones of each [`size`].
 #[derive(Debug, Default)]
-pub(in crate::s3) struct Answers(Mutex<VecDeque<(u64, Duration)>>);
+pub(in crate::s3) struct Answers(Mutex<BTreeMap<u32, VecDeque<(u64, Duration)>>>);
+/// So many of them.
+const LAST: usize = 32;
+/// The power of two that `length` has reached.
+fn size(length: u64) -> u32 {
+    length.checked_ilog2().unwrap_or_default()
+}
 /// A part has so many times as long as is usual, if that is more than [`PART_TIMEOUT`].
 const WAITS: u32 = 4;
 impl Answers {
     pub fn add(&self, length: u64, took: Duration) {
-        let mut last = self.0.lock().unwrap();
-        if last.len() == 32 {
+        let mut sizes = self.0.lock().unwrap();
+        let last = sizes.entry(size(length)).or_default();
+        if last.len() == LAST {
             last.pop_front();
         }
         last.push_back((length, took));
     }
     /// How long it usually takes for one of `length` bytes, as far as anybody knows. A proxy can
     /// have many, and still be sending them on. It is done with a much shorter one long before, so
-    /// that tells nothing.
+    /// that tells nothing. Of others, those that are most alike count.
     pub fn usual(&self, length: u64) -> Option<Duration> {
-        let last = self.0.lock().unwrap();
-        let alike = last.iter().filter(|(other, _)| *other >= length / 2);
-        let mut took: Vec<_> = alike.map(|(_, took)| *took).collect();
+        let least = length / 2;
+        let mut took = Vec::new();
+        for (_, last) in self.0.lock().unwrap().range(size(least)..) {
+            let alike = last.iter().filter(|(other, _)| *other >= least);
+            took.extend(alike.map(|(_, took)| *took));
+            if took.len() >= LAST {
+                break;
+            }
+        }
         took.sort_unstable();
         took.get(took.len() / 2).copied()
     }
@@ -574,10 +588,12 @@ fn ask(
     }
     let patience_for_part = parts.extensions.get::<Patience>().cloned();
     let is_part = patience_for_part.is_some();
+    // Nothing asks for an empty body.
+    let whole = body.is_end_stream().then(Instant::now);
     let upload = (is_long || is_part || in_flight.is_some() && !at_once).then(|| {
         Arc::new(Upload {
             left: length.unwrap_or(u64::MAX).into(),
-            whole: OnceLock::new(),
+            whole: whole.map_or_else(OnceLock::new, OnceLock::from),
             waits: false.into(),
             refused: false.into(),
         })
@@ -586,7 +602,7 @@ fn ask(
         Some(upload) => SdkBody::from_body_1_x(Uploading {
             body,
             upload,
-            in_flight,
+            in_flight: in_flight.clone(),
         }),
         None => body,
     };
@@ -612,6 +628,9 @@ fn ask(
             response = asks.request(response) => response,
             error = ends => return Err(error),
         };
+        if let Some(upload) = in_flight {
+            upload.is_answered();
+        }
         let mut response = response.map_err(classify)?;
         if let Some(upload) = upload.as_deref().filter(|_| is_long) {
             if response.status().is_success() && upload.left.load(Relaxed) > 0 {

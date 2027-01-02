@@ -1,14 +1,15 @@
-//! Second attempts at new files that the service does not answer.
+//! Second attempts at files that the service does not answer.
 //!
 //! Services sometimes have all of an upload, and answer it only seconds or minutes later, or
 //! never. Another attempt is answered at once, even at the same file. So once a copy only waits
 //! for such files, which is mostly at its end, they get one beside the first.
 //!
 //! Both bring the same contents. But the first one can still be stored after the second, and even
-//! after the copy has ended, and must not replace what somebody else has written since. So this is
-//! only for files that were not there, and only where the service itself refuses an upload once
-//! something has its name ([`Options::keeps_what_is_there`]). Then at most one of the two is ever
-//! stored. Parts need no such condition (`overdue`).
+//! after the copy has ended, and then replace what somebody else has written since. So can a retry
+//! after a broken connection, but it has to stay rare. So the connection of the other attempt ends
+//! as soon as one is answered. Where that costs nothing, the service itself refuses an upload once
+//! something has its name ([`Options::keeps_what_is_there`]). And a copy that is to keep what is
+//! newer has no second attempts ([`IfSilent`]).
 use super::{
     super::{
         client::{Answers, Doubled, Next, NoAnswer, PART_TIMEOUT},
@@ -75,6 +76,9 @@ type Sent<O, E> = anyhow::Result<Result<O, SdkError<E, HttpResponse>>>;
 pub(in crate::s3) enum IfSilent {
     /// It waits for as long as it takes.
     Waits,
+    /// Only a helper knows the connection to the service. Once that gives the file up, the usual
+    /// retries follow.
+    HelperSees,
     /// It fails after a while, and the usual retries follow.
     GoesAgain,
     /// Before that, it can have a second attempt beside the first.
@@ -82,12 +86,11 @@ pub(in crate::s3) enum IfSilent {
 }
 
 tokio::task_local! {
-    /// The whole file that the current task sends may fail if the service does not answer.
-    static MAY_FAIL: ();
+    static HELPER_SEES: ();
 }
-/// The same for a helper, which knows the connection to the service.
-pub(in crate::s3) fn may_fail() -> bool {
-    MAY_FAIL.try_with(|()| ()).is_ok()
+/// Whether a helper may give up the whole file that the current task sends.
+pub(in crate::s3) fn helper_sees() -> bool {
+    HELPER_SEES.try_with(|()| ()).is_ok()
 }
 
 impl Permit {
@@ -103,13 +106,15 @@ impl Permit {
         E: ProvideErrorMetadata,
         F: Future<Output = Sent<O, E>>,
     {
+        let first = self.upload(length, None, &send);
+        match if_silent {
+            IfSilent::Waits => return first.await,
+            IfSilent::HelperSees => return HELPER_SEES.scope((), first).await,
+            IfSilent::GoesAgain | IfSilent::GoesTwice => {}
+        }
         let (budget, tries) = (&self.turn.budget, stall::Tries::default());
         let began = Instant::now();
-        if if_silent == IfSilent::Waits {
-            return self.upload(length, None, &send).await;
-        }
-        let first = TRIES.scope(tries.clone(), self.upload(length, None, &send));
-        let first = MAY_FAIL.scope((), first);
+        let first = TRIES.scope(tries.clone(), first);
         tokio::pin!(first);
         let mut wait = Wait {
             budget,
@@ -290,9 +295,12 @@ impl Wait<'_> {
                         continue;
                     }
                     self.looks += 1;
-                    if self.gives_up() {
-                        self.tries.cut();
-                        return Ended::GivenUp(self.waited());
+                    // An answer that is just coming counts.
+                    if self.is_too_long() && self.tries.cut() {
+                        let waited = self.waited();
+                        let silent = &self.budget.state.lock().unwrap().silent;
+                        silent.answers.add(self.length, waited);
+                        return Ended::GivenUp(waited);
                     }
                 }
                 () = self.budget.second_done.notified(), if may_be_next => {}
@@ -307,18 +315,13 @@ impl Wait<'_> {
         }
     }
     /// Whether it has waited for so long that it counts as failed. That is the same as for a part.
-    fn gives_up(&self) -> bool {
+    fn is_too_long(&self) -> bool {
         let waited = self.waited();
         if waited < PART_TIMEOUT {
             return false;
         }
         let answers = &self.budget.state.lock().unwrap().silent.answers;
-        let over =
-            self.next == Next::OtherWay || waited >= answers.limit(self.length, self.doubled);
-        if over {
-            answers.add(self.length, waited);
-        }
-        over
+        self.next == Next::OtherWay || waited >= answers.limit(self.length, self.doubled)
     }
 }
 /// A second attempt while it is under way.

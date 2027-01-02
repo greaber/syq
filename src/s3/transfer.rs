@@ -3295,10 +3295,7 @@ impl Engine {
             }
             let makes_room = source.kind() == ObjectKind::File && self.tuning.leaves_out_waiting();
             let payload = Attempts::new(payload, makes_room);
-            let if_silent = match once {
-                true => IfSilent::GoesTwice,
-                false => self.if_silent(),
-            };
+            let mut if_silent = self.if_silent();
             // An attempt that the service stores late, even after this copy, then replaces nothing.
             let mut on_condition = is_new
                 && !must_be_new
@@ -3358,9 +3355,10 @@ impl Engine {
                 );
                 match sent.await? {
                     // Somebody else was faster, or an earlier attempt at this file whose answer
-                    // got lost. This replaces either, like anything that was there before.
+                    // got lost. This replaces either, like anything that was there before. It has
+                    // gone often enough, and has no second attempt any more.
                     Err(error) if on_condition && super::tuning::fails_condition(&error) => {
-                        on_condition = false;
+                        (on_condition, if_silent) = (false, IfSilent::GoesAgain);
                     }
                     Err(error) if must_be_new && super::tuning::fails_condition(&error) => {
                         let maybe_own = unsure.any();
@@ -3758,6 +3756,9 @@ impl Engine {
             // The next attempt could find the first one there, and take it for somebody else's.
             return IfSilent::Waits;
         }
+        if self.options.gateway.is_some() {
+            return IfSilent::HelperSees;
+        }
         // These are to keep what is newer. Two attempts at the same time are more likely to replace
         // it. And another machine would have to sign both.
         let careful = args.update || args.selection.expressions.update.is_some();
@@ -3770,9 +3771,7 @@ impl Engine {
     /// condition, and some refuse each upload that has it.
     fn refuses_late_uploads(&self) -> bool {
         *self.refuses_late_uploads.get_or_init(|| {
-            // A helper tells nothing about the connection, so there is no second attempt.
-            self.options.gateway.is_none()
-                && self.options.keeps_what_is_there()
+            self.options.keeps_what_is_there()
                 // A request with Google's condition can have no headers of others.
                 && !(self.options.is_google() && self.options.has_headers())
         })

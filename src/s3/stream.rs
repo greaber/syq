@@ -1091,11 +1091,12 @@ async fn upload(
     if let Err(error) = published {
         let doubt = doubt.filter(|doubt| doubt.may_be_taken(&error));
         let refused = tuning::fails_condition(&error);
+        // The upload may be complete, although the answer to that was lost. Some services find
+        // that it is gone before they look at the condition.
+        let code = error.as_service_error().and_then(|e| e.meta().code());
+        let gone = code == Some("NoSuchUpload");
         let error = anyhow::Error::new(error.into_service_error()).context(MAY_BE_COMPLETE);
-        let Some(doubt) = doubt else {
-            return Err(error);
-        };
-        if compares(plan) {
+        if compares(plan) && (refused || gone) {
             let hashes = completed
                 .iter()
                 .map(|sent| (sent.comparison.clone(), sent.length))
@@ -1114,8 +1115,14 @@ async fn upload(
                 false => other.context(format!("{error:#}")),
             })?;
             plan.session.abort(&plan.key, &id).await?;
-        } else if created(doubt.maybe_done()).await.is_none() {
-            return Err(super::transfer::not_new(error, doubt.maybe_done()));
+        } else if created(doubt.as_ref().is_some_and(multipart::Doubt::maybe_done))
+            .await
+            .is_none()
+        {
+            return Err(match doubt {
+                Some(doubt) => super::transfer::not_new(error, doubt.maybe_done()),
+                None => error,
+            });
         }
     }
     *upload_id = None;
