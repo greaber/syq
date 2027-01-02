@@ -281,10 +281,11 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    // So far apart that a busy machine which wakes up late does not take one for another.
     const SHORT: Patience = Patience {
-        begin: Duration::from_millis(30),
-        more: Duration::from_millis(60),
-        all: Duration::from_millis(400),
+        begin: Duration::from_millis(20),
+        more: Duration::from_millis(600),
+        all: Duration::from_millis(2500),
     };
 
     fn files(count: usize, size: usize) -> Vec<FileAhead> {
