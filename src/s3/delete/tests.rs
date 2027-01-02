@@ -73,6 +73,7 @@ fn identify(n: &usize) -> Target {
     Target {
         key: format!("key{n}"),
         version: Some(format!("v{n}")),
+        etag: None,
     }
 }
 
@@ -316,6 +317,7 @@ async fn bulk_retries_only_transient_failed_versions_and_bounds_attempts() {
     .map(|(key, version)| Target {
         key: key.into(),
         version: Some(version.into()),
+        etag: None,
     })
     .collect();
     let mut outcomes = Vec::new();
@@ -402,6 +404,7 @@ async fn bulk_retry_backoff_observes_cancellation_and_does_not_repeat_transport_
                 &[Target {
                     key: "busy".into(),
                     version: Some("v1".into()),
+                    etag: None,
                 }],
                 Clone::clone,
                 || {
@@ -416,6 +419,111 @@ async fn bulk_retry_backoff_observes_cancellation_and_does_not_repeat_transport_
         assert_eq!(outcomes.len(), 1);
         assert_eq!(outcomes[0].as_ref().unwrap_err().attempts, 1);
         task.await.unwrap();
+    }
+}
+
+/// Deletes an object only if it has the ETag that was asked for. Another program is at one
+/// object at first.
+#[derive(Clone, Debug)]
+struct Conditional(Arc<std::sync::Mutex<Vec<String>>>);
+impl HttpConnector for Conditional {
+    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+        assert_eq!(request.method(), "DELETE");
+        assert_eq!(request.headers().get("if-match"), Some("\"first\""));
+        let key = request.uri().split(['/', '?']).nth(4).unwrap().to_owned();
+        let mut asked = self.0.lock().unwrap();
+        let (status, code) = match key.as_str() {
+            "gone" => (404, "NoSuchKey"),
+            "contested" if !asked.contains(&key) => (409, "ConditionalRequestConflict"),
+            "replaced" | "contested" => (412, "PreconditionFailed"),
+            _ => (204, ""),
+        };
+        asked.push(key);
+        let body = match status {
+            204 => SdkBody::empty(),
+            _ => SdkBody::from(format!("<Error><Code>{code}</Code></Error>")),
+        };
+        HttpConnectorFuture::new(
+            async move { Ok(HttpResponse::new(status.try_into().unwrap(), body)) },
+        )
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn deletions_with_etags_leave_replaced_objects_and_do_not_miss_those_that_are_gone() {
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let deleter = Deleter {
+        client: &bulk_client(Conditional(asked.clone())),
+        bucket: "bucket",
+        individual: true,
+        retries: 2,
+        concurrency: crate::deletion::Concurrency {
+            initial: 1,
+            maximum: 1,
+            automatic: false,
+        },
+    };
+    let items = ["same", "replaced", "gone", "contested"];
+    let identify = |key: &&str| Target {
+        key: key.to_string(),
+        version: None,
+        etag: Some("\"first\"".into()),
+    };
+    let unconditional = Target {
+        etag: None,
+        ..identify(&"replaced")
+    };
+    let code = Some("PreconditionFailed");
+    let refused = Failure::new("refused".into(), code, Some(412));
+    assert!(!refused.for_deletion_of(&unconditional, code).changed);
+    let mut outcomes = Vec::new();
+    let note = |key: &&str, outcome: Outcome| {
+        outcomes.push((key.to_string(), outcome.map_err(|failure| failure.changed)));
+    };
+    deleter
+        .run(&items, identify, || Ok(()), note)
+        .await
+        .unwrap();
+    outcomes.sort();
+    let of = |key: &str, outcome| (key.to_owned(), outcome);
+    let expected = [
+        of("contested", Err(true)),
+        of("gone", Ok(1)),
+        of("replaced", Err(true)),
+        of("same", Ok(1)),
+    ];
+    assert_eq!(outcomes, expected);
+    assert_eq!(asked.lock().unwrap().len(), 5);
+}
+
+#[test]
+fn etags_are_checked_only_where_that_takes_no_longer() {
+    for (endpoint, objects, expected) in [
+        (None, 2000, true),
+        (None, 2001, false),
+        (Some("https://s3.eu-central-1.amazonaws.com"), 1, true),
+        (Some("https://t3.storage.dev"), 9000, true),
+        (Some("https://account.r2.cloudflarestorage.com"), 1, false),
+        (Some("https://storage.googleapis.com"), 1, false),
+        (Some("https://s3.eu-central-003.backblazeb2.com"), 1, false),
+        (Some("https://storage.example"), 1, false),
+    ] {
+        let service = crate::s3::prefix::Service {
+            endpoint: endpoint.map(str::to_owned),
+            ..Default::default()
+        };
+        let options = crate::s3::Options::for_bucket("bucket".into(), service);
+        let checks = |maximum| {
+            let requests = crate::deletion::Concurrency {
+                initial: 4,
+                maximum,
+                automatic: true,
+            };
+            checks_each(&options, objects, &requests)
+        };
+        assert_eq!(checks(256), expected, "{endpoint:?}");
+        // One at a time takes long if only so few requests may be sent.
+        assert!(!checks(4), "{endpoint:?}");
     }
 }
 
@@ -641,6 +749,7 @@ async fn a_refused_retry_keeps_what_is_known_of_each_key() {
     let items = ["good", "busy", "slow"].map(|key| Target {
         key: key.into(),
         version: None,
+        etag: None,
     });
     for cancelled in [false, true] {
         let calls = Arc::new(AtomicUsize::new(0));
@@ -797,6 +906,7 @@ async fn a_key_the_service_keeps_refusing_does_not_hold_up_the_others_of_its_bat
     let items = ["busy", "slow"].map(|key| Target {
         key: key.into(),
         version: None,
+        etag: None,
     });
     let deleter = Deleter {
         client: &client,

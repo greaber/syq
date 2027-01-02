@@ -54,6 +54,8 @@ mod file_body;
 
 #[path = "s3/held_up.rs"]
 mod held_up;
+#[path = "s3/refused_repeats.rs"]
+mod refused_repeats;
 
 #[path = "s3/directory_permissions.rs"]
 mod directory_permissions;
@@ -502,6 +504,11 @@ fn serve(
             &headers,
             &gate,
         );
+        return;
+    }
+    if fault == "refused-repeats" {
+        let target = first.split_whitespace().nth(1).unwrap();
+        refused_repeats::serve(&mut socket, method, target, &headers);
         return;
     }
     if fault.starts_with("held-up-") {
@@ -1057,7 +1064,12 @@ fn serve(
                     ),
                     (
                         "ETag".into(),
-                        if source && fault == "server-copy-compare-crc64" {
+                        if source
+                            && fault == "server-copy-multipart-replaced"
+                            && gate.0.load(Ordering::Acquire)
+                        {
+                            "\"newer-etag\"".into()
+                        } else if source && fault == "server-copy-compare-crc64" {
                             // Uploaded in parts; the destination was copied in
                             // one request, so the ETags can never match.
                             "\"source-etag-3\"".into()
@@ -1075,7 +1087,12 @@ fn serve(
                     ),
                     (
                         "Last-Modified".into(),
-                        if source {
+                        if source
+                            && fault == "server-copy-multipart-replaced-and-restored"
+                            && gate.0.load(Ordering::Acquire)
+                        {
+                            "Wed, 01 Jan 2020 00:00:05 GMT".into()
+                        } else if source {
                             "Wed, 01 Jan 2020 00:00:00 GMT".into()
                         } else {
                             "Thu, 02 Jan 2020 00:00:00 GMT".into()
@@ -1130,6 +1147,9 @@ fn serve(
                 }
                 if fault.contains("mapping-metadata") {
                     fields.push(("x-amz-meta-project".into(), "keep".into()));
+                }
+                if path.contains("versionId=old") {
+                    fields.push(("x-amz-version-id".into(), "old".into()));
                 }
                 if fault == "server-copy-versioned" && source {
                     fields.push(("x-amz-version-id".into(), "snapshot-version".into()));
@@ -1243,7 +1263,7 @@ fn serve(
                 body.find("<PartNumber>1</PartNumber>").unwrap()
                     < body.find("<PartNumber>2</PartNumber>").unwrap()
             );
-            assert!(!fault.ends_with("fails"));
+            assert!(!fault.ends_with("fails") && !fault.contains("replaced"));
             reply(&mut socket, 200, &[], b"<CompleteMultipartUploadResult><ETag>&quot;complete&quot;</ETag></CompleteMultipartUploadResult>", false);
         } else if multipart && method == "DELETE" {
             assert!(path.contains("uploadId=owned"));
@@ -1331,6 +1351,12 @@ fn serve(
                             gate.1.store(true, Ordering::Release);
                         }
                     }
+                }
+                // Someone replaces the source while its last part is copied, or puts the
+                // same back. This service copies parts of whatever is there.
+                let last = headers["x-amz-copy-source-range"] != "bytes=0-5242879";
+                if last && fault.contains("server-copy-multipart-replaced") {
+                    gate.0.store(true, Ordering::Release);
                 }
                 if fault.ends_with("fails") && first {
                     reply(
@@ -7890,6 +7916,91 @@ fn server_copy_parts_overlap_and_respect_one_request_limit() {
         );
         assert_eq!(server.requests.load(Ordering::Relaxed), 7, "{fault}");
     }
+}
+
+/// Tigris copies a part from whatever is there, whatever ETag the request names.
+#[cfg(debug_assertions)]
+#[test]
+fn server_copy_in_parts_notices_a_replaced_source_where_the_service_does_not() {
+    for (fault, requests) in [
+        // The source once more after the parts.
+        ("server-copy-multipart", 8),
+        ("server-copy-multipart-replaced", 8),
+        ("server-copy-multipart-replaced-and-restored", 8),
+    ] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let server = Server::start(fault);
+        let known = format!("{}=t3.storage.dev", server.address);
+        let mut command = server.command(temp.path());
+        command.env("SYQ_TEST_S3_KNOWN_AS", known);
+        command.args(["--s3-endpoint", &server.address, "--from", "s3://source"]);
+        command.args(["original", "--to", "s3://destination", "--as", "copied"]);
+        command.arg("--performance-tuning=s3-requests=1");
+        let output = command.capture_output().unwrap();
+        let replaced = fault.contains("replaced");
+        let text = output_text(&output);
+        assert_eq!(output.status.success(), !replaced, "{fault}: {text}");
+        assert_eq!(
+            text.contains("the object changed meanwhile"),
+            replaced,
+            "{text}"
+        );
+        assert_eq!(server.requests.load(Ordering::Relaxed), requests, "{text}");
+    }
+}
+
+/// Nobody has seen yet whether Tigris copies parts of the version that a request names.
+#[cfg(debug_assertions)]
+#[test]
+fn server_copy_in_parts_refuses_a_version_where_the_service_may_copy_another() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let server = Server::start("server-copy-multipart");
+    let known = format!("{}=t3.storage.dev", server.address);
+    let mut command = server.command(temp.path());
+    command.env("SYQ_TEST_S3_KNOWN_AS", known);
+    command.args(["--s3-endpoint", &server.address, "--from", "s3://source"]);
+    command.args(["original", "--to", "s3://destination", "--as", "copied"]);
+    command.args(["--performance-tuning=s3-requests=1", "--s3-version-id=old"]);
+    let output = command.capture_output().unwrap();
+    let text = output_text(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("can't be sure that Tigris copies"), "{text}");
+    // Both ends were looked at, and no upload was begun.
+    assert_eq!(server.requests.load(Ordering::Relaxed), 2, "{text}");
+}
+
+/// Tigris reports success for an upload with a customer's key, and stores what anyone can
+/// read without that.
+#[cfg(debug_assertions)]
+#[test]
+fn a_customer_key_is_refused_where_the_service_ignores_it() {
+    let temp = crate::test_support::tempdir().unwrap();
+    std::fs::write(temp.path().join("file"), b"secret").unwrap();
+    let server = Server::start("server-copy");
+    for option in ["--s3-header", "--s3-write-header"] {
+        let mut command = server.command(temp.path());
+        command.env(
+            "SYQ_TEST_S3_KNOWN_AS",
+            format!("{}=t3.storage.dev", server.address),
+        );
+        command.args([
+            "--s3-endpoint",
+            &server.address,
+            "file",
+            "--to",
+            "s3://bucket",
+        ]);
+        command.args([
+            option,
+            "x-amz-server-side-encryption-customer-key: c2VjcmV0",
+        ]);
+        let output = command.capture_output().unwrap();
+        assert!(!output.status.success());
+        let text = output_text(&output);
+        assert!(text.contains("Tigris ignores customer-provided"), "{text}");
+        assert!(!text.contains("c2VjcmV0"), "{text}");
+    }
+    assert_eq!(server.requests.load(Ordering::Relaxed), 0);
 }
 
 #[test]

@@ -1703,7 +1703,7 @@ impl<W: Work> Lane<W> {
         shared.reached(round);
         use std::os::fd::AsRawFd as _;
         let socket = tcp.as_raw_fd();
-        let answer = crate::conn::round_trip(&socket).unwrap_or(round);
+        let answer = crate::conn::best_round_trip(&socket).unwrap_or(round);
         if shared.tls.is_some() {
             let Some(together) = self.goes_on(round).await else {
                 shared.has_opened(None);
@@ -1784,7 +1784,7 @@ impl<W: Work> Lane<W> {
         }
         let ended = match opened {
             Ok(()) => {
-                if let Some(round) = crate::conn::round_trip(&socket) {
+                if let Some(round) = crate::conn::best_round_trip(&socket) {
                     link.round = link.round.min(round);
                 }
                 shared.round.add(link.round);

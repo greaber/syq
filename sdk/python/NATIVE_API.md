@@ -688,9 +688,10 @@ unavailable, including on a live copy through a restricted receiver.
 ### MvResult
 
 The overall `status` covers the entire move. A preview describes the
-outcome of planning each step. After a rename-only move, both phases
-remain `NOT_STARTED`. If a rename fails after copying, the copy can be
-`SUCCESS` while removal stays `NOT_STARTED`.
+outcome of planning each step. After a move that only renames local files,
+both phases remain `NOT_STARTED`. If a local rename fails after copying, the
+copy can be `SUCCESS` while removal stays `NOT_STARTED`. Within a bucket of
+Tigris, renames are part of the copy phase.
 
 | Attribute | Type | Meaning |
 |---|---|---|

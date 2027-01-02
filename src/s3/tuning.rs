@@ -71,11 +71,13 @@ use apart::Apart;
 use early::Early;
 use opening::Opening;
 use overdue::Overdue;
-pub(super) use overdue::{is_second_try, tries, Part};
+pub(super) use overdue::{is_second_try, tries, Part, Report};
 pub(super) use peers::Peers;
 use pressure::{Change, Next, Pressure};
 use relief::Relief;
 pub(super) use relief::{Flight, Piece, VAIN};
+use silent::Silent;
+pub(super) use silent::{fails_condition, IfThere};
 use std::{
     collections::VecDeque,
     future::Future,
@@ -97,6 +99,7 @@ mod overdue;
 mod peers;
 mod pressure;
 mod relief;
+mod silent;
 mod waiting;
 pub(in crate::s3) use waiting::sends_upload;
 mod widening;
@@ -442,6 +445,7 @@ impl Tuning {
     }
     /// Go on with this many requests as soon as the first ones show that the path is `fast`,
     /// or so much `faster` than 10 Gbit/s, for which their number is worked out, that more pay.
+    /// Uploads to a distant service also get there step by step while the path has room.
     pub fn widen_if_fast(&self, fast: Option<usize>, faster: usize) {
         let (sockets, upload) = (self.control.ahead.sockets.clone(), self.upload);
         let plenty = match upload {
@@ -453,7 +457,21 @@ impl Tuning {
             false => sockets.received(),
         };
         let most = widening::Most { fast, faster };
-        self.requests.widen_if(widening::speed(plenty, moved), most);
+        let speed = widening::speed(plenty, moved);
+        let tells = upload && fast.is_some() && cfg!(target_os = "linux");
+        match self.control.ahead.round() {
+            Some(round) if tells && round >= HIGH_LATENCY => {
+                let sockets = self.control.ahead.sockets.clone();
+                let requests = Arc::downgrade(&self.requests);
+                let has_room = move || {
+                    let requests = requests.upgrade().map(|requests| requests.limit());
+                    requests.is_some_and(|requests| sockets.has_room(requests, HIGH_LATENCY))
+                };
+                let speed = widening::speed_or_room(speed, round, has_room);
+                self.requests.widen_if(speed, most);
+            }
+            _ => self.requests.widen_if(speed, most),
+        }
     }
     /// Uploads that wait for their answers make room for others, up to `most` of them, if most
     /// have to wait for long. Only Linux tells what the service has.
@@ -569,8 +587,9 @@ impl Tuning {
         self.control.clock.fetch_max(time, Relaxed);
     }
     /// Whether an object can keep its Last-Modified time when only its metadata is
-    /// replaced, so that listings don't show that. Google Cloud Storage does so,
-    /// unless the request names the version ([`super::metadata_copy`]).
+    /// replaced. Google Cloud Storage does so, unless the request names the version
+    /// ([`super::metadata_copy`]). Its listings show it otherwise
+    /// ([`super::google::Revision`]), but not to the SDK.
     pub fn hides_new_metadata(&self) -> bool {
         self.control.google.load(Relaxed)
     }
@@ -1032,6 +1051,8 @@ struct State {
     /// The long uploads in flight, and the downloads.
     overdue: Overdue,
     relief: Relief,
+    /// The new files in flight.
+    silent: Silent,
     /// The uploads in flight, if those that wait for their answers need not count.
     waits: Option<waiting::Waits>,
 }
@@ -1397,6 +1418,8 @@ pub(super) struct Budget {
     shared: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
     /// The copy whose long requests to follow, if they may go again.
     job: std::sync::OnceLock<overdue::Job>,
+    /// Wakes new files that wait for their second attempt.
+    second_done: Notify,
 }
 
 /// A file that has arrived and is being written.
@@ -1738,6 +1761,7 @@ impl Budget {
                 early: Early::default(),
                 overdue: Overdue::default(),
                 relief: Relief::default(),
+                silent: Silent::default(),
                 waits: None,
             }),
             changed: Notify::new(),
@@ -1749,6 +1773,7 @@ impl Budget {
             retries: super::DEFAULT_RETRIES,
             shared: std::sync::OnceLock::new(),
             job: std::sync::OnceLock::new(),
+            second_done: Notify::new(),
         }
     }
     /// Expect each request to be sent again up to `retries` times.
@@ -1852,6 +1877,7 @@ impl Budget {
         state.early.restart();
         state.overdue.restart();
         state.relief.restart();
+        state.silent.restart();
         state.changed(initial.clamp(1, max), now);
         // Requests may be waiting for a pause to end, whatever the limit was.
         self.publish(&mut state, 0, now);

@@ -150,6 +150,7 @@ impl Attempt {
             ("GET", _, _, true) => "ListObjects",
             ("HEAD", _, _, _) => "HeadObject",
             ("GET", _, _, _) => "GetObject",
+            ("PUT", _, _, _) if query.contains("renameObject") => "RenameObject",
             ("PUT", _, _, _) => "PutObject",
             _ => "other",
         };

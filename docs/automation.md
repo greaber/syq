@@ -324,20 +324,24 @@ from either step include `phase` (`copy` or `removal`).
 
 The final record has `mode: "mv"`. Read `copy_status` and `removal_status`
 separately. Each is `not_started`, `success`, `partial`, `refused`, or
-`failed`. A preview reports how the preview went. A rename-only move
-leaves both steps at `not_started`.
+`failed`. A preview reports how the preview went. A move that only renames
+local files leaves both steps at `not_started`.
 
 - If the copy fails or leaves anything out, removal stays at `not_started`.
   It also stays there if the copy succeeds but a subsequent rename fails.
-  Check the rename records before retrying.
+  Check the rename records before retrying. What they call `renamed` is gone
+  from the source.
+- Within a bucket of Tigris, the copy step [renames objects](commands/mv.md#how-syq-moves)
+  once all else in it has succeeded. Each has a `rename_result` with its keys.
+  If one fails, `copy_status` is `partial`. A preview shows these as copies.
 - If the copy succeeds and removal is `partial` or `failed`, the copies
   are complete. Check `removal_result` for individual outcomes. A fatal
   failure can leave some outcomes unknown. A remaining source may be
   newer than its copy. [Move what is left](commands/mv.md#moving-what-is-left)
   instead of deleting it.
 - A successful removal can keep entries added or replaced while the
-  move ran, or away when the copy looked. On a filesystem it also keeps
-  files it detects were written to during the move. `entries_kept` counts
+  move ran, or away when the copy looked. It also keeps files that it
+  detects were written to during the move. `entries_kept` counts
   the `source_kept` records. Directories kept only because they contain those
   entries do not count separately. A failure to remove an entry counts
   toward `entries_failed` instead.

@@ -332,6 +332,48 @@ pub(crate) fn tcp_socket_info(stream: &TcpStream) -> Option<TcpSocketStats> {
     })
 }
 
+/// How sending on a connection goes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Sending {
+    /// How long a round trip took at best, and how long it takes now.
+    pub best: std::time::Duration,
+    pub round: std::time::Duration,
+    pub lost: bool,
+    /// What the other end takes at a time keeps it from sending faster, or will in a round trip.
+    pub held: bool,
+}
+/// The same for a connection that still has something to send, if enough has gone over it to
+/// tell, and this system does.
+#[cfg(target_os = "linux")]
+pub(crate) fn sending(socket: &impl AsRawFd) -> Option<Sending> {
+    let (info, length) = linux_info(socket)?;
+    // An older system leaves the last of these out.
+    let all = std::mem::offset_of!(libc::tcp_info, tcpi_snd_wnd) + size_of::<u32>();
+    let lost = info.tcpi_total_retrans > 0;
+    let tells = lost || info.tcpi_bytes_acked > 10_000;
+    (length >= all && info.tcpi_notsent_bytes > 0 && tells).then(|| {
+        let time = |micros: u32| std::time::Duration::from_micros(micros.into());
+        let at_a_time = u64::from(info.tcpi_snd_cwnd) * u64::from(info.tcpi_snd_mss);
+        Sending {
+            best: time(info.tcpi_min_rtt),
+            round: time(info.tcpi_rtt),
+            lost,
+            held: u64::from(info.tcpi_snd_wnd) <= 2 * at_a_time,
+        }
+    })
+}
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn sending<S>(_socket: &S) -> Option<Sending> {
+    None
+}
+
+/// How long a round trip over a connection has taken of late.
+#[cfg(target_os = "linux")]
+pub(crate) fn round_trip(socket: &impl AsRawFd) -> Option<std::time::Duration> {
+    let (info, _) = linux_info(socket)?;
+    Some(std::time::Duration::from_micros(info.tcpi_rtt.into()))
+}
+
 /// What the other end of a connection has confirmed to have, if this system tells. `None` also
 /// if packets were lost or overtook others: what follows a gap only counts once that is
 /// closed, and then all at once, which says nothing about the speed.
@@ -345,7 +387,7 @@ pub(crate) fn sent_without_gaps(socket: &impl AsRawFd) -> Option<u64> {
 }
 /// The shortest round trip that the system has seen on a connection. It leaves out packets that
 /// were sent again, which make a connection look much further.
-pub(crate) fn round_trip(socket: &impl AsRawFd) -> Option<std::time::Duration> {
+pub(crate) fn best_round_trip(socket: &impl AsRawFd) -> Option<std::time::Duration> {
     #[cfg(target_os = "linux")]
     {
         let (info, length) = linux_info(socket)?;

@@ -56,6 +56,8 @@ pub(super) struct Report {
     parent: OnceCell<ParentOutput>,
     start: Instant,
     pub dry_run: bool,
+    /// The copy has had the service rename sources.
+    pub service_renamed: bool,
     copy_status: &'static str,
     removal_status: &'static str,
     totals: serde_json::Map<String, Value>,
@@ -77,6 +79,7 @@ impl Report {
             parent: OnceCell::new(),
             start: Instant::now(),
             dry_run: args.dry_run,
+            service_renamed: false,
             copy_status: "not_started",
             removal_status: "not_started",
             totals: Default::default(),
@@ -147,6 +150,8 @@ impl Report {
 
     pub fn copy(&mut self, outcome: &Outcome, code: i32) {
         self.copy_status = status(code);
+        self.renamed += outcome.renamed;
+        self.failed += outcome.renames_failed;
         self.totals(
             outcome,
             &[

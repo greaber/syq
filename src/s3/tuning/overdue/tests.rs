@@ -762,6 +762,88 @@ async fn the_second_try_counts_once_it_has_sent_all() {
     );
 }
 
+/// Nobody keeps the first try once the second has sent all, or the service would never seem to have
+/// all of the upload.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_try_that_was_replaced_is_no_longer_in_flight() {
+    use crate::s3::{
+        client::Socket,
+        stall::{in_flight, InFlight, Line, Tries},
+        tuning::sends_upload,
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let stream = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
+    let stream = stream.await.unwrap().into_std().unwrap();
+    let copy = Fixture::new(4, 1000 * MIB);
+    // Uploads that wait make room for others, so somebody else looks at them as well.
+    copy.budget
+        .leave_out(Duration::from_millis(5), 100, |_| false);
+    let (permit, tries) = (copy.budget.acquire().await, Tries::default());
+    // So does a connection that still has some of it.
+    let connections = std::cell::RefCell::new(Vec::new());
+    let upload = permit.upload(8 * MIB, None, |report| {
+        let (tries, stream, connections) = (&tries, &stream, &connections);
+        async move {
+            let moving = report.moving.clone().unwrap();
+            let mut request =
+                aws_smithy_runtime_api::client::orchestrator::HttpRequest::new(SdkBody::empty());
+            request.set_method("PUT").unwrap();
+            request.set_uri("https://service/bucket/file").unwrap();
+            let counted = in_flight(&mut request, Some(tries.clone()));
+            let InFlight::Upload(upload) = &counted else {
+                panic!("it is no upload");
+            };
+            sends_upload(upload);
+            connections.borrow_mut().push(upload.clone());
+            if !is_second_try() {
+                moving.late.notify_one();
+                std::future::pending::<()>().await;
+            }
+            upload.goes_by(Line::Known(Socket::on(stream)), true);
+            assert!(!tries.are_there());
+            moving.progress().again = true;
+            moving.overdue.notify_one();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(tries.are_there());
+            Ok(Ok::<_, SdkError<(), ()>>(()))
+        }
+    });
+    permit.run(upload).await.unwrap().unwrap();
+}
+
+/// It may never be over by itself.
+#[tokio::test(start_paused = true)]
+async fn the_first_try_ends_once_the_second_has_sent_all() {
+    struct Gone<'a>(&'a std::cell::Cell<bool>);
+    impl Drop for Gone<'_> {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+    let gone = std::cell::Cell::new(false);
+    let copy = Fixture::new(4, 1000 * MIB);
+    let permit = copy.budget.acquire().await;
+    let result = permit.upload(8 * MIB, None, |report| {
+        let gone = &gone;
+        async move {
+            let moving = report.moving.clone().unwrap();
+            if !is_second_try() {
+                let _gone = Gone(gone);
+                moving.late.notify_one();
+                std::future::pending::<()>().await;
+            }
+            moving.progress().again = true;
+            moving.overdue.notify_one();
+            assert!(!gone.get());
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(gone.get());
+            Ok(Ok::<_, SdkError<(), ()>>(()))
+        }
+    });
+    result.await.unwrap().unwrap();
+}
+
 /// The first of two answers counts for a part, and the other try goes on if one fails.
 #[tokio::test(start_paused = true)]
 async fn the_first_answer_counts_for_a_part() {

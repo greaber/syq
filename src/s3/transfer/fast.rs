@@ -93,15 +93,8 @@ const UPLOAD_WAITS: f64 = 2.0;
 /// The same for a download, whose connection is mostly there already.
 const DOWNLOAD_WAITS: f64 = 0.5;
 
-/// About how many files of `average` size are sent at once at first if the service is
-/// some way off.
-pub(super) fn uploads_at_once(average: u64, tigris: bool) -> usize {
-    match average < SMALL_UPLOAD {
-        true if tigris => MULTIPART_REQUESTS,
-        true => tuning::FAR_SMALL_REQUESTS,
-        false => tuning::INITIAL_REQUESTS,
-    }
-}
+/// How long a distant service takes at least to answer.
+const FAR_ANSWER: Duration = Duration::from_millis(100);
 
 const LOCAL_PART: u64 = 64 << 20;
 const TIGRIS_PART: u64 = 16 << 20;
@@ -1059,6 +1052,21 @@ impl Engine {
             && !self.tuning.tigris()
             && !self.short_of_memory();
         self.suits(size, waits).filter(|_| applies)
+    }
+    /// How many connections to open for uploads of this average and `largest` size if the service
+    /// is some way off, while it answers what is there. A small file is then sent over each. Of
+    /// larger ones, a copy goes on with so many if the path is fast.
+    pub(super) fn uploads_at_once(&self, average: u64, largest: u64) -> usize {
+        let limited = self.bandwidth.is_some() || self.paced_link() || self.short_of_memory();
+        // `first_uploads` has nothing for these.
+        let long = average > tuning::WHOLE_UPLOAD || !self.single_requests(largest);
+        let as_usual = self.tuning.tigris() || limited || long;
+        match average < SMALL_UPLOAD {
+            true if self.tuning.tigris() => MULTIPART_REQUESTS,
+            true => tuning::FAR_SMALL_REQUESTS,
+            false if as_usual => tuning::INITIAL_REQUESTS,
+            false => in_flight(average, UPLOAD_WAITS, FAR_ANSWER).min(tuning::FAR_SMALL_REQUESTS),
+        }
     }
     /// The same for a download of small files, if most of it is in files that take one
     /// request each. Larger ones start with fewer anyway, and tiny ones hardly fill a path.

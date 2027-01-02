@@ -191,9 +191,9 @@ impl EarlyStart {
             listed: engine
                 .in_bulk
                 .load(Relaxed)
-                .then(|| entry.etag.clone())
+                .then(|| entry.etag.as_deref())
                 .flatten()
-                .map(|etag| Box::new(ListedContents { etag })),
+                .map(|etag| Box::new(ListedContents { etag: etag.into() })),
             mapping: None,
             copy_source: None,
             source_object: None,

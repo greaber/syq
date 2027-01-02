@@ -1614,6 +1614,7 @@ async fn fragmented_downloads_release_receive_buffers_and_preserve_bytes() {
         metadata: None,
         checksums: Default::default(),
         mtime: 0,
+        revision: None,
     };
     let engine = planning_engine(&["--s3-retries", "0"]);
     let hash = engine
@@ -1903,6 +1904,7 @@ fn completed_download_releases_blocking_capacity_for_secondary_hash() {
                     metadata: None,
                     checksums: Default::default(),
                     mtime: metadata.mtime,
+                    revision: None,
                 };
                 tokio::time::timeout(
                     Duration::from_secs(1),
