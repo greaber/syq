@@ -66,8 +66,8 @@ impl Files {
             takes_new: true,
         }
     }
-    /// The service is a `round` trip away. So many `others` of a megabyte are there already, each
-    /// over a connection of its own, and `left` are not.
+    /// The service is a `round` trip away. So many `others` of a megabyte are there already, and
+    /// `left` files are not. All began at the same time, each over a connection of its own.
     fn far(budget: Budget, round: u64, others: usize, left: u64) -> Self {
         let budget = Arc::new(budget);
         budget.configure(64, 256, false);
@@ -76,8 +76,9 @@ impl Files {
         control.ahead.set_round(round);
         budget.follow(Arc::new(control), || (0, 0));
         budget.expect_files(others);
-        let under_way: Vec<_> = (0..others).map(|_| budget.file_under_way()).collect();
-        for other in under_way {
+        let under_way = (0..others + left as usize).map(|_| budget.file_under_way());
+        let under_way: Vec<_> = under_way.collect();
+        for other in under_way.into_iter().take(others) {
             budget.new_file_waited(1 << 20, Some(USUAL));
             budget.carried(1 << 20);
             drop(other);
@@ -604,7 +605,10 @@ fn tells() -> bool {
     let mut stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     stream.set_nonblocking(true).unwrap();
     while stream.write(&[0; 1 << 20]).is_ok() {}
-    crate::conn::sending(&stream).is_some()
+    (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(1));
+        crate::conn::sending(&stream).is_some()
+    })
 }
 
 /// Far away, a file that the service holds up has another attempt at once over a connection that
@@ -666,7 +670,7 @@ async fn files_that_are_held_up_send_little_twice() {
         return;
     }
     for (others, seconds) in [(4, 1), (16, 2), (80, 8)] {
-        let files = Files::far(Budget::new(None, None), 100, others, 0);
+        let files = Files::far(Budget::new(None, None), 100, others, 8);
         let uploads = (0..8).map(|_| files.upload(&[Gets(2000, 90), Answers(90)]));
         let sent = futures_util::future::join_all(uploads).await;
         let twice = sent.iter().filter(|(_, sent, _)| *sent == 2).count();
@@ -701,10 +705,7 @@ async fn a_file_is_helped_once_the_last_of_the_others_is_done() {
     if !tells() {
         return;
     }
-    let files = Files::far(Budget::new(None, None), 100, 0, 3);
-    files.budget.new_file_waited(8 << 20, Some(USUAL));
-    files.budget.carried(8 << 20);
-    files.budget.file_settled();
+    let files = Files::far(Budget::new(None, None), 100, 2, 2);
     let other = async {
         tokio::time::sleep(Duration::from_millis(500)).await;
         files.budget.file_settled();
@@ -715,27 +716,30 @@ async fn a_file_is_helped_once_the_last_of_the_others_is_done() {
     assert!((590..700).contains(&took), "{took}");
 }
 
-/// Several files can be done before any of them is settled.
-#[tokio::test(start_paused = true)]
-async fn connections_count_once_only_these_files_are_left() {
-    let files = Files::far(Budget::new(None, None), 100, 0, 4);
-    let budget = &files.budget;
-    let idle = || budget.state.lock().unwrap().held_up.idle();
+/// Several files can be done before any of them is settled, and the last one can begin late.
+#[test]
+fn files_look_once_no_others_are_left() {
+    let budget = Budget::new(None, None);
+    budget.expect_files(4);
     let first = budget.file_under_way();
-    // Another one has not begun.
     let (second, third) = (budget.file_under_way(), budget.file_under_way());
-    budget.carried(1 << 20);
-    drop(first);
-    assert_eq!(idle(), None);
+    for done in [first, second] {
+        budget.carried(1 << 20);
+        drop(done);
+        assert!(!budget.may_help());
+    }
     let fourth = budget.file_under_way();
-    budget.carried(1 << 20);
-    drop(second);
-    budget.carried(1 << 20);
-    drop(third);
-    assert_eq!(idle(), Some(2));
-    (0..3).for_each(|_| budget.file_settled());
-    assert_eq!(idle(), Some(2));
-    drop(fourth);
+    assert!(budget.may_help());
+    (0..2).for_each(|_| budget.file_settled());
+    assert!(budget.may_help());
+    drop((third, fourth));
+    // Small ones do not show what a connection can do.
+    let budget = Budget::new(None, None);
+    budget.expect_files(2);
+    let (first, _second) = (budget.file_under_way(), budget.file_under_way());
+    budget.carried(200 << 10);
+    drop(first);
+    assert!(!budget.may_help());
 }
 
 /// Nothing more of the attempt that did not count gets to the service.

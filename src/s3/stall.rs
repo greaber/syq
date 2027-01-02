@@ -241,8 +241,15 @@ impl Tries {
     /// task that waits for all of them, or an answer could come just now.
     pub fn end_rest(&self) {
         for upload in self.in_flight() {
-            if let Some(socket) = upload.socket() {
-                socket.give_up(socket.received());
+            let state = upload.state.lock().unwrap();
+            // The pool must not give it to another request, should an answer be there by now.
+            if let Some(Line::Captured(connection)) = &state.line {
+                if let Some(connected) = connection.connection_metadata().as_ref() {
+                    connected.poison();
+                }
+            }
+            if let Some(socket) = state.socket() {
+                socket.reset();
             }
         }
     }

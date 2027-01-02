@@ -180,6 +180,11 @@ impl Permit {
                         budget.stored_beside(true, &tries);
                         ("second", result)
                     }
+                    // Such as a file that has changed.
+                    Err(_) if beside => {
+                        tries.end_rest();
+                        ("second", result)
+                    }
                     // The first one is well on its way.
                     Ok(Err(_)) if beside => {
                         budget.failed_beside(&tries);

@@ -32,26 +32,26 @@ const CARRIES: u64 = 256 << 10;
 
 #[derive(Default)]
 pub(in crate::s3::tuning) struct HeldUp {
-    /// The whole files under way, and those that are stored but not settled yet.
+    /// The whole files under way, and the most there have been. Each has a connection, and those
+    /// that are not needed any more are idle.
     under_way: usize,
+    most: usize,
+    /// Those that are stored, but not settled yet.
     stored: usize,
-    /// Whether any connection is up to speed, and how many of these are idle once no other files
-    /// are left. Until then, those may need them.
+    /// Whether any connection is up to speed.
     any: bool,
-    idle: Option<usize>,
+    /// Whether the files under way know that no others are left.
+    told: bool,
     /// How many of the other attempts were answered first, and how many were not.
     won: usize,
     lost: usize,
 }
 impl HeldUp {
-    #[cfg(test)]
-    pub fn idle(&self) -> Option<usize> {
-        self.idle
-    }
     /// Forget the last batch, except for what is under way.
     pub fn restart(&mut self) {
         *self = Self {
             under_way: self.under_way,
+            most: self.under_way,
             stored: self.stored,
             ..Self::default()
         };
@@ -76,39 +76,38 @@ impl Budget {
         let mut state = self.state.lock().unwrap();
         self.unfinished.fetch_sub(1, Relaxed);
         state.held_up.stored = state.held_up.stored.saturating_sub(1);
-        let held_up = &state.held_up;
-        // Nothing was sent for some, and others went in parts.
-        if held_up.any && held_up.idle.is_none() && self.only_these_are_left(&state) {
-            state.held_up.idle = Some(1);
-            self.only_these.notify_waiters();
-        }
+        self.tell(&mut state);
     }
     pub(super) fn file_under_way(&self) -> UnderWay<'_> {
-        self.state.lock().unwrap().held_up.under_way += 1;
+        let mut state = self.state.lock().unwrap();
+        let held_up = &mut state.held_up;
+        held_up.under_way += 1;
+        held_up.most = held_up.most.max(held_up.under_way);
+        self.tell(&mut state);
         UnderWay(self)
     }
-    fn only_these_are_left(&self, state: &State) -> bool {
-        let under_way = state.held_up.under_way + state.held_up.stored;
-        self.unfinished.load(Relaxed) <= under_way as u64
-    }
-    /// A connection has carried a file of `length` bytes, which is still under way for now.
+    /// A file of `length` bytes is stored, and still under way for now.
     pub(super) fn carried(&self, length: u64) {
-        let (mut state, carries) = (self.state.lock().unwrap(), length >= CARRIES);
-        state.held_up.any |= carries;
-        let only_these = self.only_these_are_left(&state);
+        let mut state = self.state.lock().unwrap();
+        state.held_up.any |= length >= CARRIES;
+        self.tell(&mut state);
         state.held_up.stored += 1;
-        if !only_these {
-            return;
-        }
-        let before = state.held_up.idle;
-        state.held_up.idle = Some(before.unwrap_or(0) + usize::from(carries));
-        if before.is_none() {
+    }
+    /// Have the files under way look whether they are held up, if no others are left, and another
+    /// attempt could be faster.
+    fn tell(&self, state: &mut State) {
+        let before = state.held_up.told;
+        state.held_up.told = self.may_help_in(state);
+        if state.held_up.told && !before {
             self.only_these.notify_waiters();
         }
     }
-    /// Whether to look for files that are held up.
+    fn may_help_in(&self, state: &State) -> bool {
+        let under_way = state.held_up.under_way + state.held_up.stored;
+        state.held_up.any && self.unfinished.load(Relaxed) <= under_way as u64
+    }
     pub(super) fn may_help(&self) -> bool {
-        self.state.lock().unwrap().held_up.idle.is_some()
+        self.may_help_in(&self.state.lock().unwrap())
     }
     /// Whether the service is so far away that a few more round trips take long.
     pub(super) fn is_far(&self) -> bool {
@@ -120,24 +119,27 @@ impl Budget {
     pub(super) fn begins_beside(self: &Arc<Self>, length: u64, tries: &Tries) -> Option<Second> {
         let (job, now) = (self.job.get()?, Instant::now());
         let mut state = self.state.lock().unwrap();
-        let left = self.only_these_are_left(&state);
-        let idle = state.held_up.idle.filter(|idle| left && *idle > 0)?;
+        let held_up = &state.held_up;
+        let idle = held_up.most > held_up.under_way + state.silent.seconds;
         // They may be no faster with this service, or it may refuse them.
-        let pays = state.held_up.lost <= state.held_up.won + 1;
+        let pays = held_up.lost <= held_up.won + 1;
+        if !(self.may_help_in(&state) && idle && pays) {
+            return None;
+        }
         let room = state.pressure.is_none() && state.has_room_beside(MOST, now);
         let affords =
             state.overdue.affords(length) || state.overdue.none_in_vain() && length <= SMALL;
-        if !(pays && room && affords) {
+        // Before, nobody may have known how far away the service is.
+        let round = Some(job.exact_round()).filter(|round| *round >= HIGH_LATENCY)?;
+        if !(room && affords) {
             return None;
         }
-        let round = job.exact_round();
         let left = round.saturating_mul(tries.held_up()?);
         if left < FAST * round + SAVES {
             return None;
         }
         // One of both will be.
         state.overdue.sends_again(length);
-        state.held_up.idle = Some(idle - 1);
         tries.goes_beside();
         crate::s3::diagnostics::record(serde_json::json!({
             "phase": "file_held_up",
@@ -151,6 +153,8 @@ impl Budget {
     pub(super) fn stored_beside(&self, won: bool, tries: &Tries) {
         tries.end_rest();
         let held_up = &mut self.state.lock().unwrap().held_up;
+        // The connection of the other one is gone.
+        held_up.most -= 1;
         match won {
             true => held_up.won += 1,
             false => held_up.lost += 1,

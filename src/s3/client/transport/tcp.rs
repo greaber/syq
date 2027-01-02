@@ -270,6 +270,17 @@ impl Socket {
         if told == 0 && unread > 0 || self.received() != received {
             return false;
         }
+        self.end_with_reset(socket);
+        true
+    }
+    /// The same, whatever has come.
+    pub fn reset(&self) {
+        let socket = self.0.socket.lock().unwrap();
+        if let Some(socket) = *socket {
+            self.end_with_reset(socket);
+        }
+    }
+    fn end_with_reset(&self, socket: RawFd) {
         // The goodbye of TLS would otherwise wait until there is room for it.
         self.0.given_up.store(true, Relaxed);
         let reset = libc::linger {
@@ -286,7 +297,6 @@ impl Socket {
                 size_of_val(&reset) as libc::socklen_t,
             );
         }
-        true
     }
     #[cfg(test)]
     pub fn is_given_up(&self) -> bool {
