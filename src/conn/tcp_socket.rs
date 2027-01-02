@@ -332,6 +332,13 @@ pub(crate) fn tcp_socket_info(stream: &TcpStream) -> Option<TcpSocketStats> {
     })
 }
 
+/// How long a round trip over a connection has taken of late.
+#[cfg(target_os = "linux")]
+pub(crate) fn round_trip(socket: &impl AsRawFd) -> Option<std::time::Duration> {
+    let (info, _) = linux_info(socket)?;
+    Some(std::time::Duration::from_micros(info.tcpi_rtt.into()))
+}
+
 /// What the other end of a connection has confirmed to have, if this system tells. `None` also
 /// if packets were lost or overtook others: what follows a gap only counts once that is
 /// closed, and then all at once, which says nothing about the speed.

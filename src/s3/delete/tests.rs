@@ -422,159 +422,108 @@ async fn bulk_retry_backoff_observes_cancellation_and_does_not_repeat_transport_
     }
 }
 
-/// Deletes an object only if it has the ETag that was asked for, in batches as AWS does
-/// or one at a time as others do, too. Another program is at one object at first.
+/// Deletes an object only if it has the ETag that was asked for. Another program is at one
+/// object at first.
 #[derive(Clone, Debug)]
 struct Conditional(Arc<std::sync::Mutex<Vec<String>>>);
 impl HttpConnector for Conditional {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
-        let single = request.method() == "DELETE";
-        let keys: Vec<String> = if single {
-            assert_eq!(request.headers().get("if-match"), Some("\"first\""));
-            let key = request.uri().split(['/', '?']).nth(4).unwrap();
-            vec![key.to_owned()]
-        } else {
-            let body = std::str::from_utf8(request.body().bytes().unwrap()).unwrap();
-            let objects = body.split("<Object>").skip(1);
-            let key = |object: &str| {
-                assert!(
-                    object.contains("<ETag>&quot;first&quot;</ETag>"),
-                    "{object}"
-                );
-                let key = object.split_once("<Key>").unwrap().1;
-                key.split_once('<').unwrap().0.to_owned()
-            };
-            objects.map(key).collect()
-        };
+        assert_eq!(request.method(), "DELETE");
+        assert_eq!(request.headers().get("if-match"), Some("\"first\""));
+        let key = request.uri().split(['/', '?']).nth(4).unwrap().to_owned();
         let mut asked = self.0.lock().unwrap();
-        let mut xml = String::new();
-        let mut status = 204;
-        for key in keys {
-            let again = asked.contains(&key);
-            let error = match key.as_str() {
-                "replaced" => Some((412, "PreconditionFailed")),
-                "gone" => Some((404, "NoSuchKey")),
-                "contested" if !again => Some((409, "ConditionalRequestConflict")),
-                "contested" => Some((412, "PreconditionFailed")),
-                _ => None,
-            };
-            xml.push_str(&match error {
-                Some((code, name)) if single => {
-                    status = code;
-                    format!("<Error><Code>{name}</Code></Error>")
-                }
-                Some((_, name)) => format!("<Error><Key>{key}</Key><Code>{name}</Code></Error>"),
-                None => format!("<Deleted><Key>{key}</Key></Deleted>"),
-            });
-            asked.push(key);
-        }
-        if !single {
-            status = 200;
-            xml = format!("<DeleteResult>{xml}</DeleteResult>");
-        } else if status == 204 {
-            xml.clear();
-        }
-        HttpConnectorFuture::new(async move {
-            let body = SdkBody::from(xml);
-            Ok(HttpResponse::new(status.try_into().unwrap(), body))
-        })
+        let (status, code) = match key.as_str() {
+            "gone" => (404, "NoSuchKey"),
+            "contested" if !asked.contains(&key) => (409, "ConditionalRequestConflict"),
+            "replaced" | "contested" => (412, "PreconditionFailed"),
+            _ => (204, ""),
+        };
+        asked.push(key);
+        let body = match status {
+            204 => SdkBody::empty(),
+            _ => SdkBody::from(format!("<Error><Code>{code}</Code></Error>")),
+        };
+        HttpConnectorFuture::new(
+            async move { Ok(HttpResponse::new(status.try_into().unwrap(), body)) },
+        )
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn deletions_with_etags_leave_replaced_objects_and_do_not_miss_those_that_are_gone() {
-    for individual in [false, true] {
-        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let deleter = Deleter {
-            client: &bulk_client(Conditional(asked.clone())),
-            bucket: "bucket",
-            individual,
-            retries: 2,
-            concurrency: crate::deletion::Concurrency {
-                initial: 1,
-                maximum: 1,
-                automatic: false,
-            },
-        };
-        let items = ["same", "replaced", "gone", "contested"];
-        let identify = |key: &&str| Target {
-            key: key.to_string(),
-            version: None,
-            etag: Some("\"first\"".into()),
-        };
-        let unconditional = Target {
-            etag: None,
-            ..identify(&"replaced")
-        };
-        let code = Some("PreconditionFailed");
-        let refused = Failure::new("refused".into(), code, Some(412));
-        assert!(!refused.for_deletion_of(&unconditional, code).changed);
-        let mut outcomes = Vec::new();
-        let note = |key: &&str, outcome: Outcome| {
-            outcomes.push((key.to_string(), outcome.map_err(|failure| failure.changed)));
-        };
-        deleter
-            .run(&items, identify, || Ok(()), note)
-            .await
-            .unwrap();
-        outcomes.sort();
-        let of = |key: &str, outcome| (key.to_owned(), outcome);
-        let expected = [
-            of("contested", Err(true)),
-            of("gone", Ok(1)),
-            of("replaced", Err(true)),
-            of("same", Ok(1)),
-        ];
-        assert_eq!(outcomes, expected, "individual={individual}");
-        assert_eq!(asked.lock().unwrap().len(), 5);
-    }
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let deleter = Deleter {
+        client: &bulk_client(Conditional(asked.clone())),
+        bucket: "bucket",
+        individual: true,
+        retries: 2,
+        concurrency: crate::deletion::Concurrency {
+            initial: 1,
+            maximum: 1,
+            automatic: false,
+        },
+    };
+    let items = ["same", "replaced", "gone", "contested"];
+    let identify = |key: &&str| Target {
+        key: key.to_string(),
+        version: None,
+        etag: Some("\"first\"".into()),
+    };
+    let unconditional = Target {
+        etag: None,
+        ..identify(&"replaced")
+    };
+    let code = Some("PreconditionFailed");
+    let refused = Failure::new("refused".into(), code, Some(412));
+    assert!(!refused.for_deletion_of(&unconditional, code).changed);
+    let mut outcomes = Vec::new();
+    let note = |key: &&str, outcome: Outcome| {
+        outcomes.push((key.to_string(), outcome.map_err(|failure| failure.changed)));
+    };
+    deleter
+        .run(&items, identify, || Ok(()), note)
+        .await
+        .unwrap();
+    outcomes.sort();
+    let of = |key: &str, outcome| (key.to_owned(), outcome);
+    let expected = [
+        of("contested", Err(true)),
+        of("gone", Ok(1)),
+        of("replaced", Err(true)),
+        of("same", Ok(1)),
+    ];
+    assert_eq!(outcomes, expected);
+    assert_eq!(asked.lock().unwrap().len(), 5);
 }
 
 #[test]
-fn only_services_that_check_etags_are_asked_to() {
+fn etags_are_checked_only_where_that_takes_no_longer() {
     for (endpoint, objects, expected) in [
-        (None, 2000, Checks::Single),
-        (None, 2001, Checks::Batches),
-        (
-            Some("https://s3.eu-central-1.amazonaws.com"),
-            9000,
-            Checks::Batches,
-        ),
-        (Some("https://t3.storage.dev"), 9000, Checks::Single),
-        (
-            Some("https://account.r2.cloudflarestorage.com"),
-            9000,
-            Checks::Single,
-        ),
-        (Some("https://storage.googleapis.com"), 1, Checks::Nothing),
-        (
-            Some("https://s3.eu-central-003.backblazeb2.com"),
-            1,
-            Checks::Nothing,
-        ),
-        (Some("https://storage.example"), 1, Checks::Nothing),
+        (None, 2000, true),
+        (None, 2001, false),
+        (Some("https://s3.eu-central-1.amazonaws.com"), 1, true),
+        (Some("https://t3.storage.dev"), 9000, true),
+        (Some("https://account.r2.cloudflarestorage.com"), 1, false),
+        (Some("https://storage.googleapis.com"), 1, false),
+        (Some("https://s3.eu-central-003.backblazeb2.com"), 1, false),
+        (Some("https://storage.example"), 1, false),
     ] {
         let service = crate::s3::prefix::Service {
             endpoint: endpoint.map(str::to_owned),
             ..Default::default()
         };
         let options = crate::s3::Options::for_bucket("bucket".into(), service);
-        let of = |initial, maximum, automatic| {
+        let checks = |maximum| {
             let requests = crate::deletion::Concurrency {
-                initial,
+                initial: 4,
                 maximum,
-                automatic,
+                automatic: true,
             };
-            Checks::of(&options, objects, &requests)
+            checks_each(&options, objects, &requests)
         };
-        assert_eq!(of(10, 256, true), expected, "{endpoint:?}");
+        assert_eq!(checks(256), expected, "{endpoint:?}");
         // One at a time takes long if only so few requests may be sent.
-        let few = match expected {
-            Checks::Single if endpoint.is_none() => Checks::Batches,
-            expected => expected,
-        };
-        assert_eq!(of(4, 4, false), few, "{endpoint:?}");
-        assert_eq!(of(4, 4, true), few, "{endpoint:?}");
+        assert!(!checks(4), "{endpoint:?}");
     }
 }
 
