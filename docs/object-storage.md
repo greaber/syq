@@ -187,6 +187,13 @@ very uneven connection, the number of requests can nearly double. If you limit a
 copy to a few objects at a time, syq can add requests at the end of each of
 them.
 
+An answer can also get lost on the way, or never come. If a copy only waits for
+requests for small objects or for the metadata of objects, syq sends those again
+that take three times as long as usual and at least 0.1 seconds. The first answer
+counts. That can save a second at the end of a copy, and a minute if the service
+never answers. At most 32 requests go twice, and one more for every eight that
+were answered. None does with `--s3-retries 0` or a bandwidth limit.
+
 If an upload would end up waiting for a slow request, syq sends it again. That
 starts its part over, or its file if that takes only one request. At the end of
 the upload, the slow attempt carries on as well. If the request sends a whole

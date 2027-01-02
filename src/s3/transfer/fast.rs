@@ -830,6 +830,15 @@ impl Engine {
             self.configure_source(initial, capacity, gradual);
             // If less than another round of files waits, each gets a slot soon anyway.
             let waits = count >= 2 * initial as u64;
+            // Tigris refuses some beyond about 300 at once.
+            let downloads = *route == Route::Download && copying && !self.args.dry_run;
+            if downloads
+                && average < SMALL_DOWNLOAD
+                && self.options.gateway.is_none()
+                && !self.tuning.tigris()
+            {
+                self.tuning.requests.double_unqueued(true);
+            }
             // A storage helper does not tell what its connections move.
             match (route, suits) {
                 _ if self.options.gateway.is_some() => {}
@@ -1014,8 +1023,10 @@ impl Engine {
         let most = self.object_limit().unwrap_or(usize::MAX);
         let objects = fixed.unwrap_or(objects).min(most);
         self.tuning.requests.fit(capacity, objects);
-        if mix.bytes / mix.count.max(1) < SMALL_DOWNLOAD {
-            self.tuning.widen_now();
+        let average = mix.bytes / mix.count.max(1);
+        match average < SMALL_DOWNLOAD {
+            true => self.tuning.widen_now(),
+            false => self.tuning.requests.double_unqueued(false),
         }
         if divided {
             self.tuning.usual_parts();
