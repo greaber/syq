@@ -124,21 +124,28 @@ pub(super) fn order(endpoint: Option<&str>, bucket: &str) -> Option<Order> {
         return Some(Order::Documented);
     }
     let host = super::endpoint_host(endpoint?).filter(|_| general_purpose_bucket(bucket))?;
-    let of = |name: &str| {
-        let sub = host.strip_suffix(name);
-        sub.is_some_and(|sub| sub.is_empty() || sub.ends_with('.'))
-    };
-    if of("r2.cloudflarestorage.com") {
+    if within(&host, CLOUDFLARE) {
         return Some(Order::Composed);
     }
-    let bytes = [
-        "googleapis.com",
-        "tigris.dev",
-        "t3.storage.dev",
-        "backblazeb2.com",
-    ];
-    let known = bytes.into_iter().any(of) || test_is_ordered(endpoint?);
+    let bytes = ["googleapis.com", "tigris.dev", "t3.storage.dev", BACKBLAZE];
+    let known = bytes.into_iter().any(|name| within(&host, name)) || test_is_ordered(endpoint?);
     (known || runs_ceph(endpoint?, bucket)).then_some(Order::Bytes)
+}
+
+const CLOUDFLARE: &str = "r2.cloudflarestorage.com";
+const BACKBLAZE: &str = "backblazeb2.com";
+
+/// Whether `host` is `name` or a part of it.
+fn within(host: &str, name: &str) -> bool {
+    let sub = host.strip_suffix(name);
+    sub.is_some_and(|sub| sub.is_empty() || sub.ends_with('.'))
+}
+
+/// Whether the service at `endpoint` sends the keys of a page first, and at the end whether
+/// others follow ([`engine::Store::tells_last`]). Others begin with that.
+pub(super) fn tells_last(endpoint: Option<&str>) -> bool {
+    let host = endpoint.and_then(super::endpoint_host);
+    host.is_some_and(|host| [CLOUDFLARE, BACKBLAZE].iter().any(|of| within(&host, of)))
 }
 
 /// Whether `bucket` is a general purpose bucket of AWS. `None` is the AWS endpoint

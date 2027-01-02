@@ -549,6 +549,27 @@ async fn directory_markers_do_not_stop_pruning_an_ignored_first_page() {
 }
 
 #[test]
+fn only_some_services_tell_at_the_end_whether_others_follow() {
+    for (endpoint, last) in [
+        (None, false),
+        (Some("https://s3.us-east-1.amazonaws.com"), false),
+        (Some("https://storage.googleapis.com"), false),
+        (Some("https://t3.storage.dev"), false),
+        (Some("https://ceph.example.org"), false),
+        (Some("https://account.r2.cloudflarestorage.com"), true),
+        (Some("https://account.eu.r2.cloudflarestorage.com"), true),
+        (Some("https://s3.us-west-002.backblazeb2.com"), true),
+        (
+            Some("https://s3.us-west-002.backblazeb2.com.example.org"),
+            false,
+        ),
+        (Some("https://notbackblazeb2.com"), false),
+    ] {
+        assert_eq!(tells_last(endpoint), last, "{endpoint:?}");
+    }
+}
+
+#[test]
 fn only_aws_general_purpose_endpoints_divide_listings() {
     if std::env::var_os("SYQ_TEST_S3_DIVIDE_LISTINGS").is_some() {
         return;

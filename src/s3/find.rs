@@ -1025,6 +1025,10 @@ impl<W: Write> Store for Paced<'_, '_, '_, W> {
         order.filter(|order| finder.unlimited && settled(*order) && self.ordered)
     }
 
+    fn tells_last(&self) -> bool {
+        listing::tells_last(self.state.finder.endpoint.as_deref())
+    }
+
     fn most_ranges(&self) -> Option<usize> {
         (!self.state.finder.fixed).then(client::range_requests)
     }

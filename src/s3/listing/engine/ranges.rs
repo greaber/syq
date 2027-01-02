@@ -25,12 +25,25 @@
 //! request need not wait for the page either, and that is no guess. What comes of it is
 //! only looked at once the page before is done, as if it had been asked for then.
 //!
+//! Others tell only at the end of a page whether more follow ([`Store::tells_last`]).
+//! There, a request for the directories goes out together with the first one. Its answer
+//! takes less time than a full page, and then ranges start in the directories, evenly
+//! spread, as nothing is known about what they hold.
+//!
+//! Near a service, or where it takes its time for each key, small pages at once are there
+//! sooner than large ones. So ranges ask for no more keys than they seem to have and a
+//! few, by which one sees the start of the next. That answers sooner than another page
+//! could, so the one before waits for it. From far away, a page takes hardly longer with
+//! a thousand keys, and nothing waits.
+//!
 //! The keys are not reported in order. But a download can begin meanwhile, and
 //! a directory's marker can make it private, so the marker of a directory is
 //! reported before anything in it. For that, no range starts within a
 //! directory before the listing has passed its marker: a guess only goes on
 //! from directories around a key that is reported, and one from the name of a
-//! directory starts before that name, so that its range has the marker.
+//! directory starts before that name, so that its range has the marker. That of the
+//! prefix itself also comes with the directories there, so it is reported before what
+//! comes sooner than the first page ([`Ranges::report`]).
 //!
 //! If nothing goes on with the keys before all are there, an earlier listing can
 //! say where to start ([`Starts`]). Then one round of requests can be enough. Those
@@ -65,6 +78,8 @@ const LEAST: usize = 250;
 /// Guesses that may be open at the start. Each that proves right allows more.
 const GUESSES: usize = 32;
 const MORE_GUESSES: usize = 8;
+/// Ranges to start with where only the names of directories are known yet.
+const SPREAD: usize = 16;
 /// Guesses that may come to nothing, beside as many as the pages that brought keys.
 const WASTED: usize = 32;
 /// Requests for the names of directories, beside two for each such page.
@@ -77,10 +92,18 @@ const PART: RangeInclusive<f64> = 0.5..=1.5;
 /// Keys that arrive over a connection in use while a new one is opened, and brought
 /// up to speed for its first page. From a far and fast service it is several pages, and
 /// less than one from a service that takes its time for each page. That costs more.
-const COLD: RangeInclusive<f64> = 0.5..=4.0;
+const COLD: RangeInclusive<f64> = 0.1..=4.0;
+/// Up to this much, the service is near, or takes its time. Then several small pages at once
+/// bring keys sooner than one, and a range waits for the next one to answer.
+const NEAR: f64 = 0.7;
 /// Round trips to open a connection, and about how many more until it has brought a page.
 const OPENS: f64 = 3.0;
 const SPEEDS_UP: f64 = 2.5;
+/// Keys asked for beyond those that a range should have, as a share of those. So it mostly
+/// reaches the first ones of the next range.
+const MARGIN: f64 = 0.25;
+/// The fewest keys that a range gets at a time, unless it is known to have less.
+const SMALL_PAGE: f64 = 500.0;
 /// Keys to a directory, on average, that make a request for its neighbours
 /// worthwhile.
 const DENSE: u32 = 16;
@@ -426,10 +449,15 @@ struct Range {
     /// yet, with a few to spare.
     noted: bool,
     missing: usize,
+    /// Whether the range before waits for it, as it will answer before another page could.
+    soon: bool,
+    /// The range after this one when it last went on.
+    next: Option<usize>,
     /// Whether its first page should have all of it, as it had in that listing.
     fits: bool,
-    /// The most keys on the page that is on its way.
+    /// The most keys on the page that is on its way, and how many of them should be its own.
     most: usize,
+    meant: usize,
     /// Keys that it has found beyond the start of the next range, which has yet to show
     /// anything. If that fails, they are its own.
     held: Vec<Piece>,
@@ -443,7 +471,24 @@ struct Range {
 struct Ahead {
     turn: usize,
     token: String,
+    meant: usize,
     most: usize,
+}
+
+/// A range to start.
+struct Guess {
+    after: String,
+    /// The keys expected in it.
+    hoped: f64,
+    /// Whether it is known that a directory comes after that.
+    directory: bool,
+    /// Whether it only feels for others.
+    feels: bool,
+}
+
+/// How many keys to ask for, so that a range surely has so many.
+fn with_margin(keys: usize) -> usize {
+    ((keys as f64 * (1.0 + MARGIN)) as usize).min(PAGE)
 }
 
 /// Strings to start ranges after at once, in the order of the keys, and about how many
@@ -507,26 +552,35 @@ impl Range {
             hoped,
             noted: false,
             missing: 0,
+            soon: false,
+            next: None,
             fits: false,
             most: PAGE,
+            meant: PAGE,
             held: Vec::new(),
             early: VecDeque::new(),
             following: None,
         }
     }
-    /// How many keys a request for its next page should bring.
-    fn next_most(&mut self) -> usize {
+    /// How many keys of its own its next page should bring, and how many to ask for, if `page`
+    /// is enough at a time.
+    fn next_page(&mut self, page: usize) -> (usize, usize) {
         // The last page of a range that is as it was can be a small one.
-        let most = match self.missing {
-            0 => PAGE,
-            missing => missing.clamp(LEAST, PAGE),
+        let (meant, most) = match self.missing {
+            0 => (page, with_margin(page)),
+            missing => [missing.clamp(LEAST, PAGE); 2].into(),
         };
         self.missing = self.missing.saturating_sub(most);
-        most
+        (meant, most)
     }
-    /// How many keys the pages on their way should still bring.
+    /// How many keys of its own the pages on their way should still bring.
     fn coming(&self) -> f64 {
-        self.coming + self.early.iter().map(|page| page.most as f64).sum::<f64>()
+        self.coming + self.early.iter().map(|page| page.meant as f64).sum::<f64>()
+    }
+    /// Whether the range before leaves to it what comes after its start, before it has shown
+    /// anything.
+    fn is_sure(&self) -> bool {
+        self.noted || self.soon
     }
     /// The next range begins on the page on its way, so those after that are of no use.
     fn end(&mut self) {
@@ -632,6 +686,11 @@ struct Ranges {
     wrong: usize,
     /// Whether the service does not take a string to start after.
     refused: bool,
+    /// See [`Store::tells_last`]. It makes no difference if it is noted how many keys there are.
+    tells_last: bool,
+    /// The marker of the directory at the prefix, if a request for directories has found it
+    /// before anything is reported.
+    marker: Option<Piece>,
     /// The bytes at each place of the keys that ranges began with.
     places: Vec<Bytes>,
     /// Keys that guesses should have brought lately, and those that came.
@@ -691,6 +750,8 @@ impl Ranges {
             right: 0,
             wrong: 0,
             refused: false,
+            tells_last: false,
+            marker: None,
             places: Vec::new(),
             hoped: 0.0,
             came: 0.0,
@@ -796,6 +857,17 @@ impl Ranges {
         self.expect(at - 1);
     }
 
+    /// Report these objects of the range `at`. The marker of the directory that they all are in
+    /// has to come before them, and the page that has it can be on its way still.
+    fn report(&mut self, at: usize, objects: Piece, found: &mut Vec<Piece>) {
+        let marker = self.marker.take_if(|_| !objects.is_empty());
+        if let Some(marker) = marker.filter(|_| at > 0) {
+            self.prefix.clone_into(&mut self.ranges[0].last);
+            found.push(marker);
+        }
+        self.ranges[at].report(objects, found);
+    }
+
     /// Take objects of a page while the rest is on its way. They are reported at once.
     /// Guesses go on from the first of them, and a marker among these has to come before
     /// what those find. Returns whether there can be other requests to send now.
@@ -855,9 +927,9 @@ impl Ranges {
             self.give_up(at);
             return Ok(true);
         }
-        let range = &mut self.ranges[at];
-        range.report(objects, found);
+        self.report(at, objects, found);
         // Twice as many say more.
+        let range = &mut self.ranges[at];
         let brought: usize = range.brought.iter().map(Piece::len).sum();
         let more = range
             .sample
@@ -869,9 +941,9 @@ impl Ranges {
         }
         let learns = first || over || more;
         if learns {
-            range.coming = range.most.saturating_sub(range.told) as f64;
+            range.coming = range.meant.saturating_sub(range.told) as f64;
             range.learn();
-            self.expect_around(at);
+            self.expect_around(at, false);
         }
         Ok(learns || self.ranges.len() != ranges)
     }
@@ -899,7 +971,7 @@ impl Ranges {
         }
         let (mut at, mut any) = (0, false);
         while at < self.ranges.len() {
-            let waits = |next: &Range| next.noted && next.first.is_none();
+            let waits = |next: &Range| next.is_sure() && next.first.is_none();
             let unsure = self.ranges.get(at + 1).is_some_and(waits);
             if unsure || self.ranges[at].held.is_empty() {
                 at += 1;
@@ -917,7 +989,7 @@ impl Ranges {
                 };
                 over = matches!(reach, Reach::Next);
                 self.hold(at, &mut objects, own, reach);
-                self.ranges[at].report(objects, found);
+                self.report(at, objects, found);
                 if over {
                     break;
                 }
@@ -944,7 +1016,7 @@ impl Ranges {
                     self.ends(at, &Block::default().into())?;
                 }
             }
-            self.expect_around(at);
+            self.expect_around(at, false);
             at += 1;
         }
         Ok(any)
@@ -994,7 +1066,16 @@ impl Ranges {
                 if !last.is_some_and(|last| self.order.follows(last, after)) {
                     break;
                 }
-                if next.noted {
+                // Nor if all that it can have is here already.
+                let later = self
+                    .ranges
+                    .get(at + 2)
+                    .and_then(|later| later.after.as_ref());
+                let here = self.ranges[at].final_page
+                    || last
+                        .zip(later)
+                        .is_some_and(|(last, later)| self.order.follows(last, later));
+                if next.noted || (next.soon && !here) {
                     let own = objects.count(|key| !self.order.follows(key, after));
                     return Some((own, Reach::Unsure));
                 }
@@ -1014,7 +1095,7 @@ impl Ranges {
                     break;
                 }
                 let Some(all) = &later.first else {
-                    if later.noted {
+                    if later.is_sure() {
                         // It could show some that the one before it does not.
                         let own = objects.count(|key| !self.order.follows(key, after));
                         return Some((own, Reach::Unsure));
@@ -1080,7 +1161,8 @@ impl Ranges {
             whole || page.told == before,
             "objects of an S3 listing were lost on their way"
         );
-        (range.token, range.coming, range.final_page) = (page.next, 0.0, false);
+        range.final_page = page.next.is_none();
+        (range.token, range.coming) = (page.next, 0.0);
         // If the page had to be asked for again, it has all, and begins anew.
         if whole && before > 0 {
             range.again = range.pages == 0;
@@ -1148,10 +1230,10 @@ impl Ranges {
             self.give_up(at);
             return Ok(());
         }
+        self.report(at, objects, found);
         let range = &mut self.ranges[at];
         range.pages += 1;
         range.felt = false;
-        range.report(objects, found);
         range.learn();
         range.brought.clear();
         range.state = match (over || ends, waits) {
@@ -1159,7 +1241,7 @@ impl Ranges {
             (_, true) => State::Waiting,
             _ => State::Ready,
         };
-        self.expect_around(at);
+        self.expect_around(at, true);
         Ok(())
     }
 
@@ -1217,8 +1299,8 @@ impl Ranges {
             let next = |page: &mut Ahead| range.token.as_ref() == Some(&page.token);
             if let Some(page) = range.early.pop_front_if(next) {
                 (range.token, range.state) = (None, State::Asked);
-                (range.turn, range.most) = (page.turn, page.most);
-                range.coming = page.most as f64;
+                (range.turn, range.meant, range.most) = (page.turn, page.meant, page.most);
+                range.coming = page.meant as f64;
                 return Some((range.id, range.turn));
             }
             // The page before came again, and ends elsewhere now.
@@ -1257,8 +1339,10 @@ impl Ranges {
         self.expect(at - 1);
     }
 
-    /// Note how large the directories around the last key of the range `at` are.
-    fn measure(&mut self, at: usize) {
+    /// Note how large the directories around the last key of the range `at` are. The first page
+    /// tells most, also while it arrives. After that, `whole` pages say how often one begins.
+    /// So a few large ones do not make all the others seem so.
+    fn measure(&mut self, at: usize, whole: bool) {
         let Some(sample) = &self.ranges[at].sample else {
             return;
         };
@@ -1267,17 +1351,24 @@ impl Ranges {
                 self.in_each.push((0.0, false));
             }
             let (each, ended) = &mut self.in_each[depth];
-            *each = match children {
-                // It goes on for all of the page, or from somewhere on it.
-                1 => each.max(2.0 * f64::from(keys)),
-                _ => f64::from(keys) / f64::from(children),
-            };
-            *ended |= children > 1;
+            let (keys, children) = (f64::from(keys), f64::from(children));
+            if !*ended || self.pages <= 1 {
+                *each = match children > 1.0 {
+                    true => keys / (children - 0.5),
+                    // It goes on for all of the page, or from somewhere on it.
+                    false => each.max(2.0 * keys),
+                };
+            } else if whole {
+                let weight = (keys / PAGE as f64).min(1.0) / 2.0;
+                let begin = (children - 0.5) / keys;
+                *each = ((1.0 - weight) / *each + weight * begin).recip();
+            }
+            *ended |= children > 1.0;
         }
     }
 
-    fn expect_around(&mut self, at: usize) {
-        self.measure(at);
+    fn expect_around(&mut self, at: usize, whole: bool) {
+        self.measure(at, whole);
         self.expect(at);
         if at > 0 {
             self.expect(at - 1);
@@ -1297,6 +1388,11 @@ impl Ranges {
             (None, _) => Known::All,
         };
         self.known.insert(directory, known);
+        let itself = |entry: &Entry| entry.key == self.prefix;
+        let marker: Block = page.entries.into_iter().filter(itself).collect();
+        if marker.len() > 0 && self.ranges[0].bare() {
+            self.marker = Some(marker.into());
+        }
         let names = page.prefixes.into_iter();
         self.directories
             .extend(names.map(|name| name.trim_end_matches('/').to_owned()));
@@ -1550,7 +1646,21 @@ impl Ranges {
             .collect()
     }
 
+    /// How many keys a range should get at a time. Where each takes its time, many small pages
+    /// at once bring them sooner, as far as there is room for the requests.
+    fn page_size(&self) -> usize {
+        if self.spreads() {
+            // With the margin, this is a small page.
+            return (SMALL_PAGE / (1.0 + MARGIN)) as usize;
+        }
+        let left: f64 = self.ranges.iter().map(|range| range.left).sum();
+        let room = (self.most - self.active).max(1);
+        let least = self.cold.clamp(SMALL_PAGE, PAGE as f64);
+        (left / room as f64).clamp(least, PAGE as f64) as usize
+    }
+
     fn next_requests(&mut self) -> Vec<Request> {
+        let page = self.page_size();
         let mut requests = Vec::new();
         // The first request gets the connection that is open, if only one is. What
         // directories there are matters most while the listing is in a large one.
@@ -1562,8 +1672,8 @@ impl Ranges {
             let range = &mut self.ranges[at];
             if range.state == State::Ready {
                 range.state = State::Asked;
-                range.most = range.next_most();
-                range.coming = range.most as f64;
+                (range.meant, range.most) = range.next_page(page);
+                range.coming = range.meant as f64;
                 range.following = None;
                 let token = range.token.take();
                 range.asked += 1;
@@ -1588,12 +1698,16 @@ impl Ranges {
                 continue;
             }
             let range = &mut self.ranges[at];
-            let (following, most) = (range.following.take(), range.next_most());
+            let following = range.following.take();
+            let (meant, most) = range.next_page(page);
             range.asked += 1;
             let turn = range.asked;
-            range
-                .early
-                .extend(following.clone().map(|token| Ahead { turn, token, most }));
+            range.early.extend(following.clone().map(|token| Ahead {
+                turn,
+                token,
+                meant,
+                most,
+            }));
             self.active += 1;
             requests.push(Request {
                 id: range.id,
@@ -1605,13 +1719,22 @@ impl Ranges {
             });
             self.expect(at);
         }
+        self.ask_for_first_directories(&mut requests);
         self.ask_for_directories(false, &mut requests);
         // From the last one, so that each comes right after the range it was made for.
-        let (guesses, felt) = self.guesses(self.most - self.active);
+        let room = self.most - self.active;
+        let (guesses, felt, soon) = match self.spreads() {
+            true => (self.spread(room), Vec::new(), true),
+            false => {
+                let (guesses, felt) = self.guesses(room, page);
+                (guesses, felt, self.cold <= NEAR * PAGE as f64)
+            }
+        };
         for at in felt {
             self.ranges[at].felt = true;
         }
-        for (after, hoped, directory) in guesses.into_iter().rev() {
+        for guess in guesses.into_iter().rev() {
+            let (after, directory) = (guess.after, guess.directory);
             let follows = |start: &str| self.order.follows(&after, start);
             let starts_before = |range: &Range| range.after.as_deref().is_none_or(follows);
             let at = self.ranges.partition_point(starts_before);
@@ -1630,8 +1753,12 @@ impl Ranges {
             }
             let id = self.id();
             self.active += 1;
-            let mut range = Range::new(id, Some(after.clone()), hoped.max(1.0));
-            range.coming = PAGE as f64;
+            let mut range = Range::new(id, Some(after.clone()), guess.hoped.max(1.0));
+            range.meant = (guess.hoped as usize).clamp(page, PAGE);
+            range.most = with_margin(range.meant);
+            range.coming = range.meant as f64;
+            range.soon = soon && !guess.feels;
+            let most = range.most;
             self.ranges.insert(at, range);
             self.expect(at - 1);
             requests.push(Request {
@@ -1640,10 +1767,85 @@ impl Ranges {
                 directory: None,
                 after: Some(after),
                 token: None,
-                most: PAGE,
+                most,
             });
         }
+        self.fill_pages(&mut requests);
         requests
+    }
+
+    /// Ask for a full page where a range goes on to the same one as before, and nothing that is
+    /// on its way can divide what is between them. Its pages have to come one after another.
+    fn fill_pages(&mut self, requests: &mut [Request]) {
+        for request in requests {
+            let of = |range: &Range| range.id == request.id && range.turn == request.turn;
+            let Some(at) = self.ranges.iter().position(of) else {
+                continue;
+            };
+            // One that only feels for keys can come to nothing.
+            let next = self.ranges.get(at + 1);
+            let next = next.filter(|next| next.is_sure() || next.first.is_some());
+            let next = next.map(|next| next.id);
+            let soon_known = self.soon_known(&self.ranges[at]);
+            let range = &mut self.ranges[at];
+            let same = next.is_none() || range.next == next;
+            range.next = next;
+            if same && !soon_known && range.pages > 0 && !range.noted && !range.fits {
+                (request.most, range.most, range.meant) = (PAGE, PAGE, PAGE);
+                range.coming = PAGE as f64;
+                self.expect(at);
+            }
+        }
+    }
+
+    /// Ask for the directories at the top together with the first page, if that will not
+    /// tell soon whether the listing goes on. Directories are there long before it then, and
+    /// ranges can start in them.
+    fn ask_for_first_directories(&mut self, requests: &mut Vec<Request>) {
+        let first = self.tells_last && self.ranges[0].asked == 1 && self.probes == 0;
+        if first && self.active < self.most {
+            self.ask_for(self.prefix.clone(), None, requests);
+        }
+    }
+
+    /// Whether those directories are all that is known. What is in them is the same for all of
+    /// them then.
+    fn spreads(&self) -> bool {
+        let alone = self.ranges.len() == 1 && self.ranges[0].unseen();
+        let first = self.pages + self.wrong == 0;
+        self.tells_last && alone && first && !self.directories.is_empty()
+    }
+
+    /// Where to start up to `room` ranges if only the names of directories are known.
+    fn spread(&self, room: usize) -> Vec<Guess> {
+        let directories: Vec<_> = self.directories.iter().collect();
+        let parts = directories.len().min(SPREAD).min(room + 1);
+        let first = (1..parts).map(|part| directories[part * directories.len() / parts]);
+        let guess = |directory: &String| {
+            Some(Guess {
+                after: just_before(directory)?,
+                hoped: 1.0,
+                directory: true,
+                feels: false,
+            })
+        };
+        first.filter_map(guess).collect()
+    }
+
+    fn ask_for(&mut self, directory: String, token: Option<String>, requests: &mut Vec<Request>) {
+        let id = self.id();
+        self.active += 1;
+        self.probes += 1;
+        self.known.insert(directory.clone(), Known::Nothing);
+        self.asked.insert(id, directory.clone());
+        requests.push(Request {
+            id,
+            turn: 0,
+            directory: Some(directory),
+            after: None,
+            token,
+            most: PAGE,
+        });
     }
 
     fn ask_for_directories(&mut self, large: bool, requests: &mut Vec<Request>) {
@@ -1655,19 +1857,7 @@ impl Ranges {
                 if many || self.active + usize::from(goes_on) >= self.most {
                     return;
                 }
-                let id = self.id();
-                self.active += 1;
-                self.probes += 1;
-                self.known.insert(directory.clone(), Known::Nothing);
-                self.asked.insert(id, directory.clone());
-                requests.push(Request {
-                    id,
-                    turn: 0,
-                    directory: Some(directory),
-                    after: None,
-                    token,
-                    most: PAGE,
-                });
+                self.ask_for(directory, token, requests);
             }
         }
     }
@@ -1683,11 +1873,10 @@ impl Ranges {
         })
     }
 
-    /// Strings to start up to `room` more ranges after, in order, the keys expected in
-    /// each, and whether it is known that a directory comes after that. Also the ranges for
-    /// which some of them only feel for others.
-    fn guesses(&self, room: usize) -> (Vec<(String, f64, bool)>, Vec<usize>) {
-        let mut guesses: Vec<(String, f64, bool)> = Vec::new();
+    /// Where to start up to `room` more ranges, in order, if a range gets `page` keys at a
+    /// time. Also the ranges for which some of them only feel for others.
+    fn guesses(&self, room: usize, page: usize) -> (Vec<Guess>, Vec<usize>) {
+        let mut guesses: Vec<Guess> = Vec::new();
         let open = |range: &Range| range.divisible() || (range.unseen() && range.left > 0.0);
         let ranges = self.ranges.iter().enumerate();
         let mut open: Vec<(usize, f64)> = ranges
@@ -1709,6 +1898,7 @@ impl Ranges {
             0 => self.part,
             _ => PART.start() * PAGE as f64,
         };
+        let least = least.min(page as f64);
         let part = (left / (known + open.len()) as f64).max(least);
         let (mut levels, mut feelers, mut felt) = (Vec::new(), Vec::new(), Vec::new());
         for (at, left) in open {
@@ -1727,20 +1917,27 @@ impl Ranges {
                 comes
             });
             let starts: Vec<&String> = starts.collect();
-            if starts.is_empty() {
+            let parts = ((left / part).round() as usize).min(known);
+            if starts.is_empty() || parts == 0 {
                 continue;
             }
-            let parts = ((left / part).round() as usize).min(known);
             let size = left / parts as f64;
-            let (mut before, mut taken) = (0.0, 0);
+            let (mut before, first) = (0.0, guesses.len());
             for start in starts {
+                let taken = guesses.len() - first;
                 if taken < parts && before >= taken as f64 * size {
-                    guesses.push((start.clone(), size, true));
-                    taken += 1;
+                    guesses.push(Guess {
+                        after: start.clone(),
+                        hoped: 0.0,
+                        directory: true,
+                        feels: false,
+                    });
                 }
-                before += self.expected_in(start);
+                let keys = self.expected_in(start);
+                guesses.last_mut().expect("there is one").hoped += keys;
+                before += keys;
             }
-            known -= taken;
+            known -= guesses.len() - first;
         }
         // Few at first, and more once they prove right.
         let unproven = self.ranges.iter().filter(|range| range.hoped > 0.0);
@@ -1759,7 +1956,12 @@ impl Ranges {
                 break;
             }
             let hoped = level.keys() / parts as f64;
-            guesses.extend(level.divide(parts).map(|start| (start, hoped, false)));
+            guesses.extend(level.divide(parts).map(|after| Guess {
+                after,
+                hoped,
+                directory: false,
+                feels: false,
+            }));
             known -= parts;
             room -= parts;
         }
@@ -1768,17 +1970,18 @@ impl Ranges {
         }
         let most = feelers.iter().map(Vec::len).max().unwrap_or(0);
         let feelers = (0..most).flat_map(|i| feelers.iter().filter_map(move |feel| feel.get(i)));
-        guesses.extend(
-            feelers
-                .take(room)
-                .map(|feeler| (feeler.clone(), PAGE as f64, false)),
-        );
-        let guesses = guesses.into_iter();
-        let guesses =
-            guesses.filter_map(|(start, hoped, known)| Some((just_before(&start)?, hoped, known)));
-        let mut guesses: Vec<_> = guesses.collect();
-        guesses.sort_by(|a, b| a.0.cmp(&b.0));
-        guesses.dedup_by(|a, b| a.0 == b.0);
+        guesses.extend(feelers.take(room).map(|feeler| Guess {
+            after: feeler.clone(),
+            hoped: PAGE as f64,
+            directory: false,
+            feels: true,
+        }));
+        guesses.retain_mut(|guess| {
+            let before = just_before(&guess.after);
+            before.map(|before| guess.after = before).is_some()
+        });
+        guesses.sort_by(|a, b| a.after.cmp(&b.after));
+        guesses.dedup_by(|a, b| a.after == b.after);
         (guesses, felt)
     }
 }
@@ -1862,7 +2065,10 @@ pub(super) async fn enumerate(
     most: usize,
     emit: &mut impl FnMut(Piece) -> Result<()>,
 ) -> Result<()> {
-    let mut ranges = Ranges::new(prefix, order, most, store.starts());
+    let starts = store.starts();
+    let noted = starts.each > 0;
+    let mut ranges = Ranges::new(prefix, order, most, starts);
+    ranges.tells_last = store.tells_last() && !noted;
     let mut active = FuturesUnordered::new();
     let mut found = Vec::new();
     #[cfg(debug_assertions)]
