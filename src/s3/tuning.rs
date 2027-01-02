@@ -97,6 +97,8 @@ mod overdue;
 mod peers;
 mod pressure;
 mod relief;
+mod waiting;
+pub(in crate::s3) use waiting::sends_upload;
 mod widening;
 
 /// The bytes that a new connection usually sends in its first round trip.
@@ -452,6 +454,19 @@ impl Tuning {
         };
         let most = widening::Most { fast, faster };
         self.requests.widen_if(widening::speed(plenty, moved), most);
+    }
+    /// Uploads that wait for their answers make room for others, up to `most` of them, if most
+    /// have to wait for long. Only Linux tells what the service has.
+    pub fn leave_out_waiting(&self, most: usize) {
+        let round = self.control.ahead.round();
+        if let (Some(round), true) = (round, self.upload && most > 0 && cfg!(target_os = "linux")) {
+            let is_there = |upload: &super::stall::UploadInFlight| upload.is_there().is_some();
+            self.requests.leave_out(round, most, is_there);
+        }
+    }
+    /// Whether the uploads of this batch do so, if they have to wait for long.
+    pub fn leaves_out_waiting(&self) -> bool {
+        self.requests.leaves_out()
     }
     /// Do that now, as later files are others than the start was for.
     pub fn widen_now(&self) {
@@ -1017,13 +1032,15 @@ struct State {
     /// The long uploads in flight, and the downloads.
     overdue: Overdue,
     relief: Relief,
+    /// The uploads in flight, if those that wait for their answers need not count.
+    waits: Option<waiting::Waits>,
 }
 impl State {
     fn advance(&mut self, now: Instant) {
         if self.pressure.is_some() {
             return;
         }
-        let (active, old, limit, changed) = (self.active, self.old, self.limit, self.changed);
+        let (active, old, limit, changed) = (self.counted(), self.old, self.limit, self.changed);
         if let Some(control) = &mut self.control {
             let window = &mut control.window;
             let settled = old <= limit / STRAGGLERS
@@ -1083,11 +1100,12 @@ impl State {
     /// Account for the slot of a request at `place`, which `permit`
     /// releases, and decide once the window allows.
     fn finished(&mut self, now: Instant, place: &Place, permit: &Permit) {
-        let started = place.since;
+        // While it made room for another, only that one counted.
+        let started = place.since + place.made_room;
         if self.pressure.is_some() {
             return;
         }
-        let limit = self.limit;
+        let (limit, room, enough) = (self.limit, self.waiting(), self.enough_send());
         let Some(control) = &mut self.control else {
             return;
         };
@@ -1115,7 +1133,7 @@ impl State {
             return;
         };
         window.response = response;
-        let slots = (self.active, limit);
+        let slots = (self.active, limit + room);
         let budget = &permit.turn.budget;
         let long: Vec<_> = self.overdue.long().chain(self.relief.long()).collect();
         let mut max = if budget.too_late(&long, slots, response, now) {
@@ -1149,7 +1167,10 @@ impl State {
                     && files != u64::MAX
                     && files >= SHARED_ROUNDS as u64 * limit as u64
             });
-        let after = control.policy.decide(limit, max, sample, sharing);
+        let after = match enough {
+            true => limit,
+            false => control.policy.decide(limit, max, sample, sharing),
+        };
         super::diagnostics::request_window(
             limit,
             after,
@@ -1164,8 +1185,9 @@ impl State {
         }
     }
     /// The request at `place` left the service.
-    fn leave(&mut self, place: &Place, now: Instant) {
+    fn leave(&mut self, place: &mut Place, now: Instant) {
         self.active -= 1;
+        self.upload_leaves(place, now);
         if place.apart.is_some() {
             self.apart.left(place.since, now);
         }
@@ -1223,6 +1245,8 @@ impl State {
             }
             let (limit, in_flight) = (self.limit, self.active + 1);
             let soon = self.persistent;
+            // It may take no more at once than the limit.
+            self.waits = None;
             self.pressure
                 .get_or_insert_with(|| Pressure::new(limit, in_flight, soon, now));
         }
@@ -1269,7 +1293,7 @@ impl State {
     fn next(&self, now: Instant) -> Next {
         match &self.pressure {
             Some(pressure) => pressure.next(self.active, now),
-            None if self.active < self.limit => Next::Anyone,
+            None if self.counted() < self.limit => Next::Anyone,
             None => Next::Nobody,
         }
     }
@@ -1277,7 +1301,7 @@ impl State {
     /// free slots to the refused requests, which go first.
     fn admits(&self, now: Instant) -> bool {
         let turn = self.next(now) == Next::Anyone || self.starved(now);
-        turn && self.active + self.refused < self.most()
+        turn && self.counted() + self.refused < self.most()
     }
     /// Whether requests that were refused time and again have had every turn for a
     /// while, and none was accepted. The service may refuse these for good and
@@ -1425,6 +1449,9 @@ struct Place {
     spent: Duration,
     /// Its place within a ceiling shared with another budget, while in flight.
     shared: Option<OwnedSemaphorePermit>,
+    /// How far an upload has got, if that can make room for another, and for how long it did.
+    upload: waiting::Upload,
+    made_room: Duration,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Status {
@@ -1480,6 +1507,10 @@ pub(super) fn attempted(status: Option<u16>, wait: Duration) {
             place.retries = place.retries.saturating_sub(failed.into());
             let early = place.early;
             drop(place);
+            // Some other errors are tried again as well.
+            if status.is_none_or(|status| status >= 400) {
+                waiting::upload_failed(turn);
+            }
             if early {
                 turn.budget.tried(turn);
             }
@@ -1578,6 +1609,7 @@ impl Permit {
             let answered = std::mem::take(&mut place.accepted);
             place.retries = place.retries.saturating_sub(answered.into());
         }
+        waiting::upload_failed(&self.turn);
         tokio::time::sleep(delay + self.turn.owed()).await;
     }
 }
@@ -1706,6 +1738,7 @@ impl Budget {
                 early: Early::default(),
                 overdue: Overdue::default(),
                 relief: Relief::default(),
+                waits: None,
             }),
             changed: Notify::new(),
             room: watch::Sender::new(limit),
@@ -1814,6 +1847,7 @@ impl Budget {
         *control = Control::new(max, control.ceiling, now);
         with(control);
         state.pressure = None;
+        state.waits = None;
         state.apart.restart(max, now);
         state.early.restart();
         state.overdue.restart();
@@ -1908,7 +1942,7 @@ impl Budget {
         } else {
             self.pass_on(state, now);
         }
-        let room = state.limit + state.refused;
+        let room = state.limit + state.waiting() + state.refused;
         if state.room != room {
             state.room = room;
             self.room.send_replace(room);
@@ -1935,7 +1969,8 @@ impl Budget {
         self.state.lock().unwrap().limit
     }
     /// How many requests objects in progress may have: those the limit
-    /// allows in flight, and refused ones, which wait outside of it.
+    /// allows in flight, and refused ones and uploads that wait for their
+    /// answers, both of which are outside of it.
     pub fn room(&self) -> usize {
         *self.room.borrow()
     }
@@ -2005,6 +2040,8 @@ impl Budget {
             until: now,
             spent: Duration::ZERO,
             shared: None,
+            upload: waiting::Upload::default(),
+            made_room: Duration::ZERO,
         };
         state.send(&mut place, now);
         Permit {
@@ -2037,7 +2074,7 @@ impl Budget {
         place.shared = None;
         state.refused += 1;
         state.advance(now);
-        state.leave(&place, now);
+        state.leave(&mut place, now);
         state.tried(&mut place, Some(true), now);
         state.answered(true, &place, now);
         place.refusals += 1;
@@ -2101,7 +2138,7 @@ impl Budget {
         place.shared = None;
         if place.status == Status::Sent {
             state.advance(now);
-            state.leave(&place, now);
+            state.leave(&mut place, now);
             state.tried(&mut place, None, now);
             if place.accepted {
                 state.answered(false, &place, now);

@@ -275,6 +275,10 @@ impl Window {
         self.unsent.streams.fetch_sub(1, Release);
         AllRead(self.unsent.clone())
     }
+    /// Whether all were, so that nothing waits for room.
+    pub(super) fn is_all_read(&self) -> bool {
+        self.unsent.streams.load(Acquire) == 0
+    }
     /// A stream has ended. When fewer are left than have rooms for themselves, the
     /// others' rooms are for all of them.
     fn ended(&self) {

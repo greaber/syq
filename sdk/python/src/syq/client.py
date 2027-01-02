@@ -15,7 +15,7 @@ import threading
 import time
 import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path
 from typing import BinaryIO, TypeVar
@@ -26,6 +26,7 @@ from ._mapping import (
     _Connection, _connection_options, Mapping as FileMapping, _source_options,
 )
 from ._paths import PathArgument, _map_stream_cwd
+from ._report import StderrTail, find_report_url, leave_alone, tell_of_run, with_report_url
 from .managed import managed_executable
 from .bundled import bundled_executable
 from .errors import (
@@ -83,6 +84,9 @@ class Result:
     returncode: int
     stdout: bytes
     stderr: bytes
+
+    # See ``SyqError.report_url``.
+    report_url: str | None = field(default=None, compare=False)
 
 
 def _text_arg(value: str | os.PathLike[str], *, label: str) -> str:
@@ -156,6 +160,7 @@ def run(
         returncode=process.returncode,
         stdout=stdout,
         stderr=stderr,
+        report_url=find_report_url(stderr),
     )
     if check and result.returncode != 0:
         raise SyqProcessError(result)
@@ -170,12 +175,16 @@ def version(*, executable: str | os.PathLike[str] | None = None) -> str:
 
 def _version_from_result(result: Result) -> str:
     try:
-        output = result.stdout.decode("utf-8").strip()
-    except UnicodeDecodeError as error:
-        raise SyqOutputError("syq --version did not return UTF-8") from error
-    prefix = "syq "
-    if not output.startswith(prefix) or len(output) == len(prefix):
-        raise SyqOutputError(f"unexpected syq --version output: {output!r}")
+        try:
+            output = result.stdout.decode("utf-8").strip()
+        except UnicodeDecodeError as error:
+            raise SyqOutputError("syq --version did not return UTF-8") from error
+        prefix = "syq "
+        if not output.startswith(prefix) or len(output) == len(prefix):
+            raise SyqOutputError(f"unexpected syq --version output: {output!r}")
+    except SyqOutputError as error:
+        tell_of_run(error, result)
+        raise
     return output[len(prefix) :]
 
 
@@ -370,7 +379,7 @@ class _LineProcess:
         else:
             self._output = machine_output
         self._stderr = self._process.stderr
-        self._stderr_tail = bytearray()
+        self._stderr_tail = StderrTail(_MAX_STDERR_BYTES)
         self._stderr_thread = threading.Thread(
             target=self._drain_stderr,
             name="syq-stderr-drain",
@@ -383,6 +392,7 @@ class _LineProcess:
         self._eof = False
         self.returncode: int | None = None
         self.stderr = b""
+        self.report_url: str | None = None
         self._closed = False
         self._aborted = False
 
@@ -485,18 +495,13 @@ class _LineProcess:
         if self._stderr_thread.is_alive():
             raise _timeout_error(self.argv, self.timeout)
         self.stderr = bytes(self._stderr_tail)
+        self.report_url = self._stderr_tail.report_url
 
     def _drain_stderr(self) -> None:
         while True:
             chunk = self._stderr.read(64 * 1024)
             if not chunk:
                 return
-            if len(chunk) >= _MAX_STDERR_BYTES:
-                self._stderr_tail[:] = chunk[-_MAX_STDERR_BYTES:]
-                continue
-            excess = len(self._stderr_tail) + len(chunk) - _MAX_STDERR_BYTES
-            if excess > 0:
-                del self._stderr_tail[:excess]
             self._stderr_tail.extend(chunk)
 
     def _close_files(self) -> None:
@@ -1311,20 +1316,14 @@ def _next_stream_entry(
         if line is None:
             returncode = process.finish()
             if returncode != 0:
-                raise SyqProtocolError(
-                    f"syq {command} exited with status {returncode}",
-                    returncode=returncode,
-                    stderr=process.stderr,
-                )
+                raise SyqProtocolError(f"syq {command} exited with status {returncode}")
             raise StopIteration
         return parse(line)
     except StopIteration:
         raise
     except BaseException as error:
         process.abort()
-        if isinstance(error, SyqProtocolError):
-            error.returncode = process.returncode
-            error.stderr = process.stderr
+        tell_of_run(error, process)
         raise
 
 
@@ -1669,7 +1668,11 @@ class Client:
                 else:
                     writer.add(line)
                 if event is not None and on_event is not None:
-                    on_event(event)
+                    try:
+                        on_event(event)
+                    except BaseException as error:
+                        leave_alone(error)
+                        raise
             returncode = process.finish()
             if callbacks is not None:
                 callbacks.close(abort=False)
@@ -1677,15 +1680,14 @@ class Client:
             result = decoder.finish(returncode)
             assert terminal_line is not None
             writer.finish(terminal_line)
+            result = with_report_url(result, process.report_url)
         except BaseException as error:
             if callbacks is not None:
                 callbacks.close(abort=True)
             process.abort()
             if callbacks is not None and callbacks._error is not None:
                 error = callbacks._error
-            if isinstance(error, SyqProtocolError):
-                error.returncode = process.returncode
-                error.stderr = process.stderr
+            tell_of_run(error, process)
             raise error
         if check and result.status is not OperationStatus.SUCCESS:
             raise SyqOperationError(result, stderr=process.stderr)

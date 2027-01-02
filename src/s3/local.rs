@@ -11,7 +11,7 @@ use crate::{
 };
 use anyhow::{bail, Context, Result};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     ffi::OsStr,
     fs::File,
     io::Read,
@@ -34,26 +34,57 @@ impl std::fmt::Display for SourceChanged {
 }
 impl std::error::Error for SourceChanged {}
 
-#[derive(Clone)]
-pub(super) struct Source {
-    pub root: Arc<Root>,
-    pub path: Vec<u8>,
-    pub meta: RootMetadata,
-    pub key: String,
-    pub label: Vec<u8>,
+/// A source that the command or its mapping names.
+pub(super) struct Selected {
+    /// What it is beneath, or the directory that it is.
+    root: Arc<Root>,
+    /// Its name in `root`, unless it is a directory.
+    leaf: Option<Vec<u8>>,
+    /// As it was named.
+    label: Vec<u8>,
+    /// How much of the key of what is in this directory comes before its path there.
+    above: usize,
     mapped: bool,
     open_noatime: bool,
     pub metadata: Option<crate::mapping::Metadata>,
     pub expected_hash: Option<crate::hashing::Digest>,
     // Keep a selected leaf alive so an unlink cannot recycle its inode.
-    _pin: Option<Arc<File>>,
+    _pin: Option<File>,
+}
+/// Something to upload: what was selected, or an entry of that directory. A plan can hold
+/// millions of these, so each has only what it does not share with the others.
+#[derive(Clone)]
+pub(super) struct Source {
+    pub selected: Arc<Selected>,
+    pub meta: RootMetadata,
+    /// That of the object. It ends with the path in a selected directory, and with a slash
+    /// if this is one itself.
+    pub key: String,
 }
 impl Source {
+    fn path(&self) -> &[u8] {
+        let within = || {
+            // The key of the directory itself can end before that.
+            let path = self.key.get(self.selected.above..).unwrap_or("");
+            path.strip_suffix('/').unwrap_or(path).as_bytes()
+        };
+        self.selected.leaf.as_deref().unwrap_or_else(within)
+    }
+    /// Where it is, beginning with the source as it was named.
+    pub fn label(&self) -> Vec<u8> {
+        match self.selected.leaf {
+            Some(_) => self.selected.label.clone(),
+            None => crate::fsops::join(&self.selected.label, self.path()),
+        }
+    }
+    fn root(&self) -> &Arc<Root> {
+        &self.selected.root
+    }
     pub fn expression_path(&self) -> &[u8] {
-        if self.mapped {
-            &self.label
+        if self.selected.mapped {
+            &self.selected.label
         } else {
-            crate::expression::source_path(&self.label, &self.path)
+            crate::expression::source_path(&self.selected.label, self.path())
         }
     }
     pub fn expression_file(&self) -> Result<crate::expression::File<'static>> {
@@ -84,23 +115,23 @@ impl Source {
         }
     }
     fn link_target(&self) -> Result<Vec<u8>> {
-        self.root.read_link(&RelativePath::new(&self.path)?)
+        self.root().read_link(&RelativePath::new(self.path())?)
     }
     pub fn open(&self) -> Result<File> {
-        let path = RelativePath::new(&self.path)?;
-        self.prepare(self.root.open_regular_read_known(&path)?)
+        let path = RelativePath::new(self.path())?;
+        self.prepare(self.root().open_regular_read_known(&path)?)
     }
     /// The same, with `held` keeping its directory open for the next one there.
     fn open_held(&self, held: &mut Option<HeldParent>) -> Result<File> {
-        let path = RelativePath::new(&self.path)?;
-        self.prepare(self.root.open_regular_read_held(&path, held)?)
+        let path = RelativePath::new(self.path())?;
+        self.prepare(self.root().open_regular_read_held(&path, held)?)
     }
     fn prepare(&self, (file, metadata): (File, std::fs::Metadata)) -> Result<File> {
         self.check_metadata(&metadata, &file)?;
-        crate::inode_metadata::prepare_read(&file, self.open_noatime);
-        if self.meta.len == 0 && self.root.may_understate_sizes_on(self.meta.dev) {
+        crate::inode_metadata::prepare_read(&file, self.selected.open_noatime);
+        if self.meta.len == 0 && self.root().may_understate_sizes_on(self.meta.dev) {
             crate::fsops::refuse_understated_size(&file)
-                .with_context(|| String::from_utf8_lossy(&self.label).into_owned())?;
+                .with_context(|| String::from_utf8_lossy(&self.label()).into_owned())?;
         }
         Ok(file)
     }
@@ -150,12 +181,12 @@ impl Source {
     }
     /// Check that the selected file is still there, as it was. [`Self::open`] tells the same.
     pub fn is_still_there(&self, held: &mut Option<HeldParent>) -> Result<()> {
-        let path = RelativePath::new(&self.path)?;
+        let path = RelativePath::new(self.path())?;
         // Opening it says what is wrong, if anything is.
-        let now = self.root.metadata_held(&path, held).ok();
+        let now = self.root().metadata_held(&path, held).ok();
         let same = |now: RootMetadata| {
             let renumbers = || {
-                let directory = self.root.parent_directory(&path);
+                let directory = self.root().parent_directory(&path);
                 directory.is_ok_and(|it| renumbers_files(&it))
             };
             now.same_except_access_time(self.meta) || self.is_renumbered(now, renumbers)
@@ -183,7 +214,7 @@ impl Source {
     }
     /// The error for a source that no longer matches its selected file.
     pub fn changed(&self) -> anyhow::Error {
-        SourceChanged(String::from_utf8_lossy(&self.label).into_owned()).into()
+        SourceChanged(String::from_utf8_lossy(&self.label()).into_owned()).into()
     }
     pub fn metadata(&self, hash: Option<String>) -> Metadata {
         let mut metadata = Metadata {
@@ -196,7 +227,7 @@ impl Source {
             hash,
             hash_algorithm: crate::hashing::HashAlgorithm::Blake3,
         };
-        if let Some(attributes) = self.metadata {
+        if let Some(attributes) = self.selected.metadata {
             metadata.override_with(&attributes);
         }
         metadata
@@ -205,19 +236,19 @@ impl Source {
         if self.kind() == ObjectKind::Dir {
             return Ok(Vec::new());
         }
-        let path = RelativePath::new(&self.path)?;
+        let path = RelativePath::new(self.path())?;
         let renumbers = || {
-            let directory = self.root.parent_directory(&path);
+            let directory = self.root().parent_directory(&path);
             directory.is_ok_and(|it| renumbers_files(&it))
         };
         let unchanged = || -> Result<bool> {
-            let now = self.root.metadata(&path)?;
+            let now = self.root().metadata(&path)?;
             Ok(now.same_except_access_time(self.meta) || self.is_renumbered(now, renumbers))
         };
         if !unchanged()? {
             bail!("symlink changed during S3 copy");
         }
-        let target = self.root.read_link(&path)?;
+        let target = self.root().read_link(&path)?;
         if !unchanged()? {
             bail!("symlink changed during S3 copy");
         }
@@ -274,7 +305,8 @@ pub(super) fn join(a: &str, b: &str) -> String {
     } else if b.is_empty() {
         a.to_owned()
     } else {
-        format!("{a}/{b}")
+        // Of its exact length, since a plan can keep millions of these.
+        [a, "/", b].concat()
     }
 }
 
@@ -434,14 +466,14 @@ pub(super) fn upload_plan_shown(
     }
     let mut out = Vec::new();
     let mut found = Vec::new();
+    let tells = crate::results::tells_sources(args);
     let mut find = |label: &[u8], identity, looks| {
-        if crate::results::tells_sources(args) {
+        if tells {
             found.push(source_key(label, b"", identity, looks));
             // Whether inode numbers last here is not worth asking for this.
             found.extend(source_lookalike_key(label, b"", identity, looks));
         }
     };
-    let mut claims = BTreeMap::new();
     // Resolve and check every selector before walking any tree, so a bad
     // selector fails at once. Named symlinks are reported together.
     let mut links = Vec::new();
@@ -481,47 +513,43 @@ pub(super) fn upload_plan_shown(
             let identity = (link.dev, link.ino, crate::sys::MODE_SYMLINK);
             find(&path, identity, Default::default());
         }
-        let source = match pinned {
+        let (directory, leaf, meta, pin) = match pinned {
             PinnedPath::Directory(d) => {
                 let meta = d.metadata();
-                let root = Root::from_directory(d.into_parts().0)?;
-                Source {
-                    root: Arc::new(root),
-                    path: Vec::new(),
-                    meta,
-                    key: destination,
-                    label: path,
-                    mapped: args.mapping.input.is_some(),
-                    open_noatime: args.open_noatime,
-                    expected_hash,
-                    metadata,
-                    _pin: None,
-                }
+                (d.into_parts().0, None, meta, None)
             }
             PinnedPath::Leaf(l) => {
                 let (parent, name, meta, pin) = l.into_parts();
-                Source {
-                    root: Arc::new(Root::from_directory(parent)?),
-                    path: name.as_bytes().to_vec(),
-                    meta,
-                    key: destination,
-                    label: path,
-                    mapped: args.mapping.input.is_some(),
-                    open_noatime: args.open_noatime,
-                    expected_hash,
-                    metadata,
-                    _pin: pin.map(Arc::new),
-                }
+                (parent, Some(name.as_bytes().to_vec()), meta, pin)
             }
             _ => bail!("source cannot be selected for S3 upload"),
         };
+        let source = Source {
+            selected: Arc::new(Selected {
+                root: Arc::new(Root::from_directory(directory)?),
+                leaf,
+                label: path,
+                above: match destination.len() {
+                    0 => 0,
+                    length => length + "/".len(),
+                },
+                mapped: args.mapping.input.is_some(),
+                open_noatime: args.open_noatime,
+                expected_hash,
+                metadata,
+                _pin: pin,
+            }),
+            meta,
+            key: destination,
+        };
+        let label = &source.selected.label;
         if source.kind() == ObjectKind::Symlink {
             if crate::transfer::refuses_named_symlink(selection, crate::proto::Kind::Symlink) {
-                links.push(source.label.clone());
+                links.push(label.clone());
                 continue;
             }
             crate::transfer::validate_native_source_type(
-                &source.label,
+                label,
                 selection,
                 crate::proto::Kind::Symlink,
             )?;
@@ -546,7 +574,7 @@ pub(super) fn upload_plan_shown(
                 ObjectKind::Symlink => crate::proto::Kind::Symlink,
             })?;
         }
-        if source.expected_hash.is_some() && source.kind() != ObjectKind::File {
+        if source.selected.expected_hash.is_some() && source.kind() != ObjectKind::File {
             bail!("an expected digest requires a regular file");
         }
         selected.push((source, selection));
@@ -568,12 +596,16 @@ pub(super) fn upload_plan_shown(
     } else {
         Some(false)
     };
+    // What is in one directory has keys of its own. A plan can hold millions of files, so
+    // they are only noted where those of two sources can meet.
+    let keys: Vec<_> = selected.iter().map(|(it, _)| it.key.as_str()).collect();
+    let mut claims = related(&keys).then(BTreeMap::new);
     // A mapping names each entry of a directory that it wants.
     let walks = |source: &Source| source.kind() == ObjectKind::Dir && args.mapping.input.is_none();
     let walked = selected.iter().filter(|(source, _)| walks(source));
     let mut reader = Reader::new(Reading {
         bases: walked
-            .map(|(source, _)| (source.root.clone(), Vec::new(), Some(source.meta.dev)))
+            .map(|(source, _)| (source.root().clone(), Vec::new(), Some(source.meta.dev)))
             .collect(),
         ignore: matcher.clone(),
         report_ignored: false,
@@ -593,7 +625,8 @@ pub(super) fn upload_plan_shown(
             if args.delete {
                 prune.scope(source.key.as_bytes());
             }
-        } else if crate::scan::selected_file_is_ignored(matcher.as_deref(), &source.label) {
+        } else if crate::scan::selected_file_is_ignored(matcher.as_deref(), &source.selected.label)
+        {
             // Directories restart anchoring; explicit leaves match their
             // source basename, independently of destination placement.
             ignored_count += 1;
@@ -603,19 +636,19 @@ pub(super) fn upload_plan_shown(
             prune.protect(source.key.as_bytes());
             continue;
         }
-        let selected_label = source.label.clone();
+        let root = source.selected.clone();
         let mut stack = vec![(source, start, selection == SourceSelection::Contents)];
         while let Some((mut source, directory, contents)) = stack.pop() {
             // As in `Planner::scan_source`.
-            if !contents {
+            if !contents && tells {
                 let meta = &source.meta;
                 let looks = (meta.len, (meta.mtime, meta.mtime_nsec));
-                find(&source.label, (meta.dev, meta.ino, meta.mode), looks);
+                find(&source.label(), (meta.dev, meta.ino, meta.mode), looks);
             }
             if source.kind() == ObjectKind::File && !source.meta.is_file() {
                 bail!(
                     "special files cannot be uploaded to S3: {:?}",
-                    OsStr::from_bytes(&source.label)
+                    OsStr::from_bytes(&source.label())
                 );
             }
             if args.delete {
@@ -634,7 +667,7 @@ pub(super) fn upload_plan_shown(
                 if let Some(directory) = directory {
                     let first = stack.len();
                     ignored_count += reader.take_whole(&directory, |found| {
-                        let label = |path: &[u8]| crate::fsops::join(&selected_label, path);
+                        let label = |path: &[u8]| crate::fsops::join(&root.label, path);
                         let shown =
                             |path: &[u8]| format!("source {:?}", OsStr::from_bytes(&label(path)));
                         let (entry, below, _, len) =
@@ -643,16 +676,9 @@ pub(super) fn upload_plan_shown(
                         let name = path.rsplit(|&byte| byte == b'/').next().unwrap_or(path);
                         let name = key_path(name).with_context(|| shown(path))?;
                         let child = Source {
-                            root: source.root.clone(),
+                            selected: root.clone(),
                             meta: crate::fsops::root_metadata_of(&entry, len),
                             key: join(&source.key, &name),
-                            label: label(path),
-                            path: entry.path,
-                            mapped: false,
-                            open_noatime: source.open_noatime,
-                            metadata: None,
-                            expected_hash: None,
-                            _pin: None,
                         };
                         stack.push((child, below, false));
                         Ok(())
@@ -673,22 +699,23 @@ pub(super) fn upload_plan_shown(
                     .selection
                     .expressions
                     .selects(&source.expression_file()?, source.expression_path())
-                    .with_context(|| format!("source {}", String::from_utf8_lossy(&source.label)))?
+                    .with_context(|| {
+                        format!("source {}", String::from_utf8_lossy(&source.label()))
+                    })?
             {
                 excluded += 1;
                 prune.protect(source.key.as_bytes());
                 continue;
             }
-            claim(
-                &mut claims,
-                source.key.trim_end_matches('/'),
-                source.kind() == ObjectKind::Dir,
-            )?;
+            if let Some(claims) = &mut claims {
+                let directory = source.kind() == ObjectKind::Dir;
+                claim(claims, source.key.trim_end_matches('/'), directory)?;
+            }
             if source.key.len() > 1024 {
                 bail!(
                     "S3 key exceeds 1024 bytes: {:?} (source {:?})",
                     source.key,
-                    OsStr::from_bytes(&source.label)
+                    OsStr::from_bytes(&source.label())
                 );
             }
             out.push(source);
@@ -721,6 +748,17 @@ pub(super) fn upload_plan_shown(
         excluded,
         single_object,
     })
+}
+
+/// Whether two of `paths` are the same or lie one beneath the other.
+pub(super) fn related(paths: &[impl AsRef<str>]) -> bool {
+    let unique: HashSet<&str> = paths.iter().map(AsRef::as_ref).collect();
+    unique.len() != paths.len()
+        || (paths.len() > 1 && unique.contains(""))
+        || unique.iter().any(|path| {
+            path.match_indices('/')
+                .any(|(slash, _)| unique.contains(&path[..slash]))
+        })
 }
 
 pub(super) fn claim(
@@ -1199,16 +1237,19 @@ mod tests {
         let mut meta = root.metadata(&RelativePath::new(b"link").unwrap()).unwrap();
         meta_change(&mut meta);
         Source {
-            root: Arc::new(root),
-            path: b"link".to_vec(),
+            selected: Arc::new(Selected {
+                root: Arc::new(root),
+                leaf: Some(b"link".to_vec()),
+                label: b"link".to_vec(),
+                above: 0,
+                mapped: false,
+                open_noatime: false,
+                metadata: None,
+                expected_hash: None,
+                _pin: None,
+            }),
             meta,
             key: "link".into(),
-            label: b"link".to_vec(),
-            mapped: false,
-            open_noatime: false,
-            metadata: None,
-            expected_hash: None,
-            _pin: None,
         }
         .bytes()
     }
@@ -1357,12 +1398,115 @@ mod tests {
         assert_eq!(plan.ignored, if cfg!(target_os = "linux") { 5 } else { 4 });
         for source in plan.sources {
             let label = source.key.strip_prefix("to/").unwrap();
-            assert_eq!(source.label, label.trim_end_matches('/').as_bytes());
+            assert_eq!(source.label(), label.trim_end_matches('/').as_bytes());
             let now = source
-                .root
-                .metadata(&RelativePath::new(&source.path).unwrap())
+                .root()
+                .metadata(&RelativePath::new(source.path()).unwrap())
                 .unwrap();
             assert!(now.same_except_access_time(source.meta), "{label}");
+        }
+    }
+
+    /// A source knows its path from its key, whatever that begins with.
+    #[test]
+    fn a_source_is_found_by_its_key() {
+        let temp = crate::test_support::tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("tree/in")).unwrap();
+        std::fs::write(temp.path().join("tree/in/file"), b"x").unwrap();
+        let mapping = temp.path().join("mapping");
+        let text = |value: &str| serde_json::json!({"encoding": "utf-8", "value": value});
+        let entry = |src, dst| serde_json::json!({"src": text(src), "dst": text(dst)});
+        let entries = [entry("tree/in/file", "a/b"), entry("tree/in", "c")];
+        std::fs::write(&mapping, entries.map(|it| format!("{it}\n")).concat()).unwrap();
+        std::os::unix::fs::symlink("tree", temp.path().join("link")).unwrap();
+        let base = temp.path().to_str().unwrap();
+        // Of each source its key after `to`, where it was named and is, and its path in
+        // expressions.
+        let check = |words: &[&str], to: &str, expected: &[[&str; 4]]| {
+            let plan = planned(&[&["-C", base], words].concat()).unwrap();
+            let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
+            let found = plan.sources.iter().map(|source| {
+                if source.kind() == ObjectKind::File {
+                    source.open().unwrap();
+                }
+                let expression_path = text(source.expression_path());
+                let (label, path) = (text(&source.label()), text(source.path()));
+                let key = source.key.strip_prefix(to).unwrap().to_owned();
+                [key, label, path, expression_path]
+            });
+            assert_eq!(found.collect::<Vec<_>>(), expected, "{words:?}");
+        };
+        let within = ["in/", "tree/in", "in", "in"];
+        let file = ["in/file", "tree/in/file", "in/file", "in/file"];
+        let tree = [["", "tree", "", "tree"], within, file];
+        check(&["tree", "--into", "to"], "to/tree/", &tree);
+        check(&["tree", "--into", "."], "tree/", &tree);
+        check(&["tree", "--as", "a/b"], "a/b/", &tree);
+        check(
+            &["--srcs-in", "tree", "--into", "to"],
+            "to/",
+            &[within, file],
+        );
+        check(&["--srcs-in", "tree", "--into", "."], "", &[within, file]);
+        let named = ["", "tree/in/file", "file", "file"];
+        check(&["tree/in/file", "--as", "a/b"], "a/b", &[named]);
+        let words = ["--src-non-dir", "link", "--into", "to"];
+        check(&words, "to/", &[["link", "link", "link", "link"]]);
+        let mapped = ["a/b", "tree/in/file", "file", "tree/in/file"];
+        let directory = ["c/", "tree/in", "", "tree/in"];
+        let words = ["--mapping", mapping.to_str().unwrap(), "--into", "to"];
+        check(&words, "to/", &[mapped, directory]);
+    }
+
+    /// Two sources cannot fill one key, whichever of them has a directory for it.
+    #[test]
+    fn sources_that_meet_in_one_key_are_refused() {
+        let temp = crate::test_support::tempdir().unwrap();
+        for file in [
+            "one/name/file",
+            "two/name",
+            "two/other",
+            "three/other",
+            "four/last",
+        ] {
+            let file = temp.path().join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"x").unwrap();
+        }
+        let base = temp.path().to_str().unwrap();
+        let twice = |key: &str| Some(format!("multiple sources map to {key:?}"));
+        for into in ["to", "."] {
+            let key = |name: &str| match into {
+                "." => name.to_owned(),
+                _ => format!("{into}/{name}"),
+            };
+            let cases: [(&[&str], Option<String>); 8] = [
+                (&["--srcs", "one", "two", "three"], None),
+                (
+                    &["--srcs", "two/other", "three/other"],
+                    twice(&key("other")),
+                ),
+                (&["--srcs", "one", "one"], twice(&key("one"))),
+                (&["--srcs-in", "one", "--srcs-in", "three"], None),
+                (
+                    &["--srcs-in", "two", "--srcs-in", "three"],
+                    twice(&key("other")),
+                ),
+                (
+                    &["--srcs-in", "one", "--srcs-in", "two"],
+                    twice(&key("name")),
+                ),
+                (
+                    &["--srcs-in", "two", "--src", "three/other"],
+                    twice(&key("other")),
+                ),
+                (&["--srcs-in", "two", "--src", "four"], None),
+            ];
+            for (words, refused) in cases {
+                let words = [&["-C", base], words, &["--into", into]].concat();
+                let error = planned(&words).map(|_| ()).err();
+                assert_eq!(error.map(|error| error.to_string()), refused, "{words:?}");
+            }
         }
     }
 

@@ -9,11 +9,12 @@
 //!   [`FAILING`], and no request succeeded and no data came, the copy stands still. The
 //!   first four backoffs of a request take three seconds at most, so a hiccup is over by
 //!   then.
-//! - If nothing fails, only uploads can wait for long, as they have no time limit. Once
-//!   every request in flight is an upload that its connection has taken whole, and the other
-//!   end has confirmed all of it, the copy can only wait for an answer. After [`FAILING`],
-//!   that is a stall too. Only Linux tells what was confirmed, and only of connections to the
-//!   service, not of those to a helper.
+//! - If nothing fails, only uploads can wait for long. They may take any time to be sent,
+//!   whole objects any time to be answered, and parts some minutes. Once every request in
+//!   flight is an upload that its connection has taken whole, and the other end has
+//!   confirmed all of it, the copy can only wait for an answer. After [`FAILING`], that is
+//!   a stall too. So far, syq only looks for that on Linux, and only on connections to the
+//!   service, not on those to a helper.
 //! - Otherwise, a slow connection may still be sending them. The requests that
 //!   `tuning::overdue` follows know when a connection last took a piece of theirs, and the
 //!   user hears of it after [`UNANSWERED`].
@@ -56,10 +57,18 @@ static OTHER_TRY: AtomicBool = AtomicBool::new(false);
 static ANY_FAILED: AtomicBool = AtomicBool::new(false);
 static LAST: Mutex<Option<Failure>> = Mutex::new(None);
 static AGAIN: AtomicUsize = AtomicUsize::new(0);
+/// Those of them that are in flight again.
+static AGAIN_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static UPLOADS: AtomicUsize = AtomicUsize::new(0);
 static PORTS: AtomicUsize = AtomicUsize::new(0);
 /// The requests in flight that are no uploads, and answers that still arrive.
 static OTHERS: AtomicUsize = AtomicUsize::new(0);
+/// Those of these answers for which nobody waits at the moment.
+static UNREAD: AtomicUsize = AtomicUsize::new(0);
+/// The requests so far.
+static REQUESTS: AtomicUsize = AtomicUsize::new(0);
+/// Waits on purpose for something else than an answer.
+static ON_PURPOSE: AtomicUsize = AtomicUsize::new(0);
 /// Whether a request has waited for a port since the last look.
 static NO_PORT: AtomicBool = AtomicBool::new(false);
 static STALLED_MS: AtomicU64 = AtomicU64::new(0);
@@ -126,6 +135,17 @@ pub(super) fn again() -> Again {
     ANY_FAILED.store(true, Relaxed);
     Counts::on(&AGAIN)
 }
+/// The same while it is in flight, until its answer brings data.
+pub(super) struct SentAgain {
+    _again: Again,
+    _in_flight: Counts,
+}
+pub(super) fn sent_again() -> SentAgain {
+    SentAgain {
+        _again: again(),
+        _in_flight: Counts::on(&AGAIN_IN_FLIGHT),
+    }
+}
 /// An upload that has waited for [`UNANSWERED`].
 pub(super) type Unanswered = Counts;
 pub(super) fn unanswered() -> Unanswered {
@@ -136,6 +156,30 @@ pub(super) fn unanswered() -> Unanswered {
 pub(super) fn waits_for_port() -> Counts {
     NO_PORT.store(true, Relaxed);
     Counts::on(&PORTS)
+}
+
+/// While a copy waits on purpose, though not for an answer: for a program that writes a mapping,
+/// for a machine that signs its requests, or for its turn under a bandwidth limit.
+pub(super) fn waits_on_purpose() -> Counts {
+    Counts::on(&ON_PURPOSE)
+}
+/// An answer that still arrives, while nobody waits for more of it. It sets nothing going then.
+pub(super) fn unread() -> Counts {
+    Counts::on(&UNREAD)
+}
+/// How many requests there have been.
+pub(super) fn requests() -> usize {
+    REQUESTS.load(Relaxed)
+}
+/// Whether anything is under way that can set the copy going again.
+pub(super) fn waits() -> bool {
+    let more = |count: &AtomicUsize, than: &AtomicUsize| count.load(Relaxed) > than.load(Relaxed);
+    [&PORTS, &ON_PURPOSE]
+        .iter()
+        .any(|count| count.load(Relaxed) > 0)
+        || more(&AGAIN, &AGAIN_IN_FLIGHT)
+        || more(&OTHERS, &UNREAD)
+        || !UPLOADS_IN_FLIGHT.lock().unwrap().is_empty()
 }
 
 /// An upload in flight. What sends it says on which connection, and when that has taken all
@@ -178,6 +222,10 @@ pub(super) enum Line {
     Confirmed,
 }
 impl UploadInFlight {
+    /// Whether this is the same attempt as the `other`.
+    pub fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
     /// It goes by this connection. `at_once` if that takes all of it with the request, which
     /// it does if that is little and is there already.
     pub fn goes_by(&self, line: Line, at_once: bool) {
@@ -239,15 +287,13 @@ impl Drop for InFlight {
         }
     }
 }
-/// Count `request` as in flight where syq can know whether the service has an upload. It can be
-/// one of the two `tries` at it.
-pub(super) fn in_flight(request: &mut HttpRequest, tries: Option<Tries>) -> Option<InFlight> {
-    if !cfg!(target_os = "linux") {
-        return None;
-    }
-    if !is_upload(request) {
+/// Count `request` as in flight, and as an upload where syq can know whether the service has all
+/// of it. It can be one of the two `tries` at it.
+pub(super) fn in_flight(request: &mut HttpRequest, tries: Option<Tries>) -> InFlight {
+    REQUESTS.fetch_add(1, Relaxed);
+    if !cfg!(target_os = "linux") || !is_upload(request) {
         let _counts = Counts::on(&OTHERS);
-        return Some(InFlight::Other { _counts });
+        return InFlight::Other { _counts };
     }
     let upload = UploadInFlight(Arc::new(Flying {
         count: 1,
@@ -256,7 +302,7 @@ pub(super) fn in_flight(request: &mut HttpRequest, tries: Option<Tries>) -> Opti
         state: Mutex::default(),
     }));
     request.add_extension(upload.clone());
-    Some(InFlight::of(upload))
+    InFlight::of(upload)
 }
 /// What a lane has in flight. Either these are so many uploads, and it has only waited for
 /// answers since then, or there is anything else.

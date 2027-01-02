@@ -1125,6 +1125,7 @@ impl Authorization {
             }
         }
         if let Some((relay, source)) = &self.pair {
+            let _waits = super::stall::waits_on_purpose();
             let signed = requests.iter().map(|r| relay.sign(*source, r.clone()));
             let signed = futures_util::future::try_join_all(signed).await?;
             let mut ahead = self.ahead.lock().unwrap();
@@ -1229,6 +1230,7 @@ impl Authorization {
             return Ok(());
         }
         if let Some((relay, _)) = &self.pair {
+            let _waits = super::stall::waits_on_purpose();
             return relay.finish().await;
         }
         let deadline = aws_smithy_types::DateTime::from_secs(self.configuration.expires_at as i64)

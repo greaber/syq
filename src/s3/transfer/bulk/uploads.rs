@@ -73,8 +73,8 @@ impl Uploads {
     }
 
     fn settle(&self, source: &Source, result: &Result<Outcome>) {
-        let (label, key) = (&source.label, &source.key);
-        self.engine.settle(label, key, source.kind(), result, None);
+        let (label, key) = (source.label(), &source.key);
+        self.engine.settle(&label, key, source.kind(), result, None);
     }
 
     /// The object is there. See that it is what the file still holds.
@@ -192,7 +192,7 @@ impl Work for Uploads {
         self.engine.note_time(answers);
         let Answers { bytes, each } = answers;
         // One directory after the other.
-        each.sort_unstable_by(|a, b| a.job.what().path.cmp(&b.job.what().path));
+        each.sort_unstable_by(|a, b| a.job.what().key.cmp(&b.job.what().key));
         let (mut held, mut responded, mut done) = (None, false, 0);
         // What is learned is put down together.
         let mut learning = self.engine.seen.get().map(|seen| seen.learning());
@@ -373,7 +373,7 @@ impl Finding {
 impl Engine {
     /// Whether a new object for `source` can be made this way.
     fn suits_bulk(&self, source: &Source) -> bool {
-        source.object_size() <= SMALL && source.expected_hash.is_none()
+        source.object_size() <= SMALL && source.selected.expected_hash.is_none()
     }
 
     /// Whether files may be sent before all of them have been found, if nothing is there yet.

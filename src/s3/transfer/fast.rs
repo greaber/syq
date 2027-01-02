@@ -48,6 +48,21 @@ const SLOW_ANSWER: Duration = Duration::from_millis(8);
 const FASTER_REQUESTS: usize = 256;
 const BESIDE: Duration = Duration::from_millis(2);
 const FASTER_AVERAGE: u64 = 2 << 20;
+/// From this average size on, uploads that wait for their answers make room for others.
+/// Smaller ones are sent in a moment. More of them would mostly open more connections.
+const LEAST_WAITING: u64 = 1 << 20;
+/// At least so many tiny files at once at first [right beside a service that takes its time](
+/// Engine::beside_but_slow), for each processor and in all. Opening a connection takes a
+/// processor about as long as all else that there is to do for such a file.
+const TINY_BESIDE: (usize, usize) = (64, 512);
+fn tiny_beside(processors: usize) -> usize {
+    let (each, most) = TINY_BESIDE;
+    (each * processors).min(most)
+}
+/// Whether that leaves enough for so many. An upload has all its buffers from there on.
+fn enough_memory(available: u64) -> bool {
+    available / 2 >= tuning::UPLOAD_BUFFER_BYTES
+}
 /// How many files of a plan to look at for whether most are there already.
 const FIRST_FILES: u64 = 1000;
 
@@ -739,6 +754,12 @@ impl Engine {
         } else {
             self.initial_requests(tiny, small_upload, single_request, capacity)
         };
+        let many = tiny_beside(crate::s3::threads()).min(capacity);
+        let suits = average <= FIRST_TRIP && copying && initial < many;
+        let (initial, gradual) = match suits && self.beside_but_slow() {
+            true => (many, true),
+            false => (initial, gradual),
+        };
         // For files that are there already, an upload mostly takes a question. Many small ones
         // can be asked about at once, so most of these have to be known to be sent.
         let first = count.min(FIRST_FILES);
@@ -822,6 +843,14 @@ impl Engine {
                     let most = suits.max(faster.unwrap_or(0));
                     if most.min(objects) > initial {
                         self.tuning.widen_if_fast(fast, most);
+                    }
+                    let as_it_likes = fixed_workers.is_none()
+                        && object_limit == usize::MAX
+                        && self.request_limits() == (None, None);
+                    if average >= LEAST_WAITING && single_request && as_it_likes {
+                        let files = tuning::small_object_capacity_reserving(0, reserve);
+                        let more = files.unwrap_or(0).saturating_sub(objects);
+                        self.tuning.leave_out_waiting(more);
                     }
                 }
                 _ => {}
@@ -1044,6 +1073,19 @@ impl Engine {
             && self.within(SHORT_ROUND)
             && self.tuning.first_answer() <= Some(SHORT_ANSWER);
         self.suits(average, DOWNLOAD_WAITS).filter(|_| applies)
+    }
+    /// Whether the service takes its time over each request, although this machine is in its own
+    /// data center or next to it. Uploads to Tigris keep their usual start, which measured
+    /// faster there. A server of one's own may be slow because it is small. In the same network,
+    /// it mostly goes without TLS.
+    fn beside_but_slow(&self) -> bool {
+        let route = &self.options.route;
+        (*route == Route::Upload && !self.tuning.tigris() || *route == Route::Download)
+            && !(self.args.dry_run || self.bandwidth.is_some() || self.paced_link())
+            && self.within(BESIDE)
+            && self.tuning.control_latency() >= Some(SLOW_ANSWER)
+            && !crate::s3::client::is_plain_http_endpoint(self.options.endpoint.as_deref())
+            && enough_memory(tuning::initial_memory())
     }
     /// Whether a round trip to the service is known to take no longer than this.
     fn within(&self, most: Duration) -> bool {
@@ -1472,6 +1514,13 @@ impl Engine {
                     Answer::new(response, &self.client)
                 };
                 checked = answer.is_checked();
+                #[cfg(debug_assertions)]
+                {
+                    let refused = super::super::stall::any_failed();
+                    let after = if refused { " after a refusal" } else { "" };
+                    let answer = format!("the answer for {}{after}", object.key);
+                    super::super::stuck::forgets(&answer).await;
+                }
                 let shares = |flight: &&Arc<tuning::Flight>| flight.answered(answer.whole);
                 let body = match flight.as_ref().filter(shares) {
                     Some(flight) => {

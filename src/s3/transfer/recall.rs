@@ -207,8 +207,8 @@ impl Engine {
     /// that the object is still there.
     fn same_upload(&self, source: &Source, listed: bool) -> bool {
         source.kind() == ObjectKind::File
-            && source.expected_hash.is_none()
-            && self.compares_contents(source.metadata)
+            && source.selected.expected_hash.is_none()
+            && self.compares_contents(source.selected.metadata)
             && self
                 .seen
                 .get()
@@ -305,12 +305,14 @@ impl Engine {
         source: &Source,
         find: impl FnOnce(&str, bool) -> Option<Object>,
     ) -> bool {
-        source.expected_hash.is_none()
-            && !self.metadata_unsure(source.metadata)
-            && find(&source.key, self.matches_metadata(source.metadata)).is_some_and(|object| {
-                self.upload_contents_match(source, source.object_size(), &object)
-                    && self.upload_requested_metadata_matches(source, &object)
-            })
+        source.selected.expected_hash.is_none()
+            && !self.metadata_unsure(source.selected.metadata)
+            && find(&source.key, self.matches_metadata(source.selected.metadata)).is_some_and(
+                |object| {
+                    self.upload_contents_match(source, source.object_size(), &object)
+                        && self.upload_requested_metadata_matches(source, &object)
+                },
+            )
     }
     /// Take the files whose objects a listing has shown to need nothing out
     /// of `plan`, which this puts in key order.
@@ -362,7 +364,7 @@ impl Engine {
         source: &Source,
         find: impl Fn(&str, bool) -> Option<Object>,
     ) -> Option<Object> {
-        if source.kind() == ObjectKind::Dir || source.expected_hash.is_some() {
+        if source.kind() == ObjectKind::Dir || source.selected.expected_hash.is_some() {
             return None;
         }
         let object = find(&source.key, false)?;
@@ -373,7 +375,7 @@ impl Engine {
         // Right after an upload of its bytes, it may have become another kind
         // of object.
         let sure = object.kind() == source.kind() || find(&source.key, true).is_some();
-        if !sure || self.matches_metadata(source.metadata) {
+        if !sure || self.matches_metadata(source.selected.metadata) {
             return None;
         }
         let hashed = object.metadata.as_ref().is_some_and(|m| m.hash.is_some());
@@ -385,8 +387,8 @@ impl Engine {
     pub(super) fn listed_upload(&self, source: &Source) -> Option<Outcome> {
         let listed = self.seen.get()?.unknown(&source.key)?;
         let compares = source.object_size() == listed.size()
-            && source.expected_hash.is_none()
-            && !self.matches_metadata(source.metadata);
+            && source.selected.expected_hash.is_none()
+            && !self.matches_metadata(source.selected.metadata);
         if !compares {
             return None;
         }
@@ -728,13 +730,11 @@ impl Engine {
             .min(self.tuning.request_limit().saturating_sub(1))
             .max(1);
         let options = client::ListOptions {
-            requests: Some(&self.tuning.requests),
-            pending: (self.request_limits() != (None, None)).then_some(&self.pending_listings),
             seen: Some(seen),
             again: !seen.knows_places(),
             beside: true,
             decided: true,
-            ..Default::default()
+            ..self.destination_listing()
         };
         let endpoint = self.options.endpoint.as_deref();
         let bucket = &self.options.bucket;
@@ -939,7 +939,7 @@ impl Engine {
                     };
                     Outcome::Matched(basis)
                 });
-                engine.settle(&source.label, &source.key, kind, &result, None);
+                engine.settle(&source.label(), &source.key, kind, &result, None);
                 Ok(())
             }
         })

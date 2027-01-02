@@ -796,7 +796,7 @@ fn stage_copy_id(put: &SmallPut) -> Result<CopyId> {
 fn waits_for_source(put: &SmallPut) -> bool {
     put.clone_of
         .as_ref()
-        .is_some_and(|s| s.method == SmallCopy::Read || put.expected_hash.is_some())
+        .is_some_and(|s| s.method != SmallCopy::TryClone || put.expected_hash.is_some())
 }
 
 /// Open the stage of `put` for writing only, unless its expected hash is to
@@ -2348,6 +2348,18 @@ impl FsOps {
             }
             return;
         };
+        if let [(index, _)] = run[..] {
+            let clone = puts[index].clone_of.as_ref();
+            if clone.is_some_and(|clone| clone.method == SmallCopy::InKernel) {
+                // With nothing to do together, this file need not wait for its
+                // turn in the directory, which a slow disk can make long.
+                let source = sources.get(index).and_then(Option::as_ref);
+                results[index] = self
+                    .put_small_with_source(&puts[index], source, built, replaced(index))
+                    .map_err(|error| wire_error(&error));
+                return;
+            }
+        }
         let (root, directory) = (first.root.clone(), first.relative.clone());
         let under_way = apart::Run::begin(sidecars::apart_runs(), &root, &directory);
         #[cfg(target_os = "linux")]
@@ -2824,6 +2836,15 @@ impl FsOps {
         Ok(())
     }
 
+    /// Whether `CopyLocal` copies a file of this size between these two
+    /// filesystems without looking for holes, which can make ZFS write out
+    /// what is pending first.
+    #[cfg(target_os = "linux")]
+    fn ignores_holes(&self, source: &File, stage: &SmallStage, size: u64) -> bool {
+        let kind = |file| opened_file_system(file).map_or(0, |(_, fs)| fs.file_system_type);
+        partial::cross_fs_userspace_copy(kind(source), kind(&stage.file), size, true, false)
+    }
+
     /// Copy the registered file into a new stage. Where requested, try
     /// to clone it first. Its name is checked again before publication
     /// (`recheck_clones`).
@@ -2867,6 +2888,14 @@ impl FsOps {
             record_test_event("SYQ_TEST_SMALL_CLONES", format_args!("read {size}"))?;
             return buffered();
         }
+        // These steps and the looks for holes below are as in CopyLocal.
+        let grouped = clone.method == SmallCopy::InKernel;
+        let in_kernel = grouped || checked;
+        // A file can have few blocks because it is compressed, too.
+        #[cfg(target_os = "linux")]
+        let dense = std::cell::LazyCell::new(|| {
+            crate::sparse::seek_extent(&source, 0, libc::SEEK_HOLE).is_ok_and(|hole| hole >= size)
+        });
         let copying = unobserved.is_none().then(|| {
             self.operation
                 .span(crate::transfer_observations::Stage::FilesystemCopy)
@@ -2879,12 +2908,13 @@ impl FsOps {
         // In particular, a low block count on ZFS can just mean a recent
         // write, and a SEEK_HOLE there can force the transaction to sync.
         #[cfg(target_os = "linux")]
-        if checked
+        if in_kernel
             && cloned.is_err()
             && metadata.blocks().saturating_mul(512) < size
             && opened_file_system(&source).map_or(true, |(_, fs)| {
                 crate::sparse::Spans::worthwhile(&source, fs.file_system_type, &metadata)
             })
+            && !(grouped && *dense)
         {
             return Err(NotCloned::ThisFile.into());
         }
@@ -2894,7 +2924,14 @@ impl FsOps {
             format_args!("{} {size}", if cloned.is_ok() { "clone" } else { "copy" }),
         )?;
         #[cfg(target_os = "linux")]
-        if checked && cloned.is_err() {
+        if in_kernel && cloned.is_err() {
+            if grouped {
+                // The kernel then reads from disk in larger requests.
+                // SAFETY: the descriptor stays open, and the advice changes no data.
+                unsafe {
+                    libc::posix_fadvise(source.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL);
+                }
+            }
             let length = self.stage_length(stage)?;
             let taking = length.as_ref().map(|length| length.alone());
             let copied = basis_copy::DonorCopy::new(&source, &stage.file)
@@ -2916,6 +2953,7 @@ impl FsOps {
                 cloned = Ok(());
             } else if metadata.blocks().saturating_mul(512) < size
                 && crate::sparse::reliable_extent_map(&source, &metadata)
+                && !(grouped && (self.ignores_holes(&source, stage, size) || *dense))
             {
                 // When the kernel refuses, the individual transfer can
                 // still find holes on the range path (notably from ZFS).
@@ -2931,7 +2969,7 @@ impl FsOps {
             return Ok(());
         };
         drop(copying);
-        if !checked && refusal.raw_os_error() == Some(libc::EXDEV) {
+        if !in_kernel && refusal.raw_os_error() == Some(libc::EXDEV) {
             // They are on different filesystems. Later files from there are
             // refused before they are staged (`check_put`), so that the sender
             // reads them and sees how long that takes.

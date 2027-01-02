@@ -21,7 +21,10 @@ use std::{
     os::fd::{AsRawFd, RawFd},
     pin::{pin, Pin},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+        atomic::{
+            AtomicBool, AtomicU64, AtomicUsize,
+            Ordering::{Relaxed, SeqCst},
+        },
         Arc, Mutex,
     },
     task::{Context, Poll},
@@ -183,11 +186,21 @@ impl Sockets {
 
 /// A connection as the requests that go by it know it, until it is closed.
 #[derive(Clone, Debug)]
-pub(in crate::s3) struct Socket(Arc<Mutex<Option<RawFd>>>);
+pub(in crate::s3) struct Socket(Arc<Open>);
+#[derive(Debug, Default)]
+struct Open {
+    socket: Mutex<Option<RawFd>>,
+    /// How many bytes the system has taken, and given.
+    written: AtomicU64,
+    received: AtomicU64,
+    given_up: AtomicBool,
+}
 impl Socket {
-    #[cfg(all(test, target_os = "linux"))]
     pub fn on(stream: &impl AsRawFd) -> Self {
-        Self(Arc::new(Mutex::new(Some(stream.as_raw_fd()))))
+        Self(Arc::new(Open {
+            socket: Mutex::new(Some(stream.as_raw_fd())),
+            ..Default::default()
+        }))
     }
     pub fn of(connected: &Connected) -> Option<Self> {
         let mut extras = http::Extensions::new();
@@ -197,10 +210,74 @@ impl Socket {
     /// Whether the other end has confirmed all that was written to it, as far as the system
     /// tells.
     pub fn is_confirmed(&self) -> bool {
-        // Another connection can only get its number once this lets go of it.
-        let socket = self.0.lock().unwrap();
-        socket.as_ref().is_some_and(crate::conn::all_confirmed)
+        cfg!(target_os = "linux") && self.unconfirmed() == Some(0)
     }
+    /// How many bytes it has confirmed. Nobody knows once the connection is closed.
+    pub fn confirmed(&self) -> Option<u64> {
+        let left = self.unconfirmed()?;
+        Some(self.written().saturating_sub(left))
+    }
+    pub fn written(&self) -> u64 {
+        self.0.written.load(Relaxed)
+    }
+    /// How many bytes have come from there.
+    pub fn received(&self) -> u64 {
+        self.0.received.load(Relaxed)
+    }
+    /// End the connection with a reset, as nothing has moved on it for long. False if an answer
+    /// has just come, whether it was read yet or not. Before, so many bytes had been `received`.
+    ///
+    /// No other connection ends like this. If one that got stuck was closed as usual, the system
+    /// would go on sending what it has of a part, for minutes if need be. The service could then
+    /// have all of it, and take it instead of the one that came after that. Nothing else can use
+    /// the connection, since its one request has no answer.
+    pub fn give_up(&self, received: u64) -> bool {
+        let socket = self.0.socket.lock().unwrap();
+        let Some(socket) = *socket else { return true };
+        let mut unread: libc::c_int = 0;
+        let told = unsafe { libc::ioctl(socket, libc::FIONREAD, &raw mut unread) };
+        if told == 0 && unread > 0 || self.received() != received {
+            return false;
+        }
+        // The goodbye of TLS would otherwise wait until there is room for it.
+        self.0.given_up.store(true, Relaxed);
+        let reset = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        // Without that, the connection is still closed.
+        unsafe {
+            libc::setsockopt(
+                socket,
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                (&raw const reset).cast(),
+                size_of_val(&reset) as libc::socklen_t,
+            );
+        }
+        true
+    }
+    fn unconfirmed(&self) -> Option<u64> {
+        // Another connection can only get its number once this lets go of it.
+        let socket = self.0.socket.lock().unwrap();
+        left_to_confirm((*socket)?)?.try_into().ok()
+    }
+}
+/// The bytes written to a TCP `socket` that the other end has not confirmed. Those that the
+/// system has not sent yet are in there as well.
+fn left_to_confirm(socket: RawFd) -> Option<libc::c_int> {
+    let mut left = 0;
+    #[cfg(target_os = "linux")]
+    let told = unsafe { libc::ioctl(socket, libc::TIOCOUTQ, &raw mut left) };
+    #[cfg(target_os = "macos")]
+    let told = unsafe {
+        let mut size = size_of_val(&left) as libc::socklen_t;
+        let to = (&raw mut left).cast();
+        libc::getsockopt(socket, libc::SOL_SOCKET, libc::SO_NWRITE, to, &raw mut size)
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let told = -1;
+    (told == 0).then_some(left)
 }
 
 /// A connection that is among the open ones until it is closed.
@@ -212,10 +289,26 @@ pub(super) struct Listed {
     tls: Option<Goodbye>,
 }
 impl Listed {
+    /// Write, unless the connection is given up.
+    fn writes(
+        &mut self,
+        write: impl FnOnce(Pin<&mut TcpStream>) -> Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<usize>> {
+        if self.is_given_up() {
+            return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
+        }
+        let taken = write(Pin::new(&mut self.stream));
+        if let Poll::Ready(Ok(taken @ 1..)) = taken {
+            self.socket.0.written.fetch_add(taken as u64, Relaxed);
+        }
+        taken
+    }
+    fn is_given_up(&self) -> bool {
+        self.socket.0.given_up.load(Relaxed)
+    }
     pub fn new(stream: TcpStream, sockets: Arc<Sockets>) -> Self {
-        let socket = stream.as_raw_fd();
-        sockets.0.lock().unwrap().insert(socket);
-        let socket = Socket(Arc::new(Mutex::new(Some(socket))));
+        sockets.0.lock().unwrap().insert(stream.as_raw_fd());
+        let socket = Socket::on(&stream);
         Self {
             stream,
             sockets,
@@ -287,7 +380,7 @@ impl Drop for Listed {
         // The next connection can get this number as soon as the stream is closed.
         let socket = self.stream.as_raw_fd();
         self.sockets.0.lock().unwrap().remove(&socket);
-        *self.socket.0.lock().unwrap() = None;
+        *self.socket.0.socket.lock().unwrap() = None;
     }
 }
 impl AsyncRead for Listed {
@@ -296,7 +389,13 @@ impl AsyncRead for Listed {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_read(cx, buf)
+        let before = buf.filled().len();
+        let read = Pin::new(&mut self.stream).poll_read(cx, buf);
+        let received = buf.filled().len() - before;
+        if received > 0 {
+            self.socket.0.received.fetch_add(received as u64, Relaxed);
+        }
+        read
     }
 }
 impl AsyncWrite for Listed {
@@ -305,14 +404,14 @@ impl AsyncWrite for Listed {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, buf)
+        self.writes(|stream| stream.poll_write(cx, buf))
     }
     fn poll_write_vectored(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+        self.writes(|stream| stream.poll_write_vectored(cx, bufs))
     }
     fn is_write_vectored(&self) -> bool {
         self.stream.is_write_vectored()
@@ -321,6 +420,9 @@ impl AsyncWrite for Listed {
         Pin::new(&mut self.stream).poll_flush(cx)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.is_given_up() {
+            return Poll::Ready(Ok(()));
+        }
         let Self { stream, tls, .. } = &mut *self;
         if let Some(goodbye) = tls {
             if std::task::ready!(goodbye.poll_closed(stream, cx)) {
@@ -622,6 +724,62 @@ mod tests {
         // Another one may have its number now.
         drop(stream);
         assert!(!socket.is_confirmed());
+    }
+
+    /// What it gets counts as soon as the system knows, and not what the system has taken.
+    #[tokio::test]
+    async fn the_other_end_confirms_what_it_gets() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = open(listener.local_addr().unwrap(), None).await.unwrap();
+        let mut stream = Listed::new(stream, Arc::default());
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let socket = Socket::of(&stream.connected()).unwrap();
+        assert_eq!(socket.confirmed(), Some(0));
+        let confirms = async |bytes: u64| {
+            while socket.confirmed() != Some(bytes) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let slices = [&[1; 600][..], &[2; 400]].map(io::IoSlice::new);
+        assert_eq!(stream.write_vectored(&slices).await.unwrap(), 1000);
+        confirms(1000).await;
+        // Nobody reads this, so at some time nothing moves.
+        let (piece, mut taken) = (vec![3; 1 << 20], 1000);
+        let full = Duration::from_millis(300);
+        while let Ok(more) = tokio::time::timeout(full, stream.write(&piece)).await {
+            taken += more.unwrap();
+        }
+        let stuck = socket.confirmed().unwrap();
+        assert!(stuck < taken as u64, "{stuck} {taken}");
+        tokio::time::sleep(full).await;
+        assert_eq!(socket.confirmed(), Some(stuck));
+        peer.read_exact(&mut vec![0; taken]).await.unwrap();
+        confirms(taken as u64).await;
+        drop(stream);
+        assert_eq!(socket.confirmed(), None);
+    }
+
+    /// An answer may come just then, and may be read at once.
+    #[tokio::test]
+    async fn a_connection_with_an_answer_is_not_given_up() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = open(listener.local_addr().unwrap(), None).await.unwrap();
+        let mut stream = Listed::new(stream, Arc::default());
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let socket = Socket::of(&stream.connected()).unwrap();
+        peer.write_all(b"answer").await.unwrap();
+        stream.stream.readable().await.unwrap();
+        assert!(!socket.give_up(0));
+        stream.read_exact(&mut [0; 6]).await.unwrap();
+        assert!(!socket.give_up(0));
+        stream.write_all(b"more").await.unwrap();
+        assert!(socket.give_up(6));
+        assert!(stream.write_all(b"more").await.is_err());
+        drop(stream);
+        let end = peer.read_to_end(&mut Vec::new()).await.unwrap_err();
+        assert_eq!(end.kind(), io::ErrorKind::ConnectionReset);
     }
 
     /// A machine without IPv6 gets to know why it cannot connect over IPv4, in whatever

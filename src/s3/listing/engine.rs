@@ -14,6 +14,7 @@ use std::{
     collections::{HashSet, VecDeque},
     future::Future,
     sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -235,6 +236,17 @@ pub(in crate::s3) trait Store {
         Starts::default()
     }
 
+    /// The most requests at a time for a listing in ranges, if that can be more than for
+    /// others.
+    fn most_ranges(&self) -> Option<usize> {
+        None
+    }
+
+    /// How long a round trip to the service takes, once a connection has shown that.
+    fn round_trip(&self) -> Option<Duration> {
+        None
+    }
+
     fn page(
         &self,
         prefix: &str,
@@ -291,6 +303,12 @@ impl<S: Store> Store for First<'_, S> {
     }
     fn starts(&self) -> Starts {
         self.store.starts()
+    }
+    fn most_ranges(&self) -> Option<usize> {
+        self.store.most_ranges()
+    }
+    fn round_trip(&self) -> Option<Duration> {
+        self.store.round_trip()
     }
     async fn page(
         &self,
@@ -1029,7 +1047,8 @@ pub(in crate::s3) async fn enumerate_prefix(
             let mut objects = objects.iter();
             objects.try_for_each(|object| emit(object.entry()))
         };
-        ranges::enumerate(store, prefix, order, concurrency, &mut emit).await?;
+        let most = store.most_ranges().unwrap_or(concurrency);
+        ranges::enumerate(store, prefix, order, most, &mut emit).await?;
         return Ok(Vec::new());
     }
     by_directory(store, prefix, concurrency, prune, &mut emit).await

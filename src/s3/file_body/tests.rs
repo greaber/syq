@@ -594,3 +594,27 @@ async fn a_part_in_memory_is_sent_in_chunks() {
         assert!(body.is_end_stream() && frame(&mut body).await.is_none());
     }
 }
+
+/// Nothing but the body holds contents that are sent once, and that only until its last piece is
+/// sent.
+#[tokio::test]
+async fn contents_that_are_sent_once_are_let_go_of() {
+    use http_body_util::BodyExt as _;
+    let temp = crate::test_support::tempdir().unwrap();
+    let path = temp.path().join("file");
+    let length = 2 * CHUNK + 7;
+    std::fs::write(&path, vec![3; length]).unwrap();
+    let hold = Arc::new(());
+    let file = File::open(&path).unwrap();
+    let held = Held::read(&file, length as u64, hold.clone()).unwrap();
+    let mut body = held.once();
+    assert!(body.try_clone().is_none());
+    let mut sent = 0;
+    while let Some(frame) = body.frame().await {
+        sent += frame.unwrap().into_data().unwrap().len();
+        assert_eq!(Arc::strong_count(&hold), 2);
+    }
+    assert_eq!(sent, length);
+    drop(body);
+    assert_eq!(Arc::strong_count(&hold), 1);
+}

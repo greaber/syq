@@ -131,7 +131,7 @@ fn destinations_that_meet_are_related() {
         (&[""], false),
         (&["a"], false),
     ] {
-        assert_eq!(related(&paths(names)), expected, "{names:?}");
+        assert_eq!(local::related(&paths(names)), expected, "{names:?}");
     }
 }
 
