@@ -3332,7 +3332,23 @@ impl<W: Write> ObservedWriter<W> {
                 Response::StatsMore,
                 Response::Stats,
             ),
-            Response::BatchPlan { .. } if response.oversized_metadata()? => {
+            Response::StatsUnread {
+                entries,
+                mut unread,
+            } => {
+                let size = |entry: &Option<_>| entry.as_ref().map_or(1, Entry::size_hint);
+                // The last part has all of these.
+                let errors = crate::proto::unread_size(&unread);
+                if errors > METADATA_BATCH_BYTES / 2 {
+                    return self.write_owned(Response::EndpointError(unread.swap_remove(0).1));
+                }
+                let most = METADATA_BATCH_BYTES - errors;
+                let last = |entries| Response::StatsUnread { entries, unread };
+                write_metadata_batches(self, entries, most, size, Response::StatsMore, last)
+            }
+            Response::BatchPlan { .. } | Response::BatchPlanUnread { .. }
+                if response.oversized_metadata()? =>
+            {
                 self.write_owned(Response::BatchPlanDeferred)
             }
             _ => self.write_owned(response),
@@ -3448,7 +3464,7 @@ fn write_metadata_batches<W: std::io::Write, T>(
     limit: usize,
     size: impl Fn(&T) -> usize,
     more: fn(Vec<T>) -> Response,
-    last: fn(Vec<T>) -> Response,
+    last: impl FnOnce(Vec<T>) -> Response,
 ) -> std::io::Result<()> {
     // The usual case fits. Keep the original vector and avoid building
     // a second one just to send it as a single response.

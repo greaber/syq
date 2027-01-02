@@ -212,7 +212,7 @@ mod tests {
         let row = |hashed: bool| -> Row {
             let root = std::path::Path::new("/");
             let metadata = std::fs::metadata(root).unwrap();
-            let entry = crate::fsops::entry_from_meta(vec![b'a'; 776], root, &metadata);
+            let entry = crate::fsops::entry_from_meta(vec![b'a'; 776], root, &metadata).unwrap();
             (entry, hashed.then_some([1; 32]))
         };
         let rows = |count| (0..count).map(|_| row(false)).collect::<Vec<_>>();
