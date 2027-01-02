@@ -857,8 +857,15 @@ fn server_copy_threshold_tracks_single_request_scheduling() {
     assert_eq!(engine.copy_request_limit(32 << 20), limit);
     assert_eq!(engine.copy_request_limit(limit + 1), limit);
     // AWS copies many small parts sooner, as many as there are requests.
-    for (gib, parts) in [(1, 32), (6, 192), (32, 256), (100, 400)] {
-        let size: u64 = gib << 30;
+    for (gib, more, parts) in [
+        (1, 0, 32),
+        (6, 0, 192),
+        (8, 1, 249),
+        (32, 0, 256),
+        (64, 0, 256),
+        (100, 0, 400),
+    ] {
+        let size: u64 = (gib << 30) + more;
         assert_eq!(size.div_ceil(engine.part_size(size)), parts, "{gib} GiB");
     }
     let mut other = planning_engine(&["--s3-endpoint", "https://storage.example"]);

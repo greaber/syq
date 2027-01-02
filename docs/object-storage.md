@@ -629,9 +629,9 @@ GiB takes one request all the same if:
   uses one request for each object. Larger objects lose their annotations.
 - Another tool has uploaded it, since syq could not tell later that a copy with
   another ETag has the same contents.
-- You use `--compare sha256`. A single request keeps the SHA-256 that the
-  service may have stored with the object, and a copy in parts has another
-  checksum or none.
+- You use `--compare sha256`. A single request keeps the kind of checksum that
+  the service stores with the object, such as a SHA-256, and a copy in parts can
+  have another or none.
 - You use `--performance-tuning s3-part-size=5G`. A smaller size copies every
   larger object in such parts, whatever it loses.
 

@@ -8,7 +8,10 @@ use super::super::{
 use super::*;
 use crate::cli::CopyCompare;
 use aws_sdk_s3::{
-    operation::head_object::HeadObjectOutput,
+    error::ProvideErrorMetadata as _,
+    operation::{
+        complete_multipart_upload::CompleteMultipartUploadError, head_object::HeadObjectOutput,
+    },
     types::{ChecksumType, Tag, Tagging},
 };
 use std::sync::atomic::AtomicU64;
@@ -224,6 +227,13 @@ enum CopyPreparation {
 fn refuses_parts(error: &anyhow::Error) -> bool {
     let failure = error.downcast_ref::<client::RequestFailure>();
     !error.is::<Unseen>() && failure.is_some_and(client::RequestFailure::refuses_this_way)
+}
+
+/// Whether the service has not kept a part, or another one than it said, as after one that came
+/// twice.
+fn lacks_a_part(error: &anyhow::Error) -> bool {
+    let error = error.downcast_ref::<CompleteMultipartUploadError>();
+    error.is_some_and(|error| error.code() == Some("InvalidPart"))
 }
 
 /// Of a larger object, a service that [`copies_parts_sooner`](super::super::Options) gets several
@@ -1151,11 +1161,14 @@ impl Engine {
         desired_head: &HeadObjectOutput,
         headers: BTreeMap<String, String>,
     ) -> Result<()> {
-        // With more at the same time, all would take longer to complete, and an end of syq would
-        // leave more parts behind.
-        static TURNS: tokio::sync::Semaphore =
-            tokio::sync::Semaphore::const_new(fast::MULTIPART_OBJECTS);
-        let turn = self.unless_cancelled(TURNS.acquire()).await??;
+        // So many parts keep all requests busy. With more, all objects would take longer to
+        // complete, and an end of syq would leave more parts behind.
+        const PARTS: usize = 2 * fast::PARTS_IN_PROGRESS;
+        static TURNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(PARTS);
+        let part_size = self.part_size(source.size);
+        let parts = source.size.div_ceil(part_size).min(PARTS as u64);
+        let turn = TURNS.acquire_many(parts as u32);
+        let turn = self.unless_cancelled(turn).await??;
         if self.refuses_copy_parts.load(Relaxed) || self.may_have_annotations(source).await? {
             return Ok(());
         }
@@ -1169,7 +1182,6 @@ impl Engine {
                 false => None,
             };
             let tagging = self.source_tagging(source, desired_head, tags.as_deref());
-            let part_size = self.part_size(source.size);
             let slot = self.tuning.requests.acquire().await;
             self.check_cancelled()?;
             let (client, to) = (&self.client, &self.options.bucket);
@@ -1455,7 +1467,7 @@ impl Engine {
             return Err(error);
         }
         let _interval = self.progress.copying_interval();
-        let mut refused = false;
+        let mut refuses = false;
         loop {
             let counted = AtomicU64::new(0);
             let copied = work
@@ -1481,7 +1493,8 @@ impl Engine {
             };
             // A bucket that encrypts with keys of its own asks for another permission to put parts
             // together, and the user's own key would have to come with each part.
-            let again = work.turn.is_some() && refuses_parts(&error);
+            let refused = refuses_parts(&error);
+            let again = work.turn.is_some() && (refused || lacks_a_part(&error));
             if again || error.is::<Superseded>() {
                 let counted = counted.into_inner();
                 self.progress.bytes_done.fetch_sub(counted, Relaxed);
@@ -1490,9 +1503,9 @@ impl Engine {
                 return Err(self.archive_error(&job.key, error).await);
             }
             work.go_in_one();
-            refused = true;
+            refuses |= refused;
         }
-        if refused {
+        if refuses {
             self.refuses_copy_parts.store(true, Relaxed);
         }
         Ok(Outcome::Copied(work.size))

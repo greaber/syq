@@ -295,8 +295,8 @@ struct Faults {
     fails_condition: Option<(Requests, u16)>,
     /// The key of an object with an annotation, which only AWS has.
     annotated: Option<&'static str>,
-    /// The user may not make these requests, which get such a status.
-    denies: Option<(Requests, u16)>,
+    /// The user may not make these requests, which get such a status and error.
+    denies: Option<(Requests, u16, &'static str)>,
     /// The class of what is written without one, on Google Cloud Storage.
     default_class: Option<&'static str>,
     /// Listings of the bucket `backup` that ask for objects name the directories
@@ -771,9 +771,9 @@ fn serve_store(
         return;
     }
     let denies = faults.lock().unwrap().denies;
-    if let Some((_, status)) = denies.filter(|(denies, _)| denies(&request)) {
-        let error = b"<Error><Code>AccessDenied</Code></Error>";
-        return reply(&mut socket, status, &[], error, method == "HEAD");
+    if let Some((_, status, code)) = denies.filter(|(denies, ..)| denies(&request)) {
+        let error = format!("<Error><Code>{code}</Code></Error>");
+        return reply(&mut socket, status, &[], error.as_bytes(), method == "HEAD");
     }
     let fails = faults.lock().unwrap().fails_condition;
     if let Some((_, status)) = fails.filter(|(refuses, _)| refuses(&request)) {

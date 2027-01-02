@@ -609,11 +609,16 @@ impl RequestFailure {
     pub(super) fn denied(&self) -> bool {
         self.status == Some(403)
     }
-    /// Whether the service refuses this kind of request, and may do the same in another way. Once
-    /// it copies, it can also say so after an HTTP 200.
+    /// Whether the service refuses this kind of request, and may do the same in another way.
     pub(super) fn refuses_this_way(&self) -> bool {
-        matches!(self.status, Some(400 | 403 | 405 | 501))
-            || self.classification.2 == Some("permission_denied")
+        match self.status {
+            Some(403 | 405 | 501) => true,
+            // Credentials that have expired, and some other failures that pass, have it as well.
+            Some(400) => self.classification.0 == "usage",
+            // Once it copies, it can also say so like this.
+            Some(200) => self.classification.2 == Some("permission_denied"),
+            _ => false,
+        }
     }
     /// Whether the same request would be refused again.
     pub(super) fn turned_down(&self) -> bool {

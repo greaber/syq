@@ -306,7 +306,8 @@ fn an_object_with_annotations_is_copied_in_one_request() {
             let mut faults = store.0.faults.lock().unwrap();
             faults.annotated = Some("tree/b");
             if !may_look {
-                faults.denies = Some((|request| request.query.contains_key("annotation"), 403));
+                let lists: Requests = |request| request.query.contains_key("annotation");
+                faults.denies = Some((lists, 403, "AccessDenied"));
             }
         }
         let text = run(TREE);
@@ -327,6 +328,36 @@ fn an_object_with_annotations_is_copied_in_one_request() {
         };
         assert_eq!(whole, expected, "{text}");
     }
+}
+
+/// What another way of copying can't change is an error at once.
+#[test]
+fn expired_credentials_are_no_refusal_of_parts() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let store = store_at(AWS_REGIONAL, &[], &[]);
+    std::fs::write(temp.path().join("file"), vec![b'x'; 6 << 20]).unwrap();
+    let run = |args: &[&str]| {
+        store.0.clear_log();
+        large_from_1_mb(temp.path(), AWS_REGIONAL, &store.0)
+            .args(["cp", "--no-progress"])
+            .args(args)
+            .capture_output()
+            .unwrap()
+    };
+    let output = run(&["file", "--to", "src://data", "--as", "tree/big"]);
+    assert!(output.status.success(), "{}", output_text(&output));
+    let parts: Requests = |request| request.query.contains_key("partNumber");
+    store.0.faults.lock().unwrap().denies = Some((parts, 400, "ExpiredToken"));
+    let output = run(TREE);
+    let text = output_text(&output);
+    assert_eq!(output.status.code(), Some(23), "{text}");
+    assert!(text.contains("ExpiredToken"), "{text}");
+    let log = store.0.log();
+    let mut copies = log.iter().filter(|request| request.copy_source().is_some());
+    assert!(
+        copies.all(|copy| copy.query.contains_key("uploadId")),
+        "{text}"
+    );
 }
 
 /// An object that is replaced while its parts are copied is not taken for the one that was
@@ -378,16 +409,18 @@ fn what_may_not_be_copied_in_parts_goes_in_one_request() {
     }
     // With how many uploads begin for two objects. Once it is known that parts are refused, the
     // other one is not tried. To begin costs next to nothing.
-    let stages: [(Requests, u16, usize); 7] = [
-        (reads_tags, 403, 0),
-        (begins, 403, 2),
-        (begins, 501, 2),
-        (copies_second_part, 403, 1),
+    let stages: [(Requests, u16, &str, usize); 8] = [
+        (reads_tags, 403, "AccessDenied", 0),
+        (begins, 403, "AccessDenied", 2),
+        (begins, 501, "NotImplemented", 2),
+        (copies_second_part, 403, "AccessDenied", 1),
         // So AWS says if a key of the user does not come with each part.
-        (copies_second_part, 400, 1),
-        (completes, 403, 1),
+        (copies_second_part, 400, "InvalidRequest", 1),
+        (completes, 403, "AccessDenied", 1),
         // Only what puts parts together or copies can fail like this.
-        (completes, 200, 1),
+        (completes, 200, "AccessDenied", 1),
+        // This can happen to any copy, and says nothing about the next.
+        (completes, 400, "InvalidPart", 2),
     ];
     std::thread::scope(|scope| {
         for (stage, refuses) in stages.into_iter().enumerate() {
@@ -399,7 +432,7 @@ fn what_may_not_be_copied_in_parts_goes_in_one_request() {
 }
 fn copies_though_parts_are_refused(
     stage: usize,
-    (denies, status, uploads): (Requests, u16, usize),
+    (denies, status, code, uploads): (Requests, u16, &'static str, usize),
     verb: &str,
 ) {
     let temp = crate::test_support::tempdir().unwrap();
@@ -423,7 +456,7 @@ fn copies_though_parts_are_refused(
         output_text(&output)
     };
     run(&["cp", "tree", "--to", "src://data", "--as", "tree"]);
-    store.0.faults.lock().unwrap().denies = Some((denies, status));
+    store.0.faults.lock().unwrap().denies = Some((denies, status, code));
     // Tags that were asked for make no difference.
     let tags: &[&str] = if verb == "cp" {
         &["--copy-metadata=tags"]
