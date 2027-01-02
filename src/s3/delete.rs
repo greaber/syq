@@ -103,7 +103,7 @@ impl Failure {
         }
     }
     /// For one object that was to be deleted only if it has an ETag, if that is so.
-    fn to_delete(mut self, target: &Target, code: Option<&str>) -> Self {
+    fn for_deletion_of(mut self, target: &Target, code: Option<&str>) -> Self {
         if target.etag.is_some() {
             self.changed = code == Some("PreconditionFailed");
             // Someone replaced or deleted the object at the same time. Another try shows
@@ -356,7 +356,7 @@ impl Deleter<'_> {
                     code,
                     error.raw_response().map(|r| r.status().as_u16()),
                 );
-                Err(failure.to_delete(target, code))
+                Err(failure.for_deletion_of(target, code))
             }
         }
     }
@@ -459,7 +459,7 @@ impl Deleter<'_> {
                                 None,
                             );
                             failure.bulk_retry = failure.retryable == "yes";
-                            Err(failure.to_delete(target, error.code()))
+                            Err(failure.for_deletion_of(target, error.code()))
                         } else if let Some(deleted) = deleted.get(&id) {
                             if let Some(version) = target.version.as_deref() {
                                 let marker_version = deleted.delete_marker_version_id();

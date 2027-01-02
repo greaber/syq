@@ -508,7 +508,7 @@ async fn deletions_with_etags_leave_replaced_objects_and_do_not_miss_those_that_
         };
         let code = Some("PreconditionFailed");
         let refused = Failure::new("refused".into(), code, Some(412));
-        assert!(!refused.to_delete(&unconditional, code).changed);
+        assert!(!refused.for_deletion_of(&unconditional, code).changed);
         let mut outcomes = Vec::new();
         let note = |key: &&str, outcome: Outcome| {
             outcomes.push((key.to_string(), outcome.map_err(|failure| failure.changed)));
