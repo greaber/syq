@@ -554,12 +554,10 @@ pub(super) fn compare_ahead(
     let mut reply = None;
     let mut round_trip = None;
     let (mut entries, mut bytes) = (0, 0);
-    // Nothing more is read.
-    let mut done = false;
+    // Nothing more is read, as that was all or as it takes too much memory.
+    let (mut done, mut is_full) = (false, false);
     // There is nothing to do until the next reply.
     let mut waits = false;
-    // Comparing more would take longer than looking it up.
-    let mut enough = false;
     loop {
         if let Some(pending) = waiting.take() {
             if std::mem::take(&mut waits) || dst.reply_has_arrived(&pending)? {
@@ -580,20 +578,24 @@ pub(super) fn compare_ahead(
             }
             told.take(dst)?;
         }
-        while told.unanswered.len() < places {
+        // The plan waits for each answer, and could look up about as many in that time. So
+        // a few entries are not worth a request of their own, unless they are all there is.
+        let costs_time = round_trip.is_some() || is_full;
+        let is_alone = told.groups.1 == 0 && told.unanswered.is_empty();
+        let is_little = !all && costs_time && is_alone && groups.ready_entries <= LOOKED_UP;
+        while told.unanswered.len() < places && !is_little {
             let Some(next) = groups.next_request(done) else {
                 break;
             };
             told.send(dst, next, (how.rule, time_for(round_trip)))?;
         }
-        if done && (groups.ready.is_empty() || !groups.save_lookups()) {
+        if done && (groups.ready.is_empty() || !groups.save_lookups() || is_little) {
             break;
         }
         if let Some(round_trip) = round_trip.filter(|_| !all) {
             let pace = entries as f64 * round_trip.as_secs_f64();
             let is_fast = pace > PER_ROUND_TRIP as f64 * began.elapsed().as_secs_f64();
-            enough = is_near(round_trip) || !is_fast || told.mostly_differs();
-            if enough {
+            if is_near(round_trip) || !is_fast || told.mostly_differs() {
                 break;
             }
         }
@@ -624,7 +626,7 @@ pub(super) fn compare_ahead(
                 }
                 // Without room for what is left of large directories, which comes next,
                 // no other one will be complete, either.
-                let is_full = bytes + left * (bytes / entries.max(1)) >= MOST_BYTES;
+                is_full = !is_last && bytes + left * (bytes / entries.max(1)) >= MOST_BYTES;
                 if is_last {
                     groups.end();
                 } else if is_full {
@@ -640,7 +642,6 @@ pub(super) fn compare_ahead(
         (Some(reply), _) => reply,
         (None, pending) => {
             let response = dst.take_reply(pending.expect("it was not taken"))?;
-            round_trip = Some(began.elapsed());
             if !holds_something(&response) {
                 told.discard(dst);
                 return Ok((response, None));
@@ -648,15 +649,6 @@ pub(super) fn compare_ahead(
             response
         }
     };
-    groups.end_group();
-    if !enough && (all || !round_trip.is_some_and(is_near)) {
-        while told.unanswered.len() < places {
-            let Some(next) = groups.next_request(true) else {
-                break;
-            };
-            told.send(dst, next, (how.rule, time_for(round_trip)))?;
-        }
-    }
     let has_told = told.groups.1 > 0 || !told.unanswered.is_empty();
     Ok((reply, has_told.then_some(told)))
 }
@@ -1006,6 +998,30 @@ mod tests {
             assert_eq!(dst.requests.len(), requests);
             assert_eq!(told.is_some(), places > 1);
         }
+    }
+
+    /// Only the root is complete, and the plan has to look up most of the source anyway.
+    #[test]
+    fn a_few_directories_of_a_source_that_is_too_large_are_not_compared() {
+        let comparing = Comparing {
+            rule: RULE,
+            target: b"to",
+            takes: &|_| Takes::It,
+        };
+        let mut src = Peer::default();
+        src.scan
+            .extend([entry("", Kind::Dir), entry("a", Kind::Dir)]);
+        let long = "x".repeat(MOST_BYTES / 8);
+        let files = (0..10).map(|index| entry(&format!("a/{index}{long}"), Kind::File));
+        src.scan.extend(files);
+        let mut dst = Peer {
+            late: 100,
+            places: 4,
+            ..Default::default()
+        };
+        let prepared = PendingReply::Ready(prepared());
+        let (_, told) = compare_ahead(&mut src, &mut dst, prepared, &comparing).unwrap();
+        assert!(told.is_none() && dst.requests.is_empty());
     }
 
     /// The names of directories count as what the scan has read, and so they do in a
