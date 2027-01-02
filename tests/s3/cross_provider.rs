@@ -1135,6 +1135,10 @@ fn serve_store(
             drop(state);
             reply(&mut socket, 200, &[], xml.as_bytes(), false);
         }
+        "GET" if query.contains_key("tagging") && cloudflare => {
+            let error = b"<Error><Code>NotImplemented</Code></Error>";
+            reply(&mut socket, 501, &[], error, false);
+        }
         "GET" if query.contains_key("tagging") => {
             reply(
                 &mut socket,

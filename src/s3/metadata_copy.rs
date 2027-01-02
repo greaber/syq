@@ -160,6 +160,8 @@ pub(crate) struct Prepared {
     /// The user metadata of the copy, if it is to be looked for once it is complete, and whether
     /// that is so even if a single request does not [take long](LASTS).
     looked_for: Option<(HashMap<String, String>, bool)>,
+    /// Held while this is in progress, if only some copies may be.
+    pub(super) turn: Option<std::sync::Arc<tokio::sync::SemaphorePermit<'static>>>,
 }
 
 impl Prepared {
@@ -265,6 +267,7 @@ impl Prepared {
             multipart: None,
             checked_last: None,
             looked_for: None,
+            turn: None,
         }
     }
 

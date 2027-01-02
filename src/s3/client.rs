@@ -610,6 +610,10 @@ impl RequestFailure {
     pub(super) fn denied(&self) -> bool {
         self.status == Some(403) || self.classification.2 == Some("permission_denied")
     }
+    /// Whether the service refuses this kind of request, and may do the same in another way.
+    pub(super) fn refuses_this_way(&self) -> bool {
+        self.denied() || matches!(self.status, Some(400 | 405 | 501))
+    }
     /// Whether the same request would be refused again.
     pub(super) fn turned_down(&self) -> bool {
         self.status

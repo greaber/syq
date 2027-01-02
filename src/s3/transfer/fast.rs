@@ -1204,8 +1204,10 @@ impl Engine {
         } else {
             match self.options.route {
                 // AWS copied 1 GiB in 0.40 s in parts of 16 MiB, in 0.59 s in parts of 32 MiB, and in
-                // 0.87 s in parts of 64 MiB.
-                Route::ServerCopy { .. } if self.options.copies_parts_sooner() => 32 << 20,
+                // 0.87 s in parts of 64 MiB. More parts than requests at the same time only cost.
+                Route::ServerCopy { .. } if self.options.copies_parts_sooner() => {
+                    (size / PARTS_IN_PROGRESS as u64).clamp(32 << 20, 256 << 20)
+                }
                 // No payload buffer: larger parts reduce provider round trips.
                 Route::ServerCopy { .. } => 256 << 20,
                 Route::Upload if size <= self.whole_upload() => self.whole_upload(),

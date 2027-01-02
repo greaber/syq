@@ -1,9 +1,8 @@
 //! Same-service copies never read object bodies through the invoking machine.
 use super::super::{
     authorization::Unsigned,
-    find::denied,
     metadata_copy::{encode_tags, single_limit, Condition, Desired, Prepared},
-    multipart::Superseded,
+    multipart::{Superseded, Unseen},
     rename::Rename,
 };
 use super::*;
@@ -225,6 +224,13 @@ impl CopyPreparation {
         matches!(self, Self::Ready(copy)
             if copy.is_multipart() && copy.size <= engine.copy_request_limit(copy.size))
     }
+}
+
+/// Whether the service refuses to copy an object in parts, and not because of the object that is
+/// or was there.
+fn refuses_parts(error: &anyhow::Error) -> bool {
+    let failure = error.downcast_ref::<client::RequestFailure>();
+    !error.is::<Unseen>() && failure.is_some_and(client::RequestFailure::refuses_this_way)
 }
 
 /// Of a larger object, a service that [`copies_parts_sooner`](super::super::Options) gets several
@@ -1084,6 +1090,14 @@ impl Engine {
                 self.options.source_version.is_none() || !self.options.is_tigris(),
                 "--s3-version-id: syq can't be sure that Tigris copies this version of an object that is too large for one request; download it, and upload it from there"
             );
+            // With more at the same time, all would take longer to complete, and an end of syq
+            // would leave more parts behind.
+            static TURNS: tokio::sync::Semaphore =
+                tokio::sync::Semaphore::const_new(fast::MULTIPART_OBJECTS);
+            let turn = match too_large {
+                true => None,
+                false => Some(self.unless_cancelled(TURNS.acquire()).await??),
+            };
             let tagging = async {
                 let selected_tags = if self.args.storage.metadata.tags {
                     let key = &source.key;
@@ -1118,8 +1132,11 @@ impl Engine {
                     async { Ok(tagging) },
                 );
                 match slot.run(start).await {
-                    Err(error) if !too_large && denied(&error) => {}
-                    started => started?,
+                    Err(error) if !too_large && refuses_parts(&error) => {}
+                    started => {
+                        started?;
+                        copy.turn = turn.map(Arc::new);
+                    }
                 }
             }
         }
@@ -1323,8 +1340,8 @@ impl Engine {
         let may_go_in_one = work.may_go_in_one(self);
         match self.execute_copy(job, work).await {
             // A bucket that encrypts with keys of its own asks for another permission to put parts
-            // together.
-            Err(error) if may_go_in_one && denied(&error) => {
+            // together, and the user's own key would have to come with each part.
+            Err(error) if may_go_in_one && refuses_parts(&error) => {
                 let copied = self.copy_as_planned(job, listed, lost, true);
                 let copied = Box::pin(copied).await?;
                 self.refuses_copy_parts.store(true, Relaxed);
@@ -1428,7 +1445,7 @@ impl Engine {
             .await
         {
             // It may be copied again.
-            if error.is::<Superseded>() || denied(&error) {
+            if error.is::<Superseded>() || refuses_parts(&error) {
                 let counted = counted.into_inner();
                 self.progress.bytes_done.fetch_sub(counted, Relaxed);
             }
@@ -1522,7 +1539,8 @@ impl Engine {
         if let Some(tags) = selected {
             return Ok(encode_tags(tags));
         }
-        if head.tag_count() == Some(0) {
+        // Cloudflare R2 has no tags.
+        if head.tag_count() == Some(0) || self.options.is_cloudflare() {
             return Ok(String::new());
         }
         if self.copy_tagging_unsupported.load(Relaxed) {

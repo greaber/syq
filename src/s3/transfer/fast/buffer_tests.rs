@@ -856,8 +856,11 @@ fn server_copy_threshold_tracks_single_request_scheduling() {
     let limit = 5 * 1024 * 1024 * 1024;
     assert_eq!(engine.copy_request_limit(32 << 20), limit);
     assert_eq!(engine.copy_request_limit(limit + 1), limit);
-    // AWS copies many small parts sooner.
-    assert_eq!((6u64 << 30).div_ceil(engine.part_size(6u64 << 30)), 192);
+    // AWS copies many small parts sooner, as many as there are requests.
+    for (gib, parts) in [(1, 32), (6, 192), (32, 256), (100, 400)] {
+        let size: u64 = gib << 30;
+        assert_eq!(size.div_ceil(engine.part_size(size)), parts, "{gib} GiB");
+    }
     let mut other = planning_engine(&["--s3-endpoint", "https://storage.example"]);
     other.options.route = engine.options.route.clone();
     assert_eq!((6u64 << 30).div_ceil(other.part_size(6u64 << 30)), 24);
@@ -985,7 +988,7 @@ fn transfers_start_by_route_endpoint_and_explicit_limits() {
         ("download", tigris, LOCAL, (64 * MIB, 4), Some(64)),
         ("download", tigris, FAR, (16 * MIB, 64), Some(256)),
         ("copy", example, LOCAL, (256 * MIB, 256), Some(64)),
-        ("copy", tigris, FAR, (32 * MIB, 256), Some(256)),
+        ("copy", tigris, FAR, (128 * MIB, 256), Some(256)),
     ] {
         for extra in ["", "s3-requests=128", "s3-parts-per-object=7"] {
             let mut flags = vec!["--s3-endpoint", endpoint];
