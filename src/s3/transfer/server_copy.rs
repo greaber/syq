@@ -1,6 +1,7 @@
 //! Same-service copies never read object bodies through the invoking machine.
 use super::super::{
     authorization::Unsigned,
+    find::denied,
     metadata_copy::{encode_tags, single_limit, Condition, Desired, Prepared},
     multipart::Superseded,
     rename::Rename,
@@ -11,6 +12,7 @@ use aws_sdk_s3::{
     operation::head_object::HeadObjectOutput,
     types::{ChecksumType, Tag, Tagging},
 };
+use std::sync::atomic::AtomicU64;
 
 // Compare only fields whose meaning survives a copy. LastModified, encryption,
 // version IDs and ETags are not user metadata.
@@ -411,7 +413,7 @@ impl Engine {
                 let engine = self.clone();
                 let prepared = prepared.clone();
                 async move {
-                    match engine.prepare_copy(&mut job, listed.await).await {
+                    match engine.prepare_copy(&mut job, listed.await, false).await {
                         Ok(work) => prepared.lock().await.push((job, work)),
                         Err(error) => engine.settle_copy(&job, &Err(engine.copy_error(error))),
                     }
@@ -525,7 +527,7 @@ impl Engine {
             async move {
                 let listed = listed.await;
                 engine.check_cancelled()?;
-                let result = match engine.prepare_copy(&mut job, listed).await {
+                let result = match engine.prepare_copy(&mut job, listed, false).await {
                     Ok(work @ CopyPreparation::Rename(_)) => {
                         renames.lock().await.push((job, work));
                         return Ok(());
@@ -596,10 +598,12 @@ impl Engine {
         checked
     }
 
+    /// What is to be done for `job`. If one request can copy it, and it is to go `in_one`, it does.
     async fn prepare_copy(
         self: &Arc<Self>,
         job: &mut Download,
         listed: Listed,
+        in_one: bool,
     ) -> Result<CopyPreparation> {
         let listed = self.or_absent(listed);
         let source_bucket = self.options.route.source_bucket().unwrap();
@@ -1065,7 +1069,7 @@ impl Engine {
             slot.run(copy.name_version(&self.client, source)).await?;
         }
         let too_large = source.size > self.copy_request_limit(source.size);
-        if too_large || self.copies_sooner_in_parts(&source, &source_head) {
+        if too_large || self.copies_sooner_in_parts(&source, &source_head, in_one) {
             // It is not known whether Tigris keeps to a version in the copy of a part.
             anyhow::ensure!(
                 self.options.source_version.is_none() || !self.options.is_tigris(),
@@ -1091,14 +1095,17 @@ impl Engine {
                 if self.options.is_tigris() {
                     copy.check_last(source_bucket, &source, &self.options.bucket);
                 }
-                slot.run(copy.start_multipart(
+                let start = copy.start_multipart(
                     &self.client,
                     &self.options.bucket,
                     self.part_size(source.size),
                     headers,
                     async { Ok(tagging) },
-                ))
-                .await?;
+                );
+                match slot.run(start).await {
+                    Err(error) if !too_large && denied(&error) => {}
+                    started => started?,
+                }
             }
         }
         self.look_for(&mut copy, &desired_head);
@@ -1112,9 +1119,19 @@ impl Engine {
     }
 
     /// Whether the service copies an object sooner in parts, though one request would do.
-    fn copies_sooner_in_parts(&self, source: &Object, head: &HeadObjectOutput) -> bool {
+    /// Not if it is to go `in_one`.
+    fn copies_sooner_in_parts(
+        &self,
+        source: &Object,
+        head: &HeadObjectOutput,
+        in_one: bool,
+    ) -> bool {
         self.options.copies_parts_sooner()
             && self.options.automatic_part_size
+            && !in_one
+            && !self.refuses_copy_parts.load(Relaxed)
+            // Another machine has signed for one or the other.
+            && self.authorization.is_none()
             && source.size > whole_copy()
             // Only a single request can copy a certain version at Tigris, or what HEAD leaves out.
             && !(self.options.is_tigris() && self.options.source_version.is_some())
@@ -1262,7 +1279,7 @@ impl Engine {
         listed: Listed,
         lost: bool,
     ) -> Result<Outcome> {
-        let mut work = self.prepare_copy(job, listed).await?;
+        let mut work = self.prepare_copy(job, listed, false).await?;
         if let CopyPreparation::Relay(relay) = &mut work {
             relay.lost = lost;
         }
@@ -1277,7 +1294,24 @@ impl Engine {
             self.forget_relay(&job.key, &copy_destination_key(job))
                 .await;
         }
-        self.execute_copy(job, work).await
+        let may_go_in_one = match &work {
+            CopyPreparation::Ready(copy) => {
+                copy.is_multipart() && copy.size <= self.copy_request_limit(copy.size)
+            }
+            _ => false,
+        };
+        match self.execute_copy(job, work).await {
+            // A bucket that encrypts with keys of its own asks for another permission to put parts
+            // together.
+            Err(error) if may_go_in_one && denied(&error) => {
+                // What was there is judged again.
+                let work = self.prepare_copy(job, Listed::Unknown, true).await?;
+                let outcome = self.execute_copy(job, work).await?;
+                self.refuses_copy_parts.store(true, Relaxed);
+                Ok(outcome)
+            }
+            copied => copied,
+        }
     }
 
     async fn execute_copy(&self, job: &mut Download, work: CopyPreparation) -> Result<Outcome> {
@@ -1353,6 +1387,7 @@ impl Engine {
             return Err(error);
         }
         let _interval = self.progress.copying_interval();
+        let counted = AtomicU64::new(0);
         if let Err(error) = work
             .execute_counted(
                 &self.client,
@@ -1367,12 +1402,15 @@ impl Engine {
                 |slot: &mut super::super::tuning::Permit, bytes| {
                     slot.completed(bytes);
                     self.progress.add_bytes(bytes);
+                    counted.fetch_add(bytes, Relaxed);
                 },
             )
             .await
         {
-            if error.is::<Superseded>() {
-                self.progress.bytes_done.fetch_sub(work.size, Relaxed);
+            // It may be copied again.
+            if error.is::<Superseded>() || denied(&error) {
+                let counted = counted.into_inner();
+                self.progress.bytes_done.fetch_sub(counted, Relaxed);
             }
             return Err(self.archive_error(&job.key, error).await);
         }

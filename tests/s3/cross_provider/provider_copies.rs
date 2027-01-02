@@ -194,26 +194,44 @@ fn cloudflare_keeps_an_object_that_appears_before_the_copy() {
     );
 }
 
-/// Tigris takes long to copy a large object in one request, so its parts go at the same time.
-/// What only one request can copy goes in one, and so does what a later copy could not
+/// For copies inside `store`, which is taken for the service at `host`, and for which an object of
+/// more than 1 MB is a large one.
+fn large_from_1_mb(temp: &Path, host: &str, store: &Store) -> Command {
+    let mut command = syq(temp);
+    configure(&mut command, store, store);
+    command
+        .env("SYQ_TEST_S3_KNOWN_AS", format!("{}={host}", store.address))
+        .env("SYQ_TEST_S3_WHOLE_COPY", "1000000");
+    if host == AWS_REGIONAL {
+        let at = aws_named(store, host);
+        command
+            .env("SYQ_S3_ENDPOINT", format!("src={at}|dst={at}"))
+            .env("SYQ_TEST_S3_AWS_NAMES_ARE_LOOPBACK", "1");
+    }
+    command
+}
+
+/// AWS and Tigris take long to copy a large object in one request, so its parts go at the same
+/// time. What only one request can copy goes in one, and so does what a later copy could not
 /// recognize with the other ETag that it gets from parts.
 #[test]
-fn tigris_copies_a_large_object_of_syq_in_parts() {
+fn a_large_object_of_syq_is_copied_in_parts() {
+    for host in [AWS_REGIONAL, "t3.storage.dev"] {
+        copies_in_parts(host);
+    }
+}
+fn copies_in_parts(host: &'static str) {
     let temp = crate::test_support::tempdir().unwrap();
     let big: &'static [u8] = vec![b'x'; 6 << 20].leak();
     let objects: [Seed<'_>; 2] = [
         ("data", "tree/others", big, &[]),
         ("data", "tree/small", b"small", &[]),
     ];
-    let store = store_at("t3.storage.dev", &objects, &[]);
+    let store = store_at(host, &objects, &[]);
     std::fs::write(temp.path().join("ours"), big).unwrap();
     let run = |args: &[&str]| {
         store.0.clear_log();
-        let mut command = syq(temp.path());
-        configure(&mut command, &store.0, &store.0);
-        let output = command
-            .env("SYQ_TEST_S3_KNOWN_AS", &store.1)
-            .env("SYQ_TEST_S3_WHOLE_COPY", "1000000")
+        let output = large_from_1_mb(temp.path(), host, &store.0)
             .args(["cp", "--no-progress"])
             .args(args)
             .capture_output()
@@ -260,11 +278,7 @@ fn tigris_copies_no_parts_of_another_object() {
     let store = store_at("t3.storage.dev", &[], &[]);
     std::fs::write(temp.path().join("file"), vec![b'x'; 6 << 20]).unwrap();
     let run = |args: &[&str]| {
-        let mut command = syq(temp.path());
-        configure(&mut command, &store.0, &store.0);
-        command
-            .env("SYQ_TEST_S3_KNOWN_AS", &store.1)
-            .env("SYQ_TEST_S3_WHOLE_COPY", "1000000")
+        large_from_1_mb(temp.path(), "t3.storage.dev", &store.0)
             .args(["cp", "--no-progress"])
             .args(args)
             .capture_output()
@@ -279,4 +293,57 @@ fn tigris_copies_no_parts_of_another_object() {
     assert!(text.contains("changed"), "{text}");
     assert!(store.0.object("backup", "tree/big").is_none(), "{text}");
     assert!(store.0.state.lock().unwrap().uploads.is_empty(), "{text}");
+}
+
+/// To copy in parts can take another permission, for example to decrypt with the key of the bucket.
+/// Then one request copies the object, as it did before.
+#[test]
+fn what_may_not_be_copied_in_parts_goes_in_one_request() {
+    let stages: [Requests; 3] = [
+        |request| request.query.contains_key("uploads"),
+        |request| request.query.contains_key("partNumber") && request.copy_source().is_some(),
+        |request| request.method == "POST" && request.query.contains_key("uploadId"),
+    ];
+    for (stage, denies) in stages.into_iter().enumerate() {
+        for verb in ["cp", "mv"] {
+            let temp = crate::test_support::tempdir().unwrap();
+            let store = store_at(AWS_REGIONAL, &[], &[]);
+            let size = 6 << 20;
+            std::fs::create_dir(temp.path().join("tree")).unwrap();
+            for name in ["a", "b"] {
+                std::fs::write(temp.path().join("tree").join(name), vec![b'x'; size]).unwrap();
+            }
+            let run = |args: &[&str]| {
+                store.0.clear_log();
+                let _ = std::fs::remove_file(temp.path().join("results.json"));
+                let output = large_from_1_mb(temp.path(), AWS_REGIONAL, &store.0)
+                    .args(args)
+                    .args(["--no-progress", "--results", "results.json"])
+                    .args(["--performance-tuning", "s3-objects=1"])
+                    .capture_output()
+                    .unwrap();
+                assert!(output.status.success(), "{}", output_text(&output));
+                output_text(&output)
+            };
+            run(&["cp", "tree", "--to", "src://data", "--as", "tree"]);
+            store.0.faults.lock().unwrap().denies = Some(denies);
+            let text = run(&[&[verb], TREE].concat());
+            let case = format!("{stage} {verb} {text}");
+            for name in ["tree/a", "tree/b"] {
+                let copy = store.0.object("backup", name).unwrap();
+                assert_eq!(copy.body.len(), size, "{case}");
+                let source = store.0.object("data", name);
+                assert_eq!(source.is_some(), verb == "cp", "{case}");
+            }
+            assert!(store.0.state.lock().unwrap().uploads.is_empty(), "{case}");
+            let text = std::fs::read_to_string(temp.path().join("results.json")).unwrap();
+            let last: serde_json::Value =
+                serde_json::from_str(text.lines().last().unwrap()).unwrap();
+            assert_eq!(last["bytes_transferred"], 2 * size, "{case} {last}");
+            // Once that is known, the others don't try. Without an upload, it costs next to nothing.
+            let log = store.0.log();
+            let begun = log.iter().filter(|r| r.query.contains_key("uploads"));
+            assert_eq!(begun.count(), if stage == 0 { 2 } else { 1 }, "{case}");
+        }
+    }
 }
