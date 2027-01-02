@@ -296,6 +296,15 @@ impl std::fmt::Display for Superseded {
 }
 impl std::error::Error for Superseded {}
 
+/// The service has stored an object, but syq may not look for it.
+#[derive(Debug)]
+pub(super) struct Unseen;
+impl std::fmt::Display for Unseen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cannot tell whether the uploaded object is there, which takes permission to read or list it")
+    }
+}
+
 /// An object that the service says it has stored.
 pub(super) struct Uploaded<'a> {
     pub key: &'a str,
@@ -332,7 +341,7 @@ pub(super) async fn is_there(client: &Client, bucket: &str, uploaded: Uploaded<'
                     None => page.complete.then_some(false),
                 }
             });
-            is.ok_or_else(|| error.context("cannot tell whether the uploaded object is there, which takes permission to read or list it"))?
+            is.ok_or_else(|| error.context(Unseen))?
         }
     };
     anyhow::ensure!(is, Superseded);

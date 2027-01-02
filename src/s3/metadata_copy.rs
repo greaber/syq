@@ -160,6 +160,8 @@ pub(crate) struct Prepared {
     /// The user metadata of the copy, if it is to be looked for once it is complete, and whether
     /// that is so even if a single request does not [take long](LASTS).
     looked_for: Option<(HashMap<String, String>, bool)>,
+    /// Held while this goes in parts, though [one request](Self::go_in_one) would do.
+    pub(super) turn: Option<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>>,
 }
 
 impl Prepared {
@@ -265,6 +267,7 @@ impl Prepared {
             multipart: None,
             checked_last: None,
             looked_for: None,
+            turn: None,
         }
     }
 
@@ -337,7 +340,7 @@ impl Prepared {
             "object exceeds the S3 multipart size limit"
         );
         let tagging = tagging.await?;
-        let created = client
+        let create = client
             .create_multipart_upload()
             .bucket(bucket)
             .key(&self.request.key)
@@ -351,7 +354,9 @@ impl Prepared {
                 }
                 Ok::<_, aws_smithy_runtime_api::http::HttpError>(request)
             })
-            .send()
+            .send();
+        // Only its answer names the upload, which is then aborted, also if the user has cancelled.
+        let created = super::cancel::to_its_end(create)
             .await
             .map_err(|e| client::request_error("S3 CreateMultipartUpload", e))
             .context("prepare multipart server-side copy")?;
@@ -363,6 +368,11 @@ impl Prepared {
             part_size,
         });
         Ok(())
+    }
+
+    /// Copy in one request after all.
+    pub(super) fn go_in_one(&mut self) {
+        (self.multipart, self.checked_last, self.turn) = (None, None, None);
     }
 
     pub(super) fn is_multipart(&self) -> bool {

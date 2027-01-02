@@ -4,7 +4,7 @@
 use super::resume::{big_copy, offsets_read, parts_written, PART};
 use super::*;
 
-fn wait_until(what: &str, ready: impl Fn() -> bool) {
+pub(super) fn wait_until(what: &str, ready: impl Fn() -> bool) {
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while !ready() {
         assert!(std::time::Instant::now() < deadline, "{what}");
