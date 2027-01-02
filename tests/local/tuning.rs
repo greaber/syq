@@ -3873,6 +3873,7 @@ fn remote_copies_retire_completed_file_jobs_during_the_scan() {
             let output = command
                 .env("SYQ_TEST_SCAN_AHEAD_WAIT", "1")
                 .env("SYQ_TEST_EARLY_LOOKUPS", &log)
+                .env("SYQ_TEST_COMPARE", "none")
                 .run()
                 .unwrap();
             assert_output_ok(&output);

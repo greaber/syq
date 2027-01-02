@@ -141,6 +141,9 @@ enum ScanEvent {
     Entry(Entry),
     Ignored(PathBytes),
     Warning(ScanWarning),
+    /// There is more to come of this directory, which is a large one: at least so many
+    /// names. What is in any other follows without a break.
+    More(PathBytes, usize),
     /// The scan is complete, and left out so many entries.
     End(u64),
 }
@@ -162,7 +165,9 @@ fn chunk_entries(chunk: &ScanChunk) -> impl Iterator<Item = &Entry> {
 // Concurrent directory updates can make enumeration return the same name twice.
 // Look each name up once against the open directory, clearing cached hints on
 // duplicates so `fstatat` fetches a fresh snapshot.
-fn sorted_directory_entries(mut entries: Vec<RootDirectoryEntry>) -> Vec<RootDirectoryEntry> {
+pub(crate) fn sorted_directory_entries(
+    mut entries: Vec<RootDirectoryEntry>,
+) -> Vec<RootDirectoryEntry> {
     entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     entries.dedup_by(|duplicate, kept| {
         if duplicate.name == kept.name {
@@ -442,7 +447,10 @@ impl Scan {
                     }
                     Some(Contents::Wide(_)) | None => {}
                 }
-                rest.extend(wide.filter(|wide| !wide.is_done()).map(Work::Rest));
+                if let Some(wide) = wide.filter(|wide| !wide.is_done()) {
+                    events.push(ScanEvent::More(reader.path(&directory), wide.left()))?;
+                    rest.push(Work::Rest(wide));
+                }
             }
             // What is left of large directories comes first, so that few of
             // their names wait at once.
@@ -495,6 +503,7 @@ fn hold_chunk(
                 }
             }
             ScanEvent::Warning(message) => hold(Held::Warning(message)),
+            ScanEvent::More(..) => {}
             ScanEvent::End(_) => unreachable!("`Incoming` takes the end of a scan"),
         }
     }
@@ -713,6 +722,24 @@ pub(crate) enum Peeked<T> {
     No,
 }
 
+/// A part of what a scan finds, before it is received (`Conn::peek_scan_part`).
+pub(crate) enum PeekedPart<'a> {
+    /// These come next. Whether that was all.
+    Shown(Vec<Shown<'a>>, bool),
+    /// It is still under way.
+    NotYet,
+    /// The scan has failed, or there is none.
+    No,
+}
+
+pub(crate) enum Shown<'a> {
+    Entry(&'a Entry),
+    /// The scan comes back to this directory for at least so many more names, before it
+    /// shows what is in others. Of any other, it has shown all once it shows something
+    /// that is not in it.
+    More(&'a [u8], usize),
+}
+
 /// What a scan leaves out, and whether it is to give the paths.
 pub(crate) type LeftOut<'a> = (&'a [String], bool);
 
@@ -793,6 +820,25 @@ impl Scans {
         } else {
             Peeked::No
         }
+    }
+
+    /// The chunk with this number of the next scan.
+    fn peek_part(&mut self, number: usize, until: Instant) -> PeekedPart<'_> {
+        while self.peeked.len() <= number {
+            let remaining = until.saturating_duration_since(Instant::now());
+            match self.rx.as_ref().map(|rx| rx.recv_timeout(remaining)) {
+                Some(Ok(chunk)) => self.peeked.push_back(chunk),
+                Some(Err(RecvTimeoutError::Timeout)) => return PeekedPart::NotYet,
+                Some(Err(RecvTimeoutError::Disconnected)) | None => return PeekedPart::No,
+            }
+        }
+        let chunk = &self.peeked[number];
+        let shown = chunk.iter().filter_map(|event| match event {
+            ScanEvent::Entry(entry) => Some(Shown::Entry(entry)),
+            ScanEvent::More(directory, left) => Some(Shown::More(directory, *left)),
+            _ => None,
+        });
+        PeekedPart::Shown(shown.collect(), ends_scan(chunk))
     }
 
     /// What each of the scans has found that have ended.
@@ -960,6 +1006,19 @@ impl NamedRoots {
             std::iter::once(root).chain(held).collect()
         };
         Peeked::All(roots.into_iter().map(with_held).collect())
+    }
+
+    /// A part of what the only root holds, which is itself the first one. Nothing that
+    /// was peeked at is let go of until it is received.
+    pub fn peek_part(&mut self, number: usize, until: Instant) -> PeekedPart<'_> {
+        let ([(_, Ok(root))], []) = self.roots.as_slices() else {
+            return PeekedPart::No;
+        };
+        match (number.checked_sub(1), &mut self.scans) {
+            (None, scans) => PeekedPart::Shown(vec![Shown::Entry(root)], scans.is_none()),
+            (Some(number), Some(scans)) => scans.peek_part(number, until),
+            (Some(_), None) => PeekedPart::No,
+        }
     }
 
     /// Whether all of these are still to be scanned, in this order.
@@ -1589,6 +1648,78 @@ pub(crate) mod tests {
         }
     }
 
+    /// Of every directory that the scan does not announce more of, it has shown all
+    /// when it goes on with another one.
+    #[test]
+    fn a_scan_tells_which_directories_it_comes_back_to() {
+        let tree = crate::test_support::tempdir().unwrap();
+        let fill = |path: &str, files: usize, ignored: usize| {
+            std::fs::create_dir_all(tree.path().join(path)).unwrap();
+            for index in 0..files {
+                let end = if index < ignored { ".tmp" } else { "" };
+                let name = tree.path().join(format!("{path}/{index:05}{end}"));
+                std::fs::write(name, b"").unwrap();
+            }
+        };
+        fill("few", 3, 0);
+        fill("large", 9 * FIRST_BATCH, 0);
+        fill("large/00000-in", 2, 0);
+        // Of its parts, some are small, and the last can be empty.
+        fill("sparse", 9 * FIRST_BATCH, 9 * FIRST_BATCH - 1);
+        fill("whole", 2 * FIRST_BATCH, 0);
+        for batches in [Batching::Normal, Batching::Remote] {
+            let root = std::fs::File::open(tree.path()).unwrap();
+            let root = SourceScanRoot {
+                root: Arc::new(Root::from_directory(root).unwrap()),
+                relative: Vec::new(),
+                expected_leaf: None,
+            };
+            let named = vec![((b"tree".to_vec(), None), root)];
+            let ignore = ["*.tmp".to_owned()];
+            let mut scans = NamedRoots::look_up(named, (&ignore, false), batches, true).unwrap();
+            let (mut current, mut came_back) = (Vec::new(), 0);
+            let mut complete = std::collections::HashSet::new();
+            let mut more = std::collections::HashSet::new();
+            let mut shown = std::collections::HashMap::<PathBytes, usize>::new();
+            for part in 0.. {
+                let until = Instant::now() + Duration::from_secs(60);
+                let PeekedPart::Shown(events, is_last) = scans.peek_part(part, until) else {
+                    panic!("the scan did not go on");
+                };
+                for event in events {
+                    match event {
+                        Shown::More(directory, left) => {
+                            assert!(left < 9 * FIRST_BATCH);
+                            more.insert(directory.to_vec());
+                        }
+                        Shown::Entry(entry) if entry.path.is_empty() => {}
+                        Shown::Entry(entry) => {
+                            let slash = entry.path.iter().rposition(|byte| *byte == b'/');
+                            let parent = entry.path[..slash.unwrap_or(0)].to_vec();
+                            *shown.entry(parent.clone()).or_default() += 1;
+                            if parent != current {
+                                if !more.contains(&current) {
+                                    complete.insert(std::mem::take(&mut current));
+                                }
+                                current = parent;
+                                came_back += usize::from(more.remove(&current));
+                            }
+                            assert!(!complete.contains(&current), "{current:?} came back");
+                        }
+                    }
+                }
+                if is_last {
+                    break;
+                }
+            }
+            let count = |path: &str| shown.get(path.as_bytes()).copied();
+            assert_eq!(count("large"), Some(9 * FIRST_BATCH + 1));
+            assert_eq!((count("sparse"), count("few")), (Some(1), Some(3)));
+            assert!(complete.contains(&b"whole"[..]) || current == b"whole");
+            assert!(came_back > 1, "{came_back}");
+        }
+    }
+
     #[test]
     fn several_scans_are_looked_into_together() {
         let tree = crate::test_support::tempdir().unwrap();
@@ -1727,7 +1858,7 @@ pub(crate) mod tests {
                     ScanEvent::Entry(e) => (true, e.path),
                     ScanEvent::Ignored(p) => (false, p),
                     ScanEvent::Warning(w) => panic!("unexpected warning: {w}"),
-                    ScanEvent::End(_) => panic!("the scan goes on"),
+                    ScanEvent::More(..) | ScanEvent::End(_) => panic!("the scan goes on"),
                 })
                 .collect();
             (ignored, labels)

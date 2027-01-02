@@ -4879,6 +4879,9 @@ impl FsOps {
                 others,
                 strict_metadata,
             } => self.plan_batch(directories, others, *strict_metadata),
+            Request::CompareDirectories { groups, rule, most } => self
+                .compare_directories(groups, *rule, *most)
+                .map(Response::DirectoriesCompared),
             Request::WidenDirectories {
                 directories,
                 remember,
