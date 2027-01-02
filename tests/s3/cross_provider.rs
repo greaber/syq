@@ -290,6 +290,8 @@ struct Faults {
     /// Once an upload was complete, no HEAD is allowed, and with the second one, no listing.
     fails_look: bool,
     fails_list: bool,
+    /// The service leaves the ETags of completed uploads empty.
+    empty_etags: bool,
     /// What other clients do right before the next CompleteMultipartUpload.
     before_completion: Option<Change>,
     /// The same right before each, and not only the next.
@@ -1674,7 +1676,10 @@ fn serve_store(
                 digests.extend(md5::Md5::digest(part));
                 contents.extend_from_slice(part);
             }
-            let etag = format!("\"{}-{}\"", md5_hex(&digests), upload.parts.len());
+            let mut etag = format!("\"{}-{}\"", md5_hex(&digests), upload.parts.len());
+            if faults.lock().unwrap().empty_etags {
+                etag = "\"\"".to_owned();
+            }
             let object = Stored {
                 body: contents,
                 headers: upload.headers,

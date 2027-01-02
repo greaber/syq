@@ -328,7 +328,8 @@ fn a_listing_shows_what_syq_may_not_read() {
             let label = format!("{verb} {changed} {may_list} {}", output_text(&output));
             // Before it sends the file again, syq would have to look what is there.
             let fine = may_list && !changed;
-            assert_eq!(output.status.success(), fine, "{label}");
+            let code = if fine { 0 } else { 23 };
+            assert_eq!(output.status.code(), Some(code), "{label}");
             assert_eq!(case.source_is_there(), verb == "cp" || !fine, "{label}");
             let advice = label.contains("permission to read or list it");
             assert_eq!(advice, !may_list, "{label}");
@@ -337,6 +338,33 @@ fn a_listing_shows_what_syq_may_not_read() {
                 "{label}"
             );
         }
+    }
+}
+
+/// Empty ETags are all the same, so they say nothing. Then the stored hash tells.
+#[test]
+fn an_empty_etag_says_nothing() {
+    fn replaced_without_etag(state: &mut State) {
+        replaced(state);
+        state.objects.get_mut(&target()).unwrap().etag = "\"\"".to_owned();
+    }
+    for (change, expected) in [
+        (None, (0, 1)),
+        (Some(replaced_without_etag as Change), (1, 3)),
+    ] {
+        let case = Case::new(Way::File);
+        case.faults().throttle_part = Some(2);
+        let output = case.run("mv", &PARTS);
+        assert!(!output.status.success(), "{}", output_text(&output));
+        case.faults().throttle_part = None;
+        case.faults().empty_etags = true;
+        if let Some(change) = change {
+            change(&mut case.store.state.lock().unwrap());
+        }
+        let output = case.run("mv", &PARTS);
+        let label = format!("{expected:?} {}", output_text(&output));
+        assert!(output.status.success() && case.is_there(), "{label}");
+        assert_eq!(case.uploads_and_looks(), expected, "{label}");
     }
 }
 
