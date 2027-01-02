@@ -14,10 +14,11 @@ pub(super) struct Sent {
     started: Option<Instant>,
 }
 
-/// Backblaze takes 0.2 to 1 s to store a small file, and as many at a time as there are connections. If
-/// it gets more than 2,500 a second for a while, it refuses everything for 10 to 20 s. Others with the same
-/// account may notice that, too. And some files take many seconds, so none waits for another there.
-const BACKBLAZE: usize = 750;
+/// Backblaze takes about 0.3 s to store a small file, and about so many at a time. It refuses some if
+/// there are more, and everything for 10 to 20 s after some 30,000 within a minute or two. Others with
+/// the same account may notice that, too. And a few files take many seconds, so none waits for another
+/// there.
+const BACKBLAZE: usize = 2_000;
 
 struct Uploads {
     engine: Arc<Engine>,

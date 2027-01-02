@@ -2960,7 +2960,9 @@ mod tests {
         ];
         for start in ["x-amz-meta-", "X-Goog-Meta-"] {
             let ours = ours.map(|(name, value)| (format!("{start}{name}"), value));
-            let others: [(String, &[u8]); 5] = [
+            let others: [(String, &[u8]); 7] = [
+                ("X-Goog-Generation".into(), b"1700000001000005"),
+                ("x-goog-metageneration".into(), b"2"),
                 ("ETag".into(), b"\"a\""),
                 ("Content-Length".into(), b"3"),
                 ("Last-Modified".into(), b"Sun, 13 Sep 2020 12:26:40 GMT"),
@@ -2981,6 +2983,8 @@ mod tests {
                 (object.etag.as_str(), object.mtime),
                 ("\"a\"", 1_600_000_000)
             );
+            let revision = super::super::google::Revision::new("1700000001000005", "2");
+            assert_eq!(object.revision, Some(revision));
             // The listing had another size.
             assert!(super::from_headers("key", 4, headers()).is_err());
         }
