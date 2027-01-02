@@ -471,6 +471,8 @@ impl Options {
     pub fn is_tigris(&self) -> bool {
         self.endpoint_host().is_some_and(|host| {
             host == "t3.storage.dev"
+                // Railway's buckets.
+                || host == "t3.storageapi.dev"
                 || host == "fly.storage.tigris.dev"
                 || host.ends_with(".tigris.dev")
         })

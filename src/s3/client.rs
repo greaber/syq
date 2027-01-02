@@ -1018,6 +1018,7 @@ async fn connect_with(
             every: options.headers.clone(),
             write: options.write_headers.clone(),
         });
+    check_customer_keys(options)?;
     if options.is_google() {
         let method = match options.route {
             super::Route::Download => "GET",
@@ -2742,8 +2743,60 @@ fn merge_metadata_encryption(
     Ok(())
 }
 
+/// Tigris reports success for an upload with a customer's encryption key, and stores what
+/// can be read without that. For a download, such a header does no harm there.
+fn check_customer_keys(options: &super::Options) -> Result<()> {
+    if !options.is_tigris() || options.route == super::Route::Download {
+        return Ok(());
+    }
+    let mut headers = options.headers_for("PUT", []);
+    anyhow::ensure!(
+        !headers.any(|header| header.0.starts_with("x-amz-server-side-encryption-customer-")),
+        "Tigris ignores customer-provided encryption keys, so syq doesn't store objects with them there; remove these headers, or encrypt the files before you upload them"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn customer_keys_are_refused_only_where_the_service_would_store_without_them() {
+        use super::super::{prefix::Service, Header, Options, Route};
+        let key = "x-amz-server-side-encryption-customer-key: c2VjcmV0";
+        let source_bucket = "other".to_owned();
+        let between = Route::ServerCopy {
+            source_bucket: source_bucket.clone(),
+        };
+        let relayed = Route::Relay { source_bucket };
+        for (endpoint, route, header, refused) in [
+            ("https://t3.storage.dev", Route::Upload, key, true),
+            ("https://t3.storage.dev", between, key, true),
+            ("https://t3.storageapi.dev", relayed, key, true),
+            ("https://t3.storage.dev", Route::Download, key, false),
+            (
+                "https://t3.storage.dev",
+                Route::Upload,
+                "x-amz-server-side-encryption: AES256",
+                false,
+            ),
+            ("https://storage.example", Route::Upload, key, false),
+        ] {
+            let service = Service {
+                endpoint: Some(endpoint.into()),
+                ..Default::default()
+            };
+            let mut options = Options::for_bucket("bucket".into(), service);
+            (options.route, options.headers) = (route, vec![header.parse::<Header>().unwrap()]);
+            let checked = super::check_customer_keys(&options);
+            assert_eq!(
+                checked.is_err(),
+                refused,
+                "{endpoint} {:?} {header}",
+                options.route
+            );
+        }
+    }
+
     #[test]
     fn resumed_upload_refusals_keep_the_provider_code() {
         use aws_sdk_s3::{
