@@ -257,7 +257,8 @@ fn copies_in_parts(host: &'static str) {
     assert!(copy.body == source.body && copy.etag != source.etag);
     assert_eq!(syq_metadata(&copy), syq_metadata(&source));
     // All are recognized.
-    assert_eq!(run(TREE), [vec![String::new(); 0], vec![]]);
+    let none: [Vec<String>; 2] = Default::default();
+    assert_eq!(run(TREE), none);
     // The user's size is for all.
     let sized = [&["--performance-tuning", "s3-part-size=5M"], TREE].concat();
     store.0.remove("backup", "tree/ours");
