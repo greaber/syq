@@ -1191,7 +1191,8 @@ impl Engine {
         } else {
             match self.options.route {
                 // No payload buffer: larger parts reduce provider round trips.
-                Route::ServerCopy { .. } => 256 * 1024 * 1024,
+                Route::ServerCopy { .. } if self.options.copies_parts_sooner() => 64 << 20,
+                Route::ServerCopy { .. } => 256 << 20,
                 Route::Upload if size <= self.whole_upload() => self.whole_upload(),
                 Route::Upload if self.tuning.tigris() => TIGRIS_UPLOAD_PART,
                 // Nearby, no connection's rate is limited: more would only cost

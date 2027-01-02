@@ -486,6 +486,13 @@ impl Options {
             .is_some_and(|host| host.ends_with(".backblazeb2.com"))
     }
 
+    /// Whether the service takes longer to copy a large object in one request than to copy
+    /// its parts at the same time. Backblaze B2 refuses many of these requests, and Google Cloud
+    /// Storage has none.
+    pub fn copies_parts_sooner(&self) -> bool {
+        listing::aws_bucket(self.endpoint.as_deref(), &self.bucket) || self.is_tigris()
+    }
+
     /// Whether the service is known to refuse an upload that must not replace
     /// anything (`If-None-Match: *`, or what [`google`] makes of it) where there is
     /// something. Not every bucket of AWS is known to: some stand for something else,

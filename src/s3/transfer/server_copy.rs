@@ -217,14 +217,15 @@ enum CopyPreparation {
     Rename(Box<Rename>),
 }
 
-/// The largest object that Tigris copies in one request, if syq has the choice. MEASURED
-fn tigris_whole_copy() -> u64 {
+/// Of a larger object, AWS and Tigris copy parts at the same time much sooner than all of it in
+/// one request. MEASURED
+fn whole_copy() -> u64 {
     // Tests copy no objects of this size.
     #[cfg(debug_assertions)]
-    if let Ok(bytes) = std::env::var("SYQ_TEST_S3_TIGRIS_WHOLE_COPY") {
+    if let Ok(bytes) = std::env::var("SYQ_TEST_S3_WHOLE_COPY") {
         return bytes.parse().expect("bytes");
     }
-    256 << 20
+    128 << 20
 }
 
 impl Engine {
@@ -1106,11 +1107,11 @@ impl Engine {
 
     /// Whether the service copies an object sooner in parts, though one request would do.
     fn copies_sooner_in_parts(&self, source: &Object, head: &HeadObjectOutput) -> bool {
-        self.options.is_tigris()
+        self.options.copies_parts_sooner()
             && self.options.automatic_part_size
-            && source.size > tigris_whole_copy()
-            // Only a single request can copy a certain version, or what HEAD leaves out.
-            && self.options.source_version.is_none()
+            && source.size > whole_copy()
+            // Only a single request can copy a certain version at Tigris, or what HEAD leaves out.
+            && !(self.options.is_tigris() && self.options.source_version.is_some())
             && head.missing_meta().unwrap_or(0) == 0
             // The copy gets another ETag. Without a stored time, later copies couldn't tell
             // that it has the same contents, and would copy it each time.

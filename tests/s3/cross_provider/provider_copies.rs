@@ -213,7 +213,7 @@ fn tigris_copies_a_large_object_of_syq_in_parts() {
         configure(&mut command, &store.0, &store.0);
         let output = command
             .env("SYQ_TEST_S3_KNOWN_AS", &store.1)
-            .env("SYQ_TEST_S3_TIGRIS_WHOLE_COPY", "1000000")
+            .env("SYQ_TEST_S3_WHOLE_COPY", "1000000")
             .args(["cp", "--no-progress"])
             .args(args)
             .capture_output()
@@ -264,7 +264,7 @@ fn tigris_copies_no_parts_of_another_object() {
         configure(&mut command, &store.0, &store.0);
         command
             .env("SYQ_TEST_S3_KNOWN_AS", &store.1)
-            .env("SYQ_TEST_S3_TIGRIS_WHOLE_COPY", "1000000")
+            .env("SYQ_TEST_S3_WHOLE_COPY", "1000000")
             .args(["cp", "--no-progress"])
             .args(args)
             .capture_output()
