@@ -80,11 +80,14 @@ impl Entry {
     /// A hash of its looks, for `list_for_move`. Some services quote an ETag in one
     /// answer and not in another.
     fn state(&self) -> u64 {
-        let looks = self.looks.as_deref().cloned().unwrap_or_default();
-        let (seconds, nanoseconds) = looks.modified.unwrap_or_default();
-        let etag = looks.etag.as_deref().unwrap_or_default();
+        let looks = self.looks.as_deref();
+        let size = looks.map_or(0, |looks| looks.size);
+        let modified = looks.and_then(|looks| looks.modified);
+        let (seconds, nanoseconds) = modified.unwrap_or_default();
+        let etag = looks.and_then(|looks| looks.etag.as_deref());
+        let etag = etag.unwrap_or_default();
         let mut hasher = blake3::Hasher::new();
-        hasher.update(&looks.size.to_le_bytes());
+        hasher.update(&size.to_le_bytes());
         hasher.update(&seconds.to_le_bytes());
         hasher.update(&nanoseconds.to_le_bytes());
         hasher.update(etag.trim_matches('"').as_bytes());
@@ -446,7 +449,9 @@ impl<'a> Lookup<'a> {
                     version: None,
                     marker: false,
                     selector: 0,
-                    looks: looks.map(Box::new),
+                    looks: looks
+                        .filter(|_| args.native.move_fd.is_some())
+                        .map(Box::new),
                 });
             }
         }
@@ -789,43 +794,53 @@ pub(super) fn run(args: Args) -> Result<i32> {
                 // outcomes are recorded before exiting.
                 deleting.set(true);
                 outage.start();
-                // Whether a directory's marker goes depends on what is in the directory.
+                let split = entries.partition_point(|e| !e.marker);
+                let markers = entries.split_off(split);
+                // Whether a directory's marker goes depends on what is in the directory. All
+                // go at once: one that is itself replaced just then leaves those above it
+                // without protection, which would take a round for each level.
                 if conditional {
                     entries.sort_by_key(|e| e.key.ends_with('/'));
                 }
-                let split = entries.partition_point(|e| !e.marker);
-                let (data, markers) = entries.split_at(split);
                 let first = match conditional {
-                    true => data.partition_point(|e| !e.key.ends_with('/')),
-                    false => data.len(),
+                    true => entries.partition_point(|e| !e.key.ends_with('/')),
+                    false => entries.len(),
                 };
-                let (data, directories) = data.split_at(first);
+                let directories = entries.split_off(first);
                 let mut above_kept = HashSet::new();
-                for (objects, last) in [(data, false), (directories, true)] {
-                    let objects: Vec<_> = objects
-                        .iter()
-                        .filter(|e| !last || !above_kept.contains(&e.key))
-                        .collect();
+                for mut objects in [entries, directories] {
+                    objects.retain(|e| !above_kept.contains(&e.key));
                     let mut changed = Vec::new();
-                    let target = |entry: &&Entry| identify(entry);
-                    deleter
-                        .run(&objects, target, &check, |&entry, result| match result {
-                            Err(failure) if failure.changed => changed.push(entry),
+                    let deleted = deleter
+                        .run(&objects, identify, &check, |entry, result| match result {
+                            Err(failure) if failure.changed => changed.push(entry.key.clone()),
                             result => finished(&args, &progress, &mut summary, entry, result),
                         })
-                        .await?;
+                        .await;
                     // A bucket that keeps old versions says the same of an object that is
                     // gone. That can be from an attempt whose answer was lost.
-                    let looks = stream::iter(&changed).map(|entry| async {
+                    let looks = stream::iter(&changed).map(|key| async {
                         let slot = lookup.requests.acquire().await;
-                        slot.run(present(&client, &options.bucket, &entry.key)).await
+                        check()?;
+                        slot.run(present(&client, &options.bucket, key)).await
                     });
                     let looks = looks.buffered(lookup.requests.capacity());
                     let looks: Vec<_> = looks.collect().await;
-                    for (entry, there) in changed.into_iter().zip(looks) {
-                        if matches!(there, Ok(None)) {
-                            finished(&args, &progress, &mut summary, entry, Ok(1));
-                            continue;
+                    let is_gone = |there: &Result<_>| matches!(there, Ok(None));
+                    let changed: std::collections::HashMap<_, _> =
+                        changed.iter().zip(looks.iter().map(is_gone)).collect();
+                    let settled = match changed.is_empty() {
+                        true => &[][..],
+                        false => &objects,
+                    };
+                    for entry in settled {
+                        match changed.get(&entry.key) {
+                            None => continue,
+                            Some(true) => {
+                                finished(&args, &progress, &mut summary, entry, Ok(1));
+                                continue;
+                            }
+                            Some(false) => {}
                         }
                         kept.add(entry.key.as_bytes());
                         if let Some(writer) = progress.results_writer() {
@@ -833,7 +848,9 @@ pub(super) fn run(args: Args) -> Result<i32> {
                         }
                         above_kept.extend(directories_of(&entry.key).map(str::to_owned));
                     }
+                    deleted?;
                 }
+                let markers = &markers;
                 if summary.entries_failed == 0 {
                     deleter
                         .run(markers, identify, &check, |entry, result| {

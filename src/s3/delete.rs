@@ -45,7 +45,7 @@ impl Checks {
     /// a time. With more objects, batches that overlap are as fast, and take less CPU.
     const FEW: usize = 2000;
 
-    /// For so many objects, and as many requests at a time. Directory buckets of AWS
+    /// For so many objects, with so many requests at a time. Directory buckets of AWS
     /// have the conditions too, but have not been tested.
     pub fn of(
         options: &super::Options,
@@ -53,7 +53,7 @@ impl Checks {
         requests: &crate::deletion::Concurrency,
     ) -> Self {
         if super::listing::aws_bucket(options.endpoint.as_deref(), &options.bucket) {
-            let many_at_once = requests.automatic && requests.maximum >= tuning::INITIAL_REQUESTS;
+            let many_at_once = requests.maximum >= tuning::INITIAL_REQUESTS;
             match objects <= Self::FEW && many_at_once {
                 true => Self::Single,
                 false => Self::Batches,
