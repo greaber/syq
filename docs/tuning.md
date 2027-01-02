@@ -359,14 +359,15 @@ What counts as small depends on how the data would travel otherwise:
 Over UDP, an upload can also send its files along with its first request, which
 saves several round trips when the server is far away. It does that with up to
 2,048 files and 8 MiB in all if a round trip takes 8 ms or more and no file has
-1 MiB or more. If that request, which lists the files, takes more than about 12 KiB, a
-round trip has to take 40 ms. `--stats` then reports one connection over UDP. If the files are there already, the server leaves them as they
-are, and syq stops sending as soon as it hears that. An upload that keeps existing
-files, refuses to replace them or updates them in place doesn't send its files this
+1 MiB or more. If that request, which lists the files, takes more than about 12
+KiB, a round trip has to take 40 ms. `--stats` then reports one connection over
+UDP. If the files are there already, the server leaves them as they are, and syq
+stops sending as soon as it hears that. An upload that keeps existing files,
+refuses to replace them or updates them in place doesn't send its files this
 early, nor does one to a server where something else [was faster than
 UDP](server-tuning.md#make-tcp-reachable) within the last day. If the files need
-more than about ten seconds or take long to read, syq sends only some of them like
-this, and the rest as it would otherwise.
+more than about ten seconds or take long to read, syq sends only some of them
+like this, and the rest as it would otherwise.
 
 No single file may have more than 4 MiB, and fewer files may replace existing
 ones. Files that went to the server along with an earlier request don't count.
