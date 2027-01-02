@@ -6,10 +6,16 @@
 //! so they are sent again late, and later each time.
 //!
 //! So there is a limit for all connections together, which goes the way that TCP goes for one. It
-//! doubles with each round trip up to what the line is thought to take. From there, it grows by a little,
-//! and by twice as much each time that nothing speaks against it. If answers take longer, it stays where it
-//! is, and it becomes less with each time that too many packets are lost. And what it allows leaves over
-//! the time of a round trip, rather than at once.
+//! doubles with each round trip up to what the line is thought to take. From there, it grows a little with
+//! each. If answers take longer, it stays where it is. If packets are lost, it goes back to where none
+//! were, and stays there for a while, longer each time. And what it allows leaves over the time of a round
+//! trip, rather than at once.
+//!
+//! It takes the system some round trips to notice what was lost. By then, the limit has grown further, and
+//! more will turn out to be lost. So what is lost in a round is judged by the rounds before.
+//!
+//! Some lines lose packets however few there are. That shows when just as many are lost once the limit is
+//! lower.
 //!
 //! Nothing here reads a clock or talks to anybody.
 use std::time::Duration;
@@ -62,12 +68,18 @@ pub(super) struct Flow {
     /// each round after that.
     starts: Option<f64>,
     step: f64,
-    /// What the limit was in the last two rounds. Most of what is known to be lost was sent then.
+    /// What the limit was in the last two rounds, and how many packets left in the last one. Most of what
+    /// is known to be lost by now was sent then.
     before: [f64; 2],
     packets: u64,
-    /// It does not grow before this time, which is so many rounds after packets were lost.
+    /// It does not grow before this time, and for so many rounds if packets are lost again.
     rests: f64,
     calm: f64,
+    /// The share of packets that was lost when it became lower, and how many of how many were lost since.
+    lowered: Option<f64>,
+    since: (u64, u64),
+    /// The share that is lost whatever the limit is.
+    others: f64,
     now: f64,
     round: Round,
     /// The shortest time that any answer took.
@@ -94,18 +106,24 @@ const ANSWERS: u64 = 4;
 /// so many, the queue is too long.
 const QUEUE: f64 = 1.3;
 const LONG: f64 = 3.0;
-/// What is left of the limit then at the most, and by what share it grows at first and at the most.
+/// What is left of the limit then at the most, and by what share it grows at first and after that.
 const LESS: f64 = 0.85;
 const STEP: f64 = 0.1;
 const LARGEST: f64 = 0.2;
-/// After packets were lost, the limit stays as it is for so many rounds, and twice as many each time
-/// that it happens again, up to this.
+/// After packets were lost, it goes to a bit less than it was when none were, and rests for so many
+/// rounds. That grows by as much each time, up to this.
+const SAFE: f64 = 0.95;
 const CALM: f64 = 8.0;
 const GROWS: f64 = 1.5;
 const LONGEST: f64 = 64.0;
-const SAFE: f64 = 0.95;
 /// It takes so many rounds until the system has noticed what was lost.
 const NOTICES: f64 = 2.5;
+/// If half of the share that was lost still is with a lower limit, and more than this, by what becomes of so
+/// many packets, it has nothing to do with the limit. Then it takes so many times that share, and more, to
+/// lower it again.
+const FEW: f64 = 0.01;
+const ENOUGH: u64 = 300;
+const MORE: f64 = 1.5;
 /// So many times what the line should carry may leave in a time, and no more than this at once, or in
 /// this time.
 const PACE: f64 = 1.1;
@@ -123,6 +141,9 @@ impl Flow {
             packets: 0,
             rests: 0.0,
             calm: CALM,
+            lowered: None,
+            since: (0, 0),
+            others: 0.0,
             now: 0.0,
             round: Round::begins(0.0),
             shortest: f64::INFINITY,
@@ -199,16 +220,29 @@ impl Flow {
         );
         let packets = ended.packets.max(self.packets);
         self.packets = ended.packets;
-        let loses = packets >= PACKETS && ended.lost as f64 > LOST * packets as f64;
+        let usual = LOST + MORE * self.others;
+        let loses = packets >= PACKETS && ended.lost as f64 > usual * packets as f64;
         let before = self.before;
         self.before = [before[1], self.most];
         if self.now < self.settles {
             return;
         }
+        self.since = (self.since.0 + ended.lost, self.since.1 + ended.packets);
+        if self.since.1 >= ENOUGH {
+            let (lost, all) = std::mem::take(&mut self.since);
+            let share = lost as f64 / all as f64;
+            if self.lowered.take().is_some_and(|was| share > FEW.max(was / 2.0)) {
+                (self.others, self.calm, self.rests) = (share, CALM, self.now);
+                return;
+            }
+        }
         let waits = ended.quickest / self.shortest;
         if loses {
             // So much got through. And at first, twice as much is on its way by now as when they were lost.
             let share = ended.lost as f64 / packets as f64;
+            if self.lowered.is_none() {
+                (self.lowered, self.since) = (Some(share), (0, 0));
+            }
             self.most = match self.starts {
                 Some(_) => self.most * 0.7 * LESS.min(1.0 - share),
                 None => before[0].min(before[1]) * SAFE.min(1.0 - share),

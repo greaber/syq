@@ -10,6 +10,8 @@ struct Line {
     queue: f64,
     /// How long the service works on a request.
     serves: f64,
+    /// This share of the packets is lost whatever is on the line.
+    loses: f64,
 }
 
 /// What came of a copy.
@@ -94,7 +96,8 @@ impl Line {
                     all += 1;
                     // The system only notices that it was lost when it sends it again.
                     seen.lost += u64::from(tries > 0);
-                    if (free - now).max(0.0) * self.speed + PACKET > self.queue {
+                    let is_full = (free - now).max(0.0) * self.speed + PACKET > self.queue;
+                    if is_full || random() < self.loses {
                         // It is sent again after a while, and later each time.
                         lost += 1;
                         let after = (0.1 + self.round) * 2f64.powi(tries) * (1.0 + random());
@@ -166,6 +169,7 @@ fn finds_what_a_line_can_take() {
                         round,
                         queue: f64::max(queue * speed, 15_000.0),
                         serves: 0.022,
+                        loses: 0.0,
                     };
                     let copied = line.copies(files, first * speed * (round + line.serves));
                     took.push(copied.took / line.needs(files));
