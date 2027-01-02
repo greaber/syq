@@ -327,6 +327,39 @@ fn is_soon_back_after_a_service_has_refused_everything() {
     }
 }
 
+/// It took Backblaze two seconds from refusing everything to taking everything again. What is
+/// refused meanwhile says nothing about how many it takes then. And a few that it never answers keep
+/// no others back.
+#[test]
+fn is_as_soon_back_if_a_service_opens_up_bit_by_bit() {
+    for lost in [0.0, 6.0] {
+        let mut service = service(|_| 1e9);
+        (service.serves, service.deepest, service.closes) = (0.36, 1.0, true);
+        let (mut pace, mut files) = (Pace::new(750, 750), f64::INFINITY);
+        let mut rate = |until: f64, lost: f64| {
+            let (before, began) = (service.came().0, service.time);
+            service.on_the_way += lost;
+            while service.time < until {
+                service.stray = match service.time {
+                    ..8.0 => 0.0,
+                    time => (15.0 - time / 2.0).clamp(0.0, 1.0),
+                };
+                service.turn(&mut pace, &mut files);
+            }
+            (service.came().0 - before) / (service.time - began)
+        };
+        rate(3.0, 0.0);
+        let before = rate(8.0, lost);
+        rate(30.0, 0.0);
+        let after = [rate(35.0, 0.0), rate(40.0, 0.0)];
+        assert!(
+            after[0] > 0.5 * before && after[1] > 0.95 * before,
+            "{lost} lost: {before:.0} a second before, and {after:.0?} in two times five seconds \
+             after that"
+        );
+    }
+}
+
 /// Uploads that must be new go one at a time on each connection. A few refusals at first must not
 /// leave most connections without any.
 #[test]
