@@ -159,6 +159,36 @@ fn a_resumed_upload_is_looked_for() {
     }
 }
 
+/// A file that an earlier run has begun in parts can go in a single request once its object is not
+/// there. If that gets no answer, it has a second attempt like any other.
+#[test]
+fn a_lost_file_in_a_single_request_can_go_twice() {
+    for verb in ["cp", "mv"] {
+        let case = Case::new(Way::File);
+        case.faults().throttle_part = Some(2);
+        let output = case.run(verb, &PARTS);
+        assert!(!output.status.success(), "{}", output_text(&output));
+        {
+            let mut faults = case.faults();
+            (faults.throttle_part, faults.silent_puts) = (None, 1);
+        }
+        deleted(&mut case.store.state.lock().unwrap());
+        let options = ["--s3-retries", "src=2", "--results", "results.jsonl"];
+        let output = case.run(verb, &options);
+        let label = format!("{verb} {}", output_text(&output));
+        assert!(output.status.success() && case.is_there(), "{label}");
+        assert_eq!(case.source_is_there(), verb == "cp", "{label}");
+        let log = case.store.log();
+        let whole = |r: &&Request| r.method == "PUT" && !r.query.contains_key("partNumber");
+        assert_eq!(log.iter().filter(whole).count(), 2, "{label} {log:?}");
+        // Each byte counts once.
+        let records = parsed_results(case.temp.path());
+        let all = records.last().unwrap();
+        assert_eq!(all["bytes_transferred"], big().len(), "{all}");
+        assert_eq!(all["bytes_unchanged"], 0, "{all}");
+    }
+}
+
 /// A move deletes its source, so what others do meanwhile must not leave nothing. A copy that
 /// they undo right after it is as good as one that they undo right before its end.
 #[test]

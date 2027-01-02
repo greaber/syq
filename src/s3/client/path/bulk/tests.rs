@@ -417,6 +417,45 @@ async fn a_helper_gives_it_up(query: &str, pieces: usize) {
     assert!((sent + 60..sent + 120).contains(&seconds), "{seconds}");
 }
 
+/// A whole file can take as long as it likes until the service has all of it, as without a helper.
+/// Only parts end if nothing moves for 5 minutes.
+#[tokio::test(start_paused = true)]
+async fn a_helper_goes_on_with_a_file_that_it_still_sends() {
+    const SIZE: usize = 32 << 20;
+    for (query, ends) in [("?partNumber=1&uploadId=u", true), ("", false)] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let (client, mut streams) = link().await;
+        let service = async {
+            // It takes no more than what fits in the buffers.
+            let mut conn = BufReader::new(listener.accept().await.unwrap().0);
+            header(&mut conn).await;
+            std::future::pending::<()>().await;
+        };
+        let helper = async {
+            let provider = provider(&endpoint, false);
+            let (request, mut response) = streams.recv().await.unwrap();
+            let error = provider.single(request, &mut response).await.unwrap_err();
+            response.send_reset(failure(&error));
+            std::future::pending::<()>().await;
+        };
+        let upload = Request::put(format!("{endpoint}/bucket/a{query}"))
+            .header("content-length", SIZE)
+            .extension(Doubled(1))
+            .body(SdkBody::from(vec![0; SIZE]))
+            .unwrap();
+        let sent = individual(client.clone(), upload, Pool::Usual);
+        let sent = tokio::time::timeout(std::time::Duration::from_secs(1000), sent);
+        let sent = tokio::select! {
+            sent = sent => sent,
+            () = service => unreachable!(),
+            () = helper => unreachable!(),
+        };
+        assert_eq!(sent.is_ok(), ends, "{query}");
+        assert!(sent.is_err() || sent.unwrap().is_err(), "{query}");
+    }
+}
+
 #[tokio::test]
 async fn a_slow_reader_does_not_block_its_neighbor_or_reset_the_group() {
     // Drive the helper half explicitly. Send all of one request's initial

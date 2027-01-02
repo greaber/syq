@@ -44,6 +44,8 @@ const UNKNOWN: Duration = Duration::from_secs(5);
 const SMALL: u64 = 16 << 20;
 /// How often to look whether the service has a file. Most are done by then.
 const LOOKS: Duration = Duration::from_millis(250);
+/// So many looks later, an answer that had begun to come is there, or comes no further.
+const COMES: u32 = 20;
 /// So many second attempts at a time.
 const MOST: usize = 3;
 
@@ -167,10 +169,7 @@ impl Permit {
                 result = &mut first => match result {
                     // Without a slot, the second one might wait for the one that this one has.
                     Ok(Err(error)) if has_slot.load(Relaxed) && !permanent(&error) => {
-                        ("second", match goes_again(&error) {
-                            true => second.await,
-                            false => or_soon(error, second).await,
-                        })
+                        ("second", or_other(error, second).await)
                     }
                     _ => ("first", result),
                 },
@@ -181,7 +180,7 @@ impl Permit {
                         true => ("first", first.await),
                         false => ("second", Ok(Err(error))),
                     },
-                    Ok(Err(error)) if !permanent(&error) => ("first", or_soon(error, first).await),
+                    Ok(Err(error)) if !permanent(&error) => ("first", or_other(error, first).await),
                     // An error on this side, such as a file that has changed, ends both.
                     _ => ("second", result),
                 },
@@ -216,12 +215,17 @@ impl Permit {
         result
     }
 }
-/// This `error` is what came of one attempt at an upload, unless the `other` one was stored. Most
-/// often, that was a moment ago, and its answer comes now. What goes wrong on this side counts more.
-async fn or_soon<O, E>(
+/// This `error` is what came of one attempt at an upload, so it is up to the `other` one. If
+/// something has the name, that is mostly the other one. Then it was stored a moment ago, and its
+/// answer comes now or never. Any other error says nothing about it. What goes wrong on this side
+/// counts more.
+async fn or_other<O, E: ProvideErrorMetadata>(
     error: SdkError<E, HttpResponse>,
     other: impl Future<Output = Sent<O, E>>,
 ) -> Sent<O, E> {
+    if !fails_condition(&error) {
+        return other.await;
+    }
     match tokio::time::timeout(LEAST, other).await {
         Ok(Ok(Err(other))) if !permanent(&other) => Ok(Err(error)),
         Ok(result) => result,
@@ -295,9 +299,13 @@ impl Wait<'_> {
                         continue;
                     }
                     self.looks += 1;
-                    // An answer that is just coming counts.
-                    if self.is_too_long() && self.tries.cut() {
+                    if self.is_too_long() {
                         let waited = self.waited();
+                        if !self.tries.cut() {
+                            // An answer is just coming.
+                            self.looks = self.looks.saturating_sub(COMES);
+                            continue;
+                        }
                         let silent = &self.budget.state.lock().unwrap().silent;
                         silent.answers.add(self.length, waited);
                         return Ended::GivenUp(waited);
