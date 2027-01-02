@@ -1141,6 +1141,9 @@ fn serve(
                 if fault.contains("mapping-metadata") {
                     fields.push(("x-amz-meta-project".into(), "keep".into()));
                 }
+                if path.contains("versionId=old") {
+                    fields.push(("x-amz-version-id".into(), "old".into()));
+                }
                 if fault == "server-copy-versioned" && source {
                     fields.push(("x-amz-version-id".into(), "snapshot-version".into()));
                 }
@@ -7937,6 +7940,26 @@ fn server_copy_in_parts_notices_a_replaced_source_where_the_service_does_not() {
         );
         assert_eq!(server.requests.load(Ordering::Relaxed), requests, "{text}");
     }
+}
+
+/// Nobody has seen yet whether Tigris copies parts of the version that a request names.
+#[cfg(debug_assertions)]
+#[test]
+fn server_copy_in_parts_refuses_a_version_where_the_service_may_copy_another() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let server = Server::start("server-copy-multipart");
+    let known = format!("{}=t3.storage.dev", server.address);
+    let mut command = server.command(temp.path());
+    command.env("SYQ_TEST_S3_KNOWN_AS", known);
+    command.args(["--s3-endpoint", &server.address, "--from", "s3://source"]);
+    command.args(["original", "--to", "s3://destination", "--as", "copied"]);
+    command.args(["--performance-tuning=s3-requests=1", "--s3-version-id=old"]);
+    let output = command.capture_output().unwrap();
+    let text = output_text(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("can't be sure that Tigris copies"), "{text}");
+    // Both ends were looked at, and no upload was begun.
+    assert_eq!(server.requests.load(Ordering::Relaxed), 2, "{text}");
 }
 
 /// Tigris reports success for an upload with a customer's key, and stores what anyone can

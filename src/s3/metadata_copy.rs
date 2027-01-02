@@ -267,8 +267,7 @@ impl Prepared {
     /// update of an object in place needs no more: the request that completes it has a
     /// condition for the same object.
     ///
-    /// This looks at the present object even if the copy is to be of an old version, since
-    /// it is not known whether the service keeps to that either.
+    /// This looks at the present object, also where the bucket keeps old versions.
     pub(super) fn check_last(&mut self, bucket: &str, source: &client::Object, own: &str) {
         self.checked_last = Some(Box::new(CheckedLast {
             head: Unsigned::new("HEAD", &source.key).bucket(bucket, own),
