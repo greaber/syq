@@ -318,7 +318,7 @@ fn say_empty(request: &mut http::Request<SdkBody>) {
     }
 }
 
-/// Uploads of this size and more are [announced](announce). AWS's own programs do so from here
+/// Uploads of this size and more are [announced](announce). AWS's SDK for Go does so from here
 /// on, too. With a megabyte, it made no difference.
 const ANNOUNCED: u64 = 2 << 20;
 
@@ -328,14 +328,17 @@ const ANNOUNCED: u64 = 2 << 20;
 /// for that, which would take another round trip. hyper sends them at once, and skips that answer.
 /// Google, Cloudflare and Tigris were no faster.
 fn announce(request: &mut http::Request<SdkBody>) {
-    let length = super::path::content_length(request.headers()).unwrap_or_default();
-    let host = request.uri().host().map(str::to_ascii_lowercase);
+    let length = || super::path::content_length(request.headers());
     if request.method() == http::Method::PUT
-        && length >= ANNOUNCED
-        && host.is_some_and(|host| crate::s3::aws::endpoint(&host).is_some())
+        && length() >= Some(ANNOUNCED)
+        && request
+            .uri()
+            .host()
+            .is_some_and(crate::s3::aws::is_reached_at)
     {
-        let go_ahead = http::HeaderValue::from_static("100-continue");
-        request.headers_mut().insert(http::header::EXPECT, go_ahead);
+        // The user can have asked for it already, and that is signed.
+        let header = request.headers_mut().entry(http::header::EXPECT);
+        header.or_insert(http::HeaderValue::from_static("100-continue"));
     }
 }
 

@@ -1007,9 +1007,12 @@ async fn a_request_that_could_have_a_body_says_that_it_has_none() {
 #[test]
 fn larger_uploads_to_aws_are_announced() {
     const AWS: &str = "https://s3.eu-central-1.amazonaws.com/bucket/object";
+    // As the SDK names it unless the user names an endpoint.
+    const BUCKET: &str = "https://a.bucket.s3.eu-central-1.amazonaws.com/object";
     let part = format!("{AWS}?partNumber=1&uploadId=x");
     for (method, url, length, announced) in [
         ("PUT", AWS, 2 << 20, true),
+        ("PUT", BUCKET, 2 << 20, true),
         ("PUT", &part, 8 << 20, true),
         ("PUT", AWS, (2 << 20) - 1, false),
         ("POST", AWS, 2 << 20, false),
@@ -1027,6 +1030,13 @@ fn larger_uploads_to_aws_are_announced() {
         let go_ahead = announced.then_some(&b"100-continue"[..]);
         assert_eq!(says, go_ahead, "{method} {url} {length}");
     }
+    // What the user asks for is signed as it is.
+    let request = http::Request::put(AWS).header("content-length", 2 << 20);
+    let request = request.header("expect", "100-Continue");
+    let mut request = request.body(SdkBody::empty()).unwrap();
+    announce(&mut request);
+    let says: Vec<_> = request.headers().get_all("expect").iter().collect();
+    assert_eq!(says, ["100-Continue"]);
 }
 
 /// The contents of an upload follow at once, also if the service says that it expects them. That
