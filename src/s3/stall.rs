@@ -204,6 +204,8 @@ struct Both {
     /// Since when one of them has waited for its answer.
     since: Option<Instant>,
     in_flight: Vec<Weak<Flying>>,
+    /// The first one has another beside it, or is about to.
+    beside: bool,
 }
 impl Tries {
     /// One of them has done so since `then`, and the other one may have for longer.
@@ -221,12 +223,77 @@ impl Tries {
             .next()
             .is_some_and(|first| first && there.all(|other| other))
     }
+    /// How many round trips the only one in flight still takes, if the service takes only
+    /// [`LITTLE`] of it at a time.
+    pub fn held_up(&self) -> Option<u32> {
+        if self.has_one_beside() {
+            return None;
+        }
+        let in_flight = self.in_flight();
+        let [upload] = &in_flight[..] else {
+            return None;
+        };
+        let sending = upload.socket()?.sending()?;
+        (sending.held && sending.takes <= LITTLE).then_some(sending.rounds)
+    }
+    /// End those that are still in flight, as the file is stored. They must be too large to share a
+    /// connection. Nothing happens to one that has its answer. Whoever calls this has to be the
+    /// task that waits for all of them, or an answer could come just now.
+    pub fn end_rest(&self) {
+        for upload in self.in_flight() {
+            let state = upload.state.lock().unwrap();
+            // The pool must not give it to another request, should an answer be there by now.
+            if let Some(Line::Captured(connection)) = &state.line {
+                if let Some(connected) = connection.connection_metadata().as_ref() {
+                    connected.poison();
+                }
+            }
+            if let Some(socket) = state.socket() {
+                socket.reset();
+            }
+        }
+    }
+    fn in_flight(&self) -> Vec<Arc<Flying>> {
+        let both = self.0.lock().unwrap();
+        let in_flight = both.in_flight.iter().filter_map(Weak::upgrade);
+        in_flight
+            .filter(|upload| !upload.over.load(Relaxed))
+            .collect()
+    }
+    pub fn goes_beside(&self) {
+        self.0.lock().unwrap().beside = true;
+    }
+    pub fn goes_alone(&self) {
+        self.0.lock().unwrap().beside = false;
+    }
+    pub fn has_one_beside(&self) -> bool {
+        self.0.lock().unwrap().beside
+    }
 }
 #[derive(Debug, Default)]
 struct Sending {
     line: Option<Line>,
     /// Since when a connection has had all of it.
     whole: Option<Instant>,
+}
+/// Services take about this much at a time of what comes over a new connection, and mostly more
+/// after a few round trips.
+const LITTLE: u32 = 128 << 10;
+impl Flying {
+    fn socket(&self) -> Option<Socket> {
+        self.state.lock().unwrap().socket()
+    }
+}
+impl Sending {
+    fn socket(&self) -> Option<Socket> {
+        match self.line.as_ref()? {
+            Line::Known(socket) => Some(socket.clone()),
+            Line::Captured(connection) => {
+                let connected = connection.connection_metadata();
+                Socket::of(connected.as_ref()?)
+            }
+        }
+    }
 }
 /// How to find the connection of a request.
 #[derive(Debug)]
@@ -252,6 +319,10 @@ impl UploadInFlight {
             whole,
         };
     }
+    /// It has its answer, or failed. Another request may use its connection now.
+    pub fn lets_go(&self) {
+        self.0.state.lock().unwrap().line = None;
+    }
     /// The connection has taken all of it.
     pub fn is_whole(&self) {
         let whole = &mut self.0.state.lock().unwrap().whole;
@@ -261,14 +332,7 @@ impl UploadInFlight {
     pub fn is_there(&self) -> Option<Instant> {
         let state = self.0.state.lock().unwrap();
         let whole = state.whole?;
-        let socket = match state.line.as_ref()? {
-            Line::Known(socket) => socket.clone(),
-            Line::Captured(connection) => {
-                let connected = connection.connection_metadata();
-                Socket::of(connected.as_ref()?)?
-            }
-        };
-        socket.is_confirmed().then_some(whole)
+        state.socket()?.is_confirmed().then_some(whole)
     }
 }
 static UPLOADS_IN_FLIGHT: Mutex<BTreeMap<usize, UploadInFlight>> = Mutex::new(BTreeMap::new());

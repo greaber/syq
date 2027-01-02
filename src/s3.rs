@@ -1,6 +1,7 @@
 //! Native local/S3 and server-side S3 copies. Delegated request signing leaves
 //! long-lived credentials with the authorizer; file data goes directly to storage.
 mod admission;
+mod annotations;
 mod arriving;
 pub(crate) mod authorization;
 mod aws;
@@ -486,6 +487,16 @@ impl Options {
     pub fn is_backblaze(&self) -> bool {
         self.endpoint_host()
             .is_some_and(|host| host.ends_with(".backblazeb2.com"))
+    }
+
+    /// Whether the service takes longer to copy a large object in one request than to copy
+    /// its parts at the same time. 1 GiB took 14, 16 and 22 s in one request at these, and 1, 2 and
+    /// 5 s in parts of 64 MiB. Backblaze B2 refuses many of these requests and is no faster, and
+    /// Google Cloud Storage has none.
+    pub fn copies_parts_sooner(&self) -> bool {
+        listing::aws_bucket(self.endpoint.as_deref(), &self.bucket)
+            || self.is_tigris()
+            || self.is_cloudflare()
     }
 
     /// Whether an upload in parts may count from when it began, and not from when it was

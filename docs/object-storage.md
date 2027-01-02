@@ -205,6 +205,12 @@ second, or after 5 seconds if it doesn't know what's usual. If there's still no
 answer, the file counts as failed after as long as a [part](#retries), and the
 usual retries follow. With `--s3-retries 0`, it fails for good.
 
+A service far away can also hold some files up, by taking only little of them at a
+time over a new connection. If a round trip takes 20 ms or more, syq sends such
+files a second time once all files are under way, and then mostly over a
+connection that has carried a file before. That can save a second at the end of a
+copy. The attempt that is answered first counts, and syq ends the other one.
+
 This is only for files that the destination doesn't have and that take a single
 request, with the default, `--if-exists update`. They must have at least 64 KiB,
 unless they're among the few small files that syq [sends without asking
@@ -223,11 +229,12 @@ the first attempt, syq may send the file once more without that condition and
 replace it, like any object that was there before. A versioned bucket keeps one
 more version.
 
-There is no limit for second requests that help. What files and parts send in
-vain stays within an eighth of the data, plus one file. Some services charge for
-these requests, and they don't count as retries. Nothing is sent beside another
-attempt with `--s3-retries 0`, a bandwidth limit or a fixed [request
-count](tuning.md#s3-copies).
+There is no limit for second requests that help a file without an answer. What
+files and parts otherwise send twice stays within an eighth of the data, plus
+one file or two. Some services charge for these requests, and they don't count
+as retries. Nothing is sent beside another attempt with `--s3-retries 0` or a
+bandwidth limit, nor with a fixed [request count](tuning.md#s3-copies), apart
+from files that are held up, within that count.
 
 When a service refuses requests because there are too many (HTTP 429 or 503),
 syq finds how many it accepts, keeps to about that many, and tries a few more
@@ -623,6 +630,28 @@ object with `--copy-metadata`, `--where`, `--compare` with a digest,
 destination has the same contents as another kind of object, written after the
 source, such as a file in place of a symlink, or if you may no longer read an
 object that has not changed.
+
+Inside AWS (general purpose buckets), Cloudflare R2 and Tigris, syq copies an
+object of more than 128 MiB in parts of 32 MiB or more at the same time, which
+takes much less time than a single request, but some 34 requests for each GiB.
+The copy has another ETag then. If syq is killed meanwhile, the parts stay until
+you remove them with provider tools or a lifecycle rule. An object of up to 5
+GiB takes one request all the same if:
+
+- AWS says that it has annotations, which a copy in parts loses. For this, your
+  key must allow `s3:ListObjectAnnotations`, and
+  `s3:ListObjectVersionAnnotations` in a bucket that keeps versions. If it
+  doesn't, syq uses one request for each object, and says so. Larger objects
+  lose their annotations.
+- Another tool has uploaded it, since syq could not tell later that a copy with
+  another ETag has the same contents.
+- You use `--compare sha256`. A single request keeps the kind of checksum that
+  the service stores with the object, such as a SHA-256, and a copy in parts can
+  have another or none.
+- You use `--performance-tuning s3-part-size=5G`. With a smaller size, syq
+  copies every larger object in such parts without asking for annotations. Such
+  a copy fails if the service refuses parts, for example because your key may
+  not use the encryption key of the bucket to decrypt.
 
 Inside Google Cloud Storage, syq copies an object of any size in one request,
 which can take too long for a very large one between two locations or storage

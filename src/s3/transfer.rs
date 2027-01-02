@@ -327,6 +327,7 @@ pub(super) struct Engine {
     /// The first few keys of the destination, under this prefix.
     sampled: std::sync::Mutex<Option<(String, super::listing::engine::Page)>>,
     checksum_unsupported: std::sync::atomic::AtomicBool,
+    part_copies: server_copy::PartCopies,
     first_upload_checksum_head: tokio::sync::OnceCell<()>,
     comparison_buffers: OnceLock<Arc<tokio::sync::Semaphore>>,
     copy_tagging_unsupported: std::sync::atomic::AtomicBool,
@@ -989,6 +990,7 @@ impl Engine {
             pending_listings: Default::default(),
             sampled: Default::default(),
             checksum_unsupported: Default::default(),
+            part_copies: Default::default(),
             first_upload_checksum_head: Default::default(),
             comparison_buffers: Default::default(),
             content_md5: content_md5.into(),
@@ -1390,6 +1392,8 @@ impl Engine {
                     self.prune(std::mem::take(&mut prune), None).await?;
                 }
                 let mut position = 0..;
+                let uploads = &self.tuning.requests;
+                uploads.expect_files(plan.len());
                 let copied = parallel(plan, workers, |source| {
                     let index = position.next().unwrap();
                     let listed = self.listed(index, &source.key);
@@ -1404,6 +1408,7 @@ impl Engine {
                         engine.check_cancelled()?;
                         let expected = source.selected.expected_hash.as_ref().cloned();
                         let result = engine.upload(source, listed, multipart_files, index).await;
+                        engine.tuning.requests.file_settled();
                         engine.settle(&label, &key, kind, &result, expected.as_ref());
                         Ok(())
                     }
@@ -7621,6 +7626,7 @@ mod tests {
             sampled: Default::default(),
             authorization: None,
             checksum_unsupported: Default::default(),
+            part_copies: Default::default(),
             first_upload_checksum_head: Default::default(),
             comparison_buffers: Default::default(),
             content_md5: Default::default(),
