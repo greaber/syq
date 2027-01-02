@@ -1,5 +1,6 @@
-//! AWS and Backblaze B2 count an upload in parts from when it began, and B2 also a copy. Completing
-//! it succeeds, but what others have done to the object since then stays.
+//! AWS and Backblaze B2 count an upload in parts from when it began, and B2 also a copy, and an
+//! upload in a single request. They succeed, but what others have done to the object since then
+//! stays.
 use super::*;
 
 const TARGET: &str = "to/file";
@@ -35,6 +36,25 @@ fn rewritten(state: &mut State) {
     object.etag = format!("\"{}\"", "x".repeat(count));
 }
 
+/// The same where only the first request takes a while.
+fn deleted_slowly(state: &mut State) {
+    take_a_while_at_first(state);
+    deleted(state);
+}
+fn rewritten_slowly(state: &mut State) {
+    take_a_while_at_first(state);
+    rewritten(state);
+}
+fn take_a_while_at_first(state: &State) {
+    if state
+        .objects
+        .get(&target())
+        .is_some_and(|o| o.body == b"old")
+    {
+        std::thread::sleep(Duration::from_millis(1100));
+    }
+}
+
 struct Case {
     temp: tempfile::TempDir,
     store: Store,
@@ -53,7 +73,13 @@ impl Case {
             ("backup", TARGET, b"old", &[]),
         ];
         let store = Store::start("source-key", &objects);
-        store.faults.lock().unwrap().counts_from_beginning = true;
+        {
+            let mut faults = store.faults.lock().unwrap();
+            (
+                faults.counts_from_beginning,
+                faults.counts_puts_from_beginning,
+            ) = (true, true);
+        }
         Self {
             temp,
             store,
@@ -104,13 +130,16 @@ impl Case {
         let there = self.store.object("backup", TARGET);
         there.is_some_and(|object| object.body == big())
     }
-    /// How many uploads have begun, and how often syq has looked at the target since the first
-    /// was complete.
+    /// How many uploads in parts have begun, and how often syq has looked at the target since it
+    /// was stored first.
     fn uploads_and_looks(&self) -> (usize, usize) {
         let log = self.store.log();
         let begun = log.iter().filter(|r| r.query.contains_key("uploads"));
-        let completes = |r: &Request| r.method == "POST" && r.query.contains_key("uploadId");
-        let after = log.iter().skip_while(|r| !completes(r));
+        let stores = |r: &Request| match r.query.contains_key("uploadId") {
+            true => r.method == "POST",
+            false => r.method == "PUT" && r.key == TARGET,
+        };
+        let after = log.iter().skip_while(|r| !stores(r));
         let looks = after.filter(|r| r.method == "HEAD" && r.key == TARGET);
         (begun.count(), looks.count())
     }
@@ -199,6 +228,107 @@ fn a_move_keeps_its_source_until_the_object_is_there() {
                 }
             }
         }
+    }
+}
+
+/// For a smaller object, and for an upload in a single request, a move only looks if that took a
+/// while, as most don't. It looks for what it sends again in any case.
+#[test]
+fn a_move_looks_for_what_a_slow_request_has_stored() {
+    let small: &'static [u8] = vec![b's'; 7 << 20].leak();
+    let changes = [
+        None,
+        Some((deleted_slowly as Change, false)),
+        Some((rewritten_slowly, true)),
+    ];
+    std::thread::scope(|scope| {
+        for from in [Way::File, Way::SameService, Way::OtherService] {
+            for change in changes {
+                scope.spawn(move || {
+                    let case = Case::new(from);
+                    std::fs::write(case.temp.path().join("file"), small).unwrap();
+                    for store in [&case.store, &case.other] {
+                        let mut state = store.state.lock().unwrap();
+                        let source = state.objects.get_mut(&("data".into(), "file".into()));
+                        let source = source.unwrap();
+                        (source.body, source.etag) = (small.to_vec(), "\"small\"".to_owned());
+                    }
+                    if let Some((change, always)) = change {
+                        let mut faults = case.faults();
+                        faults.changes_always = always;
+                        match from {
+                            Way::SameService => faults.before_copy = Some(change),
+                            _ => faults.before_put = Some(change),
+                        }
+                    }
+                    let output = case.run("mv", &["--results", "results.json"]);
+                    let always = change.is_some_and(|(_, always)| always);
+                    let label = format!("{from:?} {always} {}", output_text(&output));
+                    assert_eq!(output.status.success(), !always, "{label}");
+                    assert_eq!(case.source_is_there(), always, "{label}");
+                    assert_eq!(label.contains("the object isn't there"), always, "{label}");
+                    let there = case.store.object("backup", TARGET);
+                    let there = there.is_some_and(|object| object.body == small);
+                    assert_eq!(there, !always, "{label}");
+                    let log = case.store.log();
+                    let writes = |r: &&Request| r.method == "PUT" && r.key == TARGET;
+                    let sent = if change.is_some() { 2 } else { 1 };
+                    assert_eq!(log.iter().filter(writes).count(), sent, "{label}");
+                    let after = log.iter().rev().take_while(|r| !writes(r));
+                    let looks = after.filter(|r| r.key == TARGET).count();
+                    assert_eq!(looks, usize::from(change.is_some()), "{label}");
+                    // What was for nothing is not counted.
+                    if !always {
+                        let text = case.temp.path().join("results.json");
+                        let text = std::fs::read_to_string(text).unwrap();
+                        let last = text.lines().last().unwrap();
+                        let last: serde_json::Value = serde_json::from_str(last).unwrap();
+                        assert_eq!(last["bytes_transferred"], small.len(), "{label}{last}");
+                    }
+                });
+            }
+        }
+    });
+}
+
+/// What is to be sent once more can be there by then, and only need another time. A move also looks
+/// for that.
+#[test]
+fn a_move_looks_for_what_only_needs_other_metadata_after_all() {
+    fn twin_slowly(state: &mut State) {
+        std::thread::sleep(Duration::from_millis(1100));
+        let mut twin = state.objects[&("backup".to_owned(), "twin".to_owned())].clone();
+        let time = ("x-amz-meta-syq-mtime".to_owned(), "5".to_owned());
+        twin.headers.extend([time]);
+        twin.etag = "\"twin\"".to_owned();
+        state.objects.insert(target(), twin);
+    }
+    for from in [Way::File, Way::OtherService] {
+        let mut case = Case::new(Way::File);
+        std::fs::write(case.temp.path().join("file"), b"small").unwrap();
+        let hashed = ["--integrity-checking", "transfer=blake3"];
+        for (bucket, key) in [("src://backup", "twin"), ("dst://data", "file")] {
+            let output = case.run_to(bucket, key, "cp", &hashed);
+            assert!(output.status.success(), "{}", output_text(&output));
+        }
+        case.from = from;
+        {
+            let mut faults = case.faults();
+            faults.before_put = Some(twin_slowly);
+            faults.before_copy = Some(deleted);
+        }
+        let options = [&["--copy-metadata=mtime"], &hashed[..]].concat();
+        let output = case.run("mv", &options);
+        let label = format!("{from:?} {}", output_text(&output));
+        // Both have happened.
+        let faults = case.faults().clone();
+        assert!(
+            faults.before_put.is_none() && faults.before_copy.is_none(),
+            "{label}"
+        );
+        assert_eq!(output.status.code(), Some(23), "{label}");
+        assert!(label.contains("the object isn't there"), "{label}");
+        assert!(case.source_is_there(), "{label}");
     }
 }
 
