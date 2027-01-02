@@ -422,6 +422,8 @@ fn check_expected_kind(expected: Option<&Digest>, kind: ObjectKind) -> Result<()
 /// Backblaze B2 takes that to be newer, as it counts the request from its beginning. So a move
 /// looks for such an object ([`multipart::is_there`]).
 pub(super) const LASTS: std::time::Duration = std::time::Duration::from_secs(1);
+/// A move looks for a copy inside a service of more than this in any case.
+const LARGE: u64 = 8 << 20;
 
 /// What came of sending a file.
 enum Sent {
@@ -529,6 +531,8 @@ struct PreparedUpload {
     is_new: bool,
     /// Try only once, as others will follow.
     once: bool,
+    /// An earlier attempt was [not there](multipart::Superseded), so this one is looked for.
+    looked_for: bool,
     multipart: Option<PreparedMultipart>,
     metadata_update: Option<super::metadata_copy::Prepared>,
 }
@@ -2567,7 +2571,7 @@ impl Engine {
         let mut update = Box::pin(slot.run(update)).await?;
         drop(slot);
         if self.may_be_lost(false) {
-            update.look_for_it(metadata.encode());
+            update.look_for_it(metadata.encode(), size > LARGE);
         }
         Ok(UploadPreparation::Ready(Box::new(PreparedUpload {
             source,
@@ -2584,6 +2588,7 @@ impl Engine {
             must_be_new: false,
             is_new: false,
             once: false,
+            looked_for: false,
             multipart: None,
             metadata_update: Some(update),
         })))
@@ -3120,6 +3125,7 @@ impl Engine {
             must_be_new,
             is_new: existing.is_none(),
             once: false,
+            looked_for: false,
             multipart,
             metadata_update: None,
         };
@@ -3172,10 +3178,7 @@ impl Engine {
         match again.await? {
             UploadPreparation::Finished(outcome) => Ok(outcome),
             UploadPreparation::Ready(mut again) => {
-                // This one is looked for as well.
-                if let Some(parts) = &mut again.multipart {
-                    parts.resumed = true;
-                }
+                again.looked_for = true;
                 match self.send_upload(*again).await? {
                     Sent::Stored(outcome) => Ok(outcome),
                     Sent::Refused(refused) => Box::pin(self.settle_refused(*refused)).await,
@@ -3300,6 +3303,7 @@ impl Engine {
             must_be_new,
             is_new,
             once,
+            looked_for,
             multipart,
             metadata_update: _,
         } = prepared;
@@ -3410,7 +3414,7 @@ impl Engine {
             slot.completed(size);
             self.progress.add_bytes(size);
             drop(slot);
-            if lasted.load(Relaxed) && self.may_be_lost_at_once() {
+            if looked_for || lasted.load(Relaxed) && self.may_be_lost_at_once() {
                 let etag = sent.e_tag();
                 let fields = metadata.encode();
                 let found = self.find_stored(&source.key, etag, size, &fields).await;
@@ -3756,7 +3760,7 @@ impl Engine {
                 (result, _) => result?,
             };
             state.clear()?;
-            if self.may_be_lost(resumed) {
+            if self.may_be_lost(resumed || looked_for) {
                 let (etag, fields) = (etag.as_deref(), metadata.encode());
                 let found = self.find_stored(&source.key, etag, size, &fields).await;
                 if let Err(error) = found {

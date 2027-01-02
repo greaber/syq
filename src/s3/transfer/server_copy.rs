@@ -1095,7 +1095,8 @@ impl Engine {
     /// ([`LASTS`]).
     fn look_for(&self, copy: &mut Prepared, desired: &HeadObjectOutput) {
         if self.may_be_lost(false) {
-            copy.look_for_it(desired.metadata().cloned().unwrap_or_default());
+            let metadata = desired.metadata().cloned().unwrap_or_default();
+            copy.look_for_it(metadata, copy.size > LARGE);
         }
     }
 
@@ -1231,8 +1232,10 @@ impl Engine {
         lost: bool,
     ) -> Result<Outcome> {
         let mut work = self.prepare_copy(job, listed).await?;
-        if let CopyPreparation::Relay(relay) = &mut work {
-            relay.lost = lost;
+        match &mut work {
+            CopyPreparation::Relay(relay) => relay.lost = lost,
+            CopyPreparation::Ready(copy) if lost => copy.look_in_any_case(),
+            _ => {}
         }
         // A copy between services that leaves the object as it is has no
         // use for a multipart upload an earlier run left unfinished for it.

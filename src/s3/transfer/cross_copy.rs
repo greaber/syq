@@ -830,7 +830,7 @@ impl Engine {
         anyhow::ensure!(sent.all(), ACCEPTED_EARLY);
         slot.completed(size);
         drop(slot);
-        if lasted.load(Relaxed) && self.may_be_lost_at_once() {
+        if relay.lost || lasted.load(Relaxed) && self.may_be_lost_at_once() {
             let metadata = head.metadata().cloned().unwrap_or_default();
             self.find_stored(&relay.key, stored.e_tag(), size, &metadata)
                 .await?;

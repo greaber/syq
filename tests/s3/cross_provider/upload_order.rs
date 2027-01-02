@@ -36,14 +36,23 @@ fn rewritten(state: &mut State) {
     object.etag = format!("\"{}\"", "x".repeat(count));
 }
 
-/// The same for a request that takes a while.
+/// The same where only the first request takes a while.
 fn deleted_slowly(state: &mut State) {
-    std::thread::sleep(Duration::from_millis(1100));
+    take_a_while_at_first(state);
     deleted(state);
 }
 fn rewritten_slowly(state: &mut State) {
-    std::thread::sleep(Duration::from_millis(1100));
+    take_a_while_at_first(state);
     rewritten(state);
+}
+fn take_a_while_at_first(state: &State) {
+    if state
+        .objects
+        .get(&target())
+        .is_some_and(|o| o.body == b"old")
+    {
+        std::thread::sleep(Duration::from_millis(1100));
+    }
 }
 
 struct Case {
@@ -133,7 +142,6 @@ impl Case {
     }
 }
 const PARTS: [&str; 2] = ["--performance-tuning", "s3-part-size=5M"];
-const ONE: [&str; 2] = ["--performance-tuning", "s3-part-size=64M"];
 
 /// An earlier run has sent a part. If the object has changed since, the whole file is sent again.
 #[test]
@@ -181,72 +189,95 @@ fn a_resumed_upload_is_looked_for() {
 /// they undo right after it is as good as one that they undo right before its end.
 #[test]
 fn a_move_keeps_its_source_until_the_object_is_there() {
-    fn moves(from: Way, in_parts: bool, verb: &str, always: bool) {
-        let case = Case::new(from);
-        {
-            let change = match (in_parts, always) {
-                (true, false) => deleted,
-                (true, true) => rewritten,
-                // Only a request that takes a while is long enough for that.
-                (false, false) => deleted_slowly,
-                (false, true) => rewritten_slowly as Change,
-            };
-            let mut faults = case.faults();
-            faults.changes_always = always;
-            match (in_parts, from) {
-                (true, _) => faults.before_completion = Some(change),
-                (false, Way::SameService) => faults.before_copy = Some(change),
-                (false, _) => faults.before_put = Some(change),
+    for from in [Way::File, Way::SameService, Way::OtherService] {
+        for in_parts in [true, false] {
+            // Only a copy inside the service counts like this if it takes a single request.
+            if !in_parts && from != Way::SameService {
+                continue;
             }
-        }
-        let output = case.run(verb, if in_parts { &PARTS } else { &ONE });
-        let label = format!(
-            "{from:?} {in_parts} {verb} {always} {}",
-            output_text(&output)
-        );
-        if verb == "cp" {
-            assert!(output.status.success(), "{label}");
-            assert!(case.source_is_there() && !case.is_there(), "{label}");
-            assert_eq!(case.uploads_and_looks().1, 0, "{label}");
-            return;
-        }
-        assert_eq!(output.status.success(), !always, "{label}");
-        assert_eq!(case.is_there(), !always, "{label}");
-        assert_eq!(case.source_is_there(), always, "{label}");
-        assert_eq!(label.contains("the object isn't there"), always, "{label}");
-    }
-    std::thread::scope(|scope| {
-        for from in [Way::File, Way::SameService, Way::OtherService] {
-            for in_parts in [true, false] {
-                scope.spawn(move || {
-                    for verb in ["cp", "mv"] {
-                        for always in [false, true] {
-                            moves(from, in_parts, verb, always);
+            for verb in ["cp", "mv"] {
+                for always in [false, true] {
+                    let case = Case::new(from);
+                    {
+                        let change = Some(if always { rewritten } else { deleted } as Change);
+                        let mut faults = case.faults();
+                        faults.changes_always = always;
+                        match in_parts {
+                            true => faults.before_completion = change,
+                            false => faults.before_copy = change,
                         }
                     }
+                    let output = case.run(verb, if in_parts { &PARTS } else { &[] });
+                    let label = format!(
+                        "{from:?} {in_parts} {verb} {always} {}",
+                        output_text(&output)
+                    );
+                    if verb == "cp" {
+                        assert!(output.status.success(), "{label}");
+                        assert!(case.source_is_there() && !case.is_there(), "{label}");
+                        assert_eq!(case.uploads_and_looks().1, 0, "{label}");
+                        continue;
+                    }
+                    assert_eq!(output.status.success(), !always, "{label}");
+                    assert_eq!(case.is_there(), !always, "{label}");
+                    assert_eq!(case.source_is_there(), always, "{label}");
+                    assert_eq!(label.contains("the object isn't there"), always, "{label}");
+                }
+            }
+        }
+    }
+}
+
+/// For a smaller object, and for an upload in a single request, a move only looks if that took a
+/// while, as most don't. It looks for what it sends again in any case.
+#[test]
+fn a_move_looks_for_what_a_slow_request_has_stored() {
+    let small: &'static [u8] = vec![b's'; 7 << 20].leak();
+    let changes = [
+        None,
+        Some((deleted_slowly as Change, false)),
+        Some((rewritten_slowly, true)),
+    ];
+    std::thread::scope(|scope| {
+        for from in [Way::File, Way::SameService, Way::OtherService] {
+            for change in changes {
+                scope.spawn(move || {
+                    let case = Case::new(from);
+                    std::fs::write(case.temp.path().join("file"), small).unwrap();
+                    for store in [&case.store, &case.other] {
+                        let mut state = store.state.lock().unwrap();
+                        let source = state.objects.get_mut(&("data".into(), "file".into()));
+                        let source = source.unwrap();
+                        (source.body, source.etag) = (small.to_vec(), "\"small\"".to_owned());
+                    }
+                    if let Some((change, always)) = change {
+                        let mut faults = case.faults();
+                        faults.changes_always = always;
+                        match from {
+                            Way::SameService => faults.before_copy = Some(change),
+                            _ => faults.before_put = Some(change),
+                        }
+                    }
+                    let output = case.run("mv", &[]);
+                    let always = change.is_some_and(|(_, always)| always);
+                    let label = format!("{from:?} {always} {}", output_text(&output));
+                    assert_eq!(output.status.success(), !always, "{label}");
+                    assert_eq!(case.source_is_there(), always, "{label}");
+                    assert_eq!(label.contains("the object isn't there"), always, "{label}");
+                    let there = case.store.object("backup", TARGET);
+                    let there = there.is_some_and(|object| object.body == small);
+                    assert_eq!(there, !always, "{label}");
+                    let log = case.store.log();
+                    let writes = |r: &&Request| r.method == "PUT" && r.key == TARGET;
+                    let sent = if change.is_some() { 2 } else { 1 };
+                    assert_eq!(log.iter().filter(writes).count(), sent, "{label}");
+                    let after = log.iter().rev().take_while(|r| !writes(r));
+                    let looks = after.filter(|r| r.key == TARGET).count();
+                    assert_eq!(looks, usize::from(change.is_some()), "{label}");
                 });
             }
         }
     });
-}
-
-/// Most requests are short, and syq then doesn't ask for each small object once more.
-#[test]
-fn a_move_does_not_look_for_what_a_short_request_has_stored() {
-    for from in [Way::File, Way::SameService, Way::OtherService] {
-        let case = Case::new(from);
-        let output = case.run("mv", &ONE);
-        let label = format!("{from:?} {}", output_text(&output));
-        assert!(output.status.success() && case.is_there(), "{label}");
-        let log = case.store.log();
-        let writes = |r: &Request| r.method == "PUT" && r.key == TARGET;
-        let after = log.iter().skip_while(|r| !writes(r)).skip(1);
-        let after: Vec<_> = after.map(|r| (&r.method, &r.key)).collect();
-        assert!(
-            after.iter().all(|(_, key)| *key != TARGET),
-            "{after:?} {label}"
-        );
-    }
 }
 
 /// The bytes of an attempt that was for nothing are not counted, and neither are those that an
@@ -444,14 +475,13 @@ fn a_move_looks_for_small_parts_and_new_metadata() {
                 there.headers.extend([time]);
             }
             {
+                let change = Some(if always { rewritten } else { deleted } as Change);
                 let mut faults = case.faults();
                 faults.changes_always = always;
-                match (same, always) {
-                    (true, false) => faults.before_copy = Some(deleted_slowly),
-                    (true, true) => faults.before_copy = Some(rewritten_slowly),
-                    (false, false) => faults.before_completion = Some(deleted),
-                    (false, true) => faults.before_completion = Some(rewritten),
-                }
+                (faults.before_copy, faults.before_completion) = match same {
+                    true => (change, None),
+                    false => (None, change),
+                };
             }
             let options = [
                 &["--copy-metadata=mtime"][..],
