@@ -395,6 +395,36 @@ fn updates(
     assert!(store.state.lock().unwrap().uploads.is_empty(), "{label}");
 }
 
+/// Contents that were refused can be there by then, and only need another time. Nobody needs the
+/// parts of the upload any more.
+#[test]
+fn an_upload_that_is_not_needed_any_more_leaves_no_parts() {
+    fn same_contents(state: &mut State) {
+        put(state, &[b'x'; BIG], OLD);
+    }
+    for service in [AWS, CLOUDFLARE, TIGRIS] {
+        for from in [Way::File, Way::SameService, Way::OtherService] {
+            let case = Case {
+                from,
+                service,
+                size: BIG,
+                options: &["--only-existing", "--compare=size", "--copy-metadata=mtime"],
+                there: true,
+                change: Some(same_contents),
+            };
+            let (found, store, output) = case.copied();
+            let label = format!("{from:?} {service} {}", output_text(&output));
+            assert!(output.status.success(), "{label}");
+            assert_eq!(found.unwrap(), [b'x'; 20], "{label}");
+            let state = store.state.lock().unwrap();
+            assert!(state.uploads.is_empty(), "{label}");
+            // It was refused, and its parts were not put together for the metadata.
+            let begun = if from == Way::File { 2 } else { 1 };
+            assert!(state.next_upload >= begun, "{label}");
+        }
+    }
+}
+
 /// With `--prune`, a listing can show that nothing is there. That is no longer so if someone
 /// else writes before the copy does.
 #[test]

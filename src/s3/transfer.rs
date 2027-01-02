@@ -3186,10 +3186,15 @@ impl Engine {
     async fn execute_upload(self: &Arc<Self>, prepared: UploadPreparation) -> Result<Outcome> {
         let (mut next, mut tries) = (prepared, Tries::default());
         loop {
-            let prepared = match next {
+            let mut prepared = match next {
                 UploadPreparation::Finished(outcome) => return Ok(outcome),
                 UploadPreparation::Ready(prepared) => prepared,
             };
+            // What follows one that was not there is looked for as well.
+            prepared.looked_for = tries.lost;
+            if let Some(update) = prepared.metadata_update.as_mut().filter(|_| tries.lost) {
+                update.look_in_any_case();
+            }
             // Ordinary ones follow one that is sent `once`.
             let once = prepared.once;
             next = match self.send_upload(*prepared).await? {
@@ -3221,17 +3226,10 @@ impl Engine {
             let again = "nobody has signed for another upload; rerun the copy";
             return Err(lost.error.context(again));
         }
-        tries.lost = true;
+        (tries.lost, tries.unchanged) = (true, false);
         self.forget_sent(tries.with_kept(lost.counted));
-        let again = self.prepare_upload(lost.source, Listed::Unknown, 1, None);
-        let mut again = again.await?;
-        if let UploadPreparation::Ready(again) = &mut again {
-            again.looked_for = true;
-            if let Some(update) = &mut again.metadata_update {
-                update.look_in_any_case();
-            }
-        }
-        Ok(again)
+        self.prepare_upload(lost.source, Listed::Unknown, 1, None)
+            .await
     }
     /// Somebody else may have been faster, or an earlier attempt was stored and the answer to that
     /// got lost. So look what is there, and go on as if it had been there at first. The refusal
@@ -3306,11 +3304,10 @@ impl Engine {
                 };
                 return Err(or_own(error, maybe_own));
             }
-            _ => {
-                if let Some(upload) = recorded {
-                    self.forget_upload(&key, upload).await;
-                }
-            }
+            _ => {}
+        }
+        if let Some(upload) = recorded {
+            self.forget_upload(&key, upload).await;
         }
         self.forget_sent(counted);
         Ok(next)

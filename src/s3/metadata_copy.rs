@@ -27,12 +27,11 @@ const IF_MATCH: &str = "x-amz-copy-source-if-match";
 
 /// The headers of a copy request that only a single CopyObject or
 /// UploadPartCopy takes, not CreateMultipartUpload.
-const COPY_HEADERS: [&str; 5] = [
+const COPY_HEADERS: [&str; 4] = [
     "x-amz-copy-source",
     IF_MATCH,
     "x-amz-metadata-directive",
     "x-amz-tagging-directive",
-    "cf-copy-destination-if-match",
 ];
 
 /// The largest object that `options` have copied in one request, where its parts
