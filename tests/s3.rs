@@ -1080,7 +1080,12 @@ fn serve(
                     ),
                     (
                         "Last-Modified".into(),
-                        if source {
+                        if source
+                            && fault == "server-copy-multipart-replaced-and-restored"
+                            && gate.0.load(Ordering::Acquire)
+                        {
+                            "Wed, 01 Jan 2020 00:00:05 GMT".into()
+                        } else if source {
                             "Wed, 01 Jan 2020 00:00:00 GMT".into()
                         } else {
                             "Thu, 02 Jan 2020 00:00:00 GMT".into()
@@ -1248,7 +1253,7 @@ fn serve(
                 body.find("<PartNumber>1</PartNumber>").unwrap()
                     < body.find("<PartNumber>2</PartNumber>").unwrap()
             );
-            assert!(!fault.ends_with("fails") && !fault.ends_with("replaced"));
+            assert!(!fault.ends_with("fails") && !fault.contains("replaced"));
             reply(&mut socket, 200, &[], b"<CompleteMultipartUploadResult><ETag>&quot;complete&quot;</ETag></CompleteMultipartUploadResult>", false);
         } else if multipart && method == "DELETE" {
             assert!(path.contains("uploadId=owned"));
@@ -1337,9 +1342,10 @@ fn serve(
                         }
                     }
                 }
-                // Someone replaces the source while it is copied. This service copies
-                // parts of whatever is there.
-                if fault == "server-copy-multipart-replaced" {
+                // Someone replaces the source while its last part is copied, or puts the
+                // same back. This service copies parts of whatever is there.
+                let last = headers["x-amz-copy-source-range"] != "bytes=0-5242879";
+                if last && fault.contains("server-copy-multipart-replaced") {
                     gate.0.store(true, Ordering::Release);
                 }
                 if fault.ends_with("fails") && first {
@@ -7910,6 +7916,7 @@ fn server_copy_in_parts_notices_a_replaced_source_where_the_service_does_not() {
         // The source once more after the parts.
         ("server-copy-multipart", 8),
         ("server-copy-multipart-replaced", 8),
+        ("server-copy-multipart-replaced-and-restored", 8),
     ] {
         let temp = crate::test_support::tempdir().unwrap();
         let server = Server::start(fault);
@@ -7920,7 +7927,7 @@ fn server_copy_in_parts_notices_a_replaced_source_where_the_service_does_not() {
         command.args(["original", "--to", "s3://destination", "--as", "copied"]);
         command.arg("--performance-tuning=s3-requests=1");
         let output = command.capture_output().unwrap();
-        let replaced = fault.ends_with("replaced");
+        let replaced = fault.contains("replaced");
         let text = output_text(&output);
         assert_eq!(output.status.success(), !replaced, "{fault}: {text}");
         assert_eq!(

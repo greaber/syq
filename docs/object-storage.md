@@ -50,7 +50,9 @@ variable; see [Other storage services](#other-storage-services).
 Pass customer-provided encryption key headers
 (`x-amz-server-side-encryption-customer-*`, or `x-goog-encryption-*` for Google
 Cloud Storage) with `--s3-header`, since reads need them too. Tigris ignores such
-keys and stores the objects without them, so syq refuses them there. Google also takes
+keys and would store objects that anyone with access can read without them. So syq
+doesn't copy anything to Tigris with these headers, if it recognizes the service by
+its own address. Google also takes
 other headers of its own, such as `--s3-header 'x-goog-user-project: PROJECT'`
 for a bucket whose readers pay. See [S3 copies](tuning.md#s3-copies) for
 concurrency and part sizes.
