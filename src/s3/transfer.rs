@@ -3317,8 +3317,6 @@ impl Engine {
             sending = self.tuning.service_clock();
             let mut request = self.upload_request(&source.key, None, algorithm, checksum, &slot);
             let maybe_stored = std::sync::atomic::AtomicBool::new(false);
-            // Whether the attempt took long that was answered.
-            let lasted = &std::sync::atomic::AtomicBool::new(false);
             request.maybe_stored = Some(&maybe_stored);
             if once {
                 (request.retries, request.outage) = (0, None);
@@ -3333,7 +3331,7 @@ impl Engine {
                 true => IfThere::IsRefused,
                 false => IfThere::Replaces,
             };
-            let sent = loop {
+            let (sent, lasted) = loop {
                 let sent = request.send(
                     async {
                         let body = request_payload(payload.look().as_ref(), &source).await?;
@@ -3379,10 +3377,8 @@ impl Engine {
                                     true => client::whole_object(size, put).await,
                                     false => put.await,
                                 };
-                                if sent.is_ok() {
-                                    lasted.store(began.elapsed() >= LASTS, Relaxed);
-                                }
-                                Ok(sent)
+                                // Whether the attempt took long that was answered.
+                                Ok(sent.map(|sent| (sent, began.elapsed() >= LASTS)))
                             }
                         };
                         slot.upload_file(size, if_there, send)
@@ -3412,9 +3408,8 @@ impl Engine {
                 }
             };
             slot.completed(size);
-            self.progress.add_bytes(size);
             drop(slot);
-            if looked_for || lasted.load(Relaxed) && self.may_be_lost_at_once() {
+            if looked_for || lasted && self.may_be_lost_at_once() {
                 let etag = sent.e_tag();
                 let fields = metadata.encode();
                 let found = self.find_stored(&source.key, etag, size, &fields).await;
@@ -3424,10 +3419,11 @@ impl Engine {
                         error,
                         maybe_own: false,
                         recorded: None,
-                        counted: (size, 0),
+                        counted: (0, 0),
                     })));
                 }
             }
+            self.progress.add_bytes(size);
             sent.e_tag
         } else {
             let PreparedMultipart {

@@ -130,13 +130,16 @@ impl Case {
         let there = self.store.object("backup", TARGET);
         there.is_some_and(|object| object.body == big())
     }
-    /// How many uploads have begun, and how often syq has looked at the target since the first
-    /// was complete.
+    /// How many uploads in parts have begun, and how often syq has looked at the target since it
+    /// was stored first.
     fn uploads_and_looks(&self) -> (usize, usize) {
         let log = self.store.log();
         let begun = log.iter().filter(|r| r.query.contains_key("uploads"));
-        let completes = |r: &Request| r.method == "POST" && r.query.contains_key("uploadId");
-        let after = log.iter().skip_while(|r| !completes(r));
+        let stores = |r: &Request| match r.query.contains_key("uploadId") {
+            true => r.method == "POST",
+            false => r.method == "PUT" && r.key == TARGET,
+        };
+        let after = log.iter().skip_while(|r| !stores(r));
         let looks = after.filter(|r| r.method == "HEAD" && r.key == TARGET);
         (begun.count(), looks.count())
     }

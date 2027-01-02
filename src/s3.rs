@@ -493,7 +493,7 @@ impl Options {
     }
 
     /// The same for an upload in a single request. AWS goes by the end of that, and Backblaze B2
-    /// by its beginning, too.
+    /// by its beginning, too. Of a copy inside AWS in a single request, it isn't known.
     fn may_count_requests_from_beginning(&self) -> bool {
         self.may_count_from_beginning()
             && !listing::aws_bucket(self.endpoint.as_deref(), &self.bucket)

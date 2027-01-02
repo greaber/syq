@@ -786,9 +786,7 @@ impl Engine {
                 .await?
                 .unwrap())
         };
-        // Whether the attempt took long that was answered.
-        let lasted = &std::sync::atomic::AtomicBool::new(false);
-        let stored = self
+        let (stored, lasted) = self
             .upload_request(&relay.key, None, algorithm, checksum.as_deref(), &slot)
             .send(md5, |content_md5| {
                 let body;
@@ -819,10 +817,8 @@ impl Engine {
                         .disable_payload_signing()
                         .send();
                     let sent = client::whole_object(size, put).await;
-                    if sent.is_ok() {
-                        lasted.store(began.elapsed() >= LASTS, Relaxed);
-                    }
-                    Ok(sent)
+                    // Whether the attempt took long that was answered.
+                    Ok(sent.map(|sent| (sent, began.elapsed() >= LASTS)))
                 }
             })
             .await?
@@ -830,7 +826,7 @@ impl Engine {
         anyhow::ensure!(sent.all(), ACCEPTED_EARLY);
         slot.completed(size);
         drop(slot);
-        if relay.lost || lasted.load(Relaxed) && self.may_be_lost_at_once() {
+        if relay.lost || lasted && self.may_be_lost_at_once() {
             let metadata = head.metadata().cloned().unwrap_or_default();
             self.find_stored(&relay.key, stored.e_tag(), size, &metadata)
                 .await?;
