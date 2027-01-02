@@ -63,7 +63,7 @@ impl Service {
 fn attempt(permit: &Permit) -> (UploadInFlight, InFlight) {
     let request = http::Request::put("https://example.test/a");
     let request = request.body(aws_smithy_types::body::SdkBody::from("body"));
-    let in_flight = in_flight(&mut request.unwrap().try_into().unwrap(), None).unwrap();
+    let in_flight = in_flight(&mut request.unwrap().try_into().unwrap(), None);
     let InFlight::Upload(upload) = &in_flight else {
         panic!("it is an upload");
     };
