@@ -1059,7 +1059,8 @@ impl Engine {
     pub(super) fn uploads_at_once(&self, average: u64, largest: u64) -> usize {
         let limited = self.bandwidth.is_some() || self.paced_link() || self.short_of_memory();
         // `first_uploads` has nothing for these.
-        let as_usual = self.tuning.tigris() || limited || !self.single_requests(largest);
+        let long = average > tuning::WHOLE_UPLOAD || !self.single_requests(largest);
+        let as_usual = self.tuning.tigris() || limited || long;
         match average < SMALL_UPLOAD {
             true if self.tuning.tigris() => MULTIPART_REQUESTS,
             true => tuning::FAR_SMALL_REQUESTS,

@@ -928,8 +928,8 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut stream = open(listener.local_addr().unwrap(), None).await.unwrap();
         let (mut peer, _) = listener.accept().await.unwrap();
-        stream.write_all(&[1; 12_000]).await.unwrap();
-        peer.read_exact(&mut [0; 12_000]).await.unwrap();
+        let (first, mut read) = ([1; 12_000], [0; 12_000]);
+        tokio::try_join!(stream.write_all(&first), peer.read_exact(&mut read)).unwrap();
         while left_to_confirm(stream.as_raw_fd()) != Some(0) {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }

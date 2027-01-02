@@ -8356,7 +8356,9 @@ mod tests {
             assert_eq!(expected(extra).await.0, 32, "{extra}");
         }
         add(0..300, 30 << 20);
-        assert_eq!(expected("--no-progress").await.0, 32);
+        for extra in ["--no-progress", "--performance-tuning=s3-part-size=64M"] {
+            assert_eq!(expected(extra).await.0, 32, "{extra}");
+        }
     }
 
     /// Parts of other files may be ahead of it for as long as their storage
