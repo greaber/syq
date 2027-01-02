@@ -33,8 +33,9 @@ use std::{
 use tokio::time::Instant;
 
 /// A file gets another attempt if the service has had it for so many times as long as it usually
-/// takes to answer one, and for at least this.
-const WAITS: u32 = 10;
+/// takes to answer one, and for at least this. Under load, answers take several times as long as for
+/// one file alone. With ten times that, the next attempt mostly came too late to help.
+const WAITS: u32 = 4;
 const LEAST: Duration = Duration::from_secs(1);
 /// The same as long as nobody knows what is usual, as for a single file.
 const UNKNOWN: Duration = Duration::from_secs(5);

@@ -197,7 +197,7 @@ these parts, syq sends them again, twice at most.
 
 Now and then, a service has all of a file but never answers. If a copy to AWS,
 Cloudflare R2, Google Cloud Storage or Tigris only waits for such files, syq may
-send them a second time: after ten times as long as usual, and at least a
+send them a second time: after four times as long as usual, and at least a
 second, or after 5 seconds if it doesn't know what's usual. If there's still no
 answer, the file counts as failed after as long as a [part](#retries), and the
 usual retries follow. With `--s3-retries 0`, it fails for good.

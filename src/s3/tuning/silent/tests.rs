@@ -174,7 +174,7 @@ async fn a_file_that_gets_no_answer_has_a_second_attempt() {
         (50, USUAL, 1000),
         (50, Duration::from_millis(20), 1000),
         // So long is usual there.
-        (50, Duration::from_millis(400), 4000),
+        (50, Duration::from_millis(400), 1600),
         (1, USUAL, 1000),
         // Nobody knows what is.
         (0, USUAL, 5000),
@@ -289,7 +289,7 @@ async fn an_upload_fails_if_no_attempt_is_answered_for_long() {
         (others(80), 0, Some(1), 30),
         (others(80), 1, Some(1), 60),
         (others(80), last, Some(1), 1200),
-        (others(2000), 0, Some(20), 30),
+        (others(2000), 0, Some(8), 30),
         // It is over before there would be another attempt.
         (others(8000), 0, None, 32),
         (others(50_000), 0, None, 200),
