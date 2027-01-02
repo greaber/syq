@@ -4,8 +4,11 @@ mod authorization;
 mod window;
 pub(crate) use super::tuning::connection_room;
 use super::{
-    checksum::Algorithm, client, file_body, multipart, source_version::SourceVersion, tuning,
-    Options,
+    checksum::Algorithm,
+    client, copy_id, file_body, multipart,
+    source_version::SourceVersion,
+    transfer::{because, could_not, not_new},
+    tuning, Options,
 };
 use crate::descriptor_copy::batch::BYTES as SHORT;
 use crate::descriptor_copy::fd::{Descriptor, Source};
@@ -22,7 +25,7 @@ use futures_util::{
     FutureExt, StreamExt, TryFutureExt, TryStreamExt,
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
         Arc,
@@ -751,7 +754,7 @@ fn comparison_digest(plan: &Plan<'_>, data: &[u8]) -> Option<String> {
     })
 }
 
-fn upload_metadata(plan: &Plan<'_>) -> Option<std::collections::HashMap<String, String>> {
+fn upload_metadata(plan: &Plan<'_>) -> Option<HashMap<String, String>> {
     let controls = plan.controls;
     plan.source_meta
         .clone()
@@ -786,6 +789,18 @@ fn upload_metadata(plan: &Plan<'_>) -> Option<std::collections::HashMap<String, 
             }
             .encode()
         })
+}
+
+/// The `metadata` of an object that also has its `own` [`copy_id`].
+fn marked(
+    metadata: &Option<HashMap<String, String>>,
+    own: Option<&str>,
+) -> Option<HashMap<String, String>> {
+    let mut fields = metadata.clone();
+    if own.is_some() {
+        copy_id::mark(fields.get_or_insert_default(), own);
+    }
+    fields
 }
 
 enum Body {
@@ -861,21 +876,12 @@ async fn upload(
 ) -> Result<()> {
     let controls = plan.controls;
     let options = &plan.options;
-    let mut metadata = match prepared {
+    let metadata = match prepared {
         Some(Prepared::Upload { metadata, .. }) => metadata,
         _ => upload_metadata(plan),
     };
     let marks = must_create(plan) && plan.session.authorization.is_none();
-    let own = marks.then(super::copy_id::random).flatten();
-    if let Some(own) = &own {
-        let fields = metadata.get_or_insert_default();
-        fields.insert(super::copy_id::FIELD.to_owned(), own.clone());
-    }
-    // Only if an earlier attempt may have done so, which is then there.
-    let created = |maybe: bool| {
-        let own = own.as_deref().filter(|_| maybe);
-        super::copy_id::find(client, &options.bucket, &plan.key, own)
-    };
+    let mut own = marks.then(copy_id::random).flatten();
 
     let size = usize::try_from(options.part_size)?;
     // An offline stream's bytes are unknown when signing. Content-MD5 can
@@ -933,12 +939,13 @@ async fn upload(
             .send(
                 async { Ok(digest(Algorithm::Md5, &first).await?.unwrap()) },
                 |content_md5| {
-                    let (metadata, checksum, unsure) = (&metadata, &checksum, &unsure);
+                    let fields = marked(&metadata, own.as_deref());
+                    let (checksum, unsure) = (&checksum, &unsure);
                     let body = ByteStream::new(file_body::part(&first));
                     async move {
                         let put = client
                             .put_object()
-                            .set_metadata(metadata.clone())
+                            .set_metadata(fields)
                             .bucket(&options.bucket)
                             .key(&plan.key)
                             .set_checksum_sha256(
@@ -974,12 +981,12 @@ async fn upload(
                     metadata_update,
                 ))
                 .await?;
-            } else if !refused || created(unsure.any()).await.is_none() {
+            } else {
                 let error = anyhow::Error::new(error.into_service_error()).context("upload object");
-                return Err(match refused {
-                    true => super::transfer::not_new(error, unsure.any()),
-                    false => error,
-                });
+                if !refused {
+                    return Err(error);
+                }
+                created(client, plan, own.as_deref(), unsure.any(), error).await?;
             }
         }
         controls.add_bytes(length);
@@ -993,9 +1000,11 @@ async fn upload(
         id.clone()
     } else {
         let new = multipart::New::of(options, &plan.key, must_be_new(plan))?;
+        // Under a temporary name, somebody else could copy it.
+        own = own.filter(|_| new.key == plan.key);
         let create = client
             .create_multipart_upload()
-            .set_metadata(metadata.clone())
+            .set_metadata(marked(&metadata, own.as_deref()))
             .bucket(&options.bucket)
             .key(&new.key)
             .set_checksum_algorithm(
@@ -1115,14 +1124,11 @@ async fn upload(
                 false => other.context(format!("{error:#}")),
             })?;
             plan.session.abort(&plan.key, &id).await?;
-        } else if created(doubt.as_ref().is_some_and(multipart::Doubt::maybe_done))
-            .await
-            .is_none()
-        {
-            return Err(match doubt {
-                Some(doubt) => super::transfer::not_new(error, doubt.maybe_done()),
-                None => error,
-            });
+        } else {
+            let Some(doubt) = doubt else {
+                return Err(error);
+            };
+            created(client, plan, own.as_deref(), doubt.maybe_done(), error).await?;
         }
     }
     *upload_id = None;
@@ -1150,6 +1156,27 @@ fn protects_existing(plan: &Plan<'_>) -> bool {
     )
 }
 
+/// The service has refused an object that must be new with this `error`. Look whether an earlier
+/// attempt has created what is there, if one may have, and its [`copy_id`] tells.
+async fn created(
+    client: &Client,
+    plan: &Plan<'_>,
+    own: Option<&str>,
+    maybe_own: bool,
+    error: anyhow::Error,
+) -> Result<()> {
+    let Some(own) = own.filter(|_| maybe_own) else {
+        return Err(not_new(error, maybe_own));
+    };
+    let head = client::head_output(client, &plan.options.bucket, &plan.key, None);
+    match plan.session.window.request(head).await {
+        Ok(head) if copy_id::is_on(head.as_ref(), own) => Ok(()),
+        // It is somebody else's.
+        Ok(_) => Err(not_new(error, false)),
+        Err(look) => Err(not_new(because(error, &could_not(&look), false), maybe_own)),
+    }
+}
+
 /// Whether what is there is an error, also if it is the same.
 fn must_create(plan: &Plan<'_>) -> bool {
     is_new(plan) || plan.controls.metadata.if_exists == Some(crate::cli::IfExists::Error)
@@ -1165,7 +1192,7 @@ async fn accept_existing(
     client: &Client,
     plan: &Plan<'_>,
     parts: &[(Option<String>, u64)],
-    desired: Option<&std::collections::HashMap<String, String>>,
+    desired: Option<&HashMap<String, String>>,
     metadata_update: &mut Option<Box<super::metadata_copy::Prepared>>,
 ) -> Result<()> {
     use tokio::io::AsyncReadExt;
@@ -1335,8 +1362,8 @@ fn metadata_copy_limit(plan: &Plan<'_>) -> u64 {
 fn metadata_update_fields(
     plan: &Plan<'_>,
     head: &aws_sdk_s3::operation::head_object::HeadObjectOutput,
-    desired: Option<&std::collections::HashMap<String, String>>,
-) -> Result<Option<std::collections::HashMap<String, String>>> {
+    desired: Option<&HashMap<String, String>>,
+) -> Result<Option<HashMap<String, String>>> {
     let flags = metadata_update_flags(plan);
     if flags == 0 {
         return Ok(None);

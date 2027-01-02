@@ -393,8 +393,8 @@ fn google_is_known_however_it_is_named() {
     }
 }
 
-/// A repeated request gets the same answer about the upload. One that finds the object there can
-/// only tell who made it if that has an ID.
+/// A repeated request gets the same answer about the upload, but one that finds the
+/// object there cannot tell who made it.
 #[test]
 fn a_lost_answer_leaves_nothing_behind() {
     let ours = contents(BIG);
@@ -408,9 +408,41 @@ fn a_lost_answer_leaves_nothing_behind() {
             }
             let output = google.copy(from, &["--s3-retries", "src=2", "--as-new"]);
             let case = format!("{from:?} {copy}\n{}", output_text(&output));
-            let knows = matches!(from, From::File | From::Stream);
-            assert_eq!(output.status.success(), !copy || knows, "{case}");
+            assert_eq!(output.status.success(), !copy, "{case}");
             assert!(google.target().body == ours, "{case}");
+            google.assert_only_target(&case);
+        }
+    }
+}
+
+/// Somebody else can copy the temporary object to its name, with all that goes with it. Then it is
+/// not the copy that has created it, also if that gets no answer at first.
+#[test]
+fn whoever_copies_the_temporary_object_has_created_the_new_one() {
+    static REFUSED: AtomicBool = AtomicBool::new(false);
+    let first_copy: Requests = |request| {
+        request.method == "PUT" && request.key == TARGET && !REFUSED.swap(true, Ordering::SeqCst)
+    };
+    for from in [From::File, From::Stream] {
+        for policy in [POLICIES[1], POLICIES[3]] {
+            REFUSED.store(false, Ordering::SeqCst);
+            let google = Google::holding(&contents(BIG));
+            {
+                let mut faults = google.store.faults.lock().unwrap();
+                faults.before_rename = Some(|state| {
+                    let mut all = state.objects.iter();
+                    let (_, temporary) = all.find(|((_, key), _)| is_temporary(key)).unwrap();
+                    let copy = temporary.clone();
+                    let id = ("backup".to_owned(), TARGET.to_owned());
+                    state.objects.insert(id, copy);
+                });
+                faults.fails_condition = Some((first_copy, 503));
+            }
+            let options = [&["--s3-retries", "src=2"], policy].concat();
+            let output = google.copy(from, &options);
+            let case = format!("{from:?} {policy:?}\n{}", output_text(&output));
+            assert!(REFUSED.load(Ordering::SeqCst), "{case}");
+            assert!(!output.status.success(), "{case}");
             google.assert_only_target(&case);
         }
     }

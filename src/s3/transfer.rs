@@ -26,6 +26,7 @@ use super::{
     admission::{parallel, parallel_waiting, Spread, Waiting},
     checksum::{Algorithm, ComparisonAlgorithm, ComparisonDigest},
     client::{self, Metadata, Object, ObjectKind},
+    copy_id,
     file_body::SentSum,
     listing::engine::Page,
     local::{self, Destination, Source},
@@ -46,7 +47,9 @@ use crate::{
     transfer::{lookalikes, CopyProblem},
 };
 use anyhow::{bail, Context, Result};
-use aws_sdk_s3::{primitives::ByteStream, types::CompletedPart, Client};
+use aws_sdk_s3::{
+    operation::head_object::HeadObjectOutput, primitives::ByteStream, types::CompletedPart, Client,
+};
 use discovery::{Discovery, Listed};
 use early_start::{Contents, EarlyStart, Planned};
 use futures_util::{
@@ -429,6 +432,8 @@ struct Refused {
     error: anyhow::Error,
     /// An earlier attempt may have been stored, though syq knows of no answer that says so.
     maybe_own: bool,
+    /// The [ID](copy_id) of the object then, if it has one.
+    copy_id: Option<String>,
     /// The upload whose parts a rerun would use.
     recorded: Option<String>,
     /// How many bytes of it count as sent and as unchanged.
@@ -449,23 +454,20 @@ fn or_own(error: anyhow::Error, maybe: bool) -> anyhow::Error {
     }
 }
 /// The same of an `error` because of which something `says` that it did not work.
-fn because(error: anyhow::Error, says: &str, maybe_own: bool) -> anyhow::Error {
+pub(super) fn because(error: anyhow::Error, says: &str, maybe_own: bool) -> anyhow::Error {
     match maybe_own {
         true => error.context(format!("{says}; {OWN}")),
         false => error.context(says.to_owned()),
     }
 }
+/// What to say if something else failed `then`.
+pub(super) fn could_not(then: &anyhow::Error) -> String {
+    format!("could not go on after that ({then:#})")
+}
 /// The service refused to store an object that must be new. That does not prove that there is one.
 pub(super) fn not_new(error: anyhow::Error, maybe_own: bool) -> anyhow::Error {
     let says = "could not be created as a new object, as something may have its name";
     because(error, says, maybe_own)
-}
-
-/// The metadata of an object with this [ID](super::copy_id).
-fn with_id(metadata: &Metadata, id: Option<&str>) -> HashMap<String, String> {
-    let mut fields = metadata.encode();
-    fields.extend(id.map(|id| (super::copy_id::FIELD.to_owned(), id.to_owned())));
-    fields
 }
 
 /// What was read of a source directory before its turn in the plan.
@@ -498,9 +500,6 @@ struct UploadState {
     algorithm: Algorithm,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     part_key: Option<Key>,
-    /// That of the [object](super::copy_id), if it has one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    copy_id: Option<String>,
     // Comes last: `State::add` adds parts at the end of the record.
     #[serde(default)]
     completed: BTreeMap<i32, UploadedPart>,
@@ -2602,7 +2601,7 @@ impl Engine {
         key: &str,
         ask_checksums: bool,
         unresolved: Option<usize>,
-    ) -> Result<Option<aws_sdk_s3::operation::head_object::HeadObjectOutput>> {
+    ) -> Result<Option<HeadObjectOutput>> {
         let permit = self.tuning.requests.acquire().await;
         let head = || {
             client::head_output(
@@ -2660,6 +2659,18 @@ impl Engine {
         multipart_files: usize,
         position: Option<usize>,
     ) -> Result<UploadPreparation> {
+        self.prepare_known(source, listed, multipart_files, position, None)
+            .await
+    }
+    /// The same if a request has just told what is there, and that is `known`.
+    async fn prepare_known(
+        self: &Arc<Self>,
+        source: Source,
+        listed: Listed,
+        multipart_files: usize,
+        position: Option<usize>,
+        known: Option<Option<HeadObjectOutput>>,
+    ) -> Result<UploadPreparation> {
         let listed = self.or_absent(listed);
         if (self.args.ignore_existing && matches!(listed, Listed::Present(_) | Listed::Copied(_)))
             || (self.args.existing && listed == Listed::Absent)
@@ -2696,6 +2707,8 @@ impl Engine {
         }
         let head = if listed == Listed::Absent || remembered.is_some() {
             None
+        } else if let Some(known) = known {
+            known
         } else {
             // A check is a request like any other: the request limit bounds
             // it, and its completion counts as progress. Ask for full-object
@@ -3167,15 +3180,33 @@ impl Engine {
     /// alone does not prove that there is anything: a proxy or a rule of the bucket can answer the
     /// same, and an upload can be gone because somebody has cancelled it.
     async fn settle_refused(self: &Arc<Self>, refused: Refused) -> Result<Outcome> {
-        let (error, maybe_own) = (refused.error, refused.maybe_own);
+        let (error, mut maybe_own) = (refused.error, refused.maybe_own);
         let key = refused.source.key.clone();
+        let mut known = None;
+        if let Some(id) = refused.copy_id {
+            let head = match self.upload_head(&key, false, None).await {
+                Ok(head) => head,
+                Err(look) => {
+                    let error = because(error, &could_not(&look), false);
+                    return Err(not_new(error, maybe_own));
+                }
+            };
+            if copy_id::is_on(head.as_ref(), &id) {
+                refused.source.open()?;
+                let size = refused.source.object_size();
+                self.progress.add_bytes(size);
+                return Ok(Outcome::Copied(size));
+            }
+            // So it is somebody else's.
+            (known, maybe_own) = (Some(head), false);
+        }
         if self.target_is_new() {
-            // Nothing tells who has stored it, also if it is the same: others can have wanted to be
-            // the first with this file.
+            // Nothing else tells who has stored it, also if it is the same: others can have wanted
+            // to be the first with this file.
             return Err(not_new(error, maybe_own));
         }
         let recorded = refused.recorded.as_ref();
-        let there = self.prepare_upload(refused.source, Listed::Unknown, 1, None);
+        let there = self.prepare_known(refused.source, Listed::Unknown, 1, None, known);
         let settled = match there.await {
             Ok(settled) => settled,
             // It may have been compared, and then it is not this file.
@@ -3184,10 +3215,7 @@ impl Engine {
                 return Err(or_own(found, maybe_own && error));
             }
             // Syq may not be allowed to look, for example.
-            Err(then) => {
-                let says = format!("could not go on after that ({then:#})");
-                return Err(because(error, &says, maybe_own));
-            }
+            Err(then) => return Err(because(error, &could_not(&then), maybe_own)),
         };
         let forget_counted = || {
             let (sent, unchanged) = refused.counted;
@@ -3302,7 +3330,7 @@ impl Engine {
                 && if_silent == IfSilent::GoesTwice
                 && size >= WITH_CONDITION
                 && self.refuses_late_uploads();
-            let etag = loop {
+            let sent = loop {
                 let sent = request.send(
                     async {
                         let body = request_payload(payload.look().as_ref(), &source).await?;
@@ -3310,7 +3338,7 @@ impl Engine {
                     },
                     |content_md5: Option<String>| {
                         let (source, payload, metadata) = (&source, &payload, &metadata);
-                        let (id, unsure) = (id.as_deref(), &unsure);
+                        let (id, unsure) = (&id, &unsure);
                         let only_new = must_be_new || on_condition;
                         let send = move |report: super::tuning::Report| {
                             let content_md5 = content_md5.clone();
@@ -3326,6 +3354,8 @@ impl Engine {
                                     payload => upload_body(&payload, 0, size, None),
                                 });
                                 self.pace(size).await?;
+                                let mut fields = metadata.encode();
+                                copy_id::mark(&mut fields, id.as_deref());
                                 let put = self
                                     .client
                                     .put_object()
@@ -3337,7 +3367,7 @@ impl Engine {
                                         algorithm.header(Algorithm::Sha256, checksum),
                                     )
                                     .set_content_md5(content_md5)
-                                    .set_metadata(Some(with_id(metadata, id)))
+                                    .set_metadata(Some(fields))
                                     .set_if_none_match(only_new.then(|| "*".into()))
                                     .customize()
                                     .config_override(super::client::upload_config())
@@ -3362,25 +3392,21 @@ impl Engine {
                     }
                     Err(error) if must_be_new && super::tuning::fails_condition(&error) => {
                         let maybe_own = unsure.any();
-                        let id = id.as_deref().filter(|_| maybe_own);
-                        let own = self.created(&source.key, id).await;
-                        if own.is_some() {
-                            break own;
-                        }
                         return Ok(Sent::Refused(Box::new(Refused {
                             source,
                             error: client::put_error(error),
                             maybe_own,
+                            copy_id: id.filter(|_| maybe_own),
                             recorded: None,
                             counted: (0, 0),
                         })));
                     }
-                    sent => break sent.map_err(client::put_error)?.e_tag,
+                    sent => break sent.map_err(client::put_error)?,
                 }
             };
             slot.completed(size);
             self.progress.add_bytes(size);
-            etag
+            sent.e_tag
         } else {
             let PreparedMultipart {
                 recorded,
@@ -3643,7 +3669,7 @@ impl Engine {
                 completed.sort_by_key(|p| p.part_number());
                 let completing = self.tuning.service_clock();
                 let mut resends = 2;
-                let etag = loop {
+                let answer = loop {
                     self.check_cancelled()?;
                     // The parts' bodies checked the opened file after reading it;
                     // check the selected path too before publishing them.
@@ -3664,18 +3690,11 @@ impl Engine {
                     if !unknown || doubtful.is_empty() || resends == 0 {
                         let error = result.as_ref().err().filter(|_| must_be_new);
                         if error.is_some_and(|error| doubt.may_be_taken(error)) {
-                            let maybe_own = doubt.maybe_done();
-                            let id = upload.copy_id.as_deref().filter(|_| maybe_own);
-                            let own = self.created(&source.key, id).await;
-                            if own.is_some() {
-                                break own;
-                            }
-                            let _ = refused.set(maybe_own);
+                            let _ = refused.set(doubt.maybe_done());
                         }
                         break result
                             .map_err(|e| client::request_error("S3 CompleteMultipartUpload", e))
-                            .context("complete multipart upload; rerun the command to recover")?
-                            .e_tag;
+                            .context("complete multipart upload; rerun the command to recover")?;
                     }
                     resends -= 1;
                     // If one fails, no other begins, and those in flight end before an
@@ -3697,7 +3716,7 @@ impl Engine {
                         }
                     }
                 };
-                Ok((etag, completing))
+                Ok((answer.e_tag, completing))
             }
             .await;
             if result.is_err() && !state.has_record() {
@@ -3711,6 +3730,7 @@ impl Engine {
                         source,
                         error,
                         maybe_own,
+                        copy_id: None,
                         recorded: state.has_record().then(|| upload.upload_id.clone()),
                         counted: (sent, unchanged),
                     })));
@@ -3739,15 +3759,10 @@ impl Engine {
     fn must_create(&self) -> bool {
         self.target_is_new() || self.args.copy_policy.if_exists == Some(crate::cli::IfExists::Error)
     }
-    /// An [ID](super::copy_id) for an object that syq has to know as its own. Another machine that
-    /// signs has to approve all that an upload says, and syq could not look for the object then.
+    /// An [ID](copy_id) for an object in a single request that syq has to know as its own.
     fn copy_id(&self) -> Option<String> {
         let marks = self.must_create() && self.authorization.is_none();
-        marks.then(super::copy_id::random).flatten()
-    }
-    /// The ETag of what is at `key`, if an earlier attempt at the object with this `id` made that.
-    async fn created(&self, key: &str, id: Option<&str>) -> Option<String> {
-        super::copy_id::find(&self.client, &self.options.bucket, key, id).await
+        marks.then(copy_id::random).flatten()
     }
     /// What becomes of a file that the service does not answer.
     fn if_silent(&self) -> IfSilent {
@@ -3974,13 +3989,12 @@ impl Engine {
             old
         } else {
             let new = multipart::New::of(&self.options, &source.key, must_be_new)?;
-            let id = self.copy_id();
             let output = self
                 .client
                 .create_multipart_upload()
                 .bucket(&self.options.bucket)
                 .key(&new.key)
-                .set_metadata(Some(with_id(metadata, id.as_deref())))
+                .set_metadata(Some(metadata.encode()))
                 .set_checksum_algorithm(
                     algorithm
                         .is_sha256()
@@ -3997,7 +4011,6 @@ impl Engine {
                 digest,
                 part_size,
                 metadata: metadata.clone(),
-                copy_id: id,
                 upload_id: new.id(output.upload_id().context("S3 omitted upload ID")?),
                 algorithm,
                 completed: BTreeMap::new(),

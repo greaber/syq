@@ -24,7 +24,9 @@ fn bucket<T>(with: impl FnOnce(&mut Bucket) -> T) -> T {
 /// - `lost` and `busy` store it, and close the connection or fail;
 /// - `silent` and `mute` store it as well, and do not answer while the connection is open. Nobody may
 ///   look what is there of `mute`;
-/// - `later` says that something is there, though nothing is, and the second attempt is like `lost`;
+/// - `race` and `unclear` wait for two copies, and are then like `lost` for the first one. The other
+///   one finds something there, or fails once before;
+/// - `cloned` waits until another run has completed the same upload, and fails then;
 /// - `done` stores it and says that the upload in parts is gone;
 /// - `vanished` is like `lost`, but the service says later that the upload in parts is gone;
 /// - `missed` closes the connection, and somebody else stores another file;
@@ -62,6 +64,12 @@ pub(super) fn serve(
         meta.map(|(n, v)| (n.clone(), v.clone()))
             .collect::<Vec<_>>()
     };
+    let ends = method == "POST" && query.contains("uploadId=");
+    let puts = method == "PUT" && !query.contains("partNumber=");
+    if (ends || puts) && waits_for_another(&key) {
+        let error = b"<Error><Code>SlowDown</Code></Error>";
+        return reply(socket, 503, &[], error, false);
+    }
     let mut bucket = BUCKET.lock().unwrap_or_else(|e| e.into_inner());
     let Bucket {
         objects,
@@ -196,7 +204,8 @@ pub(super) fn serve(
             // That of new metadata replaces the object.
             let new = headers.get("if-none-match").map(|v| &**v) == Some("*");
             assert!(new || key.ends_with("metadata") && *attempt > 1);
-            let first = *attempt == 1;
+            let attempt = *attempt;
+            let first = attempt == 1;
             let theirs = || (b"theirs".to_vec(), Vec::new());
             if first && fate(&["other", "missed", "quiet"]) {
                 objects.insert(key.clone(), theirs());
@@ -214,7 +223,11 @@ pub(super) fn serve(
                 let error = b"<Error><Code>NoSuchUpload</Code></Error>";
                 return reply(socket, 404, &[], error, false);
             }
-            if fate(&["never"]) || first && fate(&["later"]) {
+            if fate(&["unclear"]) && attempt == 2 && objects.contains_key(&key) {
+                let error = b"<Error><Code>SlowDown</Code></Error>";
+                return reply(socket, 503, &[], error, false);
+            }
+            if fate(&["never"]) {
                 return reply(socket, 412, &[], refusal, false);
             }
             if first && fate(&["lapsed", "unseen"]) {
@@ -250,9 +263,10 @@ pub(super) fn serve(
                 false => (body, meta()),
             };
             objects.insert(key.clone(), object);
-            if first && fate(&["lost", "vanished", "blind", "record", "running"])
-                || fate(&["later"])
-            {
+            let lost = [
+                "lost", "vanished", "blind", "record", "running", "race", "unclear",
+            ];
+            if (first || !fate(&["lost"])) && fate(&lost) && attempt <= 2 {
                 return;
             }
             if first && fate(&["silent", "mute"]) {
@@ -281,6 +295,30 @@ pub(super) fn serve(
 }
 fn xml(socket: &mut TcpStream, body: &str) {
     reply(socket, 200, &[], body.as_bytes(), false);
+}
+
+/// How often each name was to be given so far, for those that wait for each other.
+static CAME: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+/// Wait for another copy, if the `fate` of an object asks for that. True if this attempt is then to
+/// fail, as the other copy has done all.
+fn waits_for_another(key: &str) -> bool {
+    let fate = |fate: &str| key.starts_with(fate);
+    if !(fate("race") || fate("unclear") || fate("cloned")) {
+        return false;
+    }
+    let came = || CAME.lock().unwrap().get(key).copied().unwrap_or_default();
+    let first = came() == 0;
+    *CAME.lock().unwrap().entry(key.into()).or_default() += 1;
+    let waits = || match fate("cloned") {
+        true => first && bucket(|bucket| !bucket.objects.contains_key(key)),
+        false => came() < 2,
+    };
+    let began = std::time::Instant::now();
+    while waits() {
+        assert!(began.elapsed() < Duration::from_secs(20), "{key} is alone");
+        thread::sleep(Duration::from_millis(5));
+    }
+    fate("cloned") && first
 }
 
 /// Another copy has the lock of the record, or the record now names another upload.
@@ -375,7 +413,9 @@ fn refused(
     // So it does if syq may not look.
     let looks = policy != ["--as-new"];
     let blind = matches!(fate, "blind" | "mute") || fate == "unseen" && says.is_some();
-    assert_eq!(text.contains(WHY), blind && looks, "{case}");
+    // One that must be new only looks for an ID.
+    let asks = looks || pipe || size == SINGLE;
+    assert_eq!(text.contains(WHY), blind && asks, "{case}");
     assert!(!text.contains(WHY) || text.contains("403"), "{case}");
     let bucket = BUCKET.lock().unwrap_or_else(|e| e.into_inner());
     let bucket = bucket.as_ref().unwrap();
@@ -385,7 +425,8 @@ fn refused(
     let id = fields.and_then(|fields| fields.iter().find(id));
     // Only those have one that syq has to know as its own.
     let creates = matches!(policy, ["--as-new"] | ["--if-exists=error"]);
-    let marked = creates && contents == Some(size) || matches!(fate, "same" | "size");
+    let marks = creates && (pipe || size == SINGLE);
+    let marked = marks && contents == Some(size) || matches!(fate, "same" | "size");
     assert_eq!(id.is_some(), marked, "{case}");
     assert!(id.is_none_or(|(_, id)| id.len() == 16), "{id:?}");
     let expected = match fate {
@@ -443,6 +484,9 @@ fn each(size: usize) {
     let exists = Some("destination already exists");
     let raw = Some("PreconditionFailed");
     let new = Some(NEW);
+    // Those in parts have no ID, and nobody knows whose they are.
+    let parts = size == PARTS;
+    let (there, refused_new) = (exists.filter(|_| parts), new.filter(|_| parts));
     thread::scope(|scope| {
         let lapsed = (size == PARTS).then_some("NoSuchUpload");
         for (policy, cases) in [
@@ -487,10 +531,10 @@ fn each(size: usize) {
             (
                 &["--if-exists=error"],
                 [
-                    ("lost", None, false),
-                    ("vanished", None, false),
-                    ("busy", None, false),
-                    ("missed", exists, true),
+                    ("lost", there, parts),
+                    ("vanished", there, parts),
+                    ("busy", there, parts),
+                    ("missed", exists, parts),
                     ("other", exists, false),
                     ("quiet", exists, false),
                     ("gone", None, false),
@@ -498,18 +542,18 @@ fn each(size: usize) {
                     ("lapsed", None, false),
                     ("unseen", lapsed, lapsed.is_some()),
                     ("absent", lapsed, false),
-                    ("same", exists, true),
-                    ("size", exists, true),
+                    ("same", exists, parts),
+                    ("size", exists, parts),
                     ("blind", raw, true),
                 ],
             ),
             (
                 &["--as-new"],
                 [
-                    ("lost", None, false),
-                    ("vanished", None, false),
-                    ("busy", None, false),
-                    ("missed", new, true),
+                    ("lost", refused_new, parts),
+                    ("vanished", refused_new, parts),
+                    ("busy", refused_new, parts),
+                    ("missed", new, parts),
                     ("other", new, false),
                     ("quiet", new, false),
                     ("gone", new, false),
@@ -517,8 +561,8 @@ fn each(size: usize) {
                     ("lapsed", lapsed.and(new), lapsed.is_some()),
                     ("unseen", lapsed.and(new), lapsed.is_some()),
                     ("absent", lapsed, false),
-                    ("same", new, true),
-                    ("size", new, true),
+                    ("same", new, parts),
+                    ("size", new, parts),
                     ("blind", new, true),
                 ],
             ),
@@ -535,7 +579,8 @@ fn each(size: usize) {
         ids.map(|(_, id)| id.clone()).collect::<Vec<_>>()
     });
     let different: std::collections::BTreeSet<_> = ids.iter().collect();
-    assert!(ids.len() > 1 && different.len() == ids.len(), "{ids:?}");
+    assert!(size == PARTS || ids.len() > 1, "{ids:?}");
+    assert_eq!(different.len(), ids.len(), "{ids:?}");
 }
 
 #[test]
@@ -569,6 +614,8 @@ fn a_stream_that_was_stored_without_an_answer_is_what_is_found_there() {
             (error, "vanished", None, false),
             (error, "other", Some(NEW), false),
             (error, "quiet", Some(NEW), false),
+            (error, "same", Some(NEW), false),
+            (new, "same", Some(NEW), false),
             (new, "lost", None, false),
             (new, "blind", Some(NEW), true),
             (new, "other", Some(NEW), false),
@@ -725,54 +772,101 @@ fn parts_of_an_earlier_copy_count_once() {
     assert_eq!(all["bytes_transferred"], 0, "{all}");
 }
 
-/// The object of a resumed upload has the ID that the first run gave it.
-#[test]
-fn a_rerun_knows_the_object_of_its_upload() {
-    let temp = test_support::tempdir().unwrap();
-    std::fs::write(temp.path().join("file"), vec![b'x'; PARTS]).unwrap();
-    let server = Server::start("refused-repeats");
-    for succeeds in [false, true] {
-        let output = server
-            .command_with_retries(temp.path(), 2)
-            .args(["--s3-endpoint", &server.address, "file"])
-            .args(["--to", "s3://bucket", "--as-new", "later"])
-            .capture_output()
-            .unwrap();
-        let text = output_text(&output);
-        assert_eq!(output.status.success(), succeeds, "{text}");
-        assert!(succeeds || text.contains(NEW), "{text}");
-        bucket(|bucket| assert_eq!(bucket.begun, 1, "{text}"));
-    }
+/// A copy of `size` bytes with `options`, from a file or as a stream.
+fn start(
+    server: &Server,
+    temp: &std::path::Path,
+    (size, pipe): (usize, bool),
+    options: &[&str],
+) -> std::process::Child {
+    let file = temp.join("file");
+    std::fs::write(&file, vec![b'x'; size]).unwrap();
+    // It is the same file each time.
+    let time = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let opened = std::fs::File::options().write(true).open(&file).unwrap();
+    opened.set_modified(time).unwrap();
+    let source: &[&str] = if pipe { &["--src-fd", "0"] } else { &["file"] };
+    server
+        .command_with_retries(temp, 2)
+        .args(["--s3-endpoint", &server.address])
+        .args(source)
+        .args(["--to", "s3://bucket"])
+        .args(options)
+        .env("XDG_CACHE_HOME", temp.join("cache"))
+        .stdin(std::fs::File::open(file).unwrap())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn_guarded()
+        .unwrap()
 }
 
-/// Two machines want to create the same object from the same file. Only one of them does, also if
-/// it gets no answer to that at first. So a program can use it as a lock.
+/// Two machines want to create the same object from the same file, and both get to the upload. Only
+/// one of them creates it, and knows that also if its answer gets lost. So a program can use it as
+/// a lock. The other one can also have doubts, and then finds that it is not its own.
 #[test]
 fn only_one_of_two_copies_creates_an_object() {
     let server = Server::start("refused-repeats");
-    for size in [SINGLE, PARTS] {
-        for policy in [&["--as-new"][..], &["--if-exists=error", "--as"]] {
-            let copies = [(); 2].map(|()| {
-                let temp = test_support::tempdir().unwrap();
-                std::fs::write(temp.path().join("file"), vec![b'x'; size]).unwrap();
-                let key = format!("lost-{size}-{}", policy.len());
-                let copy = server
-                    .command_with_retries(temp.path(), 2)
-                    .args(["--s3-endpoint", &server.address, "file"])
-                    .args(["--to", "s3://bucket"])
-                    .args(policy)
-                    .arg(key)
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped())
-                    .spawn_guarded()
-                    .unwrap();
-                (copy, temp)
-            });
-            let ends = copies.map(|(copy, _temp)| copy.wait_with_output().unwrap());
-            let texts = ends.each_ref().map(output_text);
-            let created = ends.iter().filter(|end| end.status.success()).count();
-            assert_eq!(created, 1, "{size} {policy:?} {texts:?}");
+    thread::scope(|scope| {
+        for (size, pipe) in [
+            (SINGLE, false),
+            (PARTS, false),
+            (SINGLE, true),
+            (PARTS, true),
+        ] {
+            for policy in [&["--as-new"][..], &["--if-exists=error", "--as"]] {
+                for fate in ["race", "unclear"] {
+                    let server = &server;
+                    scope.spawn(move || {
+                        let key = format!("{fate}-{size}-{pipe}-{}", policy.len());
+                        let options = [policy, &[&key]].concat();
+                        let copies = [(); 2].map(|()| {
+                            let temp = test_support::tempdir().unwrap();
+                            (start(server, temp.path(), (size, pipe), &options), temp)
+                        });
+                        let ends = copies.map(|(copy, _temp)| copy.wait_with_output().unwrap());
+                        let texts = ends.each_ref().map(output_text);
+                        let created = ends.iter().filter(|end| end.status.success()).count();
+                        // Nobody knows who has completed a file in parts.
+                        let known = pipe || size == SINGLE;
+                        assert_eq!(created, usize::from(known), "{key} {texts:?}");
+                        let claims = texts.iter().filter(|text| text.contains(OWN)).count();
+                        assert!(!known || claims == 0, "{key} {texts:?}");
+                    });
+                }
+            }
         }
+    });
+}
+
+/// Another run can go on with an upload in parts, by way of a copy of its recovery record, and
+/// complete it while the first one still has doubts. Then only that one has created the object.
+#[test]
+fn a_clone_that_completes_an_upload_is_the_only_one_to_create_it() {
+    let server = Server::start("refused-repeats");
+    for policy in [&["--as-new"][..], &["--if-exists=error", "--as"]] {
+        let key = format!("cloned-{}", policy.len());
+        let options = [policy, &[&key]].concat();
+        let temps = [(); 2].map(|()| test_support::tempdir().unwrap());
+        let [one, other] = temps.each_ref().map(tempfile::TempDir::path);
+        let first = start(&server, one, (PARTS, false), &options);
+        let began = std::time::Instant::now();
+        while !CAME.lock().unwrap().contains_key(&key) {
+            assert!(began.elapsed() < Duration::from_secs(20));
+            thread::sleep(Duration::from_millis(5));
+        }
+        let (from, to) = (one.join("cache"), other.join("cache"));
+        let cloned = Command::new("cp").arg("-a").arg(from).arg(to).status();
+        assert!(cloned.unwrap().success());
+        let clone = start(&server, other, (PARTS, false), &options);
+        let clone = clone.wait_with_output().unwrap();
+        assert!(clone.status.success(), "{}", output_text(&clone));
+        let first = first.wait_with_output().unwrap();
+        let text = output_text(&first);
+        assert!(!first.status.success(), "{text}");
+        assert!(text.contains(OWN), "{text}");
+        // It was the same upload.
+        let begun = bucket(|bucket| std::mem::take(&mut bucket.begun));
+        assert_eq!(begun, 1);
     }
 }
 

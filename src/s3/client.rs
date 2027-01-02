@@ -1144,7 +1144,9 @@ impl Metadata {
     }
 
     pub fn encode(&self) -> HashMap<String, String> {
-        let mut values = HashMap::from([
+        // With a hash and an ID as well, these would have to move for more room.
+        let mut values = HashMap::with_capacity(12);
+        values.extend([
             (
                 "syq-format".into(),
                 if self.hash.is_some() && !is_blake3(&self.hash_algorithm) {

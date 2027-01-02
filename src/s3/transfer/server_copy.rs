@@ -15,11 +15,10 @@ use aws_sdk_s3::{
 // Compare only fields whose meaning survives a copy. LastModified, encryption,
 // version IDs and ETags are not user metadata, and who has created an object is not either.
 fn same_metadata(a: &HeadObjectOutput, b: &HeadObjectOutput) -> bool {
-    let fields = |head: &HeadObjectOutput| -> BTreeMap<String, String> {
-        let mut fields = head.metadata().cloned().unwrap_or_default();
-        fields.remove(copy_id::FIELD);
-        fields.into_iter().collect()
-    };
+    fn fields(head: &HeadObjectOutput) -> BTreeMap<&String, &String> {
+        let fields = head.metadata().into_iter().flatten();
+        fields.filter(|(name, _)| *name != copy_id::FIELD).collect()
+    }
     fields(a) == fields(b)
         && a.content_type() == b.content_type()
         && a.content_encoding() == b.content_encoding()
