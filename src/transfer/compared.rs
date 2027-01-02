@@ -607,7 +607,7 @@ pub(super) fn compare_ahead(
         match src.peek_scan_part(told.parts, Instant::now() + LOOK_EVERY) {
             PeekedPart::Shown(shown, is_last) => {
                 told.parts += 1;
-                let mut left = 0;
+                let mut left = HashMap::new();
                 for it in shown {
                     match it {
                         Shown::Entry(entry) => {
@@ -620,13 +620,14 @@ pub(super) fn compare_ahead(
                         }
                         Shown::More(directory, names) => {
                             groups.has_more(directory);
-                            left += names;
+                            left.insert(directory, names);
                         }
                     }
                 }
                 // Without room for what is left of large directories, which comes next,
                 // no other one will be complete, either.
-                is_full = !is_last && bytes + left * (bytes / entries.max(1)) >= MOST_BYTES;
+                let left = left.into_values().sum::<usize>() * (bytes / entries.max(1));
+                is_full = !is_last && bytes + left >= MOST_BYTES;
                 if is_last {
                     groups.end();
                 } else if is_full {
@@ -693,6 +694,8 @@ mod tests {
         part: usize,
         late: usize,
         places: usize,
+        /// Of this directory the first part announces more, twice.
+        more: Option<(PathBytes, usize)>,
     }
 
     impl Conn for Peer {
@@ -732,7 +735,10 @@ mod tests {
             let Some(shown) = parts.next() else {
                 return PeekedPart::NotYet;
             };
-            PeekedPart::Shown(shown.iter().map(Shown::Entry).collect(), false)
+            let more = self.more.iter().filter(|_| number == 0);
+            let more = more.map(|(path, names)| Shown::More(path, *names));
+            let more = more.flat_map(|it| [it.clone(), it]);
+            PeekedPart::Shown(shown.iter().map(Shown::Entry).chain(more).collect(), false)
         }
         fn scan(
             &mut self,
@@ -1022,6 +1028,43 @@ mod tests {
         let prepared = PendingReply::Ready(prepared());
         let (_, told) = compare_ahead(&mut src, &mut dst, prepared, &comparing).unwrap();
         assert!(told.is_none() && dst.requests.is_empty());
+    }
+
+    /// A large directory is announced after each part of it, and what is left of it counts
+    /// once.
+    #[test]
+    fn what_is_left_of_a_directory_counts_once() {
+        let comparing = Comparing {
+            rule: RULE,
+            target: b"to",
+            takes: &|_| Takes::It,
+        };
+        let directories = FIRST / GROUP + 1;
+        let mut src = Peer {
+            part: 2,
+            // There is room for these, but not for twice as many.
+            more: Some((PathBytes::new(), MOST_BYTES * 2 / 3 / Entry::FIXED_SIZE)),
+            ..Default::default()
+        };
+        src.scan.push(entry("", Kind::Dir));
+        let name = |directory| format!("{directory:03}");
+        src.scan
+            .extend((0..directories).map(|it| entry(&name(it), Kind::Dir)));
+        for directory in (0..directories).map(name) {
+            let files = (0..GROUP - 1).map(|file| format!("{directory}/{file}"));
+            src.scan.extend(files.map(|file| entry(&file, Kind::File)));
+        }
+        let mut dst = Peer {
+            late: 100_000,
+            places: 4,
+            next: [compared(&[true; FIRST / GROUP])].into(),
+            ..Default::default()
+        };
+        // It goes on until the reply comes.
+        let prepared = PendingReply::Ready(prepared());
+        let (_, told) = compare_ahead(&mut src, &mut dst, prepared, &comparing).unwrap();
+        assert!(told.is_some());
+        assert_eq!(dst.requests.len(), 1);
     }
 
     /// The names of directories count as what the scan has read, and so they do in a
