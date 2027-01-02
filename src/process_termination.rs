@@ -240,6 +240,7 @@ fn terminate(signal: i32) -> ! {
     if running.is_ok() {
         let _ = finished.recv_timeout(cap.saturating_sub(started.elapsed()));
     }
+    crate::conn::ssh_messages::hand_over();
     let _ = signal_hook::low_level::emulate_default_handler(signal);
     // Not reached: each of these signals ends a process by default.
     unsafe { libc::_exit(128 + signal) }

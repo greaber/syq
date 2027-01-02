@@ -39,6 +39,7 @@ pub(crate) use memory::{
     clear as forget_connections, is_on as remembers_connections, Memory, UdpMemory,
 };
 pub(crate) use path::{path_connection, PathConnection};
+pub(crate) mod ssh_messages;
 mod ssh_multiplexer;
 mod tcp_socket;
 mod tested;
@@ -4889,10 +4890,12 @@ impl RemoteSpec {
             {
                 // A failed attempt can still complete on the original login.
                 Stdio::null()
-            } else if (classify || approving.is_some()) && !self.local_process {
+            } else if self.local_process {
+                Stdio::inherit()
+            } else if classify || approving.is_some() {
                 Stdio::piped()
             } else {
-                Stdio::inherit()
+                ssh_messages::for_ssh()
             },
         );
         let mut worker_setup = setups.map(|setups| setups.begin()).transpose()?;
@@ -5041,6 +5044,7 @@ impl RemoteSpec {
                         .ok()
                         .flatten()
                 });
+                ssh_messages::catch_up();
                 if let (Some((_, name)), Some(diagnosis)) = (approving, &diagnosis) {
                     // ssh names the approving machine's entries with a label no
                     // file here has, and suggests fixing this machine's files.

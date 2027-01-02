@@ -1998,6 +1998,8 @@ mod sent_ahead;
 mod snapshots;
 #[path = "local/sparse.rs"]
 mod sparse;
+#[path = "local/ssh_messages.rs"]
+mod ssh_messages;
 #[path = "local/ssh_persistence.rs"]
 mod ssh_persistence;
 #[path = "local/tuning.rs"]

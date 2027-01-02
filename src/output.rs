@@ -368,6 +368,10 @@ pub(crate) fn exit(code: i32) -> ! {
     } else {
         code
     };
+    match code {
+        0 => crate::conn::ssh_messages::catch_up(),
+        _ => crate::conn::ssh_messages::hand_over(),
+    }
     std::process::exit(code)
 }
 

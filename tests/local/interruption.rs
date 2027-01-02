@@ -247,6 +247,13 @@ fn interrupt_staged_small_files(route: &str, signal: i32) {
         // The receiver's cleanup is capped at half a second.
         assert!(elapsed < Duration::from_secs(5), "{case}: took {elapsed:?}");
     }
+    if pushed && signal == libc::SIGKILL {
+        // Its output ends with the coordinator then. Otherwise it only does once the
+        // receiver has cleaned up (`conn::ssh_messages`).
+        wait_until("the remote stages to be removed", || {
+            own_sidecars(&t.path("dst")).is_empty()
+        });
+    }
     assert_eq!(
         own_sidecars(&t.path("dst")),
         Vec::<PathBuf>::new(),
