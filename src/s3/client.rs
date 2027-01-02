@@ -40,12 +40,13 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::atomic::AtomicBool, time::Duration};
 #[cfg(test)]
 pub(super) mod for_tests {
-    pub(in crate::s3) use super::transport::{certified, http_client_for};
+    pub(in crate::s3) use super::transport::{certified, http_client_for, Doubled, NoAnswer};
 }
 use transport::http_client_for;
 pub(super) use transport::{
-    callback_request, is_shortage, let_close, open_to, pile_up, shares_header, shares_upload,
-    source_metadata, used, whole_object, Ahead, Cost, Socket, Waited,
+    callback_request, is_shortage, let_close, open_to, part_try, pile_up, shares_header,
+    shares_upload, source_metadata, used, waited_longest, whole_object, Ahead, Cost, Socket,
+    Waited,
 };
 #[cfg(test)]
 pub(super) use transport::{client_with, http_client, left};
@@ -128,6 +129,14 @@ pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Waiting for S3 response headers must not stall indefinitely. Uploads and
 /// long server-side operations override this per request.
 pub(super) const HEADER_TIMEOUT: Duration = Duration::from_secs(60);
+/// The least for the answer to a part of an upload, from when the service has all of it. Most
+/// answer within seconds, and if one does not, it may take minutes, or never answer.
+pub(super) const PART_TIMEOUT: Duration = Duration::from_secs(30);
+/// The most for that. A proxy can have many parts whole, and still be sending them on.
+pub(super) const LONGEST_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+/// How long nothing at all may move for a part. One that shares a slow line with many others can
+/// wait long for its turn.
+pub(super) const STUCK_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// Maximum silence while actively awaiting response-body bytes.
 pub(super) const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Server-side copies (up to 5 GiB) and large multipart completions can work on
@@ -182,7 +191,8 @@ pub(super) fn request_timeouts() -> TimeoutConfig {
 /// Uploads stream a request body whose transmission time grows with object or
 /// part size and link bandwidth. Because the HTTP client's `read_timeout`
 /// covers sending the full request body plus awaiting response headers, uploads
-/// disable it while keeping connection setup and response-body idle limits.
+/// disable it while keeping connection setup and response-body idle limits. The
+/// transport ends parts that the service does not answer, or that got stuck.
 pub(super) fn upload_config() -> aws_sdk_s3::config::Builder {
     without_sdk_retries().timeout_config(
         TimeoutConfig::builder()

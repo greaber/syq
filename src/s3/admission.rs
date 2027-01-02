@@ -53,9 +53,10 @@ impl Concurrency {
                     .saturating_mul(OBJECTS_PER_REQUEST)
                     .min(self.ready)
                     .max(limit);
+                let most = requests.objects().unwrap_or(self.objects);
                 requests
                     .beside_arrived(objects)
-                    .min(requests.objects().unwrap_or(self.objects))
+                    .min(most + requests.waiting())
             }
             None => self.objects,
         }

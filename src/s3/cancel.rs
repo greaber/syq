@@ -162,10 +162,13 @@ impl Cancellation {
         // Look closer only once any request has failed.
         let again = super::stall::any_failed()
             && (super::tuning::is_sent_again() || sdk_sends_again(&request));
-        let again = again.then(super::stall::again);
+        let again = again.then(super::stall::sent_again);
         let in_flight = super::stall::in_flight(&mut request, super::tuning::tries());
         if get {
             super::listing::sent(&request);
+        }
+        if let super::stall::InFlight::Upload(upload) = &in_flight {
+            super::tuning::sends_upload(upload);
         }
         let request = send(request);
         let under_way = self.state.lock().unwrap().cancelled.is_none();
@@ -196,7 +199,8 @@ impl Cancellation {
                         armed: false,
                         brings_data,
                         _again: again.filter(|_| brings_data),
-                        _in_flight: in_flight.and_then(|request| request.answered(goes_on)),
+                        _in_flight: in_flight.answered(goes_on),
+                        unread: goes_on.then(super::stall::unread),
                     });
                     Ok(response)
                 },
@@ -273,6 +277,8 @@ impl aws_sdk_s3::config::AsyncSleep for Sleep {
         let stopped = self.0.clone().stopped(grace);
         let sleep = super::tuning::back_off(duration);
         aws_sdk_s3::config::Sleep::new(async move {
+            // The SDK asks for this before each request, and polls it only if it has to load them.
+            let _waits = loads_credentials.then(super::stall::waits_on_purpose);
             tokio::select! {
                 biased;
                 () = stopped => {}
@@ -297,9 +303,11 @@ struct ResponseBody {
     /// Whether what comes is what the request was for, and not an error or nothing.
     brings_data: bool,
     /// Until then, one that failed before.
-    _again: Option<super::stall::Again>,
+    _again: Option<super::stall::SentAgain>,
     /// While more of it can come.
     _in_flight: Option<super::stall::Counts>,
+    /// In that time, while nobody waits for more.
+    unread: Option<super::stall::Counts>,
 }
 impl ResponseBody {
     fn progresses(&mut self) {
@@ -324,7 +332,7 @@ impl http_body::Body for ResponseBody {
         {
             self.stop = None;
             self.armed = false;
-            self._in_flight = None;
+            (self._in_flight, self.unread) = (None, None);
             return Poll::Ready(Some(Err(interrupted().into())));
         }
         match Pin::new(&mut self.body).poll_frame(cx) {
@@ -333,23 +341,27 @@ impl http_body::Body for ResponseBody {
                     self.armed = false;
                     self.progresses();
                 }
+                if self._in_flight.is_some() {
+                    self.unread.get_or_insert_with(super::stall::unread);
+                }
                 Poll::Ready(Some(Ok(frame)))
             }
             Poll::Ready(None) => {
                 self.armed = false;
-                self._in_flight = None;
+                (self._in_flight, self.unread) = (None, None);
                 self.progresses();
                 Poll::Ready(None)
             }
             Poll::Ready(Some(Err(error))) => {
                 self.armed = false;
                 let failure = super::stall::Failure::new(None, error.as_ref());
-                (self._again, self._in_flight) = (None, None);
+                (self._again, self._in_flight, self.unread) = (None, None, None);
                 super::stall::failed(failure);
                 super::diagnostics::no_data(failure);
                 Poll::Ready(Some(Err(error)))
             }
             Poll::Pending => {
+                self.unread = None;
                 if let Some(limit) = self.idle_timeout {
                     let this = self.get_mut();
                     let deadline = match &mut this.deadline {

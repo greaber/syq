@@ -11,12 +11,11 @@ import sys
 from . import faults
 from .commands import nested, random_op, respell, utf8
 from .judge import Judge, refused
-from .model import expect, folded
+from .model import UMASK, expect, folded
 from .processes import clear_processes
 from .trees import (Node, join, look, mutate_into_destination, parent_of, random_tree, write_file,
                     write_tree)
 
-UMASK = 0o022
 # What FAT can hold, with names that no two of its implementations take for another.
 PLAIN = re.compile(rb"([A-Za-z0-9_][A-Za-z0-9_. -]*[A-Za-z0-9_]|[A-Za-z0-9_])"
                    rb"(/([A-Za-z0-9_][A-Za-z0-9_. -]*[A-Za-z0-9_]|[A-Za-z0-9_]))*")

@@ -4,6 +4,7 @@ import unicodedata
 
 from .trees import join, parent_of
 
+UMASK = 0o022
 PARTIAL = re.compile(rb"\.(syq-tmp|syq-swap|syq-s3|syq-owner)[-.]")
 
 
@@ -132,16 +133,18 @@ def same_time(op, a, b):
     return a // 10**9 == b // 10**9 if op.verb == "rsync" else a == b
 
 
-def linkable(op, to, new):
-    """Contents of the files in earlier snapshots that may stand in for this one."""
+def linkable(op, to, new, mode=None):
+    """Contents of the files in earlier snapshots that may stand in for this one, which
+    gets this `mode` if that is known."""
     if new.kind != "file" or op.compare not in ("metadata", "size") or op.hash_or_copy:
         return set()
     out = set()
+    mode = new.mode if op.permissions else mode
     prefix = op.canon(op.place) + b"/" if op.place else b""
     for snapshot in op.snapshots:
         old = snapshot.get(to[len(prefix):]) if to.startswith(prefix) else None
-        if old is not None and old.kind == "file" and old.size == new.size:
-            if same_time(op, new.mtime, old.mtime):
+        if old is not None and old.kind == "file" and (old.size, old.mtime) == (new.size, new.mtime):
+            if mode is None or old.mode == mode:
                 out.add(identity(old))
     return out
 
@@ -154,7 +157,7 @@ def expect(op, src, dst):
         out.final[path] = {identity(seen)}
     if clashes and not all(a == b for _, a, b in clashes):
         out.fails.append(f"two sources for {clashes[0]}")
-    blocked = out.blocked
+    blocked, newer = out.blocked, set()  # `newer` than the source, and so kept
     # The way to the place itself.
     place = op.canon(op.place)
     parts = place.split(b"/") if place else []
@@ -214,7 +217,8 @@ def expect(op, src, dst):
                 out.fails.append(f"{to} is a directory")
             continue
         wants = identity(new)
-        others = linkable(op, to, new)
+        replaces_file = old is not None and old.kind == "file"  # whose mode it may take over
+        others = linkable(op, to, new, None if replaces_file else new.mode & 0o777 & ~UMASK)
         if old is None:
             out.final[to] = {wants} | others
             out.written.add(to)
@@ -242,15 +246,16 @@ def expect(op, src, dst):
             if same:
                 out.final[to] = {have, wants} if op.hardlinks else {have}
             continue
-        if op.exists == "update-if-older":
-            if both and (op.verb == "rsync" or op.coarse) and same_time(op, new.mtime, old.mtime):
-                out.final[to] = {have, wants}
-                continue
-            if both and old.mtime > new.mtime:
+        # `syq rsync -u` replaces whatever is no file, and `syq cp` keeps anything newer.
+        if op.exists == "update-if-older" and (both or op.verb == "cp"):
+            # Through a mount, syq may see only its seconds.
+            least = old.mtime // 10**9 * 10**9 if op.coarse else old.mtime
+            if least > new.mtime:
                 out.final[to] = {have}
+                newer.add(to)
                 continue
-            if not both:
-                out.final[to] = {have, wants} if op.verb == "cp" else {wants}
+            if old.mtime > new.mtime:
+                out.final[to] = {have, wants} | others
                 continue
         if same:
             # Linked names may bring the contents of the first one along, and a file whose
@@ -267,7 +272,7 @@ def expect(op, src, dst):
         # The first name that seems unchanged decides what the others are linked to.
         groups = {}
         for to, path in out.origin.items():
-            if src[path].kind == "file" and src[path].nlink > 1 and to in out.final:
+            if src[path].kind == "file" and src[path].nlink > 1 and to in out.final and to not in newer:
                 groups.setdefault(src[path].ino, []).append(to)
         for names in groups.values():
             allowed = set().union(*(out.final[to] for to in names))
