@@ -258,9 +258,10 @@ hard to guess can take more.
 
 Cloudflare R2 and Backblaze B2 tell only at the end of a page whether others
 follow. To save that wait, syq also asks them for the directories under the
-prefix and starts in up to 15 of them right away. That is up to 16 more requests,
-also for a small prefix. A later copy of the same prefix does without them where
-syq still knows what it found.
+prefix and starts in up to 15 of them right away. That is about 16 more requests
+where there are many directories, also for a small prefix. A later copy of the
+same prefix does without them where syq still knows what it found, and so does
+`syq find`.
 
 A download of one prefix whose directory does not exist yet at the destination
 starts with the first objects that the service lists, while syq lists the rest.

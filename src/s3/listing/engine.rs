@@ -437,6 +437,13 @@ fn turned_down(error: &anyhow::Error) -> bool {
         .is_some_and(crate::s3::client::RequestFailure::turned_down)
 }
 
+/// Whether a policy refuses this request.
+fn denied(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<crate::s3::client::RequestFailure>()
+        .is_some_and(crate::s3::client::RequestFailure::denied)
+}
+
 /// Whether the store's listings may rely on UTF-8 byte order.
 fn byte_ordered(store: &impl Store) -> bool {
     store.ordered() && store.divides()

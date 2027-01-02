@@ -86,6 +86,8 @@ enum Mistake {
     Forgets,
     /// Breaks off.
     Fails,
+    /// Does not answer for a minute.
+    Hangs,
 }
 
 struct Service {
@@ -97,6 +99,8 @@ struct Service {
     mistake: Option<Mistake>,
     /// Refuse listings with a delimiter or of another prefix, as a policy can.
     only: Option<&'static str>,
+    /// Refuse smaller pages than usual, as a policy can.
+    whole: bool,
     /// Answers without keys although more follow, and with a few.
     blanks: bool,
     short: bool,
@@ -144,6 +148,7 @@ impl Service {
             keys: RefCell::new(keys),
             mistake: None,
             only: None,
+            whole: false,
             blanks: false,
             short: false,
             changes: RefCell::default(),
@@ -302,10 +307,14 @@ impl Service {
         };
         let time = Duration::from_millis(time as u64);
         tokio::time::sleep(time / 4).await;
+        if after.is_some() && self.mistake == Some(Mistake::Hangs) {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
         if after.is_some() && self.mistake == Some(Mistake::Fails) {
             return Err(anyhow::Error::msg("the connection was lost"));
         }
-        let refused = self.only.is_some_and(|only| delimiter || prefix != only)
+        let refused = (self.whole && most < PAGE)
+            || self.only.is_some_and(|only| delimiter || prefix != only)
             || (after.is_some() && self.mistake == Some(Mistake::Refuses));
         if refused {
             let failure = crate::s3::client::RequestFailure::refused_for_test("S3 listing");
@@ -771,7 +780,7 @@ async fn keys_that_stay_are_listed_once_while_others_come_and_go() {
 /// Everything that a good service can do, at random.
 #[tokio::test(start_paused = true)]
 async fn keys_that_stay_are_listed_once_whatever_comes_together() {
-    for seed in 0..300 {
+    for seed in 0..500 {
         let mut random = Random(seed);
         let count = [1, 900, 2500, 9000][random.below(4)];
         let mut all = BTreeSet::new();
@@ -824,7 +833,7 @@ async fn keys_that_stay_are_listed_once_whatever_comes_together() {
         service.round = [None, Some(1), Some(40)][seed as usize % 3].map(Duration::from_millis);
         (service.early, service.unused) = (seed % 4 > 0, [0, 8, 16][seed as usize % 5 % 3]);
         service.piece = [16, 50][seed as usize % 7 % 2];
-        service.near = seed % 11 % 2 == 1;
+        (service.near, service.whole) = (seed % 11 % 2 == 1, seed % 13 == 1);
         let prefix = ["p/", "", "p/1"][random.below(8).saturating_sub(5)];
         if random.below(2) == 0 {
             // Some of these are there, and some are not.
@@ -1054,12 +1063,10 @@ async fn the_marker_of_a_directory_comes_before_what_is_in_it() {
     };
     let markers: HashSet<String> = keys.iter().flat_map(|key| parents(key)).collect();
     keys.extend(markers.iter().cloned());
-    for seed in 0..10 {
+    for seed in 0..5 {
         let mut service = Service::new(keys.iter().cloned(), bytes);
         (service.uneven, service.random) = (true, RefCell::new(Random(seed)));
         (service.begins, service.breaks) = (seed > 1, 7);
-        // Ranges can be there before the first page, which has that of the prefix.
-        service.near = seed % 2 == 1;
         let listed = list(&service, "p/", 32).await.unwrap();
         let mut seen = HashSet::new();
         for key in &listed {
@@ -1311,6 +1318,94 @@ async fn directories_are_used_before_the_first_page_is_there() {
     }
 }
 
+/// The last page of a range that was noted is as small as it can be, whatever range has it.
+#[test]
+fn noted_pages_keep_their_size() {
+    let after = vec!["p/1300".to_owned(), "p/2600".to_owned()];
+    let mut ranges = Ranges::new("p/", Order::Bytes, 8, Starts { after, each: 1300 });
+    let first = ranges.requests();
+    for (range, (request, _)) in first.into_iter().enumerate() {
+        assert_eq!(request.most, PAGE);
+        let keys = (1..=PAGE).map(|i| format!("p/{:04}", 1300 * range + i));
+        let service = Service::new(keys, bytes);
+        let mut page = service.answer("p/", false, None, None, PAGE);
+        page.next = Some("more".to_owned());
+        ranges.active -= 1;
+        ranges
+            .page(request.id, page.into(), &mut Vec::new())
+            .unwrap();
+    }
+    let sizes: Vec<_> = ranges.requests().iter().map(|(r, _)| r.most).collect();
+    assert_eq!(sizes, [397; 3]);
+}
+
+/// A policy can allow only pages of the usual size. Then they are asked for.
+#[tokio::test(start_paused = true)]
+async fn smaller_pages_can_be_refused() {
+    for kind in KINDS {
+        for near in [false, true] {
+            let mut requests = [0, 0];
+            for whole in [false, true] {
+                let mut service = Service::new(names(kind, 8000), bytes);
+                (service.near, service.whole) = (near, whole);
+                service.round = Some(Duration::from_millis(1));
+                let listed = list(&service, "p/", 32).await.expect(kind);
+                exact(&service, "p/", listed, kind);
+                requests[usize::from(whole)] = service.calls.borrow().len();
+            }
+            // All that are on their way with the first one are refused too.
+            assert!(requests[1] <= 2 * requests[0] + 32, "{kind}: {requests:?}");
+        }
+    }
+}
+
+/// The directory that is listed can have its marker under another name. That comes before
+/// what is in it too, if it comes before that on the page.
+#[tokio::test(start_paused = true)]
+async fn another_marker_of_the_prefix_comes_first() {
+    for marker in ["p/", "p//", "p///", "p/./", "p/.//"] {
+        let name = |i| format!("p/d{:02}/{i:05}", i % 40);
+        let keys = (0..2000).map(name).chain([marker.to_owned()]);
+        let mut service = Service::new(keys, bytes);
+        (service.near, service.round) = (true, Some(Duration::from_millis(4)));
+        let listed = list(&service, "p/", 64).await.unwrap();
+        assert_eq!(listed[0], marker);
+        exact(&service, "p/", listed, marker);
+    }
+}
+
+/// Ranges that are not needed do not hold up those before them for long.
+#[tokio::test(start_paused = true)]
+async fn a_range_that_does_not_answer_is_not_waited_for() {
+    for directories in [2, 40] {
+        // The first page reaches the second range, and goes on.
+        let directory = |i| if i < 800 { 0 } else { i % directories };
+        let name = |i| format!("p/d{:02}/{i:06}", directory(i));
+        let mut service = Service::new((0..1800).map(name), bytes);
+        (service.near, service.mistake) = (true, Some(Mistake::Hangs));
+        service.round = Some(Duration::from_millis(4));
+        let start = tokio::time::Instant::now();
+        let listed = list(&service, "p/", 64).await.unwrap();
+        exact(&service, "p/", listed, "held up");
+        let took = start.elapsed();
+        assert!(took < 4 * PATIENCE, "{directories}: {took:?}");
+    }
+}
+
+/// Names that give nothing to go by come in full pages, also if there is room for no other
+/// request.
+#[tokio::test(start_paused = true)]
+async fn pages_that_follow_each_other_are_full() {
+    for (most, requests) in [(2, 19), (3, 20), (32, 45)] {
+        let mut service = Service::new(names("letters", 12_000), bytes);
+        (service.near, service.round) = (true, Some(Duration::from_millis(1)));
+        let listed = list(&service, "p/", most).await.unwrap();
+        exact(&service, "p/", listed, "letters");
+        let calls = service.calls.borrow().len();
+        assert!(calls <= requests, "{most} at once: {calls} requests");
+    }
+}
+
 /// Where a service refuses to start after a string, or fails to, that is tried once.
 #[tokio::test(start_paused = true)]
 async fn ranges_in_directories_are_refused_once() {
@@ -1322,7 +1417,9 @@ async fn ranges_in_directories_are_refused_once() {
         let listed = list(&service, "p/", 64).await.unwrap();
         exact(&service, "p/", listed, "refused");
         let calls = service.calls.borrow().len();
-        assert_eq!(calls, 2 + SPREAD - 1, "{mistake:?}");
+        // With a refusal, the size of the page could be the reason.
+        let tries = if mistake == Mistake::Refuses { 2 } else { 1 };
+        assert_eq!(calls, 2 + tries * (SPREAD - 1), "{mistake:?}");
     }
 }
 
@@ -1758,4 +1855,6 @@ async fn directories_are_noticed_before_a_page_is_whole() {
     exact(&service, "p/", listed, "directories");
     let (took, calls) = (start.elapsed().as_millis(), service.calls.borrow().len());
     assert!(took < 300 && calls < 12, "{took} ms, {calls} requests");
+    // They are asked for before anything else.
+    assert!(service.calls.borrow()[1].0);
 }

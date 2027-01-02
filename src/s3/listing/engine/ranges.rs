@@ -60,10 +60,11 @@ use std::{
     ops::Bound::{Excluded, Unbounded},
     ops::RangeInclusive,
     pin::Pin,
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
     time::Duration,
 };
 use tokio::{
-    sync::mpsc::{unbounded_channel, UnboundedReceiver},
+    sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
     time::Instant,
 };
 
@@ -99,6 +100,9 @@ const NEAR: f64 = 0.7;
 /// Round trips to open a connection, and about how many more until it has brought a page.
 const OPENS: f64 = 3.0;
 const SPEEDS_UP: f64 = 2.5;
+/// How long a range waits for the next one while nothing at all arrives. That one can be held
+/// up, and then a request more is better than to wait for it.
+const PATIENCE: Duration = Duration::from_secs(1);
 /// Keys asked for beyond those that a range should have, as a share of those. So it mostly
 /// reaches the first ones of the next range.
 const MARGIN: f64 = 0.25;
@@ -449,6 +453,8 @@ struct Range {
     /// yet, with a few to spare.
     noted: bool,
     missing: usize,
+    /// Whether the size of the page on its way is from that.
+    sized: bool,
     /// Whether the range before waits for it, as it will answer before another page could.
     soon: bool,
     /// The range after this one when it last went on.
@@ -552,6 +558,7 @@ impl Range {
             hoped,
             noted: false,
             missing: 0,
+            sized: false,
             soon: false,
             next: None,
             fits: false,
@@ -566,6 +573,7 @@ impl Range {
     /// is enough at a time.
     fn next_page(&mut self, page: usize) -> (usize, usize) {
         // The last page of a range that is as it was can be a small one.
+        self.sized = self.missing > 0;
         let (meant, most) = match self.missing {
             0 => (page, with_margin(page)),
             missing => [missing.clamp(LEAST, PAGE); 2].into(),
@@ -612,17 +620,18 @@ impl Range {
             found.push(objects);
         }
     }
-    /// Learn from the names that the page has brought so far how others are made.
-    fn learn(&mut self) {
+    /// Learn from the names that the page has brought so far how others are made, unless they
+    /// are so few that those before them say more. Returns whether it has.
+    fn learn(&mut self) -> bool {
         let mut keys: Vec<&str> = self.brought.iter().flat_map(Piece::keys).collect();
-        // Few say less than those before them.
         if keys.is_empty() || (self.sample.is_some() && keys.len() < FEW as usize) {
-            return;
+            return false;
         }
         if !keys.is_sorted() {
             keys.sort_unstable();
         }
         self.sample = Some(Sample::new(&keys));
+        true
     }
 }
 
@@ -686,7 +695,8 @@ struct Ranges {
     wrong: usize,
     /// Whether the service does not take a string to start after.
     refused: bool,
-    /// See [`Store::tells_last`]. It makes no difference if it is noted how many keys there are.
+    /// Whether directories are of use before the first page is there. See [`Store::tells_last`].
+    /// They are not if it is noted how many keys there are.
     tells_last: bool,
     /// The marker of the directory at the prefix, if a request for directories has found it
     /// before anything is reported.
@@ -957,6 +967,19 @@ impl Ranges {
             self.ranges[at].held.push(others);
         }
         objects.truncate(own);
+    }
+
+    /// Whether a range waits for one that is not sure to answer soon after all.
+    fn waits(&self) -> bool {
+        let pairs = self.ranges.iter().zip(self.ranges.iter().skip(1));
+        pairs.into_iter().any(|(range, next)| {
+            !range.held.is_empty() && next.soon && !next.noted && next.first.is_none()
+        })
+    }
+
+    /// Wait for none of those any more.
+    fn wait_no_longer(&mut self) {
+        self.ranges.iter_mut().for_each(|range| range.soon = false);
     }
 
     /// Go on with the ranges that hold keys beyond the start of the next one, where that
@@ -1234,14 +1257,14 @@ impl Ranges {
         let range = &mut self.ranges[at];
         range.pages += 1;
         range.felt = false;
-        range.learn();
+        let learned = range.learn();
         range.brought.clear();
         range.state = match (over || ends, waits) {
             (true, _) => State::Done,
             (_, true) => State::Waiting,
             _ => State::Ready,
         };
-        self.expect_around(at, true);
+        self.expect_around(at, learned);
         Ok(())
     }
 
@@ -1389,10 +1412,13 @@ impl Ranges {
         };
         self.known.insert(directory, known);
         let itself = |entry: &Entry| entry.key == self.prefix;
-        let marker: Block = page.entries.into_iter().filter(itself).collect();
-        if marker.len() > 0 && self.ranges[0].bare() {
-            self.marker = Some(marker.into());
+        let marker = page.entries.into_iter().find(itself);
+        if marker.is_some() && self.ranges[0].bare() {
+            self.marker = Some(marker.into_iter().collect::<Block>().into());
         }
+        // With these, it can have another key too, which only a page of keys shows.
+        let other = |name: &String| ["/", "./"].contains(&&name[self.prefix.len()..]);
+        self.tells_last &= !page.prefixes.iter().any(other);
         let names = page.prefixes.into_iter();
         self.directories
             .extend(names.map(|name| name.trim_end_matches('/').to_owned()));
@@ -1638,7 +1664,8 @@ impl Ranges {
     /// of all may find that of something before the listing.
     fn requests(&mut self) -> Vec<(Request, bool)> {
         let (open, active) = (self.connections.max(1) + self.unused, self.active);
-        let requests = self.next_requests();
+        let mut requests = self.next_requests();
+        self.fill_pages(&mut requests);
         self.connections = self.connections.max(self.active);
         let requests = requests.into_iter().zip(active + 1..);
         requests
@@ -1726,7 +1753,7 @@ impl Ranges {
         let (guesses, felt, soon) = match self.spreads() {
             true => (self.spread(room), Vec::new(), true),
             false => {
-                let (guesses, felt) = self.guesses(room, page);
+                let (guesses, felt) = self.guesses(room);
                 (guesses, felt, self.cold <= NEAR * PAGE as f64)
             }
         };
@@ -1770,7 +1797,6 @@ impl Ranges {
                 most,
             });
         }
-        self.fill_pages(&mut requests);
         requests
     }
 
@@ -1790,7 +1816,7 @@ impl Ranges {
             let range = &mut self.ranges[at];
             let same = next.is_none() || range.next == next;
             range.next = next;
-            if same && !soon_known && range.pages > 0 && !range.noted && !range.fits {
+            if same && !soon_known && range.pages > 0 && !range.sized {
                 (request.most, range.most, range.meant) = (PAGE, PAGE, PAGE);
                 range.coming = PAGE as f64;
                 self.expect(at);
@@ -1873,9 +1899,9 @@ impl Ranges {
         })
     }
 
-    /// Where to start up to `room` more ranges, in order, if a range gets `page` keys at a
-    /// time. Also the ranges for which some of them only feel for others.
-    fn guesses(&self, room: usize, page: usize) -> (Vec<Guess>, Vec<usize>) {
+    /// Where to start up to `room` more ranges, in order. Also the ranges for which some of
+    /// them only feel for others.
+    fn guesses(&self, room: usize) -> (Vec<Guess>, Vec<usize>) {
         let mut guesses: Vec<Guess> = Vec::new();
         let open = |range: &Range| range.divisible() || (range.unseen() && range.left > 0.0);
         let ranges = self.ranges.iter().enumerate();
@@ -1898,7 +1924,6 @@ impl Ranges {
             0 => self.part,
             _ => PART.start() * PAGE as f64,
         };
-        let least = least.min(page as f64);
         let part = (left / (known + open.len()) as f64).max(least);
         let (mut levels, mut feelers, mut felt) = (Vec::new(), Vec::new(), Vec::new());
         for (at, left) in open {
@@ -2021,6 +2046,8 @@ enum Answer<F> {
     /// And when it was asked for, if nothing of it came before.
     Page(Request, Option<(Instant, bool)>, Result<Keys>),
     Directories(Request, Result<Page>),
+    /// Nothing at all for as long as a range waits for the next one.
+    Nothing,
 }
 
 /// A page on its way.
@@ -2069,16 +2096,27 @@ pub(super) async fn enumerate(
     let noted = starts.each > 0;
     let mut ranges = Ranges::new(prefix, order, most, starts);
     ranges.tells_last = store.tells_last() && !noted;
+    // A policy can refuse smaller pages than usual.
+    let full = AtomicBool::new(false);
+    let full = &full;
     let mut active = FuturesUnordered::new();
     let mut found = Vec::new();
     #[cfg(debug_assertions)]
     if crate::s3::listing::test_reports_splits() {
         crate::output::diagnostic!("syq: test hook: listing in ranges");
     }
-    let page = |after: Option<String>, token: Option<String>, most, begun| async move {
+    let page = |after: Option<String>,
+                token: Option<String>,
+                most,
+                begun: UnboundedSender<Begun>| async move {
         let (after, token) = (after.as_deref(), token.as_deref());
-        let keys = store.keys(prefix, token, after, most, begun).await?;
-        check_keys(keys, prefix, token)
+        let most = if full.load(Relaxed) { PAGE } else { most };
+        let mut keys = store.keys(prefix, token, after, most, begun.clone()).await;
+        if most < PAGE && keys.as_ref().is_err_and(super::denied) {
+            keys = store.keys(prefix, token, after, PAGE, begun).await;
+            full.fetch_or(keys.is_ok(), Relaxed);
+        }
+        check_keys(keys?, prefix, token)
     };
     // Every piece of a page would be far too often to look for more requests to send. But
     // those that are sent change what is left for others.
@@ -2114,7 +2152,14 @@ pub(super) async fn enumerate(
                 }
             });
         }
-        let Some(mut answer) = active.next().await else {
+        let answer = match ranges.waits() {
+            true => {
+                let answer = tokio::time::timeout(PATIENCE, active.next()).await;
+                answer.unwrap_or(Some(Answer::Nothing))
+            }
+            false => active.next().await,
+        };
+        let Some(mut answer) = answer else {
             break;
         };
         let asked = match &mut answer {
@@ -2146,6 +2191,7 @@ pub(super) async fn enumerate(
             }
             // A policy can refuse these, and nothing depends on them.
             Answer::Directories(request, page) => ranges.named(request.id, page.ok()),
+            Answer::Nothing => ranges.wait_no_longer(),
             Answer::Page(request, _, page) => {
                 ranges.active -= 1;
                 let turn = (request.id, request.turn);

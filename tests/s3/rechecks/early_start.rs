@@ -438,6 +438,66 @@ fn a_download_begins_in_its_directories_before_the_first_page_is_there() {
     }
 }
 
+/// A copy of a few objects that is repeated asks for one page each time, and not for
+/// directories.
+#[test]
+fn a_repeated_copy_of_a_few_objects_takes_one_list_request() {
+    let files: Vec<_> = (0..60)
+        .map(|f| format!("d/p{:02}/{f:02}", f % 20))
+        .collect();
+    let store = listed(&files.iter().map(String::as_str).collect::<Vec<_>>(), 0);
+    store.wait(10);
+    let down = ["--from", "s3://bucket", "d", "--as", "out"];
+    let up = ["out", "--to", "s3://bucket", "--as", "up"];
+    for (args, more) in [
+        (down, &[][..]),
+        (down, &["--prune"]),
+        (up, &[]),
+        (up, &["--prune"]),
+    ] {
+        for run in 0..3 {
+            let mut command = store.command(&[&args[..], more].concat());
+            let known = format!("{}=account.r2.cloudflarestorage.com", store.address);
+            command.env("SYQ_TEST_S3_KNOWN_AS", known);
+            store.state.log.lock().unwrap().clear();
+            let output = command.capture_output().unwrap();
+            assert!(output.status.success(), "{}", output_text(&output));
+            let log = store.log();
+            let lists = log.iter().filter(|entry| entry.starts_with("LIST"));
+            let first = more.is_empty() && run == 0;
+            let lists = lists.count();
+            assert!(
+                first || lists == 1,
+                "{args:?} {more:?} {run}: {lists} in {log:?}"
+            );
+            store.wait(10);
+        }
+    }
+}
+
+/// The marker of that directory can have another name, which only the first page shows.
+#[test]
+fn a_directory_is_never_more_open_than_another_marker_of_it() {
+    let files: Vec<_> = (0..40).map(|f| format!("d/p{f:02}/f")).collect();
+    let files: Vec<_> = files.iter().map(String::as_str).collect();
+    for marker in ["d//", "d/./"] {
+        let store = listed(&files, 0);
+        store.put(marker, b"", &PRIVATE);
+        let first = std::sync::OnceLock::new();
+        store.hold_all(move |_, request, from| {
+            let asked = first.get_or_init(std::time::Instant::now);
+            request != "LIST d/*" || from.is_some() || asked.elapsed() > Duration::from_millis(300)
+        });
+        let mut command = store.command(&["--from", "s3://bucket", "d", "--as", "out"]);
+        let known = format!("{}=account.r2.cloudflarestorage.com", store.address);
+        command.env("SYQ_TEST_S3_KNOWN_AS", known);
+        let (output, seen) = modes_of(&store, "out", command);
+        assert!(output.status.success(), "{}", output_text(&output));
+        assert_eq!(seen, [0o700], "{marker}");
+        store.holds("out", &files);
+    }
+}
+
 /// A store that lists these in this order, among them the marker of the private
 /// directory `d/p`. The other pages come once what is on the first is copied.
 fn late(order: &[&'static str], page: usize) -> Store {

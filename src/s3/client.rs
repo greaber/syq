@@ -2257,7 +2257,8 @@ pub(super) async fn list_limited(
             }
             let alone = alone && !self.began.load(Relaxed);
             let keys = async {
-                if !alone && start_after.is_none() {
+                let shows = start_after.is_some() && !self.goes_on.load(Relaxed);
+                if !alone && !shows {
                     return self
                         .inner
                         .keys(prefix, token, start_after, most, begun)
@@ -2293,7 +2294,7 @@ pub(super) async fn list_limited(
             if self.decided {
                 keys.ensure_decided()?;
             }
-            let others = start_after.is_some() && !keys.objects.is_empty();
+            let others = start_after.is_some() && keys.told + keys.objects.len() > 0;
             self.goes_on
                 .fetch_or(others || keys.next.is_some(), Relaxed);
             Ok(keys)
@@ -2391,7 +2392,8 @@ pub(super) async fn list_limited(
         discovery_denied: AtomicBool::new(false),
         order: listing::order(endpoint, bucket).filter(|_| !without_ranges),
         told_at: endpoint.filter(|_| !without_ranges && listing::may_tell_order(endpoint, bucket)),
-        tells_last: listing::tells_last(endpoint),
+        // For a few, the first page has all, and comes as soon.
+        tells_last: listing::tells_last(endpoint) && !seen.is_some_and(|seen| seen.knows_few()),
         starts: engine::Starts::default(),
         most_ranges: wide.then(|| concurrency.min(range_requests())),
         ahead,
@@ -2606,11 +2608,6 @@ pub(super) async fn list_limited(
             }
             Err(error) if error.is::<OtherService>() => {
                 (store.order, store.starts) = (None, engine::Starts::default());
-                forget();
-            }
-            // A policy could refuse smaller pages than usual.
-            Err(error) if !store.starts.after.is_empty() && denied(&error) => {
-                store.starts = engine::Starts::default();
                 forget();
             }
             // Exact-prefix IAM policies can permit the original LIST while
