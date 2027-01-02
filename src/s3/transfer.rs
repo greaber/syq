@@ -7222,6 +7222,7 @@ mod tests {
     /// Only where the service refuses late ones, and where syq may replace whatever is there.
     #[test]
     fn new_files_can_come_twice_only_where_that_does_no_harm() {
+        use crate::s3::authorization;
         let google = "--s3-endpoint=https://storage.googleapis.com";
         for (extra, may) in [
             (&[][..], true),
