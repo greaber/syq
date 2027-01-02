@@ -277,8 +277,10 @@ struct Lookup<'a> {
     ahead: &'a client::Ahead,
     /// Another machine signs the requests.
     authorization: Option<&'a Arc<Authorization>>,
-    /// Whether a move has looked up the same before its copy.
+    /// Whether a move has looked up the same before its copy, and whether the service has
+    /// renamed objects for that.
     again: bool,
+    renamed: bool,
 }
 
 /// What one selector selects.
@@ -321,6 +323,7 @@ impl<'a> Lookup<'a> {
             ahead: &control.ahead,
             authorization,
             again: false,
+            renamed: false,
         })
     }
 
@@ -493,6 +496,10 @@ async fn plan(
             kind,
             entries: selected,
         } = resolved?;
+        if lookup.renamed && !exists {
+            // That is no source that could not be found.
+            continue;
+        }
         if exists {
             summary.selectors_resolved += 1;
         } else {
@@ -731,7 +738,7 @@ pub(super) fn run(args: Args) -> Result<i32> {
             }
             let endpoint = options.endpoint.as_deref();
             let mut lookup = Lookup::new(&args, &client, endpoint, &control, authorization.as_ref())?;
-            lookup.again = listed.is_some();
+            (lookup.again, lookup.renamed) = (listed.is_some(), renamed);
             let planned = match nothing_left {
                 true => Ok(Vec::new()),
                 false => plan(&lookup, &progress, &mut summary).await,

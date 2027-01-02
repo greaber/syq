@@ -40,8 +40,8 @@ ON_GET = {}
 LATER = set()
 # Whether the service renames objects, as Tigris does. Another one may take the request
 # for an upload of nothing, so nobody may send it there. Which objects it has renamed,
-# what it does to some: 'lose' the answer, or 'fail' (by the key of the source), and
-# functions that it calls before it renames some.
+# what it does to some, by the key of the source: 'lose' the answer, 'fail', or call a
+# function instead and be busy. And functions that it calls before it renames some.
 RENAMES = {'known': False, 'done': [], 'trouble': {}, 'before': {}}
 # A prefix whose second listing leaves out an object: its key. Of a move's
 # sources, the removal asks for the first and the third, and the copy for that.
@@ -230,6 +230,11 @@ class Handler(fake_s3.Handler):
         RENAMES['before'].pop(source, lambda: None)()
         with LOCK:
             trouble = RENAMES['trouble'].get(source)
+            if callable(trouble):
+                del RENAMES['trouble'][source]
+                trouble()
+                refuse(503, 'ServiceUnavailable')
+                return
             if trouble == 'fail':
                 refuse(403, 'AccessDenied')
                 return
@@ -768,9 +773,15 @@ def renamed_in_bucket(s3):
     # An object with the same contents that was there before is no sign of success.
     begin({'to/sub/two': b'two'})
     META['to/sub/two'] = {'x-amz-meta-note': 'former'}
-    RENAMES['before']['tree/sub/two'] = lambda: OBJECTS.pop('tree/sub/two')
+    RENAMES['trouble']['tree/sub/two'] = lambda: OBJECTS.pop('tree/sub/two')
     result, records = move('--src-dir', 'tree', '--as', 'to', success=False)
-    assert ('tree/sub/two', 'failed', None) in renamed(records), records
+    assert not RENAMES['trouble'] and ('tree/sub/two', 'failed', None) in renamed(records), records
+    # A source that was renamed is not missing when others have to be removed.
+    begin({'tree/': b'', 'lone': b'lone'})
+    result, records = move('--src-dir', 'tree', '--src-non-dir', 'lone', '--into', 'to')
+    assert OBJECTS['to/lone'] == b'lone' and DELETED == ['tree/'], (OBJECTS, DELETED)
+    assert [r['status'] for r in records if r['type'] == 'selection_result'] == ['resolved'], records
+    assert b'0 paths missing' in result.stderr, result.stderr
 
 
 def written_to_after_upload(s3):

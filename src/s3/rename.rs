@@ -78,6 +78,7 @@ impl Rename {
                 outage.responded();
                 break;
             };
+            check()?;
             let again = transfer::retryable(&error);
             // The service can have renamed it although the answer didn't say so. Another
             // attempt then fails, since the source is gone.
