@@ -214,6 +214,15 @@ without a limit. So do streams, copies between services, and small files through
 a helper if they share a request or a connection. All this is about what goes in
 a single request.
 
+A service far away can also hold some files up, by taking only little of them at
+a time over a new connection. If a round trip takes 20 ms or more, syq sends
+such files a second time once all files are under way, and then mostly over a
+connection that has carried a file before. That can save a second at the end of
+a copy. The attempt that is answered first counts, and syq ends the other one.
+This is only for files that the destination doesn't have, with the default,
+`--if-exists update`, at services that are known to store only one of the two:
+AWS, Cloudflare R2, Google Cloud Storage and Tigris. It needs Linux.
+
 An upload that syq sends more than once, such as with a second attempt or after
 a broken connection, can arrive twice, and the second time after the copy. The
 contents are the same. But they replace what someone has stored there since, or
@@ -225,11 +234,12 @@ difference. Anything else is lost then, and syq can't notice it. A versioned
 bucket keeps one more version. At Backblaze B2, the upload that began last
 counts, so a late one replaces nothing newer.
 
-There is no limit for second requests that help. What files and parts send in
-vain stays within an eighth of the data, plus one file. Some services charge for
-these requests, and they don't count as retries. Nothing is sent beside another
-attempt with `--s3-retries 0`, a bandwidth limit or a fixed [request
-count](tuning.md#s3-copies).
+There is no limit for second requests that help a file without an answer. What
+files and parts otherwise send twice stays within an eighth of the data, plus
+one file or two. Some services charge for these requests, and they don't count
+as retries. Nothing is sent beside another attempt with `--s3-retries 0` or a
+bandwidth limit, nor with a fixed [request count](tuning.md#s3-copies), apart
+from files that are held up, within that count.
 
 When a service refuses requests because there are too many (HTTP 429 or 503),
 syq finds how many it accepts, keeps to about that many, and tries a few more

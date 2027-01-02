@@ -238,6 +238,11 @@ impl Socket {
     pub fn is_confirmed(&self) -> bool {
         self.unconfirmed() == Some(0)
     }
+    /// How sending goes, while there is something to send.
+    pub fn sending(&self) -> Option<Sending> {
+        let socket = self.0.socket.lock().unwrap();
+        crate::conn::sending(&(*socket)?)
+    }
     /// How many bytes it has confirmed. Nobody knows once the connection is closed.
     pub fn confirmed(&self) -> Option<u64> {
         let left = self.unconfirmed()?;
@@ -254,22 +259,33 @@ impl Socket {
     pub fn received(&self) -> u64 {
         self.0.received.load(Relaxed)
     }
-    /// End the connection with a reset, as nothing has moved on it for long, or as another attempt
-    /// at the same upload was answered. False if an answer has just come, whether it was read yet
-    /// or not. Before, so many bytes had been `received`.
-    ///
-    /// No other connection ends like this. If it was closed as usual, the system would go on
-    /// sending what it has of the upload, for minutes if need be. The service could then have all
-    /// of it, and take it instead of the one that came after that. Nothing else can use the
-    /// connection, since its one request has no answer.
-    pub fn give_up(&self, received: u64) -> bool {
+    /// Whether an answer has begun to come, read yet or not, since so many bytes had been
+    /// `received`.
+    pub fn hears(&self, received: u64) -> bool {
         let socket = self.0.socket.lock().unwrap();
-        let Some(socket) = *socket else { return true };
+        let Some(socket) = *socket else { return false };
         let mut unread: libc::c_int = 0;
         let told = unsafe { libc::ioctl(socket, libc::FIONREAD, &raw mut unread) };
-        if told == 0 && unread > 0 || self.received() != received {
-            return false;
+        told == 0 && unread > 0 || self.received() != received
+    }
+    /// [`Self::reset`] it, as nothing has moved on it for long. False if it [hears](Self::hears)
+    /// something after all.
+    pub fn give_up(&self, received: u64) -> bool {
+        let hears = self.hears(received);
+        if !hears {
+            self.reset();
         }
+        !hears
+    }
+    /// End the connection with a reset.
+    ///
+    /// Otherwise, connections are closed as usual. The system would then go on sending what it has,
+    /// for minutes if need be. The service could have all of a part, and take it instead of the one
+    /// that came after that, or store a file after the copy has ended. Nothing else can use the
+    /// connection, since its one request has no answer.
+    pub fn reset(&self) {
+        let socket = self.0.socket.lock().unwrap();
+        let Some(socket) = *socket else { return };
         // The goodbye of TLS would otherwise wait until there is room for it.
         self.0.given_up.store(true, Relaxed);
         let reset = libc::linger {
@@ -286,7 +302,10 @@ impl Socket {
                 size_of_val(&reset) as libc::socklen_t,
             );
         }
-        true
+    }
+    #[cfg(test)]
+    pub fn is_given_up(&self) -> bool {
+        self.0.given_up.load(Relaxed)
     }
     fn unconfirmed(&self) -> Option<u64> {
         // Another connection can only get its number once this lets go of it.
@@ -904,6 +923,8 @@ mod tests {
             round: far,
             lost: false,
             held: true,
+            takes: 1,
+            rounds: 1,
         };
         let (mut free, mut crowded, mut new, mut lost) = (held, held, held, held);
         (free.held, crowded.round, lost.lost) = (false, longer, true);
@@ -944,7 +965,7 @@ mod tests {
             more.unwrap();
         }
         match crate::conn::sending(&stream) {
-            Some(sending) => assert!(sending.held, "{sending:?}"),
+            Some(sending) => assert!(sending.held && sending.rounds > 1, "{sending:?}"),
             None => assert!(!paces(), "only Linux before 5.4 leaves this out"),
         }
     }

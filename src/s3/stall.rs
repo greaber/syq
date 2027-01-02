@@ -204,6 +204,8 @@ struct Both {
     /// Since when one of them has waited for its answer.
     since: Option<Instant>,
     in_flight: Vec<Weak<Flying>>,
+    /// The first one has another beside it, or is about to.
+    beside: bool,
 }
 impl Tries {
     /// One of them has done so since `then`, and the other one may have for longer.
@@ -211,26 +213,77 @@ impl Tries {
         let since = &mut self.0.lock().unwrap().since;
         *since.insert(since.map_or(then, |since| since.min(then)))
     }
-    /// End those that are still in flight. The service may have all of one and store it later, and
-    /// then replace what somebody has stored since. It does so less often if the connection is gone,
-    /// so this does not wait for a goodbye. A connection that other requests share goes on. False if
-    /// an answer to one has just come.
-    pub fn cut(&self) -> bool {
-        let in_flight = self.0.lock().unwrap().in_flight.clone();
-        let in_flight = in_flight.iter().filter_map(Weak::upgrade);
-        let in_flight = in_flight.filter(|upload| !upload.over.load(Relaxed));
-        // Each of them, also after one that has its answer.
-        let ended = in_flight.map(|upload| upload.state.lock().unwrap().cut());
-        ended.fold(true, |all, ended| all & ended)
-    }
     /// Whether those in flight can only wait for the service, which has confirmed all of them.
     pub fn are_there(&self) -> bool {
+        // Each one notes what has come from there.
+        let in_flight = self.in_flight().into_iter().map(UploadInFlight);
+        let there = in_flight.map(|upload| upload.is_there().is_some());
+        there.reduce(|one, other| one & other).unwrap_or_default()
+    }
+    /// Whether an answer to one of them has begun to come since it was first there, or since this
+    /// was asked last.
+    pub fn hear(&self) -> bool {
+        let in_flight = self.in_flight();
+        let hears = |upload: &Arc<Flying>| upload.state.lock().unwrap().hears();
+        // Each one notes that.
+        in_flight
+            .iter()
+            .map(hears)
+            .fold(false, |one, other| one | other)
+    }
+    /// How many round trips the only one in flight still takes, if the service takes only
+    /// [`LITTLE`] of it at a time.
+    pub fn held_up(&self) -> Option<u32> {
+        if self.has_one_beside() {
+            return None;
+        }
+        let in_flight = self.in_flight();
+        let [upload] = &in_flight[..] else {
+            return None;
+        };
+        let sending = upload.socket()?.sending()?;
+        (sending.held && sending.takes <= LITTLE).then_some(sending.rounds)
+    }
+    /// End those that are still in flight, as nobody waits for them any more. The service may have
+    /// all of one and store it later, and then replace what somebody has stored since, or bring
+    /// back what somebody has removed. It does so less often if the connection is gone, so this
+    /// does not wait for a goodbye. One that other requests share goes on. Nothing happens to one
+    /// that has its answer. Whoever calls this has to be the task that waits for all of them, or an
+    /// answer could come just now.
+    pub fn end_rest(&self) {
+        for upload in self.in_flight() {
+            let state = upload.state.lock().unwrap();
+            match &state.line {
+                None | Some(Line::Shared(_)) => continue,
+                // The pool must not give it to another request, should an answer be there by now.
+                Some(Line::Captured(connection)) => {
+                    if let Some(connected) = connection.connection_metadata().as_ref() {
+                        connected.poison();
+                    }
+                }
+                #[cfg(test)]
+                Some(Line::Known(_)) => {}
+            }
+            if let Some(socket) = state.socket() {
+                socket.reset();
+            }
+        }
+    }
+    fn in_flight(&self) -> Vec<Arc<Flying>> {
         let both = self.0.lock().unwrap();
         let in_flight = both.in_flight.iter().filter_map(Weak::upgrade);
-        let in_flight = in_flight.filter(|upload| !upload.over.load(Relaxed));
-        // Each one notes what has come from there.
-        let there = in_flight.map(|upload| UploadInFlight(upload).is_there().is_some());
-        there.reduce(|one, other| one & other).unwrap_or_default()
+        in_flight
+            .filter(|upload| !upload.over.load(Relaxed))
+            .collect()
+    }
+    pub fn goes_beside(&self) {
+        self.0.lock().unwrap().beside = true;
+    }
+    pub fn goes_alone(&self) {
+        self.0.lock().unwrap().beside = false;
+    }
+    pub fn has_one_beside(&self) -> bool {
+        self.0.lock().unwrap().beside
     }
 }
 #[derive(Debug, Default)]
@@ -241,32 +294,39 @@ struct Sending {
     /// How many bytes had come on which connection when its other end was first seen to have all
     /// of it.
     received: Option<(Socket, u64)>,
-    /// The answer has come. Then the connection can already have the next request.
-    answered: bool,
+}
+/// Services take about this much at a time of what comes over a new connection, and mostly more
+/// after a few round trips.
+const LITTLE: u32 = 128 << 10;
+impl Flying {
+    fn socket(&self) -> Option<Socket> {
+        self.state.lock().unwrap().socket()
+    }
 }
 impl Sending {
-    /// End the connection, unless an answer has just come.
-    fn cut(&mut self) -> bool {
-        let Some(Line::Captured(connection)) = &self.line else {
-            return !self.answered;
-        };
-        let connected = connection.connection_metadata();
-        let Some(connected) = connected.as_ref() else {
-            return true;
-        };
-        let Some(socket) = Socket::of(connected) else {
-            return true;
+    /// Whether its connection [hears](Socket::hears) more than it was noted to.
+    fn hears(&mut self) -> bool {
+        let Some(socket) = self.socket() else {
+            return false;
         };
         let received = socket.received();
-        let before = self.received.as_ref();
-        let before = before.filter(|(noted, _)| noted.is(&socket));
-        let ends = socket.give_up(before.map_or(received, |(_, before)| *before));
-        if ends {
-            connected.poison();
-        }
-        // It may only have been something of TLS.
+        let noted = self.received.as_ref();
+        let noted = noted.filter(|(noted, _)| noted.is(&socket));
+        let hears = socket.hears(noted.map_or(received, |(_, received)| *received));
+        // It may only be something of TLS.
         self.received = Some((socket, received));
-        ends
+        hears
+    }
+    fn socket(&self) -> Option<Socket> {
+        match self.line.as_ref()? {
+            Line::Shared(socket) => Some(socket.clone()),
+            #[cfg(test)]
+            Line::Known(socket) => Some(socket.clone()),
+            Line::Captured(connection) => {
+                let connected = connection.connection_metadata();
+                Socket::of(connected.as_ref()?)
+            }
+        }
     }
 }
 /// How to find the connection of a request.
@@ -274,6 +334,10 @@ impl Sending {
 pub(super) enum Line {
     /// It may still be looked for, and can change if it breaks before it was used.
     Captured(CaptureConnection),
+    /// Other requests go by it at the same time.
+    Shared(Socket),
+    /// Its own one, which a test has opened.
+    #[cfg(test)]
     Known(Socket),
 }
 impl UploadInFlight {
@@ -294,10 +358,9 @@ impl UploadInFlight {
             ..Sending::default()
         };
     }
-    /// Its answer has come.
-    pub fn is_answered(&self) {
-        let mut state = self.0.state.lock().unwrap();
-        (state.line, state.answered) = (None, true);
+    /// It has its answer, or failed. Another request may use its connection now.
+    pub fn lets_go(&self) {
+        self.0.state.lock().unwrap().line = None;
     }
     /// The connection has taken all of it.
     pub fn is_whole(&self) {
@@ -308,13 +371,7 @@ impl UploadInFlight {
     pub fn is_there(&self) -> Option<Instant> {
         let mut state = self.0.state.lock().unwrap();
         let whole = state.whole?;
-        let socket = match state.line.as_ref()? {
-            Line::Known(socket) => socket.clone(),
-            Line::Captured(connection) => {
-                let connected = connection.connection_metadata();
-                Socket::of(connected.as_ref()?)?
-            }
-        };
+        let socket = state.socket()?;
         if !socket.is_confirmed() {
             return None;
         }

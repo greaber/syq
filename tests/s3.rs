@@ -52,6 +52,8 @@ mod recovery;
 #[path = "s3/file_body.rs"]
 mod file_body;
 
+#[path = "s3/far_files.rs"]
+mod far_files;
 #[path = "s3/held_up.rs"]
 mod held_up;
 #[path = "s3/late_attempts.rs"]
@@ -110,6 +112,10 @@ impl Server {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         if fault.starts_with("held-up") {
             held_up::keep_buffers_small(&listener);
+        }
+        if fault == "far-files" {
+            let listener = socket2::SockRef::from(&listener);
+            listener.set_recv_buffer_size(64 << 10).unwrap();
         }
         listener.set_nonblocking(true).unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
@@ -506,6 +512,11 @@ fn serve(
             &headers,
             &gate,
         );
+        return;
+    }
+    if fault == "far-files" {
+        let target = first.split_whitespace().nth(1).unwrap();
+        far_files::serve(&mut socket, method, target, &headers, (&gate.0, &probes));
         return;
     }
     if fault == "late-attempts" {
