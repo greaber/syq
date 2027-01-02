@@ -60,6 +60,8 @@ impl MatchBasis {
 #[derive(Clone, Copy)]
 pub(super) enum Outcome {
     Copied(u64),
+    /// The service has given the source another key.
+    Renamed(u64),
     ReplaceLocally(u64),
     ReplaceByDownload(u64),
     Metadata(Option<u64>),
@@ -92,9 +94,10 @@ impl Outcome {
 
     pub(super) fn record_bytes(self) -> Option<u64> {
         match self {
-            Self::Copied(bytes) | Self::ReplaceLocally(bytes) | Self::ReplaceByDownload(bytes) => {
-                Some(bytes)
-            }
+            Self::Copied(bytes)
+            | Self::Renamed(bytes)
+            | Self::ReplaceLocally(bytes)
+            | Self::ReplaceByDownload(bytes) => Some(bytes),
             Self::Metadata(bytes) | Self::ConditionalGroup(bytes) | Self::OwnershipKept(bytes) => {
                 bytes
             }
@@ -108,6 +111,8 @@ impl Outcome {
 pub(crate) struct CopyDisplay {
     preview: bool,
     copied: AtomicU64,
+    /// Of those.
+    renamed: AtomicU64,
     delivered: AtomicU64,
     local_replacements: AtomicU64,
     local_replacement_bytes: AtomicU64,
@@ -289,6 +294,12 @@ impl CopyDisplay {
                     "copied"
                 }
             }
+            Outcome::Renamed(bytes) => {
+                self.delivered.fetch_add(bytes, Relaxed);
+                self.copied.fetch_add(1, Relaxed);
+                self.renamed.fetch_add(1, Relaxed);
+                "renamed"
+            }
             Outcome::ReplaceLocally(bytes) => {
                 self.local_replacements.fetch_add(1, Relaxed);
                 self.local_replacement_bytes.fetch_add(bytes, Relaxed);
@@ -395,6 +406,7 @@ impl CopyDisplay {
         let options = args.storage.options.as_ref().unwrap();
         let target = self.target(args, options);
         let copied = self.copied.load(Relaxed);
+        let renamed = self.renamed.load(Relaxed);
         let replaced = self.local_replacements.load(Relaxed);
         let downloaded_replacements = self.downloaded_replacements.load(Relaxed);
         let transferred = self.transferred(p);
@@ -414,6 +426,7 @@ impl CopyDisplay {
                 (Route::Download, true) => "Would download",
                 (Route::Download, false) => "Downloaded",
                 (_, true) => "Would copy",
+                (_, false) if renamed == copied => "Renamed",
                 (_, false) => "Copied",
             };
             let size = self.delivered.load(Relaxed);
@@ -422,6 +435,9 @@ impl CopyDisplay {
                 count(copied, "object"),
                 human(size)
             ));
+            if renamed > 0 && renamed < copied {
+                parts.push(format!("{} of them renamed", commas(renamed)));
+            }
             if code == 0 && !self.preview && size > transferred {
                 parts.push(format!("{} reused", human(size - transferred)));
             }

@@ -49,7 +49,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -1740,6 +1740,9 @@ struct Outcome {
     told_sources: bool,
     record: serde_json::Value,
     kept: u64,
+    /// Sources that the service has renamed for the copy, and that it could not.
+    renamed: u64,
+    renames_failed: u64,
 }
 
 impl Outcome {
@@ -1752,6 +1755,8 @@ impl Outcome {
             told_sources: false,
             record,
             kept: 0,
+            renamed: 0,
+            renames_failed: 0,
         }
     }
 
@@ -1834,9 +1839,11 @@ impl ListedRemover {
         self.child.wait()
     }
 
-    fn commit(mut self) -> (io::Result<()>, io::Result<std::process::ExitStatus>) {
+    /// Have it remove what was copied. `renamed` tells that the service has renamed others.
+    fn commit(mut self, renamed: bool) -> (io::Result<()>, io::Result<std::process::ExitStatus>) {
+        let word = if renamed { b"N" } else { b"R" };
         let sent = match self.control.as_mut() {
-            Some(control) => control.write_all(b"R"),
+            Some(control) => control.write_all(word),
             None => Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "removal control socket closed",
@@ -1913,7 +1920,8 @@ fn run_children(
     }
     if signals::received().is_some() {
         let _ = remover.cancel();
-        crate::output::diagnostic!("syq mv: interrupted after the copy, so no source was removed");
+        // The copy can have had some renamed.
+        crate::output::diagnostic!("syq mv: interrupted before the copied sources were removed");
         return Ok(1);
     }
     let mixed = renames.is_some();
@@ -1928,7 +1936,7 @@ fn run_children(
         );
         return Ok(code);
     }
-    let (sent, status) = remover.commit();
+    let (sent, status) = remover.commit(report.service_renamed);
     let code = finish_removal(status, sent.is_ok(), records, report)?;
     if code != 0 {
         crate::output::diagnostic!(
@@ -2024,6 +2032,9 @@ fn removal(
     Ok((child, records))
 }
 
+/// What to say of the sources when a service was renaming them.
+const PARTLY_RENAMED: &str = "The service renames one object at a time, so some can be at the destination already and the others where they were. Run syq mv again for these";
+
 /// Run the copy, and tell `removal` what sources it copies. None when it took
 /// every one that it found; otherwise the status for the move, which then
 /// removes nothing.
@@ -2040,13 +2051,18 @@ fn copy(
         signals::Running::start(&mut command, signals::COPY).context("start syq cp")?;
     drop(writer);
     let records = read_records(reader, removal, report, "copy");
+    let renaming = records.renaming.clone();
     let status = process
         .wait()
         .inspect_err(|_| report.copy(&Outcome::default(), 1))?;
     let outcome = records.finish();
+    report.service_renamed = renaming.load(Relaxed);
     if !status.success() {
         let code = status.code().unwrap_or(1);
-        let message = "syq mv: the copy did not finish, so no source was removed";
+        let message = match renaming.load(Relaxed) {
+            false => "syq mv: the copy did not finish, so no source was removed",
+            true => &format!("syq mv: the move did not finish. {PARTLY_RENAMED}"),
+        };
         crate::output::diagnostic!("{message}");
         report.copy(&outcome, code);
         if outcome.errors.unwrap_or(0) == 0 {
@@ -2055,7 +2071,10 @@ fn copy(
         return Ok(Some(code));
     }
     if let Some(reason) = outcome.refusal(request.copy.dry_run) {
-        let message = format!("syq mv: {reason}, so no source was removed");
+        let message = match renaming.load(Relaxed) {
+            false => format!("syq mv: {reason}, so no source was removed"),
+            true => format!("syq mv: {reason}. {PARTLY_RENAMED}"),
+        };
         crate::output::diagnostic!("{message}");
         report.copy(&outcome, 1);
         report.error(&message, Some("copy"));
@@ -2070,6 +2089,9 @@ struct Records {
     // Odd during a write to the caller. A changed value also tells us
     // we were draining the pipe rather than waiting for missing evidence.
     writes: Arc<AtomicU64>,
+    /// Whether the copy has begun to have the service rename sources. Also known where
+    /// the rest of its report is not.
+    renaming: Arc<AtomicBool>,
 }
 
 impl Records {
@@ -2112,15 +2134,22 @@ fn read_records(
     let writer = report.writer.clone();
     let writes = Arc::new(AtomicU64::new(0));
     let progress = writes.clone();
+    let renaming = Arc::new(AtomicBool::new(false));
+    let begun = renaming.clone();
     let (sender, done) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = sender.send(read_outcome(
             reader,
             removal,
             writer.as_deref().map(|w| (w, phase, &*progress)),
+            &begun,
         ));
     });
-    Records { done, writes }
+    Records {
+        done,
+        writes,
+        renaming,
+    }
 }
 
 /// What `syq mv` does with SIGINT, SIGTERM and SIGHUP while its children
@@ -2257,15 +2286,26 @@ fn read_outcome(
     reader: io::PipeReader,
     mut removal: Option<UnixStream>,
     relay: Option<(&crate::results::ResultsWriter, &str, &AtomicU64)>,
+    renaming: &AtomicBool,
 ) -> Outcome {
     let mut kept = 0;
     let mut told_sources = false;
+    let mut renames: Option<Renames> = None;
     for line in io::BufRead::lines(io::BufReader::new(reader)) {
         let Ok(line) = line else { break };
         let Ok(mut record) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
         if record["type"] == crate::results::SOURCES {
+            if let Some(replaced) = record["renaming"].as_array() {
+                renaming.store(true, Relaxed);
+                let replaced = replaced.iter().map(|path| path.to_string());
+                renames = Some(Renames {
+                    replaced: replaced.collect(),
+                    ..Default::default()
+                });
+                continue;
+            }
             let Some(removal) = &mut removal else {
                 continue;
             };
@@ -2279,15 +2319,24 @@ fn read_outcome(
             }
             told_sources = true;
         } else if record["type"] == "result" {
+            let renames = renames.unwrap_or_default();
+            renames.leave_out(&mut record);
             return Outcome {
                 told_sources,
                 kept,
+                renamed: renames.done,
+                renames_failed: renames.failed,
                 ..Outcome::from_record(record)
             };
         } else if let Some((writer, phase, writes)) = relay {
             match (phase, record["type"].as_str()) {
                 (_, Some("error" | "progress")) => record["phase"] = phase.into(),
-                ("copy", Some("operation_result" | "trace")) => {}
+                ("copy", Some("operation_result")) => {
+                    if let Some(renames) = &mut renames {
+                        record = renames.take(&record);
+                    }
+                }
+                ("copy", Some("trace")) => {}
                 ("removal", Some("selection_result" | "removal_result" | "removal_trace")) => {}
                 ("removal", Some("source_kept")) => kept += 1,
                 _ => continue,
@@ -2297,9 +2346,61 @@ fn read_outcome(
             writes.fetch_add(1, Relaxed);
         }
     }
+    let renames = renames.unwrap_or_default();
     Outcome {
         kept,
+        renamed: renames.done,
+        renames_failed: renames.failed,
         ..Outcome::default()
+    }
+}
+
+/// What a copy has the service rename. It reports that as it does what it copies, and
+/// for the caller of the move they are renames.
+#[derive(Default)]
+struct Renames {
+    /// The destinations where something was, as they are written.
+    replaced: HashSet<String>,
+    done: u64,
+    failed: u64,
+    symlinks: u64,
+    bytes: u64,
+}
+
+impl Renames {
+    /// The record of a rename for that of a copy.
+    fn take(&mut self, copied: &serde_json::Value) -> serde_json::Value {
+        let done = copied["disposition"] == "succeeded";
+        let mut record = serde_json::json!({
+            "type": "rename_result",
+            "src": copied["src"],
+            "dst": copied["dst"],
+            "kind": copied["kind"],
+            "disposition": if done { "renamed" } else { "failed" },
+        });
+        if done {
+            self.done += 1;
+            self.symlinks += u64::from(copied["kind"] == "symlink");
+            self.bytes += copied["bytes"].as_u64().unwrap_or(0);
+            let replaces = self.replaced.contains(&copied["dst"].to_string());
+            record["replaces"] = replaces.into();
+        } else {
+            self.failed += 1;
+        }
+        record
+    }
+
+    /// Take the renames out of what the copy says that it has copied.
+    fn leave_out(&self, result: &mut serde_json::Value) {
+        for (field, renamed) in [
+            ("files_transferred", self.done - self.symlinks),
+            ("symlinks_created", self.symlinks),
+            ("bytes_transferred", self.bytes),
+        ] {
+            if let Some(count) = result[field].as_u64() {
+                result[field] = count.saturating_sub(renamed).into();
+            }
+        }
     }
 }
 
@@ -2382,7 +2483,7 @@ mod tests {
             writeln!(writer, "{result}").unwrap();
             drop(writer);
             let (ours, mut removal) = UnixStream::pair().unwrap();
-            let outcome = read_outcome(reader, Some(ours), None);
+            let outcome = read_outcome(reader, Some(ours), None, &AtomicBool::new(false));
             assert_eq!(outcome.refusal(false).is_none(), told, "{keys:?}");
             let mut heard = Vec::new();
             removal.read_to_end(&mut heard).unwrap();
@@ -2413,7 +2514,8 @@ mod tests {
             )
             .unwrap();
         });
-        assert_eq!(read_outcome(reader, Some(ours), None).refusal(false), None);
+        let outcome = read_outcome(reader, Some(ours), None, &AtomicBool::new(false));
+        assert_eq!(outcome.refusal(false), None);
         telling.join().unwrap();
         assert!(control.write_all(b"R").is_err());
         let mut heard = Vec::new();

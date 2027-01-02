@@ -277,6 +277,10 @@ struct Lookup<'a> {
     ahead: &'a client::Ahead,
     /// Another machine signs the requests.
     authorization: Option<&'a Arc<Authorization>>,
+    /// Whether a move has looked up the same before its copy, and whether the service has
+    /// renamed objects for that.
+    again: bool,
+    renamed: bool,
 }
 
 /// What one selector selects.
@@ -318,6 +322,8 @@ impl<'a> Lookup<'a> {
             requests: Arc::new(requests),
             ahead: &control.ahead,
             authorization,
+            again: false,
+            renamed: false,
         })
     }
 
@@ -384,7 +390,9 @@ impl<'a> Lookup<'a> {
         if use_versions && exact_version.is_none() && !exact {
             listed.extend(versions(client, &self.requests, bucket, &prefix, false).await?);
         }
-        if !directory && !exact && exact_version.is_none() {
+        // After the copy of a move, it is known that the selector named an object. That can
+        // be gone, and something be beneath its name.
+        if !directory && !exact && exact_version.is_none() && !self.again {
             let has_children = if use_versions {
                 listed.iter().any(|e| e.key.starts_with(&prefix))
             } else {
@@ -488,6 +496,10 @@ async fn plan(
             kind,
             entries: selected,
         } = resolved?;
+        if lookup.renamed && !exists {
+            // That is no source that could not be found.
+            continue;
+        }
         if exists {
             summary.selectors_resolved += 1;
         } else {
@@ -585,8 +597,9 @@ fn finished(
 
 /// For `rm --move-fd`: list the objects the selectors select now, then wait for
 /// `syq mv`'s copy. Returns those that it copied, with their [`Entry::state`], or None
-/// when the move gave up, so nothing is removed.
-fn list_for_move(args: &Args, fd: i32) -> Result<Option<Listed<u64>>> {
+/// when the move gave up, so nothing is removed. Also tells whether the service has
+/// renamed others.
+fn list_for_move(args: &Args, fd: i32) -> Result<Option<(Listed<u64>, bool)>> {
     let socket = crate::rm::move_socket(fd)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -668,13 +681,16 @@ fn split_listed(entries: Vec<Entry>, listed: &Listed<u64>) -> (Vec<Entry>, Vec<S
 
 pub(super) fn run(args: Args) -> Result<i32> {
     let writer = crate::results::start(&args, RunMode::Rm)?;
-    let listed = match args.native.move_fd {
+    let (listed, renamed) = match args.native.move_fd {
         Some(fd) => match list_for_move(&args, fd)? {
-            Some(listed) => Some(listed),
+            Some((listed, renamed)) => (Some(listed), renamed),
             None => return Ok(0),
         },
-        None => None,
+        None => (None, false),
     };
+    // Nothing is to be removed if the service has renamed everything that was copied.
+    // Otherwise, what is still there has yet to be reported as kept.
+    let nothing_left = renamed && listed.as_ref().is_some_and(Listed::is_empty);
     let mut kept = crate::rm::Kept::default();
     let mut progress = Progress::new(
         !args.quiet && !args.no_progress && !args.dry_run,
@@ -721,8 +737,12 @@ pub(super) fn run(args: Args) -> Result<i32> {
                 progress.println(&note);
             }
             let endpoint = options.endpoint.as_deref();
-            let lookup = Lookup::new(&args, &client, endpoint, &control, authorization.as_ref())?;
-            let planned = plan(&lookup, &progress, &mut summary).await;
+            let mut lookup = Lookup::new(&args, &client, endpoint, &control, authorization.as_ref())?;
+            (lookup.again, lookup.renamed) = (listed.is_some(), renamed);
+            let planned = match nothing_left {
+                true => Ok(Vec::new()),
+                false => plan(&lookup, &progress, &mut summary).await,
+            };
             let mut entries = planned.map_err(listing::before_deleting)?;
             if let Some(listed) = &listed {
                 let (remove, new) = split_listed(entries, listed);
@@ -931,7 +951,7 @@ pub(super) fn run(args: Args) -> Result<i32> {
     }
     super::diagnostics::finish();
     kept.report(args.quiet);
-    if !args.quiet {
+    if !args.quiet && !nothing_left {
         progress.println(&format!(
             "{} {}, {}, {}",
             if args.dry_run {

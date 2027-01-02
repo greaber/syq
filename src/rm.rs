@@ -95,12 +95,13 @@ pub(crate) fn move_socket(fd: i32) -> Result<UnixStream> {
 /// `rm --move-fd`'s side of the exchange with `syq mv`: say that everything
 /// is `listed`, then take note of what the copy has copied, until word comes that
 /// it is done. Returns the listed entries that it copied: another one was away
-/// when the copy looked, or something else was in its place. None if nothing is
-/// to be removed: the socket was closed, or said anything else.
+/// when the copy looked, or something else was in its place. Also tells whether a
+/// service has renamed others for the copy. None if nothing is to be removed: the
+/// socket was closed, or said anything else.
 pub(crate) fn listed_then_wait<T>(
     mut socket: UnixStream,
     mut listed: Listed<T>,
-) -> Result<Option<Listed<T>>> {
+) -> Result<Option<(Listed<T>, bool)>> {
     use std::io::{ErrorKind, Read, Write};
     hold_move_for_test("listing")?;
     socket
@@ -129,10 +130,10 @@ pub(crate) fn listed_then_wait<T>(
                     listed.mark_copied(&key);
                 }
             }
-            b"R" => {
+            b"R" | b"N" => {
                 hold_move_for_test("removal")?;
                 listed.keep_copied();
-                return Ok(Some(listed));
+                return Ok(Some((listed, &word == b"N")));
             }
             _ => return Ok(None),
         }
@@ -350,7 +351,7 @@ fn list_for_move(args: &Args, fd: i32) -> Result<Option<Arc<Listed>>> {
         bail!("could not list {} of the sources", entry_count(unlisted));
     }
     // The copy can take hours: wait without holding the connection.
-    Ok(listed_then_wait(socket, listed)?.map(Arc::new))
+    Ok(listed_then_wait(socket, listed)?.map(|(listed, _)| Arc::new(listed)))
 }
 
 fn workers(args: &Args) -> usize {
@@ -673,6 +674,7 @@ mod tests {
         };
         for (last, removes) in [
             (&b"R"[..], true),
+            (b"N", true),
             // The move gave up, or ended in the middle of a message.
             (b"", false),
             (b"K\x01", false),
@@ -689,7 +691,8 @@ mod tests {
             mv.write_all(last).unwrap();
             mv.shutdown(std::net::Shutdown::Write).unwrap();
             let taken = listed_then_wait(rm, set(&[1, 2, 3])).unwrap();
-            let taken = taken.map(|taken| {
+            let taken = taken.map(|(taken, renamed)| {
+                assert_eq!(renamed, last == b"N");
                 let mut keys: Vec<_> = taken.keys().copied().collect();
                 keys.sort();
                 keys

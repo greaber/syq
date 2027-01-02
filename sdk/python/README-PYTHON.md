@@ -122,7 +122,8 @@ print(preview.renames_planned, preview.files_transferred, preview.entries_planne
 ```
 
 Omit `dry_run=True` to move the files. A local rename can move a whole tree
-without copying files. Otherwise syq copies first and removes sources only
+without copying files, and Tigris renames objects that stay in their bucket.
+Otherwise syq copies first and removes sources only
 after a successful copy. Read `result.entries_kept` even on success. A file
 that changed during the move may still be at the source.
 

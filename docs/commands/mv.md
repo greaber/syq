@@ -67,7 +67,22 @@ could make a difference, for example with `--copy-metadata=hardlinks`,
 `--widen-dirs`, or `--if-exists=error`. If a rename fails after others
 succeeded, syq says which sources moved and which are still in place.
 
-The copy works as `syq cp` would, and the removal as
+Tigris renames objects, so syq has it do that when you move them within one bucket
+there. This takes one request for an object of any size and copies nothing. The
+object keeps its metadata, tags and storage class, and has either its old or its
+new key at any moment. If someone replaces it right before, it stays and the move
+fails. If everything was renamed, syq doesn't look for what was added meanwhile.
+
+Nothing is renamed until everything else has succeeded. But Tigris renames one
+object at a time. So a move that fails or is interrupted after that can leave some
+objects at the destination and others where they were;
+[move those](#moving-what-is-left).
+
+Syq still copies the markers of directories, objects that go to two places, those
+in a bucket that keeps old versions, and all objects if you set headers for them
+with `--s3-header` or `--s3-write-header`.
+
+Everywhere else, the copy works as `syq cp` would, and the removal as
 [`syq rm`](rm.md) would. Before the copy starts, syq notes what the sources
 hold, and afterwards it removes only those entries; if it cannot read part of
 the sources, it stops before copying anything. It removes nothing unless the
