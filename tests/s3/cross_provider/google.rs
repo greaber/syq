@@ -247,8 +247,9 @@ fn an_object_that_appears_meanwhile_is_never_replaced() {
                 }
                 let output = google.copy(from, policy);
                 let case = format!("{size} {from:?} {policy:?}\n{}", output_text(&output));
-                // Files are kept as if it had been there from the start.
-                let keeps = matches!(from, From::File | From::Server) && policy == POLICIES[0];
+                // An upload keeps it as if it had been there from the start.
+                let uploads = matches!(from, From::File | From::Stream | From::Server);
+                let keeps = uploads && policy == POLICIES[0];
                 assert_eq!(output.status.success(), keeps, "{case}");
                 assert_eq!(google.target().body, THEIRS, "{case}");
                 google.assert_only_target(&case);
