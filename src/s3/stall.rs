@@ -10,7 +10,7 @@
 //!   first four backoffs of a request take three seconds at most, so a hiccup is over by
 //!   then.
 //! - If nothing fails, only uploads can wait for long. They may take any time to be sent,
-//!   whole objects any time to be answered, and parts some minutes. Once every request in
+//!   most whole objects any time to be answered, and parts some minutes. Once every request in
 //!   flight is an upload that its connection has taken whole, and the other end has
 //!   confirmed all of it, the copy can only wait for an answer. After [`FAILING`], that is
 //!   a stall too. So far, syq only looks for that on Linux, and only on connections to the
@@ -37,7 +37,7 @@ use std::{
     io,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
-        Arc, Mutex,
+        Arc, Mutex, Weak,
     },
     time::Duration,
 };
@@ -192,16 +192,34 @@ struct Flying {
     /// If it may have two tries.
     tries: Option<Tries>,
     state: Mutex<Sending>,
+    /// Its [`InFlight`] is gone. Others may know of it for longer, such as a connection that still
+    /// has some of it.
+    over: AtomicBool,
 }
-/// What the two tries at an upload have in common: since when one of them has waited for its
-/// answer.
+/// What the two tries at an upload have in common.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Tries(Arc<Mutex<Option<Instant>>>);
+pub(super) struct Tries(Arc<Mutex<Both>>);
+#[derive(Debug, Default)]
+struct Both {
+    /// Since when one of them has waited for its answer.
+    since: Option<Instant>,
+    in_flight: Vec<Weak<Flying>>,
+}
 impl Tries {
     /// One of them has done so since `then`, and the other one may have for longer.
     fn wait(&self, then: Instant) -> Instant {
-        let since = &mut *self.0.lock().unwrap();
+        let since = &mut self.0.lock().unwrap().since;
         *since.insert(since.map_or(then, |since| since.min(then)))
+    }
+    /// Whether those in flight can only wait for the service, which has confirmed all of them.
+    pub fn are_there(&self) -> bool {
+        let both = self.0.lock().unwrap();
+        let in_flight = both.in_flight.iter().filter_map(Weak::upgrade);
+        let in_flight = in_flight.filter(|upload| !upload.over.load(Relaxed));
+        let mut there = in_flight.map(|upload| UploadInFlight(upload).is_there().is_some());
+        there
+            .next()
+            .is_some_and(|first| first && there.all(|other| other))
     }
 }
 #[derive(Debug, Default)]
@@ -221,6 +239,9 @@ impl UploadInFlight {
     /// Whether this is the same attempt as the `other`.
     pub fn is(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+    pub fn is_over(&self) -> bool {
+        self.0.over.load(Relaxed)
     }
     /// It goes by this connection. `at_once` if that takes all of it with the request, which
     /// it does if that is little and is there already.
@@ -272,6 +293,7 @@ impl InFlight {
 impl Drop for InFlight {
     fn drop(&mut self) {
         if let Self::Upload(upload) = self {
+            upload.0.over.store(true, Relaxed);
             let mut uploads = UPLOADS_IN_FLIGHT.lock().unwrap();
             uploads.remove(&Self::number(upload));
         }
@@ -285,11 +307,17 @@ pub(super) fn in_flight(request: &mut HttpRequest, tries: Option<Tries>) -> InFl
         let _counts = Counts::on(&OTHERS);
         return InFlight::Other { _counts };
     }
-    let upload = UploadInFlight(Arc::new(Flying {
+    let upload = Arc::new(Flying {
         began: Instant::now(),
         tries,
         state: Mutex::default(),
-    }));
+        over: false.into(),
+    });
+    if let Some(Tries(both)) = &upload.tries {
+        let mut both = both.lock().unwrap();
+        both.in_flight.push(Arc::downgrade(&upload));
+    }
+    let upload = UploadInFlight(upload);
     request.add_extension(upload.clone());
     let mut uploads = UPLOADS_IN_FLIGHT.lock().unwrap();
     uploads.insert(InFlight::number(&upload), upload.clone());
@@ -314,7 +342,7 @@ fn is_upload(request: &HttpRequest) -> bool {
 /// How many uploads the copy only waits for, and since when at most, if nothing else is in
 /// flight and the service has confirmed all of them. Two tries are one upload, and it waits
 /// once either of them does.
-fn only_unanswered() -> Option<(usize, Instant)> {
+pub(super) fn only_unanswered() -> Option<(usize, Instant)> {
     if OTHERS.load(Relaxed) > 0 {
         return None;
     }

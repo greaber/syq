@@ -6,7 +6,7 @@ use super::{
     block::{Block, Piece},
     pattern::Pattern,
 };
-use crate::s3::spelling::composed;
+use crate::s3::{google::Revision, spelling::composed};
 use anyhow::{ensure, Context, Result};
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use serde::Serialize;
@@ -37,6 +37,8 @@ pub(in crate::s3) struct Entry {
     pub etag: Option<String>,
     #[serde(skip)]
     pub storage_class: Option<aws_sdk_s3::types::ObjectStorageClass>,
+    #[serde(skip)]
+    pub revision: Option<Revision>,
 }
 
 fn serialize_time<S: serde::Serializer>(

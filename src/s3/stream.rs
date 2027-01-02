@@ -247,6 +247,7 @@ impl Session {
             algorithm,
             checksum,
             retries: self.options.retries,
+            others_follow: false,
             content_md5: &self.content_md5,
             // A stream is one object; a failing request already ends it.
             outage: None,

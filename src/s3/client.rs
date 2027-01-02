@@ -40,13 +40,13 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::atomic::AtomicBool, time::Duration};
 #[cfg(test)]
 pub(super) mod for_tests {
-    pub(in crate::s3) use super::transport::{certified, http_client_for, Doubled, NoAnswer};
+    pub(in crate::s3) use super::transport::{certified, http_client_for};
 }
 use transport::http_client_for;
 pub(super) use transport::{
-    callback_request, is_shortage, let_close, open_to, part_try, pile_up, shares_header,
-    shares_upload, source_metadata, used, waited_longest, whole_object, Ahead, Cost, Socket,
-    Waited,
+    callback_request, is_shortage, let_close, open_to, pile_up, shares_header, shares_upload,
+    source_metadata, upload_try, used, waited_longest, whole_object, Ahead, Answers, Cost, Doubled,
+    Next, NoAnswer, Socket, Waited,
 };
 #[cfg(test)]
 pub(super) use transport::{client_with, http_client, left};
@@ -1233,6 +1233,7 @@ pub(super) struct Object {
     pub metadata: Option<Metadata>,
     pub checksums: super::checksum::ProviderChecksums,
     pub mtime: i64,
+    pub revision: Option<super::google::Revision>,
 }
 pub(super) fn is_directory_marker(key: &str, size: u64) -> bool {
     size == 0 && key.ends_with('/')
@@ -1607,6 +1608,7 @@ pub(super) fn from_head(
         metadata,
         checksums: super::checksum::ProviderChecksums::from_head(output),
         mtime: output.last_modified().map_or(0, |t| t.secs()),
+        revision: super::google::Revision::told(output.expiration()),
     })
 }
 
@@ -2624,6 +2626,7 @@ pub(super) fn from_get(
         metadata: Metadata::decode(output.metadata())?,
         checksums: Default::default(),
         mtime: output.last_modified().map_or(0, |t| t.secs()),
+        revision: super::google::Revision::told(output.expiration()),
     };
     check_marker_kind(key, size, object.metadata.as_ref())?;
     Ok(object)
@@ -3193,6 +3196,7 @@ mod tests {
                     last_modified: None,
                     etag: None,
                     storage_class: None,
+                    revision: None,
                 };
                 assert!(given.offer(entry, "p/", true).unwrap().is_none());
             }
@@ -3233,6 +3237,7 @@ mod tests {
                 last_modified: None,
                 etag: None,
                 storage_class: None,
+                revision: None,
             };
             given.offer(entry, "", offers).map(|left| left.is_none())
         };

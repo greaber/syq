@@ -160,6 +160,8 @@ enum Serves {
     Slow,
     /// It says for so many seconds that it is at work.
     Works(u64),
+    /// It tells the upload to go on, before it has any of it or once it has all, and no more.
+    SaysGo { before: bool },
 }
 impl Serves {
     /// The clock stands still once the upload has `begun`.
@@ -176,12 +178,16 @@ impl Serves {
             head.push(connection.read_u8().await.unwrap());
         }
         begun();
+        let go_ahead = b"HTTP/1.1 100 Continue\r\n\r\n";
+        if matches!(self, Self::SaysGo { before: true }) {
+            connection.write_all(go_ahead).await.unwrap();
+        }
         let (mut left, mut piece) = (size, vec![0; PIECE]);
         while left > 0 {
             let most = left.min(PIECE);
             left -= connection.read_exact(&mut piece[..most]).await.unwrap();
             match self {
-                Self::Answers(_) | Self::Works(_) => {}
+                Self::Answers(_) | Self::Works(_) | Self::SaysGo { .. } => {}
                 Self::Stuck => std::future::pending().await,
                 Self::Slow => {
                     // What the system does in real time takes none in this clock.
@@ -202,6 +208,12 @@ impl Serves {
                     let works = b"HTTP/1.1 102 Processing\r\n\r\n";
                     connection.write_all(works).await.unwrap();
                 }
+            }
+            Self::SaysGo { before } => {
+                if !before {
+                    connection.write_all(go_ahead).await.unwrap();
+                }
+                sleep(3600).await;
             }
             Self::Stuck | Self::Slow => {}
         }
@@ -290,6 +302,9 @@ async fn put(
         }
     });
     let mut upload = http::Request::put(url).header("content-length", size);
+    if matches!(service, Serves::SaysGo { .. }) {
+        upload = upload.header("expect", "100-continue");
+    }
     if query.contains("copies") {
         upload = upload.header("x-amz-copy-source", "b/other");
     }
@@ -348,11 +363,14 @@ async fn a_part_ends_once_nothing_moves_for_it() {
             // It looks every 5 seconds.
             (1000, silent, Some(299), 0, 1200),
             (1000, silent, None, 0, 1200),
+            // That is no answer.
+            (2 << 20, Serves::SaysGo { before: true }, Some(1), 0, 30),
+            (2 << 20, Serves::SaysGo { before: false }, Some(1), 0, 30),
             (4 << 20, Serves::Stuck, Some(1), 0, 300),
         ] {
             let case = format!("{tls} {size} {service:?} {usual:?} {doubled}");
             let sends = put(PART, zeros(size), service, (tls, usual));
-            let went = part_try(Some((doubled, false)), sends).await;
+            let went = upload_try((doubled, false), Next::Retries, sends).await;
             let error = went.sent.unwrap_err();
             assert!(error.is_timeout(), "{error:?}");
             let text = format!("{:?}", anyhow::Error::from(error));
@@ -403,7 +421,7 @@ fn a_part_has_as_long_as_is_usual_there_and_longer_each_time() {
     assert_eq!(limits(8 * MIB), [1200; 7]);
     // The last try has as long as any.
     let doubled = |failed, last| {
-        let part = part_try(Some((failed, last)), async { Doubled::current() });
+        let part = upload_try((failed, last), Next::Retries, async { Doubled::current() });
         futures_util::FutureExt::now_or_never(part).unwrap()
     };
     assert_eq!(doubled(3, false), Some(Doubled(3)));
@@ -459,7 +477,7 @@ async fn parts_behind_a_slow_proxy_have_the_time_they_need() {
         let upload = http::Request::put(&url).header("content-length", length);
         let upload = upload.body(SdkBody::from(vec![0; length])).unwrap();
         let upload = HttpRequest::try_from(upload).unwrap();
-        part_try(Some((failed, false)), async move {
+        upload_try((failed, false), Next::Retries, async move {
             connector(&client).call(upload).await
         })
     };
@@ -592,7 +610,7 @@ async fn what_moves_goes_on() {
         ),
     ] {
         let sends = put(query, body, service, (false, Some(1)));
-        let went = part_try(Some((0, false)), sends).await;
+        let went = upload_try((0, false), Next::Retries, sends).await;
         assert!(went.sent.is_ok(), "{query} {service:?} {:?}", went.sent);
         assert!(
             went.seconds >= least,

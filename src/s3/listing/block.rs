@@ -5,6 +5,7 @@
 //! with a small row for each object. It is shared, never changed, so threads can
 //! each take some of it ([`Piece`]).
 use super::engine::Entry;
+use crate::s3::google::Revision;
 use std::{ops::Range, sync::Arc};
 
 /// Where the key, the ETag and the storage class of an object end in the text. Each
@@ -29,6 +30,9 @@ const NO_TIME: u32 = NO_ETAG - 1;
 pub(in crate::s3) struct Block {
     text: String,
     rows: Vec<Row>,
+    /// Of the first objects, as many as there are until the last one that has one. Only
+    /// Google's objects do, so others take no memory for it.
+    revisions: Vec<Option<Revision>>,
 }
 
 /// An object in a block.
@@ -39,6 +43,7 @@ pub(in crate::s3) struct Object<'a> {
     pub last_modified: Option<(i64, u32)>,
     pub etag: Option<&'a str>,
     pub storage_class: Option<&'a str>,
+    pub revision: Option<Revision>,
 }
 
 impl Object<'_> {
@@ -49,6 +54,7 @@ impl Object<'_> {
             last_modified: self.last_modified,
             etag: self.etag.map(str::to_owned),
             storage_class: self.storage_class.map(Into::into),
+            revision: self.revision,
         }
     }
 }
@@ -81,6 +87,7 @@ impl Block {
             last_modified: (nanos != NO_TIME).then_some((row.seconds, nanos)),
             etag: some(row.key..row.etag, NO_ETAG),
             storage_class: some(row.etag..row.class, NO_CLASS),
+            revision: self.revisions.get(at).copied().flatten(),
         }
     }
     pub fn iter(&self) -> impl ExactSizeIterator<Item = Object<'_>> {
@@ -109,6 +116,10 @@ impl Block {
             self.text.truncate(start);
             return None;
         };
+        if object.revision.is_some() {
+            self.revisions.resize(self.rows.len(), None);
+            self.revisions.push(object.revision);
+        }
         let (seconds, nanos) = object.last_modified.unwrap_or((0, NO_TIME));
         let without = |none: bool, flag| if none { flag } else { 0 };
         self.rows.push(Row {
@@ -132,6 +143,7 @@ impl Block {
         let mut block = Self {
             text,
             rows: Vec::with_capacity(self.len()),
+            revisions: self.revisions.clone(),
         };
         for (at, row) in self.rows.iter().enumerate() {
             of(self.key(at), &mut block.text)?;
@@ -162,6 +174,7 @@ impl FromIterator<Entry> for Block {
                 last_modified: entry.last_modified,
                 etag: entry.etag.as_deref(),
                 storage_class: entry.storage_class.as_ref().map(|class| class.as_str()),
+                revision: entry.revision,
             };
             let added = block.push(object, |text, to| {
                 to.push_str(text);
@@ -250,6 +263,7 @@ mod tests {
             last_modified: time,
             etag: etag.map(Into::into),
             storage_class: class.map(Into::into),
+            revision: None,
         }
     }
 
@@ -263,7 +277,25 @@ mod tests {
             // Empty is not the same as none.
             entry("zz", Some(""), Some(""), None),
         ];
+        // Google's objects have one.
+        let mut numbered = entries.clone();
+        numbered[1].revision = Some(Revision::new("5", "2"));
+        numbered[3].revision = Some(Revision::new("6", "1"));
+        let block: Block = numbered.iter().cloned().collect();
+        let same = |block: &Block| {
+            block
+                .iter()
+                .map(|object| object.entry())
+                .eq(numbered.clone())
+        };
+        assert!(same(&block));
+        let as_it_is = |key: &str, to: &mut String| {
+            to.push_str(key);
+            Ok::<_, ()>(())
+        };
+        assert!(same(&block.with_keys(as_it_is).unwrap()));
         let block: Block = entries.iter().cloned().collect();
+        assert!(block.revisions.is_empty());
         let all: Vec<_> = block.iter().map(|object| object.entry()).collect();
         assert_eq!(all, entries);
         let decoded = block.with_keys(|key, to| {
@@ -289,6 +321,7 @@ mod tests {
             last_modified: None,
             etag: Some("bad"),
             storage_class: None,
+            revision: None,
         };
         let append = |text: &str, to: &mut String| {
             to.push_str(text);
