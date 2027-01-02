@@ -192,6 +192,9 @@ struct Flying {
     /// If it may have two tries.
     tries: Option<Tries>,
     state: Mutex<Sending>,
+    /// Its [`InFlight`] is gone. Others may know of it for longer, such as a connection that still
+    /// has some of it.
+    over: AtomicBool,
 }
 /// What the two tries at an upload have in common.
 #[derive(Clone, Debug, Default)]
@@ -212,6 +215,7 @@ impl Tries {
     pub fn are_there(&self) -> bool {
         let both = self.0.lock().unwrap();
         let in_flight = both.in_flight.iter().filter_map(Weak::upgrade);
+        let in_flight = in_flight.filter(|upload| !upload.over.load(Relaxed));
         let mut there = in_flight.map(|upload| UploadInFlight(upload).is_there().is_some());
         there
             .next()
@@ -235,6 +239,9 @@ impl UploadInFlight {
     /// Whether this is the same attempt as the `other`.
     pub fn is(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+    pub fn is_over(&self) -> bool {
+        self.0.over.load(Relaxed)
     }
     /// It goes by this connection. `at_once` if that takes all of it with the request, which
     /// it does if that is little and is there already.
@@ -286,6 +293,7 @@ impl InFlight {
 impl Drop for InFlight {
     fn drop(&mut self) {
         if let Self::Upload(upload) = self {
+            upload.0.over.store(true, Relaxed);
             let mut uploads = UPLOADS_IN_FLIGHT.lock().unwrap();
             uploads.remove(&Self::number(upload));
         }
@@ -303,6 +311,7 @@ pub(super) fn in_flight(request: &mut HttpRequest, tries: Option<Tries>) -> InFl
         began: Instant::now(),
         tries,
         state: Mutex::default(),
+        over: false.into(),
     });
     if let Some(Tries(both)) = &upload.tries {
         let mut both = both.lock().unwrap();

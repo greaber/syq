@@ -202,11 +202,12 @@ second, or after 5 seconds if it doesn't know what's usual. If there's still no
 answer, the file counts as failed after as long as a [part](#retries), and the
 usual retries follow. With `--s3-retries 0`, it fails for good.
 
-This is only for files of at least 64 KiB that the destination doesn't have and
-that take a single request, with the default, `--if-exists update`. It needs
-Linux, and isn't used with `--copy-if`, `--as-new`, `--into-new`, `--auth-from`,
-an SSH helper, or headers of your own for Google. All other files wait for their
-answer without a limit.
+This is only for files that the destination doesn't have and that take a single
+request, with the default, `--if-exists update`. They must have at least 64 KiB,
+unless they're among the few small files that syq [sends without asking
+first](#filesystem-differences). It needs Linux, and isn't used with
+`--copy-if`, `--as-new`, `--into-new`, `--auth-from`, an SSH helper, or headers
+of your own for Google. All other files wait for their answer without a limit.
 
 syq tells the service to store such a file only if nothing has its name
 (`If-None-Match: *`). So if an attempt arrives after the copy, it can't replace

@@ -813,7 +813,6 @@ impl Permit {
             // The second one has sent all. The first one is over, and may never be by itself.
             () = attempt.overdue() => {
                 first.set(Fuse::terminated());
-                super::waiting::upload_failed(&self.turn);
                 second.await
             }
             result = &mut first => {

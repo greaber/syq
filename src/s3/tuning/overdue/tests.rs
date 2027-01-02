@@ -780,8 +780,10 @@ async fn a_try_that_was_replaced_is_no_longer_in_flight() {
     copy.budget
         .leave_out(Duration::from_millis(5), 100, |_| false);
     let (permit, tries) = (copy.budget.acquire().await, Tries::default());
+    // So does a connection that still has some of it.
+    let connections = std::cell::RefCell::new(Vec::new());
     let upload = permit.upload(8 * MIB, None, |report| {
-        let (tries, stream) = (&tries, &stream);
+        let (tries, stream, connections) = (&tries, &stream, &connections);
         async move {
             let moving = report.moving.clone().unwrap();
             let mut request =
@@ -793,6 +795,7 @@ async fn a_try_that_was_replaced_is_no_longer_in_flight() {
                 panic!("it is no upload");
             };
             sends_upload(upload);
+            connections.borrow_mut().push(upload.clone());
             if !is_second_try() {
                 moving.late.notify_one();
                 std::future::pending::<()>().await;

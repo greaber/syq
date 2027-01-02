@@ -73,7 +73,7 @@ impl Sending {
         matches!(&place.upload, Upload::Sending(upload) if upload.is(&self.upload))
     }
     fn goes_on(&self) -> bool {
-        let turn = self.turn.upgrade();
+        let turn = self.turn.upgrade().filter(|_| !self.upload.is_over());
         turn.is_some_and(|turn| self.is_at(&turn.place.lock().unwrap()))
     }
 }

@@ -158,6 +158,22 @@ pub(super) fn serve(
             }
             reply(socket, 200, &[("ETag".into(), "\"put\"".into())], b"", false);
         }
+        // One of many large files gets stuck on its connection, which stays open until the copy is
+        // over. The next attempt is there in a moment, and gets no answer. Only the third does.
+        "PUT" if fault == "held-up-replaced" => {
+            let attempt = match target.contains("/stuck") {
+                true => came.fetch_add(1, Ordering::SeqCst),
+                false => 2,
+            };
+            if attempt > 0 {
+                let length = headers["content-length"].parse::<u64>().unwrap();
+                std::io::copy(&mut socket.take(length), &mut std::io::sink()).unwrap();
+            }
+            match attempt {
+                2 => reply(socket, 200, &[("ETag".into(), "\"put\"".into())], b"", false),
+                _ => hold(gate),
+            }
+        }
         // The service has one object or part for 15 seconds before it answers, or takes almost
         // as long to read it. Each other one takes a moment.
         "PUT" if matches!(fault, "held-up-silent" | "held-up-slow-line") => {
@@ -583,6 +599,35 @@ fn a_new_file_that_is_not_answered_comes_twice_and_is_stored_once() {
         assert!(started.elapsed() < HELD, "the first one was never refused");
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// A large file that gets stuck has another attempt beside it. Once that has sent all, only its
+/// answer counts. The old connection still has most of the file, and knows of it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_that_was_replaced_and_is_not_answered_comes_again() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let server = Server::start("held-up-replaced");
+    std::fs::create_dir(temp.path().join("tree")).unwrap();
+    for name in (0..119).map(|n| n.to_string()).chain(["stuck".into()]) {
+        let file = std::fs::File::create(temp.path().join("tree").join(name)).unwrap();
+        file.set_len(5 << 20).unwrap();
+    }
+    let port = server.address.rsplit_once(':').unwrap().1;
+    let started = std::time::Instant::now();
+    let output = server
+        .command_with_part_size(temp.path(), 1, false)
+        .env("SYQ_TEST_S3_AWS_NAMES_ARE_LOOPBACK", "1")
+        .args(["--s3-endpoint"])
+        .arg(format!("http://s3.us-east-1.amazonaws.com:{port}"))
+        .args(["--srcs-in", "tree", "--to", "s3://bucket", "--into", "tree"])
+        .capture_output()
+        .unwrap();
+    let took = started.elapsed();
+    server.gate.1.store(true, Ordering::SeqCst);
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert!(took < HELD / 2, "{took:?}");
+    assert_eq!(server.probes.load(Ordering::SeqCst), 3);
 }
 
 /// What a copy to a server with this `fault` says about a stall, and for how long it stood
