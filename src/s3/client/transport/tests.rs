@@ -1207,6 +1207,8 @@ async fn an_attempt_is_not_cut_once_its_answer_is_there() {
     are_there(&tries).await;
     service.may.send(()).unwrap();
     service.came().await;
+    // It may be on its way from the system to the count of what has come.
+    tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(!tries.cut());
     assert_eq!(first.await.unwrap().status().as_u16(), 200);
 }
