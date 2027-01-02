@@ -8,12 +8,17 @@ type Object = (Vec<u8>, Fields);
 #[derive(Default)]
 struct Bucket {
     objects: BTreeMap<String, Object>,
-    /// The parts of the uploads in progress, and what goes with them.
+    /// By ID, the parts of the uploads in progress, and what goes with them.
     uploads: BTreeMap<String, (BTreeMap<u32, Vec<u8>>, Fields)>,
+    begun: usize,
     /// How often each name was to be given.
     named: BTreeMap<String, usize>,
 }
 static BUCKET: Mutex<Option<Bucket>> = Mutex::new(None);
+fn bucket<T>(with: impl FnOnce(&mut Bucket) -> T) -> T {
+    let mut bucket = BUCKET.lock().unwrap_or_else(|error| error.into_inner());
+    with(bucket.get_or_insert_default())
+}
 
 /// The name of an object begins with what becomes of the first attempt at it:
 /// - `lost` and `busy` store it, and close the connection or fail;
@@ -21,7 +26,15 @@ static BUCKET: Mutex<Option<Bucket>> = Mutex::new(None);
 /// - `missed` closes the connection, and somebody else stores another file;
 /// - `other` finds the file of somebody else there;
 /// - `gone` does as well, but that is deleted at once;
-/// - `blind` is like `lost`, and nobody may look what is there.
+/// - `never` says each time that something is there, though nothing is;
+/// - `lapsed` fails and stores nothing, and an upload in parts is gone then;
+/// - `absent` has an upload in parts that is gone when its object is to be stored, as it says in an
+///   HTTP 200;
+/// - `same` and `size` close the connection, and somebody else stores a file with the same contents
+///   or just of the same size, at another time;
+/// - `blind` is like `lost`, `unseen` is like `lapsed`, and nobody may look what is there then;
+/// - `record` and `running` are like `lost`, and another copy begins an upload of its own before syq
+///   looks. That of `running` still goes on.
 pub(super) fn serve(
     socket: &mut TcpStream,
     method: &str,
@@ -48,30 +61,61 @@ pub(super) fn serve(
     let Bucket {
         objects,
         uploads,
+        begun,
         named,
     } = bucket.get_or_insert_default();
+    let given = |name: &str| {
+        let fields = query.split('&').find_map(|field| field.strip_prefix(name));
+        fields.unwrap_or_default().to_owned()
+    };
+    let upload = given("uploadId=");
     let refusal = b"<Error><Code>PreconditionFailed</Code></Error>";
     let completes = method == "POST" && query.contains("uploadId=");
+    let named_by = key.clone();
+    let fate = |fates: &[&str]| fates.iter().any(|fate| named_by.starts_with(fate));
     match method {
-        "GET" if query.contains("list-type=") || path == "/bucket" || path == "/bucket/" => xml(
-            socket,
-            "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
-        ),
+        "GET" if query.contains("list-type=") || path == "/bucket" || path == "/bucket/" => {
+            let prefix = given("prefix=").replace("%2F", "/");
+            let object = |(key, (contents, _)): (&String, &Object)| {
+                let size = contents.len();
+                let date = "2020-09-13T12:26:40.000Z";
+                format!("<Contents><Key>{key}</Key><Size>{size}</Size><ETag>\"etag\"</ETag><LastModified>{date}</LastModified></Contents>")
+            };
+            let listed = objects.iter().filter(|(key, _)| key.starts_with(&prefix));
+            let listed: String = listed.map(object).collect();
+            xml(
+                socket,
+                &format!(
+                    "<ListBucketResult><IsTruncated>false</IsTruncated>{listed}</ListBucketResult>"
+                ),
+            );
+        }
+        "HEAD" if fate(&["unseen"]) && named.contains_key(&key) => {
+            reply(socket, 403, &[], b"", true);
+        }
         "GET" if query.contains("uploadId=") => {
             let part = |(number, data): (&u32, &Vec<u8>)| {
                 let size = data.len();
                 format!("<Part><PartNumber>{number}</PartNumber><ETag>\"{number}\"</ETag><Size>{size}</Size></Part>")
             };
-            let parts: String = uploads[&key].0.iter().map(part).collect();
+            let Some((parts, _)) = uploads.get(&upload) else {
+                let error = b"<Error><Code>NoSuchUpload</Code></Error>";
+                return reply(socket, 404, &[], error, false);
+            };
+            let parts: String = parts.iter().map(part).collect();
             let whole = "<IsTruncated>false</IsTruncated>";
             xml(
                 socket,
                 &format!("<ListPartsResult>{whole}{parts}</ListPartsResult>"),
             );
         }
+        "GET" if query.contains("tagging") => xml(socket, "<Tagging><TagSet></TagSet></Tagging>"),
         "HEAD" | "GET" => match objects.get(&key) {
-            Some(_) if key.starts_with("blind") => reply(socket, 403, &[], b"", method == "HEAD"),
+            Some(_) if fate(&["blind"]) => reply(socket, 403, &[], b"", method == "HEAD"),
             Some((contents, meta)) => {
+                if fate(&["record", "running"]) {
+                    begin_another_copy(&key);
+                }
                 let mut fields = meta.clone();
                 fields.push(("ETag".into(), "\"etag\"".into()));
                 let date = "Sun, 13 Sep 2020 12:26:40 GMT";
@@ -94,62 +138,112 @@ pub(super) fn serve(
             None => reply(socket, 404, &[], b"", method == "HEAD"),
         },
         "POST" if query == "uploads" || query.starts_with("uploads=") => {
-            uploads.insert(key, (BTreeMap::new(), meta()));
-            xml(
-                socket,
-                "<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>",
-            );
+            *begun += 1;
+            let id = format!("{key}~{begun}");
+            uploads.insert(id.clone(), (BTreeMap::new(), meta()));
+            let id = format!("<UploadId>{id}</UploadId>");
+            let whole = "InitiateMultipartUploadResult";
+            xml(socket, &format!("<{whole}>{id}</{whole}>"));
         }
         "PUT" if query.contains("partNumber=") => {
-            let number = query.split("partNumber=").nth(1).unwrap();
-            let number = number.split('&').next().unwrap().parse().unwrap();
+            let number = given("partNumber=").parse().unwrap();
             let etag = format!("\"{number}\"");
-            uploads.get_mut(&key).unwrap().0.insert(number, body);
+            let copied = headers.contains_key("x-amz-copy-source");
+            if copied {
+                body = objects[&key].0.clone();
+            }
+            uploads.get_mut(&upload).unwrap().0.insert(number, body);
+            if copied {
+                let whole = "CopyPartResult";
+                return xml(socket, &format!("<{whole}><ETag>{etag}</ETag></{whole}>"));
+            }
             reply(socket, 200, &[("ETag".into(), etag)], b"", false);
         }
         "DELETE" if query.contains("uploadId=") => {
-            uploads.remove(&key);
+            assert_ne!(upload, "another", "{target}");
+            uploads.remove(&upload);
             reply(socket, 204, &[], b"", false);
+        }
+        "POST" if query.contains("delete") => {
+            let body = String::from_utf8(body).unwrap();
+            let mut deleted = String::new();
+            objects.retain(|key, _| {
+                let named = format!("<Key>{key}</Key>");
+                let stays = !body.contains(&named);
+                if !stays {
+                    deleted += &format!("<Deleted>{named}</Deleted>");
+                }
+                stays
+            });
+            xml(socket, &format!("<DeleteResult>{deleted}</DeleteResult>"));
+        }
+        "PUT" if headers.contains_key("x-amz-copy-source") => {
+            objects.get_mut(&key).unwrap().1 = meta();
+            xml(
+                socket,
+                "<CopyObjectResult><ETag>\"etag\"</ETag></CopyObjectResult>",
+            );
         }
         "PUT" | "POST" => {
             assert!(method == "PUT" || completes, "{method} {target}");
-            assert_eq!(headers.get("if-none-match").map(|v| &**v), Some("*"));
             let attempt = named.entry(key.clone()).or_default();
             *attempt += 1;
+            // That of new metadata replaces the object.
+            let new = headers.get("if-none-match").map(|v| &**v) == Some("*");
+            assert!(new || key.ends_with("metadata") && *attempt > 1);
             let first = *attempt == 1;
             let theirs = || (b"theirs".to_vec(), Vec::new());
-            if first && (key.starts_with("other") || key.starts_with("missed")) {
+            if first && fate(&["other", "missed"]) {
                 objects.insert(key.clone(), theirs());
             }
-            if completes && !first && key.starts_with("vanished") {
+            if completes && fate(&["absent"]) {
+                return xml(socket, "<Error><Code>NoSuchUpload</Code></Error>");
+            }
+            if completes
+                && !uploads.contains_key(&upload)
+                && !fate(&["lost", "busy", "blind", "record", "running"])
+            {
                 let error = b"<Error><Code>NoSuchUpload</Code></Error>";
                 return reply(socket, 404, &[], error, false);
             }
-            if first && key.starts_with("gone") || !first && objects.contains_key(&key) {
+            if fate(&["never"]) {
                 return reply(socket, 412, &[], refusal, false);
             }
-            if first && key.starts_with("other") {
+            if first && fate(&["lapsed", "unseen"]) {
+                uploads.remove(&upload);
+                let error = b"<Error><Code>SlowDown</Code></Error>";
+                return reply(socket, 503, &[], error, false);
+            }
+            if first && fate(&["same", "size"]) {
+                let size = match completes {
+                    true => uploads[&upload].0.values().map(Vec::len).sum(),
+                    false => body.len(),
+                };
+                let byte = if fate(&["same"]) { b'x' } else { b'y' };
+                objects.insert(key, (vec![byte; size], Vec::new()));
+                return;
+            }
+            if first && fate(&["gone"]) || new && !first && objects.contains_key(&key) {
                 return reply(socket, 412, &[], refusal, false);
             }
-            if first && key.starts_with("missed") {
+            if first && fate(&["other"]) {
+                return reply(socket, 412, &[], refusal, false);
+            }
+            if first && fate(&["missed"]) {
                 return;
             }
             let object = match completes {
-                true => match uploads.remove(&key) {
+                true => match uploads.remove(&upload) {
                     Some((parts, meta)) => (parts.into_values().flatten().collect(), meta),
                     None => panic!("{target}"),
                 },
                 false => (body, meta()),
             };
             objects.insert(key.clone(), object);
-            if first
-                && ["lost", "vanished", "blind"]
-                    .iter()
-                    .any(|fate| key.starts_with(fate))
-            {
+            if first && fate(&["lost", "vanished", "blind", "record", "running"]) {
                 return;
             }
-            if first && key.starts_with("busy") {
+            if first && fate(&["busy"]) {
                 let error = b"<Error><Code>SlowDown</Code></Error>";
                 return reply(socket, 503, &[], error, false);
             }
@@ -166,6 +260,33 @@ pub(super) fn serve(
 }
 fn xml(socket: &mut TcpStream, body: &str) {
     reply(socket, 200, &[], body.as_bytes(), false);
+}
+
+/// The record of the upload now names one of another copy, which has begun it meanwhile.
+fn begin_another_copy(key: &str) {
+    for record in records() {
+        if key == "running" {
+            let lock = std::fs::File::open(record.with_extension("lock")).unwrap();
+            lock.try_lock().unwrap();
+            RUNNING.lock().unwrap().push(lock);
+        }
+        let text = std::fs::read_to_string(&record).unwrap();
+        let ours = format!(r#""upload_id":"{key}~1""#);
+        assert!(text.contains(&ours), "{text}");
+        let other = text.replace(&ours, r#""upload_id":"another""#);
+        std::fs::write(record, other).unwrap();
+    }
+}
+static RUNNING: Mutex<Vec<std::fs::File>> = Mutex::new(Vec::new());
+static CACHE: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+fn records() -> Vec<std::path::PathBuf> {
+    let cache = CACHE.lock().unwrap().clone().unwrap();
+    let Ok(all) = std::fs::read_dir(cache.join("syq/s3")) else {
+        return Vec::new();
+    };
+    let all = all.map(|entry| entry.unwrap().path());
+    all.filter(|path| path.extension().is_some_and(|end| end == "json"))
+        .collect()
 }
 
 const OWN: &str = "an earlier attempt of this copy may have stored it";
@@ -222,11 +343,9 @@ fn refused(
     let text = output_text(&output);
     let case = format!("{key}: {text}");
     assert_eq!(output.status.success(), says.is_none(), "{case}");
-    // A stream in parts says it in its own way.
-    let says_own = [OWN, "destination may have completed"]
-        .iter()
-        .any(|says| text.contains(says));
-    assert!(says_own == own || pipe && size == PARTS, "{case}");
+    // A stream in parts says it in its own way there.
+    let other_words = pipe && size == PARTS && policy == ["--as-new"];
+    assert!(text.contains(OWN) == own || other_words, "{case}");
     let bucket = BUCKET.lock().unwrap_or_else(|e| e.into_inner());
     let bucket = bucket.as_ref().unwrap();
     let contents = bucket.objects.get(&key).map(|(contents, _)| contents.len());
@@ -234,6 +353,9 @@ fn refused(
     let expected = match fate {
         "other" | "missed" => Some("theirs".len()),
         "gone" => again.then_some(size),
+        "never" => None,
+        "absent" if size == PARTS => None,
+        "lapsed" | "unseen" => says.is_none().then_some(size),
         _ => Some(size),
     };
     assert_eq!(contents, expected, "{case}");
@@ -241,10 +363,25 @@ fn refused(
         assert!(text.contains(says), "{case}");
         let records = parsed_results(temp.path());
         let error = records.iter().find(|r| r["type"] == "error").unwrap();
-        assert!(pipe || error["class"] == "conflict", "{records:?}");
+        let conflict = error["class"] == "conflict";
+        assert!(pipe || conflict || says == "NoSuchUpload", "{records:?}");
     } else {
         // Nothing stays behind.
-        assert!(!bucket.uploads.contains_key(&key), "{case}");
+        let of_this = format!("{key}~");
+        let left = bucket.uploads.keys().find(|id| id.starts_with(&of_this));
+        assert_eq!(left, None, "{case}");
+    }
+    if !pipe {
+        // Each byte counts once at most.
+        let records = parsed_results(temp.path());
+        let all = records.last().unwrap();
+        let counted = ["bytes_transferred", "bytes_unchanged"].map(|n| all[n].as_u64().unwrap());
+        let whole = says.is_none() && policy != ["--if-exists=keep"];
+        let sum = counted.iter().sum::<u64>();
+        assert!(
+            sum <= size as u64 && (!whole || sum == size as u64),
+            "{case} {all}"
+        );
     }
 }
 
@@ -257,6 +394,7 @@ fn each(size: usize) {
     let exists = Some("destination already exists");
     let raw = Some("PreconditionFailed");
     thread::scope(|scope| {
+        let lapsed = (size == PARTS).then_some("NoSuchUpload");
         for (policy, cases) in [
             (
                 &["--if-exists=error-if-different"][..],
@@ -267,6 +405,12 @@ fn each(size: usize) {
                     ("missed", differ, false),
                     ("other", differ, false),
                     ("gone", None, false),
+                    ("never", raw, false),
+                    ("lapsed", None, false),
+                    ("unseen", lapsed, lapsed.is_some()),
+                    ("absent", lapsed, false),
+                    ("same", None, false),
+                    ("size", differ, false),
                     ("blind", raw, true),
                 ],
             ),
@@ -279,6 +423,12 @@ fn each(size: usize) {
                     ("missed", None, false),
                     ("other", None, false),
                     ("gone", None, false),
+                    ("never", None, false),
+                    ("lapsed", None, false),
+                    ("unseen", lapsed, lapsed.is_some()),
+                    ("absent", lapsed, false),
+                    ("same", None, false),
+                    ("size", None, false),
                     ("blind", None, false),
                 ],
             ),
@@ -291,6 +441,12 @@ fn each(size: usize) {
                     ("missed", exists, true),
                     ("other", exists, false),
                     ("gone", None, false),
+                    ("never", raw, false),
+                    ("lapsed", None, false),
+                    ("unseen", lapsed, lapsed.is_some()),
+                    ("absent", lapsed, false),
+                    ("same", exists, true),
+                    ("size", exists, true),
                     ("blind", raw, true),
                 ],
             ),
@@ -298,11 +454,17 @@ fn each(size: usize) {
                 &["--as-new"],
                 [
                     ("lost", exists, true),
-                    ("vanished", exists, true),
+                    ("vanished", lapsed.or(exists), true),
                     ("busy", exists, true),
                     ("missed", exists, true),
                     ("other", exists, false),
                     ("gone", exists, false),
+                    ("never", exists, false),
+                    ("lapsed", lapsed, lapsed.is_some()),
+                    ("unseen", lapsed, lapsed.is_some()),
+                    ("absent", lapsed, false),
+                    ("same", exists, true),
+                    ("size", exists, true),
                     ("blind", exists, true),
                 ],
             ),
@@ -330,6 +492,7 @@ fn a_stream_that_was_stored_without_an_answer_is_what_is_found_there() {
     let server = Server::start("refused-repeats");
     let different = &["--if-exists=error-if-different"][..];
     let (error, new) = (&["--if-exists=error"][..], &["--as-new"][..]);
+    let keep = &["--if-exists=keep"][..];
     thread::scope(|scope| {
         for (policy, fate, says, own) in [
             (different, "lost", None, false),
@@ -343,11 +506,123 @@ fn a_stream_that_was_stored_without_an_answer_is_what_is_found_there() {
             (error, "other", Some("destination already exists"), false),
             (new, "lost", Some("PreconditionFailed"), true),
             (new, "other", Some("PreconditionFailed"), false),
+            (keep, "lost", None, false),
+            (keep, "other", None, false),
+            // Nobody knows whether it is there.
+            (
+                keep,
+                "lapsed",
+                Some("destination may have completed"),
+                false,
+            ),
         ] {
             for size in [SINGLE, PARTS] {
+                if fate == "lapsed" && size == SINGLE {
+                    continue;
+                }
                 let server = &server;
                 scope.spawn(move || refused(server, (size, true), fate, policy, says, own));
             }
         }
     });
+}
+
+/// A file that is not stored must not look like one that is there, or `--prune` goes on.
+#[test]
+fn an_upload_that_has_lapsed_is_no_object() {
+    let temp = test_support::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("tree")).unwrap();
+    for (name, fails) in [("lapsed", false), ("unseen", true), ("absent", true)] {
+        let server = Server::start("refused-repeats");
+        let tree = temp.path().join("tree");
+        std::fs::write(tree.join(name), vec![b'x'; PARTS]).unwrap();
+        let stale = (b"stale".to_vec(), Vec::new());
+        bucket(|bucket| bucket.objects.insert("stale".into(), stale));
+        let output = server
+            .command_with_retries(temp.path(), 2)
+            .args(["--s3-endpoint", &server.address, "--srcs-in", "tree"])
+            .args(["--to", "s3://bucket", "--into", "."])
+            .args(["--if-exists=keep", "--prune"])
+            .capture_output()
+            .unwrap();
+        let text = output_text(&output);
+        assert_eq!(output.status.success(), !fails, "{text}");
+        bucket(|bucket| {
+            assert_eq!(bucket.objects.contains_key(name), !fails, "{text}");
+            assert_eq!(bucket.objects.contains_key("stale"), fails, "{text}");
+        });
+        std::fs::remove_file(tree.join(name)).unwrap();
+        bucket(|bucket| bucket.objects.clear());
+    }
+}
+
+/// What is there has the same contents, and gets the metadata that the copy asks for.
+#[test]
+fn a_file_that_is_found_there_gets_its_metadata() {
+    for size in [SINGLE, PARTS] {
+        let temp = test_support::tempdir().unwrap();
+        std::fs::write(temp.path().join("file"), vec![b'x'; size]).unwrap();
+        let server = Server::start("refused-repeats");
+        let key = format!("same-{size}-metadata");
+        let output = server
+            .command_with_retries(temp.path(), 2)
+            .args([
+                "--s3-endpoint",
+                &server.address,
+                "file",
+                "--to",
+                "s3://bucket",
+            ])
+            .args([
+                "--as",
+                &key,
+                "--if-exists=error-if-different",
+                "--copy-metadata=mtime",
+            ])
+            .capture_output()
+            .unwrap();
+        assert!(output.status.success(), "{}", output_text(&output));
+        let fields = bucket(|bucket| bucket.objects[&key].1.clone());
+        let stored = |(name, _): &(String, String)| name == "x-amz-meta-syq-mtime";
+        assert!(fields.iter().any(stored), "{fields:?}");
+    }
+}
+
+/// Another copy can begin an upload of the same object as soon as this one is over. Its record
+/// stays, and so does its upload.
+#[test]
+fn the_record_of_another_copy_stays() {
+    the_record_stays("record");
+}
+
+#[test]
+fn another_copy_that_goes_on_is_no_problem() {
+    the_record_stays("running");
+}
+
+fn the_record_stays(name: &str) {
+    let temp = test_support::tempdir().unwrap();
+    std::fs::write(temp.path().join("file"), vec![b'x'; PARTS]).unwrap();
+    *CACHE.lock().unwrap() = Some(temp.path().join("cache"));
+    let server = Server::start("refused-repeats");
+    let output = server
+        .command_with_retries(temp.path(), 2)
+        .env("XDG_CACHE_HOME", temp.path().join("cache"))
+        .args([
+            "--s3-endpoint",
+            &server.address,
+            "file",
+            "--to",
+            "s3://bucket",
+        ])
+        .args(["--as", name, "--if-exists=error-if-different"])
+        .capture_output()
+        .unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    let records: Vec<_> = records().into_iter().map(std::fs::read_to_string).collect();
+    assert_eq!(records.len(), 1);
+    assert!(
+        records[0].as_ref().unwrap().contains("another"),
+        "{records:?}"
+    );
 }

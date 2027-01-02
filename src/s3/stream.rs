@@ -960,8 +960,12 @@ async fn upload(
         }
         drop((request, socket));
         if let Err(error) = published {
-            let refused = tuning::has_taken_name(&error);
+            let refused = tuning::fails_condition(&error);
             let maybe_own = refused && maybe_stored.load(Relaxed);
+            if refused && keeps_existing(plan) {
+                plan.controls.report.skip();
+                return Ok(());
+            }
             if protects_existing(plan) && !is_new(plan) && refused {
                 // Only a conditional conflict needs the comparison and
                 // possible metadata rewrite. Keep that state out of the
@@ -1058,8 +1062,8 @@ async fn upload(
     crate::descriptor_copy::fd::await_commit(commit).await?;
     drop(slot);
     let mut resends = 2;
-    let doubt = must_be_new(plan).then(multipart::Doubt::default);
-    let published = loop {
+    let (published, doubt) = loop {
+        let doubt = must_be_new(plan).then(multipart::Doubt::default);
         let publish = multipart::complete(
             client,
             options,
@@ -1081,7 +1085,7 @@ async fn upload(
             })
             .collect();
         if again.is_empty() {
-            break published;
+            break (published, doubt);
         }
         resends -= 1;
         again.try_collect::<()>().await.context(MAY_BE_COMPLETE)?;
@@ -1093,6 +1097,13 @@ async fn upload(
         // that it is gone before they look at the condition.
         let gone = code == Some("NoSuchUpload")
             && plan.controls.metadata.if_exists == Some(crate::cli::IfExists::ErrorIfDifferent);
+        // If it is only gone, nothing may be there.
+        if status == Some(412) && keeps_existing(plan) {
+            plan.controls.report.skip();
+            plan.session.abort(&plan.key, &id).await?;
+            *upload_id = None;
+            return Ok(());
+        }
         if protects_existing(plan) && !is_new(plan) && (status == Some(412) || gone) {
             let hashes = completed
                 .iter()
@@ -1135,6 +1146,11 @@ fn is_new(plan: &Plan<'_>) -> bool {
 /// Whether the write is refused if an object is there by then.
 fn must_be_new(plan: &Plan<'_>) -> bool {
     is_new(plan) || plan.controls.report.only_new || protects_existing(plan)
+}
+
+/// Whether an object that is there by then stays as it is, and the stream counts as skipped.
+fn keeps_existing(plan: &Plan<'_>) -> bool {
+    plan.controls.report.only_new && !is_new(plan)
 }
 
 fn protects_existing(plan: &Plan<'_>) -> bool {

@@ -236,12 +236,18 @@ impl Intercept for Doubt {
         _: &RuntimeComponents,
         _: &mut ConfigBag,
     ) -> Result<(), BoxError> {
-        let failed = context
-            .output_or_error()
-            .is_none_or(|result| result.is_err());
-        // An answer of this kind says that nothing was done.
+        let error = match context.output_or_error() {
+            Some(Ok(_)) => return Ok(()),
+            Some(Err(error)) => error.as_operation_error(),
+            None => None,
+        };
+        let error = error.and_then(|error| error.downcast_ref::<CompleteMultipartUploadError>());
+        let code = error.and_then(|error| error.meta().code());
+        // Answers of this kind say that nothing was done. It can also come after an HTTP 200.
         let refused = |answer: &HttpResponse| answer.status().is_client_error();
-        if failed && !context.response().is_some_and(refused) {
+        let refused = context.response().is_some_and(refused)
+            || matches!(code, Some("NoSuchUpload" | "PreconditionFailed"));
+        if !refused {
             self.0.store(true, Relaxed);
         }
         Ok(())
@@ -251,14 +257,25 @@ impl Doubt {
     pub fn maybe_done(&self) -> bool {
         self.0.load(Relaxed)
     }
-    /// Whether this `error` says that something has the name. Some services find that the upload
-    /// is gone, as it is complete, before they look at the condition.
-    pub fn is_refused(&self, error: &SdkError<CompleteMultipartUploadError>) -> bool {
-        let gone = |error: &CompleteMultipartUploadError| {
-            self.maybe_done() && error.meta().code() == Some("NoSuchUpload")
-        };
-        super::tuning::has_taken_name(error) || error.as_service_error().is_some_and(gone)
+    /// What this `error` says about the name of an object that must be new.
+    pub fn refusal(&self, error: &SdkError<CompleteMultipartUploadError>) -> Option<Refusal> {
+        let code = error.as_service_error().and_then(|e| e.meta().code());
+        match code {
+            _ if super::tuning::fails_condition(error) => Some(Refusal::NameTaken),
+            Some("PreconditionFailed") => Some(Refusal::NameTaken),
+            Some("NoSuchUpload") if self.maybe_done() => Some(Refusal::Unclear),
+            _ => None,
+        }
     }
+}
+/// Why an object that must be new was not stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Refusal {
+    /// The service says that something has its name.
+    NameTaken,
+    /// Its upload is gone. An earlier attempt to complete it may have done so, or something else
+    /// has removed it, and then nothing is there.
+    Unclear,
 }
 
 /// Whether the service could not complete an upload because it does not have one of the

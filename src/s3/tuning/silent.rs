@@ -140,7 +140,7 @@ impl Permit {
             let result = slot.run(TRIES.scope(tries.clone(), sending)).await;
             let helped = match &result {
                 Ok(Ok(_)) => true,
-                Ok(Err(error)) => has_taken_name(error),
+                Ok(Err(error)) => fails_condition(error),
                 Err(_) => false,
             };
             if helped {
@@ -221,8 +221,8 @@ fn given_up<O, E>(waited: Duration) -> Sent<O, E> {
     let error = ConnectorError::timeout(NoAnswer::After(waited).into());
     Ok(Err(SdkError::dispatch_failure(error)))
 }
-/// Whether the service did not store an upload because something has its name by now.
-pub(in crate::s3) fn has_taken_name<E>(error: &SdkError<E, HttpResponse>) -> bool {
+/// Whether the service did not store an upload because the condition that it carries does not hold.
+pub(in crate::s3) fn fails_condition<E>(error: &SdkError<E, HttpResponse>) -> bool {
     let response = error.raw_response();
     response.is_some_and(|response| response.status().as_u16() == 412)
 }
