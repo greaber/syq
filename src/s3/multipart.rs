@@ -27,8 +27,24 @@ use aws_sdk_s3::{
     types::{CompletedMultipartUpload, CompletedPart, StorageClass},
     Client,
 };
-use aws_smithy_runtime_api::client::result::CreateUnhandledError;
-use std::{borrow::Cow, ffi::OsStr, sync::Arc};
+use aws_smithy_runtime_api::{
+    box_error::BoxError,
+    client::{
+        interceptors::{context::FinalizerInterceptorContextRef, Intercept},
+        orchestrator::HttpResponse,
+        result::CreateUnhandledError,
+        runtime_components::RuntimeComponents,
+    },
+};
+use aws_smithy_types::config_bag::ConfigBag;
+use std::{
+    borrow::Cow,
+    ffi::OsStr,
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc,
+    },
+};
 
 /// The most that the key of an object can have, and what comes after its last slash.
 /// The latter is for buckets with real directories.
@@ -155,7 +171,7 @@ pub(super) async fn complete(
     key: &str,
     upload: &str,
     parts: Vec<CompletedPart>,
-    must_be_new: bool,
+    must_be_new: Option<&Doubt>,
 ) -> Result<Completed, SdkError<CompleteMultipartUploadError>> {
     let bucket = options.bucket.as_str();
     let place = Place::of(key, upload);
@@ -166,9 +182,13 @@ pub(super) async fn complete(
         .key(&*place.key)
         .upload_id(place.id)
         .multipart_upload(parts.build())
-        .set_if_none_match((must_be_new && !place.is_temporary()).then(|| "*".into()))
+        .set_if_none_match((must_be_new.is_some() && !place.is_temporary()).then(|| "*".into()))
         .customize()
         .config_override(client::long_response_timeouts());
+    let complete = match must_be_new.filter(|_| !place.is_temporary()) {
+        Some(doubt) => complete.interceptor(doubt.clone()),
+        None => complete,
+    };
     if !place.is_temporary() {
         return complete.send().await;
     }
@@ -202,6 +222,45 @@ pub(super) async fn complete(
     Ok(Completed::builder().set_e_tag(etag).build())
 }
 
+/// Learns whether one of the attempts to give a new object its name may have done so, though it
+/// failed.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Doubt(Arc<AtomicBool>);
+impl Intercept for Doubt {
+    fn name(&self) -> &'static str {
+        "SyqS3Doubt"
+    }
+    fn read_after_attempt(
+        &self,
+        context: &FinalizerInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        _: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        let failed = context
+            .output_or_error()
+            .is_none_or(|result| result.is_err());
+        // An answer of this kind says that nothing was done.
+        let refused = |answer: &HttpResponse| answer.status().is_client_error();
+        if failed && !context.response().is_some_and(refused) {
+            self.0.store(true, Relaxed);
+        }
+        Ok(())
+    }
+}
+impl Doubt {
+    pub fn maybe_done(&self) -> bool {
+        self.0.load(Relaxed)
+    }
+    /// Whether this `error` says that something has the name. Some services find that the upload
+    /// is gone, as it is complete, before they look at the condition.
+    pub fn is_refused(&self, error: &SdkError<CompleteMultipartUploadError>) -> bool {
+        let gone = |error: &CompleteMultipartUploadError| {
+            self.maybe_done() && error.meta().code() == Some("NoSuchUpload")
+        };
+        super::tuning::has_taken_name(error) || error.as_service_error().is_some_and(gone)
+    }
+}
+
 /// Whether the service could not complete an upload because it does not have one of the
 /// parts. Of a part that came twice, it has the last one, and gives that another ETag if it
 /// encrypts parts with KMS. R2 may have none if the last one failed. So these parts go once
@@ -221,7 +280,7 @@ async fn rename(
     bucket: &str,
     (temporary, version): (&str, String),
     key: &str,
-    must_be_new: bool,
+    must_be_new: Option<&Doubt>,
 ) -> Result<CopyObjectOutput, SdkError<CompleteMultipartUploadError>> {
     let result = async {
         let found = google::find(client, bucket, temporary, Some(version.clone())).await;
@@ -234,11 +293,14 @@ async fn rename(
             // Google would have to copy the contents to change the class, and refuses
             // that for a large object. Without this it takes that of the bucket.
             .set_storage_class(found.class.as_deref().map(StorageClass::from))
-            .set_if_none_match(must_be_new.then(|| "*".into()))
+            .set_if_none_match(must_be_new.map(|_| "*".into()))
             .customize()
-            .config_override(client::long_response_timeouts())
-            .send()
-            .await;
+            .config_override(client::long_response_timeouts());
+        let copy = match must_be_new {
+            Some(doubt) => copy.interceptor(doubt.clone()),
+            None => copy,
+        };
+        let copy = copy.send().await;
         copy.map_err(|error| explained(error, temporary))
     }
     .await;

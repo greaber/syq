@@ -418,6 +418,34 @@ fn check_expected_kind(expected: Option<&Digest>, kind: ObjectKind) -> Result<()
     Ok(())
 }
 
+/// What came of sending a file.
+enum Sent {
+    Stored(Outcome),
+    Refused(Refused),
+}
+/// The service did not store a file because something has its name by now.
+struct Refused {
+    error: anyhow::Error,
+    /// An earlier attempt may have been stored, though syq knows of no answer that says so.
+    maybe_own: bool,
+    /// Its parts, which a rerun would use.
+    recorded: Option<String>,
+}
+/// Say that what is there may be the user's own file.
+pub(super) fn or_own(error: anyhow::Error, maybe: bool) -> anyhow::Error {
+    if !maybe {
+        return error;
+    }
+    let says = "an earlier attempt of this copy may have stored it";
+    match error.downcast::<CopyProblem>() {
+        Ok(CopyProblem::Conflict(problem)) => {
+            CopyProblem::Conflict(format!("{problem}; {says}")).into()
+        }
+        Ok(other) => other.into(),
+        Err(error) => error.context(says),
+    }
+}
+
 /// What was read of a source directory before its turn in the plan.
 enum Early {
     Page(Page),
@@ -1060,6 +1088,7 @@ impl Engine {
             checksum,
             retries: self.options.retries,
             others_follow: false,
+            maybe_stored: None,
             content_md5: &self.content_md5,
             outage: Some(&self.outage),
             parts: None,
@@ -3097,8 +3126,67 @@ impl Engine {
     async fn execute_upload(self: &Arc<Self>, prepared: UploadPreparation) -> Result<Outcome> {
         let prepared = match prepared {
             UploadPreparation::Finished(outcome) => return Ok(outcome),
-            UploadPreparation::Ready(prepared) => *prepared,
+            UploadPreparation::Ready(prepared) => prepared,
         };
+        // Ordinary ones follow one that is sent `once`.
+        let asks = prepared.must_be_new && !prepared.once;
+        let source = asks.then(|| prepared.source.clone());
+        match (self.send_upload(*prepared).await?, source) {
+            (Sent::Stored(outcome), _) => Ok(outcome),
+            (Sent::Refused(refused), None) => Err(refused.error),
+            (Sent::Refused(refused), Some(source)) => {
+                Box::pin(self.settle_refused(source, refused)).await
+            }
+        }
+    }
+    /// The service did not store `source`, as something has its name by now. Somebody else was
+    /// faster, or an earlier attempt at it was stored and the answer to that got lost. Go on as if
+    /// that had been there at first, which takes another look at it unless it is kept anyway.
+    async fn settle_refused(self: &Arc<Self>, source: Source, refused: Refused) -> Result<Outcome> {
+        let (key, size) = (source.key.clone(), source.object_size());
+        let (error, mut maybe_own) = (refused.error, refused.maybe_own);
+        if self.args.native.target_existence == Existence::New {
+            // Nothing tells who has stored it, also if it is the same: others can have wanted to be
+            // the first with this file.
+            let exists = CopyProblem::Conflict(format!("destination already exists: {key}"));
+            return Err(or_own(exists.into(), maybe_own));
+        }
+        let there = self.prepare_upload(source, Listed::Present(size), 1, None);
+        let settled = match there.await {
+            // It is gone again.
+            Ok(UploadPreparation::Ready(again)) if again.must_be_new => {
+                match self.send_upload(*again).await? {
+                    Sent::Stored(outcome) => return Ok(outcome),
+                    Sent::Refused(again) => {
+                        maybe_own |= again.maybe_own;
+                        return Err(or_own(again.error, maybe_own));
+                    }
+                }
+            }
+            Ok(settled) => settled,
+            // It may have been compared, and then it is not this file.
+            Err(found) if found.is::<CopyProblem>() => {
+                let error = self.args.copy_policy.if_exists == Some(crate::cli::IfExists::Error);
+                return Err(or_own(found, maybe_own && error));
+            }
+            // Syq may not be allowed to look.
+            Err(_) => return Err(or_own(error, maybe_own)),
+        };
+        if let Some(upload) = refused.recorded {
+            // Nobody needs its parts any more.
+            State::open(&self.identity(&key, "upload"))?.clear()?;
+            self.abort_unrecorded_upload(&key, &upload).await;
+        }
+        match settled {
+            UploadPreparation::Finished(outcome) => Ok(outcome),
+            UploadPreparation::Ready(update) => match self.send_upload(*update).await? {
+                Sent::Stored(outcome) => Ok(outcome),
+                Sent::Refused(refused) => Err(refused.error),
+            },
+        }
+    }
+
+    async fn send_upload(self: &Arc<Self>, prepared: PreparedUpload) -> Result<Sent> {
         if let Some(update) = &prepared.metadata_update {
             update
                 .execute_counted(
@@ -3117,7 +3205,7 @@ impl Engine {
             self.progress
                 .bytes_unchanged
                 .fetch_add(prepared.size, Relaxed);
-            return Ok(Outcome::Metadata(Some(0)));
+            return Ok(Sent::Stored(Outcome::Metadata(Some(0))));
         }
         let PreparedUpload {
             source,
@@ -3143,6 +3231,8 @@ impl Engine {
             let mut slot = self.tuning.requests.acquire().await;
             sending = self.tuning.service_clock();
             let mut request = self.upload_request(&source.key, None, algorithm, checksum, &slot);
+            let maybe_stored = std::sync::atomic::AtomicBool::new(false);
+            request.maybe_stored = Some(&maybe_stored);
             if once {
                 (request.retries, request.outage) = (0, None);
                 request.others_follow = true;
@@ -3216,6 +3306,13 @@ impl Engine {
                     {
                         if_there = IfThere::ReplacesAfterRefusal;
                     }
+                    Err(error) if must_be_new && super::tuning::has_taken_name(&error) => {
+                        return Ok(Sent::Refused(Refused {
+                            error: client::put_error(error),
+                            maybe_own: maybe_stored.load(Relaxed),
+                            recorded: None,
+                        }));
+                    }
                     sent => break sent.map_err(client::put_error)?,
                 }
             };
@@ -3243,6 +3340,7 @@ impl Engine {
                 State::without_cache()
             };
             let place = &multipart::Place::of(&source.key, &upload.upload_id);
+            let (doubt, refused) = (multipart::Doubt::default(), OnceLock::new());
             let result: Result<(Option<String>, i64)> = async {
                 // Storage-authorized files reopen after preparation. A reopen failure
                 // here must abort the upload when no recovery record can keep it.
@@ -3487,12 +3585,16 @@ impl Engine {
                         &source.key,
                         &upload.upload_id,
                         completed.clone(),
-                        must_be_new,
+                        must_be_new.then_some(&doubt),
                     );
                     let result = self.tuning.completions.run(complete).await;
                     let unknown = multipart::lacks_a_part(&result);
                     let doubtful = twice.lock().unwrap().clone();
                     if !unknown || doubtful.is_empty() || resends == 0 {
+                        let error = result.as_ref().err();
+                        if error.is_some_and(|e| must_be_new && doubt.is_refused(e)) {
+                            let _ = refused.set(doubt.maybe_done());
+                        }
                         break result
                             .map_err(|e| client::request_error("S3 CompleteMultipartUpload", e))
                             .context("complete multipart upload; rerun the command to recover")?;
@@ -3524,7 +3626,16 @@ impl Engine {
                 self.abort_unrecorded_upload(&source.key, &upload.upload_id)
                     .await;
             }
-            let (etag, completing) = result?;
+            let (etag, completing) = match (result, refused.get()) {
+                (Err(error), Some(&maybe_own)) => {
+                    return Ok(Sent::Refused(Refused {
+                        error,
+                        maybe_own,
+                        recorded: state.has_record().then(|| upload.upload_id.clone()),
+                    }))
+                }
+                (result, _) => result?,
+            };
             state.clear()?;
             sending = completing;
             etag
@@ -3541,7 +3652,7 @@ impl Engine {
             };
             seen.uploaded(&source.key, size, etag.as_deref(), &metadata, sent);
         }
-        Ok(Outcome::Copied(size))
+        Ok(Sent::Stored(Outcome::Copied(size)))
     }
     /// Whether the service itself refuses a new file once something has its name, and syq may
     /// then replace that. Only the default policy does so whatever it is. The others would have

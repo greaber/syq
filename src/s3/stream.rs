@@ -248,6 +248,7 @@ impl Session {
             checksum,
             retries: self.options.retries,
             others_follow: false,
+            maybe_stored: None,
             content_md5: &self.content_md5,
             // A stream is one object; a failing request already ends it.
             outage: None,
@@ -915,9 +916,19 @@ async fn upload(
         let checksum = plan.session.checksum(algorithm, &first).await?;
         let comparison = comparison_digest(plan, &first);
         let (mut request, socket) = plan.session.window.data_request(length).await;
-        let published = plan
-            .session
-            .upload_request(&plan.key, None, algorithm, checksum.as_deref(), &request)
+        let maybe_stored = std::sync::atomic::AtomicBool::new(false);
+        let sends = (plan.session).upload_request(
+            &plan.key,
+            None,
+            algorithm,
+            checksum.as_deref(),
+            &request,
+        );
+        let sends = super::upload_send::Upload {
+            maybe_stored: Some(&maybe_stored),
+            ..sends
+        };
+        let published = sends
             .send(
                 async { Ok(digest(Algorithm::Md5, &first).await?.unwrap()) },
                 |content_md5| {
@@ -949,12 +960,9 @@ async fn upload(
         }
         drop((request, socket));
         if let Err(error) = published {
-            if protects_existing(plan)
-                && !is_new(plan)
-                && error
-                    .raw_response()
-                    .is_some_and(|r| r.status().as_u16() == 412)
-            {
+            let refused = tuning::has_taken_name(&error);
+            let maybe_own = refused && maybe_stored.load(Relaxed);
+            if protects_existing(plan) && !is_new(plan) && refused {
                 // Only a conditional conflict needs the comparison and
                 // possible metadata rewrite. Keep that state out of the
                 // future for every pending request.
@@ -965,9 +973,11 @@ async fn upload(
                     metadata.as_ref(),
                     metadata_update,
                 ))
-                .await?;
+                .await
+                .map_err(|error| or_own(plan, error, maybe_own))?;
             } else {
-                return Err(error.into_service_error()).context("upload object");
+                let error = anyhow::Error::new(error.into_service_error());
+                return Err(or_own(plan, error.context("upload object"), maybe_own));
             }
         }
         controls.add_bytes(length);
@@ -1048,6 +1058,7 @@ async fn upload(
     crate::descriptor_copy::fd::await_commit(commit).await?;
     drop(slot);
     let mut resends = 2;
+    let doubt = must_be_new(plan).then(multipart::Doubt::default);
     let published = loop {
         let publish = multipart::complete(
             client,
@@ -1056,7 +1067,7 @@ async fn upload(
             &plan.key,
             &id,
             completed.iter().map(|sent| sent.part.clone()).collect(),
-            must_be_new(plan),
+            doubt.as_ref(),
         );
         let published = plan.session.window.request(publish).await;
         let doubtful = completed.iter_mut().filter(|sent| sent.twice.is_some());
@@ -1095,12 +1106,13 @@ async fn upload(
                 metadata_update,
             ))
             .await;
+            let maybe_own = doubt.is_some_and(|doubt| doubt.maybe_done());
             accepted.map_err(|other| match gone {
                 true => {
                     let first = anyhow::Error::new(error.into_service_error());
                     other.context(format!("{MAY_BE_COMPLETE}: {first:#}"))
                 }
-                false => other,
+                false => or_own(plan, other, maybe_own),
             })?;
             plan.session.abort(&plan.key, &id).await?;
         } else {
@@ -1130,6 +1142,13 @@ fn protects_existing(plan: &Plan<'_>) -> bool {
         plan.controls.metadata.if_exists,
         Some(crate::cli::IfExists::ErrorIfDifferent | crate::cli::IfExists::Error)
     )
+}
+
+/// Say that what is there may be the user's own object, unless it has been compared.
+fn or_own(plan: &Plan<'_>, error: anyhow::Error, maybe: bool) -> anyhow::Error {
+    let compared = Some(crate::cli::IfExists::ErrorIfDifferent);
+    let compares = plan.controls.metadata.if_exists == compared && !is_new(plan);
+    super::transfer::or_own(error, maybe && !compares)
 }
 
 async fn accept_existing(
