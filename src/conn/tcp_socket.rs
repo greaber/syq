@@ -341,6 +341,10 @@ pub(crate) struct Sending {
     pub lost: bool,
     /// What the other end takes at a time keeps it from sending faster, or will in a round trip.
     pub held: bool,
+    /// How much that is, and how many round trips the rest takes like that, as far as the system
+    /// has it already.
+    pub takes: u32,
+    pub rounds: u32,
 }
 /// The same for a connection that still has something to send, if enough has gone over it to
 /// tell, and this system does.
@@ -354,11 +358,15 @@ pub(crate) fn sending(socket: &impl AsRawFd) -> Option<Sending> {
     (length >= all && info.tcpi_notsent_bytes > 0 && tells).then(|| {
         let time = |micros: u32| std::time::Duration::from_micros(micros.into());
         let at_a_time = u64::from(info.tcpi_snd_cwnd) * u64::from(info.tcpi_snd_mss);
+        let sent = info.tcpi_unacked.saturating_mul(info.tcpi_snd_mss);
+        let rest = sent.saturating_add(info.tcpi_notsent_bytes);
         Sending {
             best: time(info.tcpi_min_rtt),
             round: time(info.tcpi_rtt),
             lost,
             held: u64::from(info.tcpi_snd_wnd) <= 2 * at_a_time,
+            takes: info.tcpi_snd_wnd,
+            rounds: rest.div_ceil(info.tcpi_snd_wnd.max(1)),
         }
     })
 }
