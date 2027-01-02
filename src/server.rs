@@ -956,15 +956,8 @@ fn record_handed_connection_for_test() {
 ///
 /// Returns the exit status: a coordinating source's is its copy's.
 pub(crate) fn run_checker(enrollment: &str, generation: &str) -> Result<i32> {
-    let session = crate::restricted::admit_session(enrollment, generation).map_err(|error| {
-        if crate::restricted::is_sessions_full(&error) || crate::restricted::is_other_build(&error)
-        {
-            error
-        } else {
-            crate::restricted::Refused(error).into()
-        }
-    })?;
-    match session {
+    let session = crate::restricted::admit_session(enrollment, generation);
+    match session.map_err(refusal)? {
         crate::restricted::Session::Worker => Ok(0),
         crate::restricted::Session::Serve(checker, watch) => {
             run_restricted(checker, watch).map(|()| 0)
@@ -972,6 +965,18 @@ pub(crate) fn run_checker(enrollment: &str, generation: &str) -> Result<i32> {
         crate::restricted::Session::Coordinate(coordinating) => {
             crate::remote_to_remote::coordinate(*coordinating)
         }
+    }
+}
+
+/// Why a session was not served, unless its exit status tells something else. A worker's
+/// session ends like this as well if the running copy could not serve it.
+pub(crate) fn refusal(error: anyhow::Error) -> anyhow::Error {
+    let tells_itself = crate::restricted::is_sessions_full(&error)
+        || crate::restricted::is_other_build(&error)
+        || error.is::<ClientGone>();
+    match tells_itself {
+        true => error,
+        false => crate::restricted::Refused(error).into(),
     }
 }
 

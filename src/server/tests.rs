@@ -2728,6 +2728,8 @@ fn a_worker_whose_client_leaves_before_an_answer_ends_quietly() {
             drop((writer, raw));
             let error = handed.wait().unwrap_err();
             assert!(!error.is::<super::ClientGone>(), "{error:#}");
+            let said = format!("{error:#}");
+            assert!(said.contains("bad frame length"), "{said}");
         }
     }
     slot.close();
