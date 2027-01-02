@@ -462,7 +462,11 @@ impl Tuning {
         match self.control.ahead.round() {
             Some(round) if tells && round >= HIGH_LATENCY => {
                 let sockets = self.control.ahead.sockets.clone();
-                let has_room = move || sockets.has_room(HIGH_LATENCY);
+                let requests = Arc::downgrade(&self.requests);
+                let has_room = move || {
+                    let requests = requests.upgrade().map(|requests| requests.limit());
+                    requests.is_some_and(|requests| sockets.has_room(requests, HIGH_LATENCY))
+                };
                 let speed = widening::speed_or_room(speed, round, has_room);
                 self.requests.widen_if(speed, most);
             }

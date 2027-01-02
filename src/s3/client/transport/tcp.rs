@@ -174,12 +174,13 @@ impl Sockets {
     pub fn sent(&self) -> u64 {
         self.all(crate::conn::sent_without_gaps)
     }
-    /// Whether more uploads would be faster, if the service is `far` away. Only Linux tells.
-    pub fn has_room(&self, far: Duration) -> bool {
+    /// Whether more than these `uploads` would be faster, if the service is `far` away. Only Linux
+    /// tells.
+    pub fn has_room(&self, uploads: usize, far: Duration) -> bool {
         let open = self.0.lock().unwrap();
         let sending: Vec<_> = open.iter().filter_map(crate::conn::sending).collect();
         drop(open);
-        is_roomy(&sending, far)
+        is_roomy(&sending, uploads, far)
     }
     /// The same the other way.
     pub fn received(&self) -> u64 {
@@ -193,8 +194,9 @@ impl Sockets {
 
 /// Whether the path to a service at least so `far` away has room, and most connections are held
 /// up by how much it takes at a time: for most of them, a round trip takes hardly longer than at
-/// best, and hardly any has lost something.
-fn is_roomy(sending: &[Sending], far: Duration) -> bool {
+/// best, and hardly any has lost something. Most of the `uploads` have to show that, or the last
+/// ones that were added would not count.
+fn is_roomy(sending: &[Sending], uploads: usize, far: Duration) -> bool {
     // One that has just opened may never have seen the path without a queue.
     let best = sending.iter().map(|one| one.best).min();
     let Some(best) = best.filter(|best| *best >= far) else {
@@ -202,7 +204,7 @@ fn is_roomy(sending: &[Sending], far: Duration) -> bool {
     };
     let count = |is: &dyn Fn(&Sending) -> bool| sending.iter().filter(|one| is(one)).count();
     let (half, few) = (sending.len() / 2, sending.len() / 16);
-    few > 0
+    sending.len() >= uploads - uploads / 4
         && count(&|one| one.held) > half
         && count(&|one| one.round > best + best / 10) < half
         && count(&|one| one.lost) <= few
@@ -905,17 +907,17 @@ mod tests {
         let of = |count: usize, odd: usize, one: Sending| {
             let mut all = vec![held; count];
             all[..odd].fill(one);
-            is_roomy(&all, far)
+            is_roomy(&all, 64, far)
         };
-        assert!(of(16, 0, held));
-        assert!(!of(15, 0, held), "too few to tell");
+        assert!(of(48, 0, held));
+        assert!(!of(47, 0, held), "too few to tell");
         for (most, odd) in [(31, free), (31, crowded), (31, new), (4, lost)] {
             assert!(of(64, most, odd), "{odd:?}");
             assert!(!of(64, most + 1, odd), "{odd:?}");
         }
         let mut near = held;
         near.best = Duration::from_millis(19);
-        assert!(!of(64, 64, near) && !is_roomy(&[], far));
+        assert!(!of(64, 64, near) && !is_roomy(&[], 64, far));
     }
 
     /// Only what still has something to send shows how that goes.
