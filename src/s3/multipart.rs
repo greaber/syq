@@ -305,14 +305,11 @@ pub(super) async fn is_there(client: &Client, bucket: &str, uploaded: Uploaded<'
         "cannot tell whether the uploaded object is there, which takes permission to read it",
     )?;
     let is = |head: &HeadObjectOutput| {
-        let bare = |etag: Option<&str>| etag.map(|etag| etag.trim_matches('"').to_owned());
-        let (there, ours) = (bare(head.e_tag()), bare(uploaded.etag));
-        let length = |etag: &Option<String>| etag.as_ref().map_or(0, String::len);
-        if length(&there) == length(&ours) && there.is_some() {
-            return there == ours;
+        let bare = |etag: &str| etag.trim_matches('"').to_owned();
+        if let Some((there, ours)) = head.e_tag().zip(uploaded.etag) {
+            return bare(there) == bare(ours);
         }
-        // Not every service may use the same kind of ETag for both answers. The same hash of the
-        // contents will do then.
+        // If a service leaves it out, the same hash of the contents will do.
         let same = |name: &str| {
             let ours = uploaded.metadata.get(name);
             ours.is_some() && head.metadata().and_then(|there| there.get(name)) == ours

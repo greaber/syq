@@ -227,14 +227,15 @@ fn an_object_that_is_copied_again_counts_once() {
 #[test]
 fn an_object_that_only_looks_the_same_is_another_one() {
     fn alike(state: &mut State) {
-        let upload = state.uploads.values().next();
-        let headers = upload.map(|upload| upload.headers.clone());
-        let mut headers = headers.unwrap_or_default();
+        let upload = state.uploads.values().next().unwrap();
+        let mut headers = upload.headers.clone();
+        // Syq trusts such a hash wherever it compares objects.
         headers.remove("x-amz-meta-syq-blake3");
+        // As if uploaded at once.
         let object = Stored {
             body: vec![b'?'; BIG],
             headers,
-            etag: format!("\"{}-3\"", "0".repeat(32)),
+            etag: format!("\"{}\"", "0".repeat(32)),
             last_modified: WRITE_TIME,
         };
         state.objects.insert(target(), object);
