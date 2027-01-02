@@ -8228,12 +8228,14 @@ mod tests {
         assert_eq!(expected("--prune").await.0, 10);
         std::fs::remove_dir_all(records).unwrap();
 
-        // A few large files among them change nothing. Without small ones, fewer are
-        // in progress at once.
+        // A few large files among them change nothing. Without small ones, there are as many
+        // as a fast path takes at once.
         add(300..301, 20 << 20);
         assert_eq!(expected("--no-progress").await.0, 256);
         add(0..300, 2 << 20);
-        assert_eq!(expected("--no-progress").await.0, 32);
+        assert_eq!(expected("--no-progress").await.0, 165);
+        let tigris = "--s3-endpoint=https://t3.storage.dev";
+        assert_eq!(expected(tigris).await.0, 32);
     }
 
     /// Parts of other files may be ahead of it for as long as their storage

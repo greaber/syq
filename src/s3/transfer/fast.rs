@@ -93,15 +93,23 @@ const UPLOAD_WAITS: f64 = 2.0;
 /// The same for a download, whose connection is mostly there already.
 const DOWNLOAD_WAITS: f64 = 0.5;
 
-/// About how many files of `average` size are sent at once at first if the service is
-/// some way off.
+/// How many connections to open for files of `average` size if the service is some way off, while
+/// it answers what is there. A small file is then sent over each. Of larger ones, a copy goes on
+/// with so many if the path is fast. Whether it is good for that many connections shows while
+/// the first of them open.
 pub(super) fn uploads_at_once(average: u64, tigris: bool) -> usize {
-    match average < SMALL_UPLOAD {
-        true if tigris => MULTIPART_REQUESTS,
-        true => tuning::FAR_SMALL_REQUESTS,
-        false => tuning::INITIAL_REQUESTS,
+    match (average < SMALL_UPLOAD, tigris) {
+        (true, true) => MULTIPART_REQUESTS,
+        (true, false) => tuning::FAR_SMALL_REQUESTS,
+        // It does not go on with more there.
+        (false, true) => tuning::INITIAL_REQUESTS,
+        (false, false) => {
+            in_flight(average, UPLOAD_WAITS, FAR_ANSWER).min(tuning::FAR_SMALL_REQUESTS)
+        }
     }
 }
+/// How long a distant service takes at least to answer.
+const FAR_ANSWER: Duration = Duration::from_millis(100);
 
 const LOCAL_PART: u64 = 64 << 20;
 const TIGRIS_PART: u64 = 16 << 20;

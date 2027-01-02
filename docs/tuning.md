@@ -167,8 +167,9 @@ for throughput or the service asks for fewer, syq goes back to smaller
 steps.
 
 Idle connections don't count. An upload to a distant service can open
-connections while it looks at what is there already, up to 256 for small
-files. A download of one source from a distant service to a new directory
+connections while it looks at what is there already: one for each file that
+it may soon send at once, up to 256. If the first 32 open slowly, it stops
+there. A download of one source from a distant service to a new directory
 can open up to 16 while it lists the source, or fewer if you allow fewer
 requests or objects. It opens none in advance if you limit the bandwidth.
 These connections can open before syq knows whether the service offers HTTP/2.
