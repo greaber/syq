@@ -66,9 +66,20 @@ impl Drop for UnderWay<'_> {
     }
 }
 
+/// Once nobody waits for the attempts at a file any more, those that are still in flight end.
+pub(super) struct EndsRest<'a>(pub &'a Tries);
+impl Drop for EndsRest<'_> {
+    fn drop(&mut self) {
+        self.0.end_rest();
+    }
+}
+
 impl Budget {
-    /// So many files are to be uploaded, those that turn out to need nothing included.
+    /// So many files are to be uploaded, those that turn out to need nothing included, and those
+    /// that were uploaded before not.
     pub fn expect_files(&self, files: usize) {
+        let mut state = self.state.lock().unwrap();
+        state.held_up.stored = 0;
         self.unfinished.store(files as u64, Relaxed);
     }
     /// One of them is done, or has failed for good.
@@ -150,8 +161,7 @@ impl Budget {
     }
     /// A file that had another attempt beside the first is stored. That one `won`, or the first
     /// one did.
-    pub(super) fn stored_beside(&self, won: bool, tries: &Tries) {
-        tries.end_rest();
+    pub(super) fn stored_beside(&self, won: bool) {
         let held_up = &mut self.state.lock().unwrap().held_up;
         // The connection of the other one is gone.
         held_up.most -= 1;

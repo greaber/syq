@@ -159,11 +159,13 @@ impl Permit {
         });
         let both = async {
             tokio::pin!(second);
+            // This comes before either of them is dropped, however this ends.
+            let _rest = beside.then(|| held_up::EndsRest(&tries));
             tokio::select! {
                 biased;
                 result = &mut first => match result {
                     Ok(Ok(_)) if beside => {
-                        budget.stored_beside(false, &tries);
+                        budget.stored_beside(false);
                         ("first", result)
                     }
                     // Without a slot, the second one might wait for the one that this one has.
@@ -177,12 +179,7 @@ impl Permit {
                 },
                 result = &mut second => match result {
                     Ok(Ok(_)) if beside => {
-                        budget.stored_beside(true, &tries);
-                        ("second", result)
-                    }
-                    // Such as a file that has changed.
-                    Err(_) if beside => {
-                        tries.end_rest();
+                        budget.stored_beside(true);
                         ("second", result)
                     }
                     // The first one is well on its way.

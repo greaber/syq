@@ -45,6 +45,14 @@ struct Files {
     began: Instant,
     /// A second attempt takes a new connection.
     takes_new: bool,
+    /// Whether the connection of each attempt was reset, once nobody waits for that any more.
+    resets: std::cell::RefCell<Vec<bool>>,
+}
+struct Connected<'a>(&'a Files, Socket);
+impl Drop for Connected<'_> {
+    fn drop(&mut self) {
+        self.0.resets.borrow_mut().push(self.1.is_given_up());
+    }
 }
 impl Files {
     /// So many others were answered after `usual`.
@@ -64,6 +72,7 @@ impl Files {
             budget,
             began: Instant::now(),
             takes_new: true,
+            resets: Default::default(),
         }
     }
     /// The service is a `round` trip away. So many `others` of a megabyte are there already, and
@@ -89,6 +98,7 @@ impl Files {
             budget,
             began: Instant::now(),
             takes_new: false,
+            resets: Default::default(),
         }
     }
     /// Upload one for which the service does this. Returns which attempt was answered, or the
@@ -107,7 +117,7 @@ impl Files {
         let send = |_| {
             let attempt = sent.get() + 1;
             sent.set(attempt);
-            service(attempt, does[attempt - 1], self.takes_new)
+            service(self, attempt, does[attempt - 1])
         };
         let uploads = slot.run(slot.upload_file(1 << 20, if_there, send));
         let result = match Doubled::current() {
@@ -133,8 +143,8 @@ impl Files {
         self.began.elapsed().as_millis()
     }
 }
-async fn service(attempt: usize, does: Does, takes_new: bool) -> Sent<usize, PutObjectError> {
-    assert_eq!(is_second_try(), attempt == 2 && takes_new);
+async fn service(files: &Files, attempt: usize, does: Does) -> Sent<usize, PutObjectError> {
+    assert_eq!(is_second_try(), attempt == 2 && files.takes_new);
     if let Changed(ms) = does {
         tokio::time::sleep(Duration::from_millis(ms)).await;
         anyhow::bail!("the source has changed");
@@ -157,7 +167,8 @@ async fn service(attempt: usize, does: Does, takes_new: bool) -> Sent<usize, Put
             left += written;
         }
     }
-    upload.goes_by(Line::Known(Socket::on(&stream)), true);
+    let connected = Connected(files, Socket::on(&stream));
+    upload.goes_by(Line::Known(connected.1.clone()), true);
     let after = |ms| tokio::time::sleep(Duration::from_millis(ms));
     match does {
         Answers(ms) => after(ms).await,
@@ -639,6 +650,9 @@ async fn a_file_that_is_held_up_far_away_has_a_second_attempt() {
         assert!(expected.contains(&took), "{case}: {took}");
         let state = files.budget.state.lock().unwrap();
         assert_eq!((state.active, state.silent.seconds), (0, 0), "{case}");
+        // The one that did not count comes last.
+        let resets = [false, true];
+        assert_eq!(*files.resets.borrow(), resets[..attempts], "{case}");
     }
 }
 
@@ -740,6 +754,25 @@ fn files_look_once_no_others_are_left() {
     budget.carried(200 << 10);
     drop(first);
     assert!(!budget.may_help());
+}
+
+/// However the wait for both attempts ends, nothing more of them gets to the service.
+#[tokio::test(start_paused = true)]
+async fn attempts_that_nobody_waits_for_are_reset() {
+    if !tells() {
+        return;
+    }
+    let second = Changed(50);
+    let files = Files::far(Budget::new(None, None), 100, 1, 1);
+    let (result, sent, _) = files.upload(&[Gets(3000, 90), second]).await;
+    assert_eq!((result, sent), (Err("the source has changed".into()), 2));
+    assert_eq!(*files.resets.borrow(), [true]);
+    // Both are under way when the copy is cancelled.
+    let files = Files::far(Budget::new(None, None), 100, 1, 1);
+    let upload = files.upload(&[Gets(3000, 90), Waits]);
+    let cancelled = tokio::time::timeout(Duration::from_secs(1), upload).await;
+    assert!(cancelled.is_err());
+    assert_eq!(*files.resets.borrow(), [true, true]);
 }
 
 /// Nothing more of the attempt that did not count gets to the service.
