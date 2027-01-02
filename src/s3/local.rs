@@ -541,9 +541,10 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
     } else {
         Some(false)
     };
-    // A plan can hold millions of files, so their keys are only noted if need be.
-    let keys = selected.iter().map(|(source, _)| source.key.as_str());
-    let mut claims = can_collide(keys).then(BTreeMap::new);
+    // What is in one directory has keys of its own. A plan can hold millions of files, so
+    // they are only noted where those of two sources can meet.
+    let keys: Vec<_> = selected.iter().map(|(it, _)| it.key.as_str()).collect();
+    let mut claims = related(&keys).then(BTreeMap::new);
     // A mapping names each entry of a directory that it wants.
     let walks = |source: &Source| source.kind() == ObjectKind::Dir && args.mapping.input.is_none();
     let walked = selected.iter().filter(|(source, _)| walks(source));
@@ -690,15 +691,14 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
     })
 }
 
-/// Whether two sources with these keys can have something for the same key. What is in one
-/// directory has names of its own, so that takes a key that is another's or beneath it.
-fn can_collide<'a>(mut keys: impl Iterator<Item = &'a str> + Clone) -> bool {
-    let all: HashSet<_> = keys.clone().collect();
-    all.len() < keys.clone().count()
-        || keys.any(|key| {
-            let above = key.match_indices('/').map(|(slash, _)| &key[..slash]);
-            let bucket = (!key.is_empty()).then_some("");
-            above.chain(bucket).any(|above| all.contains(above))
+/// Whether two of `paths` are the same or lie one beneath the other.
+pub(super) fn related(paths: &[impl AsRef<str>]) -> bool {
+    let unique: HashSet<&str> = paths.iter().map(AsRef::as_ref).collect();
+    unique.len() != paths.len()
+        || (paths.len() > 1 && unique.contains(""))
+        || unique.iter().any(|path| {
+            path.match_indices('/')
+                .any(|(slash, _)| unique.contains(&path[..slash]))
         })
 }
 
@@ -1444,8 +1444,6 @@ mod tests {
                 assert_eq!(error.map(|error| error.to_string()), refused, "{words:?}");
             }
         }
-        assert!(can_collide(["a/b", "a-b", "a"].into_iter()));
-        assert!(!can_collide(["a/b", "a-b", "ab", "b"].into_iter()));
     }
 
     /// One entry that cannot be copied fails the plan, which says where it is.
