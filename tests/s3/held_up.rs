@@ -144,6 +144,9 @@ pub(super) fn serve(
             assert_eq!(if_new, !["taken", "old"].contains(&name), "{target}");
             if name == "hung" {
                 if came.fetch_add(1, Ordering::SeqCst) == 0 {
+                    // To say that the contents may follow is no answer.
+                    assert_eq!(headers["expect"], "100-continue");
+                    socket.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
                     thread::sleep(Duration::from_secs(4));
                 }
                 if gate.0.swap(true, Ordering::SeqCst) {
@@ -557,7 +560,7 @@ fn a_new_file_that_is_not_answered_comes_twice_and_is_stored_once() {
     std::fs::create_dir(temp.path().join("tree")).unwrap();
     // The others are as large, so they tell how long an answer usually takes.
     for name in ["a", "b", "c", "d", "e", "f", "old", "taken", "hung"] {
-        std::fs::write(temp.path().join("tree").join(name), [0; 100]).unwrap();
+        std::fs::write(temp.path().join("tree").join(name), vec![0; 2 << 20]).unwrap();
     }
     let port = server.address.rsplit_once(':').unwrap().1;
     let started = std::time::Instant::now();

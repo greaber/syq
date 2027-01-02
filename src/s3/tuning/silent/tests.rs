@@ -9,6 +9,7 @@ use crate::s3::{
 use aws_sdk_s3::operation::put_object::PutObjectError;
 use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
 use aws_smithy_types::body::SdkBody;
+use std::io::Read as _;
 use std::{
     cell::Cell,
     io::Write as _,
@@ -21,15 +22,20 @@ enum Does {
     /// It answers after so many milliseconds, or never.
     Answers(u64),
     Never,
-    /// It says after so many that something has its name, or is being stored under it.
+    /// It says after so many that something has its name, or that somebody else has done something
+    /// to that at the same moment.
     Refuses(u64),
     Conflicts(u64),
     /// It fails after so many, or has too much to do, or does not allow it.
     Fails(u64),
     Busy(u64),
     Denies(u64),
+    /// The file has changed when it is read for this one.
+    Changed,
     /// It has not got everything yet.
     Waits,
+    /// It gets the last of it only after so many milliseconds, and answers after so many more.
+    Gets(u64, u64),
 }
 use Does::*;
 
@@ -50,7 +56,7 @@ impl Files {
         control.observe(Duration::from_millis(5));
         budget.follow(Arc::new(control), || (0, 0));
         for _ in 0..others {
-            budget.new_file_took(1 << 20, usual);
+            budget.new_file_waited(1 << 20, usual);
         }
         Self {
             budget,
@@ -80,7 +86,11 @@ impl Files {
             Some(_) => uploads.await,
             None => upload_try(0, false, uploads).await,
         };
-        let result = result.unwrap().map_err(|error| {
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => return (Err(error.to_string()), sent.get(), self.took()),
+        };
+        let result = result.map_err(|error| {
             if has_taken_name(&error) {
                 return "refused".to_owned();
             }
@@ -89,15 +99,21 @@ impl Files {
                 None => format!("{:?}", anyhow::Error::from(error)),
             }
         });
-        (result, sent.get(), self.began.elapsed().as_millis())
+        (result, sent.get(), self.took())
+    }
+    fn took(&self) -> u128 {
+        self.began.elapsed().as_millis()
     }
 }
 async fn service(attempt: usize, does: Does) -> Sent<usize, PutObjectError> {
     // That takes a new connection.
     assert_eq!(is_second_try(), attempt == 2);
+    if matches!(does, Changed) {
+        anyhow::bail!("the source has changed");
+    }
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let mut stream = TcpStream::connect(listener.local_addr()?)?;
-    let _peer = listener.accept()?;
+    let (mut peer, _) = listener.accept()?;
     let mut request = HttpRequest::new(SdkBody::empty());
     request.set_method("PUT").unwrap();
     request.set_uri("https://service/bucket/file")?;
@@ -105,15 +121,25 @@ async fn service(attempt: usize, does: Does) -> Sent<usize, PutObjectError> {
     let InFlight::Upload(upload) = &counted else {
         panic!("it is no upload");
     };
-    if matches!(does, Waits) {
+    let mut left = 0;
+    if matches!(does, Waits | Gets(..)) {
         // More than the system can send while nobody reads it.
         stream.set_nonblocking(true)?;
-        while stream.write(&[0; 1 << 20]).is_ok() {}
+        while let Ok(written) = stream.write(&[0; 1 << 20]) {
+            left += written;
+        }
     }
     upload.goes_by(Line::Known(Socket::on(&stream)), true);
     let after = |ms| tokio::time::sleep(Duration::from_millis(ms));
     match does {
         Answers(ms) => after(ms).await,
+        Gets(sending, ms) => {
+            after(sending).await;
+            peer.read_exact(&mut vec![0; left])?;
+            // The system can take a moment to confirm the last of it.
+            std::thread::sleep(Duration::from_millis(20));
+            after(ms).await;
+        }
         Refuses(ms) | Conflicts(ms) | Fails(ms) | Busy(ms) | Denies(ms) => {
             after(ms).await;
             let status = match does {
@@ -126,11 +152,15 @@ async fn service(attempt: usize, does: Does) -> Sent<usize, PutObjectError> {
             // As the interceptor of a real client does.
             crate::s3::tuning::attempted(Some(status), Duration::ZERO);
             let response = HttpResponse::new(status.try_into().unwrap(), SdkBody::empty());
-            let error = aws_sdk_s3::error::ErrorMetadata::builder().build();
-            let error = PutObjectError::generic(error);
+            let error = aws_sdk_s3::error::ErrorMetadata::builder();
+            let error = match does {
+                Conflicts(_) => error.code("ConditionalRequestConflict"),
+                _ => error,
+            };
+            let error = PutObjectError::generic(error.build());
             return Ok(Err(SdkError::service_error(error, response)));
         }
-        Never | Waits => std::future::pending().await,
+        Never | Waits | Changed => std::future::pending().await,
     }
     crate::s3::tuning::attempted(Some(200), Duration::ZERO);
     Ok(Ok(attempt))
@@ -157,7 +187,7 @@ async fn a_file_that_gets_no_answer_has_a_second_attempt() {
     // Much smaller ones do not tell either.
     let files = Files::new(0, USUAL);
     for _ in 0..50 {
-        files.budget.new_file_took(1000, Duration::from_millis(2));
+        files.budget.new_file_waited(1000, Duration::from_millis(2));
     }
     let (result, _, took) = files.upload(&[Never, Answers(90)]).await;
     assert_eq!(result, Ok(2));
@@ -171,14 +201,11 @@ async fn the_first_answer_counts() {
         // Nobody needs another.
         ([Answers(900), Never], Ok(1), 1),
         ([Answers(1500), Never], Ok(1), 2),
-        // One of them was stored before the other one, or at the same moment.
+        // One of them was stored before the other one.
         ([Refuses(1500), Answers(900)], Ok(2), 2),
-        ([Conflicts(1500), Answers(900)], Ok(2), 2),
         ([Answers(1800), Refuses(100)], Ok(1), 2),
-        ([Answers(1800), Conflicts(100)], Ok(1), 2),
         // The answer to the one that was stored got lost.
         ([Never, Refuses(100)], refused(), 2),
-        ([Never, Conflicts(100)], refused(), 2),
         ([Refuses(1500), Never], refused(), 2),
         ([Refuses(1500), Refuses(900)], refused(), 2),
         ([Refuses(1500), Fails(900)], refused(), 2),
@@ -186,11 +213,16 @@ async fn the_first_answer_counts() {
         // While one goes on, it does not matter that the other one has failed.
         ([Fails(1500), Answers(900)], Ok(2), 2),
         ([Busy(1500), Answers(900)], Ok(2), 2),
+        ([Conflicts(1500), Answers(900)], Ok(2), 2),
         ([Denies(1500), Answers(900)], Ok(2), 2),
         ([Answers(1800), Denies(100)], Ok(1), 2),
+        // Or else its error counts, as no other one would do.
+        ([Never, Denies(100)], Err("403".into()), 2),
+        ([Never, Changed], Err("the source has changed".into()), 2),
         // A usual retry is better than to wait for a silent one.
         ([Never, Fails(100)], Err("500".into()), 2),
         ([Never, Busy(100)], Err("503".into()), 2),
+        ([Never, Conflicts(100)], Err("409".into()), 2),
         ([Fails(1500), Fails(900)], Err("500".into()), 2),
     ] {
         let files = Files::new(50, USUAL);
@@ -200,6 +232,37 @@ async fn the_first_answer_counts() {
         let state = files.budget.state.lock().unwrap();
         let left = (state.active, state.refused, state.silent.seconds);
         assert_eq!(left, (0, 0, 0), "{does:?}");
+    }
+}
+
+/// The time to send a file says nothing about how long the service takes.
+#[tokio::test(start_paused = true)]
+async fn what_is_usual_counts_from_when_the_service_has_a_file() {
+    let files = Files::new(0, USUAL);
+    for _ in 0..4 {
+        let (result, ..) = files.upload(&[Gets(10_100, 80)]).await;
+        assert_eq!(result, Ok(1));
+    }
+    let answers = |files: &Files| files.budget.state.lock().unwrap().silent.answers.usual(1);
+    let usual = answers(&files).unwrap();
+    assert!(
+        usual >= Duration::from_millis(80) && usual <= LOOKS,
+        "{usual:?}"
+    );
+    // Nor does it bring a second attempt any sooner.
+    let (result, sent, _) = files.upload(&[Gets(30_000, 500)]).await;
+    assert_eq!((result, sent), (Ok(1), 1));
+}
+
+/// If no retry follows, a silent attempt can still be answered. Another one that fails does not
+/// end it then.
+#[tokio::test(start_paused = true)]
+async fn on_the_last_try_the_first_attempt_goes_on() {
+    for second in [Fails(100), Busy(100), Conflicts(100)] {
+        let files = Files::new(50, USUAL);
+        let does = [Answers(60_000), second];
+        let (result, sent, _) = upload_try(1, true, files.upload(&does)).await;
+        assert_eq!((result, sent), (Ok(1), 2), "{second:?}");
     }
 }
 
@@ -242,6 +305,21 @@ async fn an_upload_fails_if_no_attempt_is_answered_for_long() {
     }
     let (result, ..) = files.upload(&[Answers(100_000)]).await;
     assert_eq!(result, Ok(1));
+}
+
+/// The time in which this process was paused does not count. The answer may be there by now.
+#[tokio::test(start_paused = true)]
+async fn a_pause_is_no_wait() {
+    let files = Files::new(50, USUAL);
+    let hour = Duration::from_secs(60 * 60);
+    let pause = async {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        tokio::time::advance(hour).await;
+    };
+    let (upload, ()) = tokio::join!(files.upload(&[Never, Answers(0)]), pause);
+    assert_eq!((upload.0, upload.1), (Ok(2), 2));
+    let after = upload.2 - hour.as_millis() - 600;
+    assert!((500..1000).contains(&after), "{after}");
 }
 
 /// It may be on a slow line, or replace something, or others may still be under way.
@@ -288,6 +366,12 @@ async fn few_files_are_sent_twice() {
     let uploads = futures_util::future::join_all(uploads).await;
     let took: Vec<_> = uploads.iter().map(|(_, _, took)| took / 1000).collect();
     assert_eq!(took, [2, 2, 2, 3, 3, 3]);
+    // The next ones go as soon as one is done.
+    let files = Files::new(1000, USUAL);
+    let uploads = (0..60).map(|_| files.upload(&[Never, Answers(40)]));
+    let uploads = futures_util::future::join_all(uploads).await;
+    let last = uploads.iter().map(|(_, _, took)| *took).max().unwrap();
+    assert!((1800..2200).contains(&last), "{last}");
     // And at most an eighth of what was sent, but always one.
     for (others, twice) in [(0, 1), (7, 1), (16, 2), (40, 5)] {
         let files = Files::new(others, USUAL);

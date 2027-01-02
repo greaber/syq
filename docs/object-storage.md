@@ -195,35 +195,30 @@ these parts, syq sends them again, twice at most.
 
 <a id="late-uploads"></a>
 
-Now and then, a service has all of a file, but answers only after minutes or
-never, while it answers other uploads at once. If a copy to AWS, Cloudflare R2,
-Google Cloud Storage or Tigris only waits for such files, syq sends them a
-second time beside the first. It begins after ten times as long as an upload of
-about that size usually takes, but after at least a second, or after 5 seconds
-if it doesn't know what's usual. If neither is answered, both count as failed
-after as long as a [part](#retries) would.
+Now and then, a service has all of a file but never answers. If a copy to AWS,
+Cloudflare R2, Google Cloud Storage or Tigris only waits for such files, syq
+sends them a second time: after ten times as long as usual, and at least a
+second, or after 5 seconds if it doesn't know what's usual. If there's still no
+answer, the file counts as failed after as long as a [part](#retries), and the
+usual retries follow. With `--s3-retries 0`, it fails for good.
 
-syq does so for files of which the destination has nothing yet, and which take a
-single request. Up to three files go twice at a time, and up to an eighth of the
-data, but always one file of up to 16 MiB. There is no second attempt with
-`--copy-if`, `--as-new`, `--into-new`, `--auth-from`, or any `--if-exists` other
-than `update`, nor to Google with headers of your own. There is also none from
-macOS or through an SSH helper, where syq doesn't look whether the service has
-all of a file.
+This is only for files that the destination doesn't have and that take a single
+request, and only with `--if-exists update`. It needs Linux, and doesn't work
+with `--copy-if`, `--as-new`, `--into-new`, `--auth-from`, an SSH helper, or
+headers of your own for Google. All other files wait for their answer without a
+limit.
 
 syq tells the service to store such a file only if nothing has its name
-(`If-None-Match: *`), so it stores only one of the two. Once syq has reported
-the file as uploaded, no earlier attempt can replace what anyone stores there
-later. This has been tested with these services. Tigris promises it only within
-one region. There are two exceptions. If the object is deleted right after the
-copy, a late attempt can bring it back. And if something has the name by the
-time the file arrives, which can be the first attempt, syq sends the file again
-without the condition and replaces it, like any object that was there before. A
-versioned bucket then has one more version.
+(`If-None-Match: *`). So if an attempt arrives after the copy, it can't replace
+anything newer. It can only bring back an object that someone has deleted since.
+Tigris promises this within one region. If something already has the name, which
+can be the first attempt, syq sends the file again without the condition and
+replaces it. Like for any file that replaces another, a late attempt can then
+also replace something newer. A versioned bucket keeps one more version.
 
-Some services charge for second attempts, and they don't count as retries. There
-are none with `--s3-retries 0`, a bandwidth limit or a fixed [request
-count](tuning.md#s3-copies).
+Some services charge for these requests, and they don't count as retries.
+Nothing is sent a second time with `--s3-retries 0`, a bandwidth limit or a
+fixed [request count](tuning.md#s3-copies).
 
 When a service refuses requests because there are too many (HTTP 429 or 503),
 syq finds how many it accepts, keeps to about that many, and tries a few more

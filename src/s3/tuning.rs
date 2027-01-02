@@ -1398,6 +1398,8 @@ pub(super) struct Budget {
     shared: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
     /// The copy whose long requests to follow, if they may go again.
     job: std::sync::OnceLock<overdue::Job>,
+    /// Wakes new files that wait for their second attempt.
+    second_done: Notify,
 }
 
 /// A file that has arrived and is being written.
@@ -1751,6 +1753,7 @@ impl Budget {
             retries: super::DEFAULT_RETRIES,
             shared: std::sync::OnceLock::new(),
             job: std::sync::OnceLock::new(),
+            second_done: Notify::new(),
         }
     }
     /// Expect each request to be sent again up to `retries` times.

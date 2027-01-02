@@ -510,14 +510,12 @@ impl Overdue {
     pub fn sent(&mut self, bytes: u64) {
         self.done += if bytes < LONG { bytes } else { 0 };
     }
-    /// Count so many `bytes` that an upload sends again, if it may.
-    pub fn sends_again(&mut self, bytes: u64) -> bool {
-        let affords = self.affords(bytes);
-        self.vain += if affords { bytes } else { 0 };
-        affords
+    /// An upload sends so many `bytes` again.
+    pub fn sends_again(&mut self, bytes: u64) {
+        self.vain += bytes;
     }
     /// Whether uploads may send so many more `bytes` in vain.
-    fn affords(&self, bytes: u64) -> bool {
+    pub fn affords(&self, bytes: u64) -> bool {
         self.vain + bytes <= self.done / TWICE
     }
     /// Give the upload that will take longest a second try with this share of the

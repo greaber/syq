@@ -1049,6 +1049,7 @@ impl Engine {
             algorithm,
             checksum,
             retries: self.options.retries,
+            others_follow: false,
             content_md5: &self.content_md5,
             outage: Some(&self.outage),
             parts: None,
@@ -3129,6 +3130,7 @@ impl Engine {
             let mut request = self.upload_request(&source.key, None, algorithm, checksum, &slot);
             if once {
                 (request.retries, request.outage) = (0, None);
+                request.others_follow = true;
             }
             let makes_room = source.kind() == ObjectKind::File && self.tuning.leaves_out_waiting();
             let payload = Attempts::new(payload, makes_room);
@@ -3522,7 +3524,10 @@ impl Engine {
     /// to tell an earlier attempt at the same file from what somebody else has stored.
     fn refuses_late_uploads(&self) -> bool {
         *self.refuses_late_uploads.get_or_init(|| {
-            self.options.keeps_what_is_there()
+            // Elsewhere, syq does not look whether the service has all of a file.
+            cfg!(target_os = "linux")
+                && self.options.gateway.is_none()
+                && self.options.keeps_what_is_there()
                 && !self.args.ignore_existing
                 && !self.args.update
                 && !self.args.protects_existing_contents()
@@ -7251,6 +7256,7 @@ mod tests {
         ] {
             let copy = ["cp", "file", "--to", "s3://bucket", "--as", "key"];
             let copy = engine(&[&copy[..], extra].concat());
+            let may = may && cfg!(target_os = "linux");
             assert_eq!(copy.refuses_late_uploads(), may, "{extra:?}");
         }
         for to in ["--as-new", "--into-new"] {
