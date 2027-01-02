@@ -127,7 +127,8 @@ service stops answering. A request other than an upload counts as failed, and is
 retried, when the service sends nothing for 60 seconds; a copy inside the
 service, or the request that completes a multipart upload, may take 10 minutes
 to answer. How long the service may take to answer a file in a single request
-depends on [how others do](#late-uploads). Any upload is retried if its
+depends on [how others do](#late-uploads). It may take any time for a stream or
+a copy between services that goes in one. Any upload is retried if its
 connection is dead, for example because your computer changed networks. That can
 take a quarter of an hour to notice; if you don't want to wait, interrupt the
 copy and rerun the command. If the service accepts a connection, but doesn't go
@@ -209,7 +210,8 @@ With `--if-exists update-if-older`, `--copy-if`, `--auth-from` or an SSH helper,
 there is no second attempt, but the file can fail and be retried. Small files
 through a helper can share a request or a connection, and then wait for their
 answer without a limit. So do all files with `--if-exists error`, `--as-new` or
-`--into-new`. All this is about files in a single request.
+`--into-new`, streams, and copies between services. All this is about what goes
+in a single request.
 
 An upload that syq sends more than once, such as with a second attempt or after
 a broken connection, can arrive twice, and the second time after the copy. The

@@ -432,6 +432,30 @@ fn a_part_has_as_long_as_is_usual_there_and_longer_each_time() {
     assert_eq!(doubled(0, true), Some(Doubled(u32::MAX)));
 }
 
+/// What is known of a size counts, however much there is of those next to it. They only help if
+/// there is little, and larger ones first.
+#[test]
+fn what_is_usual_for_a_size_is_not_that_of_its_neighbors() {
+    const KIB: u64 = 1 << 10;
+    let answers = Answers::default();
+    let add = |times, length, ms| {
+        for _ in 0..times {
+            answers.add(length, Duration::from_millis(ms));
+        }
+    };
+    let usual = |length| answers.usual(length).map(|usual| usual.as_millis());
+    add(40, 64 * KIB, 100);
+    assert_eq!(usual(128 * KIB), Some(100));
+    assert_eq!(usual(129 * KIB), None);
+    add(40, 128 * KIB, 600);
+    assert_eq!(usual(128 * KIB), Some(600));
+    assert_eq!(usual(100 * KIB), Some(100));
+    assert_eq!(usual(256 * KIB), Some(600));
+    assert_eq!(usual(32 * KIB), Some(100));
+    add(5, 32 * KIB, 20);
+    assert_eq!(usual(32 * KIB), Some(20));
+}
+
 /// Parts that a proxy takes at once and sends on slowly, so that they all wait for each other.
 struct Sent {
     parts: usize,

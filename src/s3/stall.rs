@@ -238,8 +238,9 @@ struct Sending {
     line: Option<Line>,
     /// Since when a connection has had all of it.
     whole: Option<Instant>,
-    /// How many bytes had come from the other end when that was first seen to have all of it.
-    received: Option<u64>,
+    /// How many bytes had come on which connection when its other end was first seen to have all
+    /// of it.
+    received: Option<(Socket, u64)>,
     /// The answer has come. Then the connection can already have the next request.
     answered: bool,
 }
@@ -257,12 +258,14 @@ impl Sending {
             return true;
         };
         let received = socket.received();
-        let ends = socket.give_up(self.received.unwrap_or(received));
+        let before = self.received.as_ref();
+        let before = before.filter(|(noted, _)| noted.is(&socket));
+        let ends = socket.give_up(before.map_or(received, |(_, before)| *before));
         if ends {
             connected.poison();
         }
         // It may only have been something of TLS.
-        self.received = Some(received);
+        self.received = Some((socket, received));
         ends
     }
 }
@@ -315,7 +318,11 @@ impl UploadInFlight {
         if !socket.is_confirmed() {
             return None;
         }
-        state.received.get_or_insert_with(|| socket.received());
+        let noted = state.received.as_ref();
+        if !noted.is_some_and(|(noted, _)| noted.is(&socket)) {
+            let received = socket.received();
+            state.received = Some((socket, received));
+        }
         Some(whole)
     }
 }

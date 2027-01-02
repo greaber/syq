@@ -272,7 +272,8 @@ impl Transport {
         announce(&mut request);
         // At a helper, the request tells it. Only there, this also ends whole files.
         let told = request.extensions().get::<Doubled>().copied();
-        if is_part(&request) || told.is_some() {
+        let is_part = is_part(&request);
+        if is_part || told.is_some() {
             let doubled = told.or_else(Doubled::current);
             let length = super::path::content_length(request.headers());
             request.extensions_mut().insert(Patience {
@@ -280,6 +281,7 @@ impl Transport {
                 doubled: doubled.unwrap_or(Doubled(u32::MAX)),
                 length: length.unwrap_or_default(),
                 answers: self.answers.clone(),
+                is_part,
             });
         }
         // A copy can prune through this client too. Keep deletion
@@ -448,6 +450,8 @@ impl Doubled {
 pub(in crate::s3) struct Answers(Mutex<BTreeMap<u32, VecDeque<(u64, Duration)>>>);
 /// So many of them.
 const LAST: usize = 32;
+/// So many tell what is usual. If there are fewer of one size, others of about that size help.
+const ENOUGH: usize = 8;
 /// The power of two that `length` has reached.
 fn size(length: u64) -> u32 {
     length.checked_ilog2().unwrap_or_default()
@@ -465,17 +469,20 @@ impl Answers {
     }
     /// How long it usually takes for one of `length` bytes, as far as anybody knows. A proxy can
     /// have many, and still be sending them on. It is done with a much shorter one long before, so
-    /// that tells nothing. Of others, those that are most alike count.
+    /// that tells nothing. Larger ones take rather longer, and so come before smaller ones.
     pub fn usual(&self, length: u64) -> Option<Duration> {
-        let least = length / 2;
-        let mut took = Vec::new();
-        for (_, last) in self.0.lock().unwrap().range(size(least)..) {
-            let alike = last.iter().filter(|(other, _)| *other >= least);
-            took.extend(alike.map(|(_, took)| *took));
-            if took.len() >= LAST {
-                break;
-            }
-        }
+        let (own, least) = (size(length), length / 2);
+        let sizes = self.0.lock().unwrap();
+        let of = |size: u32| sizes.get(&size).into_iter().flatten().rev();
+        let mut took: Vec<_> = of(own).map(|(_, took)| *took).collect();
+        let larger = sizes
+            .range(own + 2..)
+            .flat_map(|(_, last)| last.iter().rev());
+        let others = of(own + 1).chain(of(own.wrapping_sub(1))).chain(larger);
+        let others = others.filter(|(other, _)| *other >= least);
+        let missing = ENOUGH.saturating_sub(took.len());
+        took.extend(others.take(missing).map(|(_, took)| *took));
+        drop(sizes);
         took.sort_unstable();
         took.get(took.len() / 2).copied()
     }
@@ -497,6 +504,8 @@ struct Patience {
     doubled: Doubled,
     length: u64,
     answers: Arc<Answers>,
+    /// It is not a whole file. That has as long as it takes until the service has all of it.
+    is_part: bool,
 }
 /// How often syq looks whether a part moves.
 const LOOKS: Duration = Duration::from_secs(5);
@@ -530,8 +539,10 @@ impl Patience {
             let (limit, error) = if there {
                 let limit = self.answers.limit(self.length, self.doubled);
                 (limit, NoAnswer::After(waited))
-            } else {
+            } else if self.is_part {
                 (STUCK_TIMEOUT, NoAnswer::Stuck)
+            } else {
+                continue;
             };
             let gives_up = || socket.is_none_or(|socket| socket.give_up(received));
             if waited >= limit && gives_up() {

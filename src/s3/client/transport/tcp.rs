@@ -246,17 +246,22 @@ impl Socket {
     pub fn written(&self) -> u64 {
         self.0.written.load(Relaxed)
     }
+    /// Whether this is the same connection as the `other`.
+    pub fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
     /// How many bytes have come from there.
     pub fn received(&self) -> u64 {
         self.0.received.load(Relaxed)
     }
-    /// End the connection with a reset, as nothing has moved on it for long. False if an answer
-    /// has just come, whether it was read yet or not. Before, so many bytes had been `received`.
+    /// End the connection with a reset, as nothing has moved on it for long, or as another attempt
+    /// at the same upload was answered. False if an answer has just come, whether it was read yet
+    /// or not. Before, so many bytes had been `received`.
     ///
-    /// No other connection ends like this. If one that got stuck was closed as usual, the system
-    /// would go on sending what it has of a part, for minutes if need be. The service could then
-    /// have all of it, and take it instead of the one that came after that. Nothing else can use
-    /// the connection, since its one request has no answer.
+    /// No other connection ends like this. If it was closed as usual, the system would go on
+    /// sending what it has of the upload, for minutes if need be. The service could then have all
+    /// of it, and take it instead of the one that came after that. Nothing else can use the
+    /// connection, since its one request has no answer.
     pub fn give_up(&self, received: u64) -> bool {
         let socket = self.0.socket.lock().unwrap();
         let Some(socket) = *socket else { return true };

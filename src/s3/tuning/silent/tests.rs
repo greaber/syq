@@ -230,9 +230,6 @@ async fn the_first_answer_counts() {
         ([Conflicts(1500), Answers(900)], Ok(2), 2),
         ([Denies(1500), Answers(900)], Ok(2), 2),
         ([Answers(1800), Denies(100)], Ok(1), 2),
-        // Or else its error counts, as no other one would do.
-        ([Never, Denies(100)], Err("403".into()), 2),
-        ([Denies(1500), Never], Err("403".into()), 2),
         ([Never, Changed(0)], Err("the source has changed".into()), 2),
         (
             [Refuses(1500), Changed(900)],
@@ -252,6 +249,25 @@ async fn the_first_answer_counts() {
         let state = files.budget.state.lock().unwrap();
         let left = (state.active, state.refused, state.silent.seconds);
         assert_eq!(left, (0, 0, 0), "{does:?}");
+    }
+}
+
+/// An error that says nothing about the other attempt leaves that all of its time.
+#[tokio::test(start_paused = true)]
+async fn another_error_ends_only_its_own_attempt() {
+    for (does, answers) in [
+        ([Answers(20_000), Denies(100)], Ok(1)),
+        ([Denies(1500), Answers(20_000)], Ok(2)),
+        ([Never, Denies(100)], Err("no answer for 30 s")),
+        ([Denies(1500), Never], Err("no answer for 30 s")),
+    ] {
+        let files = Files::new(50, USUAL);
+        let (result, sent, _) = files.upload(&does).await;
+        assert_eq!(sent, 2, "{does:?}");
+        match (result, answers) {
+            (Err(error), Err(says)) => assert!(error.contains(says), "{does:?} {error}"),
+            (result, answers) => assert_eq!(result.ok(), answers.ok(), "{does:?}"),
+        }
     }
 }
 
@@ -569,6 +585,54 @@ async fn what_is_usual_shows_after_a_refusal() {
         futures_util::future::join_all(uploads).await;
     }
     assert!(twice.get() <= 4, "{}", twice.get());
+}
+
+/// An answer can come in pieces, and the first of them right before the time is up.
+#[tokio::test]
+async fn an_answer_that_has_begun_to_come_has_time_to_get_here() {
+    use aws_smithy_runtime_api::client::{
+        http::{HttpClient as _, HttpConnector as _, HttpConnectorSettings},
+        runtime_components::RuntimeComponentsBuilder,
+    };
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/b/k", listener.local_addr().unwrap());
+    let service = tokio::spawn(async move {
+        let mut connection = listener.accept().await.unwrap().0;
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(connection.read_u8().await.unwrap());
+        }
+        connection.read_exact(&mut [0; 100]).await.unwrap();
+        // The system can take a moment to confirm the last of it.
+        std::thread::sleep(Duration::from_millis(50));
+        tokio::time::pause();
+        tokio::time::sleep(Duration::from_millis(29_900)).await;
+        connection.write_all(b"HTTP/1.1 200 OK\r\n").await.unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let rest = b"Content-Length: 0\r\n\r\n";
+        // The client may be gone.
+        let _ = connection.write_all(rest).await;
+        std::future::pending::<()>().await;
+    });
+    let files = Files::new(50, USUAL);
+    let client = crate::s3::client::http_client();
+    let components = RuntimeComponentsBuilder::for_tests().build().unwrap();
+    let client = client.http_connector(&HttpConnectorSettings::builder().build(), &components);
+    let send = |_| async {
+        let request = http::Request::put(&url).header("content-length", 100);
+        let request = request.body(SdkBody::from(vec![0; 100])).unwrap();
+        let mut request = HttpRequest::try_from(request).unwrap();
+        let _in_flight = in_flight(&mut request, tries());
+        let answer = client.call(request).await;
+        let answer = answer.map(|answer| answer.status().as_u16());
+        Ok(answer.map_err(SdkError::<PutObjectError, HttpResponse>::dispatch_failure))
+    };
+    let slot = files.budget.acquire().await;
+    let uploads = slot.run(slot.upload_file(1 << 20, IfSilent::GoesAgain, send));
+    let result = upload_try((0, false), Next::Retries, uploads).await;
+    assert_eq!(result.unwrap().unwrap(), 200);
+    service.abort();
 }
 
 /// Those that must not have a second attempt fail after a while all the same, and come again.
