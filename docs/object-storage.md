@@ -209,13 +209,16 @@ first](#filesystem-differences). It needs Linux, and isn't used with
 `--copy-if`, `--as-new`, `--into-new`, `--auth-from`, an SSH helper, or headers
 of your own for Google. All other files wait for their answer without a limit.
 
-syq tells the service to store such a file only if nothing has its name
-(`If-None-Match: *`). So if an attempt arrives after the copy, it can't replace
-anything newer. It can only bring back an object that someone has deleted since.
-Tigris promises this within one region. If something already has the name, which
-can be the first attempt, syq sends the file again without the condition and
-replaces it. Like for any file that replaces another, a late attempt can then
-also replace something newer. A versioned bucket keeps one more version.
+An upload that syq sends again, for example after a broken connection, can
+arrive twice, and the second time after the copy. It then replaces what someone
+has stored there since, or brings back an object that someone has deleted.
+
+These second attempts hardly add to that, as syq tells the service to store such
+a file only if nothing has its name (`If-None-Match: *`). Tigris checks that
+reliably only within one region. If something has the name by then, which can be
+the first attempt, syq sends the file once more without that condition and
+replaces it, like any object that was there before. A versioned bucket keeps one
+more version.
 
 There is no limit for second requests that help. What files and parts send in
 vain stays within an eighth of the data, plus one file. Some services charge for
