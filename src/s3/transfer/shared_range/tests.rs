@@ -282,6 +282,7 @@ fn copy(
         metadata: None,
         checksums: Default::default(),
         mtime: 0,
+        revision: None,
     };
     (engine, object, data, asked)
 }

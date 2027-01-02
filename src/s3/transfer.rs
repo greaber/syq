@@ -7315,6 +7315,7 @@ mod tests {
             metadata: None,
             checksums: Default::default(),
             mtime: 10,
+            revision: None,
         };
         let job = Download {
             kind: ObjectKind::File,
@@ -7514,6 +7515,7 @@ mod tests {
             last_modified: Some((1, 0)),
             etag: Some("0".repeat(32)),
             storage_class: None,
+            revision: None,
         });
         assert!(seen.unknown("p/file").is_some());
         (Arc::new(seen), directory)
@@ -7689,6 +7691,7 @@ mod tests {
             metadata: None,
             checksums: Default::default(),
             mtime: 1,
+            revision: None,
         };
         let metadata = object.metadata_or_plain();
         let validation = (&metadata, None, Default::default());
@@ -8198,6 +8201,7 @@ mod tests {
                 last_modified: Some((1000, 0)),
                 etag: Some("etag".into()),
                 storage_class: None,
+                revision: None,
             }));
         }
         assert!(engine.seen.set(seen.into()).is_ok());
@@ -8245,6 +8249,7 @@ mod tests {
                     last_modified: Some((1000, 0)),
                     etag: Some("etag".into()),
                     storage_class: None,
+                    revision: None,
                 }));
             }
             assert!(engine.seen.set(seen.into()).is_ok());
@@ -8327,6 +8332,7 @@ mod tests {
                 metadata: None,
                 checksums: Default::default(),
                 mtime: 10,
+                revision: None,
             };
             seen.found_same(&source.key, Some(&object), &source.meta, 1000);
         }
@@ -8581,6 +8587,7 @@ mod tests {
                         md5: None,
                     },
                     mtime: 10,
+                    revision: None,
                 }
             };
         let engine_with = |extra: &[&str]| {

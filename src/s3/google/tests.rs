@@ -209,6 +209,7 @@ async fn answers_of_google_have_the_names_for_s3() {
                 .header("content-length", "0")
                 .header("x-goog-meta-label", label)
                 .header("x-goog-generation", "7")
+                .header("x-goog-metageneration", "3")
                 .header(
                     "x-goog-hash",
                     "crc32c=AAAAAA==,md5=1B2M2Y8AsgTpgAmY7PhCfg==",
@@ -226,6 +227,8 @@ async fn answers_of_google_have_the_names_for_s3() {
         assert_eq!(head.metadata().unwrap()["label"], label);
         assert_eq!(head.version_id(), versioned.then_some("7"));
         assert_eq!(head.checksum_crc32_c(), Some("AAAAAA=="));
+        let revision = Revision::told(head.expiration());
+        assert_eq!(revision, Some(Revision::new("7", "3")));
     }
     let client = answering(Found(b"caf\xe9"));
     let head = client.head_object().bucket("bucket").key("key");
@@ -236,6 +239,25 @@ async fn answers_of_google_have_the_names_for_s3() {
     let head = head.interceptor(crate::s3::remove::SkipUnusedHeaders);
     let head = head.send().await.unwrap();
     assert!(head.metadata().is_none_or(|m| m.is_empty()));
+}
+
+#[test]
+fn a_revision_is_one_version_with_one_set_of_metadata() {
+    let revision = Revision::new("1767225600000000", "1");
+    for (generation, metageneration) in [
+        ("1767225600000000", "2"),
+        ("1767225600000001", "1"),
+        ("176722560000000", "01"),
+        ("", ""),
+    ] {
+        assert_ne!(Revision::new(generation, metageneration), revision);
+    }
+    let bytes = Revision::to_bytes(Some(revision));
+    assert_eq!(Revision::from_bytes(bytes), Some(revision));
+    assert_eq!(Revision::from_bytes(Revision::to_bytes(None)), None);
+    // What other services say there.
+    let expires = "expiry-date=\"Fri, 21 Dec 2012 00:00:00 GMT\", rule-id=\"1\"";
+    assert_eq!([None, Some(expires)].map(Revision::told), [None; 2]);
 }
 
 fn answering(connector: impl HttpConnector + 'static) -> Client {

@@ -456,8 +456,7 @@ with one HEAD request for the bucket itself.
   with `--auth-from`, `--compare hash`, `--integrity-checking`, `--copy-if`,
   `--only-existing` or any `--if-exists` other than `update`, and `syq mv`,
   look at each object. So does the first repeat after an upload with
-  `--copy-metadata`, and on Google Cloud Storage each copy with that option:
-  if only an object's metadata changes there, listings don't show it.
+  `--copy-metadata`.
 
   To save time over long distances, a repeated copy of a directory with 500
   objects or more asks for its directories' listings at the same time. On AWS,
@@ -483,10 +482,14 @@ with one HEAD request for the bucket itself.
   someone else replaces after syq has listed it, or that the listing doesn't
   show as replaced yet; the next copy does. If someone else stores the same
   contents with other metadata within seconds of syq's own upload, later copies
-  can miss that too. A repeated copy doesn't report an object that you may no
-  longer read while it stays the same. Once it changes, a download reports it.
+  can miss that too. In a Google bucket with a hierarchical namespace, they can
+  also miss new metadata after someone has renamed one folder to the name of
+  another. That takes a file with the same name and contents in both folders,
+  which Google created in the same microsecond. A repeated copy doesn't report an
+  object that you may no longer read while it stays the same. Once it changes, a
+  download reports it.
   An upload replaces it if your file changed. What syq remembers is in
-  `~/.cache/syq/s3-seen/`, which holds 112 bytes per object and the names of
+  `~/.cache/syq/s3-seen/`, which holds 120 bytes per object and the names of
   some directories and objects, and which you can delete.
 - **Updates:** `--if-exists=keep`, `error` and `error-if-different`, `--as-new`,
   and `--into-new` also keep an object that another program creates during the
