@@ -198,11 +198,15 @@ too. Otherwise, the number grows step by step from there.
 
 Some services take long to answer an upload once they have the whole file. If
 most uploads wait for that for 80 ms or more, or for eight round trips if that
-is longer, syq goes on with others meanwhile, so that 96 can send at any time.
-There can be up to twice as many uploads in progress then. That needs Linux,
-files of up to 24 MiB each and of 1 MiB or more on average, and no number or
-limit of your own for requests, objects or the bandwidth. It ends if the service
-refuses requests. Uploads to Tigris and through a storage helper don't do this.
+is longer, syq goes on with others meanwhile, so that 96 can send at any time,
+or 192 if the files are under 1 MiB on average. There can be up to four times as
+many uploads in progress then, but at most 1,024 more, and fewer with less than
+2 GiB of free memory. That needs Linux, files of up to 24 MiB each and of 128
+KiB or more on average (256 KiB if a round trip takes more than 8 ms), and no
+number or limit of your own for requests, objects or the bandwidth. If answers
+then take twice as long as at first, there are fewer again. All of it ends if
+the service refuses requests. Uploads to Tigris and through a storage helper
+don't do this.
 
 Right beside the service, uploads and downloads of files of up to about 14 KB on
 average start with at least 64 requests for each of the computer's processor

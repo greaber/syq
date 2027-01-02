@@ -585,6 +585,7 @@ fn hashing_and_metadata_stay_within_the_approved_read_policy() {
             own_links: false,
             skips_unmet_conditions: false,
             unchecked_keep: false,
+            sets_groups: false,
         })
         .is_err());
     assert!(fixture
@@ -600,6 +601,7 @@ fn hashing_and_metadata_stay_within_the_approved_read_policy() {
             own_links: false,
             skips_unmet_conditions: false,
             unchecked_keep: false,
+            sets_groups: false,
         })
         .is_err());
     fs::write(&file, vec![0; 1025]).unwrap();

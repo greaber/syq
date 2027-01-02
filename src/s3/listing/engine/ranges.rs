@@ -21,6 +21,10 @@
 //! has nothing of its own, or fails, costs a request and no more. Wasted guesses
 //! may at most be as many as the pages that brought keys, and a few more.
 //!
+//! Some services tell the token of the next page before the keys of one. Then the next
+//! request need not wait for the page either, and that is no guess. What comes of it is
+//! only looked at once the page before is done, as if it had been asked for then.
+//!
 //! The keys are not reported in order. But a download can begin meanwhile, and
 //! a directory's marker can make it private, so the marker of a directory is
 //! reported before anything in it. For that, no range starts within a
@@ -38,7 +42,7 @@ use super::{
 use anyhow::{ensure, Result};
 use futures_util::{future::Either, stream::FuturesUnordered, StreamExt};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, VecDeque},
     future::Future,
     ops::Bound::{Excluded, Unbounded},
     ops::RangeInclusive,
@@ -79,7 +83,12 @@ const OPENS: f64 = 3.0;
 const SPEEDS_UP: f64 = 2.5;
 /// Keys to a directory, on average, that make a request for its neighbours
 /// worthwhile.
-const DENSE: u32 = 50;
+const DENSE: u32 = 16;
+/// And for a request that goes on with more of them. One for a thousand small ones says little,
+/// and has to wait for the one before it. Guesses do not.
+const DENSER: u32 = 50;
+/// The most pages of a range that are asked for before one is done. They are kept until then.
+const EARLY: usize = 8;
 /// The first keys of a range, by which the one before knows its end. One would
 /// do, unless it is deleted meanwhile.
 const FIRST_KEYS: usize = 16;
@@ -402,10 +411,13 @@ struct Range {
     /// The latest page that reported any, and how many did.
     sample: Option<Sample>,
     pages: usize,
+    /// Whether strings to feel for others were tried since the last whole page.
+    felt: bool,
     /// How many keys the page on its way should still bring. Others start after those.
     coming: f64,
-    /// How often it has asked for a page.
+    /// Which of its requests the page on its way answers, and how many it has sent.
     turn: usize,
+    asked: usize,
     /// Keys expected after that and before the next range, and those expected in
     /// this one when it was made.
     left: f64,
@@ -421,6 +433,17 @@ struct Range {
     /// Keys that it has found beyond the start of the next range, which has yet to show
     /// anything. If that fails, they are its own.
     held: Vec<Piece>,
+    /// The pages after the one on its way that are asked for already, and the token of the
+    /// page after those, if it is known.
+    early: VecDeque<Ahead>,
+    following: Option<String>,
+}
+
+/// A page that is asked for before the one that it follows is done.
+struct Ahead {
+    turn: usize,
+    token: String,
+    most: usize,
 }
 
 /// Strings to start ranges after at once, in the order of the keys, and about how many
@@ -476,8 +499,10 @@ impl Range {
             last,
             sample: None,
             pages: 0,
+            felt: false,
             coming: 0.0,
             turn: 0,
+            asked: 0,
             left: 0.0,
             hoped,
             noted: false,
@@ -485,7 +510,28 @@ impl Range {
             fits: false,
             most: PAGE,
             held: Vec::new(),
+            early: VecDeque::new(),
+            following: None,
         }
+    }
+    /// How many keys a request for its next page should bring.
+    fn next_most(&mut self) -> usize {
+        // The last page of a range that is as it was can be a small one.
+        let most = match self.missing {
+            0 => PAGE,
+            missing => missing.clamp(LEAST, PAGE),
+        };
+        self.missing = self.missing.saturating_sub(most);
+        most
+    }
+    /// How many keys the pages on their way should still bring.
+    fn coming(&self) -> f64 {
+        self.coming + self.early.iter().map(|page| page.most as f64).sum::<f64>()
+    }
+    /// The next range begins on the page on its way, so those after that are of no use.
+    fn end(&mut self) {
+        self.state = State::Ending;
+        self.early.clear();
     }
     /// Whether it has yet to show anything.
     fn unseen(&self) -> bool {
@@ -565,8 +611,10 @@ struct Ranges {
     ranges: Vec<Range>,
     ids: usize,
     active: usize,
-    /// The most there were. So many connections are open.
+    /// The most there were. So many connections are open, and so many others that nothing
+    /// has used yet.
     connections: usize,
+    unused: usize,
     /// A string that no key is after.
     end: Option<String>,
     /// Requests for directories, what is known for each directory around
@@ -574,8 +622,8 @@ struct Ranges {
     asked: HashMap<usize, String>,
     known: HashMap<String, Known>,
     directories: BTreeSet<String>,
-    /// The keys that directories at each depth had lately.
-    in_each: Vec<f64>,
+    /// The keys that directories at each depth had lately, and whether some had no more.
+    in_each: Vec<(f64, bool)>,
     /// Requests for directories. Pages that brought keys, and guesses that did and
     /// that did not.
     probes: usize,
@@ -632,6 +680,7 @@ impl Ranges {
             ranges,
             active: 0,
             connections: 0,
+            unused: 0,
             end: None,
             asked: HashMap::new(),
             known: HashMap::new(),
@@ -808,16 +857,23 @@ impl Ranges {
         }
         let range = &mut self.ranges[at];
         range.report(objects, found);
+        // Twice as many say more.
+        let brought: usize = range.brought.iter().map(Piece::len).sum();
+        let more = range
+            .sample
+            .as_ref()
+            .is_some_and(|sample| brought >= 2 * sample.keys);
         if over {
             // The rest of the page is the next range's.
-            range.state = State::Ending;
+            range.end();
         }
-        if first || over {
-            range.coming = range.most.saturating_sub(own) as f64;
+        let learns = first || over || more;
+        if learns {
+            range.coming = range.most.saturating_sub(range.told) as f64;
             range.learn();
             self.expect_around(at);
         }
-        Ok(first || over || self.ranges.len() != ranges)
+        Ok(learns || self.ranges.len() != ranges)
     }
 
     /// Leave the range `at` its `own` objects, and keep the others while it is unsure
@@ -876,8 +932,10 @@ impl Ranges {
                 self.give_up(at);
                 continue;
             }
-            if over {
-                range.state = if waited { State::Done } else { State::Ending };
+            if over && !waited {
+                range.end();
+            } else if over {
+                range.state = State::Done;
             } else if waited && range.held.is_empty() {
                 range.state = State::Ready;
                 if range.token.is_none() {
@@ -995,9 +1053,21 @@ impl Ranges {
         }
     }
 
+    /// Take the answer to this request of a range.
+    fn comes(
+        &mut self,
+        (id, _): (usize, usize),
+        page: Result<Keys>,
+        found: &mut Vec<Piece>,
+    ) -> Result<()> {
+        match page {
+            Ok(page) => self.page(id, page, found),
+            Err(error) => self.failed(id, error),
+        }
+    }
+
     /// Take what is left of a page of a range, and add its own objects to `found`.
     fn page(&mut self, id: usize, page: Keys, found: &mut Vec<Piece>) -> Result<()> {
-        self.active -= 1;
         // A range that is given up leaves its keys to the one before it.
         let Some(at) = self.ranges.iter().position(|range| range.id == id) else {
             return Ok(());
@@ -1080,6 +1150,7 @@ impl Ranges {
         }
         let range = &mut self.ranges[at];
         range.pages += 1;
+        range.felt = false;
         range.report(objects, found);
         range.learn();
         range.brought.clear();
@@ -1092,10 +1163,73 @@ impl Ranges {
         Ok(())
     }
 
+    /// Whether the answer to this request of a range is to be taken now, or later, after
+    /// those before it. `None` if it is of no use any more.
+    fn in_turn(&self, (id, turn): (usize, usize)) -> Option<bool> {
+        let range = self.ranges.iter().find(|range| range.id == id)?;
+        let early = || range.early.iter().any(|page| page.turn == turn);
+        let later = || (range.state != State::Done && early()).then_some(false);
+        match turn == range.turn {
+            true => Some(true),
+            false => later(),
+        }
+    }
+
+    /// The page of this request goes on at the token `next`, which is known before the page
+    /// has come.
+    fn goes_on_at(&mut self, (id, turn): (usize, usize), next: String) {
+        let range = self.ranges.iter_mut().find(|range| range.id == id);
+        let last = |range: &Range| range.early.back().map_or(range.turn, |page| page.turn);
+        if let Some(range) = range.filter(|range| turn == last(range)) {
+            range.following = Some(next);
+        }
+    }
+
+    /// Whether the range `at` needs the page after those on their way.
+    fn needs_next(&self, at: usize) -> bool {
+        let range = &self.ranges[at];
+        if range.following.is_none()
+            || range.state != State::Asked
+            || !range.held.is_empty()
+            || range.early.len() == EARLY
+        {
+            return false;
+        }
+        if range.missing > 0 || (range.noted && !range.fits) {
+            return range.missing > 0;
+        }
+        let last = at + 1 == self.ranges.len() && self.end.is_none();
+        last || (range.divisible() && range.left >= self.part / 2.0 && !self.wasted())
+    }
+
+    /// Whether too many guesses have come to nothing.
+    fn wasted(&self) -> bool {
+        self.wrong >= WASTED + self.pages
+    }
+
+    /// Go on with a page that was asked for early, now that the one before it is done. Returns
+    /// its request.
+    fn take_early(&mut self) -> Option<(usize, usize)> {
+        for range in &mut self.ranges {
+            if range.state != State::Ready || range.early.is_empty() {
+                continue;
+            }
+            let next = |page: &mut Ahead| range.token.as_ref() == Some(&page.token);
+            if let Some(page) = range.early.pop_front_if(next) {
+                (range.token, range.state) = (None, State::Asked);
+                (range.turn, range.most) = (page.turn, page.most);
+                range.coming = page.most as f64;
+                return Some((range.id, range.turn));
+            }
+            // The page before came again, and ends elsewhere now.
+            range.early.clear();
+        }
+        None
+    }
+
     /// The request of a range has failed. If it is one that has yet to show anything,
     /// the one before it goes on instead.
     fn failed(&mut self, id: usize, error: anyhow::Error) -> Result<()> {
-        self.active -= 1;
         let Some(at) = self.ranges.iter().position(|range| range.id == id) else {
             return Ok(());
         };
@@ -1130,14 +1264,15 @@ impl Ranges {
         };
         for (depth, &(_, keys, children)) in sample.directories.iter().enumerate() {
             if self.in_each.len() == depth {
-                self.in_each.push(0.0);
+                self.in_each.push((0.0, false));
             }
-            let each = &mut self.in_each[depth];
+            let (each, ended) = &mut self.in_each[depth];
             *each = match children {
                 // It goes on for all of the page, or from somewhere on it.
                 1 => each.max(2.0 * f64::from(keys)),
                 _ => f64::from(keys) / f64::from(children),
             };
+            *ended |= children > 1;
         }
     }
 
@@ -1173,21 +1308,24 @@ impl Ranges {
     /// The directories known between the last key of the range `at` and the next
     /// range. One that has not answered is taken to begin with the first of them.
     fn starts(&self, at: usize) -> impl Iterator<Item = &String> {
+        let unseen = self.ranges[at].sample.is_none();
+        self.directories_of(at).skip(usize::from(unseen))
+    }
+
+    fn directories_of(&self, at: usize) -> impl Iterator<Item = &String> {
         let range = &self.ranges[at];
         let sample = range.sample.as_ref().map(|sample| &sample.last);
         let last = sample.or(range.after.as_ref()).unwrap_or(&range.last);
         let stop = self.stop(at).filter(|stop| *stop > last.as_str());
-        let starts = self
-            .directories
-            .range::<str, _>((Excluded(last.as_str()), stop.map_or(Unbounded, Excluded)));
-        starts.skip(usize::from(sample.is_none()))
+        self.directories
+            .range::<str, _>((Excluded(last.as_str()), stop.map_or(Unbounded, Excluded)))
     }
 
     /// The keys expected in a directory with this name: as many as in others at its
     /// depth.
     fn expected_in(&self, name: &str) -> f64 {
         let depth = name.matches('/').count();
-        self.in_each.get(depth).copied().unwrap_or(0.0)
+        self.in_each.get(depth).map_or(0.0, |(each, _)| *each)
     }
 
     /// Note how many keys are expected between the last key of the range `at` and
@@ -1202,9 +1340,10 @@ impl Ranges {
             }
             return;
         }
+        let (levels, _, coming) = self.ahead(at);
         let starts: f64 = self.starts(at).map(|name| self.expected_in(name)).sum();
-        let here: f64 = self.ahead(at).0.iter().map(Level::keys).sum();
-        self.ranges[at].left = here + starts;
+        let here: f64 = levels.iter().map(Level::keys).sum();
+        self.ranges[at].left = here + (starts - coming).max(0.0);
     }
 
     /// What can come between the last key of the range `at` and the next range,
@@ -1215,10 +1354,15 @@ impl Ranges {
     /// Before that, each step should have at least as many names as the page, if
     /// there are any. Names of other ranges that differ there show that. If there
     /// are none, the smallest step is worth a guess.
-    fn ahead(&self, at: usize) -> (Vec<Level>, Vec<String>) {
+    ///
+    /// Also how many keys the pages on their way bring from what comes after all that.
+    fn ahead(&self, at: usize) -> (Vec<Level>, Vec<String>, f64) {
         let (mut levels, mut feelers, mut words) = (Vec::new(), Vec::new(), Vec::new());
         let Some(sample) = &self.ranges[at].sample else {
-            return (levels, feelers);
+            let first = self.directories_of(at).next();
+            let first = first.map_or(0.0, |name| self.expected_in(name));
+            let others = (self.ranges[at].coming() - first).max(0.0);
+            return (levels, feelers, others);
         };
         let key = sample.last.as_str();
         let bytes = key.as_bytes();
@@ -1226,10 +1370,23 @@ impl Ranges {
         let next = self.starts(at).next().and_then(|next| just_before(next));
         let stop = next.as_deref().or(self.stop(at));
         let split = stop.map_or(self.prefix.len(), |stop| shared(key, stop));
-        let alphabet = sample.alphabet(split);
         // Where the neighbours of a directory are known or asked for, only what
         // is in this directory is in question.
         let named = self.directory_named(key);
+        let ends = key.rfind('/').map_or(0, |slash| slash + 1);
+        // If others have few names, this one has no more worth a guess, unless it does
+        // already.
+        let small = named > 0 && named == ends && {
+            let (others, names) = (self.expected_in(&key[..ends - 1]), sample.steps.get(ends));
+            let names = names.map_or(f64::INFINITY, |step| f64::from(step.0));
+            // Some services have smaller pages.
+            let whole_page = self.ranges[at].brought.is_empty() && names == sample.keys as f64;
+            others < PART.start() * PAGE as f64 && names <= 2.0 * others && !whole_page
+        };
+        if small {
+            return (levels, feelers, self.ranges[at].coming());
+        }
+        let alphabet = sample.alphabet(split);
         // One that is shorter than a page says nothing by going on for one.
         let long = self.ranges[at].pages > 1 || name_start(key, key.len()) <= self.prefix.len();
         let first_of = |range: Option<&Range>| {
@@ -1243,7 +1400,7 @@ impl Ranges {
         let mut each = 0.0;
         // Keys between the last one and what the next place stands for. The page on
         // its way brings some of them.
-        let (mut near, coming) = (0.0, self.ranges[at].coming);
+        let (mut near, coming) = (0.0, self.ranges[at].coming());
         for place in (split..bytes.len().min(split + alphabet.len())).rev() {
             let (byte, here) = (bytes[place], &alphabet[place - split]);
             let rest = &alphabet[place + 1 - split..];
@@ -1307,7 +1464,18 @@ impl Ranges {
         }
         // Of the words that all names have, what follows the last and the first.
         feelers.extend(words.pop().into_iter().chain(words.into_iter().take(1)));
-        (levels, feelers)
+        (levels, feelers, (coming - near).max(0.0))
+    }
+
+    /// Whether this directory, or one around it, is like others that have shown to have few
+    /// keys.
+    fn known_small(&self, directory: &str) -> bool {
+        let slashes = directory.match_indices('/').enumerate();
+        let mut within = slashes.filter(|(_, (slash, _))| *slash >= self.prefix.len());
+        within.any(|(depth, _)| {
+            let known = self.in_each.get(depth);
+            known.is_some_and(|&(each, ended)| ended && each < PART.start() * PAGE as f64)
+        })
     }
 
     /// What is asked for to learn about the directories next to the one of `key`
@@ -1350,12 +1518,18 @@ impl Ranges {
             *start >= from && *keys >= children * DENSE && (*children == 1 || !large)
         });
         worth
-            .filter_map(|&(start, _, _)| {
+            .filter_map(|&(start, keys, children)| {
                 let end = start + key[start..].find('/')? + 1;
                 let around = self.around(key, start);
+                // All of a small one is on a page anyway.
+                if self.known_small(around) {
+                    return None;
+                }
                 match self.known.get(around) {
                     None => Some((around.to_owned(), None)),
-                    Some(Known::UpTo(last, token)) if key[..end] > **last => {
+                    Some(Known::UpTo(last, token))
+                        if key[..end] > **last && keys >= children * DENSER =>
+                    {
                         Some((around.to_owned(), Some(token.clone())))
                     }
                     _ => None,
@@ -1367,7 +1541,7 @@ impl Ranges {
     /// The requests there is room for, and whether each needs a new connection. The first
     /// of all may find that of something before the listing.
     fn requests(&mut self) -> Vec<(Request, bool)> {
-        let (open, active) = (self.connections.max(1), self.active);
+        let (open, active) = (self.connections.max(1) + self.unused, self.active);
         let requests = self.next_requests();
         self.connections = self.connections.max(self.active);
         let requests = requests.into_iter().zip(active + 1..);
@@ -1388,15 +1562,12 @@ impl Ranges {
             let range = &mut self.ranges[at];
             if range.state == State::Ready {
                 range.state = State::Asked;
-                // The last page of a range that is as it was can be a small one.
-                range.most = match range.missing {
-                    0 => PAGE,
-                    missing => missing.clamp(LEAST, PAGE),
-                };
-                range.missing = range.missing.saturating_sub(range.most);
+                range.most = range.next_most();
                 range.coming = range.most as f64;
+                range.following = None;
                 let token = range.token.take();
-                range.turn += 1;
+                range.asked += 1;
+                range.turn = range.asked;
                 self.active += 1;
                 requests.push(Request {
                     id: range.id,
@@ -1409,9 +1580,38 @@ impl Ranges {
                 self.expect(at);
             }
         }
+        // No other request is as sure to be of use. But the connection of the page before
+        // can be the sooner one, unless another is open.
+        for at in 0..self.ranges.len() {
+            let free = self.connections + self.unused > self.active || self.cold <= PAGE as f64;
+            if self.active == self.most || !free || !self.needs_next(at) {
+                continue;
+            }
+            let range = &mut self.ranges[at];
+            let (following, most) = (range.following.take(), range.next_most());
+            range.asked += 1;
+            let turn = range.asked;
+            range
+                .early
+                .extend(following.clone().map(|token| Ahead { turn, token, most }));
+            self.active += 1;
+            requests.push(Request {
+                id: range.id,
+                turn,
+                directory: None,
+                after: None,
+                token: following,
+                most,
+            });
+            self.expect(at);
+        }
         self.ask_for_directories(false, &mut requests);
         // From the last one, so that each comes right after the range it was made for.
-        for (after, hoped, directory) in self.guesses(self.most - self.active).into_iter().rev() {
+        let (guesses, felt) = self.guesses(self.most - self.active);
+        for at in felt {
+            self.ranges[at].felt = true;
+        }
+        for (after, hoped, directory) in guesses.into_iter().rev() {
             let follows = |start: &str| self.order.follows(&after, start);
             let starts_before = |range: &Range| range.after.as_deref().is_none_or(follows);
             let at = self.ranges.partition_point(starts_before);
@@ -1430,7 +1630,8 @@ impl Ranges {
             }
             let id = self.id();
             self.active += 1;
-            let range = Range::new(id, Some(after.clone()), hoped.max(1.0));
+            let mut range = Range::new(id, Some(after.clone()), hoped.max(1.0));
+            range.coming = PAGE as f64;
             self.ranges.insert(at, range);
             self.expect(at - 1);
             requests.push(Request {
@@ -1483,8 +1684,9 @@ impl Ranges {
     }
 
     /// Strings to start up to `room` more ranges after, in order, the keys expected in
-    /// each, and whether it is known that a directory comes after that.
-    fn guesses(&self, room: usize) -> Vec<(String, f64, bool)> {
+    /// each, and whether it is known that a directory comes after that. Also the ranges for
+    /// which some of them only feel for others.
+    fn guesses(&self, room: usize) -> (Vec<(String, f64, bool)>, Vec<usize>) {
         let mut guesses: Vec<(String, f64, bool)> = Vec::new();
         let open = |range: &Range| range.divisible() || (range.unseen() && range.left > 0.0);
         let ranges = self.ranges.iter().enumerate();
@@ -1492,26 +1694,39 @@ impl Ranges {
             .filter(|(_, range)| open(range))
             .map(|(at, range)| (at, range.left))
             .collect();
-        let wasted = self.wrong >= WASTED + self.pages;
-        if room == 0 || open.is_empty() || self.refused || wasted {
-            return guesses;
+        if room == 0 || open.is_empty() || self.refused || self.wasted() {
+            return (guesses, Vec::new());
         }
         open.sort_by(|a, b| b.1.total_cmp(&a.1));
         let left: f64 = open.iter().map(|(_, left)| left).sum();
         // What is left can come as soon over the connections that are open.
-        let mut known = match left >= self.cold * self.connections as f64 {
+        let connections = self.connections + self.unused;
+        let mut known = match left >= self.cold * connections as f64 {
             true => room,
-            false => room.min(self.connections.saturating_sub(self.active)),
+            false => room.min(connections.saturating_sub(self.active)),
         };
-        let part = (left / (known + open.len()) as f64).max(self.part);
-        let (mut levels, mut feelers) = (Vec::new(), Vec::new());
+        let least = match self.unused {
+            0 => self.part,
+            _ => PART.start() * PAGE as f64,
+        };
+        let part = (left / (known + open.len()) as f64).max(least);
+        let (mut levels, mut feelers, mut felt) = (Vec::new(), Vec::new(), Vec::new());
         for (at, left) in open {
+            let (more, feel, coming) = self.ahead(at);
             if !self.soon_known(&self.ranges[at]) {
-                let (more, feel) = self.ahead(at);
                 levels.extend(more);
-                feelers.push(feel);
+                if !self.ranges[at].felt {
+                    feelers.push(feel);
+                    felt.push(at);
+                }
             }
-            let starts: Vec<&String> = self.starts(at).collect();
+            let mut passed = 0.0;
+            let starts = self.starts(at).skip_while(|start| {
+                let comes = passed < coming;
+                passed += self.expected_in(start);
+                comes
+            });
+            let starts: Vec<&String> = starts.collect();
             if starts.is_empty() {
                 continue;
             }
@@ -1548,6 +1763,9 @@ impl Ranges {
             known -= parts;
             room -= parts;
         }
+        if room == 0 {
+            felt.clear();
+        }
         let most = feelers.iter().map(Vec::len).max().unwrap_or(0);
         let feelers = (0..most).flat_map(|i| feelers.iter().filter_map(move |feel| feel.get(i)));
         guesses.extend(
@@ -1561,7 +1779,7 @@ impl Ranges {
         let mut guesses: Vec<_> = guesses.collect();
         guesses.sort_by(|a, b| a.0.cmp(&b.0));
         guesses.dedup_by(|a, b| a.0 == b.0);
-        guesses
+        (guesses, felt)
     }
 }
 
@@ -1633,6 +1851,9 @@ impl<F: Future<Output = Result<Keys>>> Arriving<F> {
     }
 }
 
+/// What has come of a page before its turn.
+type Early = (Vec<Begun>, Option<Result<Keys>>);
+
 /// List everything under `prefix` with up to `most` requests at a time.
 pub(super) async fn enumerate(
     store: &impl Store,
@@ -1656,7 +1877,9 @@ pub(super) async fn enumerate(
     // Every piece of a page would be far too often to look for more requests to send. But
     // those that are sent change what is left for others.
     let mut changed = true;
+    let mut early: HashMap<(usize, usize), Early> = HashMap::new();
     while !ranges.done() {
+        ranges.unused = store.unused();
         let requests = match changed {
             true => ranges.requests(),
             false => Vec::new(),
@@ -1698,17 +1921,57 @@ pub(super) async fn enumerate(
         }
         changed |= !matches!(answer, Answer::Begun(..));
         match answer {
-            Answer::Begun(begun, arriving) => {
+            Answer::Begun(mut begun, arriving) => {
                 let turn = (arriving.request.id, arriving.request.turn);
+                let goes_on = |next: &String| {
+                    !next.is_empty() && arriving.request.token.as_ref() != Some(next)
+                };
+                let next = begun.next.take().filter(goes_on);
                 active.push(Either::Right(arriving.next()));
-                changed |= ranges.begun(turn, begun, &mut found)?;
+                if let Some(next) = next {
+                    ranges.goes_on_at(turn, next);
+                    changed = true;
+                }
+                match ranges.in_turn(turn) {
+                    Some(true) => changed |= ranges.begun(turn, begun, &mut found)?,
+                    Some(false) => early.entry(turn).or_default().0.push(begun),
+                    None => {}
+                }
             }
             // A policy can refuse these, and nothing depends on them.
             Answer::Directories(request, page) => ranges.named(request.id, page.ok()),
-            Answer::Page(request, _, Ok(page)) => ranges.page(request.id, page, &mut found)?,
-            Answer::Page(request, _, Err(error)) => ranges.failed(request.id, error)?,
+            Answer::Page(request, _, page) => {
+                ranges.active -= 1;
+                let turn = (request.id, request.turn);
+                match ranges.in_turn(turn) {
+                    Some(true) => ranges.comes(turn, page, &mut found)?,
+                    Some(false) => early.entry(turn).or_default().1 = Some(page),
+                    // Of a guess, this is known already.
+                    None => ranges.wrong += usize::from(request.token.is_some()),
+                }
+            }
         }
         changed |= ranges.resume(&mut found)?;
+        while let Some(turn) = ranges.take_early() {
+            let (begun, page) = early.remove(&turn).unwrap_or_default();
+            for begun in begun {
+                ranges.begun(turn, begun, &mut found)?;
+            }
+            if let Some(page) = page {
+                ranges.comes(turn, page, &mut found)?;
+            }
+            ranges.resume(&mut found)?;
+            changed = true;
+        }
+        if !early.is_empty() {
+            let mut wrong = 0;
+            early.retain(|turn, (_, page)| {
+                let of_use = ranges.in_turn(*turn).is_some();
+                wrong += usize::from(!of_use && page.is_some());
+                of_use
+            });
+            ranges.wrong += wrong;
+        }
         for objects in found.drain(..) {
             emit(objects)?;
         }
