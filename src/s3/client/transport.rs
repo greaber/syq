@@ -272,6 +272,7 @@ impl Transport {
             }
         };
         say_empty(&mut request);
+        announce(&mut request);
         if is_part(&request) {
             let doubled = request.extensions().get().copied();
             let length = super::path::content_length(request.headers());
@@ -314,6 +315,27 @@ fn say_empty(request: &mut http::Request<SdkBody>) {
     {
         let length = request.headers_mut().entry(http::header::CONTENT_LENGTH);
         length.or_insert(http::HeaderValue::from_static("0"));
+    }
+}
+
+/// Uploads of this size and more are [announced](announce). AWS's own programs do so from here
+/// on, too. With a megabyte, it made no difference.
+const ANNOUNCED: u64 = 2 << 20;
+
+/// Tell AWS with `Expect: 100-continue` that the contents of an upload follow. It answered 4 to
+/// 8 MiB in a fifth less time then, and 2 or 16 MiB in a tenth less. Probably it reads them as
+/// they come, and not only once it has looked at the request. They need not wait for its go-ahead
+/// for that, which would take another round trip. hyper sends them at once, and skips that answer.
+/// Google, Cloudflare and Tigris were no faster.
+fn announce(request: &mut http::Request<SdkBody>) {
+    let length = super::path::content_length(request.headers()).unwrap_or_default();
+    let host = request.uri().host().map(str::to_ascii_lowercase);
+    if request.method() == http::Method::PUT
+        && length >= ANNOUNCED
+        && host.is_some_and(|host| crate::s3::aws::endpoint(&host).is_some())
+    {
+        let go_ahead = http::HeaderValue::from_static("100-continue");
+        request.headers_mut().insert(http::header::EXPECT, go_ahead);
     }
 }
 
