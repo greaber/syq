@@ -6082,11 +6082,10 @@ impl Planner<'_> {
     /// What the receiver has found at `dst`, where this entry of the only source goes,
     /// when it compared directories.
     fn known(&self, dst: &[u8], source: &Entry) -> Option<Known<'_>> {
-        let takes = || source.kind != Kind::File || self.opts.takes_size(source.size);
         let compared = self.compared.as_ref()?;
         // No request of a preview changes anything.
         let sent = (!self.opts.dry_run).then(|| self.other_requests());
-        compared.known(dst, source, takes, sent)
+        compared.known(dst, source, sent)
     }
 
     pub(super) fn is_known(&self, dst: &[u8], source: &Entry) -> bool {

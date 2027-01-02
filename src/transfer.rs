@@ -1767,6 +1767,9 @@ fn compare_rule(opts: &Opts) -> Option<CompareRule> {
         || opts.inode_preservation.any()
         || !opts.mapping_metadata.is_empty()
         || !opts.mapping_expected_hashes.is_empty()
+        // The plan looks at what is there even for a file that is too large or small.
+        || opts.max_size.is_some()
+        || opts.min_size.is_some()
         // They would mostly differ, as this compares times.
         || !passes_over_unchanged(opts)
         || opts.size_only;

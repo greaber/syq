@@ -411,7 +411,6 @@ fn an_unchanged_folder_takes_one_request() {
         &["rsync", "-a", "-u"],
         &["rsync", "-r", "-t"],
         &["rsync", "-a", "--exclude=f3"],
-        &["rsync", "-a", "--max-size=3"],
         &["rsync", "-a", "-vv", "--stats"],
         &["cp", "-v"],
         &["cp", "-v", "--if-exists=update-if-older"],
@@ -426,54 +425,82 @@ fn an_unchanged_folder_takes_one_request() {
         let (compared, lookups) = (copies.log("compared"), copies.log("lookups"));
         // All eight are in one group.
         assert_eq!(compared, "told 8\nsame 1 of 1\n", "{command:?}");
-        // The files that are left out for their size are looked up.
-        let others = match command.contains(&"--max-size=3") {
-            true => "batch 0 10 true\n",
-            false => "",
-        };
-        let expected = format!("lookup 1\ncompare 1\n{others}");
-        assert_eq!(lookups, expected, "{command:?}");
+        assert_eq!(lookups, "lookup 1\ncompare 1\n", "{command:?}");
         assert_eq!(copies.log("metadata"), "", "{command:?}");
     }
 }
 
-/// The server learns no name of a file that the copy leaves out, even if it is the plan
-/// that finds this out.
+/// The server learns no name of what the copy leaves out, even if it is the plan that
+/// finds this out, or if the copy ends with an error about it.
 #[test]
 fn names_that_the_copy_leaves_out_are_not_sent() {
-    for (command, left_out) in [
-        // A link that is named like a temporary file of syq is skipped.
-        (&["rsync", "-rt"][..], ".sample.syq-tmp.abcdefghijklmnop"),
-        (&["cp", "--where", "1KiB / src.size > 0"], "empty-file"),
+    let link = |path: &Path| std::os::unix::fs::symlink("nowhere", path).unwrap();
+    let socket = |path: &Path| drop(std::os::unix::net::UnixListener::bind(path).unwrap());
+    let linked = |path: &Path| {
+        link(path);
+        fs::hard_link(path, path.with_file_name("left-out-too")).unwrap();
+    };
+    let empty = |path: &Path| write(path, b"");
+    type Make<'a> = &'a dyn Fn(&Path);
+    let temporary = ".left-out.syq-tmp.abcdefghijklmnop";
+    let mut told = Vec::new();
+    for (command, name, make, succeeds) in [
+        (&["rsync", "-rt"][..], "left-out", &link as Make, true),
+        (&["rsync", "-rt"], "left-out", &mkfifo, true),
+        (&["rsync", "-rt"], "left-out", &socket, true),
+        // It is named like a temporary file of syq.
+        (&["rsync", "-rt"], temporary, &link, true),
+        (&["rsync", "-rt"], temporary, &mkfifo, true),
+        // Such a link cannot be copied with the other names that it has.
+        (&["rsync", "-rtH"], "left-out", &linked, false),
+        (&["rsync", "-aH"], "left-out", &linked, false),
+        // The server says that it cannot make one (`FAKE_REMOTE_CONFINED_SOCKET_NODES`).
+        (&["rsync", "-a"], "left-out", &socket, true),
+        (
+            &["cp", "--where", "src.size > 1B"],
+            "left-out",
+            &empty,
+            true,
+        ),
+        (&["cp", "--where", "src.size > 1B"], temporary, &empty, true),
+        // This divides by zero.
+        (
+            &["cp", "--where", "1KiB / src.size > 0"],
+            "left-out",
+            &empty,
+            false,
+        ),
     ] {
         let copies = Copies::new();
         fill_source(&copies.t);
         write(&copies.t.path("src/sub/taken-file"), b"contents");
         copies.run("none", &["cp"], "dst");
         append(&copies.t.path("src/sub/taken-file"));
-        let path = copies.t.path("src/sub").join(left_out);
-        match command[0] {
-            "cp" => write(&path, b""),
-            _ => std::os::unix::fs::symlink("nowhere", path).unwrap(),
-        }
+        make(&copies.t.path("src/sub").join(name));
         // Keep what goes to the server.
         let (rsh, sent) = (copies.t.path("fake-rsh"), copies.t.path("sent"));
         let real = copies.t.path("real-rsh");
         fs::rename(&rsh, &real).unwrap();
         let script = format!(
-            "#!/bin/sh\ntee -a '{}' | '{}' \"$@\"\n",
+            "#!/bin/sh\nexport FAKE_REMOTE_CONFINED_SOCKET_NODES=false\n\
+             tee -a '{}' | '{}' \"$@\"\n",
             sent.display(),
             real.display()
         );
         executable(&rsh, script.as_bytes());
         let (said, status) = copies.run("all", command, "dst");
-        assert!(copies.log("compared").contains("told "), "{said:?}");
+        let case = format!("{name} {command:?}: {said:?}");
+        assert!(copies.log("compared").contains("told "), "{case}");
         let sent = read(&sent);
         let learns = |name: &str| sent.windows(name.len()).any(|it| it == name.as_bytes());
-        assert!(learns("taken-file"), "{said:?}");
-        assert!(!learns(left_out), "{said:?} {}", copies.log("lookups"));
-        assert_eq!(status == Some(0), command[0] == "rsync", "{said:?}");
+        // It learns the name of a directory from the comparison, and that of a file
+        // once it is copied.
+        assert!(learns("a/deep/er"), "{case}");
+        assert!(learns("taken-file") || !succeeds, "{case}");
+        assert_eq!(status == Some(0), succeeds, "{case}");
+        told.extend(learns("left-out").then_some(case));
     }
+    assert!(told.is_empty(), "{told:#?}");
 }
 
 /// Neither is it about one with hard links that the source doesn't have.
@@ -531,7 +558,6 @@ fn a_copy_with_other_options_changes_the_same_without_comparing() {
         &["rsync", "-a", "-i", "-H"],
         &["rsync", "-a", "-i", "-u"],
         &["rsync", "-a", "-i", "--ignore-existing"],
-        &["rsync", "-a", "-i", "--max-size=5"],
         &["rsync", "-r", "-l", "-t", "-i"],
         &["rsync", "-a", "-i", "--inplace"],
         &["rsync", "-a", "-vv", "--stats"],

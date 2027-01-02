@@ -141,9 +141,9 @@ enum ScanEvent {
     Entry(Entry),
     Ignored(PathBytes),
     Warning(ScanWarning),
-    /// There is more to come of this directory, which is a large one. What is in any
-    /// other follows without a break.
-    More(PathBytes),
+    /// There is more to come of this directory, which is a large one: at least so many
+    /// names. What is in any other follows without a break.
+    More(PathBytes, usize),
     /// The scan is complete, and left out so many entries.
     End(u64),
 }
@@ -448,7 +448,7 @@ impl Scan {
                     Some(Contents::Wide(_)) | None => {}
                 }
                 if let Some(wide) = wide.filter(|wide| !wide.is_done()) {
-                    events.push(ScanEvent::More(reader.path(&directory)))?;
+                    events.push(ScanEvent::More(reader.path(&directory), wide.left()))?;
                     rest.push(Work::Rest(wide));
                 }
             }
@@ -503,7 +503,7 @@ fn hold_chunk(
                 }
             }
             ScanEvent::Warning(message) => hold(Held::Warning(message)),
-            ScanEvent::More(_) => {}
+            ScanEvent::More(..) => {}
             ScanEvent::End(_) => unreachable!("`Incoming` takes the end of a scan"),
         }
     }
@@ -734,9 +734,10 @@ pub(crate) enum PeekedPart<'a> {
 
 pub(crate) enum Shown<'a> {
     Entry(&'a Entry),
-    /// The scan comes back to this directory. Of any other, it has shown all once it
-    /// shows something that is not in it.
-    More(&'a [u8]),
+    /// The scan comes back to this directory for at least so many more names, before it
+    /// shows what is in others. Of any other, it has shown all once it shows something
+    /// that is not in it.
+    More(&'a [u8], usize),
 }
 
 /// What a scan leaves out, and whether it is to give the paths.
@@ -834,7 +835,7 @@ impl Scans {
         let chunk = &self.peeked[number];
         let shown = chunk.iter().filter_map(|event| match event {
             ScanEvent::Entry(entry) => Some(Shown::Entry(entry)),
-            ScanEvent::More(directory) => Some(Shown::More(directory)),
+            ScanEvent::More(directory, left) => Some(Shown::More(directory, *left)),
             _ => None,
         });
         PeekedPart::Shown(shown.collect(), ends_scan(chunk))
@@ -1687,7 +1688,8 @@ pub(crate) mod tests {
                 };
                 for event in events {
                     match event {
-                        Shown::More(directory) => {
+                        Shown::More(directory, left) => {
+                            assert!(left < 9 * FIRST_BATCH);
                             more.insert(directory.to_vec());
                         }
                         Shown::Entry(entry) if entry.path.is_empty() => {}
@@ -1856,7 +1858,7 @@ pub(crate) mod tests {
                     ScanEvent::Entry(e) => (true, e.path),
                     ScanEvent::Ignored(p) => (false, p),
                     ScanEvent::Warning(w) => panic!("unexpected warning: {w}"),
-                    ScanEvent::More(_) | ScanEvent::End(_) => panic!("the scan goes on"),
+                    ScanEvent::More(..) | ScanEvent::End(_) => panic!("the scan goes on"),
                 })
                 .collect();
             (ignored, labels)
