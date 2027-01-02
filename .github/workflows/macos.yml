@@ -79,7 +79,10 @@ jobs:
     needs: scope
     if: needs.scope.outputs.needed == 'true'
     runs-on: macos-26
-    timeout-minutes: 60
+    # A full run (clippy, test builds, native tests, release tooling, and two
+    # Python SDK builds) takes roughly an hour on a 3-core macos-26 runner, and
+    # longer when Cargo.lock changes or a runner is slow.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
