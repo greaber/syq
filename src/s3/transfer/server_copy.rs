@@ -220,8 +220,9 @@ enum CopyPreparation {
     Rename(Box<Rename>),
 }
 
-/// Of a larger object, AWS and Tigris copy parts at the same time much sooner than all of it in
-/// one request. MEASURED
+/// Of a larger object, a service that [`copies_parts_sooner`](super::super::Options) gets several
+/// requests at the same time. One of this size takes about a second in a single request, and each
+/// further request costs something.
 fn whole_copy() -> u64 {
     // Tests copy no objects of this size.
     #[cfg(debug_assertions)]
@@ -1141,10 +1142,12 @@ impl Engine {
             && source.metadata.is_some()
     }
 
-    /// Have a move look whether an object is there that the service has taken a while to copy.
+    /// Have a move look whether an object is there that the service has taken a while to copy
+    /// ([`LASTS`]).
     fn look_for(&self, copy: &mut Prepared, desired: &HeadObjectOutput) {
-        if self.may_be_lost(false) && (copy.is_multipart() || copy.size > LASTS) {
-            copy.look_for_it(desired.metadata().cloned().unwrap_or_default());
+        if self.may_be_lost(false) {
+            let metadata = desired.metadata().cloned().unwrap_or_default();
+            copy.look_for_it(metadata, copy.size > LARGE);
         }
     }
 
@@ -1264,10 +1267,11 @@ impl Engine {
         job: &mut Download,
         listed: Listed,
     ) -> Result<Outcome> {
-        match self.copy_as_planned(job, listed, false).await {
+        match self.copy_as_planned(job, listed, false, false).await {
             // What someone else has created is not to be replaced if the target must be new.
             Err(error) if error.is::<Superseded>() && !self.target_is_new() => {
-                self.copy_as_planned(job, Listed::Unknown, true).await
+                self.copy_as_planned(job, Listed::Unknown, true, false)
+                    .await
             }
             copied => copied,
         }
@@ -1278,10 +1282,15 @@ impl Engine {
         job: &mut Download,
         listed: Listed,
         lost: bool,
+        in_one: bool,
     ) -> Result<Outcome> {
-        let mut work = self.prepare_copy(job, listed, false).await?;
-        if let CopyPreparation::Relay(relay) = &mut work {
-            relay.lost = lost;
+        let mut work = self.prepare_copy(job, listed, in_one).await?;
+        match &mut work {
+            CopyPreparation::Relay(relay) => relay.lost = lost,
+            CopyPreparation::Ready(copy) | CopyPreparation::Metadata(copy) if lost => {
+                copy.look_in_any_case();
+            }
+            _ => {}
         }
         // A copy between services that leaves the object as it is has no
         // use for a multipart upload an earlier run left unfinished for it.
@@ -1304,11 +1313,10 @@ impl Engine {
             // A bucket that encrypts with keys of its own asks for another permission to put parts
             // together.
             Err(error) if may_go_in_one && denied(&error) => {
-                // What was there is judged again.
-                let work = self.prepare_copy(job, Listed::Unknown, true).await?;
-                let outcome = self.execute_copy(job, work).await?;
+                let copied = self.copy_as_planned(job, Listed::Unknown, lost, true);
+                let copied = Box::pin(copied).await?;
                 self.refuses_copy_parts.store(true, Relaxed);
-                Ok(outcome)
+                Ok(copied)
             }
             copied => copied,
         }

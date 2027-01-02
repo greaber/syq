@@ -487,16 +487,26 @@ impl Options {
     }
 
     /// Whether the service takes longer to copy a large object in one request than to copy
-    /// its parts at the same time. Backblaze B2 refuses many of these requests, and Google Cloud
-    /// Storage has none.
+    /// its parts at the same time. 1 GiB took 14, 16 and 22 s in one request at these, and 1, 2 and
+    /// 5 s in parts of 64 MiB. Backblaze B2 refuses many of these requests and is no faster, and
+    /// Google Cloud Storage has none.
     pub fn copies_parts_sooner(&self) -> bool {
-        listing::aws_bucket(self.endpoint.as_deref(), &self.bucket) || self.is_tigris()
+        listing::aws_bucket(self.endpoint.as_deref(), &self.bucket)
+            || self.is_tigris()
+            || self.is_cloudflare()
     }
 
     /// Whether an upload in parts may count from when it began, and not from when it was
     /// completed ([`multipart::is_there`]). These services go by the completion.
     fn may_count_from_beginning(&self) -> bool {
         !(self.is_cloudflare() || self.is_google() || self.is_tigris())
+    }
+
+    /// The same for an upload in a single request. AWS goes by the end of that, and Backblaze B2
+    /// by its beginning, too. Of a copy inside AWS in a single request, it isn't known.
+    fn may_count_requests_from_beginning(&self) -> bool {
+        self.may_count_from_beginning()
+            && !listing::aws_bucket(self.endpoint.as_deref(), &self.bucket)
     }
 
     /// Whether the service is known to refuse an upload that must not replace

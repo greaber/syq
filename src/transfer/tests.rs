@@ -744,6 +744,7 @@ fn pipeline_worker(
         precise_mtime: true,
         two_second_mtimes: Default::default(),
         destination_link_counts_trusted: std::sync::atomic::AtomicBool::new(true),
+        receiver_account: Default::default(),
         symlink_times: std::sync::atomic::AtomicBool::new(true),
         inplace: false,
         same_host: false,
@@ -16509,4 +16510,89 @@ fn a_small_file_that_ended_early_waits_for_another_connection() {
     expected.sort_unstable();
     assert_eq!(again, expected);
     assert!(batch.iter().all(|&idx| !sched.is_failed(idx)));
+}
+
+/// The receiver is asked for a change that its account may be able to make, and for one
+/// that can come from replacing the entry.
+#[test]
+fn a_receiver_keeps_only_what_its_account_cannot_change() {
+    const OWNER: u8 = flags::OWNER;
+    const GROUP: u8 = flags::GROUP;
+    let account = |groups: Option<&[u32]>| ReceiverAccount {
+        account: crate::proto::OrdinaryAccount {
+            uid: 1000,
+            groups: groups.map(<[u32]>::to_vec),
+        },
+        device: 7,
+    };
+    let entry = |kind, change: &dyn Fn(&mut Entry)| {
+        let mut entry = crate::scan::tests::entry();
+        (entry.kind, entry.uid, entry.gid) = (kind, 1000, 1000);
+        (entry.dev, entry.ino, entry.nlink) = (7, 5, 1);
+        change(&mut entry);
+        entry
+    };
+    let source = |gid| entry(Kind::File, &|it: &mut Entry| (it.uid, it.gid) = (501, gid));
+    let (known, unknown) = (account(Some(&[27, 1000])), account(None));
+    let file = entry(Kind::File, &|_| {});
+    for (account, changes, gid, keeps) in [
+        (&known, OWNER, 20, true),
+        (&known, GROUP, 20, true),
+        (&known, OWNER | GROUP, 20, true),
+        // It is in this group.
+        (&known, GROUP, 27, false),
+        (&known, OWNER | GROUP, 27, false),
+        (&known, OWNER, 27, true),
+        (&unknown, OWNER, 20, true),
+        (&unknown, GROUP, 20, false),
+        (&unknown, OWNER | GROUP, 20, false),
+        // A mapping requires these, and something else changes as well.
+        (&known, OWNER | flags::REQUIRE_OWNER, 20, false),
+        (&known, GROUP | flags::REQUIRE_GROUP, 20, false),
+        (&known, OWNER | flags::MODE, 20, false),
+        (&known, OWNER | flags::TIMES, 20, false),
+        (&known, 0, 20, false),
+    ] {
+        let case = format!("{changes} {gid}");
+        assert_eq!(account.keeps(changes, &source(gid), &file), keeps, "{case}");
+    }
+    type Change<'a> = &'a dyn Fn(&mut Entry);
+    let (as_it_is, other_names): (Change, Change) = (&|_| {}, &|it| it.nlink = 2);
+    for (kind, change, by_owner, by_group) in [
+        (Kind::File, as_it_is, true, true),
+        (Kind::Dir, as_it_is, true, true),
+        // A new link in a directory with that group and setgid has the group.
+        (Kind::Symlink, as_it_is, true, false),
+        (Kind::Dir, other_names, true, true),
+        (Kind::File, other_names, false, false),
+        // Such a file is replaced, and then it belongs to the account.
+        (Kind::File, &|it| it.uid = 600, false, false),
+        // The account was not looked at for this filesystem.
+        (Kind::File, &|it| it.dev = 8, false, false),
+    ] {
+        let found = entry(kind, change);
+        assert_eq!(
+            known.keeps(OWNER, &source(20), &found),
+            by_owner,
+            "{found:?}"
+        );
+        assert_eq!(
+            known.keeps(GROUP, &source(20), &found),
+            by_group,
+            "{found:?}"
+        );
+    }
+
+    // What was compared has been judged by the receiver, and what it can't be asked about
+    // is not judged.
+    let sched = Arc::new(Sched::new(512, 8192));
+    let unused = Arc::new(Mutex::new(PipelineState::default()));
+    let worker = pipeline_worker(&sched, &unused, &unused, true);
+    let like = compared::like(&source(20), Some((1000, 1000)));
+    let keeps = |changes, found| worker.opts.receiver_keeps(changes, &source(20), found);
+    assert!(keeps(GROUP, &like) && keeps(OWNER | GROUP, &like));
+    assert!(!keeps(0, &like) && !keeps(GROUP | flags::MODE, &like));
+    assert!(!keeps(GROUP, &file));
+    assert!(worker.opts.receiver_account.set(known).is_ok());
+    assert!(keeps(GROUP, &file));
 }

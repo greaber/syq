@@ -49,8 +49,15 @@ const FASTER_REQUESTS: usize = 256;
 const BESIDE: Duration = Duration::from_millis(2);
 const FASTER_AVERAGE: u64 = 2 << 20;
 /// From this average size on, uploads that wait for their answers make room for others.
-/// Smaller ones are sent in a moment. More of them would mostly open more connections.
-const LEAST_WAITING: u64 = 1 << 20;
+/// Smaller ones start with enough, and more of them would mostly open more connections.
+const LEAST_WAITING: u64 = 128 << 10;
+/// How many of them may wait at most if so many more files can be open and so much `memory` is
+/// free. Their contents have left memory by then, but each keeps a connection. The most that were
+/// seen to help were about 600.
+fn waiting_room(files: usize, memory: u64) -> usize {
+    let connections = usize::try_from(memory / 8 / REQUEST_MEMORY).unwrap_or(usize::MAX);
+    files.min(connections).min(1024)
+}
 /// At least so many tiny files at once at first [right beside a service that takes its time](
 /// Engine::beside_but_slow), for each processor and in all. Opening a connection takes a
 /// processor about as long as all else that there is to do for such a file.
@@ -631,10 +638,11 @@ impl Engine {
         } else if !single_request {
             room().streamed(&self.args)
         } else if *route == Route::Upload {
-            // Keep the measured Tigris ceiling for files of 1 to 16 MiB. The
-            // upload buffer budget bounds memory separately.
+            // Keep the measured Tigris ceiling for files of 1 to 16 MiB. It is for
+            // files of one size. With a few large ones among small ones, most requests
+            // would be idle. The upload buffer budget bounds memory separately.
             let buffer_size = if self.tuning.tigris() {
-                8 << 20
+                (bytes / count).clamp(1 << 20, 8 << 20)
             } else {
                 1 << 20
             };
@@ -843,7 +851,8 @@ impl Engine {
                     if average >= LEAST_WAITING && single_request && as_it_likes {
                         let files = tuning::small_object_capacity_reserving(0, reserve);
                         let more = files.unwrap_or(0).saturating_sub(objects);
-                        self.tuning.leave_out_waiting(more);
+                        let more = waiting_room(more, tuning::initial_memory());
+                        self.tuning.leave_out_waiting(more, average < SMALL_UPLOAD);
                     }
                 }
                 _ => {}
@@ -1190,8 +1199,10 @@ impl Engine {
             self.options.part_size
         } else {
             match self.options.route {
+                // AWS copied 1 GiB in 0.40 s in parts of 16 MiB, in 0.59 s in parts of 32 MiB, and in
+                // 0.87 s in parts of 64 MiB.
+                Route::ServerCopy { .. } if self.options.copies_parts_sooner() => 32 << 20,
                 // No payload buffer: larger parts reduce provider round trips.
-                Route::ServerCopy { .. } if self.options.copies_parts_sooner() => 64 << 20,
                 Route::ServerCopy { .. } => 256 << 20,
                 Route::Upload if size <= self.whole_upload() => self.whole_upload(),
                 Route::Upload if self.tuning.tigris() => TIGRIS_UPLOAD_PART,

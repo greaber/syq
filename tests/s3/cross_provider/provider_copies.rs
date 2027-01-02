@@ -211,12 +211,12 @@ fn large_from_1_mb(temp: &Path, host: &str, store: &Store) -> Command {
     command
 }
 
-/// AWS and Tigris take long to copy a large object in one request, so its parts go at the same
-/// time. What only one request can copy goes in one, and so does what a later copy could not
+/// AWS, Tigris and Cloudflare R2 take long to copy a large object in one request, so its parts go at
+/// the same time. What only one request can copy goes in one, and so does what a later copy could not
 /// recognize with the other ETag that it gets from parts.
 #[test]
 fn a_large_object_of_syq_is_copied_in_parts() {
-    for host in [AWS_REGIONAL, "t3.storage.dev"] {
+    for host in [AWS_REGIONAL, "t3.storage.dev", CLOUDFLARE] {
         copies_in_parts(host);
     }
 }
