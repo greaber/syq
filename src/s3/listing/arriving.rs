@@ -656,10 +656,15 @@ impl Arriving {
         // A name that is wrong fails with the rest of the page.
         match some.decode() {
             Ok(()) => {
+                let next = listed.token.clone().filter(|_| more && self.told == 0);
                 self.told += some.objects.len();
                 let objects = some.objects.into();
                 // Nobody may be waiting any more.
-                let _ = begun.send(Begun { objects, more });
+                let _ = begun.send(Begun {
+                    objects,
+                    more,
+                    next,
+                });
             }
             Err(_) => {
                 listed.objects = some.objects;

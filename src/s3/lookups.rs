@@ -13,6 +13,9 @@ use std::{cell::Cell, future::Future, sync::Arc};
 /// an earlier object to be written. This bounds the memory they take.
 pub(super) const AHEAD: usize = 4096;
 
+/// So many connections are opened while a listing waits for its first page.
+const PAGES: usize = 16;
+
 pub(super) struct Lookups {
     requests: Arc<Budget>,
     control: Arc<ControlSamples>,
@@ -34,6 +37,20 @@ impl Lookups {
     /// How long a round trip to the service takes, once a connection has shown that.
     pub fn round_trip(&self) -> Option<std::time::Duration> {
         self.control.ahead.round()
+    }
+
+    /// Have a few connections opened for a listing that is about to start, none of which may
+    /// be needed.
+    pub fn expect_pages(&self) {
+        // They must not take descriptors that something else needs.
+        if tuning::small_object_capacity(0).is_ok_and(|room| room >= 8 * PAGES) {
+            self.control.ahead.may_expect(PAGES);
+        }
+    }
+
+    /// How many connections are open that nothing has used yet.
+    pub fn unused(&self) -> usize {
+        self.control.ahead.unused()
     }
 
     /// Connect with a client whose refused requests lower the limit. Also
@@ -95,5 +112,20 @@ impl Lookups {
             slot.run(request).await
         });
         async move { task.join_next().await.expect("one task was started")? }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_few_connections_are_opened_for_a_listing() {
+        crate::raise_nofile();
+        let control = Arc::<ControlSamples>::default();
+        let lookups = Lookups::new(None, 0, control.clone());
+        assert_eq!(control.ahead.expected(), 0);
+        lookups.expect_pages();
+        assert_eq!(control.ahead.expected(), PAGES);
     }
 }

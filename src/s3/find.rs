@@ -85,6 +85,9 @@ pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Resul
         .build()?
         .block_on(async {
             let (client, note, requests) = Lookups::connect(&mut storage, fixed).await?;
+            if fixed.is_none() {
+                requests.expect_pages();
+            }
             if let Some(note) = note {
                 crate::output::diagnostic!("syq find: {note}");
             }
@@ -1028,6 +1031,10 @@ impl<W: Write> Store for Paced<'_, '_, '_, W> {
 
     fn round_trip(&self) -> Option<std::time::Duration> {
         self.state.finder.requests.round_trip()
+    }
+
+    fn unused(&self) -> usize {
+        self.state.finder.requests.unused()
     }
 
     fn may_tell_order(&self) -> bool {

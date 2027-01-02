@@ -879,7 +879,8 @@ impl Service<http::Uri> for Connect {
         if let Some(stream) = multiplex::negotiated(&uri) {
             return Box::pin(async move { Ok(stream) });
         }
-        let (ahead, mut opening) = (self.ahead.clone(), self.ahead.take(&uri, 0));
+        let page = Pool::current() == Pool::Apart;
+        let (ahead, mut opening) = (self.ahead.clone(), self.ahead.take(&uri, 0, page));
         let started = opening.is_some();
         let patience = pool::patience();
         let https = self.https.clone();
@@ -897,7 +898,7 @@ impl Service<http::Uri> for Connect {
                             return Some(*stream);
                         }
                     }
-                    opening = ahead.take(&uri, ahead::THERE);
+                    opening = ahead.take(&uri, ahead::THERE, page);
                 }
                 None
             };

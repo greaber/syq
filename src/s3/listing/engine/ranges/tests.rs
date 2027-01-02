@@ -110,6 +110,10 @@ struct Service {
     /// pages break off then, and are asked for again.
     begins: bool,
     breaks: usize,
+    /// Tell the token of the next page with the first of them. So many connections are open
+    /// that nothing has used yet.
+    early: bool,
+    unused: usize,
     /// Or not.
     fails: bool,
     /// What an earlier listing has noted.
@@ -142,6 +146,8 @@ impl Service {
             random: RefCell::new(Random(1)),
             uneven: false,
             begins: false,
+            early: false,
+            unused: 0,
             breaks: usize::MAX,
             fails: false,
             starts: Starts::default(),
@@ -314,9 +320,14 @@ impl Service {
                 .collect();
             told += objects.len();
             let more = page.next.is_some();
+            let next = page
+                .next
+                .clone()
+                .filter(|_| self.early && told == objects.len());
             let _ = begun.send(Begun {
                 objects: objects.into(),
                 more,
+                next,
             });
             tokio::time::sleep(time / 8).await;
             (some, left) = (some * 2, left - 1);
@@ -341,6 +352,9 @@ impl Store for Service {
     }
     fn round_trip(&self) -> Option<Duration> {
         self.round
+    }
+    fn unused(&self) -> usize {
+        self.unused.saturating_sub(self.calls.borrow().len())
     }
     async fn page(
         &self,
@@ -612,7 +626,14 @@ async fn an_empty_second_answer_hides_nothing() {
             };
             let tell = |names: &[&str]| {
                 let (objects, more) = (piece(names), false);
-                begun.send(Begun { objects, more }).unwrap();
+                let next = None;
+                begun
+                    .send(Begun {
+                        objects,
+                        more,
+                        next,
+                    })
+                    .unwrap();
             };
             let (mut next, mut told) = (None, 0);
             let objects = match (after, token) {
@@ -785,6 +806,7 @@ async fn keys_that_stay_are_listed_once_whatever_comes_together() {
         service.short = random.below(4) == 0;
         service.random = RefCell::new(Random(seed));
         service.round = [None, Some(1), Some(40)][seed as usize % 3].map(Duration::from_millis);
+        (service.early, service.unused) = (seed % 4 > 0, [0, 8, 16][seed as usize % 5 % 3]);
         let prefix = ["p/", "", "p/1"][random.below(8).saturating_sub(5)];
         if random.below(2) == 0 {
             // Some of these are there, and some are not.
@@ -929,7 +951,14 @@ async fn a_new_key_before_a_range_that_asks_again_is_listed_once() {
                 Some("p/k50") => {
                     let objects = piece(&rest);
                     let more = false;
-                    begun.send(Begun { objects, more }).unwrap();
+                    let next = None;
+                    begun
+                        .send(Begun {
+                            objects,
+                            more,
+                            next,
+                        })
+                        .unwrap();
                     // The connection breaks off.
                     wait(50).await;
                     piece(&[new, rest[0], rest[1]])
@@ -1208,10 +1237,37 @@ fn new_connections_are_weighed_by_what_was_measured() {
             next,
             ..Default::default()
         };
+        ranges.active -= 1;
         ranges.page(id, page.into(), &mut Vec::new()).unwrap();
     }
     assert!(opens(&mut ranges).starts_with(&[(0, false)]));
     // A page over an open connection tells more.
     let pages = [(4 * 55, true), (950, false), (300, true)];
     assert_eq!(weighed(Some(55), &pages), [500, 500]);
+}
+
+/// Where the service tells the token of the next page with the first objects of one, that page
+/// is asked for right away, if a connection is open. That takes no more requests.
+#[tokio::test(start_paused = true)]
+async fn the_next_page_is_asked_for_as_soon_as_its_token_is_known() {
+    let mut sum = [0, 0];
+    for kind in KINDS {
+        let mut took = Vec::new();
+        for (early, unused) in [(false, 0), (true, 8)] {
+            let mut service = Service::new(names(kind, 6000), bytes);
+            (service.begins, service.early, service.unused) = (true, early, unused);
+            service.round = Some(Duration::from_millis(40));
+            let start = tokio::time::Instant::now();
+            let listed = list(&service, "p/", 32).await.unwrap();
+            exact(&service, "p/", listed, kind);
+            took.push((start.elapsed().as_millis(), service.calls.borrow().len()));
+        }
+        let [late, early] = took[..] else { panic!() };
+        sum = [0, 1].map(|i| sum[i] + [late, early][i].0 as usize);
+        assert!(
+            early.0 <= late.0 + 40 && early.1 <= late.1 + 2,
+            "{kind}: {late:?}, {early:?}"
+        );
+    }
+    assert!(sum[1] * 4 < sum[0] * 3, "{sum:?} ms");
 }

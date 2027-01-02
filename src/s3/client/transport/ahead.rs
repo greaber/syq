@@ -42,6 +42,9 @@ struct GoOn {
     share: bool,
 }
 const FEW: usize = 32;
+/// The first of them that only pages of a listing take while copies go on beside it. These
+/// would otherwise take all as soon as they know a few names, and wait for others.
+const PAGES: usize = 8;
 /// If requests are sure to need them, and if not.
 const SURE: GoOn = GoOn {
     few: FEW,
@@ -110,6 +113,8 @@ struct State {
     /// request has taken yet, with the time when they were opened.
     opened: usize,
     unused: VecDeque<(Instant, Opening)>,
+    /// How many of these are for pages.
+    for_pages: usize,
     /// The last ones that were opened together.
     together: Option<Arc<Together>>,
 }
@@ -382,6 +387,31 @@ impl Ahead {
         let mut state = self.state.lock().unwrap();
         (state.wanted, state.go_on) = (requests, go_on);
     }
+    /// How many connections the service has accepted that no request has taken yet. They are
+    /// ready, or a round trip away from that.
+    pub fn unused(&self) -> usize {
+        let state = self.state.lock().unwrap();
+        let stages = state
+            .unused
+            .iter()
+            .map(|(_, opening)| opening.stage(state.http1));
+        let there = THERE..SHARED;
+        let there = stages.filter(|stage| there.contains(stage)).count();
+        match state.for_pages {
+            0 => there,
+            kept => there.min(kept),
+        }
+    }
+    /// While the result is kept, and no longer than that is of use, only pages get the first
+    /// few connections.
+    pub fn keep_for_pages(&self) -> ForPages<'_> {
+        self.state.lock().unwrap().for_pages = PAGES;
+        ForPages(self)
+    }
+    /// Nothing more is to be listed.
+    pub fn no_more_pages(&self) {
+        self.state.lock().unwrap().for_pages = 0;
+    }
     /// How long a round trip to the service took for the first connection.
     pub fn round(&self) -> Option<Duration> {
         self.state.lock().unwrap().round
@@ -601,7 +631,7 @@ impl Ahead {
     /// A request needs a connection to `to`. Returns the one that has got furthest of
     /// those that were opened ahead, if any has got to the `least` stage. The service may
     /// have refused some, and others may be stuck.
-    pub(super) fn take(&self, to: &http::Uri, least: u8) -> Option<Opening> {
+    pub(super) fn take(&self, to: &http::Uri, least: u8, page: bool) -> Option<Opening> {
         let mut state = self.state.lock().unwrap();
         if !state.leads(to) {
             return None;
@@ -610,8 +640,10 @@ impl Ahead {
             .unused
             .iter()
             .map(|(_, opening)| opening.stage(state.http1));
+        let kept = if page { 0 } else { state.for_pages };
         let furthest = stages
             .enumerate()
+            .skip(kept)
             .rev()
             .filter(|(_, stage)| *stage != SHARED)
             .max_by_key(|(_, stage)| *stage);
@@ -620,6 +652,9 @@ impl Ahead {
             state.opened += 1;
             return None;
         };
+        if page {
+            state.for_pages = state.for_pages.saturating_sub(1);
+        }
         let Turn(together, place) = &opening.1;
         together.go[*place].notify_one();
         Some(opening)
@@ -673,6 +708,13 @@ impl Ahead {
         });
     }
 }
+/// See [`Ahead::keep_for_pages`].
+pub(in crate::s3) struct ForPages<'a>(&'a Ahead);
+impl Drop for ForPages<'_> {
+    fn drop(&mut self) {
+        self.0.no_more_pages();
+    }
+}
 fn pool_key(to: &http::Uri) -> Option<(Scheme, Authority)> {
     Some((to.scheme()?.clone(), to.authority()?.clone()))
 }
@@ -699,6 +741,7 @@ impl State {
             go_on: self.go_on,
             pools: std::mem::take(&mut self.pools),
             wait_for_pool: self.wait_for_pool,
+            for_pages: self.for_pages,
             to: http::Uri::from_parts(place).ok(),
             moved: self.to.is_some(),
             ..Self::default()
