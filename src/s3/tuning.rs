@@ -77,7 +77,7 @@ use pressure::{Change, Next, Pressure};
 use relief::Relief;
 pub(super) use relief::{Flight, Piece, VAIN};
 use silent::Silent;
-pub(super) use silent::{has_taken_name, IfThere};
+pub(super) use silent::{fails_condition, IfThere};
 use std::{
     collections::VecDeque,
     future::Future,
@@ -445,6 +445,7 @@ impl Tuning {
     }
     /// Go on with this many requests as soon as the first ones show that the path is `fast`,
     /// or so much `faster` than 10 Gbit/s, for which their number is worked out, that more pay.
+    /// Uploads to a distant service also get there step by step while the path has room.
     pub fn widen_if_fast(&self, fast: Option<usize>, faster: usize) {
         let (sockets, upload) = (self.control.ahead.sockets.clone(), self.upload);
         let plenty = match upload {
@@ -456,7 +457,21 @@ impl Tuning {
             false => sockets.received(),
         };
         let most = widening::Most { fast, faster };
-        self.requests.widen_if(widening::speed(plenty, moved), most);
+        let speed = widening::speed(plenty, moved);
+        let tells = upload && fast.is_some() && cfg!(target_os = "linux");
+        match self.control.ahead.round() {
+            Some(round) if tells && round >= HIGH_LATENCY => {
+                let sockets = self.control.ahead.sockets.clone();
+                let requests = Arc::downgrade(&self.requests);
+                let has_room = move || {
+                    let requests = requests.upgrade().map(|requests| requests.limit());
+                    requests.is_some_and(|requests| sockets.has_room(requests, HIGH_LATENCY))
+                };
+                let speed = widening::speed_or_room(speed, round, has_room);
+                self.requests.widen_if(speed, most);
+            }
+            _ => self.requests.widen_if(speed, most),
+        }
     }
     /// Uploads that wait for their answers make room for others, up to `most` of them, if most
     /// have to wait for long. Only Linux tells what the service has.

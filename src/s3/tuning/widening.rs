@@ -7,6 +7,10 @@
 //! answers does. Where the files themselves take long to read, more requests would not
 //! help either.
 //!
+//! Far away, the service can hold an upload up that the path would not: on a new connection,
+//! AWS takes 57 kB at a time for the first 3 to 18 round trips. Only more uploads at once
+//! help then. So their number doubles each round trip for as long as the path has room.
+//!
 //! That number suits a path of 10 Gbit/s. If the path turns out to be faster, a copy goes
 //! on with more again. Downloads of small files begin with what suits 10 Gbit/s.
 use super::{Budget, Growth};
@@ -35,6 +39,8 @@ const LOOK_LATER: Duration = Duration::from_millis(10);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Path {
     Unknown,
+    /// It has room, but the service does not take more at a time.
+    Roomy,
     Fast,
     /// Faster than what the number of requests was worked out for.
     Faster,
@@ -69,6 +75,33 @@ pub(super) fn speed(plenty: u64, moved: impl Fn() -> u64) -> impl FnMut() -> Pat
             true if arrives(ENOUGH) => Path::Fast,
             _ => Path::Unknown,
         }
+    }
+}
+
+/// Tells the same, and also whether the path `has_room`, at most once each `round` trip.
+pub(super) fn speed_or_room(
+    mut speed: impl FnMut() -> Path,
+    round: Duration,
+    has_room: impl Fn() -> bool,
+) -> impl FnMut() -> Path {
+    let mut next = Instant::now();
+    move || match (speed(), Instant::now()) {
+        (Path::Unknown, now) if now >= next => {
+            let room = has_room();
+            // What one step adds shows after a round trip.
+            next = now
+                + if room {
+                    round
+                } else {
+                    LOOK_LATER.max(round / 8)
+                };
+            if room {
+                Path::Roomy
+            } else {
+                Path::Unknown
+            }
+        }
+        (path, _) => path,
     }
 }
 
@@ -108,9 +141,8 @@ impl Budget {
         let mut patient = most.fast.is_some();
         tokio::spawn(async move {
             loop {
-                let path = speed();
-                let again = Weak::upgrade(&budget).and_then(|budget| budget.widens(batch, path));
-                let Some(unknown) = again else {
+                let budget = Weak::upgrade(&budget);
+                let Some(unknown) = budget.and_then(|budget| budget.widens(batch, speed())) else {
                     break;
                 };
                 if patient && !unknown {
@@ -139,6 +171,7 @@ impl Budget {
         let fast = widening.most.fast.map(|fast| fast.min(last));
         let after = match path {
             Path::Unknown => before,
+            Path::Roomy => fast.unwrap_or(before).clamp(before, 2 * before),
             Path::Fast => fast.unwrap_or(before).max(before),
             Path::Faster => last,
         };
@@ -147,7 +180,8 @@ impl Budget {
         let widens = after > before;
         if widens {
             // What was seen with fewer requests may have been of others, such as questions.
-            control.policy.restart(true);
+            // Until there are as many as a fast path takes, their number grows as before.
+            control.policy.restart(!unknown);
             widening.growth = control.policy.growth;
         }
         if after < last {
