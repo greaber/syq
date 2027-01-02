@@ -36,6 +36,8 @@ enum Does {
     Gets(u64, u64),
     /// Its answer comes after so many, and takes half a second to get through here.
     Comes(u64),
+    /// Other requests go by the same connection, and get something all the time. This one does not.
+    Shares,
 }
 use Does::*;
 
@@ -180,7 +182,11 @@ async fn service(files: &Files, attempt: usize, does: Does) -> Sent<usize, PutOb
         }
     }
     let connected = Connected(files, Socket::on(&stream));
-    upload.goes_by(Line::Known(connected.1.clone()), true);
+    let line = match does {
+        Shares => Line::Shared,
+        _ => Line::Known,
+    };
+    upload.goes_by(line(connected.1.clone()), true);
     let after = |ms| tokio::time::sleep(Duration::from_millis(ms));
     match does {
         Answers(ms) => after(ms).await,
@@ -189,6 +195,10 @@ async fn service(files: &Files, attempt: usize, does: Does) -> Sent<usize, PutOb
             upload.lets_go();
             after(500).await;
         }
+        Shares => loop {
+            after(1900).await;
+            peer.write_all(b"ping")?;
+        },
         Gets(sending, ms) => {
             after(sending).await;
             peer.read_exact(&mut vec![0; left])?;
@@ -707,6 +717,19 @@ async fn a_file_can_be_given_up_without_a_second_attempt() {
     assert_eq!(result, Ok(1));
 }
 
+/// What others get over a connection that they share with it is no answer. They keep the connection.
+#[tokio::test(start_paused = true)]
+async fn a_file_is_given_up_while_others_use_its_connection() {
+    let files = Files::new(50, USUAL);
+    let slot = files.budget.acquire().await;
+    let upload = files.upload_in(&slot, IfSilent::GoesAgain, &[Shares]);
+    let upload = tokio::time::timeout(Duration::from_secs(60), upload).await;
+    let (result, sent, took) = upload.expect("it is given up");
+    assert!(result.unwrap_err().contains("no answer for 30 s"));
+    assert_eq!((sent, took / 1000), (1, 30));
+    assert_eq!(*files.resets.borrow(), [false]);
+}
+
 /// Whether this system tells how much the other end of a connection takes at a time.
 fn tells() -> bool {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -887,7 +910,7 @@ async fn attempts_that_nobody_waits_for_are_reset() {
     let (result, sent, _) = files.upload(&[Gets(3000, 90), second]).await;
     assert_eq!((result, sent), (Err("the source has changed".into()), 2));
     assert_eq!(*files.resets.borrow(), [true]);
-    // Both are under way when the copy is cancelled.
+    // Both are under way when the wait for them ends.
     let files = Files::far(Budget::new(None, None), 100, 1, 1);
     let upload = files.upload(&[Gets(3000, 90), Waits]);
     let cancelled = tokio::time::timeout(Duration::from_secs(1), upload).await;

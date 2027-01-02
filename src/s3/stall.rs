@@ -304,9 +304,14 @@ impl Flying {
     }
 }
 impl Sending {
-    /// Whether its connection [hears](Socket::hears) more than it was noted to.
+    /// Whether its connection [hears](Socket::hears) more than it was noted to. What comes over
+    /// one that others use as well says nothing about this.
     fn hears(&mut self) -> bool {
-        let Some(socket) = self.socket() else {
+        let socket = match &self.line {
+            Some(Line::Shared(_)) => None,
+            _ => self.socket(),
+        };
+        let Some(socket) = socket else {
             return false;
         };
         let received = socket.received();
