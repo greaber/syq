@@ -1113,8 +1113,9 @@ impl Engine {
             if let Some(results) = self.progress.results_writer() {
                 results.emit_sources(found.into_iter());
                 results.mapping_metadata(
-                    plan.iter()
-                        .filter_map(|s| s.metadata.map(|m| (s.key.as_bytes().to_vec(), m))),
+                    plan.iter().filter_map(|s| {
+                        s.selected.metadata.map(|m| (s.key.as_bytes().to_vec(), m))
+                    }),
                 );
             }
             if single_object == Some(false) {
@@ -1208,9 +1209,9 @@ impl Engine {
                     let prepared = prepared.clone();
                     async move {
                         let key = source.key.clone();
-                        let label = source.label.clone();
+                        let label = source.label();
                         let kind = source.kind();
-                        let expected = source.expected_hash.clone();
+                        let expected = source.selected.expected_hash.clone();
                         match engine
                             .prepare_upload(source, listed.await, multipart_files, None)
                             .await
@@ -1301,13 +1302,13 @@ impl Engine {
                     let engine = self.clone();
                     async move {
                         let key = source.key.clone();
-                        let label = source.label.clone();
+                        let label = source.label();
                         let kind = source.kind();
                         // Checked after the wait, which can outlast a
                         // cancellation by one listing request.
                         let listed = listed.await;
                         engine.check_cancelled()?;
-                        let expected = source.expected_hash.as_ref().cloned();
+                        let expected = source.selected.expected_hash.as_ref().cloned();
                         let result = engine.upload(source, listed, multipart_files, index).await;
                         engine.settle(&label, &key, kind, &result, expected.as_ref());
                         Ok(())
@@ -2390,14 +2391,14 @@ impl Engine {
             && (source.kind() == ObjectKind::Dir
                 || (source.kind() == ObjectKind::File
                     && self.args.copy_policy.compare == crate::cli::CopyCompare::Size)
-                || (source.metadata.is_none_or(|m| m.mtime.is_none())
+                || (source.selected.metadata.is_none_or(|m| m.mtime.is_none())
                     && object.metadata.as_ref().is_some_and(|m| {
                         (m.mtime, m.nsec) == (source.meta.mtime, source.meta.mtime_nsec)
                     })))
     }
 
     fn upload_requested_metadata_matches(&self, source: &Source, object: &Object) -> bool {
-        let explicit = source.metadata.unwrap_or_default();
+        let explicit = source.selected.metadata.unwrap_or_default();
         let desired = source.metadata(None);
         let flags = self.args.matching_meta_flags() | explicit.apply_flags();
         if flags == 0 {
@@ -2447,8 +2448,8 @@ impl Engine {
             return Ok(UploadPreparation::Finished(Outcome::Metadata(Some(size))));
         }
         let desired = source.metadata(None);
-        let flags =
-            self.args.matching_meta_flags() | source.metadata.map_or(0, |m| m.apply_flags());
+        let flags = self.args.matching_meta_flags()
+            | source.selected.metadata.map_or(0, |m| m.apply_flags());
         let slot = self.tuning.requests.acquire().await;
         // A metadata-only replacement may leave the ETag unchanged while
         // comparison reads the file. Preserve the current attributes.
@@ -2596,7 +2597,11 @@ impl Engine {
             )));
         }
         let mut clock = i64::MIN;
-        let expected_hash = source.expected_hash.as_ref().filter(|_| !self.args.dry_run);
+        let expected_hash = source
+            .selected
+            .expected_hash
+            .as_ref()
+            .filter(|_| !self.args.dry_run);
         // Under --if-exists=keep, only a complete listing or an empty prefix
         // reports a key absent (`discovery::listed`).
         let remembered = self
