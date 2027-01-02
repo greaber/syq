@@ -174,14 +174,6 @@ impl Sockets {
     pub fn sent(&self) -> u64 {
         self.all(crate::conn::sent_without_gaps)
     }
-    pub fn len(&self) -> usize {
-        self.0.lock().unwrap().len()
-    }
-    /// As if so many were open.
-    #[cfg(all(test, target_os = "linux"))]
-    pub fn pretend(&self, connections: RawFd) {
-        *self.0.lock().unwrap() = (1..=connections).map(|one| -one).collect();
-    }
     /// Whether more than these `uploads` would be faster, if the service is `far` away. Only Linux
     /// tells.
     pub fn has_room(&self, uploads: usize, far: Duration) -> bool {
@@ -266,10 +258,10 @@ impl Socket {
     /// End the connection with a reset, as nothing has moved on it for long. False if an answer
     /// has just come, whether it was read yet or not. Before, so many bytes had been `received`.
     ///
-    /// No other connection ends like this. If one that got stuck was closed as usual, the system
-    /// would go on sending what it has of a part, for minutes if need be. The service could then
-    /// have all of it, and take it instead of the one that came after that. Nothing else can use
-    /// the connection, since its one request has no answer.
+    /// Otherwise, connections are closed as usual. The system would then go on sending what it has,
+    /// for minutes if need be. The service could have all of a part, and take it instead of the one
+    /// that came after that, or store a file after the copy has ended. Nothing else can use the
+    /// connection, since its one request has no answer.
     pub fn give_up(&self, received: u64) -> bool {
         let socket = self.0.socket.lock().unwrap();
         let Some(socket) = *socket else { return true };
@@ -912,6 +904,7 @@ mod tests {
             round: far,
             lost: false,
             held: true,
+            takes: 1,
             rounds: 1,
         };
         let (mut free, mut crowded, mut new, mut lost) = (held, held, held, held);

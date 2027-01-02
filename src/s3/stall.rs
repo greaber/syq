@@ -204,6 +204,8 @@ struct Both {
     /// Since when one of them has waited for its answer.
     since: Option<Instant>,
     in_flight: Vec<Weak<Flying>>,
+    /// The second one goes beside the first while that is still being sent.
+    beside: bool,
 }
 impl Tries {
     /// One of them has done so since `then`, and the other one may have for longer.
@@ -221,18 +223,37 @@ impl Tries {
             .next()
             .is_some_and(|first| first && there.all(|other| other))
     }
-    /// How many round trips the only one in flight still takes, if the service keeps it from going
-    /// faster.
+    /// How many round trips the only one in flight still takes, if the service takes only
+    /// [`LITTLE`] of it at a time.
     pub fn held_up(&self) -> Option<u32> {
-        let both = self.0.lock().unwrap();
-        let in_flight = both.in_flight.iter().filter_map(Weak::upgrade);
-        let mut in_flight = in_flight.filter(|upload| !upload.over.load(Relaxed));
-        let (upload, None) = (in_flight.next()?, in_flight.next()) else {
+        let in_flight = self.in_flight();
+        let [upload] = &in_flight[..] else {
             return None;
         };
-        let socket = upload.state.lock().unwrap().socket()?;
-        let sending = socket.sending()?;
-        sending.held.then_some(sending.rounds)
+        let sending = upload.socket()?.sending()?;
+        (sending.held && sending.takes <= LITTLE).then_some(sending.rounds)
+    }
+    /// End those that are still in flight, as the file is stored. None of them has an answer, and
+    /// they must be too large to share a connection.
+    pub fn end_rest(&self) {
+        for upload in self.in_flight() {
+            if let Some(socket) = upload.socket() {
+                socket.give_up(socket.received());
+            }
+        }
+    }
+    fn in_flight(&self) -> Vec<Arc<Flying>> {
+        let both = self.0.lock().unwrap();
+        let in_flight = both.in_flight.iter().filter_map(Weak::upgrade);
+        in_flight
+            .filter(|upload| !upload.over.load(Relaxed))
+            .collect()
+    }
+    pub fn goes_beside(&self) {
+        self.0.lock().unwrap().beside = true;
+    }
+    pub fn has_one_beside(&self) -> bool {
+        self.0.lock().unwrap().beside
     }
 }
 #[derive(Debug, Default)]
@@ -240,6 +261,14 @@ struct Sending {
     line: Option<Line>,
     /// Since when a connection has had all of it.
     whole: Option<Instant>,
+}
+/// Services take about this much at a time of what comes over a new connection, and mostly more
+/// after a few round trips.
+const LITTLE: u32 = 128 << 10;
+impl Flying {
+    fn socket(&self) -> Option<Socket> {
+        self.state.lock().unwrap().socket()
+    }
 }
 impl Sending {
     fn socket(&self) -> Option<Socket> {

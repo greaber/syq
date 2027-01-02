@@ -194,6 +194,8 @@ struct Moving {
     sent: Instant,
     /// Whether the request failed before. What it sends may be in vain again.
     failed: bool,
+    /// It may have another attempt beside it (`silent`).
+    tries: stall::Tries,
     progress: Mutex<Moved>,
     /// Wakes the request when it is to go again, or to have a second try.
     overdue: Notify,
@@ -286,7 +288,8 @@ impl Moving {
         // Those from before the connection was up to speed are for `late`.
         let then = moved.trail.back(mark, span);
         let then = then.filter(|then| then.took >= RAMP * pace.round)?;
-        if rest == 0 || moved.again || moved.second_try || pace.rate == 0.0 {
+        let goes_on = rest == 0 || moved.again || moved.second_try || self.tries.has_one_beside();
+        if goes_on || pace.rate == 0.0 {
             return None;
         }
         let rate = if pace.busy {
@@ -317,7 +320,7 @@ impl Moving {
     fn late(&self, now: Instant, pace: Pace, path: f64) -> Option<f64> {
         let moved = &mut *self.progress();
         let rest = self.size.saturating_sub(moved.bytes);
-        if rest == 0 || moved.again || moved.second_try {
+        if rest == 0 || moved.again || moved.second_try || self.tries.has_one_beside() {
             return None;
         }
         let mark = pace.mark(moved.took(now)?, moved.bytes);
@@ -507,9 +510,14 @@ impl Overdue {
             }
         }
     }
-    /// An upload of so many `bytes` that it did not follow has succeeded.
-    pub fn sent(&mut self, bytes: u64) {
-        self.done += if bytes < LONG { bytes } else { 0 };
+    /// A whole file of so many `bytes` was uploaded. It follows long ones by itself, if it is to
+    /// follow any.
+    pub fn sent(&mut self, bytes: u64, follows: bool) {
+        self.done += if follows && bytes >= LONG { 0 } else { bytes };
+    }
+    /// Whether nothing was sent in vain so far.
+    pub fn none_in_vain(&self) -> bool {
+        self.vain == 0
     }
     /// An upload sends so many `bytes` again.
     pub fn sends_again(&mut self, bytes: u64) {
@@ -589,10 +597,6 @@ impl Job {
     /// About a round trip to the service.
     pub fn round(&self) -> Duration {
         self.control.round_trip().unwrap_or(UNKNOWN_ROUND)
-    }
-    /// How many connections are open.
-    pub fn connections(&self) -> usize {
-        self.control.ahead.sockets.len()
     }
     /// The same for a new connection. An upload of a stream may send nothing that shows how long
     /// a round trip takes, except that it opens the first one.
@@ -710,6 +714,7 @@ impl Permit {
             spent,
             sent,
             failed,
+            tries: tries().unwrap_or_default(),
             progress: Default::default(),
             overdue: Notify::new(),
             late: Notify::new(),
@@ -895,7 +900,7 @@ tokio::task_local! {
 pub(in crate::s3) fn tries() -> Option<stall::Tries> {
     TRIES.try_with(Clone::clone).ok()
 }
-/// Whether the current task makes the second try of an upload. That takes a new
+/// Whether the current task makes the second try of an upload, and that takes a new
 /// connection.
 pub(in crate::s3) fn is_second_try() -> bool {
     SECOND_TRY.try_with(|new| *new).unwrap_or(false)

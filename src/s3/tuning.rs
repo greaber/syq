@@ -1049,6 +1049,7 @@ struct State {
     relief: Relief,
     /// The new files in flight.
     silent: Silent,
+    held_up: silent::held_up::HeldUp,
     /// The uploads in flight, if those that wait for their answers need not count.
     waits: Option<waiting::Waits>,
 }
@@ -1416,6 +1417,10 @@ pub(super) struct Budget {
     job: std::sync::OnceLock<overdue::Job>,
     /// Wakes new files that wait for their second attempt.
     second_done: Notify,
+    /// How many files are still to be uploaded, if that is known, and what wakes those that are
+    /// under way once there are no others.
+    unfinished: std::sync::atomic::AtomicU64,
+    only_these: Notify,
 }
 
 /// A file that has arrived and is being written.
@@ -1758,6 +1763,7 @@ impl Budget {
                 overdue: Overdue::default(),
                 relief: Relief::default(),
                 silent: Silent::default(),
+                held_up: Default::default(),
                 waits: None,
             }),
             changed: Notify::new(),
@@ -1770,6 +1776,8 @@ impl Budget {
             shared: std::sync::OnceLock::new(),
             job: std::sync::OnceLock::new(),
             second_done: Notify::new(),
+            unfinished: u64::MAX.into(),
+            only_these: Notify::new(),
         }
     }
     /// Expect each request to be sent again up to `retries` times.
@@ -1874,6 +1882,7 @@ impl Budget {
         state.overdue.restart();
         state.relief.restart();
         state.silent.restart();
+        state.held_up.restart();
         state.changed(initial.clamp(1, max), now);
         // Requests may be waiting for a pause to end, whatever the limit was.
         self.publish(&mut state, 0, now);
