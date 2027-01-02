@@ -4047,6 +4047,9 @@ impl RestrictedAuthority {
             Request::DescriptorCopy(_) | Request::BindStream(_) => {
                 bail!("descriptor copies are not valid on a restricted receiver")
             }
+            Request::FilesAhead(_) => {
+                bail!("no files go ahead under a grant")
+            }
             Request::ApplyAfterFiles { .. } | Request::Applies(_) => {
                 bail!("it is an `Apply` by the time it is run")
             }

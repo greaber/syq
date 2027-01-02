@@ -24,6 +24,10 @@ use crate::scan::Peeked;
 /// paths that are looked up together.
 pub(super) const ENTRIES: usize = 2048;
 const PATH_BYTES: usize = 64 << 10;
+/// The same for a first copy whose files can leave at once. Most of each path is as in the one
+/// before, and takes little on the way. A tree that was copied before has mostly not changed,
+/// and `compared` tells that sooner if it has more names.
+const PATH_BYTES_TO_SEND: usize = 512 << 10;
 
 /// The most that these paths take on the way. Together with the requests
 /// before them, that fits in the ten packets that TCP sends before it waits
@@ -45,6 +49,9 @@ const STAMP_BYTES: usize = 12;
 /// trip takes, once the reply to an earlier request has shown that: there is
 /// no more to save.
 const WAIT: std::time::Duration = std::time::Duration::from_millis(4);
+/// If the files can leave together with that request, this saves three round trips, and is
+/// worth this part of one more.
+const WAIT_TO_SEND: u32 = 4;
 const LOOK_EVERY: std::time::Duration = std::time::Duration::from_micros(250);
 
 /// The most time that the receiver spends on hashing, apart from finishing a
@@ -124,7 +131,8 @@ pub(super) fn scan_ahead(
             Peeked::NotYet => {
                 (telling.takes_long)(dst).ok()?;
                 dst.release_requests().ok()?;
-                if !is_worth_waiting(began.elapsed(), dst.timed_round_trip()) {
+                let to_send = telling.ahead.as_ref().and_then(|offer| offer.over_udp);
+                if !is_worth_waiting(began.elapsed(), dst.timed_round_trip(), to_send) {
                     return None;
                 }
             }
@@ -140,7 +148,11 @@ pub(super) fn scan_ahead(
         ..Default::default()
     };
     let (mut directories, mut others) = (Vec::new(), Vec::new());
-    let mut room = PATH_BYTES;
+    let is_first = |offer: &ahead::Offer| offer.over_udp.is_some() && offer.since.is_none();
+    let mut room = match telling.ahead.as_ref().is_some_and(is_first) {
+        true => PATH_BYTES_TO_SEND,
+        false => PATH_BYTES,
+    };
     let found = found.into_iter().zip(&targets).enumerate();
     let entries = found.flat_map(|(source, (entries, target))| {
         let entries = entries.into_iter();
@@ -222,19 +234,26 @@ pub(super) fn scan_ahead(
     let most = if again { SENT_BYTES_AGAIN } else { SENT_BYTES };
     // Only the names would be sent later in any case.
     let few = sent + stamps <= SENT_BYTES || again && stamps <= SENT_BYTES / 4;
-    let room = most.checked_sub(sent)?;
-    let room = room.checked_sub(stamps).filter(|_| few);
+    let room = most.checked_sub(sent + stamps).filter(|_| few);
+    let choose = |offer: &ahead::Offer, goes| {
+        offer.choose(&directories, &others, &names, sent + stamps, goes)
+    };
+    // Files that go over UDP save more than it costs if the names take another round trip.
+    let over_udp = (telling.ahead.as_ref())
+        .filter(|offer| offer.over_udp.is_some() && sent <= SENT_BYTES_AGAIN)
+        .and_then(|offer| choose(offer, ahead::Goes::OverUdp(room.unwrap_or(0))));
+    if over_udp.is_none() && sent > most {
+        return None;
+    }
+    let hashes = over_udp.is_some() || room.is_some();
+    let chosen = over_udp.or_else(|| choose(telling.ahead.as_ref()?, ahead::Goes::Within(room?)));
     names.hashing = telling
         .hash_block
-        .filter(|_| room.is_some())
+        .filter(|_| hashes)
         .map(|block| HashingAhead {
             block,
             most: time_for_hashing(dst.timed_round_trip()),
         });
-    let chosen = telling.ahead.as_ref().zip(room);
-    let chosen = chosen.and_then(|(offer, room)| {
-        offer.choose(&directories, &others, &names, (sent + stamps, room))
-    });
     if names.hashing.is_none() && chosen.is_none() {
         names.sources = Vec::new();
         names.unchanged = None;
@@ -265,9 +284,15 @@ fn time_for_hashing(round_trip: Option<std::time::Duration>) -> std::time::Durat
     round_trip.map_or(HASHING_AT_FIRST, |time| HASHING.min(time / 2))
 }
 
-/// Whether the round trip that can be saved may still take longer than this has.
-fn is_worth_waiting(waited: std::time::Duration, round_trip: Option<std::time::Duration>) -> bool {
-    waited < round_trip.map_or(WAIT, |time| time.min(WAIT))
+/// Whether the round trip that can be saved may still take longer than this has. One takes as
+/// long as `to_send` if files can go along.
+fn is_worth_waiting(
+    waited: std::time::Duration,
+    round_trip: Option<std::time::Duration>,
+    to_send: Option<std::time::Duration>,
+) -> bool {
+    let wait = round_trip.map_or(WAIT, |time| time.min(WAIT));
+    waited < to_send.map_or(wait, |time| wait.max(time / WAIT_TO_SEND))
 }
 
 /// About what the paths take on the way, or more than that if it is little with
@@ -368,9 +393,16 @@ mod tests {
             (Some(Duration::from_millis(100)), WAIT),
             (Some(Duration::from_micros(300)), Duration::from_micros(300)),
         ] {
-            assert!(is_worth_waiting(Duration::ZERO, round_trip));
-            assert!(is_worth_waiting(just_before(most), round_trip));
-            assert!(!is_worth_waiting(most, round_trip), "{round_trip:?}");
+            let is_worth = |waited| is_worth_waiting(waited, round_trip, None);
+            assert!(is_worth(Duration::ZERO));
+            assert!(is_worth(just_before(most)));
+            assert!(!is_worth(most), "{round_trip:?}");
+        }
+        // Files that go along save more.
+        for (to_send, most) in [(8, WAIT), (100, Duration::from_millis(25))] {
+            let to_send = Some(Duration::from_millis(to_send));
+            assert!(is_worth_waiting(just_before(most), None, to_send));
+            assert!(!is_worth_waiting(most, None, to_send));
         }
         for (round_trip, most) in [
             (None, HASHING_AT_FIRST),

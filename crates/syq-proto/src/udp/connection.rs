@@ -180,6 +180,8 @@ pub(super) struct Connection {
     /// hear what datagrams the path takes.
     asked_window: u64,
     introduce: bool,
+    /// How much this end is going to send, if that is known from the start.
+    expected: u64,
 
     arrived: RangeSet,
     /// Numbers below this were forgotten and count as already seen.
@@ -256,6 +258,7 @@ impl Connection {
             window_asks: 0,
             asked_window: INITIAL_WINDOW,
             introduce: side == Side::Client,
+            expected: 0,
             arrived: RangeSet::default(),
             forgotten: 0,
             newest: None,
@@ -290,6 +293,12 @@ impl Connection {
         if self.window_by.is_none() {
             self.peer_window = self.peer_window.max(at_first.min(MOST_AT_FIRST));
         }
+    }
+
+    /// This end is going to send so many bytes. Ask for room for all of them at once: a single
+    /// connection would otherwise wait a round trip for that as soon as it can go faster.
+    pub(super) fn expect(&mut self, bytes: u64) {
+        self.expected = bytes.min(MOST_AT_FIRST);
     }
 
     pub(super) fn id(&self) -> u32 {
@@ -1009,7 +1018,8 @@ impl Connection {
         path: &mut Controller,
         keys: &Keys,
     ) {
-        self.asked_window = path.window_demand().max(INITIAL_WINDOW);
+        let least = INITIAL_WINDOW.max(self.expected);
+        self.asked_window = path.window_demand().max(least);
         self.introduce = false;
         self.begin_burst();
         let start = self.begin_packet(out);

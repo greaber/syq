@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) mod ahead;
 mod apply;
+pub(crate) mod arriving;
 mod basis_copy;
 mod compared;
 mod partial_index;
@@ -843,6 +844,8 @@ fn ordinary_account(directory: &File, sets_groups: bool) -> Option<OrdinaryAccou
 
 pub struct FsOps {
     deletions: Option<crate::deletion::Batch>,
+    /// Where files come from that `SentAhead` does not bring itself.
+    pub(crate) arriving: Option<Arc<arriving::Arriving>>,
     small_writers: OnceLock<Option<rayon::ThreadPool>>,
     /// How the current batch's turns in directories went, if they are on a
     /// network filesystem.
@@ -1425,6 +1428,7 @@ impl FsOps {
         let operation = observations.actor("filesystem");
         FsOps {
             deletions: Default::default(),
+            arriving: None,
             inode_preservation: Default::default(),
             sparse: false,
             descriptor_copy: Default::default(),
@@ -2955,6 +2959,7 @@ impl FsOps {
             | Request::Hello { .. }
             | Request::TcpListen { .. }
             | Request::UdpListen { .. }
+            | Request::FilesAhead(_)
             | Request::ListDir { .. }
             | Request::NativeMap(_)
             | Request::NativeFind(_)

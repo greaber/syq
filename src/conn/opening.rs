@@ -58,7 +58,7 @@ pub(super) fn begin(
     role: ConnectionRole,
     unopened: Unopened,
 ) -> Result<RemoteConn> {
-    conn.send_hello(compress, token, role)?;
+    conn.send_hello(compress, token, role, None)?;
     conn.deferred.pending.push_back(Deferred::Hello);
     conn.deferred.hello = Some(unopened);
     Ok(conn)

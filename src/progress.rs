@@ -831,6 +831,26 @@ impl Progress {
         }
     }
 
+    /// Draw how much of these `files` with so many `bytes` has `arrived`, before there is a plan
+    /// to draw.
+    pub(crate) fn draw_ahead(&self, files: usize, bytes: u64, arrived: u64) {
+        let elapsed = self.display_elapsed();
+        // As `render_status`.
+        if !self.enabled || !self.forced && elapsed < Duration::from_millis(180) {
+            return;
+        }
+        let width = self.width.unwrap_or_else(term_width).saturating_sub(1);
+        let arrived = arrived.min(bytes);
+        let units = format!("{}/{}", human(arrived), human(bytes));
+        let details = [
+            "sending".to_owned(),
+            format!("elapsed {}", hms(elapsed.as_secs_f64())),
+            format!("files 0/{files}"),
+        ];
+        let line = bar_line(width, arrived, bytes, true, false, &units, &details);
+        crate::output::draw_progress(line);
+    }
+
     pub fn spawn_ticker(self: &Arc<Self>) -> Option<ProgressTicker> {
         // A results stream needs the ticker too: sampled progress records
         // are emitted from render() even when stderr is not a terminal.

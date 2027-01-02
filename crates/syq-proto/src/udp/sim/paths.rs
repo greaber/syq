@@ -2084,3 +2084,24 @@ fn a_wrong_speed_costs_little() {
         }
     }
 }
+
+/// Where one connection carries all of a small copy, and the sender knows from the start how much
+/// that is, it need not wait for room at the other end.
+#[test]
+fn what_is_known_from_the_start_takes_less_time() {
+    for (megabits, fewer) in [(4352.0, 0.3), (1000.0, 0.3), (100.0, 0.0), (20.0, 0.0)] {
+        let run = |expected| {
+            let round_trip = 112 * MILLISECOND;
+            let mut copy = Copy::new(2 << 20, megabits, round_trip, 50 * MILLISECOND);
+            (copy.connections, copy.expected) = (1, expected);
+            let outcome = copy.run();
+            assert_eq!(outcome.failed, None);
+            outcome.seconds * SECOND as f64 / round_trip as f64
+        };
+        let (usual, known) = (run(false), run(true));
+        assert!(
+            known <= usual - fewer,
+            "{megabits} Mbit/s: {known:.2} round trips, {usual:.2} without knowing"
+        );
+    }
+}

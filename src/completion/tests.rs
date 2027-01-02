@@ -552,6 +552,7 @@ fn completion_transport() -> (RemoteConn, std::os::unix::net::UnixStream) {
             platform: crate::identity::platform(),
             supports_confined_socket_nodes: false,
             ssh_worker_ticket: None,
+            udp: None,
         })
         .unwrap();
     let session = crate::session_pool::PooledSession {

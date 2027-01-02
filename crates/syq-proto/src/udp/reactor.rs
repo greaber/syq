@@ -396,6 +396,7 @@ impl Reactor {
             match message {
                 Message::Open(shared, socket) => {
                     let slot = self.engine.open(now, shared.id);
+                    self.engine.connection(slot).expect(shared.expected);
                     self.enter(slot, shared, Some(socket), 0, None);
                     if self.doorbell.is_some() {
                         let entry = self.entries[slot].as_mut().expect("just entered");

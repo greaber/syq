@@ -10,7 +10,7 @@ const DIFFERING_READ_CHUNK: u64 = 1 << 20;
 /// which a receiver would have copied with one worker, and how long that may
 /// delay the listing. Several workers read faster where it takes this long.
 pub(crate) const LISTED_FILES: usize = 128;
-const LISTED_READING: std::time::Duration = std::time::Duration::from_millis(25);
+pub(crate) const LISTED_READING: std::time::Duration = std::time::Duration::from_millis(25);
 
 impl ContentsAhead {
     /// Whether the receiver wants the contents of this entry.
@@ -4621,6 +4621,10 @@ impl FsOps {
             Request::PrepareDestination { ahead, .. } => ahead.take(),
             _ => None,
         };
+        // Nobody takes from there any more once this request is answered.
+        let prepares = matches!(req, Request::PrepareDestination { .. });
+        let arriving = self.arriving.clone().filter(|_| prepares);
+        let _arriving = arriving.map(super::arriving::Taken);
         let r: Result<Response> = match &req {
             Request::DescriptorCopy(operation) => {
                 if !self.source_roots.is_empty() || self.destination_root.is_some() {
@@ -5381,6 +5385,7 @@ impl FsOps {
             | Request::Shutdown
             | Request::TcpListen { .. }
             | Request::UdpListen { .. }
+            | Request::FilesAhead(_)
             | Request::ReadStream(_)
             | Request::WriteStreamFence
             | Request::GaveUp(_)

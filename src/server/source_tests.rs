@@ -35,6 +35,7 @@ impl Channel {
 
     fn hello(&mut self, role: ConnectionRole) -> Response {
         self.request(Request::Hello {
+            udp: None,
             compress: false,
             debug: false,
             token: Vec::new(),
@@ -102,6 +103,12 @@ fn registration(policy: &SourcePolicy) -> Request {
     }
 }
 
+/// Checks that only what is at `path` is read.
+pub(super) fn approved_source(path: &Path) -> Checker {
+    let until = Instant::now() + Duration::from_secs(30);
+    Checker::source(SourceAuthority::new(source_policy(path), until).unwrap())
+}
+
 #[test]
 fn restricted_controls_report_only_requested_capacity_after_authorization() {
     let dir = crate::test_support::tempdir().unwrap();
@@ -138,6 +145,7 @@ fn restricted_controls_report_only_requested_capacity_after_authorization() {
         });
         let mut channel = Channel::new(client, thread);
         let hello = channel.request(Request::Hello {
+            udp: None,
             compress,
             debug: false,
             token: Vec::new(),
@@ -316,6 +324,7 @@ fn a_restricted_receiver_checks_each_of_several_scans() {
     });
     let mut control = Channel::new(client, thread);
     let hello = control.request(Request::Hello {
+        udp: None,
         compress: true,
         debug: false,
         token: Vec::new(),
@@ -536,6 +545,7 @@ fn tree_reads_require_an_ordinary_control() {
     });
     let mut control = Channel::new(client, thread);
     let hello = control.request(Request::Hello {
+        udp: None,
         compress: true,
         debug: false,
         token: Vec::new(),
@@ -1057,6 +1067,7 @@ fn approved_source_udp(replace: bool) {
     let mut writer = FrameWriter::new(writer, false);
     writer
         .write_msg(&Request::Hello {
+            udp: None,
             compress: false,
             debug: false,
             token: vec![23; 16],
@@ -1107,6 +1118,7 @@ fn approved_source_udp(replace: bool) {
         });
         let mut replacement = Channel::new(client, thread);
         let hello = replacement.request(Request::Hello {
+            udp: None,
             compress: false,
             debug: false,
             token: vec![],
@@ -1207,6 +1219,7 @@ fn approved_source_tcp_requires_encryption_and_keeps_workers_read_only() {
     ));
     writer
         .write_msg(&Request::Hello {
+            udp: None,
             compress: false,
             debug: false,
             token,
@@ -1378,6 +1391,7 @@ fn approved_source_control_disconnect_revokes_tcp_while_control_response_is_busy
     ));
     writer
         .write_msg(&Request::Hello {
+            udp: None,
             compress: false,
             debug: false,
             token,

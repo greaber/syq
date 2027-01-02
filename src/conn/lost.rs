@@ -275,6 +275,8 @@ pub(crate) struct Watched {
     connections: Mutex<Vec<Connection>>,
     /// Those of a login that others can join, and of an ssh that nobody here reads from.
     held: Mutex<Vec<Arc<TcpStream>>>,
+    /// The one of them that the last control session uses, if that is certain.
+    login: Mutex<Option<Arc<TcpStream>>>,
     own: Mutex<Vec<OwnConnection>>,
     /// Since when the last one was silent that was lost after a minute (`LOST`). One that
     /// was ended sooner tells nothing about others: its address can come back.
@@ -330,7 +332,23 @@ impl Watched {
         let socket = DataSocket::from(connection);
         self.watch(&socket, None);
         let connection = socket.tcp().cloned();
+        self.login.lock().unwrap().clone_from(&connection);
         self.held.lock().unwrap().extend(connection);
+    }
+
+    /// The control session may use a connection of its ssh, or of somebody else's.
+    pub(super) fn is_elsewhere(&self) {
+        *self.login.lock().unwrap() = None;
+    }
+
+    /// Where the login went, if that is known, and how long a round trip took on its way at
+    /// best.
+    pub(super) fn server(&self) -> Option<(SocketAddr, Duration)> {
+        let login = self.login.lock().unwrap().clone()?;
+        let login = &*login;
+        let stats = tcp_socket_info(login)?;
+        let round_trip = stats.min_rtt_us.or(stats.rtt_us)?;
+        Some((login.peer_addr().ok()?, Duration::from_micros(round_trip)))
     }
 
     /// Watch an `ssh` that may make its own, and that a copy can replace.
@@ -1045,6 +1063,23 @@ mod tests {
         doubt(40, 10);
         watched.forget(after(41));
         assert_eq!(gives_up(), usual, "after a stop");
+    }
+
+    #[test]
+    fn a_copy_finds_the_server_where_its_last_login_went() {
+        let listeners = [(); 2].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+        let watched = Watched::default();
+        assert!(watched.server().is_none());
+        // The first one has found no helper there, and has ended.
+        for listener in &listeners {
+            watched.hold(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+            drop(listener.accept().unwrap());
+        }
+        let (address, _) = watched.server().unwrap();
+        assert_eq!(address, listeners[1].local_addr().unwrap());
+        // Then ssh has connected by itself, perhaps to another address.
+        watched.is_elsewhere();
+        assert!(watched.server().is_none());
     }
 
     /// It is told of once, and nothing asks any more.

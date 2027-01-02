@@ -37,6 +37,18 @@ pub struct Route {
 }
 
 impl Route {
+    /// One to an `address` that nobody has asked yet, with datagrams that nearly every path
+    /// takes.
+    #[doc(hidden)]
+    pub fn untried(address: SocketAddr, round_trip: Duration) -> Self {
+        Self {
+            address,
+            round_trip,
+            segment: SMALL_SEGMENT,
+            guarded: false,
+        }
+    }
+
     /// Whether probes could have found one with this `segment`.
     pub fn has_segment(segment: usize) -> bool {
         SIZES.contains(&segment)
@@ -178,12 +190,13 @@ impl Sockets {
     }
 }
 
+pub(super) fn is_of_family(socket: &UdpSocket, address: &SocketAddr) -> bool {
+    let local = socket.local_addr();
+    local.is_ok_and(|local| local.is_ipv4() == address.is_ipv4())
+}
+
 fn of_family<'a>(sockets: &'a [UdpSocket], address: &SocketAddr) -> Option<&'a UdpSocket> {
-    sockets.iter().find(|socket| {
-        socket
-            .local_addr()
-            .is_ok_and(|local| local.is_ipv4() == address.is_ipv4())
-    })
+    (sockets.iter()).find(|socket| is_of_family(socket, address))
 }
 
 struct Candidate {

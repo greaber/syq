@@ -511,6 +511,8 @@ struct Copy {
     late: [Time; 2],
     /// What an earlier copy has found out.
     speed: Option<Speed>,
+    /// The sender knows from the start how much there is, and one connection carries it.
+    expected: bool,
     seed: u64,
     limit: Time,
     /// Print what the sender is doing every tenth of a second.
@@ -559,6 +561,7 @@ impl Copy {
             sends_once: false,
             late: [0; 2],
             speed: None,
+            expected: false,
             seed: 1,
             limit: 600 * SECOND,
             trace: false,
@@ -585,6 +588,7 @@ impl Copy {
             sends_once,
             late,
             speed,
+            expected,
             seed,
             limit,
             trace,
@@ -601,6 +605,9 @@ impl Copy {
         for id in 0..connections {
             assert_eq!(engines[0].open(0, id as u32 + 1), id);
             engines[0].connection(id).send_once(sends_once);
+            if expected {
+                engines[0].connection(id).expect(bytes);
+            }
         }
         let mut cubic: Vec<Cubic> = rivals.iter().map(|began| Cubic::new(*began)).collect();
         let mut events = BinaryHeap::new();

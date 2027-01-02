@@ -309,6 +309,8 @@ struct ServeSession<'a> {
     /// debug diagnostics in `Hello` without `SYQ_DEBUG` set on the receiver.
     sandbox_status: Option<crate::sandbox::SandboxStatus>,
     capacity: Option<crate::resources::Capacity>,
+    /// Who waits for files that come over a data connection (`ConnectionRole::FilesAhead`).
+    arriving: Option<Arc<crate::fsops::arriving::Arriving>>,
 }
 
 impl ServeSession<'_> {
@@ -331,6 +333,7 @@ impl ServeSession<'_> {
             pacing: None,
             sandbox_status: None,
             capacity: None,
+            arriving: None,
         }
     }
 }
@@ -1315,6 +1318,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         pacing,
         sandbox_status,
         mut capacity,
+        arriving,
     } = session;
     let authority = checker.as_ref().and_then(Checker::destination).cloned();
     let source_authority = checker
@@ -1361,6 +1365,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
     let debug;
     let role;
     let number;
+    let asked_for_udp;
     // Held for the life of the connection; dropping it releases the worker
     // permit even when a later request fails.
     let _permit: Option<ConnectionPermit>;
@@ -1374,9 +1379,11 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             role: requested_role,
             number: its_number,
             retire_udp,
+            udp,
         } => {
             debug = d;
             number = its_number;
+            asked_for_udp = udp;
             if let Some(t) = &expect_token {
                 if !bool::from(token.ct_eq(t)) {
                     bail!("bad token on data connection");
@@ -1439,6 +1446,9 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             "control role is not allowed on a TCP data connection".into(),
         ))?;
         bail!("control role is not allowed on a TCP data connection");
+    }
+    if matches!(&role, ConnectionRole::FilesAhead) {
+        return udp::receive_files(r, arriving, data_socket);
     }
     let is_control = matches!(&role, ConnectionRole::Control);
     if is_control && debug && !crate::output::debug() {
@@ -1604,10 +1614,35 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             paced_budget = Some(crate::bwlimit::transport::Budget::from_shared(&file)?.pace());
         }
         ConnectionRole::Control
+        | ConnectionRole::FilesAhead
         | ConnectionRole::DestinationWorker {
             destination: None, ..
         } => {}
     }
+    // The client tells from this how many workers fit. A listener that is asked for later does
+    // not count either.
+    let descriptors = is_control
+        .then(crate::resources::Descriptors::current)
+        .flatten();
+    // Only a copy's own control connection asks for it, and one with a grant may not.
+    let early_udp = asked_for_udp
+        .filter(|_| is_control && over_ssh && allow_tcp && checker.is_none())
+        .and_then(|asked| {
+            let arriving = Arc::<crate::fsops::arriving::Arriving>::default();
+            let session = descriptor_session.clone();
+            match udp::listen_early(asked, loopback_only, debug, session, arriving.clone()) {
+                Ok(told) => {
+                    ops.arriving = Some(arriving);
+                    Some(told)
+                }
+                Err(error) => {
+                    if debug {
+                        crate::output::diagnostic!("syq server (udp): {error:#}");
+                    }
+                    None
+                }
+            }
+        });
     // Configure the data phase before acknowledging Hello. The peer may
     // send its final requests and close as soon as it sees HelloOk.
     if let Some(socket) = &data_socket {
@@ -1621,12 +1656,11 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
     // All foreign descriptor claims and their close-on-exec setup are complete
     // before readiness is acknowledged or this connection starts its reader.
     w.write_msg(&Response::HelloOk {
-        descriptors: is_control
-            .then(crate::resources::Descriptors::current)
-            .flatten(),
+        descriptors,
         platform: crate::identity::platform(),
         supports_confined_socket_nodes: crate::identity::supports_confined_socket_nodes(),
         ssh_worker_ticket: if is_control { ssh_worker_ticket } else { None },
+        udp: early_udp,
     })?;
 
     if let Some(pending) = handshake_pending {
@@ -2179,17 +2213,16 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 };
                 let listening = match refused {
                     Some(reason) => Err(anyhow::anyhow!(reason)),
-                    None => udp::listen(
-                        &secret,
-                        token,
-                        (port_lo, port_hi),
-                        client_port,
-                        loopback_only,
-                        debug,
-                        send_rate,
-                        checker.clone(),
-                        descriptor_session.clone(),
-                    ),
+                    None => (|| {
+                        let pacing =
+                            listener_budget(send_rate, checker.as_ref(), &descriptor_session)?;
+                        let bound = udp::Bound::new((port_lo, port_hi), loopback_only)?;
+                        let port = bound.port;
+                        let ports = client_port.as_slice();
+                        let served_as = (checker.clone(), descriptor_session.clone());
+                        bound.listen((&secret, token), ports, debug, pacing, served_as, None)?;
+                        Ok(port)
+                    })(),
                 };
                 match listening {
                     Ok(port) => w.write_msg(&Response::UdpListening { port })?,

@@ -71,8 +71,9 @@ pub struct Client {
 }
 
 impl Client {
-    /// A client for `route`, found with the same `secret`. Use a secret for
-    /// one client only: a second one would repeat its packet numbers.
+    /// A client for `route`, found with the same `secret`. Of the clients that share
+    /// one, only one can have a `doorbell`: a second one would repeat its packet
+    /// numbers. Connections do not, as each of this process has an id of its own. The
     /// `doorbell` is what the [`Probes`] have for this route.
     ///
     /// When the server goes silent, connections wait for it, for a quarter of
@@ -156,12 +157,27 @@ impl Client {
     /// Open a connection. The server learns of it with the first data, so
     /// this waits for nothing.
     pub fn connect(&self) -> io::Result<Stream> {
+        self.open_from(socket::connected(self.address)?, 0)
+    }
+
+    /// The same from the port of these `sockets`, which [`bind`] gave, for about so many
+    /// `bytes` to the server. That can have been asked over SSH to have this port let in
+    /// ([`let_in`]).
+    #[doc(hidden)]
+    pub fn connect_from(&self, sockets: Vec<UdpSocket>, bytes: u64) -> io::Result<Stream> {
+        let mut sockets = sockets.into_iter();
+        let socket = sockets.find(|socket| probe::is_of_family(socket, &self.address));
+        let socket = socket.ok_or(io::ErrorKind::AddrNotAvailable)?;
+        socket.connect(self.address)?;
+        self.open_from(socket, bytes)
+    }
+
+    fn open_from(&self, socket: UdpSocket, bytes: u64) -> io::Result<Stream> {
         static NEXT: AtomicU32 = AtomicU32::new(packet::NO_CONNECTION + 1);
         let id = NEXT
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| io::Error::other("UDP connection numbers exhausted"))?;
-        let socket = socket::connected(self.address)?;
-        let shared = stream::Shared::new(id, self.address, self.mailbox.clone());
+        let shared = stream::Shared::expecting(bytes, id, self.address, self.mailbox.clone());
         self.mailbox
             .post(stream::Message::Open(shared.clone(), socket));
         Ok(Stream(shared))

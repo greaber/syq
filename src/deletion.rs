@@ -356,6 +356,11 @@ impl Batch {
         }
     }
 
+    /// Whether `stop` says so.
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stop.as_ref().is_some_and(|stop| stop())
+    }
+
     /// Remove all of these, or fail if it was stopped before that.
     pub fn run(
         &mut self,

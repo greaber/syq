@@ -244,6 +244,13 @@ through to one of these addresses within the last day, the next copy
 [sends its encrypted data there](tuning.md#remembered-connections) without
 waiting for an answer first.
 
+An ordinary upload of some small files to a distant server can send some or all of
+them, encrypted, before it knows whether UDP gets through. They go to the address
+that its SSH login went to, only if syq opened that connection itself, and only once
+the login has checked the server and both ends have got the keys over it. If another
+machine forwards SSH from that address, it can receive these packets and see their
+sizes and timing, but can't read them.
+
 To get UDP through a firewall, syq on the server can send a byte toward
 ports the client requests at the IP address its SSH login comes from.
 For a receiving connection, that's the laptop's address on that connection,

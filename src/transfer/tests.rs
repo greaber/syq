@@ -827,6 +827,13 @@ fn pipeline_worker(
     }
 }
 
+/// Its connections are not to be used.
+pub(super) fn idle_worker() -> Worker {
+    let sched = Arc::new(Sched::new(512, 8192));
+    let unused = Arc::new(Mutex::new(PipelineState::default()));
+    pipeline_worker(&sched, &unused, &unused, true)
+}
+
 /// The planner waits with more files until no worker holds on to the ones before.
 #[test]
 fn a_worker_that_looks_for_work_again_holds_no_files() {

@@ -2297,6 +2297,7 @@ fn run_remote(
             given_up: Default::default(),
             link: Default::default(),
             no_udp_option: None,
+            early_udp: Default::default(),
             quiet: args.quiet,
             pacing: Default::default(),
             tcp: Default::default(),

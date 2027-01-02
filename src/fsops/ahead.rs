@@ -25,9 +25,11 @@
 //! sender plans with the first, and takes the second for the replies to what it
 //! would send. Whatever was not done, or failed, it requests as usual.
 
+use super::arriving::Taking;
 use super::*;
 use crate::proto::{
-    DirectoryAhead, DoneAhead, FileAhead, FoundEntries, ListedEntries, SentAhead, TargetAhead,
+    DirectoryAhead, DoneAhead, FileAhead, FilesArriving, FoundEntries, ListedEntries, SentAhead,
+    TargetAhead,
 };
 
 /// About what the entries that are listed for a copy that prunes take at most, and
@@ -240,6 +242,13 @@ pub(crate) fn early_change(
 }
 
 impl FsOps {
+    /// Whether the connection that asks is gone, or this process is about to end.
+    fn is_ending(&self) -> bool {
+        // Its removals end with it, too.
+        let removals = self.deletions.as_ref();
+        removals.is_some_and(crate::deletion::Batch::is_stopped)
+    }
+
     pub(super) fn do_ahead(
         &mut self,
         names: &PlannedNames,
@@ -381,30 +390,11 @@ impl FsOps {
             return Some(done);
         }
         done.made = true;
-        let mut puts = Vec::new();
-        for file in ahead.files {
-            let index = file.index as usize;
-            if !missing.contains(&index) {
-                continue;
-            }
-            let known = selected.found.as_ref().and_then(|found| {
-                let mut hashes = found.hashes.iter();
-                hashes.find(|(place, _)| *place == file.index)
-            });
-            let found = (others[index].as_ref(), known.map(|(_, hashes)| hashes));
-            match self.put_ahead(names, (ahead.copy_id, ahead.flags), file, found) {
-                Some(Some(put)) => puts.push((index, put)),
-                // The sender finds that too, and can still change its metadata.
-                Some(None) => _ = missing.remove(&index),
-                None => {}
-            }
-        }
-        let (places, mut puts): (Vec<_>, Vec<_>) = puts.into_iter().unzip();
-        for (index, result) in places.into_iter().zip(self.put_small_batch(&mut puts)) {
-            if let Ok(identity) = result {
-                missing.remove(&index);
-                done.files.push((index as u32, identity));
-            }
+        let copy = (ahead.copy_id, ahead.flags);
+        let found = (&others[..], selected.found.as_ref());
+        self.publish_ahead(names, copy, ahead.files, found, &mut missing, &mut done);
+        if let Some(arriving) = &ahead.arriving {
+            self.publish_arriving(names, copy, arriving, found, &mut missing, &mut done);
         }
         #[cfg(debug_assertions)]
         let _ = test_race_barrier(
@@ -465,6 +455,84 @@ impl FsOps {
             ),
         );
         Some(done)
+    }
+
+    /// Publish those of `files` that are `missing`, if that is all that there is to do about
+    /// them (`put_ahead`).
+    fn publish_ahead(
+        &mut self,
+        names: &PlannedNames,
+        copy: (CopyId, u8),
+        files: Vec<FileAhead>,
+        (others, found): (&[Option<Entry>], Option<&FoundEntries>),
+        missing: &mut HashSet<usize>,
+        done: &mut DoneAhead,
+    ) {
+        let mut puts = Vec::new();
+        for file in files {
+            let index = file.index as usize;
+            if !missing.contains(&index) {
+                continue;
+            }
+            let known = found.and_then(|found| {
+                let mut hashes = found.hashes.iter();
+                hashes.find(|(place, _)| *place == file.index)
+            });
+            let found = (others[index].as_ref(), known.map(|(_, hashes)| hashes));
+            match self.put_ahead(names, copy, file, found) {
+                Some(Some(put)) => puts.push((index, put)),
+                // The sender finds that too, and can still change its metadata.
+                Some(None) => _ = missing.remove(&index),
+                None => {}
+            }
+        }
+        let (places, mut puts): (Vec<_>, Vec<_>) = puts.into_iter().unzip();
+        for (index, result) in places.into_iter().zip(self.put_small_batch(&mut puts)) {
+            if let Ok(identity) = result {
+                missing.remove(&index);
+                done.files.push((index as u32, identity));
+            }
+        }
+    }
+
+    /// The same for files that come over a connection of their own, as they arrive, until none
+    /// is `missing`, no more come, or that takes too long.
+    fn publish_arriving(
+        &mut self,
+        names: &PlannedNames,
+        copy: (CopyId, u8),
+        what: &FilesArriving,
+        found: (&[Option<Entry>], Option<&FoundEntries>),
+        missing: &mut HashSet<usize>,
+        done: &mut DoneAhead,
+    ) {
+        let Some(from) = self.arriving.take() else {
+            return;
+        };
+        let mut taking = Taking::new(from, what);
+        let mut left = what.files as usize;
+        let others = found.0;
+        let is_compared =
+            |index: usize, size| others[index].is_some() && size > what.compared_above;
+        // What else is missing, such as a symlink, comes later in any case.
+        let is_of_use = |index: &usize| match names.sources[*index] {
+            LeafSource::File { size, .. } => !is_compared(*index, size),
+            _ => false,
+        };
+        while left > 0 && missing.iter().any(is_of_use) {
+            let Some(chunks) = taking.next(&|| self.is_ending()) else {
+                done.unheard = taking.is_unheard();
+                break;
+            };
+            let (files, _holds): (Vec<_>, Vec<_>) = chunks.into_iter().unzip();
+            let mut files: Vec<_> = files.into_iter().flatten().collect();
+            left = left.saturating_sub(files.len());
+            files.retain(|file| {
+                let (index, size) = (file.index as usize, file.data.len() as u64);
+                index < others.len() && !is_compared(index, size)
+            });
+            self.publish_ahead(names, copy, files, found, missing, done);
+        }
     }
 
     /// What the sender would ask for to publish `file` where the lookup `found`
