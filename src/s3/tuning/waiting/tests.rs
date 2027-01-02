@@ -40,7 +40,7 @@ impl Service {
             let has = has.lock().unwrap();
             has.iter().any(|one| one.is(upload))
         };
-        self.budget.leave_out(5 * MS, most, is_there);
+        self.budget.leave_out(5 * MS, (SENDING, most), is_there);
     }
     /// Send one if there is a slot.
     fn send(&self) -> Option<Sent> {
@@ -72,8 +72,8 @@ fn attempt(permit: &Permit) -> (UploadInFlight, InFlight) {
     (upload.clone(), in_flight)
 }
 
-/// Uploads that wait make room for as many others, up to the limit again and to what the files
-/// that can be open allow.
+/// Uploads that wait make room for as many others, up to three times the limit and to what the
+/// files that can be open allow.
 #[tokio::test(start_paused = true)]
 async fn uploads_that_wait_make_room() {
     for (waiting, most, more) in [(20, 99, 20), (20, 9, 9), (15, 99, 0)] {
@@ -92,10 +92,10 @@ async fn uploads_that_wait_make_room() {
         let others = service.fill().len() + usize::from(next.is_ok());
         assert_eq!(others, more, "{case}");
     }
-    // No more than the limit again.
-    let service = Service::new(99);
+    // No more than three times the limit.
+    let service = Service::new(999);
     let mut sent = service.fill();
-    for more in [LIMIT, 0] {
+    for more in [LIMIT, LIMIT, LIMIT, 0] {
         service.gets(&sent);
         tokio::time::sleep(90 * MS).await;
         let others = service.fill();
@@ -167,6 +167,7 @@ fn earlier_answers_count_for_less() {
     let mut waits = Waits {
         batch: 0,
         long: LEAST,
+        sends: SENDING,
         most: 0,
         sending: Vec::new(),
         there: VecDeque::new(),

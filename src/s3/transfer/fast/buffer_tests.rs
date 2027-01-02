@@ -1254,17 +1254,18 @@ async fn small_uploads_nearby_start_with_fewer() {
     }
 }
 
-/// Uploads that wait for their answers make room for others if there are many files of a
-/// megabyte and more in one request each, and nobody has set a number.
+/// Uploads that wait for their answers make room for others if there are many files in one
+/// request each that are not too small, and nobody has set a number.
 #[tokio::test]
-async fn larger_uploads_make_room_while_they_wait() {
+async fn uploads_make_room_while_they_wait() {
     crate::raise_nofile();
     const MIB: u64 = 1 << 20;
     let (example, tigris) = ("https://storage.example", "https://t3.storage.dev");
     for (endpoint, count, size, flags, leaves_out) in [
         (example, 1000, MIB, None, true),
         (example, 100, 8 * MIB, None, true),
-        (example, 1000, MIB - 1, None, false),
+        (example, 2000, 128 << 10, None, true),
+        (example, 2000, (128 << 10) - 1, None, false),
         (example, 40, MIB, None, false),
         (example, 100, 40 * MIB, None, false),
         (tigris, 1000, MIB, None, false),
