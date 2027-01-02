@@ -2,7 +2,8 @@ use super::*;
 use crate::rooted::HeldParent;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-pub fn entry_from_meta(rel: PathBytes, full: &Path, md: &fs::Metadata) -> Entry {
+/// The entry that `md` is about. It fails if that is a link whose target can't be read.
+pub fn entry_from_meta(rel: PathBytes, full: &Path, md: &fs::Metadata) -> io::Result<Entry> {
     let ft = md.file_type();
     let kind = if ft.is_dir() {
         Kind::Dir
@@ -25,13 +26,11 @@ pub fn entry_from_meta(rel: PathBytes, full: &Path, md: &fs::Metadata) -> Entry 
         }
     };
     let link = if kind == Kind::Symlink {
-        fs::read_link(full)
-            .ok()
-            .map(|t| t.into_os_string().into_vec())
+        Some(fs::read_link(full)?.into_os_string().into_vec())
     } else {
         None
     };
-    Entry {
+    Ok(Entry {
         path: rel,
         kind,
         size: if kind == Kind::File { md.len() } else { 0 },
@@ -52,7 +51,7 @@ pub fn entry_from_meta(rel: PathBytes, full: &Path, md: &fs::Metadata) -> Entry 
         nlink: md.nlink(),
         ctime_nsec: md.ctime_nsec() as u32,
         link,
-    }
+    })
 }
 
 /// The kind of entry with this file type (`S_IFMT` bits).
@@ -205,7 +204,7 @@ pub(crate) fn root_metadata_of(entry: &Entry, len: u64) -> RootMetadata {
 #[cfg(test)]
 pub fn lstat_entry(rel: PathBytes, full: &Path) -> io::Result<Entry> {
     let md = fs::symlink_metadata(full)?;
-    Ok(entry_from_meta(rel, full, &md))
+    entry_from_meta(rel, full, &md)
 }
 
 impl FsOps {
@@ -455,16 +454,19 @@ impl FsOps {
         Readers::of(self.destination_on_network_file_system(&mounted))
     }
 
+    /// What of this was found.
+    #[cfg(test)]
     pub(super) fn stat_many_request(
         &mut self,
         paths: &[PathBytes],
         sources: Option<&[RegisteredPath]>,
         follow: bool,
     ) -> Result<Vec<Option<Entry>>> {
-        self.stat_sources_request(paths, sources, follow, false)
+        let lookups = self.stat_sources_request(paths, sources, follow, false)?;
+        Ok(lookups.found)
     }
 
-    /// `stat_many_request`, where `read_here` says that this thread has just
+    /// `Request::StatMany`, where `read_here` says that this thread has just
     /// read every registered source named: those are statted on it as well.
     pub(super) fn stat_sources_request(
         &mut self,
@@ -472,7 +474,7 @@ impl FsOps {
         sources: Option<&[RegisteredPath]>,
         follow: bool,
         read_here: bool,
-    ) -> Result<Vec<Option<Entry>>> {
+    ) -> Result<Lookups> {
         #[cfg(debug_assertions)]
         if sources.is_none() {
             crate::fsops::record_test_event(
@@ -485,7 +487,8 @@ impl FsOps {
                 format_args!("{}", paths.len()),
             )?;
         }
-        let mut entries = self.stat_many_unadorned_request(paths, sources, follow, read_here)?;
+        let lookups = self.stat_many_unadorned_request(paths, sources, follow, read_here)?;
+        let (mut entries, unread) = (lookups.found, lookups.unread);
         if let Some(sources) = sources {
             for (source, entry) in sources.iter().zip(&entries) {
                 if let Some(entry) = entry.as_ref().filter(|entry| entry.size == 0) {
@@ -494,7 +497,10 @@ impl FsOps {
             }
         }
         if !self.inode_preservation.any() {
-            return Ok(entries);
+            return Ok(Lookups {
+                found: entries,
+                unread,
+            });
         }
         // As for the stats, sources this thread has just read are captured
         // on it too.
@@ -507,7 +513,10 @@ impl FsOps {
             None => self.destination_readers(paths, &entries),
         };
         self.capture_found(paths, sources, follow, readers, &mut entries)?;
-        Ok(entries)
+        Ok(Lookups {
+            found: entries,
+            unread,
+        })
     }
 }
 
