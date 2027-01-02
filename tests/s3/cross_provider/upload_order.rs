@@ -258,7 +258,7 @@ fn a_move_looks_for_what_a_slow_request_has_stored() {
                             _ => faults.before_put = Some(change),
                         }
                     }
-                    let output = case.run("mv", &[]);
+                    let output = case.run("mv", &["--results", "results.json"]);
                     let always = change.is_some_and(|(_, always)| always);
                     let label = format!("{from:?} {always} {}", output_text(&output));
                     assert_eq!(output.status.success(), !always, "{label}");
@@ -274,6 +274,14 @@ fn a_move_looks_for_what_a_slow_request_has_stored() {
                     let after = log.iter().rev().take_while(|r| !writes(r));
                     let looks = after.filter(|r| r.key == TARGET).count();
                     assert_eq!(looks, usize::from(change.is_some()), "{label}");
+                    // What was for nothing is not counted.
+                    if !always {
+                        let text = case.temp.path().join("results.json");
+                        let text = std::fs::read_to_string(text).unwrap();
+                        let last = text.lines().last().unwrap();
+                        let last: serde_json::Value = serde_json::from_str(last).unwrap();
+                        assert_eq!(last["bytes_transferred"], small.len(), "{label}{last}");
+                    }
                 });
             }
         }
