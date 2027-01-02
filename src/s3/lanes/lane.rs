@@ -62,7 +62,7 @@ const EARLY: usize = 64;
 const NEAR: Duration = Duration::from_millis(2);
 const BESIDE: usize = 32;
 /// Seconds from one handshake to the next with a service that is more than a few machines.
-const CHEAP: f64 = 4e-4;
+const CHEAP: f64 = 1e-3;
 /// But if it takes this long to answer, it makes no difference how near it is. Some are near
 /// everywhere, and have to ask another machine that is far away.
 const SLOW: Duration = Duration::from_millis(5);
