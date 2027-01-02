@@ -520,12 +520,15 @@ impl Engine {
                         .filter(|(key, _)| beneath(key))
                         .map(|(key, size)| (key.clone(), *size))
                         .collect(),
-                    None => client::list(
+                    None => client::list_limited(
                         &self.client,
                         self.options.endpoint.as_deref(),
                         &self.options.bucket,
                         &prefix,
-                        self.destination_listing_concurrency(),
+                        self.destination_listing_concurrency()
+                            .min(self.tuning.request_limit())
+                            .max(1),
+                        self.destination_listing(),
                     )
                     .await?
                     .into_objects(),
@@ -662,14 +665,17 @@ impl Engine {
         let slots = tokio::sync::Semaphore::new(concurrency);
         let mut listings = stream::iter(&prefixes)
             .map(|prefix| {
-                client::list_sharing(
+                client::list_limited(
                     &self.client,
                     self.options.endpoint.as_deref(),
                     &self.options.bucket,
                     prefix,
                     concurrency,
-                    &slots,
-                    self.seen.get().map(Arc::as_ref),
+                    client::ListOptions {
+                        slots: Some(&slots),
+                        seen: self.seen.get().map(Arc::as_ref),
+                        ..self.destination_listing()
+                    },
                 )
             })
             .buffer_unordered(discovery::LISTINGS);

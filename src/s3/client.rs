@@ -40,12 +40,13 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::atomic::AtomicBool, time::Duration};
 #[cfg(test)]
 pub(super) mod for_tests {
-    pub(in crate::s3) use super::transport::{certified, http_client_for};
+    pub(in crate::s3) use super::transport::{certified, http_client_for, Doubled, NoAnswer};
 }
 use transport::http_client_for;
 pub(super) use transport::{
-    callback_request, is_shortage, let_close, open_to, pile_up, shares_header, shares_upload,
-    source_metadata, used, whole_object, Ahead, Cost, Socket, Waited,
+    callback_request, is_shortage, let_close, open_to, part_try, pile_up, shares_header,
+    shares_upload, source_metadata, used, waited_longest, whole_object, Ahead, Cost, Socket,
+    Waited,
 };
 #[cfg(test)]
 pub(super) use transport::{client_with, http_client, left};
@@ -128,6 +129,14 @@ pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Waiting for S3 response headers must not stall indefinitely. Uploads and
 /// long server-side operations override this per request.
 pub(super) const HEADER_TIMEOUT: Duration = Duration::from_secs(60);
+/// The least for the answer to a part of an upload, from when the service has all of it. Most
+/// answer within seconds, and if one does not, it may take minutes, or never answer.
+pub(super) const PART_TIMEOUT: Duration = Duration::from_secs(30);
+/// The most for that. A proxy can have many parts whole, and still be sending them on.
+pub(super) const LONGEST_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+/// How long nothing at all may move for a part. One that shares a slow line with many others can
+/// wait long for its turn.
+pub(super) const STUCK_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// Maximum silence while actively awaiting response-body bytes.
 pub(super) const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Server-side copies (up to 5 GiB) and large multipart completions can work on
@@ -182,7 +191,8 @@ pub(super) fn request_timeouts() -> TimeoutConfig {
 /// Uploads stream a request body whose transmission time grows with object or
 /// part size and link bandwidth. Because the HTTP client's `read_timeout`
 /// covers sending the full request body plus awaiting response headers, uploads
-/// disable it while keeping connection setup and response-body idle limits.
+/// disable it while keeping connection setup and response-body idle limits. The
+/// transport ends parts that the service does not answer, or that got stuck.
 pub(super) fn upload_config() -> aws_sdk_s3::config::Builder {
     without_sdk_retries().timeout_config(
         TimeoutConfig::builder()
@@ -556,6 +566,8 @@ pub(super) fn failure_classification(
             ("io", "no", Some("permission_denied"))
         }
         Some("NoSuchBucket") => ("io", "no", Some("not_found")),
+        Some("PreconditionFailed") => ("conflict", "no", None),
+        Some("ConditionalRequestConflict") => ("conflict", "unknown", None),
         Some("InvalidArgument" | "InvalidRequest" | "InvalidBucketName") => {
             ("usage", "no", Some("invalid_input"))
         }
@@ -1784,7 +1796,7 @@ pub(super) enum Retain {
 enum ListingObjects {
     Plain(Vec<(String, u64)>),
     Timed(Vec<TimedListingObject>),
-    Whole(Vec<(String, Looks)>),
+    Whole(Vec<(String, Box<Looks>)>),
 }
 impl ListingObjects {
     fn new(retain: Retain) -> Self {
@@ -1806,7 +1818,7 @@ impl ListingObjects {
                     modified,
                     etag,
                 };
-                objects.push((key, looks));
+                objects.push((key, looks.into()));
             }
         }
     }
@@ -1872,75 +1884,32 @@ impl Listing {
             .chain(timed)
             .chain(whole.map(|(key, looks)| (key, looks.size, looks.modified)))
     }
-    /// The objects with what the listing was to keep of them.
-    pub fn into_looks(self) -> Vec<(String, Looks)> {
-        if let ListingObjects::Whole(objects) = self.objects {
-            return objects;
-        }
-        let looks = |(key, size, modified)| {
-            let etag = None;
-            (
-                key,
-                Looks {
-                    size,
-                    modified,
-                    etag,
-                },
-            )
+    /// The keys, with the looks of the objects if the listing was to keep those.
+    pub fn into_looks(self) -> impl Iterator<Item = (String, Option<Box<Looks>>)> {
+        let (whole, others) = match self.objects {
+            ListingObjects::Whole(objects) => (objects, None),
+            others => (
+                Vec::new(),
+                Some(Self {
+                    objects: others,
+                    ..self
+                }),
+            ),
         };
-        self.into_entries().map(looks).collect()
+        let whole = whole.into_iter().map(|(key, looks)| (key, Some(looks)));
+        let others = others.into_iter().flat_map(Self::into_entries);
+        whole.chain(others.map(|(key, _, _)| (key, None)))
     }
 }
 
 /// The most requests one listing sends at a time.
 pub(super) const LISTING_REQUESTS: usize = 32;
-
-/// List every object under a literal prefix with the bounded parallel engine.
-/// `endpoint` is the custom endpoint the client uses, if any: it decides
-/// whether a listing may be divided (`listing::lists_in_byte_order`).
-pub(super) async fn list(
-    client: &Client,
-    endpoint: Option<&str>,
-    bucket: &str,
-    prefix: &str,
-    concurrency: usize,
-) -> Result<Listing> {
-    list_limited(
-        client,
-        endpoint,
-        bucket,
-        prefix,
-        concurrency,
-        ListOptions::default(),
-    )
-    .await
-}
-
-/// Like [`list`], as one of several listings that run at once. Their
-/// requests share `slots`, so together they send no more requests at a time
-/// than `slots` allows.
-pub(super) async fn list_sharing(
-    client: &Client,
-    endpoint: Option<&str>,
-    bucket: &str,
-    prefix: &str,
-    concurrency: usize,
-    slots: &tokio::sync::Semaphore,
-    seen: Option<&super::seen::Seen>,
-) -> Result<Listing> {
-    list_limited(
-        client,
-        endpoint,
-        bucket,
-        prefix,
-        concurrency,
-        ListOptions {
-            slots: Some(slots),
-            seen,
-            ..Default::default()
-        },
-    )
-    .await
+/// The same if it is in ranges, and there can be enough open files. Small prefixes do not
+/// need so many. With more than this, the processor core that takes the names in is the
+/// limit.
+pub(super) fn range_requests() -> usize {
+    let room = super::tuning::small_object_capacity(0).unwrap_or(0);
+    (2 * LISTING_REQUESTS).min(room.max(LISTING_REQUESTS))
 }
 
 #[derive(Default)]
@@ -1967,6 +1936,10 @@ pub(super) struct ListOptions<'a> {
     /// last page has to show that it is the last beyond doubt
     /// ([`super::listing::engine::Page::ensure_decided`]).
     pub decided: bool,
+    /// Whether there can be up to [`range_requests`] at a time, as nothing limits them.
+    pub wide: bool,
+    /// Knows how far away the service is.
+    pub ahead: Option<&'a Ahead>,
     /// Whether not to list in ranges.
     pub without_ranges: bool,
     /// Whether everything is listed again before something is deleted, if this was in
@@ -2073,11 +2046,14 @@ impl std::error::Error for OtherService {}
 /// turn a flat listing into an unbounded walk.
 const LOOKAHEAD_PROBES: usize = 4;
 
-/// Like [`list`], optionally keeping more of what the listing shows of each object. With
-/// `matcher`, ignored objects are left out and counted, and an ignored
-/// directory counts once however many objects it holds, as in a filesystem
-/// walk. The listing can then skip ignored directories without enumerating
-/// them.
+/// List every object under a literal prefix with the bounded parallel engine.
+/// `endpoint` is the custom endpoint the client uses, if any: it decides
+/// whether a listing may be divided (`listing::lists_in_byte_order`).
+///
+/// This can keep more of what the listing shows of each object. With `matcher`,
+/// ignored objects are left out and counted, and an ignored directory counts once however many
+/// objects it holds, as in a filesystem walk. The listing can then skip ignored
+/// directories without enumerating them.
 pub(super) async fn list_limited(
     client: &Client,
     endpoint: Option<&str>,
@@ -2097,6 +2073,8 @@ pub(super) async fn list_limited(
         again,
         beside,
         decided,
+        wide,
+        ahead,
         without_ranges,
         checked_again,
         each,
@@ -2128,6 +2106,8 @@ pub(super) async fn list_limited(
         order: Option<engine::Order>,
         told_at: Option<&'a str>,
         starts: engine::Starts,
+        most_ranges: Option<usize>,
+        ahead: Option<&'a Ahead>,
         /// Whether its listings have kept to that, and whether there are ranges.
         ordered: AtomicBool,
         ranges: AtomicBool,
@@ -2199,6 +2179,12 @@ pub(super) async fn list_limited(
         }
         fn starts(&self) -> engine::Starts {
             self.starts.clone()
+        }
+        fn most_ranges(&self) -> Option<usize> {
+            self.most_ranges
+        }
+        fn round_trip(&self) -> Option<std::time::Duration> {
+            self.ahead?.round()
         }
         async fn page(
             &self,
@@ -2365,6 +2351,8 @@ pub(super) async fn list_limited(
         order: listing::order(endpoint, bucket).filter(|_| !without_ranges),
         told_at: endpoint.filter(|_| !without_ranges && listing::may_tell_order(endpoint, bucket)),
         starts: engine::Starts::default(),
+        most_ranges: wide.then(|| concurrency.min(range_requests())),
+        ahead,
         ordered: AtomicBool::new(true),
         ranges: AtomicBool::new(false),
         first: std::sync::Mutex::new(first),
@@ -2419,7 +2407,8 @@ pub(super) async fn list_limited(
     }
     let in_ranges = store.order.is_some() && concurrency > 1 && given.each.is_none();
     if in_ranges && !(checked_again && plan.is_some()) {
-        let starts = expected.map(|expected| expected.starts(width));
+        let most = store.most_ranges.filter(|_| !beside).unwrap_or(width);
+        let starts = expected.map(|expected| expected.starts(most));
         store.starts = starts.unwrap_or_default();
     }
     if !store.starts.after.is_empty() {

@@ -4,17 +4,19 @@
 use super::{Destination, Download, ObjectKind};
 use crate::cli::WidenDirs;
 use crate::proto::{DirectoryMode, TargetCondition};
-use crate::rooted::RelativePath;
+use crate::rooted::{RelativePath, Root};
 use crate::sys::absent_or_nondirectory;
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::Arc;
 
 /// Paths are bytes beneath the destination root: pruning can meet local
 /// names that are not UTF-8.
 pub(super) struct TemporaryAccess {
+    root: Arc<Root>,
     mode: WidenDirs,
     /// A contents source fills the destination directory itself.
     contents: bool,
@@ -30,8 +32,9 @@ pub(super) const LIST: u32 = 0o500;
 pub(super) const CHANGE: u32 = 0o300;
 
 impl TemporaryAccess {
-    pub(super) fn new(mode: WidenDirs, contents: bool, pruning: bool) -> Self {
+    pub(super) fn new(root: Arc<Root>, mode: WidenDirs, contents: bool, pruning: bool) -> Self {
         Self {
+            root,
             mode,
             contents,
             pruning,
@@ -155,18 +158,35 @@ impl TemporaryAccess {
         self.widened.remove(path);
     }
 
-    pub(super) fn into_restorations(self) -> BTreeMap<Vec<u8>, DirectoryMode> {
-        self.widened
+    pub(super) fn into_restorations(mut self) -> BTreeMap<Vec<u8>, DirectoryMode> {
+        std::mem::take(&mut self.widened)
+    }
+}
+
+/// A copy can end before it gets to that, as one does in which nothing can happen any more.
+impl Drop for TemporaryAccess {
+    fn drop(&mut self) {
+        // What is beneath a directory first, since that may be closed again.
+        for (path, saved) in std::mem::take(&mut self.widened).into_iter().rev() {
+            let label = match &*path {
+                b"" => Path::new("."),
+                path => Path::new(OsStr::from_bytes(path)),
+            };
+            let restored = RelativePath::new(&path).and_then(|path| {
+                crate::fsops::restore_directory_mode(&self.root, &path, saved, label)
+            });
+            if let Err(error) = restored {
+                crate::output::diagnostic!("syq: {error:#}");
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rooted::Root;
     use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    use std::sync::Arc;
 
     fn job(path: &str) -> Download {
         Download {
@@ -197,7 +217,8 @@ mod tests {
             root: Arc::new(Root::open(temporary.path()).unwrap()),
             prefix: String::new(),
         };
-        let mut access = TemporaryAccess::new(WidenDirs::Rsync, true, false);
+        let mut access =
+            TemporaryAccess::new(destination.root.clone(), WidenDirs::Rsync, true, false);
         access.prepare(&destination, &[job("first/one")]).unwrap();
         assert_eq!(
             fs::metadata(temporary.path().join("later")).unwrap().mode() & 0o777,
@@ -245,7 +266,7 @@ mod tests {
             prefix: String::new(),
         };
         for mode in [WidenDirs::Rsync, WidenDirs::All] {
-            let mut access = TemporaryAccess::new(mode, true, false);
+            let mut access = TemporaryAccess::new(destination.root.clone(), mode, true, false);
             for path in ["missing/deep/one", "file/deep/one", "link/deep/one"] {
                 access.prepare(&destination, &[job(path)]).unwrap();
             }
@@ -261,7 +282,8 @@ mod tests {
             root: Arc::new(Root::open(temporary.path()).unwrap()),
             prefix: String::new(),
         };
-        let mut access = TemporaryAccess::new(WidenDirs::None, true, false);
+        let mut access =
+            TemporaryAccess::new(destination.root.clone(), WidenDirs::None, true, false);
         access
             .prepare(&destination, &[job("missing/file")])
             .unwrap();

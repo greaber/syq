@@ -23,7 +23,8 @@
 //! the part goes once more. So the first answer counts for parts. They also get a
 //! second try if the service has everything and does not answer. Some services
 //! take ten seconds for one part in a thousand, and a tenth of a second for the
-//! others.
+//! others. With or without a second try, a part for which nothing moves fails after
+//! a while, and comes again (`client::transport`).
 use super::{super::stall, Budget, ControlSamples, InLine, Permit, Status};
 use aws_sdk_s3::{error::SdkError, primitives::ByteStream};
 use aws_smithy_runtime_api::box_error::BoxError;
@@ -658,7 +659,7 @@ impl Budget {
         let round = job.round();
         // While the service refuses requests, how many it takes sets the pace.
         if state.pressure.is_none() {
-            let (left, slots) = ((job.left)().0, (state.active, state.limit));
+            let (left, slots) = ((job.left)().0, (state.counted(), state.limit));
             let rounds = (round.as_secs_f64(), job.round_to_connect().as_secs_f64());
             state.overdue.look(now, rounds, left, slots);
         }
@@ -822,7 +823,7 @@ impl Permit {
             let took = now.saturating_duration_since(place.since);
             place.spent += took;
             state.advance(now);
-            state.leave(&place, now);
+            state.leave(&mut place, now);
             state.tried(&mut place, None, now);
             if place.accepted {
                 state.answered(false, &place, now);
@@ -850,7 +851,8 @@ impl Permit {
 pub(in crate::s3) struct Part<'a> {
     /// One of them has failed.
     pub failed: &'a watch::Sender<bool>,
-    /// This one had a second try, so the service may get it twice.
+    /// This one had a second try, so the service may get it twice. That can also happen after a
+    /// try without an answer.
     pub second_try: &'a AtomicBool,
     /// It came twice before, and the service must not get it whole twice again.
     pub again: bool,

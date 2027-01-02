@@ -340,6 +340,6 @@ async fn results_behind_a_slow_object_are_bounded() {
     assert_eq!(found, owned(60_000));
     // Only the slow request is left, and listing has stopped.
     assert_eq!((heads, now), (AHEAD, 1));
-    // That had up to 32 pages on their way.
-    assert!(lists < 45, "{lists}");
+    // That had up to 64 pages on their way.
+    assert!(lists < 77, "{lists}");
 }

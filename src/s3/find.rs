@@ -1022,6 +1022,14 @@ impl<W: Write> Store for Paced<'_, '_, '_, W> {
         order.filter(|order| finder.unlimited && settled(*order) && self.ordered)
     }
 
+    fn most_ranges(&self) -> Option<usize> {
+        (!self.state.finder.fixed).then(client::range_requests)
+    }
+
+    fn round_trip(&self) -> Option<std::time::Duration> {
+        self.state.finder.requests.round_trip()
+    }
+
     fn may_tell_order(&self) -> bool {
         let finder = self.state.finder;
         finder.unlimited

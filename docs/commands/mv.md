@@ -156,10 +156,13 @@ and by the name of a directory, and misses that another one like it has taken it
 place.
 
 For objects in a bucket, syq goes by the size, the ETag and the time that the
-service shows right before the removal. AWS, Cloudflare R2 and Tigris check the
-ETag once more as they delete an object. With other services, syq misses an object
-that is replaced in between. With all of them, it misses what these don't show,
-such as new tags. So don't change files while a move runs.
+service shows after the copy, before syq removes anything. AWS (in general purpose
+buckets), Cloudflare R2 and Tigris check the ETag once more as they delete an
+object. With other services, syq misses an object that is replaced in between,
+which can take a while if there are many. With all of them, it misses new tags,
+and new metadata for the same contents that is stored in between.
+
+So don't change files while a move runs.
 
 Moving objects out of a versioned S3 bucket leaves their earlier versions in
 the bucket, where they are still stored and billed until you delete them.

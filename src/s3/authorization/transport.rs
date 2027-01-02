@@ -47,6 +47,8 @@ pub(super) async fn sign(
     let remember = deletion.then(|| request.clone());
     let url = if let Some((relay, source)) = &authorization.pair {
         authorization.check_expiry().map_err(Permanent::connector)?;
+        // The other machine may take its time.
+        let _waits = crate::s3::stall::waits_on_purpose();
         relay
             .sign(*source, request)
             .await

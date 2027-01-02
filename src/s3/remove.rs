@@ -67,7 +67,7 @@ struct Entry {
     marker: bool,
     selector: u64,
     /// What a listing or a HEAD showed of it. Only for a move, whose sources can change.
-    looks: client::Looks,
+    looks: Option<Box<client::Looks>>,
 }
 impl Entry {
     fn kind(&self) -> &'static str {
@@ -80,10 +80,11 @@ impl Entry {
     /// A hash of its looks, for `list_for_move`. Some services quote an ETag in one
     /// answer and not in another.
     fn state(&self) -> u64 {
-        let (seconds, nanoseconds) = self.looks.modified.unwrap_or_default();
-        let etag = self.looks.etag.as_deref().unwrap_or_default();
+        let looks = self.looks.as_deref().cloned().unwrap_or_default();
+        let (seconds, nanoseconds) = looks.modified.unwrap_or_default();
+        let etag = looks.etag.as_deref().unwrap_or_default();
         let mut hasher = blake3::Hasher::new();
-        hasher.update(&self.looks.size.to_le_bytes());
+        hasher.update(&looks.size.to_le_bytes());
         hasher.update(&seconds.to_le_bytes());
         hasher.update(&nanoseconds.to_le_bytes());
         hasher.update(etag.trim_matches('"').as_bytes());
@@ -145,7 +146,7 @@ async fn versions(
                 version: Some(version.into()),
                 marker,
                 selector: 0,
-                looks: Default::default(),
+                looks: None,
             });
         }
         // Versions that are not listed would stay behind unnoticed.
@@ -269,6 +270,8 @@ struct Lookup<'a> {
     /// The bucket key that selectors are relative to.
     base: String,
     requests: Arc<tuning::Budget>,
+    /// Knows how far away the service is.
+    ahead: &'a client::Ahead,
     /// Another machine signs the requests.
     authorization: Option<&'a Arc<Authorization>>,
 }
@@ -285,6 +288,7 @@ impl<'a> Lookup<'a> {
         args: &'a Args,
         client: &'a Client,
         endpoint: Option<&'a str>,
+        control: &'a tuning::ControlSamples,
         authorization: Option<&'a Arc<Authorization>>,
     ) -> Result<Self> {
         let base = local::key_path(
@@ -309,6 +313,7 @@ impl<'a> Lookup<'a> {
             endpoint,
             base,
             requests: Arc::new(requests),
+            ahead: &control.ahead,
             authorization,
         })
     }
@@ -405,12 +410,12 @@ impl<'a> Lookup<'a> {
                             Some(_) => client::Retain::Looks,
                             None => client::Retain::Size,
                         },
+                        ahead: Some(self.ahead),
                         ..Default::default()
                     },
                 )
                 .await?
                 .into_looks()
-                .into_iter()
                 .map(|(key, looks)| Entry {
                     key,
                     version: None,
@@ -441,7 +446,7 @@ impl<'a> Lookup<'a> {
                     version: None,
                     marker: false,
                     selector: 0,
-                    looks: looks.unwrap_or_default(),
+                    looks: looks.map(Box::new),
                 });
             }
         }
@@ -594,7 +599,7 @@ fn list_for_move(args: &Args, fd: i32) -> Result<Option<Listed<u64>>> {
         )));
         let (client, _, _) = client::connect_authorized(
             &mut options,
-            control,
+            control.clone(),
             uploads,
             authorization.clone(),
             outage,
@@ -616,7 +621,7 @@ fn list_for_move(args: &Args, fd: i32) -> Result<Option<Listed<u64>>> {
             elapsed_ms: 0,
         };
         let endpoint = options.endpoint.as_deref();
-        let lookup = Lookup::new(args, &client, endpoint, authorization.as_ref())?;
+        let lookup = Lookup::new(args, &client, endpoint, &control, authorization.as_ref())?;
         let entries = plan(&lookup, &progress, &mut summary).await?;
         if let Some(authorization) = &authorization {
             authorization.finish().await?;
@@ -632,6 +637,11 @@ fn list_for_move(args: &Args, fd: i32) -> Result<Option<Listed<u64>>> {
     crate::rm::listed_then_wait(socket, keys)
 }
 
+/// The keys of the markers of the directories that `key` is in, or is the marker of.
+fn directories_of(key: &str) -> impl Iterator<Item = &str> {
+    key.match_indices('/').map(|(end, _)| &key[..=end])
+}
+
 /// For `rm --move-fd`: split planned entries into those to remove, which
 /// `listed` holds, and the keys created or replaced since or not copied, which
 /// stay. A directory marker stays too while it holds such a key.
@@ -643,10 +653,7 @@ fn split_listed(entries: Vec<Entry>, listed: &Listed<u64>) -> (Vec<Entry>, Vec<S
         .into_iter()
         .partition(|entry| listed.get(&object_key(&entry.key)) == Some(&entry.state()));
     let new = new.into_iter().map(|entry| entry.key).collect::<Vec<_>>();
-    let holding = new
-        .iter()
-        .flat_map(|key| key.match_indices('/').map(|(end, _)| &key[..=end]))
-        .collect::<HashSet<_>>();
+    let holding: HashSet<_> = new.iter().flat_map(|key| directories_of(key)).collect();
     let remove = listed_entries
         .into_iter()
         .filter(|entry| !holding.contains(entry.key.as_str()))
@@ -709,7 +716,7 @@ pub(super) fn run(args: Args) -> Result<i32> {
                 progress.println(&note);
             }
             let endpoint = options.endpoint.as_deref();
-            let lookup = Lookup::new(&args, &client, endpoint, authorization.as_ref())?;
+            let lookup = Lookup::new(&args, &client, endpoint, &control, authorization.as_ref())?;
             let planned = plan(&lookup, &progress, &mut summary).await;
             let mut entries = planned.map_err(listing::before_deleting)?;
             if let Some(listed) = &listed {
@@ -747,14 +754,15 @@ pub(super) fn run(args: Args) -> Result<i32> {
             };
             // Another program can still replace an object of a move. Another machine signs
             // for a deletion without this.
+            let concurrency = crate::deletion::Concurrency::s3(&args);
             let checks = match listed.is_some() && authorization.is_none() {
-                true => delete::Checks::of(&options, entries.len()),
+                true => delete::Checks::of(&options, entries.len(), &concurrency),
                 false => delete::Checks::Nothing,
             };
             let deleter = delete::Deleter {
                 client: &client,
                 bucket: &options.bucket,
-                concurrency: crate::deletion::Concurrency::s3(&args),
+                concurrency,
                 individual: checks == delete::Checks::Single
                     || args.storage.remove.individual_deletes(&options, authorization.is_some()),
                 retries: options.retries,
@@ -763,14 +771,13 @@ pub(super) fn run(args: Args) -> Result<i32> {
             let identify = |entry: &Entry| delete::Target {
                 key: entry.key.clone(),
                 version: entry.version.clone(),
-                etag: entry.looks.etag.as_deref().filter(|_| conditional).map(Into::into),
+                etag: entry
+                    .looks
+                    .as_ref()
+                    .filter(|_| conditional)
+                    .and_then(|looks| looks.etag.as_deref().map(Into::into)),
             };
-            let mut keep = |key: &str| {
-                kept.add(key.as_bytes());
-                if let Some(writer) = progress.results_writer() {
-                    writer.emit_kept(key.as_bytes());
-                }
-            };
+
             if args.dry_run {
                 for entry in &entries {
                     check()?;
@@ -782,14 +789,51 @@ pub(super) fn run(args: Args) -> Result<i32> {
                 // outcomes are recorded before exiting.
                 deleting.set(true);
                 outage.start();
+                // Whether a directory's marker goes depends on what is in the directory.
+                if conditional {
+                    entries.sort_by_key(|e| e.key.ends_with('/'));
+                }
                 let split = entries.partition_point(|e| !e.marker);
                 let (data, markers) = entries.split_at(split);
-                deleter
-                    .run(data, identify, &check, |entry, result| match result {
-                        Err(failure) if failure.changed => keep(&entry.key),
-                        result => finished(&args, &progress, &mut summary, entry, result),
-                    })
-                    .await?;
+                let first = match conditional {
+                    true => data.partition_point(|e| !e.key.ends_with('/')),
+                    false => data.len(),
+                };
+                let (data, directories) = data.split_at(first);
+                let mut above_kept = HashSet::new();
+                for (objects, last) in [(data, false), (directories, true)] {
+                    let objects: Vec<_> = objects
+                        .iter()
+                        .filter(|e| !last || !above_kept.contains(&e.key))
+                        .collect();
+                    let mut changed = Vec::new();
+                    let target = |entry: &&Entry| identify(entry);
+                    deleter
+                        .run(&objects, target, &check, |&entry, result| match result {
+                            Err(failure) if failure.changed => changed.push(entry),
+                            result => finished(&args, &progress, &mut summary, entry, result),
+                        })
+                        .await?;
+                    // A bucket that keeps old versions says the same of an object that is
+                    // gone. That can be from an attempt whose answer was lost.
+                    let looks = stream::iter(&changed).map(|entry| async {
+                        let slot = lookup.requests.acquire().await;
+                        slot.run(present(&client, &options.bucket, &entry.key)).await
+                    });
+                    let looks = looks.buffered(lookup.requests.capacity());
+                    let looks: Vec<_> = looks.collect().await;
+                    for (entry, there) in changed.into_iter().zip(looks) {
+                        if matches!(there, Ok(None)) {
+                            finished(&args, &progress, &mut summary, entry, Ok(1));
+                            continue;
+                        }
+                        kept.add(entry.key.as_bytes());
+                        if let Some(writer) = progress.results_writer() {
+                            writer.emit_kept(entry.key.as_bytes());
+                        }
+                        above_kept.extend(directories_of(&entry.key).map(str::to_owned));
+                    }
+                }
                 if summary.entries_failed == 0 {
                     deleter
                         .run(markers, identify, &check, |entry, result| {
@@ -907,10 +951,7 @@ mod tests {
             version: None,
             marker: false,
             selector: 0,
-            looks: client::Looks {
-                etag: Some("\"first\"".into()),
-                ..Default::default()
-            },
+            looks: None,
         };
         let mut listed = Listed::default();
         for key in ["tree/", "tree/a", "tree/sub/", "tree/sub/b", "tree/other/"] {
@@ -945,11 +986,11 @@ mod tests {
             version: None,
             marker: false,
             selector: 0,
-            looks: client::Looks {
+            looks: Some(Box::new(client::Looks {
                 size: 3,
                 modified: Some((modified, 0)),
                 etag: Some(etag.into()),
-            },
+            })),
         };
         let mut listed = Listed::default();
         for key in ["a/", "a/contents", "a/metadata", "b/", "b/quoted"] {

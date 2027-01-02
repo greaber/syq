@@ -49,8 +49,9 @@ LEFT_OUT = {}
 LISTED = collections.Counter()
 # A key whose first upload calls a function.
 ON_PUT = {}
-# The keys of every deletion.
+# The keys of every deletion, and functions to call before one.
 DELETED = []
+ON_DELETE = {}
 # A batch can succeed for some keys while the store refuses others.
 DENY_DELETE = set()
 # How often each key's metadata was asked for.
@@ -311,10 +312,19 @@ class Handler(fake_s3.Handler):
 
     def do_DELETE(self):
         key, query = self.target()
+        expected = self.headers.get('If-Match')
+        ON_DELETE.pop(key, lambda: None)()
         with LOCK:
             if 'uploadId' in query:
                 UPLOADS.pop(query['uploadId'][0], None)
+            elif expected and (key not in OBJECTS or expected != etag(OBJECTS[key])):
+                # Where old versions are kept, it says the same if the object is gone.
+                self.reply(412, b'<Error><Code>PreconditionFailed</Code></Error>')
+                return
             else:
+                # Not every service takes a condition here.
+                assert bool(expected) == ('SYQ_TEST_S3_KNOWN_AS' in ENV), expected
+                DELETED.append(key)
                 OBJECTS.pop(key, None)
                 META.pop(key, None)
         self.reply(204)
@@ -617,6 +627,8 @@ def replaced_during_move(s3):
             OBJECTS.clear()
             META.clear()
             LATER.clear()
+            for made in 'to', 'rest':
+                shutil.rmtree(Path(TEMP, made), ignore_errors=True)
             OBJECTS.update({'tree/contents': b'contents', 'tree/again': b'again', 'tree/same': b'same', 'tree/': b''})
             ON_GET.update({'tree/contents': ('tree/contents', b'replaced'), 'tree/again': ('tree/again', b'again')})
             move = ['mv', '--from', 's3://bucket', *s3, *selector, *to, '--into', 'to', '--results-fd=1']
@@ -632,8 +644,28 @@ def replaced_during_move(s3):
             # Moving what is left takes the new contents along.
             run(['mv', '--from', 's3://bucket', *s3, '--srcs-in', 'tree', *to, '--into', 'rest'])
             assert not any(key.startswith('tree/') and key != 'tree/' for key in OBJECTS), OBJECTS
-            moved = OBJECTS['rest/contents'] if to else Path(TEMP, 'rest/contents').read_bytes()
-            assert moved == b'replaced', moved
+            first = 'to/tree/contents' if '--src-dir' in selector else 'to/contents'
+            moved = [OBJECTS[key] if to else Path(TEMP, key).read_bytes() for key in (first, 'rest/contents')]
+            assert moved == [b'contents', b'replaced'], moved
+
+
+def replaced_before_removal(s3):
+    """An object that is replaced right before it is deleted stays, with the markers of
+    the directories that hold it, where the service checks its ETag."""
+    ENV['SYQ_TEST_S3_KNOWN_AS'] = f'{s3[1]}=t3.storage.dev'
+    OBJECTS.update({'tree/': b'', 'tree/one/': b'', 'tree/one/object': b'object', 'tree/other/': b'',
+                    'tree/other/gone': b'gone', 'tree/other/object': b'object'})
+    ON_DELETE['tree/one/object'] = lambda: OBJECTS.update({'tree/one/object': b'newer!'})
+    ON_DELETE['tree/other/gone'] = lambda: OBJECTS.pop('tree/other/gone')
+    result = run(['mv', '--from', 's3://bucket', *s3, '--src-dir', 'tree', '--into', 'to', '--results-fd=1'])
+    assert OBJECTS == {'tree/': b'', 'tree/one/': b'', 'tree/one/object': b'newer!'}, OBJECTS
+    assert Path(TEMP, 'to/tree/one/object').read_bytes() == b'object'
+    records = [json.loads(line) for line in result.stdout.splitlines()]
+    assert [r['path']['value'] for r in records if r['type'] == 'source_kept'] == ['tree/one/object'], records
+    assert sorted(r['path']['value'] for r in records if r['type'] == 'removal_result') == [
+        'tree/other/', 'tree/other/gone', 'tree/other/object'], records
+    assert records[-1]['entries_kept'] == 1 and records[-1]['entries_removed'] == 3, records[-1]
+    assert b'kept 1 entry' in result.stderr, result.stderr
 
 
 def renamed_in_bucket(s3):
@@ -1026,7 +1058,7 @@ with tempfile.TemporaryDirectory(prefix='syq-mv-') as TEMP, \
                AWS_SHARED_CREDENTIALS_FILE=os.devnull, HOME=TEMP, SYQ_NO_UPDATE_CHECK='1',
                XDG_CACHE_HOME=os.path.join(TEMP, 'cache'), XDG_CONFIG_HOME=os.path.join(TEMP, 'config'))
     {'mv': mv_case, 'denied-removal': denied_removal, 'away': away_during_upload, 'written': written_to_after_upload,
-     'replaced': replaced_during_move, 'renamed': renamed_in_bucket,
+     'replaced': replaced_during_move, 'replaced-late': replaced_before_removal, 'renamed': renamed_in_bucket,
      'changed': changed_during_comparison, 'linked-results': linked_results,
      'undecided': undecided, 'unread': unread, 'one-entry': one_entry,
      'pruned-places': pruned_places, 'mounted-places': mounted_places}[CASE](connection(server.server_port))

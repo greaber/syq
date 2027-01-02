@@ -366,6 +366,8 @@ struct Part<'a> {
     stored: Option<checkpoint::Part>,
     /// The ID of the upload, once it has begun.
     upload: tokio::sync::watch::Receiver<Option<Arc<str>>>,
+    /// Set if a try to write one of the parts got no answer.
+    unanswered: &'a std::sync::atomic::AtomicBool,
 }
 
 /// What the destination holds of a multipart upload an earlier run began.
@@ -443,6 +445,12 @@ impl Engine {
             .map_or(&self.tuning.requests, |source| &source.tuning.requests)
     }
 
+    /// What knows how far away the source's service is.
+    pub(super) fn source_ahead(&self) -> &crate::s3::client::Ahead {
+        let source = self.source.as_ref().map(|source| &source.tuning);
+        source.unwrap_or(&self.tuning).ahead()
+    }
+
     /// Whether the source's service has shown that it does not report
     /// checksums.
     pub(super) fn source_checksum_unsupported(&self) -> &std::sync::atomic::AtomicBool {
@@ -474,6 +482,8 @@ impl Engine {
     }
 
     async fn relay_object(&self, relay: Relay, kind: &mut ObjectKind) -> Result<u64> {
+        #[cfg(debug_assertions)]
+        crate::s3::stuck::forgets(&relay.source_key).await;
         let source = self
             .source
             .as_ref()
@@ -1247,6 +1257,7 @@ impl Engine {
         let length = move |index: u64| part_size.min(size - index * part_size);
         let (etag, mut stored) = (started.etag, started.stored);
         let (begun, wait_for_upload) = tokio::sync::watch::channel(None::<Arc<str>>);
+        let unanswered = std::sync::atomic::AtomicBool::new(false);
         let mut beginning: Option<BoxFuture<'_, _>> = None;
         match started.upload {
             Upload::Left(id, row) => {
@@ -1299,6 +1310,7 @@ impl Engine {
                 length: length(index),
                 stored,
                 upload: wait_for_upload.clone(),
+                unanswered: &unanswered,
             };
             let copied = self.relay_part(part, index * part_size, room, answer);
             Box::pin(copied) as BoxFuture<'_, _>
@@ -1435,6 +1447,8 @@ impl Engine {
             relay.must_be_new,
         );
         let result = slot.run(complete).await;
+        // A rerun sends the parts again of which the service has others than it has confirmed.
+        let other_part = unanswered.load(Relaxed) && multipart::lacks_a_part(&result);
         // The request below takes another, and there may be no more.
         drop(slot);
         let Err(error) = result else {
@@ -1449,7 +1463,7 @@ impl Engine {
                 Ok(Uploaded::Gone)
             );
         Err(Stopped {
-            transient: !ended && retryable(&error),
+            transient: !ended && retryable(&error) || other_part,
             error: client::request_error("S3 CompleteMultipartUpload", error)
                 .context("complete multipart upload"),
         })
@@ -1583,7 +1597,7 @@ impl Engine {
                     }
                     self.check_cancelled()?;
                     self.pace(part.length).await?;
-                    Ok(self
+                    let written = self
                         .client
                         .upload_part()
                         .bucket(&self.options.bucket)
@@ -1598,7 +1612,12 @@ impl Engine {
                         .config_override(client::upload_config())
                         .disable_payload_signing()
                         .send()
-                        .await)
+                        .await;
+                    // The service may store it all the same, and after the next try.
+                    if matches!(&written, Err(error) if error.raw_response().is_none()) {
+                        part.unanswered.store(true, Relaxed);
+                    }
+                    Ok(written)
                 }
             })
             .await?

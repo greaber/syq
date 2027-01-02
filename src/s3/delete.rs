@@ -45,10 +45,16 @@ impl Checks {
     /// a time. With more objects, batches that overlap are as fast, and take less CPU.
     const FEW: usize = 2000;
 
-    /// For so many objects.
-    pub fn of(options: &super::Options, objects: usize) -> Self {
+    /// For so many objects, and as many requests at a time. Directory buckets of AWS
+    /// have the conditions too, but have not been tested.
+    pub fn of(
+        options: &super::Options,
+        objects: usize,
+        requests: &crate::deletion::Concurrency,
+    ) -> Self {
         if super::listing::aws_bucket(options.endpoint.as_deref(), &options.bucket) {
-            match objects <= Self::FEW {
+            let many_at_once = requests.automatic && requests.maximum >= tuning::INITIAL_REQUESTS;
+            match objects <= Self::FEW && many_at_once {
                 true => Self::Single,
                 false => Self::Batches,
             }
@@ -91,12 +97,20 @@ impl Failure {
             retryable,
             os_kind,
             attempts: 1,
-            changed: code == Some("PreconditionFailed"),
-            // Someone replaced or deleted the object at the same time. Another try shows
-            // what is there now.
-            bulk_retry: code == Some("ConditionalRequestConflict"),
+            changed: false,
+            bulk_retry: false,
             throttled: super::retry::throttled(code, status),
         }
+    }
+    /// For one object that was to be deleted only if it has an ETag, if that is so.
+    fn to_delete(mut self, target: &Target, code: Option<&str>) -> Self {
+        if target.etag.is_some() {
+            self.changed = code == Some("PreconditionFailed");
+            // Someone replaced or deleted the object at the same time. Another try shows
+            // what is there now.
+            self.bulk_retry |= code == Some("ConditionalRequestConflict");
+        }
+        self
     }
     pub fn preserved_marker() -> Self {
         Self {
@@ -337,11 +351,12 @@ impl Deleter<'_> {
                 if target.is_gone(code) {
                     return Ok(1);
                 }
-                Err(Failure::new(
+                let failure = Failure::new(
                     format!("{}: {error}", client::failure("S3 removal", &error)),
                     code,
                     error.raw_response().map(|r| r.status().as_u16()),
-                ))
+                );
+                Err(failure.to_delete(target, code))
             }
         }
     }
@@ -443,8 +458,8 @@ impl Deleter<'_> {
                                 error.code(),
                                 None,
                             );
-                            failure.bulk_retry |= failure.retryable == "yes";
-                            Err(failure)
+                            failure.bulk_retry = failure.retryable == "yes";
+                            Err(failure.to_delete(target, error.code()))
                         } else if let Some(deleted) = deleted.get(&id) {
                             if let Some(version) = target.version.as_deref() {
                                 let marker_version = deleted.delete_marker_version_id();
