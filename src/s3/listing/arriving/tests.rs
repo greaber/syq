@@ -12,7 +12,7 @@ use aws_smithy_runtime_api::{
     },
     http::StatusCode,
 };
-use std::{collections::VecDeque, future::Future, num::NonZeroU16, time::Duration};
+use std::{collections::VecDeque, future::Future, time::Duration};
 use tokio::sync::mpsc::unbounded_channel;
 
 /// A body that comes in pieces, each after a while. It can break off.
@@ -161,20 +161,28 @@ async fn reads_what_the_sdk_reads() {
 
 /// Google Cloud Storage tells more than others, which the SDK leaves out.
 #[tokio::test]
-async fn reads_how_often_google_gave_metadata() {
+async fn reads_which_revision_google_tells() {
     let document = "<?xml version='1.0' encoding='UTF-8'?><ListBucketResult xmlns='http://doc.s3.amazonaws.com/2006-03-01'><Name>b</Name><Prefix>p%2F</Prefix><MaxKeys>1000</MaxKeys><EncodingType>url</EncodingType><IsTruncated>false</IsTruncated><Contents><Key>p%2Fa</Key><Generation>1767225600000000</Generation><MetaGeneration>1</MetaGeneration><LastModified>2027-01-01T08:00:00.123Z</LastModified><ETag>\"0123456789abcdef0123456789abcdef\"</ETag><Size>4</Size></Contents><KeyCount>1</KeyCount></ListBucketResult>";
-    for (number, read) in [("1", 1), ("700", 700), ("70000", 0), ("x", 0), ("-1", 0)] {
-        let number = format!("<MetaGeneration>{number}</MetaGeneration>");
-        let document = document.replace("<MetaGeneration>1</MetaGeneration>", &number);
-        let listed = by_reader(&document, 7).unwrap();
-        let object = listed.objects.get(0);
-        assert_eq!(object.metageneration, NonZeroU16::new(read), "{number}");
-        let other = Object {
-            metageneration: None,
-            ..object
-        };
-        let objects = [other.entry()].into_iter().collect();
-        assert_eq!(Some(Listed { objects, ..listed }), by_sdk(&document).await);
+    let revision = "<Generation>1767225600000000</Generation><MetaGeneration>1</MetaGeneration>";
+    for (text, read) in [
+        (revision, Some(Revision::new("1767225600000000", "1"))),
+        ("<Generation>5</Generation>", None),
+        ("<MetaGeneration>1</MetaGeneration>", None),
+        ("", None),
+    ] {
+        let document = document.replace(revision, text);
+        let expected = by_sdk(&document).await;
+        for piece in [1, 7, 100, 1 << 20] {
+            let listed = by_reader(&document, piece).unwrap();
+            let object = listed.objects.get(0);
+            assert_eq!(object.revision, read, "{text}");
+            let other = Object {
+                revision: None,
+                ..object
+            };
+            let objects = [other.entry()].into_iter().collect();
+            assert_eq!(Some(Listed { objects, ..listed }), expected, "{text}");
+        }
     }
 }
 

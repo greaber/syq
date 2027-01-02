@@ -205,7 +205,7 @@ impl Store for Fake {
             last_modified: None,
             etag: None,
             storage_class: None,
-            metageneration: None,
+            revision: None,
         };
         if let (Order::Bytes, false, false) = (self.order, delimiter, self.normalizes) {
             // The same page, without sorting every key under a large prefix.
@@ -674,7 +674,7 @@ async fn a_refused_or_malformed_delimiter_page_goes_on_from_the_held_page() {
         last_modified: None,
         etag: None,
         storage_class: None,
-        metageneration: None,
+        revision: None,
     };
     let rewrites: Vec<(&str, Rewrite)> = vec![
         (
@@ -1106,7 +1106,7 @@ async fn held_pages_beyond_the_listings_go_on_at_once() {
                     last_modified: None,
                     etag: None,
                     storage_class: None,
-                    metageneration: None,
+                    revision: None,
                 })
                 .collect(),
             next: Some("next".into()),

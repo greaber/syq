@@ -117,7 +117,7 @@ impl Engine {
     /// listing's response has.
     fn metadata_unsure(&self, explicit: Option<crate::mapping::Metadata>, object: &Object) -> bool {
         self.matches_metadata(explicit)
-            && object.metageneration.is_none()
+            && object.revision.is_none()
             && self.tuning.hides_new_metadata()
     }
     fn open_seen(&self, names: &str, plan: Option<usize>) -> Arc<Seen> {

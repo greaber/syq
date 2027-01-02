@@ -12,6 +12,7 @@ use super::{
     block::{Block, Object},
     engine::Begun,
 };
+use crate::s3::google::Revision;
 use anyhow::{Context as _, Result};
 use aws_smithy_runtime_api::{
     box_error::BoxError,
@@ -363,7 +364,7 @@ fn time(text: &str) -> Option<(i64, u32)> {
 fn object(rest: &mut Rest, objects: &mut Block) -> Option<()> {
     let (mut key, mut size) = (None, None);
     let (mut last_modified, mut etag, mut storage_class) = (None, None, None);
-    let mut metageneration = None;
+    let (mut generation, mut metageneration) = (None, None);
     // Nothing is there twice.
     let once = |text: &mut Option<_>, new| text.replace(new).is_none().then_some(());
     loop {
@@ -375,8 +376,9 @@ fn object(rest: &mut Rest, objects: &mut Block) -> Option<()> {
             Tag::Start("ETag") => once(&mut etag, rest.text("ETag")?)?,
             Tag::Start("StorageClass") => once(&mut storage_class, rest.text("StorageClass")?)?,
             // Google's own.
+            Tag::Start("Generation") => once(&mut generation, rest.text("Generation")?)?,
             Tag::Start("MetaGeneration") => {
-                metageneration = rest.text("MetaGeneration")?.parse().ok();
+                once(&mut metageneration, rest.text("MetaGeneration")?)?;
             }
             // This is only there if asked for.
             Tag::Start("RestoreStatus") => return None,
@@ -391,7 +393,9 @@ fn object(rest: &mut Rest, objects: &mut Block) -> Option<()> {
         last_modified,
         etag,
         storage_class,
-        metageneration,
+        revision: generation
+            .zip(metageneration)
+            .map(|(generation, metageneration)| Revision::new(generation, metageneration)),
     };
     objects.push(object, unescape)
 }

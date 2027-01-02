@@ -570,7 +570,7 @@ impl Tuning {
     /// Whether an object can keep its Last-Modified time when only its metadata is
     /// replaced. Google Cloud Storage does so, unless the request names the version
     /// ([`super::metadata_copy`]). Its listings show it otherwise
-    /// ([`super::google::metageneration`]), but not to the SDK.
+    /// ([`super::google::Revision`]), but not to the SDK.
     pub fn hides_new_metadata(&self) -> bool {
         self.control.google.load(Relaxed)
     }

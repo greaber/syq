@@ -5,9 +5,9 @@
 //! metadata stored with it: the source file's time, and whether it was a file
 //! or a symlink. Every write of an object gives it a new Last-Modified time,
 //! so an object listed with all three as they were when it was read is still
-//! that object. At Google Cloud Storage, though, its metadata can be replaced without
-//! one. Listings show that there by the number of times it happened
-//! ([`super::google::metageneration`]). HEAD reports whole seconds, and an object could be
+//! that object. Google Cloud Storage can replace its metadata without one, and give an
+//! object another name without one. But its listings show the [`Revision`] of each
+//! object. HEAD reports whole seconds, though, and an object could be
 //! written, read and written again within one. So an object is remembered only
 //! if it was at least [`SETTLED`] seconds old, by the service's own clock,
 //! when it was read.
@@ -22,6 +22,7 @@
 //! The records are a cache. Without them, or when they cannot be read or
 //! written, a copy asks about each object as it otherwise would.
 use super::client::{Metadata, Object, ObjectKind};
+use super::google::Revision;
 use super::listing::engine::{split::Expected, Entry};
 use super::state;
 use crate::hashing::HashAlgorithm;
@@ -30,7 +31,6 @@ use anyhow::{ensure, Context, Result};
 use std::{
     collections::HashMap,
     io::{Read, Write},
-    num::NonZeroU16,
     os::unix::fs::MetadataExt,
     path::PathBuf,
     sync::{
@@ -66,8 +66,8 @@ const MATCHED: usize = usize::MAX;
 pub(super) const UNKNOWN: usize = 900_000;
 /// Prefixes to note the places of the objects under, at the most.
 const PLACES: usize = 16;
-const MAGIC: &[u8; 16] = b"syq s3 seen v4\n\0";
-const RECORD: usize = 112;
+const MAGIC: &[u8; 16] = b"syq s3 seen v5\n\0";
+const RECORD: usize = 120;
 
 /// The object is the one recorded, or only its contents surely are, or it is another.
 const SAME: u8 = 1;
@@ -155,7 +155,7 @@ struct Record {
     /// Whether only a listing has shown the object, so that what is stored with
     /// it is unknown.
     listed: bool,
-    metageneration: Option<NonZeroU16>,
+    revision: Option<Revision>,
 }
 impl Record {
     fn new(
@@ -183,14 +183,14 @@ impl Record {
                 .and_then(|m| Some(*blake3::Hash::from_hex(m.hash.as_deref()?).ok()?.as_bytes())),
             file: None,
             listed: false,
-            metageneration: None,
+            revision: None,
         }
     }
     /// What a request reported.
     fn reported(object: &Object) -> Option<Self> {
         let (when, tag) = ((object.mtime, 0), (object.size, &*object.etag));
         has_etag(object).then(|| Self {
-            metageneration: object.metageneration,
+            revision: object.revision,
             ..Self::new(&object.key, tag, when, object.metadata.as_ref())
         })
     }
@@ -228,7 +228,7 @@ impl Record {
             }),
             checksums: Default::default(),
             mtime: self.modified,
-            metageneration: self.metageneration,
+            revision: self.revision,
         }
     }
     /// Whether its last use is long enough ago to note another.
@@ -237,9 +237,6 @@ impl Record {
     }
     fn encode(&self) -> [u8; RECORD] {
         let mut out = [0; RECORD];
-        // No more than permissions, which fit.
-        let mode = self.mode as u16;
-        let metageneration = self.metageneration.map_or(0, NonZeroU16::get);
         let flags = self.kind as u8
             | u8::from(self.stored) << 7
             | u8::from(self.hash.is_some()) << 6
@@ -251,8 +248,7 @@ impl Record {
             &self.tag,
             &self.size.to_le_bytes(),
             &self.nsec.to_le_bytes(),
-            &mode.to_le_bytes(),
-            &metageneration.to_le_bytes(),
+            &self.mode.to_le_bytes(),
             &self.uid.to_le_bytes(),
             &self.gid.to_le_bytes(),
             &self.modified.to_le_bytes(),
@@ -261,13 +257,13 @@ impl Record {
             &[self.span, flags],
             &self.hash.unwrap_or_default(),
             &self.file.unwrap_or_default(),
+            &Revision::to_bytes(self.revision),
         ] {
             rest.write_all(field).expect("the fields fill a record");
         }
         out
     }
     fn decode(bytes: &[u8]) -> Self {
-        let short = |at: usize| u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap());
         let number = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
         let time = |at: usize| i64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
         Self {
@@ -275,12 +271,12 @@ impl Record {
             tag: bytes[12..20].try_into().unwrap(),
             size: u64::from_le_bytes(bytes[20..28].try_into().unwrap()),
             nsec: number(28),
-            mode: short(32).into(),
+            mode: number(32),
             uid: number(36),
             gid: number(40),
             modified: time(44),
             mtime: time(52),
-            day: short(60),
+            day: u16::from_le_bytes(bytes[60..62].try_into().unwrap()),
             span: bytes[62],
             kind: match bytes[63] & 0xf {
                 0 => ObjectKind::File,
@@ -289,9 +285,9 @@ impl Record {
             },
             stored: bytes[63] >> 7 != 0,
             hash: (bytes[63] >> 6 & 1 != 0).then(|| bytes[64..96].try_into().unwrap()),
-            file: (bytes[63] >> 5 & 1 != 0).then(|| bytes[96..].try_into().unwrap()),
+            file: (bytes[63] >> 5 & 1 != 0).then(|| bytes[96..112].try_into().unwrap()),
             listed: bytes[63] >> 4 & 1 != 0,
-            metageneration: NonZeroU16::new(short(34)),
+            revision: Revision::from_bytes(bytes[112..].try_into().unwrap()),
         }
     }
 }
@@ -722,7 +718,7 @@ impl Seen {
         let same = record.is_some_and(|record| record.shows(entry));
         if let Some((index, record)) = known.zip(record) {
             let shown = match same {
-                true if record.metageneration == entry.metageneration => SAME,
+                true if record.revision == entry.revision => SAME,
                 true => SAME_CONTENTS,
                 false => CHANGED,
             };
@@ -954,7 +950,7 @@ impl Seen {
         let mut old = old
             .map(|index| {
                 let record = Record::decode(self.at(index));
-                match self.current[index].load(Relaxed) == SAME {
+                match self.still(index, false) {
                     true => Record {
                         day: today,
                         ..record
@@ -1003,7 +999,7 @@ mod tests {
             metadata: Some(metadata(-5)),
             checksums: Default::default(),
             mtime: modified,
-            metageneration: None,
+            revision: None,
         }
     }
     fn entry(key: &str, etag: &str, modified: i64) -> Entry {
@@ -1013,7 +1009,7 @@ mod tests {
             last_modified: Some((modified, 999_000_000)),
             etag: Some(etag.into()),
             storage_class: None,
-            metageneration: None,
+            revision: None,
         }
     }
     /// Among enough others to be worth keeping.
@@ -1049,59 +1045,52 @@ mod tests {
         }
     }
 
+    /// All else can be the same: at Google Cloud Storage, metadata can be replaced in place,
+    /// and a folder that gets another name brings objects with the times that they had.
     #[test]
     fn metadata_is_the_same_only_if_a_listing_shows_it() {
         let temp = crate::test_support::tempdir().unwrap();
-        let number = NonZeroU16::new;
+        let revision = |generation, count| Some(Revision::new(generation, count));
         let seen = open(temp.path());
-        // With a mode that takes as much room as any.
-        let mut stored = metadata(-5);
-        stored.mode = 0o7777;
-        let object = Object {
-            metageneration: number(u16::MAX),
-            metadata: Some(stored),
+        let known = Object {
+            revision: revision("5", "1"),
             ..object("k", "x", NOW)
         };
-        seen.learn(&object, NOW + SETTLED);
-        seen.learn(&self::object("other", "x", NOW), NOW + SETTLED);
+        seen.learn(&known, NOW + SETTLED);
+        seen.learn(&object("unknown", "x", NOW), NOW + SETTLED);
         save(&seen);
-        let shown = |key: &str, listed: &[Option<NonZeroU16>]| {
+        let shown = |key: &str, listed: &[Option<Revision>]| {
             let seen = open(temp.path());
-            for metageneration in listed {
-                let same = seen.listed(&Entry {
-                    metageneration: *metageneration,
-                    ..entry(key, "x", NOW)
-                });
-                assert!(same);
-            }
-            let contents = seen.current(key, false).unwrap();
-            assert_eq!(contents.metadata.unwrap().kind, ObjectKind::Symlink);
+            let list = || {
+                for revision in listed {
+                    let same = seen.listed(&Entry {
+                        revision: *revision,
+                        ..entry(key, "x", NOW)
+                    });
+                    assert!(same);
+                }
+            };
+            list();
+            assert!(seen.current(key, false).is_some());
             seen.forget();
             assert!(seen.current(key, false).is_none());
-            for metageneration in listed {
-                let metageneration = *metageneration;
-                seen.listed(&Entry {
-                    metageneration,
-                    ..entry(key, "x", NOW)
-                });
-            }
+            list();
             seen.current(key, true)
         };
-        let same = shown("k", &[number(u16::MAX)]).unwrap();
-        assert_eq!(same.metageneration, number(u16::MAX));
-        assert_eq!(same.metadata.unwrap().mode, 0o7777);
+        let same = shown("k", &[revision("5", "1")]).unwrap();
+        assert_eq!(same.revision, known.revision);
         // The SDK doesn't tell, and of two pages one is out of date.
         for listed in [
-            &[None][..],
-            &[number(1)],
-            &[number(u16::MAX), None],
-            &[None, number(u16::MAX)],
+            &[revision("5", "2")][..],
+            &[revision("6", "1")],
+            &[None],
+            &[revision("5", "1"), None],
+            &[revision("5", "2"), revision("5", "1")],
         ] {
             assert!(shown("k", listed).is_none(), "{listed:?}");
         }
-        // It isn't known of this one, as of all that an earlier build noted.
-        assert!(shown("other", &[number(1)]).is_none());
-        assert_eq!(shown("other", &[None]).unwrap().metageneration, None);
+        assert!(shown("unknown", &[revision("5", "1")]).is_none());
+        assert_eq!(shown("unknown", &[None]).unwrap().revision, None);
     }
 
     #[test]
@@ -1247,7 +1236,7 @@ mod tests {
                 last_modified: Some((modified, 0)),
                 etag: Some(etag.into()),
                 storage_class: None,
-                metageneration: None,
+                revision: None,
             })
         };
         let source = shown(5 << 30, "\"abc-2\"", NOW).unwrap();
@@ -1525,6 +1514,26 @@ mod tests {
         seen.learn(&object("b", "1", NOW), NOW + SETTLED);
         seen.save();
         assert_eq!(day("b"), today());
+    }
+
+    /// Also by a copy that needs only its contents, if its metadata may be new.
+    #[test]
+    fn a_record_of_the_same_contents_is_renewed() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let seen = open(temp.path());
+        seen.learn(&object("a", "1", NOW), NOW + SETTLED);
+        seen.learned.lock().unwrap()[0].day -= KEEP_DAYS / 2 + 1;
+        save(&seen);
+        let seen = open(temp.path());
+        let revised = Entry {
+            revision: Some(Revision::new("5", "2")),
+            ..entry("a", "1", NOW)
+        };
+        assert!(seen.listed(&revised) && seen.current("a", true).is_none());
+        seen.save();
+        let seen = open(temp.path());
+        let record = Record::decode(seen.at(seen.find("a").unwrap()));
+        assert_eq!(record.day, today());
     }
 
     #[test]

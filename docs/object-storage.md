@@ -485,7 +485,7 @@ with one HEAD request for the bucket itself.
   can miss that too. A repeated copy doesn't report an object that you may no
   longer read while it stays the same. Once it changes, a download reports it.
   An upload replaces it if your file changed. What syq remembers is in
-  `~/.cache/syq/s3-seen/`, which holds 112 bytes per object and the names of
+  `~/.cache/syq/s3-seen/`, which holds 120 bytes per object and the names of
   some directories and objects, and which you can delete.
 - **Updates:** `--if-exists=keep`, `error` and `error-if-different`, `--as-new`,
   and `--into-new` also keep an object that another program creates during the

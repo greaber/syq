@@ -12,7 +12,7 @@ fn entry(key: &str) -> Entry {
         last_modified: Some((NOW, 0)),
         etag: Some("1".into()),
         storage_class: None,
-        metageneration: None,
+        revision: None,
     }
 }
 
@@ -69,7 +69,7 @@ async fn found(service: &mut Service, expected: &[String]) -> (usize, usize) {
             metadata: None,
             checksums: Default::default(),
             mtime: NOW,
-            metageneration: None,
+            revision: None,
         };
         seen.learn(&object, NOW + 60);
     }

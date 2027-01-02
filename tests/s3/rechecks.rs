@@ -95,15 +95,25 @@ struct State {
     /// As Google Cloud Storage does, keep an object's time when only its metadata
     /// is replaced.
     google: AtomicBool,
-    /// How often objects were given metadata, where that isn't once. As Google Cloud
-    /// Storage does, show that for each object, unless this is none.
-    metagenerations: Mutex<Option<BTreeMap<String, u64>>>,
+    /// Which versions of objects are there, and how often they were given metadata, where
+    /// that isn't the first version, or isn't once. As Google Cloud Storage does, show that
+    /// for each object, unless this is none.
+    revisions: Mutex<Option<BTreeMap<String, Revision>>>,
 }
 
+/// The generation and the metageneration.
+type Revision = (u64, u64);
 impl State {
-    fn metageneration(&self, key: &str) -> Option<u64> {
-        let numbers = self.metagenerations.lock().unwrap();
-        Some(numbers.as_ref()?.get(key).copied().unwrap_or(1))
+    fn revision(&self, key: &str) -> Option<Revision> {
+        let revisions = self.revisions.lock().unwrap();
+        Some(revisions.as_ref()?.get(key).copied().unwrap_or((1, 1)))
+    }
+    fn revise(&self, key: &str, change: impl FnOnce(Revision) -> Revision) {
+        if let Some(revision) = self.revision(key) {
+            let mut revisions = self.revisions.lock().unwrap();
+            let revisions = revisions.as_mut().unwrap();
+            revisions.insert(key.to_owned(), change(revision));
+        }
     }
 }
 
@@ -386,14 +396,12 @@ fn respond(
                 let time = aws_smithy_types::DateTime::from_secs(object.modified)
                     .fmt(aws_smithy_types::date_time::Format::DateTime)
                     .unwrap();
-                let metageneration = state.metageneration(key).map(|number| {
-                    format!(
-                        "<Generation>{time}</Generation><MetaGeneration>{number}</MetaGeneration>"
-                    )
+                let revision = state.revision(key).map(|(generation, count)| {
+                    format!("<Generation>{generation}</Generation><MetaGeneration>{count}</MetaGeneration>")
                 });
-                let metageneration = metageneration.unwrap_or_default();
+                let revision = revision.unwrap_or_default();
                 out += &format!(
-                    "<Contents><Key>{key}</Key>{metageneration}<Size>{}</Size><ETag>{}</ETag><LastModified>{time}</LastModified></Contents>",
+                    "<Contents><Key>{key}</Key>{revision}<Size>{}</Size><ETag>{}</ETag><LastModified>{time}</LastModified></Contents>",
                     object.bytes.len(),
                     object.etag().replace('"', "&quot;"),
                 );
@@ -457,6 +465,9 @@ fn respond(
             let google = state.google.load(Ordering::Relaxed);
             if !google || source != Some(&key) {
                 object.modified = now;
+                state.revise(&key, |(generation, _)| (generation + 1, 1));
+            } else {
+                state.revise(&key, |(generation, count)| (generation, count + 1));
             }
             object.parts = false;
             if headers
@@ -490,6 +501,7 @@ fn respond(
                 metadata: metadata(),
             };
             let etag = object.etag();
+            state.revise(&key, |(generation, _)| (generation + 1, 1));
             objects.insert(key, object);
             reply_and_stay(socket, 200, &[date, ("ETag".into(), etag)], b"", false);
         }
@@ -512,8 +524,9 @@ fn respond(
                 fields.push(("Content-Range".into(), shown));
             }
             if state.google.load(Ordering::Relaxed) {
-                let number = state.metageneration(&key).unwrap_or(1);
-                fields.push(("x-goog-metageneration".into(), number.to_string()));
+                let (generation, count) = state.revision(&key).unwrap_or((1, 1));
+                fields.push(("x-goog-generation".into(), generation.to_string()));
+                fields.push(("x-goog-metageneration".into(), count.to_string()));
             }
             for (name, value) in &object.metadata {
                 fields.push((format!("x-amz-meta-{name}"), value.clone()));
@@ -577,7 +590,7 @@ impl Store {
             refused: AtomicUsize::new(usize::MAX),
             only: Mutex::default(),
             google: AtomicBool::new(false),
-            metagenerations: Mutex::default(),
+            revisions: Mutex::default(),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let address = format!("http://{}", listener.local_addr().unwrap());
@@ -670,7 +683,7 @@ impl Store {
             .env("SYQ_TEST_LOCAL_HASHES", self.path("hashes"))
             .current_dir(self.temp.path());
         // No other service tells that.
-        if self.state.metagenerations.lock().unwrap().is_some() {
+        if self.state.revisions.lock().unwrap().is_some() {
             let known = format!("{}=storage.googleapis.com", self.address);
             command.env("SYQ_TEST_S3_KNOWN_AS", known);
         }
@@ -838,13 +851,14 @@ fn new_metadata_that_no_listing_shows_is_asked_about() {
     }
 }
 
-/// The listings of Google Cloud Storage show how often an object was given metadata. So a
-/// copy that needs the metadata to match asks only about objects where that has changed.
+/// The listings of Google Cloud Storage show which version of an object is there, and how
+/// often that was given metadata. So a copy that needs the metadata to match asks only about
+/// objects where one of them has changed.
 #[test]
 fn new_metadata_that_a_listing_shows_is_asked_about_once() {
     let store = Store::new();
     store.state.google.store(true, Ordering::Relaxed);
-    *store.state.metagenerations.lock().unwrap() = Some(BTreeMap::new());
+    *store.state.revisions.lock().unwrap() = Some(BTreeMap::new());
     store.files(40);
     assert_eq!(asked(&store.upload(&[BULK_LIMIT]), "PUT"), 40);
     store.wait(60);
@@ -852,51 +866,60 @@ fn new_metadata_that_a_listing_shows_is_asked_about_once() {
     // What was asked about single files, or done to them.
     let about_files = || {
         let log = store.state.log.lock().unwrap();
-        let about = log
-            .iter()
-            .filter(|request| request.contains(" backup/tree/0"));
-        about.cloned().collect::<Vec<_>>()
+        let files = log.iter().filter(|it| it.contains(" backup/tree/0"));
+        files.cloned().collect::<Vec<_>>()
     };
-    // Another client gives an object other metadata, which leaves its time and ETag.
-    let retouch = |mtime: i64, number: u64| {
-        store.edit("backup/tree/00007", |object| {
+    const KEY: &str = "backup/tree/00007";
+    let (head, copy) = ("HEAD backup/tree/00007", "COPY backup/tree/00007");
+    // Another client gives an object other metadata, which leaves its time and ETag. Or it
+    // gives a folder another name, and the one that is there now has such an object.
+    type Revise = fn(Revision) -> Revision;
+    let other_metadata: Revise = |(generation, count)| (generation, count + 1);
+    let other_folder: Revise = |(generation, count)| (generation + 1, count);
+    let retouch = |mtime: i64, change: Revise| {
+        store.edit(KEY, |object| {
             let mtime = mtime.to_string();
             object.metadata.insert("syq-mtime".into(), mtime);
         });
-        let mut numbers = store.state.metagenerations.lock().unwrap();
-        let key = "backup/tree/00007".to_owned();
-        numbers.as_mut().unwrap().insert(key, number);
+        store.state.revise(KEY, change);
     };
 
     assert_eq!(asked(&download(), "GET"), 40);
     download();
     assert!(about_files().is_empty(), "{:?}", about_files());
-    retouch(5, 2);
-    // Nothing else of it is needed here.
-    store.download();
-    assert!(about_files().is_empty(), "{:?}", about_files());
-    download();
-    assert_eq!(about_files(), ["HEAD backup/tree/00007"]);
-    assert_eq!(time(&store.path("out/00007")), 5);
-    download();
-    assert!(about_files().is_empty(), "{:?}", about_files());
+    for (mtime, change) in [(5, other_metadata), (6, other_folder)] {
+        retouch(mtime, change);
+        // Nothing else of it is needed here.
+        store.download();
+        assert!(about_files().is_empty(), "{:?}", about_files());
+        download();
+        assert_eq!(about_files(), [head]);
+        assert_eq!(time(&store.path("out/00007")), mtime);
+        download();
+        assert!(about_files().is_empty(), "{:?}", about_files());
+    }
 
     // An upload's response doesn't tell all that a listing has to show. What gets other
     // metadata is looked at again right before.
-    let (head, copy) = ("HEAD backup/tree/00007", "COPY backup/tree/00007");
     store.upload(&TIMES);
     let about = about_files();
     assert_eq!(about.len(), 42, "{about:?}");
     assert!(about.contains(&copy.to_owned()), "{about:?}");
     let sent = 1_700_000_007.to_string();
-    assert_eq!(store.stored("backup/tree/00007", "syq-mtime"), sent);
+    assert_eq!(store.stored(KEY, "syq-mtime"), sent);
     store.wait(60);
     store.upload(&TIMES);
     only_lists(&store.upload(&TIMES));
-    retouch(6, 3);
-    store.upload(&TIMES);
-    assert_eq!(about_files(), [head, head, copy]);
-    assert_eq!(store.stored("backup/tree/00007", "syq-mtime"), sent);
+    for (mtime, change) in [(7, other_metadata), (8, other_folder)] {
+        retouch(mtime, change);
+        store.upload(&TIMES);
+        assert_eq!(about_files(), [head, head, copy]);
+        assert_eq!(store.stored(KEY, "syq-mtime"), sent);
+    }
+    // That is new to a download, too.
+    download();
+    assert_eq!(about_files(), [head]);
+    assert_eq!(time(&store.path("out/00007")), 1_700_000_007);
 }
 
 /// A download from a distant service starts with many requests. Each needs a

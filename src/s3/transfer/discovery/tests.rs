@@ -80,7 +80,7 @@ impl Store for Bucket {
                 last_modified: None,
                 etag: None,
                 storage_class: None,
-                metageneration: None,
+                revision: None,
             })
             .collect();
         let next = matching.next().map(|_| entries.last().unwrap().key.clone());
@@ -97,7 +97,7 @@ impl Store for Bucket {
                     last_modified: None,
                     etag: None,
                     storage_class: None,
-                    metageneration: None,
+                    revision: None,
                 },
             );
         }
@@ -1267,7 +1267,7 @@ impl Store for R2Order {
                 last_modified: None,
                 etag: None,
                 storage_class: None,
-                metageneration: None,
+                revision: None,
             })
             .collect();
         let next = matching.next().map(|_| entries.last().unwrap().key.clone());
@@ -1506,7 +1506,7 @@ fn a_short_complete_listing_settles_every_key() {
         last_modified: None,
         etag: None,
         storage_class: None,
-        metageneration: None,
+        revision: None,
     };
     for (objects, expected) in [
         (&[][..], [Listed::Absent, Listed::Absent]),

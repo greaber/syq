@@ -340,7 +340,7 @@ fn read_by_sdk(
             etag: object.e_tag().map(str::to_owned),
             storage_class: object.storage_class().cloned(),
             // The SDK does not tell.
-            metageneration: None,
+            revision: None,
         });
     }
     let prefixes = response.common_prefixes().iter().map(|prefix| {

@@ -144,7 +144,7 @@ impl Store for Memory {
                     last_modified: None,
                     etag: None,
                     storage_class: None,
-                    metageneration: None,
+                    revision: None,
                 });
                 cursor = Bound::Excluded(key.clone());
             }
@@ -335,7 +335,7 @@ async fn partial_listing_and_output_failures_propagate() {
                     last_modified: None,
                     etag: None,
                     storage_class: None,
-                    metageneration: None,
+                    revision: None,
                 }],
                 next: Some("next".into()),
                 ..Page::default()
@@ -381,7 +381,7 @@ async fn malformed_pages_fail() {
                         last_modified: None,
                         etag: None,
                         storage_class: None,
-                        metageneration: None,
+                        revision: None,
                     }],
                     ..Page::default()
                 }
@@ -469,7 +469,7 @@ async fn unordered_stores_do_not_apply_exact_key_shortcut() {
                     last_modified: None,
                     etag: None,
                     storage_class: None,
-                    metageneration: None,
+                    revision: None,
                 }],
                 next: token.is_none().then(|| "next".into()),
                 ..Page::default()
@@ -1106,7 +1106,7 @@ fn a_late_children_page_out_of_order_fails_a_divided_walk() {
         last_modified: None,
         etag: None,
         storage_class: None,
-        metageneration: None,
+        revision: None,
     };
     // The first listing stopped where it handed `t/z` over; that part has
     // finished when the children it asked for arrive.
@@ -1153,7 +1153,7 @@ fn walks_that_cannot_burst_keep_no_sample() {
                 last_modified: None,
                 etag: None,
                 storage_class: None,
-                metageneration: None,
+                revision: None,
             })
             .collect(),
         prefixes: Vec::new(),
@@ -1440,7 +1440,7 @@ async fn an_empty_page_settles_nothing_about_a_skipped_key() {
                     last_modified: None,
                     etag: None,
                     storage_class: None,
-                    metageneration: None,
+                    revision: None,
                 })
                 .collect(),
             prefixes: prefixes.iter().map(|p| (*p).to_owned()).collect(),

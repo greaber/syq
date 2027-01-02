@@ -52,7 +52,7 @@ impl Stored {
             last_modified: None,
             etag: None,
             storage_class: None,
-            metageneration: None,
+            revision: None,
         };
         let known = None;
         Self { object, known }

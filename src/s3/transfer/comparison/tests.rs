@@ -94,7 +94,7 @@ fn listed(key: &str, service: &Service) -> listing::engine::Entry {
         last_modified: None,
         etag: Some("\"object\"".into()),
         storage_class: None,
-        metageneration: None,
+        revision: None,
     }
 }
 
@@ -313,7 +313,7 @@ async fn slow_writes_do_not_have_compared_contents_fetched_twice() {
                     metadata: None,
                     checksums: Default::default(),
                     mtime: 1,
-                    metageneration: None,
+                    revision: None,
                 };
                 let existing = root.metadata_optional(&path)?.unwrap();
                 let check = engine.verify_download(&root, &path, &object, &existing, false);

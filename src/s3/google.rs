@@ -49,7 +49,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fmt::Write as _,
-    num::NonZeroU16,
+    num::NonZeroU64,
     sync::{Arc, Mutex},
 };
 
@@ -418,18 +418,40 @@ impl Storable for Versioned {
     type Storer = StoreReplace<Self>;
 }
 
-/// The header that carries [`metageneration`] to the SDK, which has no field for that.
-const PARTS: &str = "x-amz-mp-parts-count";
-
-/// Which metadata an object has: how often its version was given any. Only an object of
-/// Google has this, and only a request with its address learns it. `parts` is the answer's
-/// number of parts, which [`Answers`] makes negative for this. Google never tells that
-/// number, and it is not negative elsewhere.
-pub(super) fn metageneration(parts: Option<i32>) -> Option<NonZeroU16> {
-    u16::try_from(-i64::from(parts?))
-        .ok()
-        .and_then(NonZeroU16::new)
+/// Tells each version of an object from all others, and how often that one was given
+/// metadata. Only an object of Google has this. Listings show it, and the answers to
+/// requests with Google's own address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Revision(NonZeroU64);
+impl Revision {
+    /// Google's numbers, as they are written.
+    pub fn new(generation: &str, metageneration: &str) -> Self {
+        let text = format!("{generation} {metageneration}");
+        Self::from_bytes(
+            *blake3::hash(text.as_bytes())
+                .as_bytes()
+                .first_chunk()
+                .unwrap(),
+        )
+        .unwrap_or(Self(NonZeroU64::MAX))
+    }
+    /// What an answer told by way of [`Answers`]: the SDK calls it when an object `expires`.
+    pub fn told(expires: Option<&str>) -> Option<Self> {
+        let (generation, metageneration) = expires?.strip_prefix(REVISION)?.split_once(' ')?;
+        Some(Self::new(generation, metageneration))
+    }
+    /// None is for eight zeros.
+    pub fn from_bytes(bytes: [u8; 8]) -> Option<Self> {
+        NonZeroU64::new(u64::from_le_bytes(bytes)).map(Self)
+    }
+    pub fn to_bytes(this: Option<Self>) -> [u8; 8] {
+        this.map_or(0, |it| it.0.get()).to_le_bytes()
+    }
 }
+/// The header that carries it to the SDK, which has no field for it, and how that starts
+/// then. Google sends nothing under this name.
+const EXPIRES: &str = "x-amz-expiration";
+const REVISION: &str = "google revision ";
 
 /// Gives headers of Google's answers the names that they have for S3. It calls the class of
 /// an object by its own name in any case, and others in answers to its own form.
@@ -473,6 +495,13 @@ impl Intercept for Answers {
             return Err(format!("the Metadata of the object has an unreadable {name}").into());
         }
         let mut named = Vec::new();
+        let counts = (headers.get("x-goog-generation")).zip(headers.get("x-goog-metageneration"));
+        if let Some((generation, metageneration)) = counts {
+            named.push((
+                EXPIRES.into(),
+                format!("{REVISION}{generation} {metageneration}"),
+            ));
+        }
         for (name, value) in headers.iter() {
             if let Some(name) = name.strip_prefix("x-goog-meta-") {
                 named.push((format!("x-amz-meta-{name}"), value.to_owned()));
@@ -480,8 +509,6 @@ impl Intercept for Answers {
                 named.push(("x-amz-storage-class".into(), value.to_owned()));
             } else if name == "x-goog-generation" && versioned {
                 named.push(("x-amz-version-id".into(), value.to_owned()));
-            } else if name == "x-goog-metageneration" {
-                named.push((PARTS.into(), format!("-{value}")));
             } else if name == "x-goog-hash" {
                 let sums = value
                     .split(',')

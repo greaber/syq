@@ -425,7 +425,7 @@ mod follower {
                     last_modified: None,
                     etag: None,
                     storage_class: None,
-                    metageneration: None,
+                    revision: None,
                 })
                 .collect();
             let more = entries.last().is_some_and(|last| {
