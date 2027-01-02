@@ -1254,7 +1254,8 @@ impl Engine {
         loop {
             let before = expects.clone();
             match self.copy_as_planned(job, listed, lost, &mut expects).await {
-                Err(error) if !lost && error.is::<Superseded>() => {
+                // What someone else has created is not to be replaced if the target must be new.
+                Err(error) if !lost && !self.target_is_new() && error.is::<Superseded>() => {
                     (lost, listed, expects) = (true, Listed::Unknown, None);
                 }
                 // If nothing has changed, the refusal has another reason, and the next one is the

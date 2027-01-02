@@ -13,6 +13,7 @@ use super::{
     cancel, client,
     condition::Condition,
     google,
+    listing::engine::Entry,
     metadata_copy::copy_source,
     Options,
 };
@@ -310,28 +311,50 @@ pub(super) struct Uploaded<'a> {
 }
 /// Look whether the object of a completed upload is there, and fail if not.
 pub(super) async fn is_there(client: &Client, bucket: &str, uploaded: Uploaded<'_>) -> Result<()> {
-    let head = client::head_output(client, bucket, uploaded.key, None).await;
-    let head = head.context(
-        "cannot tell whether the uploaded object is there, which takes permission to read it",
-    )?;
-    let is = |head: &HeadObjectOutput| {
-        let bare = |etag: Option<&str>| etag.map(|etag| etag.trim_matches('"').to_owned());
-        let (there, ours) = (bare(head.e_tag()), bare(uploaded.etag));
-        let length = |etag: &Option<String>| etag.as_ref().map_or(0, String::len);
-        if length(&there) == length(&ours) && there.is_some() {
-            return there == ours;
-        }
-        // Not every service may use the same kind of ETag for both answers. The same hash of the
-        // contents will do then.
-        let same = |name: &str| {
-            let ours = uploaded.metadata.get(name);
-            ours.is_some() && head.metadata().and_then(|there| there.get(name)) == ours
-        };
-        let size = head.content_length().and_then(|n| u64::try_from(n).ok());
-        size == Some(uploaded.size) && ["syq-blake3", "syq-hash"].into_iter().any(same)
+    let bare = |etag: Option<&str>| {
+        let etag = etag.map(|etag| etag.trim_matches('"').to_owned());
+        etag.filter(|etag| !etag.is_empty())
     };
-    anyhow::ensure!(head.as_ref().is_some_and(is), Superseded);
+    let ours = bare(uploaded.etag);
+    let is = match client::head_output(client, bucket, uploaded.key, None).await {
+        Ok(head) => head.is_some_and(|head| match (bare(head.e_tag()), &ours) {
+            (Some(there), Some(ours)) => there == *ours,
+            // If a service leaves it out, the same hash of the contents will do.
+            _ => uploaded.has_contents_of(&head),
+        }),
+        // Syq may still be allowed to list what it may not read.
+        Err(error) => {
+            let store = super::listing::S3 {
+                client: client.clone(),
+                bucket: bucket.into(),
+                divides: false,
+            };
+            let page = store.first_keys(uploaded.key).await.ok();
+            let is = page.and_then(|page| {
+                let is = |entry: &&Entry| entry.key == uploaded.key;
+                match page.entries.iter().find(is) {
+                    Some(entry) => Some(bare(entry.etag.as_deref())? == ours?),
+                    None => page.complete.then_some(false),
+                }
+            });
+            is.ok_or_else(|| error.context("cannot tell whether the uploaded object is there, which takes permission to read or list it"))?
+        }
+    };
+    anyhow::ensure!(is, Superseded);
     Ok(())
+}
+impl Uploaded<'_> {
+    fn has_contents_of(&self, head: &HeadObjectOutput) -> bool {
+        let Some(there) = head.metadata() else {
+            return false;
+        };
+        let same = |name: &str| {
+            let ours = self.metadata.get(name);
+            ours.is_some() && there.get(name) == ours
+        };
+        head.content_length().and_then(|n| u64::try_from(n).ok()) == Some(self.size)
+            && (same("syq-blake3") || same("syq-hash") && same("syq-hash-algorithm"))
+    }
 }
 
 /// Whether the service could not complete an upload because it does not have one of the

@@ -3171,7 +3171,8 @@ impl Engine {
     }
     /// Send a file once more that is not there, as a new upload. That counts from now on.
     async fn send_anew(self: &Arc<Self>, lost: Refused) -> Result<Outcome> {
-        if !lost.error.is::<multipart::Superseded>() {
+        // What someone else has created is not to be replaced if the target must be new.
+        if !lost.error.is::<multipart::Superseded>() || self.target_is_new() {
             return Err(lost.error);
         }
         if self.authorization.is_some() {
