@@ -881,10 +881,12 @@ fn new_metadata_that_a_listing_shows_is_asked_about_once() {
     download();
     assert!(about_files().is_empty(), "{:?}", about_files());
 
-    // An upload's response doesn't tell all that a listing has to show.
-    let again = store.upload(&TIMES);
-    let asked_and_copied = |counts| (asked(counts, "HEAD"), asked(counts, "COPY"));
-    assert_eq!(asked_and_copied(&again), (40, 1), "{again:?}");
+    // An upload's response doesn't tell all that a listing has to show. What gets other
+    // metadata is looked at again right before.
+    let (head, copy) = ("HEAD backup/tree/00007", "COPY backup/tree/00007");
+    store.upload(&TIMES);
+    let about = about_files();
+    assert_eq!((about.len(), &*about[41]), (42, copy), "{about:?}");
     let sent = 1_700_000_007.to_string();
     assert_eq!(store.stored("backup/tree/00007", "syq-mtime"), sent);
     store.wait(60);
@@ -892,8 +894,7 @@ fn new_metadata_that_a_listing_shows_is_asked_about_once() {
     only_lists(&store.upload(&TIMES));
     retouch(6, 3);
     store.upload(&TIMES);
-    let about = ["HEAD backup/tree/00007", "COPY backup/tree/00007"];
-    assert_eq!(about_files(), about);
+    assert_eq!(about_files(), [head, head, copy]);
     assert_eq!(store.stored("backup/tree/00007", "syq-mtime"), sent);
 }
 
