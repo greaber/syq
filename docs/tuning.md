@@ -366,8 +366,8 @@ stops sending as soon as it hears that. An upload that keeps existing files,
 refuses to replace them or updates them in place doesn't send its files this
 early, nor does one to a server where something else [was faster than
 UDP](server-tuning.md#make-tcp-reachable) within the last day. If the files need
-more than about ten seconds or take long to read, syq sends only some of them
-like this, and the rest as it would otherwise.
+more than about ten seconds, syq sends only some of them like this, and the rest as
+it would otherwise.
 
 No single file may have more than 4 MiB, and fewer files may replace existing
 ones. Files that went to the server along with an earlier request don't count.

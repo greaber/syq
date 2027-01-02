@@ -275,7 +275,7 @@ pub(crate) struct Watched {
     connections: Mutex<Vec<Connection>>,
     /// Those of a login that others can join, and of an ssh that nobody here reads from.
     held: Mutex<Vec<Arc<TcpStream>>>,
-    /// The one of them that the copy's login uses, unless ssh has connected by itself.
+    /// The one of them that the last control session uses, if that is certain.
     login: Mutex<Option<Arc<TcpStream>>>,
     own: Mutex<Vec<OwnConnection>>,
     /// Since when the last one was silent that was lost after a minute (`LOST`). One that
@@ -336,7 +336,7 @@ impl Watched {
         self.held.lock().unwrap().extend(connection);
     }
 
-    /// The copy's login goes over a connection of its ssh, or of somebody else's.
+    /// The control session may use a connection of its ssh, or of somebody else's.
     pub(super) fn is_elsewhere(&self) {
         *self.login.lock().unwrap() = None;
     }

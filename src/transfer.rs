@@ -5229,6 +5229,12 @@ fn run_transfer(
                 spec.early_udp.no_more_files();
             }
             let mut ahead = ahead;
+            let reader = || {
+                let roots = source_roots.get().expect("source roots registered").clone();
+                let send_budget = None;
+                let role = ConnectionRole::SourceWorker { roots, send_budget };
+                src_ep.connect_worker(false, role, false, None, sched.worker_setups())
+            };
             let (prepared, fed) = std::thread::scope(|scope| {
                 let end = feeding.as_ref().map(ahead::Feeding::end);
                 let watched = feeding.as_ref().map(|it| it.watch(&progress, scope));
@@ -5239,7 +5245,8 @@ fn run_transfer(
                     let source = source.take()?;
                     let roots = source_roots.get().expect("source roots registered");
                     let thread = std::thread::Builder::new().name("syq-files-ahead".into());
-                    let fed = thread.spawn_scoped(scope, || feeding.run(source, roots, opts));
+                    let fed =
+                        thread.spawn_scoped(scope, || feeding.run(source, roots, opts, &reader));
                     fed.ok()
                 });
                 if let (None, Some(ahead)) = (&fed, &mut ahead) {
@@ -5291,7 +5298,9 @@ fn run_transfer(
                     if done.as_ref().is_some_and(|done| done.unheard) && !fed.is_heard() {
                         spec.distance().note_files_unheard();
                     }
-                    if fed.is_heard() {
+                    // Its answers over UDP can get lost.
+                    let is_done = |done: &DoneAhead| !done.files.is_empty();
+                    if fed.is_heard() || done.as_ref().is_some_and(is_done) {
                         transport_stats.lock().unwrap().push(fed.stats());
                     }
                 }
@@ -5330,8 +5339,8 @@ fn run_transfer(
                         }
                     }
                 }
-                if fed.is_some_and(|fed| fed.is_heard()) {
-                    let count = opts.done_ahead.size().0 as u64;
+                let count = opts.done_ahead.size().0 as u64;
+                if fed.is_some_and(|fed| fed.is_heard() || count > 0) {
                     over_udp_ahead.set(Some(count));
                     if args.verbose >= 2 && !args.quiet {
                         crate::output::diagnostic!(

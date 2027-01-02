@@ -49,6 +49,10 @@ const TRY_FOR: (std::time::Duration, u32) = (std::time::Duration::from_secs(1), 
 const MOST_LEFT: f64 = 10.0;
 /// What is on its way by then still arrives, unless that would need as many seconds as this.
 const MOST_ON_ITS_WAY: f64 = 3.0;
+/// What one reader may take for what goes together. With a slower source, so many others read
+/// instead of it, as workers would.
+const FAST_ENOUGH: std::time::Duration = std::time::Duration::from_millis(3);
+const READERS: usize = 16;
 /// How much of them goes together.
 const CHUNK_FILES: usize = 32;
 const CHUNK_BYTES: u64 = 128 << 10;
@@ -305,26 +309,33 @@ impl Chosen {
             });
             let all = self.files.iter();
             sent.extend(all.map(|it| (it.index, it.entry.identity(), it.entry.size)));
-            // Only the files within a source can be missing without any harm.
-            let (named, within): (Vec<_>, Vec<_>) =
+            // Only the files within a source can be missing without any harm. But the request
+            // waits for the others here, so this has little time.
+            let (mut named, within): (Vec<_>, Vec<_>) =
                 (self.files.into_iter()).partition(|file| file.entry.path.is_empty());
             let (mut read, began) = (Vec::new(), std::time::Instant::now());
+            let mut count = 0;
             for chunk in chunks(&named) {
-                let (files, is_complete) = read_files(chunk, &self.wanted, src, sources, opts)?;
-                read.push(files);
-                // The request waits for these, and workers read others faster.
-                if !is_complete || began.elapsed() > crate::fsops::LISTED_READING {
+                let one = read_files(chunk, &self.wanted, src, sources, opts);
+                ensure!(!one.lacks_source, "a source was not read");
+                count += one.count;
+                read.push(one.files);
+                if one.count < chunk.len() || began.elapsed() > crate::fsops::LISTED_READING {
                     break;
                 }
             }
+            named.drain(..count);
+            named.extend(within);
             feed = Some(Feed {
                 way,
                 read,
-                left: within,
+                left: named,
                 wanted: self.wanted,
             });
         } else {
-            (files, _) = read_files(&self.files, &self.wanted, src, sources, opts)?;
+            let read = read_files(&self.files, &self.wanted, src, sources, opts);
+            ensure!(!read.lacks_source, "a source was not read");
+            files = read.files;
             let entries = self.files.iter().map(|it| (it.index, &it.entry));
             let entries: HashMap<_, _> = entries.collect();
             let of = |file: &FileAhead| {
@@ -355,26 +366,36 @@ impl Chosen {
     }
 }
 
-/// Read these, except what has changed or there was no time for. An error if a source that
-/// is a file could not be read. Tells whether there was time for all of them.
+/// What was read of some files.
+struct ReadFiles {
+    files: Vec<FileAhead>,
+    /// How many there was time for. What has changed is not among the files.
+    count: usize,
+    /// A source that is a file itself could not be read.
+    lacks_source: bool,
+}
+
 fn read_files(
     chosen: &[ChosenFile],
     wanted: &ContentsAhead,
     src: &mut dyn Conn,
     sources: &[RegisteredSourceRoot],
     opts: &Opts,
-) -> Result<(Vec<FileAhead>, bool)> {
-    if chosen.is_empty() {
-        return Ok((Vec::new(), true));
-    }
+) -> ReadFiles {
     let listed = chosen.iter();
     let listed: Vec<_> = listed
         .map(|file| (&sources[file.source].selection, &file.entry))
         .collect();
     // What fails here is reported when it is read in its turn.
-    let read = src.read_listed(&listed, wanted).unwrap_or_default();
-    let is_complete = read.len() == chosen.len();
-    let mut files = Vec::with_capacity(read.len());
+    let read = match listed.is_empty() {
+        true => Vec::new(),
+        false => src.read_listed(&listed, wanted).unwrap_or_default(),
+    };
+    let mut all = ReadFiles {
+        files: Vec::with_capacity(read.len()),
+        count: read.last().map_or(0, |(place, _)| place + 1),
+        lacks_source: false,
+    };
     for (place, block) in read {
         let ChosenFile { index, entry, .. } = &chosen[place];
         let block = block.filter(|block| {
@@ -382,19 +403,19 @@ fn read_files(
                 && !opts.source_changed(entry, block.source.as_ref())
         });
         let Some(block) = block else {
-            ensure!(!entry.path.is_empty(), "a source was not read");
+            all.lacks_source |= entry.path.is_empty();
             continue;
         };
         let mut meta = opts.metadata_for(&entry.path, entry);
         meta.mode = file_mode(opts, &entry.path, entry);
-        files.push(FileAhead {
+        all.files.push(FileAhead {
             index: *index,
             data: block.data,
             hash: block.hash,
             meta,
         });
     }
-    Ok((files, is_complete))
+    all
 }
 
 /// `files` in the order that they are in, as many at once as go together.
@@ -411,6 +432,65 @@ fn chunks(files: &[ChosenFile]) -> impl Iterator<Item = &[ChosenFile]> {
         rest = left;
         (!chunk.is_empty()).then_some(chunk)
     })
+}
+
+/// What is left to read, for one or several who do that.
+struct Reading<'a> {
+    left: Mutex<std::collections::VecDeque<&'a [ChosenFile]>>,
+    wanted: &'a ContentsAhead,
+    sources: &'a [RegisteredSourceRoot],
+    opts: &'a Opts,
+}
+
+impl Reading<'_> {
+    /// Divide what is left among so many readers. Returns how many of them have work.
+    fn share_among(&self, readers: usize) -> usize {
+        let mut left = self.left.lock().unwrap();
+        let files: usize = left.iter().map(|chunk| chunk.len()).sum();
+        let each = files.div_ceil(readers).clamp(1, CHUNK_FILES);
+        *left = left.iter().flat_map(|chunk| chunk.chunks(each)).collect();
+        left.len().min(readers)
+    }
+
+    /// Read what goes together next, or a part of it if that takes long. None at the end.
+    fn next(&self, src: &mut dyn Conn) -> Option<Vec<FileAhead>> {
+        let chunk = self.left.lock().unwrap().pop_front()?;
+        let read = read_files(chunk, self.wanted, src, self.sources, self.opts);
+        if (1..chunk.len()).contains(&read.count) {
+            self.left.lock().unwrap().push_front(&chunk[read.count..]);
+        }
+        Some(read.files)
+    }
+}
+
+/// What has been written of the files.
+#[derive(Default)]
+struct Gone {
+    /// What they took on the way after each write, and how much was in them.
+    writes: Vec<(u64, u64)>,
+    /// How much is in those that are being written.
+    next: u64,
+}
+
+impl Gone {
+    /// About how much so many `bytes` on the way are of what is in the files. Most take less on
+    /// the way, but that is known only of those that are written.
+    fn size(&self, bytes: u64) -> u64 {
+        let place = self.writes.partition_point(|(took, _)| *took <= bytes);
+        let (began, before) = match place {
+            0 => (0, 0),
+            place => self.writes[place - 1],
+        };
+        let more = bytes - began;
+        before
+            + match self.writes.get(place) {
+                Some((took, size)) => {
+                    let share = more as f64 / (took - began) as f64;
+                    ((size - before) as f64 * share) as u64
+                }
+                None => more.min(self.next),
+            }
+    }
 }
 
 /// The files that go over UDP while the request to which they belong is on its way.
@@ -452,8 +532,7 @@ impl Feed {
 pub(super) struct Feeding {
     connection: FilesAhead,
     time_to_try: std::time::Duration,
-    /// How much was in the files that are written, and what that took.
-    gone: std::sync::Arc<Mutex<(u64, u64)>>,
+    gone: std::sync::Arc<Mutex<Gone>>,
     /// The others would take too long.
     is_slow: std::sync::Arc<AtomicBool>,
     read: Vec<Vec<FileAhead>>,
@@ -494,19 +573,16 @@ impl Feeding {
         let watch = move || {
             while ended.recv_timeout(std::time::Duration::from_millis(100)) == Err(Timeout) {
                 let (written, arrived) = traffic();
-                // Most take less on the way than in the files.
-                let (gone, took) = *gone.lock().unwrap();
-                let size = |bytes: u64| match took {
-                    0 => bytes as f64,
-                    _ => bytes as f64 * gone as f64 / took as f64,
+                let (written, arrived) = {
+                    let gone = gone.lock().unwrap();
+                    (gone.size(written), gone.size(arrived))
                 };
-                let (written, arrived) = (size(written), size(arrived));
-                progress.draw_ahead(files, all, arrived as u64);
+                progress.draw_ahead(files, all, arrived);
                 let time = began.elapsed();
-                let takes = |bytes: f64| bytes * time.as_secs_f64() / arrived.max(1.0);
-                if time > time_to_try && takes(all as f64 - arrived) > MOST_LEFT {
+                let takes = |bytes: u64| bytes as f64 * time.as_secs_f64() / arrived.max(1) as f64;
+                if time > time_to_try && takes(all.saturating_sub(arrived)) > MOST_LEFT {
                     is_slow.store(true, Relaxed);
-                    if takes(written - arrived) > MOST_ON_ITS_WAY {
+                    if takes(written.saturating_sub(arrived)) > MOST_ON_ITS_WAY {
                         end.take().into_iter().for_each(|end| end());
                     }
                 }
@@ -518,49 +594,117 @@ impl Feeding {
     }
 
     /// Read and send the files. This returns once all of them are on their way, or nobody
-    /// wants any more. The connection is open until the result is dropped.
+    /// wants any more. The connection is open until the result is dropped. `another` gives
+    /// the sources to one more reader.
     pub(super) fn run(
         mut self,
         src: &mut dyn Conn,
         sources: &[RegisteredSourceRoot],
         opts: &Opts,
+        another: &(dyn Fn() -> Result<Box<dyn Conn>> + Sync),
     ) -> FilesAhead {
         let began = std::time::Instant::now();
-        let traffic = self.connection.traffic();
-        let others = chunks(&self.left).map(|it| read_files(it, &self.wanted, src, sources, opts));
+        let (read, left) = (
+            std::mem::take(&mut self.read),
+            std::mem::take(&mut self.left),
+        );
+        let wanted = self.wanted.clone();
+        let reading = Reading {
+            left: Mutex::new(chunks(&left).collect()),
+            wanted: &wanted,
+            sources,
+            opts,
+        };
         let send = || -> Result<()> {
-            let read = self.read.drain(..).map(|files| Ok((files, true)));
-            for files in read.chain(others) {
-                let (files, is_complete) = files?;
-                // None would say that no more come.
-                if !files.is_empty() {
-                    let size: u64 = files.iter().map(|file| file.data.len() as u64).sum();
-                    #[cfg(debug_assertions)]
-                    let _ = crate::fsops::record_test_event(
-                        "SYQ_TEST_CONTENTS_AHEAD",
-                        format_args!("{size}"),
-                    );
-                    std::thread::sleep(AFTER_REQUEST.saturating_sub(began.elapsed()));
-                    self.connection.send(files)?;
-                    let mut gone = self.gone.lock().unwrap();
-                    *gone = (gone.0 + size, traffic().0);
+            for files in read {
+                self.send(files, began)?;
+            }
+            loop {
+                let since = std::time::Instant::now();
+                let Some(files) = reading.next(src) else {
+                    return Ok(());
+                };
+                let is_fast = since.elapsed() <= FAST_ENOUGH;
+                self.send(files, began)?;
+                if !is_fast {
+                    self.send_read_by_several(&reading, another, began)?;
                 }
-                #[cfg(debug_assertions)]
-                match crate::fsops::arriving::test_arrives() {
-                    Some(how) if how == "some" => return Ok(()),
-                    Some(how) if how == "slowly" => std::thread::sleep(self.time_to_try),
-                    _ => {}
-                }
-                // Several workers read faster where it takes this long.
-                if !is_complete || self.is_slow.load(Relaxed) {
+            }
+        };
+        // The answer to the request tells what has come of this.
+        if send().is_ok() || self.is_slow.load(Relaxed) {
+            let _ = self.connection.send(Vec::new());
+        }
+        self.connection
+    }
+
+    fn send_read_by_several(
+        &mut self,
+        reading: &Reading<'_>,
+        another: &(dyn Fn() -> Result<Box<dyn Conn>> + Sync),
+        began: std::time::Instant,
+    ) -> Result<()> {
+        std::thread::scope(|scope| {
+            let (read, files) = std::sync::mpsc::sync_channel(READERS);
+            for _ in 0..reading.share_among(READERS) {
+                let read = read.clone();
+                let reader = move || {
+                    // Without any, the first one goes on.
+                    let Ok(mut src) = another() else {
+                        return;
+                    };
+                    while let Some(files) = reading.next(&mut *src) {
+                        if read.send(files).is_err() {
+                            return;
+                        }
+                    }
+                };
+                if std::thread::Builder::new()
+                    .spawn_scoped(scope, reader)
+                    .is_err()
+                {
                     break;
                 }
             }
-            self.connection.send(Vec::new())
-        };
-        // The answer to the request tells what has come of this.
-        let _ = send();
-        self.connection
+            drop(read);
+            // They end once nobody takes what they have read.
+            for files in files {
+                self.send(files, began)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// An error if no more are to follow.
+    fn send(&mut self, files: Vec<FileAhead>, began: std::time::Instant) -> Result<()> {
+        // None would say that no more come.
+        if files.is_empty() {
+            return Ok(());
+        }
+        let size = files.iter().map(|file| file.data.len() as u64).sum();
+        #[cfg(debug_assertions)]
+        let _ = crate::fsops::record_test_event("SYQ_TEST_CONTENTS_AHEAD", format_args!("{size}"));
+        std::thread::sleep(AFTER_REQUEST.saturating_sub(began.elapsed()));
+        self.gone.lock().unwrap().next = size;
+        self.connection.send(files)?;
+        let (took, _) = self.connection.traffic()();
+        {
+            let mut gone = self.gone.lock().unwrap();
+            let before = gone.writes.last().map_or(0, |(_, size)| *size);
+            gone.writes.push((took, before + size));
+            gone.next = 0;
+        }
+        #[cfg(debug_assertions)]
+        match crate::fsops::arriving::test_arrives() {
+            Some(how) if how == "some" => bail!("no more arrive in this test"),
+            Some(how) if how == "slowly" => std::thread::sleep(self.time_to_try),
+            _ => {}
+        }
+        ensure!(
+            !self.is_slow.load(Relaxed),
+            "the others would take too long"
+        );
+        Ok(())
     }
 }
 
@@ -843,6 +987,26 @@ mod tests {
         assert_eq!(of(&[50 << 10; 5]), [2, 2, 1]);
         // One that is larger goes by itself.
         assert_eq!(of(&[1, 1 << 20, 1 << 20, 1]), [1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn what_has_arrived_is_no_more_than_what_was_sent() {
+        let mut gone = Gone {
+            writes: vec![(2 << 10, 128 << 10)],
+            next: 900 << 10,
+        };
+        let sizes = |gone: &Gone| [0, 1, 2, 17, 2000].map(|bytes| gone.size(bytes << 10) >> 10);
+        // Nothing tells yet how well the next ones compress.
+        assert_eq!(sizes(&gone), [0, 64, 128, 143, 1028]);
+        gone.writes.push((902 << 10, 1028 << 10));
+        gone.next = 0;
+        assert_eq!(sizes(&gone), [0, 64, 128, 143, 1028]);
+        // Nor how well the first ones do.
+        let first = Gone {
+            next: 1000,
+            ..Gone::default()
+        };
+        assert_eq!([0, 10, 2000].map(|bytes| first.size(bytes)), [0, 10, 1000]);
     }
 
     fn entry() -> Entry {

@@ -2494,7 +2494,7 @@ fn files_go_ahead_over_udp_for_a_short_time_only() {
         assert_same(&t, "src", &format!("dst{number}"), false);
         let shown = stderr_of(&output);
         assert!(
-            shown.contains("%  sending  128 KiB/") && shown.contains("files 0/"),
+            shown.contains("%  sending  128 KiB/3.12 MiB") && shown.contains("files 0/800"),
             "{shown:?}"
         );
         let told = String::from_utf8(output.stdout).unwrap();
@@ -2506,10 +2506,11 @@ fn files_go_ahead_over_udp_for_a_short_time_only() {
     }
 }
 
-/// Several workers read a slow source faster than what sends files ahead.
+/// Files that take long to read go ahead as well, as several read them then, also if they are
+/// named one by one.
 #[cfg(debug_assertions)]
 #[test]
-fn files_that_take_long_to_read_are_left_to_workers() {
+fn files_that_take_long_to_read_go_ahead_as_well() {
     let t = Tmp::new();
     for i in 0..400 {
         change(&t, &format!("src/f{i}"), &prng(1000, i), 1_600_000_000);
@@ -2517,33 +2518,26 @@ fn files_that_take_long_to_read_are_left_to_workers() {
     let named: Vec<_> = (0..400).map(|i| format!("src/f{i}")).collect();
     let named: Vec<_> = named.iter().map(String::as_str).collect();
     let fed = t.s("fed");
-    // In this many milliseconds, no more than so many files are read in time.
-    for (read, most) in [("1", 32), ("5", 5)] {
-        for (number, sources) in [&["--srcs-in", "src"][..], &named].into_iter().enumerate() {
-            let to = format!("dst{read}-{number}");
-            fs::create_dir(t.path(&to)).unwrap();
-            let target = t.s(&to);
-            let args = [&["cp", "-vv"], sources, &["--into", &target]].concat();
-            let _ = fs::remove_dir_all(t.path("cache"));
-            let _ = fs::remove_file(&fed);
-            let env = [
-                ("SYQ_TEST_SMALL_READ_MS", read),
-                ("SYQ_TEST_LISTED_READING_MS", "25"),
-                ("SYQ_TEST_CONTENTS_AHEAD", &fed),
-            ];
-            let (output, _) = push_over_udp(&t, &args, &env);
-            assert_output_ok(&output);
-            assert_same(&t, "src", &to, false);
-            let sent = fs::read_to_string(&fed).unwrap_or_default();
-            let sent: usize = sent
-                .lines()
-                .map(|line| line.parse::<usize>().unwrap())
-                .sum();
-            assert!(sent <= most * 1000, "{read} {number}: {sent}");
-            let said = stderr_of(&output);
-            let told = "files went over UDP along with the first request, and ";
-            assert_eq!(said.matches(told).count(), 1, "{said}");
-        }
+    for (number, sources) in [&["--srcs-in", "src"][..], &named].into_iter().enumerate() {
+        let to = format!("dst{number}");
+        fs::create_dir(t.path(&to)).unwrap();
+        let target = t.s(&to);
+        let args = [&["cp"], sources, &["--into", &target]].concat();
+        let _ = fs::remove_dir_all(t.path("cache"));
+        let _ = fs::remove_file(&fed);
+        // Each reader gets so far at once.
+        let env = [
+            ("SYQ_TEST_SMALL_READ_MS", "5"),
+            ("SYQ_TEST_LISTED_READING_MS", "25"),
+            ("SYQ_TEST_CONTENTS_AHEAD", &fed),
+        ];
+        let (output, _) = push_over_udp(&t, &args, &env);
+        assert_output_ok(&output);
+        assert_same(&t, "src", &to, false);
+        let sent = fs::read_to_string(&fed).unwrap();
+        let sent: Vec<usize> = sent.lines().map(|line| line.parse().unwrap()).collect();
+        assert_eq!(sent.iter().sum::<usize>(), 400_000, "{number}: {sent:?}");
+        assert!(sent.iter().all(|size| *size <= 5000), "{number}: {sent:?}");
     }
 }
 
