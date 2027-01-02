@@ -639,6 +639,14 @@ fn assemble_reply(
                     response = Response::Stats(entries);
                     break;
                 }
+                Response::StatsUnread {
+                    entries: batch,
+                    unread,
+                } => {
+                    entries.extend(batch);
+                    response = Response::StatsUnread { entries, unread };
+                    break;
+                }
                 Response::Err(_) | Response::EndpointError(_) => break,
                 _ => bail!("unexpected response in fragmented metadata"),
             }
@@ -646,11 +654,10 @@ fn assemble_reply(
     }
     if let Some((operation, expected)) = expected {
         let actual = match &response {
-            Response::Stats(values) => Some(values.len()),
-            Response::SomeUnread { found, .. } => match &**found {
-                Response::Stats(values) => Some(values.len()),
-                _ => None,
-            },
+            Response::Stats(values)
+            | Response::StatsUnread {
+                entries: values, ..
+            } => Some(values.len()),
             Response::Applied(values) | Response::AppliedInTurns(values, _) => Some(values.len()),
             Response::WidenedDirectories(values) => Some(values.len()),
             _ => None,
@@ -1051,7 +1058,7 @@ pub fn ok(resp: Response, what: &str) -> Result<Response> {
     match resp {
         Response::Err(e) => Err(anyhow!("{what}: {e}")),
         Response::EndpointError(error) => Err(endpoint_error(error)).context(what.to_owned()),
-        Response::SomeUnread { unread, .. } => {
+        Response::StatsUnread { unread, .. } | Response::BatchPlanUnread { unread, .. } => {
             let (_, error) = unread.into_iter().next().context("nothing was unread")?;
             Err(endpoint_error(error)).context(what.to_owned())
         }

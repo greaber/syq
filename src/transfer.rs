@@ -9528,6 +9528,10 @@ fn scan_into_planner(
     Ok(())
 }
 
+fn leads_to(link: &[u8], target: &[u8]) -> String {
+    format!("{}, where {} leads", display(target), display(link))
+}
+
 /// If `entry` is a symlink whose (possibly chained) target is a directory,
 /// return the target path and entry; otherwise return the original pair.
 fn follow_dir_symlink(
@@ -9554,7 +9558,9 @@ fn follow_dir_symlink(
                 .unwrap_or_default();
             join(&parent, &target)
         };
-        match stat_one(conn, &next_path, false)? {
+        // Without an answer, the link may lead to a directory, and must not be replaced.
+        let next = stat_one(conn, &next_path, false);
+        match next.with_context(|| format!("inspect {}", leads_to(path, &next_path)))? {
             Some(e) if e.kind == Kind::Dir => return Ok((next_path, Some(e))),
             Some(e) if e.kind == Kind::Symlink => {
                 cur = e;
@@ -9593,7 +9599,8 @@ fn follow_container_symlink(
         } else {
             join(&parent_path(&current_path), target)
         };
-        match stat_one(conn, &current_path, false)? {
+        let next = stat_one(conn, &current_path, false);
+        match next.with_context(|| format!("inspect {}", leads_to(path, &current_path)))? {
             Some(entry) => current = entry,
             None if allow_missing => return Ok((current_path, None)),
             None => {

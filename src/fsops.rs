@@ -1938,11 +1938,7 @@ impl FsOps {
         } else {
             None
         };
-        let found = Response::BatchPlan {
-            directories: dir_entries,
-            others,
-        };
-        Ok(found.with_unread(unread))
+        Ok(Response::batch_plan(dir_entries, others, unread))
     }
 
     /// The directory a copy to a root found as `entry` writes into, or None
@@ -3245,23 +3241,9 @@ impl FsOps {
             .into_iter()
             .collect();
         }
-        let found = parallel_map_init_in(
-            parallelism,
-            PAR_MIN,
-            paths,
-            || (),
-            |_, p| {
-                let full = resolve(p);
-                let md = if follow {
-                    fs::metadata(&full)
-                } else {
-                    fs::symlink_metadata(&full)
-                };
-                md.ok().map(|md| entry_from_meta(Vec::new(), &full, &md))
-            },
-        );
-        let unread = Vec::new();
-        Lookups { found, unread }
+        let look = |_: &mut (), path: &PathBytes| look_at_operator_path(path, follow);
+        let found = parallel_map_init_in(parallelism, PAR_MIN, paths, || (), look);
+        found.into_iter().collect()
     }
 
     fn prune_lookup(&mut self, paths: &[PathBytes]) -> Result<Vec<Option<Entry>>> {
@@ -3308,7 +3290,7 @@ impl FsOps {
                 } else {
                     let path = resolve(path);
                     let metadata = fs::symlink_metadata(&path)?;
-                    Ok(entry_from_meta(Vec::new(), &path, &metadata))
+                    Ok(entry_from_meta(Vec::new(), &path, &metadata)?)
                 }
             })();
             match result {
@@ -4012,7 +3994,7 @@ enum Lookup {
 /// `unread` by its number.
 pub(crate) struct Lookups {
     pub(crate) found: Vec<Option<Entry>>,
-    pub(crate) unread: Vec<(u32, WireError)>,
+    pub(crate) unread: Unread,
 }
 
 impl FromIterator<Lookup> for Lookups {
@@ -4065,7 +4047,7 @@ fn lookup_with_parent(
 ) -> Lookup {
     look_once(root, parent, path)
         // The directory held open can be gone on a server, and the entry can have been
-        // replaced between two looks at it.
+        // replaced or removed between two looks at it.
         .or_else(|_| {
             *parent = None;
             look_once(root, parent, path)
@@ -4079,20 +4061,28 @@ fn look_once(
     parent: &mut Option<HeldMetadataParent>,
     path: &[u8],
 ) -> Result<Lookup> {
-    let failed = |error: anyhow::Error, is_closed: bool| {
+    let failed = |error: anyhow::Error, is_closed: &dyn Fn() -> bool| {
         let mut causes = error
             .chain()
             .filter_map(|it| it.downcast_ref::<io::Error>());
         match causes.find_map(io::Error::raw_os_error) {
             Some(libc::ENOENT) => Ok(Lookup::Missing),
-            Some(libc::ENOTDIR | libc::ELOOP | libc::ENAMETOOLONG) => Ok(Lookup::Unreachable),
-            Some(libc::EACCES | libc::EPERM) if is_closed => Ok(Lookup::Unreachable),
+            Some(libc::ENOTDIR | libc::ELOOP | libc::ENAMETOOLONG | libc::EILSEQ) => {
+                Ok(Lookup::Unreachable)
+            }
+            // As FAT and SMB answer for what cannot be a name there.
+            Some(libc::EINVAL) if path.iter().any(|it| is_refused_in_names(*it)) => {
+                Ok(Lookup::Unreachable)
+            }
+            Some(libc::EACCES | libc::EPERM) if is_closed() => Ok(Lookup::Unreachable),
             _ => Err(error),
         }
     };
-    // Whether the name itself may not be looked at, rather than anything in its directory.
-    let is_closed =
-        |directory: &File| crate::rooted::metadata_at(directory.as_raw_fd(), c".").is_err();
+    // Whether nothing in this directory may be looked at, rather than just that name.
+    let is_closed = |directory: &File| {
+        crate::rooted::metadata_at(directory.as_raw_fd(), c".")
+            .is_err_and(|error| matches!(error.raw_os_error(), Some(libc::EACCES | libc::EPERM)))
+    };
     let (parent_path, name) = match path.iter().rposition(|byte| *byte == b'/') {
         Some(separator) => (&path[..separator], &path[separator + 1..]),
         None => (&path[..0], path),
@@ -4111,7 +4101,7 @@ fn look_once(
         };
         let directory = match root.open_directory(&relative) {
             Ok(directory) => directory,
-            Err(error) => return failed(error, true),
+            Err(error) => return failed(error, &|| true),
         };
         *parent = Some(HeldMetadataParent {
             root: root.clone(),
@@ -4132,7 +4122,7 @@ fn look_once(
             .and_then(|metadata| rooted_entry(root, &itself, Vec::new(), metadata));
         return entry
             .map(Lookup::Found)
-            .or_else(|error| failed(error, false));
+            .or_else(|error| failed(error, &|| false));
     }
     let metadata = root.metadata_in_directory(directory, name);
     #[cfg(debug_assertions)]
@@ -4140,7 +4130,7 @@ fn look_once(
         metadata.and_then(|found| fail_look_for_test("SYQ_TEST_FAIL_LOOKUP", path).map(|()| found));
     let metadata = match metadata {
         Ok(metadata) => metadata,
-        Err(error) => return failed(error, is_closed(directory)),
+        Err(error) => return failed(error, &|| is_closed(directory)),
     };
     let entry = rooted_entry_in_directory(root, directory, name, Vec::new(), metadata, true);
     #[cfg(debug_assertions)]
@@ -4148,12 +4138,41 @@ fn look_once(
         Kind::Symlink => fail_look_for_test("SYQ_TEST_FAIL_READ_LINK", path).map(|()| found),
         _ => Ok(found),
     });
-    match entry {
-        Ok(entry) => Ok(Lookup::Found(entry)),
-        // It went away between two looks.
-        Err(error) if error_is_kind(&error, io::ErrorKind::NotFound) => Ok(Lookup::Missing),
-        Err(error) => Err(error),
-    }
+    // Even if it has gone by now: another one can have come in its place.
+    entry.map(Lookup::Found)
+}
+
+/// Windows has no names with these, and neither have its filesystems.
+fn is_refused_in_names(byte: u8) -> bool {
+    byte < b' ' || b"\"*:<>?\\|".contains(&byte)
+}
+
+/// Look at this path as the operator gave it, before the copy holds its destination.
+fn look_at_operator_path(path: &PathBytes, follow: bool) -> Lookup {
+    let full = resolve(path);
+    let look = || -> Result<Lookup> {
+        let metadata = match follow {
+            true => fs::metadata(&full),
+            false => fs::symlink_metadata(&full),
+        };
+        let metadata = match metadata {
+            Ok(metadata) => metadata,
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {
+                return Ok(Lookup::Missing);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        #[cfg(debug_assertions)]
+        fail_look_for_test("SYQ_TEST_FAIL_LOOKUP", path)?;
+        let entry = entry_from_meta(Vec::new(), &full, &metadata)?;
+        #[cfg(debug_assertions)]
+        if entry.kind == Kind::Symlink {
+            fail_look_for_test("SYQ_TEST_FAIL_READ_LINK", path)?;
+        }
+        Ok(Lookup::Found(entry))
+    };
+    // As in `lookup_with_parent`.
+    look().or_else(|_| look()).unwrap_or_else(Lookup::Unread)
 }
 
 const PAR_THREADS: usize = 32;

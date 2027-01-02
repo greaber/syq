@@ -38,20 +38,39 @@ impl Copy {
     /// Copy `src` into `dst`, here or to a server, while `fails` is set.
     fn run(&self, command: &[&str], remote: bool, fails: &[(&str, String)]) -> Output {
         let (src, dst) = (self.t.s("src"), self.t.s("dst"));
+        let (from, to) = (src.clone() + "/", dst.clone() + "/");
+        self.run_as(command, remote, fails, (&["--srcs-in", &src], [&from, &to]))
+    }
+
+    /// Copy `file` to `dst`, which can be a directory, or a link to one.
+    fn run_one(&self, command: &[&str], remote: bool, fails: &[(&str, String)]) -> Output {
+        let (file, dst) = (self.t.s("file"), self.t.s("dst"));
+        self.run_as(command, remote, fails, (&[&file], [&file, &dst]))
+    }
+
+    /// `native` is the source for `syq cp`, and `rsync` are both places for `syq rsync`.
+    fn run_as(
+        &self,
+        command: &[&str],
+        remote: bool,
+        fails: &[(&str, String)],
+        (native, [from, to]): (&[&str], [&str; 2]),
+    ) -> Output {
+        let dst = self.t.s("dst");
         let mut run = Command::new(env!("CARGO_BIN_EXE_syq"));
         run.args(command).arg("--no-progress");
         let binary = env!("CARGO_BIN_EXE_syq");
         let rsh = self.rsh.to_str().unwrap();
         match (command[0], remote) {
-            ("rsync", false) => run.args([src + "/", dst + "/"]),
+            ("rsync", false) => run.args([from, to]),
             ("rsync", true) => {
                 run.args(["-e", rsh, "--rsync-path", binary, "--syq-no-tcp"]);
-                run.args([src + "/", format!("host:{dst}/")])
+                run.args([from, &format!("host:{to}")])
             }
-            (_, false) => run.args(["--srcs-in", &src, "--into", &dst]),
+            (_, false) => run.args(native).args(["--into", &dst]),
             (_, true) => {
                 run.args(["--rsh", rsh, "--syq-path", binary, "--no-tcp"]);
-                run.args(["--srcs-in", &src, "--to", "host", "--into", &dst])
+                run.args(native).args(["--to", "host", "--into", &dst])
             }
         };
         run.env("FAKE_REMOTE_HOME", self.t.path("remote-home"))
@@ -99,6 +118,8 @@ fn what_cannot_be_looked_at_is_left_alone() {
                 (false, "SYQ_TEST_FAIL_LOOKUP", EIO),
                 (true, "SYQ_TEST_FAIL_LOOKUP", EIO),
                 (true, "SYQ_TEST_FAIL_READ_LINK", EIO),
+                // It was there, so one look says so and the next doesn't.
+                (true, "SYQ_TEST_FAIL_READ_LINK", "2 0 999"),
                 // It is refused, although its directory can be searched.
                 (false, "SYQ_TEST_FAIL_LOOKUP", "13 0 999"),
             ] {
@@ -189,6 +210,14 @@ fn a_directory_that_cannot_be_looked_at_is_left_alone() {
                 }
             }
             copy.write("src/bad/new", "new", 1_600_000_000);
+            // Nor is it made writable for a while.
+            let deeper = copy.t.path("dst/bad/deeper");
+            fs::set_permissions(&deeper, fs::Permissions::from_mode(0o555)).unwrap();
+            let changed = |path: &Path| {
+                let metadata = path.metadata().unwrap();
+                (metadata.ctime(), metadata.ctime_nsec())
+            };
+            let before = changed(&deeper);
             let bad = copy.t.path("dst/bad");
             fs::set_permissions(&bad, fs::Permissions::from_mode(0o711)).unwrap();
             set_mtime(&bad, 1_400_000_000);
@@ -203,6 +232,8 @@ fn a_directory_that_cannot_be_looked_at_is_left_alone() {
             let metadata = bad.metadata().unwrap();
             let kept = (metadata.mode() & 0o777, metadata.mtime());
             assert_eq!(kept, (0o711, 1_400_000_000), "{case}");
+            assert_eq!(changed(&deeper), before, "{case}");
+            fs::set_permissions(&deeper, fs::Permissions::from_mode(0o755)).unwrap();
             assert!(!bad.join("new").exists(), "{case}");
             assert_eq!(read(&bad.join("file")), b"dst bad/file", "{case}");
             assert_eq!(
@@ -328,6 +359,87 @@ fn files_that_go_along_replace_nothing_that_is_unread() {
             assert_eq!(read(&copy.t.path("dst/b")), expected, "{case}");
             let mode = copy.t.path("dst/b").metadata().unwrap().mode();
             assert_ne!(mode & 0o777, 0, "{case}");
+        }
+    }
+}
+
+/// Nothing can be at the destination under a name that its filesystem can't have. So a
+/// copy of what is there already has nothing to do, and no reason to fail.
+#[test]
+fn a_name_that_cannot_be_there_counts_as_missing() {
+    for (name, error, can_be_there) in [
+        ("a:b", libc::EINVAL, false),
+        ("ab", libc::EINVAL, true),
+        ("ab", libc::EILSEQ, false),
+    ] {
+        for remote in [false, true] {
+            let copy = Copy::new();
+            copy.write(&format!("src/{name}"), "ours", 1_600_000_000);
+            // The name stands for one that is refused.
+            copy.write(&format!("dst/{name}"), "theirs", 1_500_000_000);
+            let fails = lookup(&format!("{error} 0 999"), name);
+            let output = copy.run(&["rsync", "-rt", "--existing"], remote, &fails);
+            let case = format!("{name} {error} {remote}: {}", said(&output));
+            let code = if can_be_there { 23 } else { 0 };
+            assert_eq!(output.status.code(), Some(code), "{case}");
+            assert_eq!(
+                read(&copy.t.path(&format!("dst/{name}"))),
+                b"theirs",
+                "{case}"
+            );
+        }
+    }
+}
+
+/// A file goes into the directory that a link leads to, and otherwise replaces the link.
+/// So it must not replace one if it isn't known where that leads.
+#[test]
+fn a_link_stays_if_what_it_leads_to_cannot_be_looked_at() {
+    let root = unsafe { libc::geteuid() } == 0;
+    // Each link and directory on the way fails once by itself, and the directory above
+    // can be closed without any such help.
+    for (fails, error) in [
+        (None, "denied"),
+        (
+            Some(("SYQ_TEST_FAIL_LOOKUP", "above/directory")),
+            "os error 5",
+        ),
+        (Some(("SYQ_TEST_FAIL_LOOKUP", "middle")), "os error 5"),
+        (Some(("SYQ_TEST_FAIL_READ_LINK", "middle")), "os error 5"),
+    ] {
+        if root && fails.is_none() {
+            continue;
+        }
+        for looks in [999, 1] {
+            for command in [&["rsync", "-t"][..], &["cp", "--follow-dst"]] {
+                for remote in [false, true] {
+                    let copy = Copy::new();
+                    copy.write("file", "ours", 1_600_000_000);
+                    fs::create_dir_all(copy.t.path("above/directory")).unwrap();
+                    copy.link("dst", "middle");
+                    copy.link("middle", "above/directory");
+                    let above = copy.t.path("above");
+                    if fails.is_none() {
+                        fs::set_permissions(&above, fs::Permissions::from_mode(0o000)).unwrap();
+                    }
+                    let fails: Vec<_> = fails
+                        .iter()
+                        .map(|(hook, path)| (*hook, format!("5 0 {looks} {}", copy.t.s(path))))
+                        .collect();
+                    let output = copy.run_one(command, remote, &fails);
+                    fs::set_permissions(&above, fs::Permissions::from_mode(0o755)).unwrap();
+                    let case = format!("{fails:?} {command:?} {remote}: {}", said(&output));
+                    assert_eq!(target(&copy.t.path("dst")), "middle", "{case}");
+                    assert_eq!(target(&copy.t.path("middle")), "above/directory", "{case}");
+                    // One failure is looked at again.
+                    let copied = looks == 1 && !fails.is_empty();
+                    assert_eq!(output.status.success(), copied, "{case}");
+                    assert_eq!(above.join("directory/file").exists(), copied, "{case}");
+                    if !copied {
+                        assert!(case.contains(error), "{case}");
+                    }
+                }
+            }
         }
     }
 }

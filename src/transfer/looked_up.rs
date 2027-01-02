@@ -5,6 +5,7 @@
 //! such an answer only get the error (`conn::ok`).
 
 use super::*;
+use crate::proto::Unread;
 
 #[derive(Clone, Debug)]
 pub(super) enum LookedUp {
@@ -38,18 +39,26 @@ impl LookedUp {
     }
 
     /// The answer without what could not be looked at, and that.
-    pub(super) fn take_apart(answer: Response) -> (Response, Vec<(u32, WireError)>) {
+    pub(super) fn take_apart(answer: Response) -> (Response, Unread) {
         match answer {
-            Response::SomeUnread { found, unread } => (*found, unread),
+            Response::StatsUnread { entries, unread } => (Response::Stats(entries), unread),
+            Response::BatchPlanUnread {
+                directories,
+                others,
+                unread,
+            } => {
+                let found = Response::BatchPlan {
+                    directories,
+                    others,
+                };
+                (found, unread)
+            }
             answer => (answer, Vec::new()),
         }
     }
 
     /// Put both together again.
-    pub(super) fn all(
-        found: Vec<Option<Entry>>,
-        unread: Vec<(u32, WireError)>,
-    ) -> Result<Vec<Self>> {
+    pub(super) fn all(found: Vec<Option<Entry>>, unread: Unread) -> Result<Vec<Self>> {
         let mut all: Vec<_> = found.into_iter().map(Self::from).collect();
         for (index, error) in unread {
             match all.get_mut(index as usize) {
@@ -96,7 +105,7 @@ mod tests {
         let entry = || Some(crate::scan::tests::entry());
         let answer = |unread: &[u32]| {
             let unread = unread.iter().map(|index| (*index, "why".into())).collect();
-            Response::Stats(vec![None, entry(), None]).with_unread(unread)
+            Response::stats(vec![None, entry(), None], unread)
         };
         let letters = |answer| {
             let all = looked_up(answer).unwrap().into_iter();

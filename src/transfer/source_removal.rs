@@ -269,10 +269,10 @@ impl Opts {
                         &format!(
                             "syq: keeping {}: cannot inspect destination {}: {error}",
                             crate::output::display_name(&file.path),
-                            crate::output::display_name(&file.destination)
+                            self.display_target(&file.destination)
                         ),
                         Some("io"),
-                        None,
+                        super::wire_os_kind(error),
                     );
                     continue;
                 }

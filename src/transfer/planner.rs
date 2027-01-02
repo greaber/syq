@@ -8458,6 +8458,9 @@ impl Planner<'_> {
         }
         let fill = self.fill_access();
         self.assert_mutation_root()?;
+        // Nothing is changed beneath what could not be looked at, as nothing goes there.
+        paths.retain(|path| !self.under_blocked_directory(path));
+        let mut unread = std::collections::HashSet::new();
         paths.sort_by(|a, b| {
             a.iter()
                 .filter(|&&c| c == b'/')
@@ -8470,12 +8473,17 @@ impl Planner<'_> {
             a.iter().filter(|&&c| c == b'/').count() == b.iter().filter(|&&c| c == b'/').count()
         }) {
             for chunk in depth.chunks(1000) {
-                let stats = self.stat_many(chunk.to_vec())?;
+                let is_open = |path: &&PathBytes| !Self::under_any(&unread, path, &self.dst_root);
+                let chunk: Vec<_> = chunk.iter().filter(is_open).cloned().collect();
+                let stats = self.stat_many(chunk.clone())?;
                 let directories: Vec<_> = chunk
                     .iter()
                     .zip(stats)
                     .filter_map(|(path, entry)| {
-                        // One that is unread is reported once it is planned.
+                        // It is reported once it is planned.
+                        if let LookedUp::Unread(_) = entry {
+                            unread.insert(path.clone());
+                        }
                         let entry = entry
                             .found()
                             .filter(|entry| entry.kind == Kind::Dir && entry.mode & fill != fill)?;

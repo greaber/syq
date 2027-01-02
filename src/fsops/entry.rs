@@ -2,7 +2,8 @@ use super::*;
 use crate::rooted::HeldParent;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-pub fn entry_from_meta(rel: PathBytes, full: &Path, md: &fs::Metadata) -> Entry {
+/// The entry that `md` is about. It fails if that is a link whose target can't be read.
+pub fn entry_from_meta(rel: PathBytes, full: &Path, md: &fs::Metadata) -> io::Result<Entry> {
     let ft = md.file_type();
     let kind = if ft.is_dir() {
         Kind::Dir
@@ -25,13 +26,11 @@ pub fn entry_from_meta(rel: PathBytes, full: &Path, md: &fs::Metadata) -> Entry 
         }
     };
     let link = if kind == Kind::Symlink {
-        fs::read_link(full)
-            .ok()
-            .map(|t| t.into_os_string().into_vec())
+        Some(fs::read_link(full)?.into_os_string().into_vec())
     } else {
         None
     };
-    Entry {
+    Ok(Entry {
         path: rel,
         kind,
         size: if kind == Kind::File { md.len() } else { 0 },
@@ -52,7 +51,7 @@ pub fn entry_from_meta(rel: PathBytes, full: &Path, md: &fs::Metadata) -> Entry 
         nlink: md.nlink(),
         ctime_nsec: md.ctime_nsec() as u32,
         link,
-    }
+    })
 }
 
 /// The kind of entry with this file type (`S_IFMT` bits).
@@ -205,7 +204,7 @@ pub(crate) fn root_metadata_of(entry: &Entry, len: u64) -> RootMetadata {
 #[cfg(test)]
 pub fn lstat_entry(rel: PathBytes, full: &Path) -> io::Result<Entry> {
     let md = fs::symlink_metadata(full)?;
-    Ok(entry_from_meta(rel, full, &md))
+    entry_from_meta(rel, full, &md)
 }
 
 impl FsOps {

@@ -4710,7 +4710,7 @@ impl FsOps {
                 follow,
             } => self
                 .stat_sources_request(paths, sources.as_deref(), *follow, false)
-                .map(|lookups| Response::Stats(lookups.found).with_unread(lookups.unread)),
+                .map(|lookups| Response::stats(lookups.found, lookups.unread)),
             Request::CheckOperatorDirectory {
                 path,
                 allow_missing,
