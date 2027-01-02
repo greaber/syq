@@ -202,15 +202,28 @@ fn a_move_keeps_its_source_until_the_object_is_there() {
     }
 }
 
-/// The bytes of an attempt that was for nothing are not counted.
+/// The bytes of an attempt that was for nothing are not counted, and neither are those that an
+/// earlier run sent for it.
 #[test]
 fn an_object_that_is_copied_again_counts_once() {
-    for from in [Way::File, Way::SameService, Way::OtherService] {
+    for (from, resumed) in [
+        (Way::File, false),
+        (Way::File, true),
+        (Way::SameService, false),
+        (Way::OtherService, false),
+        (Way::OtherService, true),
+    ] {
         let case = Case::new(from);
+        if resumed {
+            case.faults().throttle_part = Some(2);
+            let output = case.run("mv", &PARTS);
+            assert!(!output.status.success(), "{}", output_text(&output));
+            case.faults().throttle_part = None;
+        }
         case.faults().before_completion = Some(deleted);
         let results = ["--results", "results.json"];
         let output = case.run("mv", &[&PARTS[..], &results].concat());
-        let label = format!("{from:?} {}", output_text(&output));
+        let label = format!("{from:?} {resumed} {}", output_text(&output));
         assert!(output.status.success() && case.is_there(), "{label}");
         let text = std::fs::read_to_string(case.temp.path().join("results.json")).unwrap();
         let last: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
@@ -229,29 +242,40 @@ fn an_object_that_is_copied_again_counts_once() {
     }
 }
 
-/// Another object of the same size and time is not taken for the one that was uploaded.
+/// Another object of the same size and time is not taken for the one that was uploaded. If it has
+/// the same hash, as when someone else has uploaded the same file, it isn't sent again either.
 #[test]
 fn an_object_that_only_looks_the_same_is_another_one() {
-    fn alike(state: &mut State) {
+    fn same_file(state: &mut State) {
         let upload = state.uploads.values().next().unwrap();
-        let mut headers = upload.headers.clone();
-        // Syq trusts such a hash wherever it compares objects.
-        headers.remove("x-amz-meta-syq-blake3");
         // As if uploaded at once.
         let object = Stored {
-            body: vec![b'?'; BIG],
-            headers,
+            body: big(),
+            headers: upload.headers.clone(),
             etag: format!("\"{}\"", "0".repeat(32)),
             last_modified: WRITE_TIME,
         };
         state.objects.insert(target(), object);
     }
+    fn alike(state: &mut State) {
+        same_file(state);
+        let object = state.objects.get_mut(&target()).unwrap();
+        object.body = vec![b'?'; BIG];
+        // Syq trusts such a hash wherever it compares objects.
+        object.headers.remove("x-amz-meta-syq-blake3");
+    }
     for from in [Way::File, Way::SameService, Way::OtherService] {
-        let case = Case::new(from);
-        case.faults().before_completion = Some(alike);
-        let output = case.run("mv", &PARTS);
-        let label = format!("{from:?} {}", output_text(&output));
-        assert!(output.status.success() && case.is_there(), "{label}");
+        for (change, has_hash) in [(same_file as Change, true), (alike, false)] {
+            let case = Case::new(from);
+            case.faults().before_completion = Some(change);
+            let output = case.run("mv", &PARTS);
+            let label = format!("{from:?} {}", output_text(&output));
+            assert!(output.status.success() && case.is_there(), "{label}");
+            // The objects that are copied here have no hash of their own.
+            let same = has_hash && from == Way::File;
+            let expected = if same { (1, 2) } else { (2, 3) };
+            assert_eq!(case.uploads_and_looks(), expected, "{label}");
+        }
     }
 }
 
@@ -276,30 +300,43 @@ fn a_target_that_must_be_new_is_not_sent_again() {
     }
 }
 
-/// If syq may not look, it can't tell, and says what it would need. A source that is to be moved
-/// stays.
+/// A key that may write and list, but not read, will do. If it may do neither, syq can't tell, and
+/// says what it would need. A source that is to be moved stays.
 #[test]
-fn what_syq_may_not_look_for_is_an_error() {
+fn a_listing_shows_what_syq_may_not_read() {
     for verb in ["cp", "mv"] {
-        let case = Case::new(Way::File);
-        case.faults().throttle_part = Some(2);
-        let output = case.run(verb, &PARTS);
-        assert!(!output.status.success(), "{}", output_text(&output));
-        case.faults().throttle_part = None;
-        case.faults().fails_look = true;
-        let output = case.run(verb, &PARTS);
-        let label = format!("{verb} {}", output_text(&output));
-        assert_eq!(output.status.code(), Some(23), "{label}");
-        assert!(
-            label.contains("cannot tell whether the uploaded object is there"),
-            "{label}"
-        );
-        assert!(label.contains("permission to read it"), "{label}");
-        assert!(case.source_is_there(), "{label}");
-        assert!(
-            case.store.state.lock().unwrap().uploads.is_empty(),
-            "{label}"
-        );
+        for (change, may_list) in [
+            (None, true),
+            (Some(deleted as Change), true),
+            (Some(replaced), true),
+            (None, false),
+        ] {
+            let case = Case::new(Way::File);
+            case.faults().throttle_part = Some(2);
+            let output = case.run(verb, &PARTS);
+            assert!(!output.status.success(), "{}", output_text(&output));
+            {
+                let mut faults = case.faults();
+                faults.throttle_part = None;
+                (faults.fails_look, faults.fails_list) = (true, !may_list);
+            }
+            if let Some(change) = change {
+                change(&mut case.store.state.lock().unwrap());
+            }
+            let output = case.run(verb, &PARTS);
+            let changed = change.is_some();
+            let label = format!("{verb} {changed} {may_list} {}", output_text(&output));
+            // Before it sends the file again, syq would have to look what is there.
+            let fine = may_list && !changed;
+            assert_eq!(output.status.success(), fine, "{label}");
+            assert_eq!(case.source_is_there(), verb == "cp" || !fine, "{label}");
+            let advice = label.contains("permission to read or list it");
+            assert_eq!(advice, !may_list, "{label}");
+            assert!(
+                case.store.state.lock().unwrap().uploads.is_empty(),
+                "{label}"
+            );
+        }
     }
 }
 
