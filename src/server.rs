@@ -1619,6 +1619,11 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             destination: None, ..
         } => {}
     }
+    // The client tells from this how many workers fit. A listener that is asked for later does
+    // not count either.
+    let descriptors = is_control
+        .then(crate::resources::Descriptors::current)
+        .flatten();
     // Only a copy's own control connection asks for it, and one with a grant may not.
     let early_udp = asked_for_udp
         .filter(|_| is_control && over_ssh && allow_tcp && checker.is_none())
@@ -1651,9 +1656,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
     // All foreign descriptor claims and their close-on-exec setup are complete
     // before readiness is acknowledged or this connection starts its reader.
     w.write_msg(&Response::HelloOk {
-        descriptors: is_control
-            .then(crate::resources::Descriptors::current)
-            .flatten(),
+        descriptors,
         platform: crate::identity::platform(),
         supports_confined_socket_nodes: crate::identity::supports_confined_socket_nodes(),
         ssh_worker_ticket: if is_control { ssh_worker_ticket } else { None },
