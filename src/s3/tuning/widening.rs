@@ -141,9 +141,8 @@ impl Budget {
         let mut patient = most.fast.is_some();
         tokio::spawn(async move {
             loop {
-                let path = speed();
-                let again = Weak::upgrade(&budget).and_then(|budget| budget.widens(batch, path));
-                let Some(unknown) = again else {
+                let budget = Weak::upgrade(&budget);
+                let Some(unknown) = budget.and_then(|budget| budget.widens(batch, speed())) else {
                     break;
                 };
                 if patient && !unknown {
@@ -181,7 +180,7 @@ impl Budget {
         let widens = after > before;
         if widens {
             // What was seen with fewer requests may have been of others, such as questions.
-            control.policy.restart(true);
+            control.policy.restart(path != Path::Roomy);
             widening.growth = control.policy.growth;
         }
         if after < last {

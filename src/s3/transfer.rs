@@ -8234,7 +8234,10 @@ mod tests {
         assert_eq!(expected("--no-progress").await.0, 256);
         add(0..300, 2 << 20);
         assert_eq!(expected("--no-progress").await.0, 165);
-        for extra in ["--s3-endpoint=https://t3.storage.dev", "--bwlimit=100M"] {
+        for extra in [
+            "--s3-endpoint=https://t3.storage.dev",
+            "--resource-limits=bandwidth=100M",
+        ] {
             assert_eq!(expected(extra).await.0, 32, "{extra}");
         }
         add(0..300, 30 << 20);

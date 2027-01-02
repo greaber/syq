@@ -65,7 +65,10 @@ async fn uploads_double_while_a_long_path_has_room() {
         let counter = moved.clone();
         let speed = speed(PLENTY_SENT, move || counter.load(Relaxed));
         let (began, round) = (Instant::now(), ROUND.as_millis());
-        let has_room = move || room[(began.elapsed().as_millis() / round) as usize];
+        let has_room = move || {
+            let rounds = began.elapsed().as_millis() / round;
+            room.get(rounds as usize).is_some_and(|room| *room)
+        };
         let most = Most {
             fast: Some(150),
             faster: 200,

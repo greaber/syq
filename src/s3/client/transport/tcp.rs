@@ -175,11 +175,11 @@ impl Sockets {
         self.all(crate::conn::sent_without_gaps)
     }
     /// Whether more uploads would be faster. Only Linux tells.
-    pub fn has_room(&self, round: Duration) -> bool {
+    pub fn has_room(&self) -> bool {
         let open = self.0.lock().unwrap();
         let sending: Vec<_> = open.iter().filter_map(crate::conn::sending).collect();
         drop(open);
-        is_roomy(&sending, round)
+        is_roomy(&sending)
     }
     /// The same the other way.
     pub fn received(&self) -> u64 {
@@ -192,15 +192,15 @@ impl Sockets {
 }
 
 /// Whether a path has room, and most connections are held up by how much the service takes at a
-/// time: a `round` trip takes hardly longer than at best, and hardly any of them has lost
-/// something.
-fn is_roomy(sending: &[Sending], round: Duration) -> bool {
-    let count = |is: &dyn Fn(&Sending) -> bool| sending.iter().filter(|one| is(one)).count();
+/// time: for most of them, a round trip takes hardly longer than at best, and hardly any has
+/// lost something.
+fn is_roomy(sending: &[Sending]) -> bool {
+    let count = |is: fn(&Sending) -> bool| sending.iter().filter(|one| is(one)).count();
     let (half, few) = (sending.len() / 2, sending.len() / 16);
     few > 0
-        && count(&|one| one.held) > half
-        && count(&|one| one.longer > round / 10) < half
-        && count(&|one| one.lost) <= few
+        && count(|one| one.held) > half
+        && count(|one| one.crowded) < half
+        && count(|one| one.lost) <= few
 }
 
 /// A connection as the requests that go by it know it, until it is closed.
@@ -886,41 +886,23 @@ mod tests {
     /// the path does not.
     #[test]
     fn a_path_has_room_while_the_service_takes_little_at_a_time() {
-        let round = Duration::from_millis(100);
-        let usual = Sending {
-            longer: Duration::from_millis(3),
-            lost: false,
+        let held = Sending {
             held: true,
+            ..Sending::default()
         };
-        let longer = Duration::from_millis(11);
+        let (mut crowded, mut lost) = (held, held);
+        (crowded.crowded, lost.lost) = (true, true);
         let of = |count: usize, odd: usize, one: Sending| {
-            let mut all = vec![usual; count];
+            let mut all = vec![held; count];
             all[..odd].fill(one);
-            is_roomy(&all, round)
+            is_roomy(&all)
         };
-        assert!(of(16, 0, usual));
-        assert!(!of(15, 0, usual), "too few to tell");
-        for (most, odd) in [
-            (
-                31,
-                Sending {
-                    held: false,
-                    ..usual
-                },
-            ),
-            (31, Sending { longer, ..usual }),
-            (
-                4,
-                Sending {
-                    lost: true,
-                    ..usual
-                },
-            ),
-        ] {
+        assert!(of(16, 0, held));
+        assert!(!of(15, 0, held), "too few to tell");
+        for (most, odd) in [(31, Sending::default()), (31, crowded), (4, lost)] {
             assert!(of(64, most, odd), "{odd:?}");
             assert!(!of(64, most + 1, odd), "{odd:?}");
         }
-        assert!(!Sockets::default().has_room(round));
     }
 
     /// Only what still has something to send shows how that goes.

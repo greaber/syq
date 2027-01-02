@@ -333,28 +333,29 @@ pub(crate) fn tcp_socket_info(stream: &TcpStream) -> Option<TcpSocketStats> {
 }
 
 /// How sending on a connection goes.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Sending {
-    /// How much longer a round trip takes than it did at best.
-    pub longer: std::time::Duration,
+    /// A round trip takes more than a tenth longer than it did at best.
+    pub crowded: bool,
     pub lost: bool,
     /// What the other end takes at a time keeps it from sending faster, or will in a round trip.
     pub held: bool,
 }
-/// The same for a connection that has sent more than a short request and still has something
-/// to send, if this system tells.
+/// The same for a connection that still has something to send, if enough has gone over it to
+/// tell, and this system does.
 #[cfg(target_os = "linux")]
 pub(crate) fn sending(socket: &impl AsRawFd) -> Option<Sending> {
     let (info, length) = linux_info(socket)?;
     // An older system leaves the last of these out.
     let all = std::mem::offset_of!(libc::tcp_info, tcpi_snd_wnd) + size_of::<u32>();
-    let sends = length >= all && info.tcpi_bytes_acked > 10_000 && info.tcpi_notsent_bytes > 0;
-    sends.then(|| {
+    let lost = info.tcpi_total_retrans > 0;
+    let tells = lost || info.tcpi_bytes_acked > 10_000;
+    (length >= all && info.tcpi_notsent_bytes > 0 && tells).then(|| {
         let longer = info.tcpi_rtt.saturating_sub(info.tcpi_min_rtt);
         let at_a_time = u64::from(info.tcpi_snd_cwnd) * u64::from(info.tcpi_snd_mss);
         Sending {
-            longer: std::time::Duration::from_micros(longer.into()),
-            lost: info.tcpi_total_retrans > 0,
+            crowded: longer > info.tcpi_min_rtt / 10,
+            lost,
             held: u64::from(info.tcpi_snd_wnd) <= 2 * at_a_time,
         }
     })

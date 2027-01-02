@@ -168,8 +168,8 @@ steps.
 
 Idle connections don't count. An upload to a distant service can open
 connections while it looks at what is there already: one for each file that
-it may soon send at once, up to 256. The first 32 set up TLS right away. If that
-goes fast, so do the others, and if not, they wait until they're needed. A
+it may soon send at once, up to 256. 32 of them set up TLS right away. The
+others do as well if the path is fast, or else once they're needed. A
 download of one source from a distant service to a new directory can open up to
 16 while it lists the source, or fewer if you allow fewer requests or objects.
 It opens none in advance if you limit the bandwidth. These connections can open
@@ -186,10 +186,10 @@ files are new and the service takes about 8 ms or more to answer. If a round
 trip takes more than 8 ms, the files have to be 256 KiB or more on average.
 Files under 1 MiB start with no more than that. Larger ones start with 32
 uploads, and go on with that many as soon as the first ones show that the path
-is fast, which takes more than 1 Gbit/s. Over a long distance, uploads can be
-slow because the service takes only little at a time from a new connection. Then
-their number doubles with each round trip while the path has room. Both need
-Linux.
+is fast, which takes more than 1 Gbit/s. If a round trip takes 20 ms or more,
+uploads can also be slow because the service takes only little at a time from a
+new connection. Then their number doubles with each round trip while the path
+has room. Both need Linux.
 
 Right beside the service, where a round trip takes 2 ms or less, such uploads of
 up to 2 MiB on average go on with at least 256 at once as soon as the path

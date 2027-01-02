@@ -456,9 +456,9 @@ impl Tuning {
         let most = widening::Most { fast, faster };
         let speed = widening::speed(plenty, moved);
         match self.control.ahead.round() {
-            Some(round) if upload && fast.is_some() && self.far() => {
+            Some(round) if upload && fast.is_some() && round >= HIGH_LATENCY => {
                 let sockets = self.control.ahead.sockets.clone();
-                let has_room = move || sockets.has_room(round);
+                let has_room = move || sockets.has_room();
                 let speed = widening::speed_or_room(speed, round, has_room);
                 self.requests.widen_if(speed, most);
             }
