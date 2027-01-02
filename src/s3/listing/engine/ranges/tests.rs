@@ -576,6 +576,7 @@ async fn a_service_that_starts_at_the_wrong_key_is_found_out() {
                 service.note("p/", parts);
                 service.mistake = Some(mistake);
                 (service.uneven, service.begins) = (true, begins);
+                service.near = !begins;
                 let case = format!("{kind}, {mistake:?}, {begins}, {parts}");
                 match list(&service, "p/", 16).await {
                     // A range goes on until the next one's first key. So it makes up for
@@ -603,6 +604,7 @@ async fn ranges_that_start_late_unevenly_lose_nothing() {
         service.note("p/", 2 + seed as usize % 9);
         service.mistake = Some(Mistake::Uneven(2 + seed as usize % 600));
         (service.uneven, service.begins) = (true, seed % 2 == 0);
+        service.near = seed % 3 == 0;
         service.order = [Order::Documented, Order::Bytes][usize::from(seed % 4 == 0)];
         if service.order == Order::Bytes {
             // Also if a page is asked for again.
@@ -1420,6 +1422,43 @@ async fn ranges_in_directories_are_refused_once() {
         // With a refusal, the size of the page could be the reason.
         let tries = if mistake == Mistake::Refuses { 2 } else { 1 };
         assert_eq!(calls, 2 + tries * (SPREAD - 1), "{mistake:?}");
+    }
+}
+
+/// A first page that has everything ends the listing, also where ranges have shown some of it.
+#[tokio::test(start_paused = true)]
+async fn a_first_page_with_everything_is_enough() {
+    for (count, small) in [(900_usize, 90), (1000, 15), (999, 3)] {
+        let name = |i| match i % 10 {
+            0 => format!("p/{}{:02}/{i:06}", ["a", "z"][i / 10 % 2], i / 10 % small),
+            _ => format!("p/m/{i:06}"),
+        };
+        let mut service = Service::new((0..count).map(name), bytes);
+        (service.near, service.round) = (true, Some(Duration::from_millis(2)));
+        let start = tokio::time::Instant::now();
+        let listed = list(&service, "p/", 64).await.unwrap();
+        exact(&service, "p/", listed, "one large directory");
+        let (took, calls) = (start.elapsed().as_millis(), service.calls.borrow().len());
+        assert!(
+            took <= 261 && calls <= 18,
+            "{count}: {took} ms, {calls} requests"
+        );
+    }
+}
+
+/// Near a service, names with numbers are found as soon as others. A range that feels for the
+/// next ones does not start where the page on its way ends anyway.
+#[tokio::test(start_paused = true)]
+async fn numbered_names_near_a_service_take_few_rounds() {
+    for (count, requests, most) in [(4000, 28, 790), (10_000, 28, 790), (20_000, 72, 1500)] {
+        let mut service = Service::new(names("numbers", count), bytes);
+        (service.near, service.round) = (true, Some(Duration::from_millis(2)));
+        let start = tokio::time::Instant::now();
+        let listed = list(&service, "p/", 64).await.unwrap();
+        exact(&service, "p/", listed, "numbers");
+        let (took, calls) = (start.elapsed().as_millis(), service.calls.borrow().len());
+        let case = format!("{count}: {took} ms, {calls} requests");
+        assert!(took <= most && calls <= requests, "{case}");
     }
 }
 

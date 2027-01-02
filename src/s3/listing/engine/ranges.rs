@@ -1170,6 +1170,34 @@ impl Ranges {
         }
     }
 
+    /// The listing is done, as these `objects` are all that come after the range `at`. Report
+    /// those that the ranges there have not reported yet.
+    fn finish(&mut self, at: usize, mut objects: Piece, found: &mut Vec<Piece>) {
+        for later in at + 1..self.ranges.len() {
+            // A service can start a range late, so it begins with the first key that it showed.
+            let next = self.ranges.get(later + 1);
+            let first = next.and_then(|next| next.first.as_ref()?.first());
+            let end = match (first, next.and_then(|next| next.after.as_ref())) {
+                (Some(first), _) => objects.count(|key| self.order.follows(first, key)),
+                (_, Some(after)) => objects.count(|key| !self.order.follows(key, after)),
+                _ => objects.len(),
+            };
+            let mut own = objects.clone();
+            own.truncate(end);
+            objects.skip(end);
+            let range = &self.ranges[later];
+            own.skip(own.count(|key| !self.order.follows(key, &range.last)));
+            if !matches!(range.state, State::Done | State::Ending) {
+                self.report(later, own, found);
+            }
+            // Nothing that is still on its way is for it.
+            let range = &mut self.ranges[later];
+            (range.state, range.turn) = (State::Done, usize::MAX);
+            range.held.clear();
+            range.early.clear();
+        }
+    }
+
     /// Take what is left of a page of a range, and add its own objects to `found`.
     fn page(&mut self, id: usize, page: Keys, found: &mut Vec<Piece>) -> Result<()> {
         // A range that is given up leaves its keys to the one before it.
@@ -1246,6 +1274,12 @@ impl Ranges {
         if ends {
             self.ends(at, &objects)?;
         }
+        // With the last page of all, the ranges after this one need not bring theirs.
+        let others = (over && whole && self.ranges[at].final_page).then(|| {
+            let mut others = objects.clone();
+            others.skip(own);
+            others
+        });
         self.hold(at, &mut objects, own, reach);
         self.proved(at, own + told, !over);
         self.pages += 1;
@@ -1265,6 +1299,9 @@ impl Ranges {
             _ => State::Ready,
         };
         self.expect_around(at, learned);
+        if let Some(others) = others {
+            self.finish(at, others, found);
+        }
         Ok(())
     }
 
@@ -1554,6 +1591,9 @@ impl Ranges {
                     .is_some_and(|seen| seen.iter().filter(|&byte| here.has(byte)).count() > 1);
             let later = (byte + 1..end).filter(|&byte| here.has(byte) && byte != b'/');
             let skip = ((coming - near) / each).max(0.0).round() as usize;
+            // If only a feeler comes after it, that page is a full one (`fill_pages`).
+            let full = if coming > 0.0 { PAGE as f64 } else { 0.0 };
+            let passes = ((coming.max(full) - near) / each).max(0.0).round() as usize;
             near += each * later.clone().count() as f64;
             if here.len() > 1 && varies {
                 let bytes: Vec<u8> = later.skip(skip).collect();
@@ -1571,7 +1611,7 @@ impl Ranges {
                 let ends = bytes.get(place + 1).is_none_or(|&next| !alike(byte, next));
                 let word = ends || (starts && byte.is_ascii_alphabetic());
                 let next = match here.len() > 1 {
-                    true => later.clone().nth(skip),
+                    true => later.clone().nth(passes),
                     // These are after all that the page can bring.
                     false => word.then_some(byte + 1),
                 };
@@ -1909,7 +1949,10 @@ impl Ranges {
             .filter(|(_, range)| open(range))
             .map(|(at, range)| (at, range.left))
             .collect();
-        if room == 0 || open.is_empty() || self.refused || self.wasted() {
+        // The first page can have everything. So before it is there, nothing more starts than
+        // in the directories.
+        let first = self.tells_last && self.ranges[0].unseen();
+        if first || room == 0 || open.is_empty() || self.refused || self.wasted() {
             return (guesses, Vec::new());
         }
         open.sort_by(|a, b| b.1.total_cmp(&a.1));
