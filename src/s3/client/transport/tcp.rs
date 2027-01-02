@@ -178,7 +178,7 @@ impl Sockets {
         self.0.lock().unwrap().len()
     }
     /// As if so many were open.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub fn pretend(&self, connections: RawFd) {
         *self.0.lock().unwrap() = (1..=connections).map(|one| -one).collect();
     }
