@@ -96,22 +96,14 @@ async fn uploads_that_wait_make_room() {
         let others = service.fill().len() + usize::from(next.is_ok());
         assert_eq!(others, more, "{case}");
     }
-    // No more than the limit again until as many have their answers, and then three times as many.
+    // No more than three times the limit.
     let service = Service::new(999);
     let mut sent = service.fill();
-    for (answered, more) in [
-        (0, LIMIT),
-        (0, 0),
-        (LIMIT, LIMIT),
-        (0, LIMIT),
-        (0, LIMIT),
-        (0, 0),
-    ] {
-        sent.drain(..answered);
+    for more in [LIMIT, LIMIT, LIMIT, 0] {
         service.gets(&sent);
         tokio::time::sleep(90 * MS).await;
         let others = service.fill();
-        assert_eq!(others.len(), more, "{}", sent.len());
+        assert_eq!(others.len(), more);
         sent.extend(others);
     }
 }
@@ -215,7 +207,7 @@ fn earlier_answers_count_for_less() {
 fn a_service_that_gets_slower_gets_fewer() {
     let mut waits = waits();
     for (ms, count, times) in [
-        (90, LIMIT / 2, 1),
+        (90, LIMIT / 2, 3),
         (110, LIMIT / 2, 3),
         (190, 99, 3),
         (250, 99, 1),

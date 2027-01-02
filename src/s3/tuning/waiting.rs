@@ -32,9 +32,9 @@ pub(super) const SENDING: usize = 96;
 /// half as many, copies took up to a fifth longer.
 pub(super) const SENDING_SMALL: usize = 192;
 /// Small files take a tenth of the time to send that they wait for their answers. With as many as
-/// the limit, copies took up to a tenth longer. That is all there can be until as many as the limit
-/// have their answers, and once those take `SLOWER` times as long as these did: a service may store
-/// only so much at a time, and others would just wait in line there.
+/// the limit, copies took up to a tenth longer. That is all there can be once answers take
+/// `SLOWER` times as long as at first: a service may store only so much at a time, and others
+/// would just wait in line there.
 const WAITING: usize = 3;
 const SLOWER: u32 = 2;
 /// So many have to have waited for that long before it says anything.
@@ -71,7 +71,7 @@ pub(super) struct Waits {
     soon: usize,
     late: usize,
     /// How long the first of those that were late waited in all, how many of them there are, and how
-    /// many it takes. The very first ones are the quickest, and tell little.
+    /// many it takes, which is a whole round. The very first ones of that are the quickest.
     first: (Duration, u32),
     wave: u32,
     /// How long others have waited since then.
@@ -104,8 +104,8 @@ impl Drop for Waits {
 impl Waits {
     /// How many others there can be under this `limit`.
     fn most_of(&self, limit: usize) -> usize {
-        let more = self.first.1 == self.wave && !self.slower;
-        self.most.min(if more { WAITING * limit } else { limit })
+        let times = if self.slower { 1 } else { WAITING };
+        self.most.min(times * limit)
     }
     /// The service has all of these uploads by `now`.
     fn arrive(&mut self, uploads: &[Sending], now: Instant) {
