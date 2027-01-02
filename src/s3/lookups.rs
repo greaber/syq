@@ -42,10 +42,8 @@ impl Lookups {
     /// Have a few connections opened for a listing that is about to start, none of which may
     /// be needed.
     pub fn expect_pages(&self) {
-        // They must not take descriptors that something else needs.
-        if tuning::small_object_capacity(0).is_ok_and(|room| room >= 8 * PAGES) {
-            self.control.ahead.may_expect(PAGES);
-        }
+        let room = tuning::small_object_capacity(0).unwrap_or(0);
+        self.control.ahead.may_expect(pages_ahead(room));
     }
 
     /// How many connections are open that nothing has used yet.
@@ -115,17 +113,18 @@ impl Lookups {
     }
 }
 
+/// How many connections to open for a listing, if there is `room` for so many small objects.
+/// They must not take descriptors that something else needs.
+fn pages_ahead(room: usize) -> usize {
+    PAGES * usize::from(room >= 8 * PAGES)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn a_few_connections_are_opened_for_a_listing() {
-        crate::raise_nofile();
-        let control = Arc::<ControlSamples>::default();
-        let lookups = Lookups::new(None, 0, control.clone());
-        assert_eq!(control.ahead.expected(), 0);
-        lookups.expect_pages();
-        assert_eq!(control.ahead.expected(), PAGES);
+        assert_eq!([0, 127, 128, 4096].map(pages_ahead), [0, 0, PAGES, PAGES]);
     }
 }

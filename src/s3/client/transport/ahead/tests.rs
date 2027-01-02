@@ -628,19 +628,25 @@ async fn pages_of_a_listing_keep_the_first_few_connections() {
     let to = http::Uri::from_static("https://storage.example/");
     let ahead = ahead(ANY);
     let _open = counted(&ahead);
-    ahead.may_expect(PAGES + 4);
-    let pages = ahead.keep_for_pages();
+    ahead.may_expect(2 * PAGES);
+    let pages = ahead.keep_for_pages(31);
     ahead.asked(&to);
     ahead.connected(&to, FAR);
     tokio::task::yield_now().await;
     let take = |page| ahead.take(&to, 0, page).is_some();
     assert!(take(true));
-    assert_eq!((0..9).filter(|_| take(false)).count(), 4);
+    assert_eq!((0..9).filter(|_| take(false)).count(), PAGES);
     assert!(take(true));
     assert_eq!(unused(&ahead), PAGES - 2);
     // Nothing more is to be listed.
     drop(pages);
     assert_eq!((0..9).filter(|_| take(false)).count(), PAGES - 2);
+    // It keeps no more than it can use, or than half.
+    for (wanted, most, kept) in [(16, 31, 8), (16, 2, 2), (6, 31, 3), (1, 31, 0)] {
+        ahead.may_expect(wanted);
+        let _pages = ahead.keep_for_pages(most);
+        assert_eq!(ahead.state.lock().unwrap().for_pages, Some(kept));
+    }
 }
 
 /// Later connections may have waited for others that were opened at the same time.

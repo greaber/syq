@@ -292,10 +292,15 @@ impl Transport {
             )
         });
         let turn = match pool {
-            Pool::Fresh | Pool::Apart => None,
+            Pool::Fresh => None,
+            // The first page of a copy finds out for all that follows what the service speaks.
+            Pool::Apart if !self.ahead.first_of_copy(request.uri()) => None,
             _ => self.small.choose(&request),
         };
         match turn {
+            Some(turn) if pool == Pool::Apart => {
+                HttpConnectorFuture::new(turn.send(request, self.apart.clone(), None))
+            }
             Some(turn) => HttpConnectorFuture::new(turn.send(request, self.usual.clone(), reuse)),
             // A second try would wait for a port of its own, and its first one still goes on.
             None if pool == Pool::Fresh => http1(&self.fresh, request, None, false),

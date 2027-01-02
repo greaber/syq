@@ -310,3 +310,101 @@ async fn a_replaced_connection_does_not_make_the_service_look_far_away() {
         assert!(Duration::from_nanos(control.fastest()) < Duration::from_secs(1));
     }
 }
+
+/// Also if its pages have connections of their own, as copies go on beside them.
+#[tokio::test]
+async fn the_first_page_of_a_download_finds_out_whether_reads_can_share_connections() {
+    for given in [false, true] {
+        let (config, trust) = transport::certified();
+        let tls = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let noted = seen.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let (tls, noted) = (tls.clone(), noted.clone());
+                tokio::spawn(async move {
+                    let Ok(mut stream) = tls.accept(socket).await else {
+                        return;
+                    };
+                    let alpn = stream.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
+                    let alpn = String::from_utf8(alpn.unwrap_or_default()).unwrap();
+                    noted.lock().unwrap().push(alpn.clone());
+                    let list = "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>p/a</Key><Size>4</Size></Contents></ListBucketResult>";
+                    let answer = |uri: &str| {
+                        if uri.contains("list-type") {
+                            list
+                        } else {
+                            "data"
+                        }
+                    };
+                    if alpn == "h2" {
+                        let mut h2 = h2::server::handshake(stream).await.unwrap();
+                        while let Some(Ok((request, mut respond))) = h2.accept().await {
+                            let body = answer(&request.uri().to_string());
+                            let head =
+                                http::Response::builder().header("content-length", body.len());
+                            let mut send = respond
+                                .send_response(head.body(()).unwrap(), false)
+                                .unwrap();
+                            send.send_data(bytes::Bytes::from(body), true).unwrap();
+                        }
+                        return;
+                    }
+                    loop {
+                        let mut head = [0; 4096];
+                        let Ok(read) = stream.read(&mut head).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        let body = answer(&String::from_utf8_lossy(&head[..read]));
+                        let text = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if stream.write_all(text.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        stream.flush().await.unwrap();
+                    }
+                });
+            }
+        });
+        let ahead = Arc::<transport::Ahead>::default();
+        ahead.copying();
+        let http = transport::http_client_for(ahead.clone(), Some(trust), false);
+        let config = client(Arc::<ControlSamples>::default())
+            .config()
+            .to_builder();
+        let config = config
+            .http_client(http)
+            .endpoint_url(url)
+            .force_path_style(true);
+        let client = Client::from_conf(config.build());
+        let mut each = |_: &crate::s3::listing::engine::Entry, _: bool| Ok(());
+        let options = ListOptions {
+            ahead: Some(&ahead),
+            each: given.then_some(&mut each as _),
+            ..ListOptions::default()
+        };
+        list_limited(&client, None, "bucket", "p/", 32, options)
+            .await
+            .unwrap();
+        let listing = seen.lock().unwrap().clone();
+        let reads = (0..64).map(|_| {
+            transport::whole_object(4, client.get_object().bucket("bucket").key("p/a").send())
+        });
+        for read in futures_util::future::join_all(reads).await {
+            read.unwrap().body.collect().await.unwrap();
+        }
+        let all = seen.lock().unwrap().clone();
+        let h2 = all.iter().filter(|one| *one == "h2").count();
+        assert_eq!(listing, ["h2"], "{given}");
+        assert!(h2 == all.len() && h2 < 16, "{given}: {h2} of {}", all.len());
+        server.abort();
+    }
+}

@@ -2427,9 +2427,9 @@ pub(super) async fn list_limited(
     if !store.starts.after.is_empty() {
         plan = None;
     }
-    // Later pages soon arrive faster over the connection of the first one.
     store.apart = given.each.is_some() && store.order.is_some() && concurrency > 1;
-    let _for_pages = ahead.filter(|_| store.apart).map(Ahead::keep_for_pages);
+    let kept = ahead.filter(|_| store.apart);
+    let _kept = kept.map(|ahead| ahead.keep_for_pages(concurrency - 1));
     let mut ahead = again
         && places.is_some()
         && plan.is_none()

@@ -85,9 +85,6 @@ pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Resul
         .build()?
         .block_on(async {
             let (client, note, requests) = Lookups::connect(&mut storage, fixed).await?;
-            if fixed.is_none() {
-                requests.expect_pages();
-            }
             if let Some(note) = note {
                 crate::output::diagnostic!("syq find: {note}");
             }
@@ -339,6 +336,9 @@ impl<W: Write> Finder<'_, W> {
                     },
                 ))
                 .await;
+        }
+        if self.unlimited && !self.fixed {
+            self.requests.expect_pages();
         }
         let mut pattern = pattern;
         let mut concurrency = self.concurrency;

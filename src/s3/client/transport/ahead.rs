@@ -113,8 +113,8 @@ struct State {
     /// request has taken yet, with the time when they were opened.
     opened: usize,
     unused: VecDeque<(Instant, Opening)>,
-    /// How many of these are for pages.
-    for_pages: usize,
+    /// How many of these are for pages, if copies go on beside a listing.
+    for_pages: Option<usize>,
     /// The last ones that were opened together.
     together: Option<Arc<Together>>,
 }
@@ -397,20 +397,18 @@ impl Ahead {
             .map(|(_, opening)| opening.stage(state.http1));
         let there = THERE..SHARED;
         let there = stages.filter(|stage| there.contains(stage)).count();
-        match state.for_pages {
-            0 => there,
-            kept => there.min(kept),
-        }
+        there.min(state.for_pages.unwrap_or(there))
     }
     /// While the result is kept, and no longer than that is of use, only pages get the first
-    /// few connections.
-    pub fn keep_for_pages(&self) -> ForPages<'_> {
-        self.state.lock().unwrap().for_pages = PAGES;
+    /// few connections, `most` of them and not more than half.
+    pub fn keep_for_pages(&self, most: usize) -> ForPages<'_> {
+        let mut state = self.state.lock().unwrap();
+        state.for_pages = Some(PAGES.min(most).min(state.wanted / 2));
         ForPages(self)
     }
     /// Nothing more is to be listed.
     pub fn no_more_pages(&self) {
-        self.state.lock().unwrap().for_pages = 0;
+        self.state.lock().unwrap().for_pages = None;
     }
     /// How long a round trip to the service took for the first connection.
     pub fn round(&self) -> Option<Duration> {
@@ -640,7 +638,7 @@ impl Ahead {
             .unused
             .iter()
             .map(|(_, opening)| opening.stage(state.http1));
-        let kept = if page { 0 } else { state.for_pages };
+        let kept = state.for_pages.filter(|_| !page).unwrap_or(0);
         let furthest = stages
             .enumerate()
             .skip(kept)
@@ -652,8 +650,8 @@ impl Ahead {
             state.opened += 1;
             return None;
         };
-        if page {
-            state.for_pages = state.for_pages.saturating_sub(1);
+        if let Some(kept) = state.for_pages.as_mut().filter(|_| page) {
+            *kept = kept.saturating_sub(1);
         }
         let Turn(together, place) = &opening.1;
         together.go[*place].notify_one();
