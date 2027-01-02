@@ -1614,3 +1614,33 @@ async fn small_directories_within_each_other_take_few_requests() {
         }
     }
 }
+
+/// Requests for directories have to wait for each other, so a listing does not go by them if
+/// each names little of it.
+#[tokio::test(start_paused = true)]
+async fn many_small_directories_are_listed_at_the_same_time() {
+    let name = |i| format!("p/s{:06}/{i:07}.png", i / 17);
+    let mut service = Service::new((0..400_000).map(name), bytes);
+    (service.begins, service.early, service.unused) = (true, true, 16);
+    service.round = Some(Duration::from_millis(40));
+    let start = tokio::time::Instant::now();
+    let listed = list(&service, "p/", 64).await.unwrap();
+    exact(&service, "p/", listed, "many small directories");
+    let (took, calls) = (start.elapsed().as_millis(), service.calls.borrow().len());
+    assert!(took < 1500 && calls < 550, "{took} ms, {calls} requests");
+}
+
+/// Which directories there are shows while a page is on its way, if its service takes long for
+/// that.
+#[tokio::test(start_paused = true)]
+async fn directories_are_noticed_before_a_page_is_whole() {
+    let name = |i| format!("p/d{:02}/{:08x}", i % 37, i * 7919);
+    let mut service = Service::new((0..6000).map(name), bytes);
+    (service.begins, service.early, service.unused) = (true, true, 16);
+    service.round = Some(Duration::from_millis(40));
+    let start = tokio::time::Instant::now();
+    let listed = list(&service, "p/", 64).await.unwrap();
+    exact(&service, "p/", listed, "directories");
+    let (took, calls) = (start.elapsed().as_millis(), service.calls.borrow().len());
+    assert!(took < 250 && calls < 12, "{took} ms, {calls} requests");
+}

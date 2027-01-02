@@ -84,6 +84,9 @@ const SPEEDS_UP: f64 = 2.5;
 /// Keys to a directory, on average, that make a request for its neighbours
 /// worthwhile.
 const DENSE: u32 = 16;
+/// And for a request that goes on with more of them. One for a thousand small ones says little,
+/// and has to wait for the one before it. Guesses do not.
+const DENSER: u32 = 50;
 /// The most pages of a range that are asked for before one is done. They are kept until then.
 const EARLY: usize = 8;
 /// The first keys of a range, by which the one before knows its end. One would
@@ -1509,7 +1512,7 @@ impl Ranges {
             *start >= from && *keys >= children * DENSE && (*children == 1 || !large)
         });
         worth
-            .filter_map(|&(start, _, _)| {
+            .filter_map(|&(start, keys, children)| {
                 let end = start + key[start..].find('/')? + 1;
                 let around = self.around(key, start);
                 // All of a small one is on a page anyway.
@@ -1518,7 +1521,9 @@ impl Ranges {
                 }
                 match self.known.get(around) {
                     None => Some((around.to_owned(), None)),
-                    Some(Known::UpTo(last, token)) if key[..end] > **last => {
+                    Some(Known::UpTo(last, token))
+                        if key[..end] > **last && keys >= children * DENSER =>
+                    {
                         Some((around.to_owned(), Some(token.clone())))
                     }
                     _ => None,
