@@ -33,6 +33,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 mod ahead;
+mod compared;
 mod comparing;
 mod diagnostics;
 mod digests;
@@ -848,6 +849,9 @@ struct SmallFileCopies {
     grouped_from: Option<u64>,
 }
 
+/// An option that makes the copy act on an entry which looks like its source has to
+/// be known to `compare_rule`, which otherwise leaves such entries out of the plan's
+/// lookups.
 pub struct Opts {
     /// Worker paths are relative to the selected source base. Keep that
     /// context for verbose output without changing the registered paths.
@@ -1756,6 +1760,49 @@ fn passes_over_unchanged(opts: &Opts) -> bool {
     opts.trusts_size_and_time()
         && (opts.size_only || opts.flags & flags::TIMES != 0)
         && opts.expressions.update.is_none()
+}
+
+/// What a copy compares that can do so by directories (`compared`). None if an option
+/// can make it act on an entry that looks like its source in all of this.
+fn compare_rule(opts: &Opts) -> Option<CompareRule> {
+    use crate::cli::IfExists;
+    let only_by_plan = !opts.recursive
+        // These need to know the very file that is there.
+        || opts.moving
+        || opts.source_removals.is_some()
+        || opts.snapshots.enabled()
+        || opts.inode_preservation.any()
+        || !opts.mapping_metadata.is_empty()
+        || !opts.mapping_expected_hashes.is_empty()
+        // The plan looks at what is there even for a file that is too large or small.
+        || opts.max_size.is_some()
+        || opts.min_size.is_some()
+        // They would mostly differ, as this compares times.
+        || !passes_over_unchanged(opts)
+        || opts.size_only;
+    let all = flags::MODE | flags::OWNER | flags::GROUP | flags::TIMES;
+    let flags = opts.matching_flags;
+    if only_by_plan || flags & !all != 0 {
+        return None;
+    }
+    // A link that is newer than its source is told of, whatever it leads to.
+    let link_flags = match opts.if_exists {
+        Some(IfExists::UpdateIfOlder) => flags | flags::TIMES,
+        None
+        | Some(IfExists::Update | IfExists::Keep | IfExists::Error | IfExists::ErrorIfDifferent) => {
+            flags
+        }
+    };
+    Some(CompareRule {
+        file_flags: flags,
+        link_flags,
+        directory_flags: match opts.preserve_existing_directory_metadata {
+            true => 0,
+            false => flags,
+        },
+        // A file that is newer by less than a second is told of, too.
+        nanoseconds: opts.precise_mtime || opts.update,
+    })
 }
 
 /// Which files that are there already a copy replaces, if that takes no plan.
@@ -4891,11 +4938,20 @@ fn run_transfer(
             .any(|root| may_be_network(root.filesystem.as_ref()))
     };
     let mut foreseen = None;
+    let mut told_directories = None;
     let mut root_before = None;
     // How much the copy probably sends, if it knows.
     let sizes = std::cell::Cell::new(None);
     // Whether one of them could not be read any more.
     let lost_source = std::cell::Cell::new(false);
+    // For comparing the directories of an only source (`compared`).
+    let takes = |entry: &Entry| compared::takes(&opts, &srcs[0].path, entry);
+    let only_target = || match srcs[0].copies_contents() || args.native.placement == Placement::As {
+        true => operator_dst_root.clone(),
+        false => join(&operator_dst_root, &srcs[0].basename()),
+    };
+    // Whether the scan of a larger source goes on while the destination is prepared.
+    let reads_on = std::cell::Cell::new(false);
     // Where the sources go. For a file that `rsync` copies, that can depend on what
     // is at the destination. The receiver is told no names for a copy that will not
     // take place, or if a source itself may be left out.
@@ -4983,6 +5039,7 @@ fn run_transfer(
             let (estimate, room) = local_estimate();
             estimate.job_limit(false, room) < 2 * crate::scan::BATCH
         };
+        reads_on.set(!short);
         src_ctl.set_scan_batches(if short {
             crate::scan::Batching::Remote
         } else {
@@ -5175,12 +5232,14 @@ fn run_transfer(
             let (prepared, fed) = std::thread::scope(|scope| {
                 let end = feeding.as_ref().map(ahead::Feeding::end);
                 let watched = feeding.as_ref().map(|it| it.watch(&progress, scope));
-                let (source, opts) = (&mut src_ctl, &opts);
+                // Either files go ahead, which takes all names, or there are too many of these,
+                // and directories are compared.
+                let (mut source, opts) = (Some(&mut *src_ctl), &opts);
                 let fed = feeding.and_then(|feeding| {
+                    let source = source.take()?;
                     let roots = source_roots.get().expect("source roots registered");
                     let thread = std::thread::Builder::new().name("syq-files-ahead".into());
-                    let fed =
-                        thread.spawn_scoped(scope, || feeding.run(&mut **source, roots, opts));
+                    let fed = thread.spawn_scoped(scope, || feeding.run(source, roots, opts));
                     fed.ok()
                 });
                 if let (None, Some(ahead)) = (&fed, &mut ahead) {
@@ -5197,6 +5256,22 @@ fn run_transfer(
                         require_absent: root_create_condition == TargetCondition::Absent,
                     }),
                     (names.clone(), ahead),
+                    |dst_ctl, prepared| {
+                        let rule = compare_rule(opts).filter(|_| names.is_none() && reads_on.get());
+                        let rule = rule.filter(|_| srcs.len() == 1);
+                        let Some((rule, source)) = rule.zip(source) else {
+                            return dst_ctl.take_reply(prepared);
+                        };
+                        let comparing = compared::Comparing {
+                            rule,
+                            target: &only_target(),
+                            takes: &takes,
+                        };
+                        let reply;
+                        (reply, told_directories) =
+                            compared::compare_ahead(source, dst_ctl, prepared, &comparing)?;
+                        Ok(reply)
+                    },
                 );
                 drop(watched);
                 // What is still on its way came in vain.
@@ -5537,9 +5612,11 @@ fn run_transfer(
     // empty one that something went to ahead needs no other look, either.
     let mut new_root = root_before.filter(|entry| entry.kind == Kind::Dir);
     let mut prepared_filesystem = None;
-    let mut directory_selection = if let Some(prepared) = prepared_destination
-        .filter(|prepared| prepared.is_root == dst_is_dir && request_prefix == operator_directory)
-    {
+    let prepared_destination = prepared_destination
+        .filter(|prepared| prepared.is_root == dst_is_dir && request_prefix == operator_directory);
+    // What the receiver was told is about the directory which was selected then.
+    let is_about_selected = prepared_destination.is_some();
+    let mut directory_selection = if let Some(prepared) = prepared_destination {
         created_destination = prepared.created;
         prepared_filesystem = prepared.filesystem;
         if let Some(ticket) = prepared.ticket {
@@ -7078,6 +7155,19 @@ fn run_transfer(
         }
     };
 
+    let compared = match told_directories {
+        Some(told) if is_about_selected && !fresh_destination => {
+            let target = only_target();
+            let what = (&target[..], &takes as &compared::Judge<'_>);
+            Some(told.settle(&mut *src_ctl, &mut *dst_ctl, what, opts.dry_run)?)
+        }
+        Some(told) => {
+            told.discard(&mut *dst_ctl);
+            None
+        }
+        None => None,
+    };
+    progress.observe_destination_devices(compared.iter().flat_map(|compared| compared.found()));
     let mut src_ctl = PlannerControl(&mut Some(src_ctl));
     let mut dst_ctl = Some(dst_ctl);
     let mut st = Planner {
@@ -7203,6 +7293,7 @@ fn run_transfer(
         hardlinks: Default::default(),
         job_roots: Default::default(),
         early_lookups: early_lookups::EarlyLookups::new(foreseen),
+        compared,
         behind_removals: None,
         behind_creations: Default::default(),
     };
@@ -9027,6 +9118,8 @@ fn filesystem_info_reply(response: Response) -> Result<Option<DestinationFilesys
 
 /// Look the destination up and prepare the directory it is written into, if
 /// the lookup settles which one that is (`Request::PrepareDestination`).
+/// `meanwhile` has the time until the reply, and takes that.
+#[allow(clippy::too_many_arguments)]
 fn prepare_destination(
     conn: &mut dyn Conn,
     root: &[u8],
@@ -9035,19 +9128,18 @@ fn prepare_destination(
     require_search: bool,
     create: Option<NewDestinationDirectory>,
     (names, ahead): (Option<PlannedNames>, Option<SentAhead>),
+    meanwhile: impl FnOnce(&mut dyn Conn, crate::conn::PendingReply) -> Result<Response>,
 ) -> Result<PreparedDestination> {
-    match ok(
-        conn.call(Request::PrepareDestination {
-            root: root.to_vec(),
-            within,
-            symlink_policy,
-            require_search,
-            create,
-            names,
-            ahead,
-        })?,
-        "inspect placement target",
-    )? {
+    let prepared = conn.send_pending(Request::PrepareDestination {
+        root: root.to_vec(),
+        within,
+        symlink_policy,
+        require_search,
+        create,
+        names,
+        ahead,
+    })?;
+    match ok(meanwhile(conn, prepared)?, "inspect placement target")? {
         Response::DestinationPrepared(prepared) => Ok(*prepared),
         other => bail!("unexpected destination inspection response {other:?}"),
     }

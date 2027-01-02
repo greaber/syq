@@ -1978,6 +1978,10 @@ struct NativeCopyFields {
     /// Also tell in the results which sources were copied.
     #[arg(long, hide = true)]
     compare_contents: bool,
+    /// Internal, for `syq mv`: have the service rename objects that stay in their
+    /// bucket, where it can, so that their sources go away.
+    #[arg(long, hide = true, requires = "compare_contents")]
+    rename_sources: bool,
     /// Internal: include per-file outcomes as well as the private source
     /// keys when the caller of syq mv requested a results stream.
     #[arg(long, hide = true, requires = "compare_contents")]
@@ -3314,6 +3318,7 @@ fn parse_native_copy_with_env(
     args.output.relay_results = copy.relay_results;
     args.output.move_results = copy.move_results;
     let compare_contents = copy.compare_contents;
+    let rename_sources = copy.rename_sources;
     args.route.delegated = copy.delegated_operands_b64;
     args.pscope = pscope;
     args.native.source_cwd = copy.selection.source.cwd.clone().map(OsStringExt::into_vec);
@@ -3382,6 +3387,7 @@ fn parse_native_copy_with_env(
     // the provider stores, and reads nothing. --hash-or-copy already never
     // trusts size and time.
     args.copy_policy.moving = compare_contents;
+    args.copy_policy.renames = rename_sources;
     args.checksum |= compare_contents && !args.hash_or_copy;
     if let Some(options) = &args.storage.options {
         let (destination, sources) = args.native.locations.split_last_mut().unwrap();

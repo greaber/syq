@@ -566,6 +566,8 @@ pub(super) fn failure_classification(
             ("io", "no", Some("permission_denied"))
         }
         Some("NoSuchBucket") => ("io", "no", Some("not_found")),
+        Some("PreconditionFailed") => ("conflict", "no", None),
+        Some("ConditionalRequestConflict") => ("conflict", "unknown", None),
         Some("InvalidArgument" | "InvalidRequest" | "InvalidBucketName") => {
             ("usage", "no", Some("invalid_input"))
         }
@@ -1016,6 +1018,7 @@ async fn connect_with(
             every: options.headers.clone(),
             write: options.write_headers.clone(),
         });
+    check_customer_keys(options)?;
     if options.is_google() {
         let method = match options.route {
             super::Route::Download => "GET",
@@ -1772,36 +1775,66 @@ pub(super) struct Listing {
 
 type TimedListingObject = (String, u64, Option<(i64, u32)>);
 
-// Store timestamps with their keys when requested. Plain listings retain the
-// compact pair representation and pay no per-object cost for unused times.
+/// What tells an object from another one with its key, as far as a listing or a HEAD
+/// shows: its size, when it was stored, and its ETag.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Looks {
+    pub size: u64,
+    pub modified: Option<(i64, u32)>,
+    pub etag: Option<Box<str>>,
+}
+
+/// What to keep of each listed object beside its key and size.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) enum Retain {
+    /// Nothing, which costs nothing.
+    #[default]
+    Size,
+    Time,
+    Looks,
+}
+
 enum ListingObjects {
     Plain(Vec<(String, u64)>),
     Timed(Vec<TimedListingObject>),
+    Whole(Vec<(String, Box<Looks>)>),
 }
 impl ListingObjects {
-    fn new(retain_times: bool) -> Self {
-        if retain_times {
-            Self::Timed(Vec::new())
-        } else {
-            Self::Plain(Vec::new())
+    fn new(retain: Retain) -> Self {
+        match retain {
+            Retain::Size => Self::Plain(Vec::new()),
+            Retain::Time => Self::Timed(Vec::new()),
+            Retain::Looks => Self::Whole(Vec::new()),
         }
     }
-    fn push(&mut self, key: String, size: u64, time: Option<(i64, u32)>) {
+    fn push(&mut self, entry: super::listing::engine::Entry) {
+        let (key, size, modified) = (entry.key, entry.size, entry.last_modified);
         match self {
             Self::Plain(objects) => objects.push((key, size)),
-            Self::Timed(objects) => objects.push((key, size, time)),
+            Self::Timed(objects) => objects.push((key, size, modified)),
+            Self::Whole(objects) => {
+                let etag = entry.etag.map(String::into_boxed_str);
+                let looks = Looks {
+                    size,
+                    modified,
+                    etag,
+                };
+                objects.push((key, looks.into()));
+            }
         }
     }
     fn is_empty(&self) -> bool {
         match self {
             Self::Plain(objects) => objects.is_empty(),
             Self::Timed(objects) => objects.is_empty(),
+            Self::Whole(objects) => objects.is_empty(),
         }
     }
     fn sort(&mut self) {
         match self {
             Self::Plain(objects) => objects.sort_unstable_by(|a, b| a.0.cmp(&b.0)),
             Self::Timed(objects) => objects.sort_unstable_by(|a, b| a.0.cmp(&b.0)),
+            Self::Whole(objects) => objects.sort_unstable_by(|a, b| a.0.cmp(&b.0)),
         }
     }
     /// Where these objects are, once sorted, and those with the keys `taken`.
@@ -1809,10 +1842,12 @@ impl ListingObjects {
         let count = match self {
             Self::Plain(objects) => objects.len(),
             Self::Timed(objects) => objects.len(),
+            Self::Whole(objects) => objects.len(),
         };
         let key = |at: usize| match self {
             Self::Plain(objects) => objects[at].0.as_str(),
             Self::Timed(objects) => objects[at].0.as_str(),
+            Self::Whole(objects) => objects[at].0.as_str(),
         };
         if taken.is_empty() {
             return Expected::new(store, store.order(), prefix, count, key);
@@ -1831,17 +1866,40 @@ impl Listing {
                 .into_iter()
                 .map(|(key, size, _)| (key, size))
                 .collect(),
+            ListingObjects::Whole(objects) => objects
+                .into_iter()
+                .map(|(key, looks)| (key, looks.size))
+                .collect(),
         }
     }
     pub fn into_entries(self) -> impl Iterator<Item = TimedListingObject> {
-        let (plain, timed) = match self.objects {
-            ListingObjects::Plain(objects) => (objects, Vec::new()),
-            ListingObjects::Timed(objects) => (Vec::new(), objects),
-        };
+        let (mut plain, mut timed, mut whole) = (Vec::new(), Vec::new(), Vec::new());
+        match self.objects {
+            ListingObjects::Plain(objects) => plain = objects,
+            ListingObjects::Timed(objects) => timed = objects,
+            ListingObjects::Whole(objects) => whole = objects,
+        }
+        let plain = plain.into_iter().map(|(key, size)| (key, size, None));
+        let whole = whole.into_iter();
         plain
-            .into_iter()
-            .map(|(key, size)| (key, size, None))
             .chain(timed)
+            .chain(whole.map(|(key, looks)| (key, looks.size, looks.modified)))
+    }
+    /// The keys, with the looks of the objects if the listing was to keep those.
+    pub fn into_looks(self) -> impl Iterator<Item = (String, Option<Box<Looks>>)> {
+        let (whole, others) = match self.objects {
+            ListingObjects::Whole(objects) => (objects, None),
+            others => (
+                Vec::new(),
+                Some(Self {
+                    objects: others,
+                    ..self
+                }),
+            ),
+        };
+        let whole = whole.into_iter().map(|(key, looks)| (key, Some(looks)));
+        let others = others.into_iter().flat_map(Self::into_entries);
+        whole.chain(others.map(|(key, _, _)| (key, None)))
     }
 }
 
@@ -1858,7 +1916,7 @@ pub(super) fn range_requests() -> usize {
 #[derive(Default)]
 pub(super) struct ListOptions<'a> {
     pub matcher: Option<&'a ignore::gitignore::Gitignore>,
-    pub retain_times: bool,
+    pub retain: Retain,
     pub slots: Option<&'a tokio::sync::Semaphore>,
     /// The request limit its pages count against, if any.
     pub requests: Option<&'a std::sync::Arc<super::tuning::Budget>>,
@@ -1993,8 +2051,8 @@ const LOOKAHEAD_PROBES: usize = 4;
 /// `endpoint` is the custom endpoint the client uses, if any: it decides
 /// whether a listing may be divided (`listing::lists_in_byte_order`).
 ///
-/// This can keep each object's LIST timestamp. With `matcher`, ignored objects
-/// are left out and counted, and an ignored directory counts once however many
+/// This can keep more of what the listing shows of each object. With `matcher`,
+/// ignored objects are left out and counted, and an ignored directory counts once however many
 /// objects it holds, as in a filesystem walk. The listing can then skip ignored
 /// directories without enumerating them.
 pub(super) async fn list_limited(
@@ -2007,7 +2065,7 @@ pub(super) async fn list_limited(
 ) -> Result<Listing> {
     let ListOptions {
         matcher,
-        retain_times,
+        retain,
         slots,
         requests,
         pending,
@@ -2373,7 +2431,7 @@ pub(super) async fn list_limited(
             subtree: &subtree,
             probes: AtomicUsize::new(if fallback { 0 } else { LOOKAHEAD_PROBES }),
         });
-        let mut objects = ListingObjects::new(retain_times);
+        let mut objects = ListingObjects::new(retain);
         store.ranges.store(false, Relaxed);
         if plan.is_some() || ahead {
             let mut emit = |entry: engine::Entry| {
@@ -2383,7 +2441,7 @@ pub(super) async fn list_limited(
                     seen.listed(&entry);
                 }
                 if let Some(entry) = given.offer(entry, prefix, store.offers())? {
-                    objects.push(entry.key, entry.size, entry.last_modified);
+                    objects.push(entry);
                 }
                 store.began.store(given.any, Relaxed);
                 Ok(())
@@ -2433,7 +2491,7 @@ pub(super) async fn list_limited(
                     }
                 }
             }
-            objects = ListingObjects::new(retain_times);
+            objects = ListingObjects::new(retain);
         }
         let mut excluded = 0;
         let mut subtrees = HashSet::new();
@@ -2465,7 +2523,7 @@ pub(super) async fn list_limited(
                             seen.listed(&entry);
                         }
                         if let Some(entry) = given.offer(entry, prefix, store.offers())? {
-                            objects.push(entry.key, entry.size, entry.last_modified);
+                            objects.push(entry);
                         }
                         store.began.store(given.any, Relaxed);
                     }
@@ -2685,8 +2743,60 @@ fn merge_metadata_encryption(
     Ok(())
 }
 
+/// Tigris reports success for an upload with a customer's encryption key, and stores what
+/// can be read without that. For a download, such a header does no harm there.
+fn check_customer_keys(options: &super::Options) -> Result<()> {
+    if !options.is_tigris() || options.route == super::Route::Download {
+        return Ok(());
+    }
+    let mut headers = options.headers_for("PUT", []);
+    anyhow::ensure!(
+        !headers.any(|header| header.0.starts_with("x-amz-server-side-encryption-customer-")),
+        "Tigris ignores customer-provided encryption keys, so syq doesn't store objects with them there; remove these headers, or encrypt the files before you upload them"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn customer_keys_are_refused_only_where_the_service_would_store_without_them() {
+        use super::super::{prefix::Service, Header, Options, Route};
+        let key = "x-amz-server-side-encryption-customer-key: c2VjcmV0";
+        let source_bucket = "other".to_owned();
+        let between = Route::ServerCopy {
+            source_bucket: source_bucket.clone(),
+        };
+        let relayed = Route::Relay { source_bucket };
+        for (endpoint, route, header, refused) in [
+            ("https://t3.storage.dev", Route::Upload, key, true),
+            ("https://t3.storage.dev", between, key, true),
+            ("https://t3.storageapi.dev", relayed, key, true),
+            ("https://t3.storage.dev", Route::Download, key, false),
+            (
+                "https://t3.storage.dev",
+                Route::Upload,
+                "x-amz-server-side-encryption: AES256",
+                false,
+            ),
+            ("https://storage.example", Route::Upload, key, false),
+        ] {
+            let service = Service {
+                endpoint: Some(endpoint.into()),
+                ..Default::default()
+            };
+            let mut options = Options::for_bucket("bucket".into(), service);
+            (options.route, options.headers) = (route, vec![header.parse::<Header>().unwrap()]);
+            let checked = super::check_customer_keys(&options);
+            assert_eq!(
+                checked.is_err(),
+                refused,
+                "{endpoint} {:?} {header}",
+                options.route
+            );
+        }
+    }
+
     #[test]
     fn resumed_upload_refusals_keep_the_provider_code() {
         use aws_sdk_s3::{

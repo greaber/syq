@@ -273,6 +273,12 @@ pub trait Conn: Send {
     fn reply_arrived(&self, pending: &PendingReply) -> bool {
         matches!(pending, PendingReply::Ready(_))
     }
+    /// The same, after reading what has arrived.
+    fn reply_has_arrived(&mut self, pending: &PendingReply) -> Result<bool> {
+        Ok(self.reply_arrived(pending))
+    }
+    /// Nobody will take this reply. It is dropped as it arrives.
+    fn discard_reply(&mut self, _pending: PendingReply) {}
     /// Set if this connection was used before the server had answered its Hello,
     /// and has failed without that. With the reason if nobody has seen it, since
     /// something else failed first. `Endpoint::failed_to_open` takes these.
@@ -406,6 +412,25 @@ pub trait Conn: Send {
         _until: std::time::Instant,
     ) -> crate::scan::Peeked<Vec<Vec<&Entry>>> {
         crate::scan::Peeked::No
+    }
+    /// The part with this number of what the only root of `scan_in_advance` holds, in
+    /// the order of its scan, which gives it nonetheless. This waits for it until
+    /// `until`.
+    fn peek_scan_part(
+        &mut self,
+        _number: usize,
+        _until: std::time::Instant,
+    ) -> crate::scan::PeekedPart<'_> {
+        crate::scan::PeekedPart::No
+    }
+    /// Whether the next scan of this root with these patterns gives what was peeked at.
+    fn scanned_in_advance(
+        &self,
+        _root: &[u8],
+        _source: Option<&RegisteredPath>,
+        _ignore: &[String],
+    ) -> bool {
+        false
     }
     /// The contents of the files among `listed`, each in its source, that are `wanted`
     /// (`FsOps::read_listed`), if the source is in this process.
@@ -751,6 +776,8 @@ struct DeferredReplies {
     /// Replies read ahead of a later one, with when each began to arrive,
     /// kept until taken.
     arrived: std::collections::HashMap<u64, (Response, std::time::Instant)>,
+    /// Those that nobody will take (`Conn::discard_reply`).
+    discarded: std::collections::HashSet<u64>,
     next: u64,
     failed: Option<String>,
     /// Every request sent, deferred or not, except about workers (`Conn::requests_sent`).
@@ -1811,7 +1838,9 @@ impl RemoteConn {
                     let reply = assemble_reply(expected, first.into_inner(), || {
                         Ok(self.receive_next_response()?.into_inner())
                     })?;
-                    self.deferred.arrived.insert(id, (reply, arrival));
+                    if !self.deferred.discarded.remove(&id) {
+                        self.deferred.arrived.insert(id, (reply, arrival));
+                    }
                     if until == Some(id) {
                         break;
                     }
@@ -2232,6 +2261,19 @@ impl Conn for RemoteConn {
         match pending {
             PendingReply::Ready(_) => true,
             PendingReply::Queued(id) => self.deferred.arrived.contains_key(id),
+        }
+    }
+    fn reply_has_arrived(&mut self, pending: &PendingReply) -> Result<bool> {
+        if !self.reply_arrived(pending) {
+            self.receive_arrived_deferred()?;
+        }
+        Ok(self.reply_arrived(pending))
+    }
+    fn discard_reply(&mut self, pending: PendingReply) {
+        if let PendingReply::Queued(id) = pending {
+            if self.deferred.arrived.remove(&id).is_none() {
+                self.deferred.discarded.insert(id);
+            }
         }
     }
     fn recv(&mut self) -> Result<Response> {

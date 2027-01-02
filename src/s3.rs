@@ -30,6 +30,7 @@ pub(crate) mod outage;
 pub(crate) mod part_sum;
 pub(crate) mod prefix;
 mod remove;
+mod rename;
 pub(crate) use remove::RemoveFlags;
 mod prune;
 mod read_recovery;
@@ -471,6 +472,8 @@ impl Options {
     pub fn is_tigris(&self) -> bool {
         self.endpoint_host().is_some_and(|host| {
             host == "t3.storage.dev"
+                // Railway's buckets.
+                || host == "t3.storageapi.dev"
                 || host == "fly.storage.tigris.dev"
                 || host.ends_with(".tigris.dev")
         })

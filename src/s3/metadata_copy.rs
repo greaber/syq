@@ -129,6 +129,16 @@ struct Multipart {
     part_size: u64,
 }
 
+/// A source to look at once more when all parts are copied, since the service copies each
+/// from whatever is there. Tigris does, although it keeps the condition for a copy in one
+/// request.
+#[derive(Clone)]
+struct CheckedLast {
+    head: Unsigned,
+    /// When it was stored, in seconds. Someone can replace an object and put it back.
+    stored: i64,
+}
+
 #[derive(Clone)]
 pub(crate) struct Prepared {
     /// The single CopyObject request. A multipart copy takes its copy source
@@ -144,6 +154,7 @@ pub(crate) struct Prepared {
     /// request's own destination condition.
     complete: Option<Condition>,
     multipart: Option<Multipart>,
+    checked_last: Option<Box<CheckedLast>>,
 }
 
 impl Prepared {
@@ -247,7 +258,21 @@ impl Prepared {
             size,
             complete,
             multipart: None,
+            checked_last: None,
         }
+    }
+
+    /// Copy parts only from the object that this names, `source` in `bucket`, also where
+    /// the service doesn't see to that. `own` is the bucket that this copies to. An
+    /// update of an object in place needs no more: the request that completes it has a
+    /// condition for the same object.
+    ///
+    /// This looks at the present object, also where the bucket keeps old versions.
+    pub(super) fn check_last(&mut self, bucket: &str, source: &client::Object, own: &str) {
+        self.checked_last = Some(Box::new(CheckedLast {
+            head: Unsigned::new("HEAD", &source.key).bucket(bucket, own),
+            stored: source.mtime,
+        }));
     }
 
     /// Whether the service cannot tell the source by its ETag. Google Cloud Storage
@@ -349,6 +374,7 @@ impl Prepared {
                     .header("x-amz-copy-source-range", &format!("bytes={start}-{end}")),
             );
         }
+        requests.extend(self.checked_last.iter().map(|last| last.head.clone()));
         let complete = Unsigned::new("POST", key).query("uploadId", id);
         requests.push(match &self.complete {
             Some(Condition::Unchanged(etag)) => complete.header("if-match", etag),
@@ -477,6 +503,18 @@ impl Prepared {
                 .into_iter()
                 .collect::<Result<Vec<_>>>()?;
             parts.sort_by_key(|part| part.part_number());
+            if let Some(last) = &self.checked_last {
+                let from = last.head.bucket.as_deref().unwrap_or(bucket);
+                let head = client::copy_head_output(client, from, &last.head.key, None);
+                let now = acquire().await?.run(head).await?;
+                let same = now.is_some_and(|now| {
+                    now.e_tag() == Some(&self.etag)
+                        && now.last_modified().map_or(0, |time| time.secs()) == last.stored
+                });
+                if !same {
+                    return Err(client::source_changed("S3 server-side copy"));
+                }
+            }
             let permit = acquire().await?;
             let complete = client
                 .complete_multipart_upload()
@@ -592,6 +630,34 @@ mod tests {
         let update =
             super::client::metadata_update_request("my-bucket", "a/b", &head, &head, &[]).unwrap();
         assert_eq!(update.headers["x-amz-copy-source"], "my-bucket/a%2Fb");
+    }
+
+    /// Where requests are signed ahead, this is what may be sent.
+    #[test]
+    fn a_source_to_look_at_last_is_among_the_requests() {
+        let source = |key: &str| {
+            let head = aws_sdk_s3::operation::head_object::HeadObjectOutput::builder();
+            super::client::from_head(key, &head.e_tag("\"tag\"").content_length(9).build()).unwrap()
+        };
+        for (bucket, named) in [("other", Some("other")), ("own", None)] {
+            let request = super::Unsigned::new("PUT", "to")
+                .header("x-amz-copy-source", "other/from")
+                .header(super::IF_MATCH, "\"tag\"");
+            let mut copy = super::Prepared::new(request, 9, None);
+            copy.multipart = Some(super::Multipart {
+                id: "id".into(),
+                part_size: 5,
+            });
+            let heads = |copy: &super::Prepared| {
+                let mut requests = copy.requests();
+                requests.retain(|request| request.method == "HEAD");
+                let named = requests.into_iter().map(|head| (head.bucket, head.key));
+                named.collect::<Vec<_>>()
+            };
+            assert_eq!(heads(&copy), []);
+            copy.check_last(bucket, &source("from"), "own");
+            assert_eq!(heads(&copy), [(named.map(str::to_owned), "from".into())]);
+        }
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use super::compared::Known;
 use super::spelling::spelling;
 use super::*;
 use crate::native_rm::{source_key, source_lookalike_key};
@@ -180,6 +181,8 @@ pub(super) struct Planner<'a> {
     pub(super) hardlinks: super::hardlinks::Hardlinks,
     /// Lookups sent for batches the scan showed before their turn.
     pub(super) early_lookups: super::early_lookups::EarlyLookups,
+    /// What the receiver has compared already of an only source.
+    pub(super) compared: Option<super::compared::Compared>,
     /// The path prefixes queued jobs share (`JobPaths`).
     pub(super) job_roots: JobRoots,
     /// The reply to the final directory metadata if that was sent behind the last
@@ -1662,6 +1665,10 @@ impl Planner<'_> {
             anyhow::ensure!(skip, "an excluded source root was not skipped");
             return Ok(mapping);
         }
+        // It is about what that scan has found.
+        if !src.scanned_in_advance(src_root, Some(&source), &ignore) {
+            self.compared = None;
+        }
         scan_into_planner(
             self,
             src,
@@ -2820,6 +2827,7 @@ impl Planner<'_> {
         self.created_dirs = std::collections::HashSet::new();
         self.missing_dirs = std::collections::HashSet::new();
         self.blocked_directory_paths = std::collections::HashSet::new();
+        self.compared = None;
         // Dry-run traces need every directory identity. Live copies only need
         // identities for deferred metadata failures; retire the leaf mappings.
         if self.mapping_mode && !self.opts.dry_run {
@@ -3337,6 +3345,10 @@ impl Planner<'_> {
         {
             return Ok(false);
         }
+        if let (Some(_), [batch]) = (&self.compared, &mut *batches) {
+            self.look_up_batch(batch, None)?;
+            return Ok(batch.dir_stats.is_some());
+        }
         // This lookup leaves out all leaves if something else is in the place of
         // a directory. Several sources can only go together if it is known what
         // each of them is, so ask for those that are no directories by themselves.
@@ -3629,7 +3641,7 @@ impl Planner<'_> {
                 // Even an existing directory can need an early permission
                 // or group change. Observe its children after that change.
                 if self.dst.requests_sent() != observed {
-                    other_stats = None;
+                    other_stats = self.compared_leaves(&others);
                 }
             }
         }
@@ -3703,7 +3715,8 @@ impl Planner<'_> {
         let is_plain = self.opts.dst_remote
             && !self.opts.dry_run
             && self.opts.expressions.update.is_none()
-            && !self.destination_children_known_missing;
+            && !self.destination_children_known_missing
+            && !self.knows_all(leaves);
         match bytes.sum() {
             1..=SOURCE_BATCH_PATH_BYTES if is_plain => {
                 LookupBehind::Wanted(paths.cloned().collect())
@@ -5667,6 +5680,10 @@ impl Planner<'_> {
             if opts.preserve_existing_directory_metadata && !self.created_dirs.contains(p) {
                 continue;
             }
+            // Nothing in it changes, either.
+            if s.as_ref().is_some_and(super::compared::is_like) {
+                continue;
+            }
             // A directory the copy could not create has had its failure
             // reported; there is nothing to give metadata to.
             if !matches!(s, Some(d) if d.kind == Kind::Dir) && !self.created_dirs.contains(p) {
@@ -5983,43 +6000,116 @@ impl Planner<'_> {
             }
             return Ok(());
         }
-        let (directories, others, response) =
-            match early.and_then(|early| self.early_reply(early, mapped)) {
-                Some(answered) => answered,
-                None => {
-                    let directories: Vec<_> = mapped
-                        .dirs
-                        .iter()
-                        .map(|(path, _, _)| path.clone())
-                        .collect();
-                    let others: Vec<_> = mapped
-                        .others
-                        .iter()
-                        .map(|planned| planned.dst.clone())
-                        .collect();
-                    if directories.is_empty() && others.is_empty() {
-                        return Ok(());
+        self.look_up_batch(mapped, early)
+    }
+
+    /// The same without these conditions. What a comparison has told (`compared`) is not
+    /// asked again.
+    fn look_up_batch(
+        &mut self,
+        mapped: &mut Mapped,
+        early: Option<super::early_lookups::EarlyLookup>,
+    ) -> Result<()> {
+        let directories = mapped.dirs.iter().map(|(path, _, e)| (path, e));
+        let others = mapped
+            .others
+            .iter()
+            .map(|planned| (&planned.dst, &planned.e));
+        // Empty if nothing was compared, as mostly.
+        let (mut known_dirs, mut known_others) = (Vec::new(), Vec::new());
+        if self.compared.is_some() {
+            let directories = directories.clone();
+            known_dirs.extend(directories.map(|(path, e)| self.compared_entry(path, e)));
+            let others = others.clone();
+            known_others.extend(others.map(|(path, e)| self.compared_entry(path, e)));
+        }
+        let is_unknown = |known: &[Option<_>], index| known.get(index).is_none_or(Option::is_none);
+        let directories: Vec<&PathBytes> = directories
+            .enumerate()
+            .filter(|(index, _)| is_unknown(&known_dirs, *index))
+            .map(|(_, (path, _))| path)
+            .collect();
+        let others: Vec<&PathBytes> = others
+            .enumerate()
+            .filter(|(index, _)| is_unknown(&known_others, *index))
+            .map(|(_, (path, _))| path)
+            .collect();
+        let response = match early.and_then(|early| self.early_reply(early, &directories, &others))
+        {
+            Some(response) => Some(response),
+            None if directories.is_empty() && others.is_empty() => None,
+            None => {
+                let directories: Vec<_> = directories.iter().copied().cloned().collect();
+                let others: Vec<_> = others.iter().copied().cloned().collect();
+                Some(match self.known_reply(&directories, &others) {
+                    Some(known) => known,
+                    None => {
+                        let request = batch_lookup(self.opts, &directories, &others);
+                        let Some(request) = request else {
+                            return Ok(());
+                        };
+                        self.count_batch_lookup();
+                        self.dst.call(request)?
                     }
-                    let known = self.known_reply(&directories, &others);
-                    let response = match known {
-                        Some(known) => known,
-                        None => {
-                            let request = batch_lookup(self.opts, &directories, &others);
-                            let Some(request) = request else {
-                                return Ok(());
-                            };
-                            self.count_batch_lookup();
-                            self.dst.call(request)?
-                        }
-                    };
-                    (directories, others, response)
+                })
+            }
+        };
+        let (asked_dirs, asked_others) = (directories.len(), others.len());
+        let asked = match response {
+            Some(response) => self.batch_stats(response, asked_dirs, asked_others)?,
+            None => Some(BatchStats {
+                dirs: Vec::new(),
+                others: Some(Vec::new()),
+            }),
+        };
+        if let Some(asked) = asked {
+            let fill = |known: &mut Vec<Option<Option<Entry>>>, asked: Vec<Option<Entry>>| {
+                if known.is_empty() {
+                    return asked;
                 }
+                let mut asked = asked.into_iter();
+                let known = known.drain(..);
+                known
+                    .map(|known| known.unwrap_or_else(|| asked.next().flatten()))
+                    .collect()
             };
-        if let Some(stats) = self.batch_stats(response, directories.len(), others.len())? {
-            mapped.dir_stats = Some(stats.dirs);
-            mapped.other_stats = stats.others;
+            mapped.dir_stats = Some(fill(&mut known_dirs, asked.dirs));
+            mapped.other_stats = asked.others.map(|asked| fill(&mut known_others, asked));
         }
         Ok(())
+    }
+
+    /// What the receiver has found at `dst`, where this entry of the only source goes,
+    /// when it compared directories.
+    fn known(&self, dst: &[u8], source: &Entry) -> Option<Known<'_>> {
+        let compared = self.compared.as_ref()?;
+        // No request of a preview changes anything.
+        let sent = (!self.opts.dry_run).then(|| self.other_requests());
+        compared.known(dst, source, sent)
+    }
+
+    pub(super) fn is_known(&self, dst: &[u8], source: &Entry) -> bool {
+        self.known(dst, source).is_some()
+    }
+
+    fn compared_entry(&self, dst: &[u8], source: &Entry) -> Option<Option<Entry>> {
+        Some(match self.known(dst, source)? {
+            Known::Like => Some(super::compared::like(source)),
+            Known::LookedUp(found) => found.cloned(),
+        })
+    }
+
+    fn knows_all(&self, leaves: &[MappedLeaf]) -> bool {
+        let mut leaves = leaves.iter();
+        self.compared.is_some() && leaves.all(|leaf| self.is_known(&leaf.dst, &leaf.e))
+    }
+
+    /// The same for all of these, if it is known of each.
+    fn compared_leaves(&self, leaves: &[MappedLeaf]) -> Option<Vec<Option<Entry>>> {
+        self.compared.as_ref()?;
+        let leaves = leaves.iter();
+        let found = leaves.map(|leaf| self.compared_entry(&leaf.dst, &leaf.e));
+        found.collect()
     }
 
     fn looks_up_in_steps(&self) -> bool {

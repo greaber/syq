@@ -76,9 +76,10 @@ const REPORT_DELAY: Duration = Duration::from_millis(10);
 /// every directory that then still holds something. Each entry has the keys
 /// that a dry run reported for it, of which one is enough.
 ///
-/// The value tells whether the copy of a move has copied the entry so far.
+/// The value tells whether the copy of a move has copied the entry so far, and what
+/// else there is to know of it, if its key does not tell everything.
 #[derive(Debug, Default)]
-pub(crate) struct Listed(HashMap<EntryKey, bool>);
+pub(crate) struct Listed<T = ()>(HashMap<EntryKey, (bool, T)>);
 
 pub(crate) type EntryKey = [u8; 16];
 
@@ -120,7 +121,8 @@ fn source_label<'a>(source: &'a [u8], relative: &[u8]) -> Cow<'a, [u8]> {
     join_label(source, relative).into()
 }
 
-/// The key of an object in a bucket, which has no other identity.
+/// The key of an object in a bucket. What else tells it from another one is beside it
+/// in a `Listed`, as the copy of a move does not know that of every object.
 pub(crate) fn object_key(key: &str) -> EntryKey {
     let mut hashed = [0; 16];
     hashed.copy_from_slice(&blake3::hash(key.as_bytes()).as_bytes()[..16]);
@@ -167,29 +169,43 @@ fn hashed_key(number: &[u8], identity: Identity, looks: Looks, path: &[u8]) -> E
     key
 }
 
-impl Listed {
-    pub(crate) fn insert(&mut self, key: EntryKey) {
-        self.0.insert(key, false);
+impl<T> Listed<T> {
+    pub(crate) fn insert_with(&mut self, key: EntryKey, rest: T) {
+        self.0.insert(key, (false, rest));
+    }
+
+    pub(crate) fn get(&self, key: &EntryKey) -> Option<&T> {
+        self.0.get(key).map(|(_, rest)| rest)
     }
 
     /// Take note that an entry was copied, if it was listed.
     pub(crate) fn mark_copied(&mut self, key: &EntryKey) {
-        if let Some(copied) = self.0.get_mut(key) {
+        if let Some((copied, _)) = self.0.get_mut(key) {
             *copied = true;
         }
     }
 
     /// Leave out what was not copied.
     pub(crate) fn keep_copied(&mut self) {
-        self.0.retain(|_, copied| *copied);
-    }
-
-    pub(crate) fn contains(&self, key: &EntryKey) -> bool {
-        self.0.contains_key(key)
+        self.0.retain(|_, (copied, _)| *copied);
     }
 
     pub(crate) fn keys(&self) -> impl Iterator<Item = &EntryKey> {
         self.0.keys()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl Listed {
+    pub(crate) fn insert(&mut self, key: EntryKey) {
+        self.insert_with(key, ());
+    }
+
+    pub(crate) fn contains(&self, key: &EntryKey) -> bool {
+        self.0.contains_key(key)
     }
 
     fn holds(&self, identity: Identity, looks: Looks, path: &[u8]) -> bool {

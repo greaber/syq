@@ -1779,7 +1779,8 @@ fn many_new_directories_take_one_lookup() {
         change(&t, &format!("src/{i}"), b"contents", 1_600_000_000);
     }
     let args = ["cp", "--srcs-in", &t.s("src"), "--into", &t.s(&dst)];
-    let (output, _) = push(&t, &args, &[]);
+    // Comparing directories would answer that before.
+    let (output, _) = push(&t, &args, &[("SYQ_TEST_COMPARE", "none")]);
     assert_output_ok(&output);
     let requests = fs::read_to_string(t.path("requests")).unwrap();
     let creations = requests.lines().filter(|line| line.parse::<u32>().is_ok());

@@ -1900,6 +1900,9 @@ mod bootstrap;
 mod capacity;
 #[path = "local/cli.rs"]
 mod cli;
+#[cfg(debug_assertions)]
+#[path = "local/compared.rs"]
+mod compared;
 #[path = "local/comparison.rs"]
 mod comparison;
 #[path = "local/completion.rs"]

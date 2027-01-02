@@ -574,6 +574,87 @@ fn prune_keeps_the_files_of_every_source_whose_names_are_one() {
     assert_eq!(stdout.lines().count(), 2 * (3 * 3 + 1 + 3), "{stdout}");
 }
 
+/// A name that the destination spells differently is the same file there, whichever way
+/// that is found out (`compared.rs`). So where it ignores case, no newer file is replaced.
+#[cfg(debug_assertions)]
+#[test]
+fn a_name_in_another_case_is_not_taken_for_a_missing_one() {
+    let t = Tmp::new();
+    write(&t.path("probe"), b"");
+    let native = t.path("PROBE").exists();
+    let script = r#"
+        syq=$1; rsh=$2
+        mkdir -p src/d; for i in 1 2 3 4 5 6 7 8 9; do echo $i >src/d/f$i; done
+        echo old >src/d/README; touch -t 202001010000 src/d/* src/d src
+        check() {
+            for compare in none all; do
+                rm -rf to; mkdir to; [ "$native" ] || chattr +F to
+                cp -Rp src/. to/; rm to/d/README
+                echo "$1" >to/d/readme; touch -t "$2" to/d/readme; touch -t 202001010000 to/d
+                rm -f log
+                SYQ_TEST_COMPARE=$compare SYQ_TEST_COMPARED_DIRECTORIES=$PWD/log \
+                    $syq $3 >out 2>&1
+                status=$?
+                [ $compare = none ] || grep -q told log || echo "nothing was compared"
+                echo "$status $(sed 's/, 0:.*//' out | grep -v available | sort | tr '\n' ';')" \
+                    "$(cat to/d/readme)"
+            done
+        }
+        far="--rsh $rsh --syq-no-tcp --rsync-path $syq --no-progress src/ host:$PWD/to/"
+        check newer 202501010000 "rsync -a -i -u $far"
+        check newer 202501010000 "rsync -a -i -u -n $far"
+        check newer 202501010000 "rsync -a -i --ignore-existing $far"
+        check old 202001010000 "rsync -a -i $far"
+        far="--rsh $rsh --no-tcp --syq-path $syq --no-progress --srcs-in src --to host --into $PWD/to"
+        check newer 202501010000 "cp -v --if-exists=update-if-older $far"
+        check newer 202501010000 "cp -v --if-exists=error $far"
+        check newer 202501010000 "cp -v -n --if-exists=error $far"
+    "#;
+    let mut command = if native {
+        let mut command = Command::new("sh");
+        command.args(["-c", &format!("native=yes\n{script}")]);
+        command
+    } else {
+        let mounted = format!(
+            "native=; mkdir folded && mount -t tmpfs -o casefold tmpfs folded && mkdir folded/p && chattr +F folded/p && : >folded/p/x && [ -e folded/p/X ] || {{ echo unsupported; exit 0; }}\ncd folded\n{script}"
+        );
+        let mut command = Command::new("unshare");
+        command.args(["--user", "--map-root-user", "--mount", "sh", "-c"]);
+        command.arg(mounted);
+        command
+    };
+    let output = command
+        .args(["sh", env!("CARGO_BIN_EXE_syq")])
+        .arg(fake_rsh(&t))
+        .current_dir(&t.0)
+        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+        .env("FAKE_RSH_LOG", t.path("rsh.log"))
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
+        .env("SYQ_TEST_SCAN_AHEAD_WAIT", "1")
+        .env("SYQ_TEST_SCAN_BATCH_ENTRIES", "8")
+        .output();
+    let stdout = output
+        .as_ref()
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default();
+    if !native && (stdout.is_empty() || stdout == "unsupported\n") {
+        eprintln!("skipped: no filesystem that ignores case: {output:?}");
+        return;
+    }
+    let lines: Vec<_> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2 * 7, "{stdout}{output:?}");
+    for both in lines.chunks(2) {
+        assert_eq!(both[0], both[1], "{stdout}");
+        assert!(
+            both[0].ends_with("newer") || both[0].ends_with("old"),
+            "{stdout}"
+        );
+    }
+    assert_eq!(stdout.matches("old\n").count(), 2, "{stdout}");
+}
+
 /// As above, with one directory mounted in several places of the destination. What is
 /// extra still goes, but not another link of a copied file there.
 #[cfg(target_os = "linux")]
