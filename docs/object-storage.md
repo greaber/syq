@@ -482,7 +482,10 @@ with one HEAD request for the bucket itself.
   someone else replaces after syq has listed it, or that the listing doesn't
   show as replaced yet; the next copy does. If someone else stores the same
   contents with other metadata within seconds of syq's own upload, later copies
-  can miss that too. A repeated copy doesn't report an object that you may no
+  can miss that too. In Google buckets with a hierarchical namespace, so can they
+  if someone gives a folder the name of another one, and both have a file with the
+  same name and contents that Google created in the same microsecond: the file
+  then keeps its old metadata. A repeated copy doesn't report an object that you may no
   longer read while it stays the same. Once it changes, a download reports it.
   An upload replaces it if your file changed. What syq remembers is in
   `~/.cache/syq/s3-seen/`, which holds 120 bytes per object and the names of
