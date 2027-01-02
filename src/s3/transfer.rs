@@ -423,10 +423,9 @@ enum Sent {
     Stored(Outcome),
     Refused(Box<Refused>),
 }
-/// The service did not store a file that must be new.
+/// The service did not store a file that must be new, as something may have its name.
 struct Refused {
     source: Source,
-    why: multipart::Refusal,
     error: anyhow::Error,
     /// An earlier attempt may have been stored, though syq knows of no answer that says so.
     maybe_own: bool,
@@ -537,6 +536,8 @@ enum Payload {
 }
 struct PreparedMultipart {
     recorded: bool,
+    /// This run has counted its bytes already.
+    counted: bool,
     upload: UploadState,
     uploaded: HashMap<i32, (String, Option<String>, Option<u64>)>,
 }
@@ -3140,47 +3141,22 @@ impl Engine {
             Sent::Refused(refused) => Box::pin(self.settle_refused(*refused)).await,
         }
     }
-    /// The service did not store `source`, which must be new. Somebody else was faster, or an
-    /// earlier attempt at it was stored and the answer to that got lost. Go on as if what is there
-    /// had been there at first. That takes another look, unless it is known and kept anyway.
+    /// Somebody else may have been faster, or an earlier attempt was stored and the answer to that
+    /// got lost. So look what is there, and go on as if it had been there at first. The refusal
+    /// alone does not prove that there is anything: a proxy or a rule of the bucket can answer the
+    /// same, and an upload can be gone because somebody has cancelled it.
     async fn settle_refused(self: &Arc<Self>, refused: Refused) -> Result<Outcome> {
-        let source = refused.source;
-        let key = source.key.clone();
-        let (error, mut maybe_own) = (refused.error, refused.maybe_own);
-        let is_taken = refused.why == multipart::Refusal::NameTaken;
-        if self.args.native.target_existence == Existence::New {
+        let (error, maybe_own) = (refused.error, refused.maybe_own);
+        let key = refused.source.key.clone();
+        if self.target_is_new() {
             // Nothing tells who has stored it, also if it is the same: others can have wanted to be
             // the first with this file.
-            let exists = || CopyProblem::Conflict(format!("destination already exists: {key}"));
-            let error = if is_taken { exists().into() } else { error };
-            return Err(or_own(error, maybe_own));
+            let says = "could not be created as a new object, as something may have its name";
+            return Err(or_own(error.context(says), maybe_own));
         }
-        let (sent, unchanged) = refused.counted;
-        // What follows counts all of the file again.
-        self.progress.bytes_done.fetch_sub(sent, Relaxed);
-        self.progress.bytes_unchanged.fetch_sub(unchanged, Relaxed);
-        let there = match is_taken && self.args.ignore_existing {
-            true => Ok(UploadPreparation::Finished(Outcome::existence_skip(
-                &self.args,
-            ))),
-            false => self.prepare_upload(source, Listed::Unknown, 1, None).await,
-        };
-        let settled = match there {
-            // Nothing is there, or not any more.
-            Ok(UploadPreparation::Ready(again)) if again.must_be_new => {
-                match self.send_upload(*again).await? {
-                    Sent::Stored(outcome) => return Ok(outcome),
-                    Sent::Refused(again) => {
-                        maybe_own |= again.maybe_own;
-                        return Err(or_own(again.error, maybe_own));
-                    }
-                }
-            }
-            // It needs other metadata, and the machine that signs knew nothing of that.
-            Ok(UploadPreparation::Ready(update)) if self.authorization.is_some() => {
-                self.abort_unrecorded_preparation(&update).await;
-                return Err(or_own(error, maybe_own));
-            }
+        let recorded = refused.recorded.as_ref();
+        let there = self.prepare_upload(refused.source, Listed::Unknown, 1, None);
+        let settled = match there.await {
             Ok(settled) => settled,
             // It may have been compared, and then it is not this file.
             Err(found) if found.is::<CopyProblem>() => {
@@ -3193,10 +3169,38 @@ impl Engine {
                 return Err(or_own(error, maybe_own));
             }
         };
-        if let Some(upload) = refused.recorded {
-            self.forget_upload(&key, &upload).await;
+        let forget_counted = || {
+            let (sent, unchanged) = refused.counted;
+            self.progress.bytes_done.fetch_sub(sent, Relaxed);
+            self.progress.bytes_unchanged.fetch_sub(unchanged, Relaxed);
+        };
+        let update = match settled {
+            // Nothing is there, or not any more.
+            UploadPreparation::Ready(mut again) if again.must_be_new => {
+                match &mut again.multipart {
+                    // It goes on with the same parts.
+                    Some(parts) if Some(&parts.upload.upload_id) == recorded => {
+                        parts.counted = true;
+                    }
+                    _ => forget_counted(),
+                }
+                return match self.send_upload(*again).await? {
+                    Sent::Stored(outcome) => Ok(outcome),
+                    Sent::Refused(again) => Err(or_own(again.error, maybe_own || again.maybe_own)),
+                };
+            }
+            // It needs other metadata, and the machine that signs knew nothing of that.
+            UploadPreparation::Ready(update) if self.authorization.is_some() => {
+                self.abort_unrecorded_preparation(&update).await;
+                return Err(or_own(error, maybe_own));
+            }
+            update => update,
+        };
+        forget_counted();
+        if let Some(upload) = recorded {
+            self.forget_upload(&key, upload).await;
         }
-        match settled {
+        match update {
             UploadPreparation::Finished(outcome) => Ok(outcome),
             UploadPreparation::Ready(update) => match self.send_upload(*update).await? {
                 Sent::Stored(outcome) => Ok(outcome),
@@ -3204,17 +3208,18 @@ impl Engine {
             },
         }
     }
-    /// Nobody needs the parts of this `upload` any more. Another copy may have begun one of its own
-    /// for the same object since, and left its record.
+    /// Nobody needs the parts of this `upload` any more, unless another copy goes on with them. That
+    /// has the lock of their record then, or has left another record.
     async fn forget_upload(&self, key: &str, upload: &str) {
-        if let Ok(state) = State::open(&self.identity(key, "upload")) {
-            let saved: Option<UploadState> = state.load().ok().flatten();
-            if saved.is_some_and(|saved| saved.upload_id == upload) {
-                // A rerun finds that it is gone.
-                let _ = state.clear();
-            }
+        let Ok(state) = State::open(&self.identity(key, "upload")) else {
+            return;
+        };
+        let saved: Option<UploadState> = state.load().ok().flatten();
+        if saved.is_some_and(|saved| saved.upload_id == upload) {
+            self.abort_unrecorded_upload(key, upload).await;
+            // A rerun finds that it is gone.
+            let _ = state.clear();
         }
-        self.abort_unrecorded_upload(key, upload).await;
     }
 
     async fn send_upload(self: &Arc<Self>, prepared: PreparedUpload) -> Result<Sent> {
@@ -3341,7 +3346,6 @@ impl Engine {
                         let maybe_own = maybe_stored.load(Relaxed);
                         return Ok(Sent::Refused(Box::new(Refused {
                             source,
-                            why: multipart::Refusal::NameTaken,
                             error: client::put_error(error),
                             maybe_own,
                             recorded: None,
@@ -3357,6 +3361,7 @@ impl Engine {
         } else {
             let PreparedMultipart {
                 recorded,
+                counted: counts_already,
                 upload,
                 uploaded,
             } = multipart.context("multipart preparation missing")?;
@@ -3456,8 +3461,10 @@ impl Engine {
                                 }
                             };
                             if matches && *old_length == Some(length) {
-                                self.progress.bytes_unchanged.fetch_add(length, Relaxed);
-                                counted[1].fetch_add(length, Relaxed);
+                                if !counts_already {
+                                    self.progress.bytes_unchanged.fetch_add(length, Relaxed);
+                                    counted[1].fetch_add(length, Relaxed);
+                                }
                                 return Ok(CompletedPart::builder()
                                     .part_number(number)
                                     .e_tag(etag)
@@ -3579,7 +3586,7 @@ impl Engine {
                             state.add(index + 1, &part)?;
                         }
                         slot.completed(length);
-                        if !again {
+                        if !again && !counts_already {
                             self.progress.add_bytes(length);
                             counted[0].fetch_add(length, Relaxed);
                         }
@@ -3633,8 +3640,8 @@ impl Engine {
                     let doubtful = twice.lock().unwrap().clone();
                     if !unknown || doubtful.is_empty() || resends == 0 {
                         let error = result.as_ref().err().filter(|_| must_be_new);
-                        if let Some(why) = error.and_then(|error| doubt.refusal(error)) {
-                            let _ = refused.set((why, doubt.maybe_done()));
+                        if error.is_some_and(|error| doubt.may_be_taken(error)) {
+                            let _ = refused.set(doubt.maybe_done());
                         }
                         break result
                             .map_err(|e| client::request_error("S3 CompleteMultipartUpload", e))
@@ -3668,11 +3675,10 @@ impl Engine {
                     .await;
             }
             let (etag, completing) = match (result, refused.get()) {
-                (Err(error), Some(&(why, maybe_own))) => {
+                (Err(error), Some(&maybe_own)) => {
                     let [sent, unchanged] = counted.map(std::sync::atomic::AtomicU64::into_inner);
                     return Ok(Sent::Refused(Box::new(Refused {
                         source,
-                        why,
                         error,
                         maybe_own,
                         recorded: state.has_record().then(|| upload.upload_id.clone()),
@@ -3959,6 +3965,7 @@ impl Engine {
         };
         Ok(PreparedMultipart {
             recorded: state.has_record(),
+            counted: false,
             upload,
             uploaded,
         })

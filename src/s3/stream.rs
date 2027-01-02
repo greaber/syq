@@ -962,10 +962,6 @@ async fn upload(
         if let Err(error) = published {
             let refused = tuning::fails_condition(&error);
             let maybe_own = refused && maybe_stored.load(Relaxed);
-            if refused && keeps_existing(plan) {
-                plan.controls.report.skip();
-                return Ok(());
-            }
             if protects_existing(plan) && !is_new(plan) && refused {
                 // Only a conditional conflict needs the comparison and
                 // possible metadata rewrite. Keep that state out of the
@@ -1091,20 +1087,13 @@ async fn upload(
         again.try_collect::<()>().await.context(MAY_BE_COMPLETE)?;
     };
     if let Err(error) = published {
-        let status = error.raw_response().map(|r| r.status().as_u16());
+        let refused = tuning::fails_condition(&error);
         let code = error.as_service_error().and_then(|e| e.meta().code());
         // The upload may be complete, although the answer to that was lost. Some services find
         // that it is gone before they look at the condition.
         let gone = code == Some("NoSuchUpload")
             && plan.controls.metadata.if_exists == Some(crate::cli::IfExists::ErrorIfDifferent);
-        // If it is only gone, nothing may be there.
-        if status == Some(412) && keeps_existing(plan) {
-            plan.controls.report.skip();
-            plan.session.abort(&plan.key, &id).await?;
-            *upload_id = None;
-            return Ok(());
-        }
-        if protects_existing(plan) && !is_new(plan) && (status == Some(412) || gone) {
+        if protects_existing(plan) && !is_new(plan) && (refused || gone) {
             let hashes = completed
                 .iter()
                 .map(|sent| (sent.comparison.clone(), sent.length))
@@ -1146,11 +1135,6 @@ fn is_new(plan: &Plan<'_>) -> bool {
 /// Whether the write is refused if an object is there by then.
 fn must_be_new(plan: &Plan<'_>) -> bool {
     is_new(plan) || plan.controls.report.only_new || protects_existing(plan)
-}
-
-/// Whether an object that is there by then stays as it is, and the stream counts as skipped.
-fn keeps_existing(plan: &Plan<'_>) -> bool {
-    plan.controls.report.only_new && !is_new(plan)
 }
 
 fn protects_existing(plan: &Plan<'_>) -> bool {

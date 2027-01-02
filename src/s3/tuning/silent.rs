@@ -221,10 +221,16 @@ fn given_up<O, E>(waited: Duration) -> Sent<O, E> {
     let error = ConnectorError::timeout(NoAnswer::After(waited).into());
     Ok(Err(SdkError::dispatch_failure(error)))
 }
-/// Whether the service did not store an upload because the condition that it carries does not hold.
-pub(in crate::s3) fn fails_condition<E>(error: &SdkError<E, HttpResponse>) -> bool {
+/// Whether the service says that the condition of an upload does not hold. It can also say so after
+/// an HTTP 200.
+pub(in crate::s3) fn fails_condition<E>(error: &SdkError<E, HttpResponse>) -> bool
+where
+    E: ProvideErrorMetadata,
+{
     let response = error.raw_response();
+    let code = error.as_service_error().and_then(|error| error.code());
     response.is_some_and(|response| response.status().as_u16() == 412)
+        || code == Some("PreconditionFailed")
 }
 
 /// What a file has waited for its answer until.

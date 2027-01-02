@@ -272,6 +272,8 @@ struct Faults {
     hold_copy: Option<Arc<AtomicBool>>,
     /// Objects may not be deleted.
     refuse_delete: bool,
+    /// These requests are refused with such a status, as their condition does not hold.
+    fails_condition: Option<(fn(&Request) -> bool, u16)>,
     /// The class of what is written without one, on Google Cloud Storage.
     default_class: Option<&'static str>,
     /// Listings of the bucket `backup` that ask for objects name the directories
@@ -744,6 +746,11 @@ fn serve_store(
             method == "HEAD",
         );
         return;
+    }
+    let fails = faults.lock().unwrap().fails_condition;
+    if let Some((_, status)) = fails.filter(|(refuses, _)| refuses(&request)) {
+        let error = b"<Error><Code>PreconditionFailed</Code></Error>";
+        return reply(&mut socket, status, &[], error, method == "HEAD");
     }
     let (version, head_may, previous) = {
         let faults = faults.lock().unwrap();

@@ -247,13 +247,53 @@ fn an_object_that_appears_meanwhile_is_never_replaced() {
                 }
                 let output = google.copy(from, policy);
                 let case = format!("{size} {from:?} {policy:?}\n{}", output_text(&output));
-                // An upload keeps it as if it had been there from the start.
-                let uploads = matches!(from, From::File | From::Stream | From::Server);
-                let keeps = uploads && policy == POLICIES[0];
+                // Files are kept as if it had been there from the start.
+                let keeps = matches!(from, From::File | From::Server) && policy == POLICIES[0];
                 assert_eq!(output.status.success(), keeps, "{case}");
                 assert_eq!(google.target().body, THEIRS, "{case}");
                 google.assert_only_target(&case);
             }
+        }
+    }
+}
+
+/// A condition that the user adds, a rule of the bucket or a proxy can also refuse a request with an
+/// HTTP 412, though nothing is there. It can say so in an HTTP 200 once it copies.
+#[test]
+fn a_refusal_does_not_prove_that_something_is_there() {
+    let temporary: fn(&Request) -> bool = |r| r.method == "HEAD" && is_temporary(&r.key);
+    let named: fn(&Request) -> bool = |r| r.method == "PUT" && r.key == TARGET;
+    for (size, of_temporary, status) in [
+        (10, false, 412),
+        (BIG, false, 412),
+        (BIG, false, 200),
+        (BIG, true, 412),
+    ] {
+        let refused = if of_temporary { temporary } else { named };
+        for policy in POLICIES {
+            let google = Google::holding(&contents(size));
+            google.store.faults.lock().unwrap().fails_condition = Some((refused, status));
+            let output = google.copy(From::File, policy);
+            let case = format!("{of_temporary} {policy:?}\n{}", output_text(&output));
+            assert!(!output.status.success(), "{case}");
+            assert!(google.store.keys("backup").is_empty(), "{case}");
+            assert!(!case.contains("already exists"), "{case}");
+            assert!(!case.contains("earlier attempt"), "{case}");
+            // Only what gives the object its name can find that something has it.
+            let new = policy == POLICIES[3];
+            let may = case.contains("something may have its name");
+            assert_eq!(may, new && !of_temporary, "{case}");
+            let log = google.store.log();
+            let ends = |r: &&Request| match size < BIG {
+                true => r.method == "PUT",
+                false => r.method == "POST" && r.query.contains_key("uploadId"),
+            };
+            let times = log.iter().filter(ends).count();
+            assert_eq!(
+                times,
+                if new || of_temporary { 1 } else { 2 },
+                "{case}{log:?}"
+            );
         }
     }
 }

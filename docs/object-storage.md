@@ -499,10 +499,10 @@ with one HEAD request for the bucket itself.
   service, within or between buckets. Without the check, syq's object replaces
   the other one. If an upload gets no answer and its retry finds an object, that
   can be syq's own. `error-if-different` then [compares it as
-  usual](copy-files.md#choose-which-existing-files-to-update), `keep` keeps it,
-  and the others fail with an error that says so. See [New objects on Google
-  Cloud Storage](#new-objects-on-google-cloud-storage) for what is different
-  there.
+  usual](copy-files.md#choose-which-existing-files-to-update). `keep` keeps it,
+  but fails for a stream, whose contents may not be stored. The others fail with
+  an error that says so. See [New objects on Google Cloud
+  Storage](#new-objects-on-google-cloud-storage) for what is different there.
   Backblaze B2 has no way to create a file only if nothing is there yet, so syq
   refuses these options there. `--if-exists=update-if-older` compares stored
   file times, falling back to S3 Last-Modified, which is the upload time rather

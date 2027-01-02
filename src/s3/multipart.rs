@@ -22,7 +22,7 @@ use aws_sdk_s3::{
         complete_multipart_upload::{
             CompleteMultipartUploadError, CompleteMultipartUploadOutput as Completed,
         },
-        copy_object::CopyObjectOutput,
+        copy_object::{CopyObjectError, CopyObjectOutput},
     },
     types::{CompletedMultipartUpload, CompletedPart, StorageClass},
     Client,
@@ -222,10 +222,9 @@ pub(super) async fn complete(
     Ok(Completed::builder().set_e_tag(etag).build())
 }
 
-/// Learns whether one of the attempts to give a new object its name may have done so, though it
-/// failed.
+/// Learns what became of the attempts to give a new object its name.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Doubt(Arc<AtomicBool>);
+pub(super) struct Doubt(Arc<[AtomicBool; 2]>);
 impl Intercept for Doubt {
     fn name(&self) -> &'static str {
         "SyqS3Doubt"
@@ -236,46 +235,41 @@ impl Intercept for Doubt {
         _: &RuntimeComponents,
         _: &mut ConfigBag,
     ) -> Result<(), BoxError> {
+        let [tried, maybe_done] = &*self.0;
+        tried.store(true, Relaxed);
         let error = match context.output_or_error() {
             Some(Ok(_)) => return Ok(()),
             Some(Err(error)) => error.as_operation_error(),
             None => None,
         };
-        let error = error.and_then(|error| error.downcast_ref::<CompleteMultipartUploadError>());
-        let code = error.and_then(|error| error.meta().code());
+        let code = error.and_then(|error| {
+            let completes = error.downcast_ref().map(CompleteMultipartUploadError::meta);
+            let copies = || error.downcast_ref().map(CopyObjectError::meta);
+            completes.or_else(copies)?.code()
+        });
         // Answers of this kind say that nothing was done. It can also come after an HTTP 200.
         let refused = |answer: &HttpResponse| answer.status().is_client_error();
         let refused = context.response().is_some_and(refused)
             || matches!(code, Some("NoSuchUpload" | "PreconditionFailed"));
         if !refused {
-            self.0.store(true, Relaxed);
+            maybe_done.store(true, Relaxed);
         }
         Ok(())
     }
 }
 impl Doubt {
+    /// Whether one of them may have done so, though it failed.
     pub fn maybe_done(&self) -> bool {
-        self.0.load(Relaxed)
+        self.0[1].load(Relaxed)
     }
-    /// What this `error` says about the name of an object that must be new.
-    pub fn refusal(&self, error: &SdkError<CompleteMultipartUploadError>) -> Option<Refusal> {
+    /// Whether `error` can be because something has the name, such as what an earlier attempt has
+    /// stored. Some services find that the upload is gone then, before they look at the condition.
+    /// A temporary object that could not be made or found says nothing about the name.
+    pub fn may_be_taken(&self, error: &SdkError<CompleteMultipartUploadError>) -> bool {
         let code = error.as_service_error().and_then(|e| e.meta().code());
-        match code {
-            _ if super::tuning::fails_condition(error) => Some(Refusal::NameTaken),
-            Some("PreconditionFailed") => Some(Refusal::NameTaken),
-            Some("NoSuchUpload") if self.maybe_done() => Some(Refusal::Unclear),
-            _ => None,
-        }
+        let gone = code == Some("NoSuchUpload") && self.maybe_done();
+        self.0[0].load(Relaxed) && (gone || super::tuning::fails_condition(error))
     }
-}
-/// Why an object that must be new was not stored.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Refusal {
-    /// The service says that something has its name.
-    NameTaken,
-    /// Its upload is gone. An earlier attempt to complete it may have done so, or something else
-    /// has removed it, and then nothing is there.
-    Unclear,
 }
 
 /// Whether the service could not complete an upload because it does not have one of the
