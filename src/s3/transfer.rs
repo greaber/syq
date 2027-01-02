@@ -5105,20 +5105,23 @@ impl Engine {
         let known_version = job.source_object.as_deref();
         let known_version = known_version.and_then(|object| object.version.as_deref());
         let (object, initial) = if get_first {
-            let slot = initial_slot.insert(self.tuning.requests.acquire().await);
-            let get = self.source_version.request(known_version, |version| {
-                self.client
-                    .get_object()
-                    .bucket(&self.options.bucket)
-                    .key(&job.key)
-                    .set_version_id(version)
-                    .set_range(
-                        (job.size > range_size).then(|| format!("bytes=0-{}", range_size - 1)),
-                    )
-                    .send()
-            });
-            let get = client::whole_object(job.size, get);
-            let output = slot.run(get).await.map_err(client::get_error)?;
+            let get = || {
+                let get = self.source_version.request(known_version, |version| {
+                    let range = job.size > range_size;
+                    self.client
+                        .get_object()
+                        .bucket(&self.options.bucket)
+                        .key(&job.key)
+                        .set_version_id(version)
+                        .set_range(range.then(|| format!("bytes=0-{}", range_size - 1)))
+                        .send()
+                });
+                client::whole_object(job.size, get)
+            };
+            let slot = self.tuning.requests.acquire().await;
+            let (slot, output) = slot.ask(get).await;
+            initial_slot = Some(slot);
+            let output = output.map_err(client::get_error)?;
             let chosen = self.options.source_version.as_deref();
             let received = output.version_id();
             client::check_planned_version(&job.key, chosen, known_version, received)?;

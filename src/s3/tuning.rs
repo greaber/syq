@@ -67,6 +67,7 @@
 //! that accounting. It adds no work or completed request. Requests that
 //! stay in flight only bound that wait, to at most `UNCOVERED_WAIT`.
 use super::{admission::OBJECTS_PER_REQUEST, Options, Route};
+use again::Again;
 use apart::Apart;
 use early::Early;
 use opening::Opening;
@@ -92,6 +93,7 @@ use tokio::{
     time::Instant,
 };
 
+mod again;
 mod apart;
 mod early;
 mod opening;
@@ -102,6 +104,7 @@ mod relief;
 mod silent;
 mod waiting;
 pub(in crate::s3) use waiting::sends_upload;
+mod unqueued;
 mod widening;
 
 /// The bytes that a new connection usually sends in its first round trip.
@@ -739,6 +742,16 @@ enum Growth {
     Gradual,
 }
 
+/// What a batch that grows gradually has shown about more requests at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum More {
+    Usual,
+    /// Small reads share connections and can share the path.
+    Sharing,
+    /// Small downloads wait for the service only.
+    Unqueued,
+}
+
 /// The decisions, apart from the accounting that measures each window.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Policy {
@@ -775,9 +788,9 @@ impl Policy {
     }
 
     pub fn observe(&mut self, limit: usize, max: usize, sample: Sample) -> usize {
-        self.decide(limit, max, sample, false)
+        self.decide(limit, max, sample, More::Usual)
     }
-    fn decide(&mut self, limit: usize, max: usize, sample: Sample, sharing: bool) -> usize {
+    fn decide(&mut self, limit: usize, max: usize, sample: Sample, more: More) -> usize {
         // A whole window of failed reads is evidence against an increase.
         // Give it the same second chance, then undo it. There is no rate
         // to judge the next step against.
@@ -842,12 +855,14 @@ impl Policy {
             limit.saturating_sub(step).max(1)
         } else if here.in_flight >= (limit - step) as f64 {
             let double_to = self.double_to.unwrap_or(usize::MAX);
-            if limit >= double_to {
+            let unqueued = self.growth == Growth::IfShared && more == More::Unqueued;
+            if limit >= double_to && !unqueued {
                 self.growth = Growth::Gradual;
             }
             let grown = match self.growth {
+                _ if unqueued => limit * 2,
                 Growth::Double => (limit * 2).min(double_to),
-                Growth::IfShared if sharing => (limit * 2).min(double_to),
+                Growth::IfShared if more == More::Sharing => (limit * 2).min(double_to),
                 _ => limit + step,
             };
             grown.min(max).max(limit)
@@ -991,6 +1006,8 @@ struct Control {
     /// Count only completed GETs throughout this batch, including
     /// after a step back or a refusal ends the larger increases.
     small_downloads: bool,
+    /// Follows the downloads of a batch of small files that can have more connections.
+    unqueued: Option<unqueued::Unqueued>,
     /// The socket budget at the storage end of a callback data path.
     helper_connections: Option<usize>,
     /// The batch's ceiling, within the user's.
@@ -1007,6 +1024,7 @@ impl Control {
     fn new(max: usize, ceiling: Option<usize>, now: Instant) -> Self {
         Self {
             small_downloads: false,
+            unqueued: None,
             helper_connections: None,
             max,
             ceiling,
@@ -1052,6 +1070,7 @@ struct State {
     /// The long uploads in flight, and the downloads.
     overdue: Overdue,
     relief: Relief,
+    again: Again,
     /// The new files in flight.
     silent: Silent,
     held_up: silent::held_up::HeldUp,
@@ -1145,6 +1164,9 @@ impl State {
         window.completed += 1;
         window.shared_reads += usize::from(place.shared_read && permit.bytes.is_some());
         window.responses += now.saturating_duration_since(started).as_secs_f64();
+        if let (Some(unqueued), Some(bytes)) = (&mut control.unqueued, permit.bytes) {
+            unqueued.answered(bytes, now.saturating_duration_since(started));
+        }
         // Score both sides of each change alike. A failed body still
         // counts towards the time spent.
         if !control.small_downloads || place.kind != apart::Kind::Get || permit.bytes.is_some() {
@@ -1190,9 +1212,19 @@ impl State {
                     && files != u64::MAX
                     && files >= SHARED_ROUNDS as u64 * limit as u64
             });
+        let unqueued = control.unqueued.as_mut().is_some_and(|unqueued| {
+            let left = budget.job.get().map(|job| (job.left)().1);
+            let left = left.filter(|left| *left != u64::MAX);
+            unqueued.doubles(limit, left, super::threads())
+        });
+        let more = match (unqueued, sharing) {
+            (true, _) => More::Unqueued,
+            (_, true) => More::Sharing,
+            _ => More::Usual,
+        };
         let after = match enough {
             true => limit,
-            false => control.policy.decide(limit, max, sample, sharing),
+            false => control.policy.decide(limit, max, sample, more),
         };
         super::diagnostics::request_window(
             limit,
@@ -1767,6 +1799,7 @@ impl Budget {
                 early: Early::default(),
                 overdue: Overdue::default(),
                 relief: Relief::default(),
+                again: Again::default(),
                 silent: Silent::default(),
                 held_up: Default::default(),
                 waits: None,
@@ -1821,6 +1854,15 @@ impl Budget {
     /// requests that drew them have answered.
     pub fn configure(&self, initial: usize, ceiling: usize, gradual: bool) {
         self.start(initial, ceiling, |control| control.policy.start(gradual));
+    }
+    /// The batch downloads `small` files, whose number may double while they wait for the service
+    /// only. Or it does not any more, as later ones are larger.
+    pub fn double_unqueued(&self, small: bool) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(control) = &mut state.control {
+            let unqueued = control.unqueued.take().unwrap_or_default();
+            control.unqueued = small.then_some(unqueued);
+        }
     }
     /// A run of tiny files must not leave the next, larger ones opening
     /// a connection per request at the higher limit. Check the whole plan
@@ -1886,6 +1928,7 @@ impl Budget {
         state.early.restart();
         state.overdue.restart();
         state.relief.restart();
+        state.again = Again::default();
         state.silent.restart();
         state.held_up.restart();
         state.changed(initial.clamp(1, max), now);
@@ -2079,6 +2122,7 @@ impl Budget {
             upload: waiting::Upload::default(),
             made_room: Duration::ZERO,
         };
+        state.again.sent(now);
         state.send(&mut place, now);
         Permit {
             turn: Arc::new(Turn {

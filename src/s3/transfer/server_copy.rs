@@ -282,23 +282,24 @@ impl Engine {
             .route
             .source_bucket()
             .unwrap_or(&self.options.bucket);
-        let purpose = if self.options.route.is_server_copy() {
-            client::HeadPurpose::ServerCopy
-        } else {
-            client::HeadPurpose::Comparison
+        let head = || {
+            let purpose = if self.options.route.is_server_copy() {
+                client::HeadPurpose::ServerCopy
+            } else {
+                client::HeadPurpose::Comparison
+            };
+            client::version_head_output(
+                self.source_client(),
+                bucket,
+                key,
+                self.options.source_version.as_deref(),
+                checksums.then_some(self.source_checksum_unsupported()),
+                purpose,
+            )
         };
-        let slot = requests.acquire().await;
-        let head = client::version_head_output(
-            self.source_client(),
-            bucket,
-            key,
-            self.options.source_version.as_deref(),
-            checksums.then_some(self.source_checksum_unsupported()),
-            purpose,
-        );
-        let output = slot.run(head).await?;
+        let (slot, output) = requests.acquire().await.ask(head).await;
         drop(slot);
-        output
+        output?
             .map(|mut output| {
                 // MinIO omits the header for the literal null version; later
                 // reads and signed requests still name the pinned version.

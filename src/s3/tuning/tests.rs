@@ -215,7 +215,7 @@ fn shared_reads_keep_gradual_growth_after_backoff_or_refusal() {
         ..Policy::default()
     };
     let read = |policy: &mut Policy, limit, time| {
-        policy.decide(limit, 4096, sample(limit as f64, time), true)
+        policy.decide(limit, 4096, sample(limit as f64, time), More::Sharing)
     };
     let mut refused = policy;
     refused.refused();
@@ -226,7 +226,10 @@ fn shared_reads_keep_gradual_growth_after_backoff_or_refusal() {
     // Even a clipped jump that's just over an eighth has to pay as a
     // larger step. A 4% gain is too small for 13% more requests.
     let mut clipped = policy;
-    assert_eq!(clipped.decide(256, 290, sample(256., 1.), true), 290);
+    assert_eq!(
+        clipped.decide(256, 290, sample(256., 1.), More::Sharing),
+        290
+    );
     let time = 290. / (256. * 1.04);
     assert_eq!(read(&mut clipped, 290, time), 290);
     assert!(read(&mut clipped, 290, time) < 290);
