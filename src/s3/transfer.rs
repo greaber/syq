@@ -3820,7 +3820,10 @@ impl Engine {
                 wide: requests.is_none(),
                 ahead: Some(self.source_ahead()),
                 matcher,
-                retain_times: self.args.selection.expressions.uses_source_s3_time(),
+                retain: match self.args.selection.expressions.uses_source_s3_time() {
+                    true => client::Retain::Time,
+                    false => client::Retain::Size,
+                },
                 slots: None,
                 requests,
                 first,

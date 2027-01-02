@@ -97,10 +97,10 @@ pub(crate) fn move_socket(fd: i32) -> Result<UnixStream> {
 /// it is done. Returns the listed entries that it copied: another one was away
 /// when the copy looked, or something else was in its place. None if nothing is
 /// to be removed: the socket was closed, or said anything else.
-pub(crate) fn listed_then_wait(
+pub(crate) fn listed_then_wait<T>(
     mut socket: UnixStream,
-    mut listed: Listed,
-) -> Result<Option<Listed>> {
+    mut listed: Listed<T>,
+) -> Result<Option<Listed<T>>> {
     use std::io::{ErrorKind, Read, Write};
     hold_move_for_test("listing")?;
     socket

@@ -336,8 +336,8 @@ leaves both steps at `not_started`.
   newer than its copy. [Move what is left](commands/mv.md#moving-what-is-left)
   instead of deleting it.
 - A successful removal can keep entries added or replaced while the
-  move ran, or away when the copy looked. On a filesystem it also keeps
-  files it detects were written to during the move. `entries_kept` counts
+  move ran, or away when the copy looked. It also keeps files that it
+  detects were written to during the move. `entries_kept` counts
   the `source_kept` records. Directories kept only because they contain those
   entries do not count separately. A failure to remove an entry counts
   toward `entries_failed` instead.
