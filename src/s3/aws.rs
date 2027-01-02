@@ -100,6 +100,14 @@ pub(crate) fn endpoint(host: &str) -> Option<Endpoint> {
     })
 }
 
+/// Whether requests to `host` reach S3 on AWS, at one of its [endpoints](endpoint) or under the
+/// name of a bucket or an access point there, which can have dots.
+pub(crate) fn is_reached_at(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    let mut hosts = std::iter::successors(Some(&*host), |host| Some(host.split_once('.')?.1));
+    hosts.any(|host| endpoint(host).is_some())
+}
+
 /// Whether a host label is written as a region name is, such as `us-east-1`,
 /// `us-gov-west-1`, or `eusc-de-east-1`.
 fn region(label: &str) -> bool {
@@ -116,6 +124,31 @@ fn region(label: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buckets_have_hosts_of_their_own() {
+        for (host, reached) in [
+            ("s3.us-west-2.amazonaws.com", true),
+            ("bucket.s3.us-west-2.amazonaws.com", true),
+            ("Bucket.S3.us-west-2.amazonaws.com", true),
+            ("a.bucket.s3.dualstack.us-west-2.amazonaws.com", true),
+            ("bucket.s3.amazonaws.com", true),
+            ("bucket.s3-accelerate.amazonaws.com", true),
+            ("point-123.s3-accesspoint.us-east-1.amazonaws.com", true),
+            (
+                "b--usw2-az1--x-s3.s3express-usw2-az1.us-west-2.amazonaws.com",
+                true,
+            ),
+            ("bucket.s3.cn-north-1.amazonaws.com.cn", true),
+            ("ec2-192-0-2-1.compute-1.amazonaws.com", false),
+            ("s3.example.com", false),
+            ("bucket.s3.us-west-2.amazonaws.com.example", false),
+            ("127.0.0.1", false),
+            ("localhost", false),
+        ] {
+            assert_eq!(is_reached_at(host), reached, "{host}");
+        }
+    }
 
     #[test]
     fn hosts_name_their_partition_and_whether_they_serve_general_purpose_buckets() {

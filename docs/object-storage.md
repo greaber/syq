@@ -54,6 +54,9 @@ other headers of its own, such as `--s3-header 'x-goog-user-project: PROJECT'`
 for a bucket whose readers pay. See [S3 copies](tuning.md#s3-copies) for
 concurrency and part sizes.
 
+Uploads of 2 MiB and more to AWS carry the header `Expect: 100-continue`, as AWS
+answers them sooner then. Their contents follow at once.
+
 Syq needs a service that accepts HTTP/1.1. Over HTTPS it can also
 [share HTTP/2 connections](tuning.md#s3-copies) for small objects.
 
