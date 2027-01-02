@@ -2745,3 +2745,116 @@ fn nothing_goes_ahead_over_udp_if_another_way_was_chosen() {
         assert_same(&t, "src", &format!("dst{number}"), false);
     }
 }
+
+/// What belongs to another user or group keeps that of the server's account, whether it goes
+/// ahead or not, and the copy says the same about it. Nobody asks about unchanged files.
+#[cfg(debug_assertions)]
+#[test]
+fn owners_that_stay_are_reported_if_files_go_ahead() {
+    let t = Tmp::new();
+    let another_user = tree_of_another_user();
+    let mut sources: Vec<_> = another_user.into_iter().map(|it| (it, None)).collect();
+    // macOS does not say which groups an account is in.
+    if let Some(group) = another_group().filter(|_| cfg!(target_os = "linux")) {
+        for i in 0..60 {
+            let path = format!("src/d{}/f{i}", i % 7);
+            change(&t, &path, &prng(2000, i), 1_600_000_000);
+            std::os::unix::fs::lchown(t.path(&path), None, Some(group)).unwrap();
+        }
+        let directories = (0..7).map(|i| format!("src/d{i}"));
+        for path in directories.chain(["src".to_owned()]) {
+            std::os::unix::fs::lchown(t.path(&path), None, Some(group)).unwrap();
+            set_mtime(&t.path(&path), 1_600_000_000);
+        }
+        sources.push((t.path("src"), Some(group.to_string())));
+    }
+    let received = t.s("received");
+    for ((source, refused), option) in
+        (sources.iter()).flat_map(|source| ["-t", "-c"].map(|option| (source, option)))
+    {
+        // All that it says, and how many files the receiver took ahead.
+        let copy = |to: &str| {
+            let _ = fs::remove_dir_all(t.path("cache"));
+            let _ = fs::remove_file(&received);
+            let (from, target) = (
+                format!("{}/", source.display()),
+                format!("127.0.0.1:{}/", t.s(to)),
+            );
+            let args = ["rsync", "-ai", option, "--no-progress", &from, &target];
+            let refused = refused.iter().map(|it| ("SYQ_TEST_REFUSED_GROUP", &it[..]));
+            let mut env: Vec<_> = refused.collect();
+            env.push(("SYQ_TEST_RECEIVED_REQUESTS", &received));
+            if to == "plain" {
+                env.push(("SYQ_TEST_NO_SENT_AHEAD", "1"));
+            }
+            let (output, log) = push_over_udp(&t, &args, &env);
+            assert_output_ok(&output);
+            let said = String::from_utf8(output.stdout).unwrap();
+            // Without the time that it took.
+            let said = said.replace(&t.s(to), "DST");
+            let said = said.lines().map(|it| it.split(", 0:").next().unwrap());
+            let mut said: Vec<_> = said.map(str::to_owned).collect();
+            said.sort();
+            (said, log)
+        };
+        for to in ["plain", "ahead"] {
+            let _ = fs::remove_dir_all(t.path(to));
+        }
+        for what in ["new", "unchanged", "changed in part"] {
+            if what == "changed in part" {
+                for to in ["plain", "ahead"] {
+                    let target = t.path(to);
+                    let paths = walk_files(&target).into_iter().enumerate();
+                    paths.for_each(|(i, path)| match i % 5 {
+                        0 => fs::remove_file(path).unwrap(),
+                        1 => change(&t, path.to_str().unwrap(), b"older", 1_500_000_000),
+                        _ => {}
+                    });
+                }
+            }
+            let (plain, _) = copy("plain");
+            let (ahead, log) = copy("ahead");
+            assert_eq!(ahead, plain, "{what} {option} {source:?}");
+            assert_same(&t, "plain", "ahead", true);
+            let kept = ahead.iter().any(|it| it.contains(" kept on "));
+            assert_eq!(kept, what != "new", "{what}: {ahead:?}");
+            // A folder of the system can hold something that does not go ahead.
+            if refused.is_none() {
+                continue;
+            }
+            if what != "unchanged" {
+                assert!(log.contains("wrote ") && !log.contains("wrote 0"), "{log}");
+                continue;
+            }
+            assert_eq!(log, "wrote 0 and finished");
+            // Comparing contents takes more.
+            if option == "-c" {
+                continue;
+            }
+            let requests = fs::read_to_string(&received).unwrap();
+            let requests = requests.lines().filter(|it| !it.starts_with("Configure"));
+            assert_eq!(
+                requests.collect::<Vec<_>>(),
+                ["PrepareDestination"],
+                "{option}"
+            );
+        }
+    }
+}
+
+/// The paths of all regular files in there, in order.
+fn walk_files(root: &Path) -> Vec<PathBuf> {
+    let (mut left, mut files) = (vec![root.to_owned()], Vec::new());
+    while let Some(path) = left.pop() {
+        match path.symlink_metadata().unwrap().file_type() {
+            kind if kind.is_dir() => {
+                let entries = fs::read_dir(&path).unwrap();
+                left.extend(entries.map(|it| it.unwrap().path()));
+            }
+            kind if kind.is_file() => files.push(path),
+            _ => {}
+        }
+    }
+    files.sort();
+    files
+}
