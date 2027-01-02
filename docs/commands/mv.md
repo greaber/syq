@@ -173,9 +173,10 @@ place.
 For objects in a bucket, syq goes by the size, the ETag and the time that the
 service shows after the copy, before syq removes anything. Tigris checks the ETag
 once more as it deletes an object, and so does AWS for up to 2,000 objects in a
-general purpose bucket. Otherwise, syq misses an object that is replaced in
-between, which can take a while if there are many. It always misses new tags, and
-new metadata for the same contents that is stored in between.
+general purpose bucket, unless you limit syq to fewer than 32 S3 requests at a
+time. Otherwise, syq misses an object that is replaced in between, which can take a
+while if there are many. It always misses new tags, and new metadata for the same
+contents that is stored in between.
 
 So don't change files while a move runs.
 

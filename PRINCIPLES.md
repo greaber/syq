@@ -47,6 +47,13 @@ When it is unclear whether a change affects performance, measure it or discuss
 it rather than assuming it does not. Behavior that costs performance for some
 other benefit is opt-in unless the maintainer decides otherwise.
 
+## A weaker guarantee is not the same as a likelier mishap
+
+Say first whether a change weakens a guarantee or only makes something more
+likely that can already happen. Weakening a guarantee needs an explicit
+decision. Making a rare, already possible problem slightly more likely is fine
+if it brings a big speed win.
+
 ## Security guarantees change only by explicit decision
 
 [docs/security.md](docs/security.md) describes the protections syq gives. They
