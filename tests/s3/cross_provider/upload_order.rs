@@ -321,6 +321,30 @@ fn a_move_looks_for_what_a_slow_request_has_stored() {
     });
 }
 
+/// A second attempt beside a silent one counts from its own beginning. So it is there, whatever
+/// others have done since the first one began, and a move need not look for it.
+#[test]
+fn a_second_attempt_counts_from_its_own_beginning() {
+    for change in [deleted as Change, replaced] {
+        let case = Case::new(Way::File);
+        {
+            let mut faults = case.faults();
+            (faults.before_put, faults.silent_puts) = (Some(change), 1);
+        }
+        std::fs::write(case.temp.path().join("file"), &big()[..1000]).unwrap();
+        let output = case.run("mv", &["--s3-retries", "src=2"]);
+        let label = output_text(&output);
+        assert!(output.status.success(), "{label}");
+        assert!(!case.source_is_there(), "{label}");
+        let there = case.store.object("backup", TARGET).unwrap();
+        assert!(there.body == big()[..1000], "{label}");
+        let log = case.store.log();
+        let puts = log.iter().filter(|r| r.method == "PUT").count();
+        let after = log.iter().rev().take_while(|r| r.method != "PUT").count();
+        assert_eq!((puts, after), (2, 0), "{label} {log:?}");
+    }
+}
+
 /// What is to be sent once more can be there by then, and only need another time. A move also looks
 /// for that.
 #[test]
