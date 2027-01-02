@@ -91,7 +91,7 @@ impl Files {
             Err(error) => return (Err(error.to_string()), sent.get(), self.took()),
         };
         let result = result.map_err(|error| {
-            if has_taken_name(&error) {
+            if fails_condition(&error) {
                 return "refused".to_owned();
             }
             match error.raw_response() {

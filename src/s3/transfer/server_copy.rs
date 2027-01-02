@@ -1534,6 +1534,7 @@ mod tests {
             }),
             checksums: Default::default(),
             mtime: 10,
+            revision: None,
         };
         let blake3 = |hash| Some((hash, HashAlgorithm::Blake3));
         let none = HeadObjectOutput::builder().build();

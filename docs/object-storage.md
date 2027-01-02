@@ -219,8 +219,8 @@ has stored there since, or brings back an object that someone has deleted.
 These second attempts hardly add to that, as syq tells the service to store such
 a file only if nothing has its name (`If-None-Match: *`). Tigris checks that
 reliably only within one region. If something has the name by then, which can be
-the first attempt, syq sends the file once more without that condition and
-replaces it, like any object that was there before. A versioned bucket keeps one
+the first attempt, syq may send the file once more without that condition and
+replace it, like any object that was there before. A versioned bucket keeps one
 more version.
 
 There is no limit for second requests that help. What files and parts send in
@@ -456,8 +456,7 @@ with one HEAD request for the bucket itself.
   with `--auth-from`, `--compare hash`, `--integrity-checking`, `--copy-if`,
   `--only-existing` or any `--if-exists` other than `update`, and `syq mv`,
   look at each object. So does the first repeat after an upload with
-  `--copy-metadata`, and on Google Cloud Storage each copy with that option:
-  if only an object's metadata changes there, listings don't show it.
+  `--copy-metadata`.
 
   To save time over long distances, a repeated copy of a directory with 500
   objects or more asks for its directories' listings at the same time. On AWS,
@@ -483,10 +482,14 @@ with one HEAD request for the bucket itself.
   someone else replaces after syq has listed it, or that the listing doesn't
   show as replaced yet; the next copy does. If someone else stores the same
   contents with other metadata within seconds of syq's own upload, later copies
-  can miss that too. A repeated copy doesn't report an object that you may no
-  longer read while it stays the same. Once it changes, a download reports it.
+  can miss that too. In a Google bucket with a hierarchical namespace, they can
+  also miss new metadata after someone has renamed one folder to the name of
+  another. That takes a file with the same name and contents in both folders,
+  which Google created in the same microsecond. A repeated copy doesn't report an
+  object that you may no longer read while it stays the same. Once it changes, a
+  download reports it.
   An upload replaces it if your file changed. What syq remembers is in
-  `~/.cache/syq/s3-seen/`, which holds 112 bytes per object and the names of
+  `~/.cache/syq/s3-seen/`, which holds 120 bytes per object and the names of
   some directories and objects, and which you can delete.
 - **Updates:** `--if-exists=keep`, `error` and `error-if-different`, `--as-new`,
   and `--into-new` also keep an object that another program creates during the
@@ -494,13 +497,16 @@ with one HEAD request for the bucket itself.
   each object only if nothing is there. Whether and how reliably it checks that
   is up to the service, and can differ between uploads and copies inside the
   service, within or between buckets. Without the check, syq's object replaces
-  the other one. See
-  [New objects on Google Cloud Storage](#new-objects-on-google-cloud-storage)
-  for what is different there. Backblaze B2 has no way to create a file only if
-  nothing is there yet, so syq refuses these options there.
-  `--if-exists=update-if-older` compares stored file times, falling back to S3
-  Last-Modified, which is the upload time rather than the file's age.
-  `--in-place` is unsupported.
+  the other one. If an upload gets no answer and its retry finds an object, that
+  can be syq's own. `error-if-different` then [compares it as
+  usual](copy-files.md#choose-which-existing-files-to-update). `keep` keeps it,
+  but fails for a stream, whose contents may not be stored. The others fail with
+  an error that says so. See [New objects on Google Cloud
+  Storage](#new-objects-on-google-cloud-storage) for what is different there.
+  Backblaze B2 has no way to create a file only if nothing is there yet, so syq
+  refuses these options there. `--if-exists=update-if-older` compares stored
+  file times, falling back to S3 Last-Modified, which is the upload time rather
+  than the file's age. `--in-place` is unsupported.
 - **Recovery:** A rerun can resume interrupted uploads and downloads, and
   [copies between buckets](#resume-a-copy-between-buckets). A resumed
   download needs room for a second copy of its `.syq-s3-*.partial` file; to

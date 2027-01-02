@@ -226,6 +226,7 @@ async fn copy_sized(size: usize, fault: &'static str, retries: u32, peers: bool,
         metadata: None,
         checksums: Default::default(),
         mtime: metadata.mtime,
+        revision: None,
     };
     let root = Arc::new(Root::open(dir.path()).unwrap());
     let path = RelativePath::new(b"destination").unwrap();
@@ -413,6 +414,7 @@ async fn paired_range_retry(key: Option<Key>) {
         metadata: None,
         checksums: Default::default(),
         mtime: 0,
+        revision: None,
     };
     // Truncate the first response after crossing the recovery boundary.
     let part = SIZE / 2;
@@ -464,6 +466,7 @@ async fn only_added_bodies_can_enable_the_second_increase() {
         metadata: None,
         checksums: Default::default(),
         mtime: 0,
+        revision: None,
     };
     let chunk = bytes::Bytes::from(vec![b'x'; 1 << 20]);
     // Even four complete slow responses cannot open sixteen readers.
@@ -582,6 +585,7 @@ async fn memory_sink_transport_retry_clears_flushed_batches() {
         metadata: None,
         checksums: Default::default(),
         mtime: metadata.mtime,
+        revision: None,
     };
     let initial = ByteStream::new(SdkBody::from_body_1_x(FailingAfterBatch {
         chunks: bytes[..72 * 1024]
@@ -642,6 +646,7 @@ fn inline_download_cancelled_while_placement_queued_does_not_publish() {
             metadata: None,
             checksums: Default::default(),
             mtime: metadata.mtime,
+            revision: None,
         };
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -752,6 +757,7 @@ async fn direct_download_allows_steady_slow_progress_and_times_out_stalls() {
         metadata: None,
         checksums: Default::default(),
         mtime: 0,
+        revision: None,
     };
     let engine = super::buffer_tests::planning_engine(&["--s3-retries", "0"]);
     // 64 chunks of 1 KiB, 30s apart = 1920s inside one DIRECT_CHUNK read.
@@ -834,6 +840,7 @@ async fn a_failed_write_of_a_block_ends_the_range() {
         metadata: None,
         checksums: Default::default(),
         mtime: 0,
+        revision: None,
     };
     // Through the page cache, and directly.
     for left in [0, 2 * size] {
@@ -965,6 +972,7 @@ async fn a_range_moves_to_the_page_cache_between_blocks_and_after_a_retry() {
             metadata: None,
             checksums: Default::default(),
             mtime: 0,
+            revision: None,
         };
         let first = Steps(first.into());
         let hash = engine
@@ -1049,6 +1057,7 @@ async fn cancellation_ends_the_wait_before_a_range_is_requested_again() {
         metadata: None,
         checksums: Default::default(),
         mtime: 0,
+        revision: None,
     };
     let dir = crate::test_support::tempdir().unwrap();
     let file = Arc::new(std::fs::File::create_new(dir.path().join("object")).unwrap());
@@ -1113,6 +1122,7 @@ async fn permanent_get_failures_are_not_retried() {
         metadata: None,
         checksums: Default::default(),
         mtime: 0,
+        revision: None,
     };
     for permanent in [true, false] {
         let dir = crate::test_support::tempdir().unwrap();
@@ -1225,6 +1235,7 @@ async fn get_small_and_remote_hash_verify_etag_without_if_match_and_retry_stalls
             metadata: None,
             checksums: Default::default(),
             mtime: 0,
+            revision: None,
         };
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let connector = PinnedResponses {
@@ -1303,6 +1314,7 @@ async fn a_compared_download_holds_its_request_slot_while_paced() {
         metadata: None,
         checksums: Default::default(),
         mtime: metadata.mtime,
+        revision: None,
     };
     let body = ComparedBody {
         bytes: b"target-bytes".to_vec(),
@@ -1434,6 +1446,7 @@ async fn others_take_over_from_a_range_that_crawls() {
             metadata: None,
             checksums: Default::default(),
             mtime: 0,
+            revision: None,
         };
         let started = Instant::now();
         let ranges = (0..12).map(|i| {
@@ -1512,6 +1525,7 @@ async fn a_comparison_hashes_the_ranges_of_a_large_object() {
             metadata: None,
             checksums: Default::default(),
             mtime: 0,
+            revision: None,
         };
         let hash = Arc::new(engine)
             .remote_hash_as(&object, HashAlgorithm::Blake3)
@@ -1561,6 +1575,7 @@ fn a_comparison_keeps_to_a_bandwidth_limit() {
             metadata: None,
             checksums: Default::default(),
             mtime: 0,
+            revision: None,
         };
         // The limit goes by the real clock, so each virtual one has to start
         // with it.
@@ -1598,6 +1613,7 @@ async fn get(copy: &crate::s3::stall::tests::Copy, retries: u32) -> Result<Strin
         metadata: None,
         checksums: Default::default(),
         mtime: 0,
+        revision: None,
     };
     let engine = Arc::new(engine);
     engine.remote_hash_as(&object, HashAlgorithm::Blake3).await

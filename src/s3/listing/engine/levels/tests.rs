@@ -103,6 +103,7 @@ impl Store for Memory {
                     last_modified: None,
                     etag: None,
                     storage_class: None,
+                    revision: None,
                 });
             }
         }

@@ -24,7 +24,6 @@ use super::super::{
 use super::{
     discovery,
     discovery::{predecessor, Listed},
-    fast,
     server_copy::copy_destination_key,
     Download, Engine, Object, ObjectKind,
 };
@@ -112,11 +111,13 @@ impl Engine {
     fn matches_metadata(&self, explicit: Option<crate::mapping::Metadata>) -> bool {
         self.args.matching_meta_flags() | explicit.map_or(0, |m| m.apply_flags()) != 0
     }
-    /// Whether that metadata can have changed though a listing shows the object as
-    /// it was. If the service's address does not tell which it is, the listing's
-    /// response has.
-    fn metadata_unsure(&self, explicit: Option<crate::mapping::Metadata>) -> bool {
-        self.matches_metadata(explicit) && self.tuning.hides_new_metadata()
+    /// Whether that metadata can have changed though a listing shows the remembered
+    /// `object` as it was. If the service's address does not tell which it is, the
+    /// listing's response has.
+    fn metadata_unsure(&self, explicit: Option<crate::mapping::Metadata>, object: &Object) -> bool {
+        self.matches_metadata(explicit)
+            && object.revision.is_none()
+            && self.tuning.hides_new_metadata()
     }
     fn open_seen(&self, names: &str, plan: Option<usize>) -> Arc<Seen> {
         let endpoint = self.options.endpoint.as_deref();
@@ -258,9 +259,9 @@ impl Engine {
         }
         // The start of a long plan has enough of the files.
         let first = &plan[..plan.len().min(FIRST)];
-        let bytes: u64 = first.iter().map(|source| source.meta.len).sum();
-        let average = bytes / first.len().max(1) as u64;
-        let most = fast::uploads_at_once(average, self.tuning.tigris());
+        let sizes = || first.iter().map(|source| source.meta.len);
+        let average = sizes().sum::<u64>() / first.len().max(1) as u64;
+        let most = self.uploads_at_once(average, sizes().max().unwrap_or(0));
         let seen = self.seen.get().filter(|seen| !seen.is_empty());
         let sent = |source: &&Source| {
             !seen.is_some_and(|seen| {
@@ -300,10 +301,10 @@ impl Engine {
         find: impl FnOnce(&str, bool) -> Option<Object>,
     ) -> bool {
         source.selected.expected_hash.is_none()
-            && !self.metadata_unsure(source.selected.metadata)
             && find(&source.key, self.matches_metadata(source.selected.metadata)).is_some_and(
                 |object| {
-                    self.upload_contents_match(source, source.object_size(), &object)
+                    !self.metadata_unsure(source.selected.metadata, &object)
+                        && self.upload_contents_match(source, source.object_size(), &object)
                         && self.upload_requested_metadata_matches(source, &object)
                 },
             )
@@ -955,8 +956,11 @@ impl Engine {
         existing: Option<crate::rooted::RootMetadata>,
     ) -> Option<Object> {
         let existing = existing.filter(|_| job.mapping.is_none())?;
-        let seen = self.seen.get().filter(|_| !self.metadata_unsure(None))?;
+        let seen = self.seen.get()?;
         let object = seen.current(&job.key, self.matches_metadata(None))?;
+        if self.metadata_unsure(None, &object) {
+            return None;
+        }
         let same = match object.kind() {
             ObjectKind::Dir => existing.is_dir(),
             ObjectKind::Symlink => false,
