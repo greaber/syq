@@ -2615,6 +2615,7 @@ fn no_more_read_a_slow_source_than_the_copy_may_have_workers() {
         let args = ["cp", "--srcs-in", "src", "--into", &target];
         let env = [
             ("SYQ_TEST_SMALL_READ_MS", "5"),
+            ("SYQ_TEST_LISTED_READING_MS", "25"),
             ("SYQ_TEST_READERS_AHEAD", &told),
         ];
         let mut command = over_udp(&t, &[&args, options].concat(), &env);
