@@ -1049,6 +1049,14 @@ impl Engine {
             slot.run(copy.name_version(&self.client, source)).await?;
         }
         if source.size > self.copy_request_limit(source.size) {
+            if self.options.is_tigris() {
+                // It is not known whether that keeps to a version in the copy of a part.
+                anyhow::ensure!(
+                    self.options.source_version.is_none(),
+                    "--s3-version-id: syq can't be sure that Tigris copies this version of an object that is too large for one request; download it, and upload it from there"
+                );
+                copy.check_last(source_bucket, &source, &self.options.bucket);
+            }
             let selected_tags = if self.args.storage.metadata.tags {
                 Some(
                     self.selected_tags(source_bucket, &source.key, &source_head, false)

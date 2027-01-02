@@ -507,7 +507,63 @@ async fn open(address: SocketAddr, lowest: Option<u16>) -> io::Result<TcpStream>
     }
     let stream = socket.connect(address).await?;
     let _ = stream.set_nodelay(true);
+    #[cfg(target_os = "linux")]
+    if paces() && crate::conn::round_trip(&stream).is_some_and(|round| SPREADS.contains(&round)) {
+        spread_out(&stream);
+    }
     Ok(stream)
+}
+
+/// With such a round trip, connections [spread out](spread_out) what they send. Inside a data
+/// center, that changed nothing but the processor time, which was up to a tenth more. Each file
+/// takes part of a round trip longer. That is nothing here, but a fifth of the time for files of
+/// a megabyte that are 30 ms away, if the path has room for them.
+#[cfg(target_os = "linux")]
+const SPREADS: std::ops::RangeInclusive<Duration> =
+    Duration::from_millis(1)..=Duration::from_millis(8);
+
+/// Whether this Linux knows that a connection spreads out what it sends. Before 5.6, it took the
+/// answers, which are then spread out as well, for a sign of a full path (`hystart_update`).
+#[cfg(target_os = "linux")]
+fn paces() -> bool {
+    static PACES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PACES.get_or_init(|| {
+        let mut name = std::mem::MaybeUninit::<libc::utsname>::zeroed();
+        // SAFETY: uname writes only into the local structure, and ends each text in it.
+        let release = unsafe {
+            (libc::uname(name.as_mut_ptr()) == 0)
+                .then(|| std::ffi::CStr::from_ptr((*name.as_ptr()).release.as_ptr()))
+        };
+        release.is_some_and(|release| is_from_5_6_on(&release.to_string_lossy()))
+    })
+}
+#[cfg(target_os = "linux")]
+fn is_from_5_6_on(release: &str) -> bool {
+    let mut numbers = release.split(|c: char| !c.is_ascii_digit());
+    let mut next = || numbers.next()?.parse::<u32>().ok();
+    next().zip(next()) >= Some((5, 6))
+}
+
+/// Have Linux spread out what `stream` sends over each round trip. It otherwise sends as much as
+/// it may in one burst, at the speed of the line. If many connections do that at once, a queue
+/// builds up on the way. That loses packets, or some of the connections take it for a full path
+/// and stop speeding up, long before they are fast. A copy then waits for the last of them.
+#[cfg(target_os = "linux")]
+fn spread_out(stream: &TcpStream) {
+    use std::os::fd::AsRawFd as _;
+    // Any limit has this effect. This is the highest one of 32 bits, 4 GB/s, as Linux does not
+    // take longer ones everywhere.
+    let most = libc::c_ulong::from(u32::MAX - 1);
+    // SAFETY: the option takes a number of this size, which lives until the call ends.
+    let _ = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_MAX_PACING_RATE,
+            (&raw const most).cast(),
+            size_of_val(&most) as libc::socklen_t,
+        )
+    };
 }
 
 /// An address that refuses connections, as long as the connection that it is one end of is
@@ -567,6 +623,53 @@ mod tests {
         assert!(sockets.sent() < taken, "{taken}");
         drop(stream);
         assert_eq!(sockets.sent(), 0);
+    }
+
+    /// Nothing but the option itself shows that Linux does it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_connection_can_spread_out_what_it_sends() {
+        use std::os::fd::AsRawFd as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let stream = open(address, None).await.unwrap();
+        let limit = || {
+            let mut limit = 0_u32;
+            let mut size = size_of_val(&limit) as libc::socklen_t;
+            // SAFETY: both live until the call ends, and `size` is that of `limit`.
+            let result = unsafe {
+                libc::getsockopt(
+                    stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_MAX_PACING_RATE,
+                    (&raw mut limit).cast(),
+                    &raw mut size,
+                )
+            };
+            assert_eq!(result, 0);
+            limit
+        };
+        // A very busy machine can be slow to answer itself, too.
+        if !SPREADS.contains(&crate::conn::round_trip(&stream).unwrap()) {
+            assert_eq!(limit(), u32::MAX);
+        }
+        spread_out(&stream);
+        assert_eq!(limit(), u32::MAX - 1);
+        for (round, spreads) in [(999, false), (1000, true), (8000, true), (8001, false)] {
+            let round = Duration::from_micros(round);
+            assert_eq!(SPREADS.contains(&round), spreads, "{round:?}");
+        }
+        for (release, paces) in [
+            ("5.6.0-generic", true),
+            ("5.10.0-28-amd64", true),
+            ("6.1.0", true),
+            ("7.0.0-56-generic", true),
+            ("5.4.0-216-generic", false),
+            ("4.18.0-553.el8_10.x86_64", false),
+            ("unknown", false),
+        ] {
+            assert_eq!(is_from_5_6_on(release), paces, "{release}");
+        }
     }
 
     /// Two ends of a connection over TLS that waits for so long at the `end` of its client.

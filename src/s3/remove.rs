@@ -780,19 +780,17 @@ pub(super) fn run(args: Args) -> Result<i32> {
             // Another program can still replace an object of a move. Another machine signs
             // for a deletion without this.
             let concurrency = crate::deletion::Concurrency::s3(&args);
-            let checks = match listed.is_some() && authorization.is_none() {
-                true => delete::Checks::of(&options, entries.len(), &concurrency),
-                false => delete::Checks::Nothing,
-            };
+            let conditional = listed.is_some()
+                && authorization.is_none()
+                && delete::checks_each(&options, entries.len(), &concurrency);
             let deleter = delete::Deleter {
                 client: &client,
                 bucket: &options.bucket,
                 concurrency,
-                individual: checks == delete::Checks::Single
+                individual: conditional
                     || args.storage.remove.individual_deletes(&options, authorization.is_some()),
                 retries: options.retries,
             };
-            let conditional = checks != delete::Checks::Nothing;
             let identify = |entry: &Entry| delete::Target {
                 key: entry.key.clone(),
                 version: entry.version.clone(),

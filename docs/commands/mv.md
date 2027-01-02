@@ -171,11 +171,11 @@ and by the name of a directory, and misses that another one like it has taken it
 place.
 
 For objects in a bucket, syq goes by the size, the ETag and the time that the
-service shows after the copy, before syq removes anything. AWS (in general purpose
-buckets), Cloudflare R2 and Tigris check the ETag once more as they delete an
-object. With other services, syq misses an object that is replaced in between,
-which can take a while if there are many. With all of them, it misses new tags,
-and new metadata for the same contents that is stored in between.
+service shows after the copy, before syq removes anything. Tigris checks the ETag
+once more as it deletes an object, and so does AWS for up to 2,000 objects in a
+general purpose bucket. Otherwise, syq misses an object that is replaced in
+between, which can take a while if there are many. It always misses new tags, and
+new metadata for the same contents that is stored in between.
 
 So don't change files while a move runs.
 

@@ -24,47 +24,28 @@ type Outcome = std::result::Result<u64, Failure>;
 pub(super) struct Target {
     pub key: String,
     pub version: Option<String>,
-    /// Delete the object only if it still has this ETag. Only for a service that is
-    /// known to check it ([`Checks`]).
+    /// Delete the object only if it still has this ETag. Only if it is deleted by itself
+    /// ([`checks_each`]).
     pub etag: Option<String>,
 }
 
-/// How to have a service delete objects only if they have the ETags that they should.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Checks {
-    Batches,
-    /// One object at a time.
-    Single,
-    /// It doesn't check, as far as is known. Google ignores the ETag, or refuses a batch
-    /// with any. Backblaze refuses it, but ignores it in a batch.
-    Nothing,
-}
-impl Checks {
-    /// The most objects to delete one at a time on AWS. It takes twice as long for a
-    /// batch if it has to check ETags: 1.4 s for 1,000 objects, which took 0.6 s one at
-    /// a time. With more objects, batches that overlap are as fast, and take less CPU.
+/// Whether a service is to delete each of so many objects by itself, and only if it has the
+/// ETag that it should. That is only where it takes no longer than batches without.
+///
+/// Tigris and Cloudflare check the ETag for one object, and ignore it in a batch. Tigris is
+/// faster one at a time, but Cloudflare is slower. AWS checks it in both, but takes twice as
+/// long for such a batch: 1.4 s for 1,000 objects, which took 0.6 s one at a time. Google
+/// ignores it, or refuses a batch with any. Backblaze refuses it, but ignores it in a batch.
+/// Directory buckets of AWS have not been tested.
+pub(super) fn checks_each(
+    options: &super::Options,
+    objects: usize,
+    requests: &crate::deletion::Concurrency,
+) -> bool {
+    /// With more objects, one at a time is slower on AWS than batches without a check.
     const FEW: usize = 2000;
-
-    /// For so many objects, with so many requests at a time. Directory buckets of AWS
-    /// have the conditions too, but have not been tested.
-    pub fn of(
-        options: &super::Options,
-        objects: usize,
-        requests: &crate::deletion::Concurrency,
-    ) -> Self {
-        if super::listing::aws_bucket(options.endpoint.as_deref(), &options.bucket) {
-            let many_at_once = requests.maximum >= tuning::INITIAL_REQUESTS;
-            match objects <= Self::FEW && many_at_once {
-                true => Self::Single,
-                false => Self::Batches,
-            }
-        } else if options.is_tigris() || options.is_cloudflare() {
-            // They ignore the ETags in a batch.
-            Self::Single
-        } else {
-            Self::Nothing
-        }
-    }
+    let aws = super::listing::aws_bucket(options.endpoint.as_deref(), &options.bucket);
+    requests.maximum >= tuning::INITIAL_REQUESTS && (options.is_tigris() || aws && objects <= FEW)
 }
 
 impl Target {
@@ -369,7 +350,6 @@ impl Deleter<'_> {
                 ObjectIdentifier::builder()
                     .key(&t.key)
                     .set_version_id(t.version.clone())
-                    .set_e_tag(t.etag.clone())
                     .build()
                     .expect("key provided")
             })
@@ -446,9 +426,6 @@ impl Deleter<'_> {
                             }
                         }
                         if let Some(error) = error {
-                            if target.is_gone(error.code()) {
-                                return Ok(1);
-                            }
                             let mut failure = Failure::new(
                                 format!(
                                     "{}: {}",
@@ -459,7 +436,7 @@ impl Deleter<'_> {
                                 None,
                             );
                             failure.bulk_retry = failure.retryable == "yes";
-                            Err(failure.for_deletion_of(target, error.code()))
+                            Err(failure)
                         } else if let Some(deleted) = deleted.get(&id) {
                             if let Some(version) = target.version.as_deref() {
                                 let marker_version = deleted.delete_marker_version_id();
