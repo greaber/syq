@@ -601,7 +601,7 @@ impl RequestFailure {
     pub(super) fn found_something_else(&self) -> bool {
         // A bucket that is missing was not there before either.
         let missing = self.status == Some(404) && self.classification.1 != "no";
-        missing || self.status.is_some() && self.classification.0 == "conflict"
+        missing || self.classification.0 == "conflict"
     }
     pub(super) fn region_mismatch(&self) -> bool {
         self.status == Some(301) && self.region.is_some()

@@ -449,6 +449,27 @@ struct Refused {
     /// How many bytes of it count as sent and as unchanged.
     counted: (u64, u64),
 }
+/// How a file went that may have to be sent more than once.
+#[derive(Default)]
+struct Tries {
+    /// How often syq has looked what is there after a refusal. At the last look, nothing had
+    /// changed.
+    looks: usize,
+    unchanged: bool,
+    /// It has been sent once more as it was [not there](multipart::Superseded).
+    lost: bool,
+    /// [`Refused::maybe_own`] of any of them.
+    maybe_own: bool,
+    /// What counts for parts that the next upload goes on with.
+    kept: (u64, u64),
+}
+impl Tries {
+    /// What counts for this file, and no longer for its parts.
+    fn with_kept(&mut self, (sent, unchanged): (u64, u64)) -> (u64, u64) {
+        let kept = std::mem::take(&mut self.kept);
+        (sent + kept.0, unchanged + kept.1)
+    }
+}
 /// Say that what is there may be the user's own file.
 pub(super) fn or_own(error: anyhow::Error, maybe: bool) -> anyhow::Error {
     if !maybe {
@@ -2578,6 +2599,7 @@ impl Engine {
         if self.may_be_lost(false) && (update.is_multipart() || size > LASTS) {
             update.look_for_it(metadata.encode());
         }
+        let condition = self.as_judged(Some(head), false);
         Ok(UploadPreparation::Ready(Box::new(PreparedUpload {
             source,
             size,
@@ -2590,7 +2612,7 @@ impl Engine {
             unread: false,
             payload: None,
             metadata,
-            condition: None,
+            condition,
             is_new: false,
             once: false,
             multipart: None,
@@ -3156,56 +3178,77 @@ impl Engine {
     }
 
     async fn execute_upload(self: &Arc<Self>, prepared: UploadPreparation) -> Result<Outcome> {
-        let prepared = match prepared {
-            UploadPreparation::Finished(outcome) => return Ok(outcome),
-            UploadPreparation::Ready(prepared) => prepared,
-        };
-        // Ordinary ones follow one that is sent `once`.
-        let once = prepared.once;
-        match self.send_upload(*prepared).await? {
-            Sent::Stored(outcome) => Ok(outcome),
-            Sent::Refused(refused) if once => Err(refused.error),
-            Sent::Refused(refused) => Box::pin(self.settle_refused(*refused, 1)).await,
-            Sent::Lost(lost) => Box::pin(self.send_anew(*lost)).await,
+        let (mut next, mut tries) = (prepared, Tries::default());
+        loop {
+            let prepared = match next {
+                UploadPreparation::Finished(outcome) => return Ok(outcome),
+                UploadPreparation::Ready(prepared) => prepared,
+            };
+            // Ordinary ones follow one that is sent `once`.
+            let once = prepared.once;
+            next = match self.send_upload(*prepared).await? {
+                Sent::Stored(outcome) => return Ok(outcome),
+                Sent::Refused(refused) if once => return Err(refused.error),
+                Sent::Refused(refused) => {
+                    Box::pin(self.settle_refused(*refused, &mut tries)).await?
+                }
+                Sent::Lost(lost) => Box::pin(self.send_anew(*lost, &mut tries)).await?,
+            };
         }
     }
+    /// Take back what counts as sent and as unchanged of a file, as all of it is sent again.
+    fn forget_sent(&self, (sent, unchanged): (u64, u64)) {
+        self.progress.bytes_done.fetch_sub(sent, Relaxed);
+        self.progress.bytes_unchanged.fetch_sub(unchanged, Relaxed);
+    }
     /// Send a file once more that is not there, as a new upload. That counts from now on.
-    async fn send_anew(self: &Arc<Self>, lost: Refused) -> Result<Outcome> {
+    async fn send_anew(
+        self: &Arc<Self>,
+        lost: Refused,
+        tries: &mut Tries,
+    ) -> Result<UploadPreparation> {
         // What someone else has created is not to be replaced if the target must be new.
-        if !lost.error.is::<multipart::Superseded>() || self.target_is_new() {
+        if !lost.error.is::<multipart::Superseded>() || tries.lost || self.target_is_new() {
             return Err(lost.error);
         }
         if self.authorization.is_some() {
             let again = "nobody has signed for another upload; rerun the copy";
             return Err(lost.error.context(again));
         }
-        let (sent, unchanged) = lost.counted;
-        self.progress.bytes_done.fetch_sub(sent, Relaxed);
-        self.progress.bytes_unchanged.fetch_sub(unchanged, Relaxed);
+        tries.lost = true;
+        self.forget_sent(tries.with_kept(lost.counted));
         let again = self.prepare_upload(lost.source, Listed::Unknown, 1, None);
-        match again.await? {
-            UploadPreparation::Finished(outcome) => Ok(outcome),
-            UploadPreparation::Ready(mut again) => {
-                // This one is looked for as well.
-                if let Some(parts) = &mut again.multipart {
-                    parts.resumed = true;
-                }
-                match self.send_upload(*again).await? {
-                    Sent::Stored(outcome) => Ok(outcome),
-                    Sent::Refused(refused) => Box::pin(self.settle_refused(*refused, 1)).await,
-                    Sent::Lost(lost) => Err(lost.error),
-                }
+        let mut again = again.await?;
+        if let UploadPreparation::Ready(again) = &mut again {
+            // This one is looked for as well.
+            if let Some(parts) = &mut again.multipart {
+                parts.resumed = true;
             }
         }
+        Ok(again)
     }
     /// Somebody else may have been faster, or an earlier attempt was stored and the answer to that
     /// got lost. So look what is there, and go on as if it had been there at first. The refusal
     /// alone does not prove that there is anything: a proxy or a rule of the bucket can answer the
     /// same, and an upload can be gone because somebody has cancelled it.
     ///
-    /// The file may be wanted again then, and be refused again. This is how many `looks` it takes.
-    async fn settle_refused(self: &Arc<Self>, refused: Refused, looks: usize) -> Result<Outcome> {
-        let (error, maybe_own) = (refused.error, refused.maybe_own);
+    /// The file may still be wanted then, and be refused again.
+    async fn settle_refused(
+        self: &Arc<Self>,
+        refused: Refused,
+        tries: &mut Tries,
+    ) -> Result<UploadPreparation> {
+        tries.maybe_own |= refused.maybe_own;
+        let maybe_own = tries.maybe_own;
+        let counted = tries.with_kept(refused.counted);
+        let error = refused.error;
+        if tries.unchanged {
+            return Err(or_own(error, maybe_own));
+        }
+        if tries.looks == SETTLES {
+            return Err(or_own(error.context(CHANGED), maybe_own));
+        }
+        tries.looks += 1;
         let key = refused.source.key.clone();
         if self.target_is_new() {
             // Nothing tells who has stored it, also if it is the same: others can have wanted to be
@@ -3221,8 +3264,8 @@ impl Engine {
             condition.is_some() && signed
         };
         let there = self.prepare_upload(refused.source, Listed::Unknown, 1, None);
-        let settled = match there.await {
-            Ok(settled) => settled,
+        let mut next = match there.await {
+            Ok(next) => next,
             // It may have been compared, and then it is not this file.
             Err(found) if found.is::<CopyProblem>() => {
                 let error = self.args.copy_policy.if_exists == Some(crate::cli::IfExists::Error);
@@ -3234,64 +3277,37 @@ impl Engine {
                 return Err(or_own(error, maybe_own));
             }
         };
-        let counted = refused.counted;
-        let forget_counted = || {
-            let (sent, unchanged) = counted;
-            self.progress.bytes_done.fetch_sub(sent, Relaxed);
-            self.progress.bytes_unchanged.fetch_sub(unchanged, Relaxed);
-        };
-        let update = match settled {
+        match &mut next {
             // It is still to be stored, if nothing is there, or may replace what is there now.
-            UploadPreparation::Ready(mut again) if may_go_again(again.condition.as_ref()) => {
+            UploadPreparation::Ready(again) if may_go_again(again.condition.as_ref()) => {
                 // Then the refusal has another reason, and the next one is the last.
-                let unchanged = again.condition == refused.condition;
-                let mut kept = (0, 0);
-                match &mut again.multipart {
+                tries.unchanged = again.condition == refused.condition;
+                if let Some(parts) = &mut again.multipart {
                     // It goes on with the same parts.
-                    Some(parts) if Some(&parts.upload.upload_id) == recorded => {
-                        (parts.counted, kept) = (true, counted);
+                    if Some(&parts.upload.upload_id) == recorded {
+                        (parts.counted, tries.kept) = (true, counted);
+                        return Ok(next);
                     }
-                    _ => forget_counted(),
                 }
-                let mut again = match self.send_upload(*again).await? {
-                    Sent::Stored(outcome) => return Ok(outcome),
-                    Sent::Lost(lost) => return Err(lost.error),
-                    Sent::Refused(again) => again,
-                };
-                again.maybe_own |= maybe_own;
-                again.counted = (again.counted.0 + kept.0, again.counted.1 + kept.1);
-                if unchanged {
-                    return Err(or_own(again.error, again.maybe_own));
-                }
-                if looks == SETTLES {
-                    return Err(or_own(again.error.context(CHANGED), again.maybe_own));
-                }
-                return Box::pin(self.settle_refused(*again, looks + 1)).await;
             }
             // It is to replace something else, or needs other metadata, and the machine that
             // signs knew nothing of that.
             UploadPreparation::Ready(update) if self.authorization.is_some() => {
-                self.abort_unrecorded_preparation(&update).await;
+                self.abort_unrecorded_preparation(update).await;
                 let error = match update.condition {
                     Some(_) => error.context(CHANGED),
                     None => error,
                 };
                 return Err(or_own(error, maybe_own));
             }
-            update => update,
-        };
-        forget_counted();
-        if let Some(upload) = recorded {
-            self.forget_upload(&key, upload).await;
+            _ => {
+                if let Some(upload) = recorded {
+                    self.forget_upload(&key, upload).await;
+                }
+            }
         }
-        match update {
-            UploadPreparation::Finished(outcome) => Ok(outcome),
-            UploadPreparation::Ready(update) => match self.send_upload(*update).await? {
-                Sent::Stored(outcome) => Ok(outcome),
-                Sent::Refused(refused) => Err(refused.error),
-                Sent::Lost(lost) => Err(lost.error),
-            },
-        }
+        self.forget_sent(counted);
+        Ok(next)
     }
     /// Nobody needs the parts of this `upload` any more, unless another copy goes on with them. That
     /// has the lock of their record then, or has left another record.
@@ -3309,7 +3325,7 @@ impl Engine {
 
     async fn send_upload(self: &Arc<Self>, prepared: PreparedUpload) -> Result<Sent> {
         if let Some(update) = &prepared.metadata_update {
-            update
+            let updated = update
                 .execute_counted(
                     &self.client,
                     &self.options.bucket,
@@ -3322,7 +3338,24 @@ impl Engine {
                     || async {},
                     |slot: &mut super::tuning::Permit, bytes| slot.completed(bytes),
                 )
-                .await?;
+                .await;
+            match updated {
+                // What is to be updated may be another object by now.
+                Err(error)
+                    if prepared.condition.is_some()
+                        && server_copy::found_something_else(&error) =>
+                {
+                    return Ok(Sent::Refused(Box::new(Refused {
+                        source: prepared.source,
+                        condition: prepared.condition,
+                        error,
+                        maybe_own: false,
+                        recorded: None,
+                        counted: (0, 0),
+                    })));
+                }
+                updated => updated?,
+            }
             self.progress
                 .bytes_unchanged
                 .fetch_add(prepared.size, Relaxed);

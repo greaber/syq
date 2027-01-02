@@ -1453,6 +1453,10 @@ fn serve_store(
                 drop(state);
                 return not_found(&mut socket);
             };
+            if etag.is_some_and(|etag| *etag != copy.etag) {
+                drop(state);
+                return reply(&mut socket, 412, &[], FAILED, false);
+            }
             let older = older.filter(|older| version == Some(generation(older).as_str()));
             let condition = match (google, cloudflare) {
                 (true, _) => "x-goog-if-generation-match",

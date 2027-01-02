@@ -203,12 +203,6 @@ impl Prepared {
                 .header("x-amz-tagging", &encode_tags(tags));
         }
         let unchanged = Condition::Etag(request.headers[IF_MATCH].clone());
-        // R2 looks at the source first, and could bring back what someone deletes then.
-        for (name, value) in unchanged.copy_headers(options) {
-            if name.starts_with("cf-") {
-                request = request.header(name, &value);
-            }
-        }
         let mut prepared = Self::new(request, size, Some(unchanged));
         if prepared.needs_version(options) {
             let version = prepared.name_version(client, (bucket, key)).await?;
@@ -355,9 +349,9 @@ impl Prepared {
         Ok(())
     }
 
-    /// The ETag that its source must have, and what its destination must be.
-    pub(super) fn expects(&self) -> (Option<String>, Option<Condition>) {
-        (Some(self.etag.clone()), self.complete.clone())
+    /// What its destination must be.
+    pub(super) fn condition(&self) -> Option<&Condition> {
+        self.complete.as_ref()
     }
 
     pub(super) fn is_multipart(&self) -> bool {

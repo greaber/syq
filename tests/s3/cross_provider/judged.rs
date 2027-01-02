@@ -46,6 +46,14 @@ fn gone(state: &mut State) {
     state.objects.remove(&target());
 }
 
+/// A file of 1 January 2025, as SOURCE_TIME.
+fn write_source(file: &Path, contents: &[u8]) {
+    std::fs::write(file, contents).unwrap();
+    let time = std::time::UNIX_EPOCH + Duration::from_secs(1_735_689_600);
+    let file = std::fs::File::options().write(true).open(file).unwrap();
+    file.set_modified(time).unwrap();
+}
+
 struct Case {
     from: Way,
     service: &'static str,
@@ -65,11 +73,7 @@ impl Case {
         let temp = crate::test_support::tempdir().unwrap();
         let contents = vec![b'x'; self.size];
         let file = temp.path().join("file");
-        std::fs::write(&file, &contents).unwrap();
-        // 1 January 2025, as SOURCE_TIME.
-        let time = std::time::UNIX_EPOCH + Duration::from_secs(1_735_689_600);
-        let file = std::fs::File::options().write(true).open(file).unwrap();
-        file.set_modified(time).unwrap();
+        write_source(&file, &contents);
         let objects: [Seed<'_>; 1] = [("data", "file", &contents, &[])];
         let (store, known_as) = store_at(self.service, &objects, &[]);
         let other = Store::start("destination-key", &objects);
@@ -258,10 +262,152 @@ fn an_upload_that_met_another_write_starts_over() {
     }
 }
 
+/// An upload can go on with its parts after a refusal. If it began before what someone else has
+/// stored then, that counts as newer (see `upload_order`), and the file is sent once more.
+#[test]
+fn an_upload_that_was_refused_and_is_not_there_starts_over() {
+    for from in [Way::File, Way::SameService, Way::OtherService] {
+        let case = Case {
+            from,
+            service: AWS,
+            size: BIG,
+            options: OLDER,
+            there: true,
+            change: Some(older),
+        };
+        let (found, store, output) = case.copied_with(|faults| faults.counts_from_beginning = true);
+        let label = format!("{from:?} {}", output_text(&output));
+        assert!(output.status.success(), "{label}");
+        assert_eq!(found.unwrap(), [b'x'; 20], "{label}");
+        assert!(store.state.lock().unwrap().uploads.is_empty(), "{label}");
+    }
+}
+
+/// The contents are there, and only need another time. If someone else writes before they get it,
+/// syq looks again.
+#[test]
+fn what_someone_else_writes_during_an_update_of_metadata_is_judged_too() {
+    fn same(state: &mut State) {
+        let object = state.objects.get_mut(&target()).unwrap();
+        // The same file, uploaded in parts of another size.
+        object.etag = "\"another-1\"".to_owned();
+    }
+    let changes: [(Change, &[u8]); 4] = [
+        (newer, b"newer"),
+        (older, &[b'x'; 20]),
+        (same, &[b'x'; 20]),
+        (gone, &[b'x'; 20]),
+    ];
+    std::thread::scope(|scope| {
+        for from in [Way::File, Way::SameService, Way::OtherService] {
+            for service in [AWS, CLOUDFLARE, GOOGLE, TIGRIS] {
+                scope.spawn(move || {
+                    for size in [1000, BIG] {
+                        for (number, (change, expected)) in changes.into_iter().enumerate() {
+                            updates(from, service, size, number, change, expected);
+                        }
+                    }
+                });
+            }
+        }
+    });
+}
+fn updates(
+    from: Way,
+    service: &'static str,
+    size: usize,
+    number: usize,
+    change: Change,
+    expected: &[u8],
+) {
+    let temp = crate::test_support::tempdir().unwrap();
+    write_source(&temp.path().join("file"), &vec![b'x'; size]);
+    let (store, known_as) = store_at(service, &[], &[]);
+    let other = Store::start("destination-key", &[]);
+    let run = |source: &[&str], to: &str, name: &str, options: &[&str]| {
+        let mut command = syq(temp.path());
+        configure(&mut command, &store, &other);
+        if service == AWS {
+            let (at, other) = (aws_named(&store, AWS), &other.address);
+            command
+                .env("SYQ_S3_ENDPOINT", format!("src={at}|dst={other}"))
+                .env("SYQ_TEST_S3_AWS_NAMES_ARE_LOOPBACK", "1");
+        }
+        command
+            .env("SYQ_TEST_S3_KNOWN_AS", &known_as)
+            .args(["cp", "--no-progress"])
+            .args(["--performance-tuning", "s3-part-size=5M"])
+            .args(source)
+            .args(["--to", to, "--as", name])
+            .args(options)
+            .capture_output()
+            .unwrap()
+    };
+    let hashed = ["--integrity-checking", "transfer=blake3"];
+    for (bucket, key) in [
+        ("src://data", "file"),
+        ("dst://data", "file"),
+        ("src://backup", TARGET),
+    ] {
+        let output = run(&["file"], bucket, key, &hashed);
+        assert!(output.status.success(), "{}", output_text(&output));
+    }
+    {
+        let mut state = store.state.lock().unwrap();
+        let there = state.objects.get_mut(&target()).unwrap();
+        // An older file with the same contents.
+        let time = ("x-amz-meta-syq-mtime".to_owned(), "5".to_owned());
+        there.headers.extend([time]);
+    }
+    {
+        let mut faults = store.faults.lock().unwrap();
+        match size == BIG && service != GOOGLE {
+            true => faults.before_completion = Some(change),
+            false => faults.before_copy = Some(change),
+        }
+    }
+    let source: &[&str] = match from {
+        Way::File => &["file"],
+        Way::SameService => &["--from", "src://data", "file"],
+        Way::OtherService => &["--from", "dst://data", "file"],
+    };
+    store.clear_log();
+    let options = ["--if-exists=update-if-older", "--copy-metadata=mtime"];
+    let output = run(source, "src://backup", TARGET, &options);
+    let label = format!(
+        "{from:?} {service} {size} {number} {}",
+        output_text(&output)
+    );
+    assert!(output.status.success(), "{label}");
+    // Someone has written while the metadata was updated.
+    let faults = store.faults.lock().unwrap().clone();
+    let pending = (faults.before_completion, faults.before_copy);
+    assert!(pending.0.is_none() && pending.1.is_none(), "{label}");
+    let found = store.object("backup", TARGET).expect(&label);
+    assert_eq!(
+        found.body[..expected.len().min(found.body.len())],
+        *expected,
+        "{label}"
+    );
+    if expected[0] == b'x' {
+        assert_ne!(found.headers["x-amz-meta-syq-mtime"], "5", "{label}");
+    }
+    assert!(store.state.lock().unwrap().uploads.is_empty(), "{label}");
+}
+
 /// With `--prune`, a listing can show that nothing is there. That is no longer so if someone
 /// else writes before the copy does.
 #[test]
 fn what_a_listing_has_shown_to_be_missing_is_judged_too() {
+    for kept in [true, false] {
+        what_was_missing_is_judged(kept);
+    }
+}
+fn what_was_missing_is_judged(kept: bool) {
+    let ours = |name: &str| match name {
+        "tree/file" => b"old".to_vec(),
+        _ => b"other".to_vec(),
+    };
     let temp = crate::test_support::tempdir().unwrap();
     let objects: [Seed<'_>; 3] = [
         ("data", "tree/file", b"old", &[]),
@@ -272,11 +418,15 @@ fn what_a_listing_has_shown_to_be_missing_is_judged_too() {
         for service in [AWS, CLOUDFLARE, GOOGLE, TIGRIS] {
             let (store, known_as) = store_at(service, &objects, &[]);
             let other = Store::start("destination-key", &objects);
-            let theirs: Change = |state| {
+            fn write(state: &mut State, contents: &[u8], time: &'static str) {
                 for name in ["tree/file", "tree/other"] {
                     let id = ("backup".to_owned(), name.to_owned());
-                    state.objects.insert(id, object(b"newer", NEW));
+                    state.objects.insert(id, object(contents, time));
                 }
+            }
+            let theirs: Change = match kept {
+                true => |state| write(state, b"newer", NEW),
+                false => |state| write(state, b"older", OLD),
             };
             {
                 let mut faults = store.faults.lock().unwrap();
@@ -309,11 +459,9 @@ fn what_a_listing_has_shown_to_be_missing_is_judged_too() {
             let label = format!("{source} {service}\n{}", output_text(&output));
             assert!(output.status.success(), "{label}");
             for name in ["tree/file", "tree/other"] {
-                assert_eq!(
-                    store.object("backup", name).unwrap().body,
-                    b"newer",
-                    "{label}"
-                );
+                let found = store.object("backup", name).unwrap().body;
+                let expected = if kept { b"newer".to_vec() } else { ours(name) };
+                assert_eq!(found, expected, "{label}");
             }
             assert!(store.object("backup", "tree/there").is_none(), "{label}");
         }

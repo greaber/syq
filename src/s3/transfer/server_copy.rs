@@ -174,7 +174,7 @@ pub(super) fn check_overlap(sources: &[(String, bool)], targets: &[(String, bool
 }
 
 /// Whether the service found something else at one of the names of a copy than that had seen.
-fn found_something_else(error: &anyhow::Error) -> bool {
+pub(super) fn found_something_else(error: &anyhow::Error) -> bool {
     let failure = error.downcast_ref::<client::RequestFailure>();
     failure.is_some_and(client::RequestFailure::found_something_else)
 }
@@ -225,13 +225,12 @@ enum CopyPreparation {
     Rename(Box<Rename>),
 }
 
-/// The ETag that a copy expects its source to have, and the condition for its destination.
-type Expects = (Option<String>, Option<Condition>);
 impl CopyPreparation {
-    fn expects(&self) -> Option<Expects> {
+    /// What the destination of a copy must be, if that matters.
+    fn condition(&self) -> Option<&Condition> {
         match self {
-            Self::Ready(copy) | Self::Metadata(copy) => Some(copy.expects()),
-            Self::Relay(relay) => Some((relay.etag.clone(), relay.condition.clone())),
+            Self::Ready(copy) | Self::Metadata(copy) => copy.condition(),
+            Self::Relay(relay) => relay.condition.as_ref(),
             _ => None,
         }
     }
@@ -247,7 +246,7 @@ impl Engine {
             error.context(format!("S3-to-S3 source bucket {:?} and destination bucket {:?} are configured with region {}; --s3-region applies to both endpoints: use the reported region if both buckets are there; buckets in different regions are not supported by this route",
                 self.options.route.source_bucket().unwrap(), self.options.bucket,
                 self.client.config().region().map_or("unknown", |region| region.as_ref())))
-        } else if self.judges() && found_something_else(&error) {
+        } else if self.judges() && !self.target_is_new() && found_something_else(&error) {
             error.context(CHANGED)
         } else {
             error
@@ -1249,10 +1248,10 @@ impl Engine {
         mut listed: Listed,
     ) -> Result<Outcome> {
         let (mut looks, mut lost) = (0, false);
-        // What the last attempt expected to find.
-        let mut expects: Option<Expects> = None;
+        // What the last attempt expected to find at the destination.
+        let mut expects = None;
         loop {
-            let before = expects.clone();
+            let before = expects.take();
             match self.copy_as_planned(job, listed, lost, &mut expects).await {
                 // What someone else has created is not to be replaced if the target must be new.
                 Err(error) if !lost && !self.target_is_new() && error.is::<Superseded>() => {
@@ -1262,8 +1261,8 @@ impl Engine {
                 // last.
                 Err(error)
                     if looks < SETTLES
+                        && expects.is_some()
                         && expects != before
-                        && matches!(expects, Some((_, Some(_))))
                         && self.judges()
                         && !self.target_is_new()
                         && found_something_else(&error) =>
@@ -1280,21 +1279,13 @@ impl Engine {
         job: &mut Download,
         listed: Listed,
         lost: bool,
-        expects: &mut Option<Expects>,
+        expects: &mut Option<Condition>,
     ) -> Result<Outcome> {
         let mut work = self.prepare_copy(job, listed).await?;
         if let CopyPreparation::Relay(relay) = &mut work {
             relay.lost = lost;
         }
-        let before = std::mem::replace(expects, work.expects());
-        if let (Some((before, _)), Some((now, _))) = (before, &expects) {
-            if before != *now {
-                if let CopyPreparation::Ready(work) = &work {
-                    self.abort_prepared_copy(work).await;
-                }
-                return Err(client::source_changed("S3 copy"));
-            }
-        }
+        *expects = work.condition().cloned();
         // A copy between services that leaves the object as it is has no
         // use for a multipart upload an earlier run left unfinished for it.
         if self.options.route.is_relay()

@@ -1424,6 +1424,10 @@ impl Engine {
             }
         }
         if let Some(stopped) = failure {
+            self.forget_counted(
+                &stopped.error,
+                counted.each_ref().map(|count| count.load(Relaxed)),
+            );
             return Err(stopped);
         }
         let mut completed = parts;
