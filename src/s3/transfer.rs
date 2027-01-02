@@ -21,6 +21,7 @@ mod subtrees;
 mod upload_hashes;
 
 use super::seen::Seen;
+use super::tuning::IfThere;
 use super::{
     admission::{parallel, parallel_waiting, Spread, Waiting},
     checksum::{Algorithm, ComparisonAlgorithm, ComparisonDigest},
@@ -293,6 +294,8 @@ fn directory_key(path: &RelativePath) -> Vec<u8> {
 pub(super) struct Engine {
     args: Arc<Args>,
     options: Options,
+    /// What [`Self::refuses_late_uploads`] finds, as each new file needs it.
+    refuses_late_uploads: OnceLock<bool>,
     /// How the service that the copy writes to tells names apart.
     spelling: super::spelling::Spelling,
     client: Client,
@@ -484,6 +487,8 @@ struct PreparedUpload {
     payload: Option<Payload>,
     metadata: Metadata,
     must_be_new: bool,
+    /// Nothing had its name a moment ago.
+    is_new: bool,
     /// Try only once, as others will follow.
     once: bool,
     multipart: Option<PreparedMultipart>,
@@ -508,6 +513,12 @@ struct PreparedMultipart {
 /// files together. That keeps fast storage busy, and leaves threads to read
 /// what is sent meanwhile.
 const PART_CHECKS: usize = 16;
+/// New files from this size on are sent on the condition that nothing has their name, so that they
+/// can have a [second attempt](super::tuning::IfThere). Of smaller ones, about one in 400,000 waited
+/// for seconds or for ever. But with the condition, AWS and Cloudflare take some milliseconds longer
+/// to answer each, and Google needs another kind of signature. Copies of tiny files took up to 8%
+/// longer.
+const WITH_CONDITION: u64 = 64 << 10;
 
 /// Whether a read, or a whole attempt to send a part, took so long that the
 /// storage may be slow. A request brings nothing while it waits for storage,
@@ -885,6 +896,7 @@ impl Engine {
                 .then(|| crate::bwlimit::BandwidthLimit::new(args.transfer.bwlimit_bytes)),
             args,
             spelling: options.spelling(),
+            refuses_late_uploads: OnceLock::new(),
             options,
             client,
             discovered_region,
@@ -1047,6 +1059,7 @@ impl Engine {
             algorithm,
             checksum,
             retries: self.options.retries,
+            others_follow: false,
             content_md5: &self.content_md5,
             outage: Some(&self.outage),
             parts: None,
@@ -2522,6 +2535,7 @@ impl Engine {
             payload: None,
             metadata,
             must_be_new: false,
+            is_new: false,
             once: false,
             multipart: None,
             metadata_update: Some(update),
@@ -3057,6 +3071,7 @@ impl Engine {
             payload,
             metadata,
             must_be_new,
+            is_new: existing.is_none(),
             once: false,
             multipart,
             metadata_update: None,
@@ -3114,6 +3129,7 @@ impl Engine {
             payload,
             metadata,
             must_be_new,
+            is_new,
             once,
             multipart,
             metadata_update: _,
@@ -3129,18 +3145,27 @@ impl Engine {
             let mut request = self.upload_request(&source.key, None, algorithm, checksum, &slot);
             if once {
                 (request.retries, request.outage) = (0, None);
+                request.others_follow = true;
             }
             let makes_room = source.kind() == ObjectKind::File && self.tuning.leaves_out_waiting();
             let payload = Attempts::new(payload, makes_room);
-            let sent = request
-                .send(
+            // An attempt that the service stores late, even after this copy, then replaces nothing.
+            // The few that do not ask first have the condition anyway.
+            let may_come_late = is_new && (size >= WITH_CONDITION || once);
+            let mut if_there = match may_come_late && self.refuses_late_uploads() {
+                true => IfThere::IsRefused,
+                false => IfThere::Replaces,
+            };
+            let sent = loop {
+                let sent = request.send(
                     async {
                         let body = request_payload(payload.look().as_ref(), &source).await?;
                         content_md5(&body, 0, size, self.go_on(None)).await
                     },
                     |content_md5: Option<String>| {
                         let (source, payload, metadata) = (&source, &payload, &metadata);
-                        slot.upload(size, None, move |report| {
+                        let only_new = must_be_new || if_there == IfThere::IsRefused;
+                        let send = move |report: super::tuning::Report| {
                             let content_md5 = content_md5.clone();
                             async move {
                                 self.check_cancelled()?;
@@ -3166,7 +3191,7 @@ impl Engine {
                                     )
                                     .set_content_md5(content_md5)
                                     .set_metadata(Some(metadata.encode()))
-                                    .set_if_none_match(must_be_new.then(|| "*".into()))
+                                    .set_if_none_match(only_new.then(|| "*".into()))
                                     .customize()
                                     .config_override(super::client::upload_config())
                                     .disable_payload_signing()
@@ -3177,11 +3202,23 @@ impl Engine {
                                     false => put.await,
                                 })
                             }
-                        })
+                        };
+                        slot.upload_file(size, if_there, send)
                     },
-                )
-                .await?
-                .map_err(client::put_error)?;
+                );
+                match sent.await? {
+                    // Somebody else was faster, or an earlier attempt at this file whose answer
+                    // got lost. This replaces either, like anything that was there before.
+                    Err(error)
+                        if if_there == IfThere::IsRefused
+                            && !once
+                            && super::tuning::has_taken_name(&error) =>
+                    {
+                        if_there = IfThere::ReplacesAfterRefusal;
+                    }
+                    sent => break sent.map_err(client::put_error)?,
+                }
+            };
             slot.completed(size);
             self.progress.add_bytes(size);
             sent.e_tag
@@ -3505,6 +3542,26 @@ impl Engine {
             seen.uploaded(&source.key, size, etag.as_deref(), &metadata, sent);
         }
         Ok(Outcome::Copied(size))
+    }
+    /// Whether the service itself refuses a new file once something has its name, and syq may
+    /// then replace that. Only the default policy does so whatever it is. The others would have
+    /// to tell an earlier attempt at the same file from what somebody else has stored.
+    fn refuses_late_uploads(&self) -> bool {
+        *self.refuses_late_uploads.get_or_init(|| {
+            // Elsewhere, syq does not look whether the service has all of a file.
+            cfg!(target_os = "linux")
+                && self.options.gateway.is_none()
+                && self.options.keeps_what_is_there()
+                && !self.args.ignore_existing
+                && !self.args.update
+                && !self.args.protects_existing_contents()
+                && self.args.selection.expressions.update.is_none()
+                && self.args.native.target_existence != Existence::New
+                // Another machine signs the requests.
+                && self.authorization.is_none()
+                // A request with Google's condition can have no headers of others.
+                && !(self.options.is_google() && self.options.has_headers())
+        })
     }
     /// Tells a long read of what this copy would send, for an upload of which
     /// a part may have `failed`, whether it is still wanted.
@@ -7160,6 +7217,7 @@ mod tests {
         Engine {
             args,
             spelling: options.spelling(),
+            refuses_late_uploads: OnceLock::new(),
             options,
             tuning,
             client: Client::from_conf(config),
@@ -7197,6 +7255,54 @@ mod tests {
             awaits_mapping: Default::default(),
             uploads: Default::default(),
         }
+    }
+
+    /// Only where the service refuses late ones, and where syq may replace whatever is there.
+    #[test]
+    fn new_files_can_come_twice_only_where_that_does_no_harm() {
+        use crate::s3::authorization;
+        let google = "--s3-endpoint=https://storage.googleapis.com";
+        for (extra, may) in [
+            (&[][..], true),
+            (&["--if-exists=update"], true),
+            (&["--compare=hash"], true),
+            (&["--s3-endpoint=https://t3.storage.dev"], true),
+            (&["--s3-endpoint=https://a.r2.cloudflarestorage.com"], true),
+            (&[google], true),
+            // These judge what is there.
+            (&["--if-exists=update-if-older"], false),
+            (&["--if-exists=keep"], false),
+            (&["--if-exists=error"], false),
+            (&["--if-exists=error-if-different"], false),
+            (&["--copy-if=src.size > dst.size"], false),
+            // Google takes its own condition only without headers of others.
+            (
+                &[google, "--s3-header=x-amz-request-payer: requester"],
+                false,
+            ),
+            // Nobody knows whether these refuse any.
+            (&["--s3-endpoint=https://s3.example.com"], false),
+            (
+                &["--s3-endpoint=https://s3.eu-central-003.backblazeb2.com"],
+                false,
+            ),
+        ] {
+            let copy = ["cp", "file", "--to", "s3://bucket", "--as", "key"];
+            let copy = engine(&[&copy[..], extra].concat());
+            let may = may && cfg!(target_os = "linux");
+            assert_eq!(copy.refuses_late_uploads(), may, "{extra:?}");
+        }
+        for to in ["--as-new", "--into-new"] {
+            let copy = engine(&["cp", "file", "--to", "s3://bucket", to, "key"]);
+            assert!(!copy.refuses_late_uploads(), "{to}");
+        }
+        let mut copy = engine(&["cp", "file", "--to", "s3://bucket", "--as", "key"]);
+        let request = authorization::request_for(&copy.args, &copy.options).unwrap();
+        let configuration = authorization::Signer::fixture(request).configuration;
+        let (local, _remote) = std::os::unix::net::UnixStream::pair().unwrap();
+        let signer = authorization::Authorization::new("bucket".into(), configuration, local);
+        copy.authorization = Some(Arc::new(signer));
+        assert!(!copy.refuses_late_uploads());
     }
 
     #[test]

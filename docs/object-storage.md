@@ -127,17 +127,17 @@ service stops answering. A request other than an upload counts as failed, and is
 retried, when the service sends nothing for 60 seconds; a copy inside the
 service, or the request that completes a multipart upload, may take 10 minutes
 to answer. The service may take any time to answer an upload in a single
-request. That one is retried if its connection is dead, for example because your
-computer changed networks. That can take a quarter of an hour to notice; if you
-don't want to wait, interrupt the copy and rerun the command. If the service
-accepts a connection, but doesn't go on to set up encryption within a second,
-syq opens another one beside it, or several one after another. A transfer that
-keeps making progress has no time limit. If 8 requests in a row still fail, syq
-stops; rerun the command once the service is back. If the service refuses
-requests (HTTP 429 or 503), syq first gives it about a minute to answer any
-other. That time grows with the number of retries. In an upload or a download,
-one object that the service can't store or read doesn't stop the others by
-itself, however many parts it has.
+request, except for some [new files](#late-uploads). That one is retried if its
+connection is dead, for example because your computer changed networks. That can
+take a quarter of an hour to notice; if you don't want to wait, interrupt the
+copy and rerun the command. If the service accepts a connection, but doesn't go
+on to set up encryption within a second, syq opens another one beside it, or
+several one after another. A transfer that keeps making progress has no time
+limit. If 8 requests in a row still fail, syq stops; rerun the command once the
+service is back. If the service refuses requests (HTTP 429 or 503), syq first
+gives it about a minute to answer any other. That time grows with the number of
+retries. In an upload or a download, one object that the service can't store or
+read doesn't stop the others by itself, however many parts it has.
 
 syq sends a part of a multipart upload again if the service has all of it, but
 doesn't answer for four times as long as usual, and at least 30 seconds. It
@@ -196,9 +196,38 @@ of it and takes much longer than usual to answer. An upload can send up to an
 eighth more data that way. If the service then can't complete it with one of
 these parts, syq sends them again, twice at most.
 
-Some services charge for these requests, but none of them is one of the retries.
-There are none with `--s3-retries 0`, a bandwidth limit or a fixed
-[request count](tuning.md#s3-copies).
+<a id="late-uploads"></a>
+
+Now and then, a service has all of a file but never answers. If a copy to AWS,
+Cloudflare R2, Google Cloud Storage or Tigris only waits for such files, syq may
+send them a second time: after four times as long as usual, and at least a
+second, or after 5 seconds if it doesn't know what's usual. If there's still no
+answer, the file counts as failed after as long as a [part](#retries), and the
+usual retries follow. With `--s3-retries 0`, it fails for good.
+
+This is only for files that the destination doesn't have and that take a single
+request, with the default, `--if-exists update`. They must have at least 64 KiB,
+unless they're among the few small files that syq [sends without asking
+first](#filesystem-differences). It needs Linux, and isn't used with
+`--copy-if`, `--as-new`, `--into-new`, `--auth-from`, an SSH helper, or headers
+of your own for Google. All other files wait for their answer without a limit.
+
+An upload that syq sends again, for example after a broken connection, can
+arrive twice, and the second time after the copy. It then replaces what someone
+has stored there since, or brings back an object that someone has deleted.
+
+These second attempts hardly add to that, as syq tells the service to store such
+a file only if nothing has its name (`If-None-Match: *`). Tigris checks that
+reliably only within one region. If something has the name by then, which can be
+the first attempt, syq sends the file once more without that condition and
+replaces it, like any object that was there before. A versioned bucket keeps one
+more version.
+
+There is no limit for second requests that help. What files and parts send in
+vain stays within an eighth of the data, plus one file. Some services charge for
+these requests, and they don't count as retries. Nothing is sent beside another
+attempt with `--s3-retries 0`, a bandwidth limit or a fixed [request
+count](tuning.md#s3-copies).
 
 When a service refuses requests because there are too many (HTTP 429 or 503),
 syq finds how many it accepts, keeps to about that many, and tries a few more

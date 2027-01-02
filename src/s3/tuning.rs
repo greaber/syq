@@ -71,11 +71,13 @@ use apart::Apart;
 use early::Early;
 use opening::Opening;
 use overdue::Overdue;
-pub(super) use overdue::{is_second_try, tries, Part};
+pub(super) use overdue::{is_second_try, tries, Part, Report};
 pub(super) use peers::Peers;
 use pressure::{Change, Next, Pressure};
 use relief::Relief;
 pub(super) use relief::{Flight, Piece, VAIN};
+use silent::Silent;
+pub(super) use silent::{has_taken_name, IfThere};
 use std::{
     collections::VecDeque,
     future::Future,
@@ -97,6 +99,7 @@ mod overdue;
 mod peers;
 mod pressure;
 mod relief;
+mod silent;
 mod waiting;
 pub(in crate::s3) use waiting::sends_upload;
 mod widening;
@@ -1028,6 +1031,8 @@ struct State {
     /// The long uploads in flight, and the downloads.
     overdue: Overdue,
     relief: Relief,
+    /// The new files in flight.
+    silent: Silent,
     /// The uploads in flight, if those that wait for their answers need not count.
     waits: Option<waiting::Waits>,
 }
@@ -1393,6 +1398,8 @@ pub(super) struct Budget {
     shared: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
     /// The copy whose long requests to follow, if they may go again.
     job: std::sync::OnceLock<overdue::Job>,
+    /// Wakes new files that wait for their second attempt.
+    second_done: Notify,
 }
 
 /// A file that has arrived and is being written.
@@ -1734,6 +1741,7 @@ impl Budget {
                 early: Early::default(),
                 overdue: Overdue::default(),
                 relief: Relief::default(),
+                silent: Silent::default(),
                 waits: None,
             }),
             changed: Notify::new(),
@@ -1745,6 +1753,7 @@ impl Budget {
             retries: super::DEFAULT_RETRIES,
             shared: std::sync::OnceLock::new(),
             job: std::sync::OnceLock::new(),
+            second_done: Notify::new(),
         }
     }
     /// Expect each request to be sent again up to `retries` times.
@@ -1848,6 +1857,7 @@ impl Budget {
         state.early.restart();
         state.overdue.restart();
         state.relief.restart();
+        state.silent.restart();
         state.changed(initial.clamp(1, max), now);
         // Requests may be waiting for a pause to end, whatever the limit was.
         self.publish(&mut state, 0, now);
