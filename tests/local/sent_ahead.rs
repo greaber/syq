@@ -2568,6 +2568,67 @@ fn files_that_take_long_to_read_go_ahead_as_well() {
     }
 }
 
+/// If one place at the destination cannot be looked at, nothing that comes over UDP is written
+/// before the sender knows that. It is neither replaced nor filled, and the rest is copied.
+/// (`unread` is about other ways.)
+#[cfg(debug_assertions)]
+#[test]
+fn files_over_udp_replace_nothing_that_cannot_be_looked_at() {
+    let (older, newer) = (1_500_000_000, 1_700_000_000);
+    for (hook, unread) in [
+        ("SYQ_TEST_FAIL_LOOKUP", "f1"),
+        ("SYQ_TEST_FAIL_READ_LINK", "link"),
+        ("SYQ_TEST_FAIL_LOOKUP", "dir"),
+    ] {
+        // From the first look on, only once, and from the next one on, which nobody takes.
+        for (how, fails) in [("5 0 999", true), ("5 0 1", false), ("5 1 999", false)] {
+            for policy in ["update", "update-if-older"] {
+                let t = Tmp::new();
+                for i in 0..40 {
+                    change(&t, &format!("src/f{i}"), &prng(4096, i), 1_600_000_000);
+                }
+                for (path, time) in [("f1", newer), ("f2", older), ("dir/there", newer)] {
+                    change(&t, &format!("src/{path}"), b"ours", 1_600_000_000);
+                    change(&t, &format!("dst/{path}"), b"theirs", time);
+                }
+                change(&t, "src/dir/new", b"ours", 1_600_000_000);
+                for (leads, link) in [("ours", "src/link"), ("theirs", "dst/link")] {
+                    std::os::unix::fs::symlink(leads, t.path(link)).unwrap();
+                }
+                let dst = t.s("dst");
+                let args = ["cp", "--srcs-in", "src", "--into", &dst];
+                let args = [&args[..], &["--if-exists", policy]].concat();
+                let env = [(hook, &format!("{how} {unread}")[..])];
+                let (output, log) = push_over_udp(&t, &args, &env);
+                let said = stderr_of(&output);
+                let case = format!("{unread} {how} {policy}: {log} {said}");
+                let status = if fails { 23 } else { 0 };
+                assert_eq!(output.status.code(), Some(status), "{case}");
+                assert_eq!(said.contains("cannot inspect destination"), fails, "{case}");
+                assert_eq!(log.is_empty(), fails, "{case}");
+                // What could not be looked at stays, and all others go by the policy.
+                let is_left = |path: &str| fails && path.split('/').any(|it| it == unread);
+                for (path, is_newer) in [("f1", true), ("f2", false), ("dir/there", true)] {
+                    let stays = is_left(path) || is_newer && policy != "update";
+                    let expected: &[u8] = if stays { b"theirs" } else { b"ours" };
+                    let path = t.path(&format!("dst/{path}"));
+                    assert_eq!(fs::read(&path).unwrap(), expected, "{path:?} {case}");
+                }
+                let new = t.path("dst/dir/new");
+                assert_eq!(new.exists(), !is_left("dir/new"), "{case}");
+                if is_left("link") {
+                    let link = fs::read_link(t.path("dst/link")).unwrap();
+                    assert_eq!(link, Path::new("theirs"), "{case}");
+                }
+                for i in 3..40 {
+                    let path = format!("dst/f{i}");
+                    assert_eq!(fs::read(t.path(&path)).unwrap(), prng(4096, i), "{case}");
+                }
+            }
+        }
+    }
+}
+
 /// Nobody reads on for a receiver that is done, also if nothing could be read and so nothing
 /// is sent.
 #[cfg(debug_assertions)]
