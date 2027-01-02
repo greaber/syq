@@ -493,6 +493,13 @@ impl Options {
         !(self.is_cloudflare() || self.is_google() || self.is_tigris())
     }
 
+    /// The same for an upload in a single request. AWS goes by the end of that, and Backblaze B2
+    /// by its beginning, too. Of a copy inside AWS in a single request, it isn't known.
+    fn may_count_requests_from_beginning(&self) -> bool {
+        self.may_count_from_beginning()
+            && !listing::aws_bucket(self.endpoint.as_deref(), &self.bucket)
+    }
+
     /// Whether the service is known to refuse an upload that must not replace
     /// anything (`If-None-Match: *`, or what [`google`] makes of it) where there is
     /// something. Not every bucket of AWS is known to: some stand for something else,

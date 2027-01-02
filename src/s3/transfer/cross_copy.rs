@@ -786,7 +786,8 @@ impl Engine {
                 .await?
                 .unwrap())
         };
-        self.upload_request(&relay.key, None, algorithm, checksum.as_deref(), &slot)
+        let (stored, lasted) = self
+            .upload_request(&relay.key, None, algorithm, checksum.as_deref(), &slot)
             .send(md5, |content_md5| {
                 let body;
                 (body, sent) = held.contents.body();
@@ -795,6 +796,7 @@ impl Engine {
                 async move {
                     self.check_cancelled()?;
                     self.pace(size).await?;
+                    let began = std::time::Instant::now();
                     let put = self
                         .client
                         .put_object()
@@ -814,13 +816,21 @@ impl Engine {
                         })
                         .disable_payload_signing()
                         .send();
-                    Ok(client::whole_object(size, put).await)
+                    let sent = client::whole_object(size, put).await;
+                    // Whether the attempt took long that was answered.
+                    Ok(sent.map(|sent| (sent, began.elapsed() >= LASTS)))
                 }
             })
             .await?
             .map_err(client::put_error)?;
         anyhow::ensure!(sent.all(), ACCEPTED_EARLY);
         slot.completed(size);
+        drop(slot);
+        if relay.lost || lasted && self.may_be_lost_at_once() {
+            let metadata = head.metadata().cloned().unwrap_or_default();
+            self.find_stored(&relay.key, stored.e_tag(), size, &metadata)
+                .await?;
+        }
         self.progress.add_bytes(size);
         Ok(size)
     }
@@ -1467,15 +1477,10 @@ impl Engine {
         let error = match result {
             Err(error) => error,
             Ok(answer) if self.may_be_lost(resumed || relay.lost) => {
-                let uploaded = multipart::Uploaded {
-                    key: &relay.key,
-                    etag: answer.e_tag(),
-                    size,
-                    metadata: &started.metadata,
-                };
-                let look = multipart::is_there(&self.client, &self.options.bucket, uploaded);
-                let slot = self.tuning.requests.acquire().await;
-                let there = slot.run(look).await;
+                let metadata = &started.metadata;
+                let there = self
+                    .find_stored(&relay.key, answer.e_tag(), size, metadata)
+                    .await;
                 if matches!(&there, Err(error) if error.is::<multipart::Superseded>()) {
                     // All of it is copied again.
                     let [done, unchanged] = counted.each_ref().map(|count| count.load(Relaxed));

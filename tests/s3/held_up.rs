@@ -210,7 +210,10 @@ pub(super) fn serve(
             let part = target.split("partNumber=").nth(1).unwrap();
             let part: usize = part.split('&').next().unwrap().parse().unwrap();
             let mut body = vec![0; headers["content-length"].parse().unwrap()];
-            socket.read_exact(&mut body).unwrap();
+            // The other try can be answered first.
+            if socket.read_exact(&mut body).is_err() {
+                return;
+            }
             assert!(body == data((part - 1) * PART, PART), "{target}");
             let third = part == STUCK && gate.1.load(Ordering::SeqCst);
             if stuck(part, gate) {
