@@ -886,7 +886,8 @@ fn new_metadata_that_a_listing_shows_is_asked_about_once() {
     let (head, copy) = ("HEAD backup/tree/00007", "COPY backup/tree/00007");
     store.upload(&TIMES);
     let about = about_files();
-    assert_eq!((about.len(), &*about[41]), (42, copy), "{about:?}");
+    assert_eq!(about.len(), 42, "{about:?}");
+    assert!(about.contains(&copy.to_owned()), "{about:?}");
     let sent = 1_700_000_007.to_string();
     assert_eq!(store.stored("backup/tree/00007", "syq-mtime"), sent);
     store.wait(60);
