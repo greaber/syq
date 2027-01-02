@@ -1330,8 +1330,9 @@ async fn uploads_make_room_while_they_wait() {
         let files = || std::iter::repeat_n(size, count);
         engine.batch_workers(files(), new).unwrap();
         let case = format!("{count} x {size} {flags:?}");
-        // Only Linux tells what the service has.
-        let leaves_out = leaves_out && cfg!(target_os = "linux");
+        // Only Linux tells what the service has. It also takes more open files.
+        let more = tuning::small_object_capacity(0).unwrap() > engine.tuning.request_capacity();
+        let leaves_out = leaves_out && cfg!(target_os = "linux") && more;
         assert_eq!(engine.tuning.requests.leaves_out(), leaves_out, "{case}");
         // Later batches decide for themselves.
         engine.batch_workers(files().take(3), new).unwrap();

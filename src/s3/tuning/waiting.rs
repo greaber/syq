@@ -32,8 +32,11 @@ pub(super) const SENDING: usize = 96;
 /// half as many, copies took up to a fifth longer.
 pub(super) const SENDING_SMALL: usize = 192;
 /// Small files take a tenth of the time to send that they wait for their answers. With as many as
-/// the limit, copies took up to a tenth longer.
+/// the limit, copies took up to a tenth longer. That is all there can be once answers take
+/// `SLOWER` times as long as at first: a service may store only so much at a time, and others
+/// would just wait in line there.
 const WAITING: usize = 3;
+const SLOWER: u32 = 2;
 /// So many have to have waited for that long before it says anything.
 const ENOUGH: usize = 16;
 /// After so many answers, earlier ones count for half.
@@ -67,6 +70,10 @@ pub(super) struct Waits {
     /// How many had their answers sooner than after a `long` wait, and how many did not.
     soon: usize,
     late: usize,
+    /// How long the first `ENOUGH` of those that were late waited in all, how many of them there
+    /// were, and how long they do of late.
+    first: (Duration, u32),
+    lately: Duration,
     /// Whether they make room.
     makes_room: bool,
     watch: AbortHandle,
@@ -92,7 +99,9 @@ impl Drop for Waits {
 impl Waits {
     /// How many others there can be under this `limit`.
     fn most_of(&self, limit: usize) -> usize {
-        self.most.min(WAITING * limit)
+        let (all, count) = self.first;
+        let slower = self.lately * count > SLOWER * all;
+        self.most.min(if slower { limit } else { WAITING * limit })
     }
     /// The service has all of these uploads by `now`.
     fn arrive(&mut self, uploads: &[Sending], now: Instant) {
@@ -111,7 +120,17 @@ impl Waits {
         let late = self.late + self.there.partition_point(waits);
         self.makes_room = late >= ENOUGH && late > self.soon;
     }
-    /// An upload has its answer, or failed.
+    /// An upload has its answer after it has waited so long for that, or failed.
+    fn answered(&mut self, waited: Duration) {
+        let late = waited >= self.long;
+        self.count(late);
+        if late && (self.first.1 as usize) < ENOUGH {
+            self.first = (self.first.0 + waited, self.first.1 + 1);
+            self.lately = self.first.0 / self.first.1;
+        } else if late {
+            self.lately = (self.lately * 15 + waited) / 16;
+        }
+    }
     fn count(&mut self, late: bool) {
         if self.soon + self.late >= RECENT {
             (self.soon, self.late) = (self.soon / 2, self.late / 2);
@@ -193,7 +212,7 @@ impl State {
             match was {
                 Upload::Unknown => {}
                 Upload::Sending(_) => waits.count(false),
-                Upload::There(since) => waits.count(now - since >= waits.long),
+                Upload::There(since) => waits.answered(now - since),
             }
         }
     }
@@ -239,6 +258,8 @@ impl Budget {
             there: VecDeque::new(),
             soon: 0,
             late: 0,
+            first: (Duration::ZERO, 0),
+            lately: Duration::ZERO,
             makes_room: false,
             watch: watch.abort_handle(),
         });
