@@ -110,6 +110,12 @@ struct Service {
     /// pages break off then, and are asked for again.
     begins: bool,
     breaks: usize,
+    /// Tell the token of the next page with the first of them. So many connections are open
+    /// that nothing has used yet.
+    early: bool,
+    unused: usize,
+    /// How many objects it tells first.
+    piece: usize,
     /// Or not.
     fails: bool,
     /// What an earlier listing has noted.
@@ -142,6 +148,9 @@ impl Service {
             random: RefCell::new(Random(1)),
             uneven: false,
             begins: false,
+            early: false,
+            unused: 0,
+            piece: 50,
             breaks: usize::MAX,
             fails: false,
             starts: Starts::default(),
@@ -305,7 +314,7 @@ impl Service {
         };
         // More and more of it comes at a time, and can end anywhere.
         let breaks = self.calls.borrow().len().is_multiple_of(self.breaks);
-        let (mut some, mut left) = (50, 1 + self.random.borrow_mut().below(5));
+        let (mut some, mut left) = (self.piece, 1 + self.random.borrow_mut().below(5));
         let mut told = 0;
         while page.entries.len() > some && left > 0 {
             let rest = page.entries.split_off(some);
@@ -314,9 +323,14 @@ impl Service {
                 .collect();
             told += objects.len();
             let more = page.next.is_some();
+            let next = page
+                .next
+                .clone()
+                .filter(|_| self.early && told == objects.len());
             let _ = begun.send(Begun {
                 objects: objects.into(),
                 more,
+                next,
             });
             tokio::time::sleep(time / 8).await;
             (some, left) = (some * 2, left - 1);
@@ -341,6 +355,9 @@ impl Store for Service {
     }
     fn round_trip(&self) -> Option<Duration> {
         self.round
+    }
+    fn unused(&self) -> usize {
+        self.unused.saturating_sub(self.calls.borrow().len())
     }
     async fn page(
         &self,
@@ -612,7 +629,14 @@ async fn an_empty_second_answer_hides_nothing() {
             };
             let tell = |names: &[&str]| {
                 let (objects, more) = (piece(names), false);
-                begun.send(Begun { objects, more }).unwrap();
+                let next = None;
+                begun
+                    .send(Begun {
+                        objects,
+                        more,
+                        next,
+                    })
+                    .unwrap();
             };
             let (mut next, mut told) = (None, 0);
             let objects = match (after, token) {
@@ -785,6 +809,8 @@ async fn keys_that_stay_are_listed_once_whatever_comes_together() {
         service.short = random.below(4) == 0;
         service.random = RefCell::new(Random(seed));
         service.round = [None, Some(1), Some(40)][seed as usize % 3].map(Duration::from_millis);
+        (service.early, service.unused) = (seed % 4 > 0, [0, 8, 16][seed as usize % 5 % 3]);
+        service.piece = [16, 50][seed as usize % 7 % 2];
         let prefix = ["p/", "", "p/1"][random.below(8).saturating_sub(5)];
         if random.below(2) == 0 {
             // Some of these are there, and some are not.
@@ -929,7 +955,14 @@ async fn a_new_key_before_a_range_that_asks_again_is_listed_once() {
                 Some("p/k50") => {
                     let objects = piece(&rest);
                     let more = false;
-                    begun.send(Begun { objects, more }).unwrap();
+                    let next = None;
+                    begun
+                        .send(Begun {
+                            objects,
+                            more,
+                            next,
+                        })
+                        .unwrap();
                     // The connection breaks off.
                     wait(50).await;
                     piece(&[new, rest[0], rest[1]])
@@ -1208,10 +1241,410 @@ fn new_connections_are_weighed_by_what_was_measured() {
             next,
             ..Default::default()
         };
+        ranges.active -= 1;
         ranges.page(id, page.into(), &mut Vec::new()).unwrap();
     }
     assert!(opens(&mut ranges).starts_with(&[(0, false)]));
     // A page over an open connection tells more.
     let pages = [(4 * 55, true), (950, false), (300, true)];
     assert_eq!(weighed(Some(55), &pages), [500, 500]);
+}
+
+/// Where the service tells the token of the next page with the first objects of one, that page
+/// is asked for right away, if a connection is open. That takes hardly more requests.
+#[tokio::test(start_paused = true)]
+async fn the_next_page_is_asked_for_as_soon_as_its_token_is_known() {
+    for count in [2500, 6000] {
+        let (mut took, mut requests) = ([0, 0], [0, 0]);
+        for kind in KINDS {
+            for early in [false, true] {
+                let mut service = Service::new(names(kind, count), bytes);
+                (service.begins, service.early) = (true, early);
+                service.unused = if early { 8 } else { 0 };
+                service.round = Some(Duration::from_millis(40));
+                let start = tokio::time::Instant::now();
+                let listed = list(&service, "p/", 32).await.unwrap();
+                exact(&service, "p/", listed, kind);
+                took[usize::from(early)] += start.elapsed().as_millis();
+                requests[usize::from(early)] += service.calls.borrow().len();
+            }
+        }
+        assert!(took[1] * 10 < took[0] * 9, "{count}: {took:?} ms");
+        assert!(
+            requests[1] * 10 <= requests[0] * 11,
+            "{count}: {requests:?} requests"
+        );
+    }
+}
+
+fn objects(names: &[&str]) -> Piece {
+    names
+        .iter()
+        .map(|&name| Entry {
+            key: name.to_owned(),
+            size: 1,
+            last_modified: None,
+            etag: None,
+            storage_class: None,
+            revision: None,
+        })
+        .collect::<Block>()
+        .into()
+}
+
+/// A name after that could be out of order, and the next range would not have it.
+#[tokio::test(start_paused = true)]
+async fn a_page_is_checked_beyond_the_start_of_the_next_range() {
+    struct StoreWithDisorder;
+    impl Store for StoreWithDisorder {
+        fn starts(&self) -> Starts {
+            Starts {
+                after: vec!["p/x".to_owned()],
+                each: 250,
+            }
+        }
+
+        async fn page(&self, _: &str, _: bool, _: Option<&str>, _: Option<&str>) -> Result<Page> {
+            unreachable!("there are no subdirectories")
+        }
+
+        async fn keys(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            after: Option<&str>,
+            _: usize,
+            begun: UnboundedSender<Begun>,
+        ) -> Result<Keys> {
+            if after.is_some() {
+                return Ok(Keys {
+                    objects: objects(&["p/y", "p/z"]),
+                    told: 0,
+                    next: None,
+                    complete: true,
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            begun
+                .send(Begun {
+                    objects: objects(&["p/a", "p/y"]),
+                    more: false,
+                    next: None,
+                })
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            Ok(Keys {
+                objects: objects(&["p/b", "p/z"]),
+                told: 2,
+                next: None,
+                complete: true,
+            })
+        }
+    }
+
+    let mut keys = Vec::new();
+    let result = enumerate(&StoreWithDisorder, "p/", Order::Bytes, 2, &mut |piece| {
+        keys.extend(piece.keys().map(str::to_owned));
+        Ok(())
+    })
+    .await;
+    assert!(
+        matches!(result, Err(ref e) if e.is::<Misfit>()),
+        "{result:?}, {keys:?}"
+    );
+}
+
+/// A range comes to the start of the next one, so the page it has asked for early is of no
+/// use. Then its own page breaks off, comes again and ends before that.
+#[tokio::test(start_paused = true)]
+async fn a_page_that_comes_again_does_not_go_on_with_what_was_thrown_away() {
+    struct StoreWithRetry;
+    impl Store for StoreWithRetry {
+        fn starts(&self) -> Starts {
+            Starts {
+                after: ["p/k19", "p/k89"].map(str::to_owned).to_vec(),
+                each: 3000,
+            }
+        }
+
+        fn unused(&self) -> usize {
+            4
+        }
+
+        async fn page(&self, _: &str, _: bool, _: Option<&str>, _: Option<&str>) -> Result<Page> {
+            unreachable!("there are no subdirectories")
+        }
+
+        async fn keys(
+            &self,
+            _: &str,
+            token: Option<&str>,
+            after: Option<&str>,
+            _: usize,
+            begun: UnboundedSender<Begun>,
+        ) -> Result<Keys> {
+            let wait = |ms| tokio::time::sleep(Duration::from_millis(ms));
+            let tell = |names: &[&str], more, next: Option<&str>| {
+                begun
+                    .send(Begun {
+                        objects: objects(names),
+                        more,
+                        next: next.map(str::to_owned),
+                    })
+                    .unwrap();
+            };
+            let (names, told, next): (&[&str], _, _) = match (token, after) {
+                (None, None) => {
+                    wait(10).await;
+                    (&["p/k00", "p/k20"], 0, Some("root-rest"))
+                }
+                (None, Some("p/k19")) => {
+                    tell(&["p/k20", "p/k30"], true, Some("rest"));
+                    wait(20).await;
+                    tell(&["p/k90"], true, None);
+                    wait(10).await;
+                    // The retry scans the same interval. The last object in it has been deleted.
+                    (&["p/k20", "p/k30"], 0, Some("rest"))
+                }
+                (None, Some("p/k89")) => {
+                    tell(&["p/k90"], false, None);
+                    wait(50).await;
+                    (&["p/k95"], 1, None)
+                }
+                (Some("rest"), None) => (&["p/k95"], 0, None),
+                other => panic!("unexpected request {other:?}"),
+            };
+            Ok(Keys {
+                objects: objects(names),
+                told,
+                next: next.map(str::to_owned),
+                complete: next.is_none(),
+            })
+        }
+    }
+
+    let mut keys = Vec::new();
+    enumerate(&StoreWithRetry, "p/", Order::Documented, 3, &mut |piece| {
+        keys.extend(piece.keys().map(str::to_owned));
+        Ok(())
+    })
+    .await
+    .unwrap();
+    keys.sort();
+    assert_eq!(keys, ["p/k00", "p/k20", "p/k30", "p/k90", "p/k95"]);
+}
+
+/// The same where the service sorts in another way than it starts after a string.
+#[tokio::test(start_paused = true)]
+async fn disorder_after_the_start_of_the_next_range_is_noticed() {
+    let keys = (0..49)
+        .map(|i| format!("p/a{i:02}"))
+        .chain(["p/m", "p/Z"].map(str::to_owned));
+    let mut store = Service::new(keys, ignoring_case);
+    store.order = Order::Bytes;
+    store.mistake = Some(Mistake::Bytes);
+    store.begins = true;
+    store.starts = Starts {
+        after: vec!["p/l".into()],
+        each: 256,
+    };
+    let result = list(&store, "p/", 2).await;
+    match result {
+        Ok(listed) => exact(&store, "p/", listed, "disorder past the overlap"),
+        Err(error) => assert!(error.is::<Misfit>()),
+    }
+}
+
+/// A page comes again and goes on elsewhere, while all requests that are allowed are on their
+/// way. What was asked for early must not pass for the page after it.
+#[tokio::test(start_paused = true)]
+async fn an_early_page_that_was_thrown_away_is_not_taken_for_another() {
+    struct Changed;
+    impl Store for Changed {
+        fn starts(&self) -> Starts {
+            Starts {
+                after: vec!["p/a0999".into(), "p/b0999".into()],
+                each: 1088,
+            }
+        }
+        async fn page(&self, _: &str, _: bool, _: Option<&str>, _: Option<&str>) -> Result<Page> {
+            unreachable!("no directories")
+        }
+        async fn keys(
+            &self,
+            _: &str,
+            token: Option<&str>,
+            after: Option<&str>,
+            _: usize,
+            begun: UnboundedSender<Begun>,
+        ) -> Result<Keys> {
+            let wait = |ms| tokio::time::sleep(Duration::from_millis(ms));
+            let piece = |a: usize, b: usize| -> Piece {
+                (a..b)
+                    .map(|i| Entry {
+                        key: format!("p/{}{:04}", ["a", "b", "c", "d"][i / 1000], i % 1000),
+                        size: 1,
+                        last_modified: None,
+                        etag: None,
+                        storage_class: None,
+                        revision: None,
+                    })
+                    .collect::<Block>()
+                    .into()
+            };
+            let (objects, told, next) = match (token, after) {
+                (None, None) => {
+                    // b0000 is deleted before B gets its answer.
+                    wait(1).await;
+                    (piece(1, 1001), 0, Some("A2".to_owned()))
+                }
+                (None, Some("p/a0999")) => {
+                    wait(40).await;
+                    begun
+                        .send(Begun {
+                            objects: piece(1001, 1051),
+                            more: true,
+                            next: None,
+                        })
+                        .unwrap();
+                    wait(200).await;
+                    (piece(1051, 2001), 50, Some("B2".to_owned()))
+                }
+                (None, Some("p/b0999")) => {
+                    wait(20).await;
+                    begun
+                        .send(Begun {
+                            objects: piece(2000, 2050),
+                            more: true,
+                            next: Some("old".into()),
+                        })
+                        .unwrap();
+                    // A retry receives a shorter page ending in c0998.
+                    wait(50).await;
+                    (piece(2000, 2999), 0, Some("new".to_owned()))
+                }
+                (Some("A2"), _) => {
+                    wait(250).await;
+                    (piece(1001, 2001), 0, Some("B2".to_owned()))
+                }
+                (Some("old"), _) => {
+                    wait(100).await;
+                    (piece(3000, 3010), 0, None)
+                }
+                (Some("new"), _) => (piece(2999, 3010), 0, None),
+                _ => panic!("unexpected request {token:?} {after:?}"),
+            };
+            Ok(Keys {
+                objects,
+                told,
+                complete: next.is_none(),
+                next,
+            })
+        }
+    }
+    let mut keys = Vec::new();
+    enumerate(&Changed, "p/", Order::Bytes, 3, &mut |piece| {
+        keys.extend(piece.keys().map(str::to_owned));
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(
+        keys.iter().any(|k| k == "p/c0999"),
+        "lost c0999 out of {} listed keys",
+        keys.len()
+    );
+}
+
+/// A directory is known to be large after a page or two, however few names a page has.
+#[tokio::test(start_paused = true)]
+async fn a_large_directory_is_divided_where_pages_are_short() {
+    struct Capped(Service);
+    impl Store for Capped {
+        async fn page(
+            &self,
+            prefix: &str,
+            delimiter: bool,
+            token: Option<&str>,
+            after: Option<&str>,
+        ) -> Result<Page> {
+            let (page, _) = self
+                .0
+                .ask(prefix, delimiter, token, after, (100, None))
+                .await?;
+            Ok(page)
+        }
+    }
+    let mut counts = Vec::new();
+    for prefix in ["p/d/", "p/"] {
+        let store = Capped(Service::new(
+            (0..20000).map(|i| format!("p/d/{i:05}")),
+            bytes,
+        ));
+        let mut keys = Vec::new();
+        let start = tokio::time::Instant::now();
+        enumerate(&store, prefix, Order::Bytes, 16, &mut |piece| {
+            keys.extend(piece.keys().map(str::to_owned));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        exact(&store.0, prefix, keys, "short pages");
+        let calls = store.0.calls.borrow();
+        counts.push((
+            prefix,
+            calls.len(),
+            calls.iter().filter(|(_, after)| after.is_some()).count(),
+            start.elapsed(),
+        ));
+    }
+    assert!(counts[1].2 > 0, "never divided {counts:?}");
+}
+
+/// Nothing is asked for about what is in a directory that is small like the others. All of it
+/// is on a page anyway.
+#[tokio::test(start_paused = true)]
+async fn small_directories_within_each_other_take_few_requests() {
+    for in_each in [25, 32] {
+        for (count, requests) in [(2000, 8), (6000, 18), (30_000, 75)] {
+            let name = |i| format!("p/user-{:06}/sub/sub/file-{i:05}", i / in_each);
+            let mut service = Service::new((0..count).map(name), bytes);
+            (service.begins, service.early, service.unused) = (true, true, 16);
+            service.round = Some(Duration::from_millis(40));
+            let listed = list(&service, "p/", 32).await.unwrap();
+            exact(&service, "p/", listed, "small directories");
+            let calls = service.calls.borrow().len();
+            assert!(calls <= requests, "{count} by {in_each}: {calls} requests");
+        }
+    }
+}
+
+/// Requests for directories have to wait for each other, so a listing does not go by them if
+/// each names little of it.
+#[tokio::test(start_paused = true)]
+async fn many_small_directories_are_listed_at_the_same_time() {
+    let name = |i| format!("p/s{:06}/{i:07}.png", i / 17);
+    let mut service = Service::new((0..400_000).map(name), bytes);
+    (service.begins, service.early, service.unused) = (true, true, 16);
+    service.round = Some(Duration::from_millis(40));
+    let start = tokio::time::Instant::now();
+    let listed = list(&service, "p/", 64).await.unwrap();
+    exact(&service, "p/", listed, "many small directories");
+    let (took, calls) = (start.elapsed().as_millis(), service.calls.borrow().len());
+    assert!(took < 1500 && calls < 550, "{took} ms, {calls} requests");
+}
+
+/// Which directories there are shows while a page is on its way, if its service takes long for
+/// that.
+#[tokio::test(start_paused = true)]
+async fn directories_are_noticed_before_a_page_is_whole() {
+    let name = |i| format!("p/d{:02}/{:08x}", i % 37, i * 7919);
+    let mut service = Service::new((0..6000).map(name), bytes);
+    (service.begins, service.early, service.unused) = (true, true, 16);
+    service.round = Some(Duration::from_millis(40));
+    let start = tokio::time::Instant::now();
+    let listed = list(&service, "p/", 64).await.unwrap();
+    exact(&service, "p/", listed, "directories");
+    let (took, calls) = (start.elapsed().as_millis(), service.calls.borrow().len());
+    assert!(took < 250 && calls < 12, "{took} ms, {calls} requests");
 }
