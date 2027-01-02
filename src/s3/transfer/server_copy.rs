@@ -2,7 +2,8 @@
 use super::super::{
     annotations::{self, Annotations},
     authorization::Unsigned,
-    metadata_copy::{encode_tags, single_limit, Condition, Desired, Prepared},
+    condition::Condition,
+    metadata_copy::{encode_tags, single_limit, Desired, Prepared},
     multipart::{Superseded, Unseen},
     rename::Rename,
 };
@@ -177,6 +178,12 @@ pub(super) fn check_overlap(sources: &[(String, bool)], targets: &[(String, bool
     Ok(())
 }
 
+/// Whether the service found something else at one of the names of a copy than that had seen.
+pub(super) fn found_something_else(error: &anyhow::Error) -> bool {
+    let failure = error.downcast_ref::<client::RequestFailure>();
+    failure.is_some_and(client::RequestFailure::found_something_else)
+}
+
 /// Whether a copy failed because its source is not what a mapping's entry
 /// said: of another size, or gone.
 fn out_of_date(error: &anyhow::Error) -> bool {
@@ -221,6 +228,17 @@ enum CopyPreparation {
     Relay(Box<cross_copy::Relay>),
     /// Another key for the source, which the service gives it.
     Rename(Box<Rename>),
+}
+
+impl CopyPreparation {
+    /// What the destination of a copy must be, if that matters.
+    fn condition(&self) -> Option<&Condition> {
+        match self {
+            Self::Ready(copy) | Self::Metadata(copy) => copy.condition(),
+            Self::Relay(relay) => relay.condition.as_ref(),
+            _ => None,
+        }
+    }
 }
 
 /// Whether the service refuses to copy an object in parts, and not because of the object that is
@@ -272,6 +290,8 @@ impl Engine {
             error.context(format!("S3-to-S3 source bucket {:?} and destination bucket {:?} are configured with region {}; --s3-region applies to both endpoints: use the reported region if both buckets are there; buckets in different regions are not supported by this route",
                 self.options.route.source_bucket().unwrap(), self.options.bucket,
                 self.client.config().region().map_or("unknown", |region| region.as_ref())))
+        } else if self.judges() && !self.target_is_new() && found_something_else(&error) {
+            error.context(CHANGED)
         } else {
             error
         }
@@ -699,6 +719,9 @@ impl Engine {
                 return Ok(CopyPreparation::Preview(Outcome::Copied(job.size)));
             }
             self.check_cancelled()?;
+            let must_be_new = self.args.ignore_existing
+                || self.args.native.target_existence == Existence::New
+                || (self.args.protects_existing_contents() && absent);
             return Ok(CopyPreparation::Relay(Box::new(cross_copy::Relay {
                 key,
                 source_key: job.key.clone(),
@@ -706,9 +729,11 @@ impl Engine {
                 size: job.size,
                 etag: None,
                 head: None,
-                must_be_new: self.args.ignore_existing
-                    || self.args.native.target_existence == Existence::New
-                    || (self.args.protects_existing_contents() && absent),
+                // A policy that judges what is there has only skipped the HEAD if nothing is.
+                condition: match must_be_new {
+                    true => Some(Condition::New),
+                    false => self.as_judged(None, job.size > self.part_size(job.size)),
+                },
                 lost: false,
                 tags: None,
                 mapped_size: job.declares_size(),
@@ -1028,6 +1053,14 @@ impl Engine {
         let must_be_new = self.args.ignore_existing
             || self.args.native.target_existence == Existence::New
             || (self.args.protects_existing_contents() && existing.is_none());
+        let in_parts = match relay {
+            true => source.size > self.part_size(source.size),
+            false => source.size > self.copy_request_limit(source.size),
+        };
+        let condition = match must_be_new {
+            true => Some(Condition::New),
+            false => self.as_judged(existing.as_ref().map(|(_, head)| head), in_parts),
+        };
         // A marker that is moved this way would leave what someone puts into the
         // directory meanwhile without it. Of an object with old versions, it is not
         // known what becomes of those.
@@ -1076,7 +1109,7 @@ impl Engine {
                 size: source.size,
                 etag: Some(source.etag.clone()),
                 head: Some(desired_head),
-                must_be_new,
+                condition,
                 lost: false,
                 tags,
                 mapped_size: false,
@@ -1088,9 +1121,9 @@ impl Engine {
             &source,
             &desired_head,
             explicit.flags() != 0 || matching_contents,
-            must_be_new,
+            condition.as_ref(),
         );
-        let mut copy = Prepared::new(request, source.size, must_be_new.then_some(Condition::New));
+        let mut copy = Prepared::new(request, source.size, condition);
         if copy.needs_version(&self.options) {
             let slot = self.tuning.requests.acquire().await;
             self.check_cancelled()?;
@@ -1274,7 +1307,7 @@ impl Engine {
         source: &Object,
         desired: &HeadObjectOutput,
         replace: bool,
-        must_be_new: bool,
+        condition: Option<&Condition>,
     ) -> (Unsigned, BTreeMap<String, String>) {
         let mut object = super::super::metadata_copy::object_headers(desired);
         if self.args.storage.metadata.storage_class {
@@ -1308,12 +1341,11 @@ impl Engine {
                 request = request.header(name, value);
             }
         }
-        if must_be_new {
-            request = request.header("if-none-match", "*");
-            // Cloudflare R2 ignores that on a copy, but not this.
-            if self.options.is_cloudflare() {
-                request = request.header("cf-copy-destination-if-none-match", "*");
-            }
+        for (name, value) in condition
+            .iter()
+            .flat_map(|it| it.copy_headers(&self.options))
+        {
+            request = request.header(name, &value);
         }
         // Headers the command adds replace the copy's own, as the client adds
         // them to the request, so the description is what is sent.
@@ -1374,19 +1406,38 @@ impl Engine {
         self.copy_until_there(job, listed).await
     }
 
-    /// Copy once more if the service completes the first copy, but it is
-    /// [not there](Superseded). The second one counts from now on.
+    /// Copy `job`, and judge it again if someone may have changed what this copy has judged. Copy
+    /// it once more if the service completes the first copy, but it is [not there](Superseded).
+    /// The second one counts from now on.
     async fn copy_until_there(
         self: &Arc<Self>,
         job: &mut Download,
-        listed: Listed,
+        mut listed: Listed,
     ) -> Result<Outcome> {
-        match self.copy_as_planned(job, listed, false).await {
-            // What someone else has created is not to be replaced if the target must be new.
-            Err(error) if error.is::<Superseded>() && !self.target_is_new() => {
-                self.copy_as_planned(job, Listed::Unknown, true).await
+        let (mut looks, mut lost) = (0, false);
+        // What the last attempt expected to find at the destination.
+        let mut expects = None;
+        loop {
+            let before = expects.take();
+            match self.copy_as_planned(job, listed, lost, &mut expects).await {
+                // What someone else has created is not to be replaced if the target must be new.
+                Err(error) if !lost && !self.target_is_new() && error.is::<Superseded>() => {
+                    (lost, listed, expects) = (true, Listed::Unknown, None);
+                }
+                // If nothing has changed, the refusal has another reason, and the next one is the
+                // last.
+                Err(error)
+                    if looks < SETTLES
+                        && expects.is_some()
+                        && expects != before
+                        && self.judges()
+                        && !self.target_is_new()
+                        && found_something_else(&error) =>
+                {
+                    (looks, listed) = (looks + 1, Listed::Unknown);
+                }
+                copied => return copied,
             }
-            copied => copied,
         }
     }
 
@@ -1395,6 +1446,7 @@ impl Engine {
         job: &mut Download,
         listed: Listed,
         lost: bool,
+        expects: &mut Option<Condition>,
     ) -> Result<Outcome> {
         let mut work = self.prepare_copy(job, listed).await?;
         match &mut work {
@@ -1404,6 +1456,7 @@ impl Engine {
             }
             _ => {}
         }
+        *expects = work.condition().cloned();
         // A copy between services that leaves the object as it is has no
         // use for a multipart upload an earlier run left unfinished for it.
         if self.options.route.is_relay()
@@ -1519,13 +1572,12 @@ impl Engine {
             // together, and the user's own key would have to come with each part.
             let refused = refuses_parts(&error);
             let again = work.turn.is_some() && (refused || lacks_a_part(&error));
-            if again || error.is::<Superseded>() {
-                let counted = counted.into_inner();
-                self.progress.bytes_done.fetch_sub(counted, Relaxed);
-            }
+            let counted = counted.into_inner();
             if !again {
+                self.forget_counted(&error, [counted, 0]);
                 return Err(self.archive_error(&job.key, error).await);
             }
+            self.progress.bytes_done.fetch_sub(counted, Relaxed);
             work.go_in_one();
             refuses |= refused;
         }
@@ -1540,6 +1592,16 @@ impl Engine {
             }
         }
         Ok(Outcome::Copied(work.size))
+    }
+
+    /// Take back that so many bytes have been copied, and so many were unchanged, if the copy may
+    /// be tried again after this `error`.
+    pub(super) fn forget_counted(&self, error: &anyhow::Error, [done, unchanged]: [u64; 2]) {
+        let judged_again = self.judges() && found_something_else(error);
+        if judged_again || error.is::<Superseded>() {
+            self.progress.bytes_done.fetch_sub(done, Relaxed);
+            self.progress.bytes_unchanged.fetch_sub(unchanged, Relaxed);
+        }
     }
 
     async fn rename(&self, rename: &Rename) -> Result<()> {

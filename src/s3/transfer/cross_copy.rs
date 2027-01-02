@@ -110,7 +110,8 @@ pub(super) struct Relay {
     /// The source's attributes, as the destination should have them, when a
     /// HEAD found them; otherwise the first GET supplies them.
     pub head: Option<HeadObjectOutput>,
-    pub must_be_new: bool,
+    /// What has to have the destination key, if that matters.
+    pub condition: Option<Condition>,
     /// An upload of it was completed already, but the object was not there.
     pub lost: bool,
     /// The tags to give the destination, encoded, when selected.
@@ -123,6 +124,12 @@ pub(super) struct Relay {
     /// The mapping's check of the whole object, independent of stored
     /// metadata and of checksums sent with individual requests.
     pub expected_hash: Option<Digest>,
+}
+
+impl Relay {
+    fn must_be_new(&self) -> bool {
+        self.condition == Some(Condition::New)
+    }
 }
 
 /// The attributes a GET reports, as a HEAD would.
@@ -792,6 +799,7 @@ impl Engine {
                 let body;
                 (body, sent) = held.contents.body();
                 let (headers, relay) = (headers.clone(), &relay);
+                let condition = relay.condition.as_ref().map(Condition::header);
                 let checksum = checksum.as_deref();
                 async move {
                     self.check_cancelled()?;
@@ -806,12 +814,14 @@ impl Engine {
                         .content_length(size as i64)
                         .set_checksum_sha256(algorithm.header(Algorithm::Sha256, checksum))
                         .set_content_md5(content_md5)
-                        .set_if_none_match(relay.must_be_new.then(|| "*".into()))
                         .customize()
                         .config_override(client::upload_config())
                         .mutate_request(move |request| {
                             for (name, value) in headers.iter() {
                                 request.headers_mut().insert(name.clone(), value.clone());
+                            }
+                            if let Some((name, value)) = condition.clone() {
+                                request.headers_mut().insert(name, value);
                             }
                         })
                         .disable_payload_signing()
@@ -990,7 +1000,7 @@ impl Engine {
         let slot = self.tuning.requests.acquire().await;
         self.check_cancelled()?;
         // Cancellation would leave an upload behind that nobody knows of.
-        let new = multipart::New::of(&self.options, &relay.key, relay.must_be_new)?;
+        let new = multipart::New::of(&self.options, &relay.key, relay.must_be_new())?;
         let create = self
             .client
             .create_multipart_upload()
@@ -1124,7 +1134,7 @@ impl Engine {
             || saved.part_size != part_size
             || saved.checksum != checksum_name(algorithm)
             || saved.attributes != attributes_hash(&headers)
-            || !multipart::fits(&self.options, &saved.upload_id, relay.must_be_new)
+            || !multipart::fits(&self.options, &saved.upload_id, relay.must_be_new())
         {
             discard().await?;
             return Ok(None);
@@ -1424,6 +1434,10 @@ impl Engine {
             }
         }
         if let Some(stopped) = failure {
+            self.forget_counted(
+                &stopped.error,
+                counted.each_ref().map(|count| count.load(Relaxed)),
+            );
             return Err(stopped);
         }
         let mut completed = parts;
@@ -1453,7 +1467,7 @@ impl Engine {
         let slot = self.tuning.requests.acquire().await;
         self.check_cancelled()?;
         let (id, _) = &upload.clone().context("a completed upload has begun")?;
-        let doubt = relay.must_be_new.then(multipart::Doubt::default);
+        let doubt = multipart::Doubt::default();
         let complete = multipart::complete(
             &self.client,
             &self.options,
@@ -1461,7 +1475,7 @@ impl Engine {
             &relay.key,
             id,
             completed,
-            doubt.as_ref(),
+            relay.condition.as_ref().map(|only| (only, &doubt)),
         );
         let result = slot.run(complete).await;
         // A rerun sends the parts again of which the service has others than it has confirmed.
@@ -1481,11 +1495,9 @@ impl Engine {
                 let there = self
                     .find_stored(&relay.key, answer.e_tag(), size, metadata)
                     .await;
-                if matches!(&there, Err(error) if error.is::<multipart::Superseded>()) {
+                if let Err(error) = &there {
                     // All of it is copied again.
-                    let [done, unchanged] = counted.each_ref().map(|count| count.load(Relaxed));
-                    self.progress.bytes_done.fetch_sub(done, Relaxed);
-                    self.progress.bytes_unchanged.fetch_sub(unchanged, Relaxed);
+                    self.forget_counted(error, counted.each_ref().map(|count| count.load(Relaxed)));
                 }
                 return Ok(there?);
             }
@@ -1499,10 +1511,12 @@ impl Engine {
                 self.uploaded_parts(&relay.key, id).await,
                 Ok(Uploaded::Gone)
             );
+        let transient = !ended && retryable(&error) || other_part;
+        let error = client::request_error("S3 CompleteMultipartUpload", error);
+        self.forget_counted(&error, counted.each_ref().map(|count| count.load(Relaxed)));
         Err(Stopped {
-            transient: !ended && retryable(&error) || other_part,
-            error: client::request_error("S3 CompleteMultipartUpload", error)
-                .context("complete multipart upload"),
+            transient,
+            error: error.context("complete multipart upload"),
         })
     }
 

@@ -227,7 +227,11 @@ pub(in crate::s3) fn signed_header(name: &str, method: &str) -> bool {
         || crate::s3::google::is_own(name)
         || matches!(
             name,
-            "content-md5" | "if-match" | "if-none-match" | "cf-copy-destination-if-none-match"
+            "content-md5"
+                | "if-match"
+                | "if-none-match"
+                | "cf-copy-destination-if-match"
+                | "cf-copy-destination-if-none-match"
         )
         || (method == "PUT" && name == "content-length")
 }

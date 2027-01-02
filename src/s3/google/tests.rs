@@ -229,6 +229,7 @@ async fn answers_of_google_have_the_names_for_s3() {
         assert_eq!(head.checksum_crc32_c(), Some("AAAAAA=="));
         let revision = Revision::told(head.expiration());
         assert_eq!(revision, Some(Revision::new("7", "3")));
+        assert_eq!(generation(&head), Some("7"));
     }
     let client = answering(Found(b"caf\xe9"));
     let head = client.head_object().bucket("bucket").key("key");
@@ -257,7 +258,11 @@ fn a_revision_is_one_version_with_one_set_of_metadata() {
     assert_eq!(Revision::from_bytes(Revision::to_bytes(None)), None);
     // What other services say there.
     let expires = "expiry-date=\"Fri, 21 Dec 2012 00:00:00 GMT\", rule-id=\"1\"";
-    assert_eq!([None, Some(expires)].map(Revision::told), [None; 2]);
+    let partly = "google revision  7";
+    assert_eq!(
+        [None, Some(expires), Some(partly)].map(Revision::told),
+        [None; 3]
+    );
 }
 
 fn answering(connector: impl HttpConnector + 'static) -> Client {

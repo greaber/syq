@@ -4,8 +4,8 @@ mod authorization;
 mod window;
 pub(crate) use super::tuning::connection_room;
 use super::{
-    checksum::Algorithm, client, file_body, multipart, source_version::SourceVersion, tuning,
-    Options,
+    checksum::Algorithm, client, condition::Condition, file_body, multipart,
+    source_version::SourceVersion, tuning, Options,
 };
 use crate::descriptor_copy::batch::BYTES as SHORT;
 use crate::descriptor_copy::fd::{Descriptor, Source};
@@ -1067,7 +1067,7 @@ async fn upload(
             &plan.key,
             &id,
             completed.iter().map(|sent| sent.part.clone()).collect(),
-            doubt.as_ref(),
+            doubt.as_ref().map(|doubt| (&Condition::New, doubt)),
         );
         let published = plan.session.window.request(publish).await;
         let doubtful = completed.iter_mut().filter(|sent| sent.twice.is_some());

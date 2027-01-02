@@ -5,7 +5,8 @@
 //! requests must all be authorized before the source connection closes sign
 //! exactly what is later sent.
 use super::{
-    authorization::Unsigned, client, google::IF_GENERATION, transfer::LASTS, tuning::Slot,
+    authorization::Unsigned, client, condition::Condition, google::IF_GENERATION, transfer::LASTS,
+    tuning::Slot,
 };
 use anyhow::{Context, Result};
 use aws_sdk_s3::{
@@ -116,15 +117,6 @@ fn parts(size: u64, part_size: u64) -> impl Iterator<Item = (i32, u64, u64)> {
     })
 }
 
-/// The condition a multipart copy completes under.
-#[derive(Clone)]
-pub(super) enum Condition {
-    /// The destination still has this ETag.
-    Unchanged(String),
-    /// The destination does not exist.
-    New,
-}
-
 #[derive(Clone)]
 struct Multipart {
     id: String,
@@ -213,7 +205,7 @@ impl Prepared {
                 .header("x-amz-tagging-directive", "REPLACE")
                 .header("x-amz-tagging", &encode_tags(tags));
         }
-        let unchanged = Condition::Unchanged(request.headers[IF_MATCH].clone());
+        let unchanged = Condition::Etag(request.headers[IF_MATCH].clone());
         let mut prepared = Self::new(request, size, Some(unchanged));
         if prepared.needs_version(options) {
             let version = prepared.name_version(client, (bucket, key)).await?;
@@ -232,7 +224,8 @@ impl Prepared {
         let tagging = async {
             Ok(if let Some(tags) = &desired.tags {
                 encode_tags(tags)
-            } else if head.tag_count() == Some(0) {
+            } else if head.tag_count() == Some(0) || options.is_cloudflare() {
+                // Cloudflare R2 has no tags, and refuses the question.
                 String::new()
             } else {
                 let tags = client
@@ -370,6 +363,11 @@ impl Prepared {
         Ok(())
     }
 
+    /// What its destination must be.
+    pub(super) fn condition(&self) -> Option<&Condition> {
+        self.complete.as_ref()
+    }
+
     /// Copy in one request after all.
     pub(super) fn go_in_one(&mut self) {
         (self.multipart, self.checked_last, self.turn) = (None, None, None);
@@ -408,8 +406,7 @@ impl Prepared {
         requests.extend(self.checked_last.iter().map(|last| last.head.clone()));
         let complete = Unsigned::new("POST", key).query("uploadId", id);
         requests.push(match &self.complete {
-            Some(Condition::Unchanged(etag)) => complete.header("if-match", etag),
-            Some(Condition::New) => complete.header("if-none-match", "*"),
+            Some(condition) => complete.under(condition),
             None => complete,
         });
         requests.extend(self.looked_for.iter().map(|_| Unsigned::new("HEAD", key)));
@@ -469,7 +466,12 @@ impl Prepared {
     {
         let Some(Multipart { id, part_size }) = &self.multipart else {
             let mut permit = acquire().await?;
-            let copy = copy_object(client, bucket, self.request.clone(), self.by_version);
+            // The object is its own source if Google is to replace this version, unless
+            // that was asked for because of what is there.
+            let updates = self.request.headers.contains_key(IF_GENERATION)
+                && !matches!(self.complete, Some(Condition::Generation(_)));
+            let request = self.request.clone();
+            let copy = copy_object(client, bucket, request, (self.by_version, updates));
             let began = std::time::Instant::now();
             let etag = permit.run(copy).await?;
             let lasted = began.elapsed() >= LASTS;
@@ -548,6 +550,7 @@ impl Prepared {
                 }
             }
             let permit = acquire().await?;
+            let condition = self.complete.as_ref().map(Condition::header);
             let complete = client
                 .complete_multipart_upload()
                 .bucket(bucket)
@@ -558,14 +561,12 @@ impl Prepared {
                         .set_parts(Some(parts))
                         .build(),
                 )
-                .set_if_match(match &self.complete {
-                    Some(Condition::Unchanged(etag)) => Some(etag.clone()),
-                    _ => None,
-                })
-                .set_if_none_match(
-                    matches!(self.complete, Some(Condition::New)).then(|| "*".to_owned()),
-                )
                 .customize()
+                .mutate_request(move |request| {
+                    if let Some((name, value)) = condition.clone() {
+                        request.headers_mut().insert(name, value);
+                    }
+                })
                 .config_override(super::client::long_response_timeouts())
                 .send();
             let completed = permit.run(complete).await;
@@ -610,14 +611,14 @@ async fn copy_object(
     client: &Client,
     bucket: &str,
     request: Unsigned,
-    by_version: bool,
+    (by_version, updates): (bool, bool),
 ) -> Result<Option<String>> {
     // If both ends have preconditions, a 412 could be a destination
     // policy refusal. Only identify a changed source when unambiguous.
-    let source_only =
-        !request.headers.contains_key("if-none-match") && !request.headers.contains_key("if-match");
-    // The object is its own source then.
-    let updates = request.headers.contains_key(IF_GENERATION);
+    let destination = ["if-none-match", "if-match", IF_GENERATION];
+    let source_only = !destination
+        .iter()
+        .any(|name| request.headers.contains_key(*name));
     let copied = client
         .copy_object()
         .bucket(bucket)

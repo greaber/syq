@@ -151,9 +151,9 @@ impl Engine {
             // any, it had better not be complete either.
             if !place.is_temporary() {
                 let complete = Unsigned::new("POST", key).query("uploadId", upload_id);
-                requests.push(match prepared.must_be_new {
-                    true => complete.header("if-none-match", "*"),
-                    false => complete,
+                requests.push(match &prepared.condition {
+                    Some(condition) => complete.under(condition),
+                    None => complete,
                 });
             }
             requests.push(Unsigned::new("DELETE", key).query("uploadId", upload_id));
@@ -162,8 +162,8 @@ impl Engine {
             for (name, value) in prepared.metadata.encode() {
                 request = request.header(&format!("x-amz-meta-{name}"), &value);
             }
-            if prepared.must_be_new {
-                request = request.header("if-none-match", "*");
+            if let Some(condition) = &prepared.condition {
+                request = request.under(condition);
             }
             requests.push(request);
         }

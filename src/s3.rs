@@ -8,6 +8,7 @@ mod aws;
 mod cancel;
 mod checksum;
 mod client;
+mod condition;
 pub(crate) use client::path::{
     limits_requests, request_limit, serve as serve_path, Gateway, Target as StorageTarget,
 };
@@ -92,6 +93,7 @@ impl std::str::FromStr for Header {
                 | "range"
                 | "if-match"
                 | "if-none-match"
+                | "cf-copy-destination-if-match"
                 | "cf-copy-destination-if-none-match"
                 | "content-md5"
                 | "x-amz-content-sha256"

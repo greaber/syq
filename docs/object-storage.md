@@ -514,6 +514,20 @@ with one HEAD request for the bucket itself.
   refuses these options there. `--if-exists=update-if-older` compares stored
   file times, falling back to S3 Last-Modified, which is the upload time rather
   than the file's age. `--in-place` is unsupported.
+- **Updates that look first:** `--if-exists=update-if-older`, `--copy-if` and
+  `--only-existing` decide by what is there. On AWS (general purpose buckets),
+  Cloudflare R2, Google Cloud Storage and Tigris, syq then only writes if the
+  object's contents haven't changed since. If another program was faster, syq
+  looks and decides again. So `update-if-older` keeps what is newer by then, and
+  `--only-existing` doesn't bring back a deleted object. If the object keeps
+  changing, the file fails. Syq doesn't notice if only the object's metadata has
+  changed, such as the stored file time. It also can't protect an update of only
+  the tags. Tigris checks reliably only within one region. On Google, this
+  doesn't work for files that are sent in parts, or with headers of your own. It
+  doesn't work on other services, nor for [descriptor
+  copies](#descriptor-copies). With `--auth-from`, nobody may be left to sign
+  for a second attempt. Then that file fails, and the next copy decides about
+  it.
 - **Recovery:** A rerun can resume interrupted uploads and downloads, and
   [copies between buckets](#resume-a-copy-between-buckets). If someone has
   deleted or replaced the object since a large upload began, AWS and Backblaze

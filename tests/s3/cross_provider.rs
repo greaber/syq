@@ -43,6 +43,8 @@ struct State {
     completions: Vec<String>,
     /// The answers to those that were carried out, by upload ID. Google repeats them.
     completed: BTreeMap<String, (Vec<(String, String)>, String)>,
+    /// Those that AWS completes no more, after a conflict.
+    spoiled: BTreeSet<String>,
     /// When the first of them arrived, the keys for which one was refused, and when
     /// each was accepted.
     first_completion: Option<std::time::Instant>,
@@ -172,6 +174,27 @@ fn generation(object: &Stored) -> String {
     u64::from_str_radix(&digest[..15], 16).unwrap().to_string()
 }
 
+/// How a write is refused that may replace only one object, which it names with the header
+/// `condition`, if that is no longer there. AWS says so if nothing is.
+fn refusal(
+    state: &State,
+    id: &(String, String),
+    headers: &BTreeMap<String, String>,
+    condition: &str,
+) -> Option<(u16, &'static [u8])> {
+    let wanted = headers.get(condition).filter(|wanted| *wanted != "0")?;
+    let there = state.objects.get(id).map(|object| match condition {
+        "x-goog-if-generation-match" => generation(object),
+        _ => object.etag.clone(),
+    });
+    match there {
+        Some(there) if there == *wanted => None,
+        None if condition == "if-match" => Some((404, b"<Error><Code>NoSuchKey</Code></Error>")),
+        _ => Some((412, FAILED)),
+    }
+}
+const FAILED: &[u8] = b"<Error><Code>PreconditionFailed</Code></Error>";
+
 /// The name of the object that Cloudflare takes for `key`. Two names are one if they only
 /// differ in how letters with accents are encoded. If a request `renames` the object, it
 /// has this one from then on.
@@ -269,6 +292,8 @@ struct Faults {
     /// Once an upload was complete, no HEAD is allowed, and with the second one, no listing.
     fails_look: bool,
     fails_list: bool,
+    /// The service leaves the ETags of completed uploads empty.
+    empty_etags: bool,
     /// What other clients do right before the next CompleteMultipartUpload.
     before_completion: Option<Change>,
     /// The same right before each, and not only the next.
@@ -279,6 +304,8 @@ struct Faults {
     /// temporary object once that is there.
     before_put: Option<Change>,
     before_rename: Option<Change>,
+    /// The next one comes at the same moment as another write, which AWS answers with a 409.
+    conflict: bool,
     /// The same right after the next part is copied inside the store.
     after_part_copy: Option<Change>,
     /// Copies can name a version that was replaced right before.
@@ -287,6 +314,8 @@ struct Faults {
     /// CompleteMultipartUpload, and copies inside the store.
     lose_completions: usize,
     lose_copies: usize,
+    /// The same for PutObject.
+    lose_puts: usize,
     /// Copies inside the store wait until this is set, and are then refused.
     hold_copy: Option<Arc<AtomicBool>>,
     /// Objects may not be deleted.
@@ -1458,14 +1487,20 @@ fn serve_store(
                 drop(state);
                 return not_found(&mut socket);
             };
-            let older = older.filter(|older| version == Some(generation(older).as_str()));
-            let must_be = headers.get("x-goog-if-generation-match");
-            let must_be = must_be.filter(|version| *version != "0");
-            let now = state.objects.get(&(bucket.clone(), key.clone()));
-            if must_be.is_some_and(|v| now.is_none_or(|now| *v != generation(now))) {
+            if etag.is_some_and(|etag| *etag != copy.etag) {
                 drop(state);
-                let error = b"<Error><Code>PreconditionFailed</Code></Error>";
-                return reply(&mut socket, 412, &[], error, false);
+                return reply(&mut socket, 412, &[], FAILED, false);
+            }
+            let older = older.filter(|older| version == Some(generation(older).as_str()));
+            let condition = match (google, cloudflare) {
+                (true, _) => "x-goog-if-generation-match",
+                (_, true) => "cf-copy-destination-if-match",
+                _ => "if-match",
+            };
+            let id = (bucket.clone(), key.clone());
+            if let Some((status, error)) = refusal(&state, &id, &headers, condition) {
+                drop(state);
+                return reply(&mut socket, status, &[], error, false);
             }
             if let Some(older) = older {
                 copy = older;
@@ -1526,12 +1561,20 @@ fn serve_store(
             if let Some(change) = change {
                 change(&mut state.lock().unwrap());
             }
+            let condition = match google {
+                true => "x-goog-if-generation-match",
+                false => "if-match",
+            };
             let too_late = change.is_some() && faults.lock().unwrap().counts_puts_from_beginning;
             if let Some(md5) = headers.get("content-md5") {
                 assert_eq!(*md5, content_md5(&body));
             }
             let mut state = state.lock().unwrap();
             let id = (bucket, key);
+            if let Some((status, error)) = refusal(&state, &id, &headers, condition) {
+                drop(state);
+                return reply(&mut socket, status, &[], error, false);
+            }
             if must_be_new && state.objects.contains_key(&id) {
                 drop(state);
                 return reply(
@@ -1553,6 +1596,10 @@ fn serve_store(
                 state.objects.insert(id, object);
             }
             drop(state);
+            if lose(&mut faults.lock().unwrap().lose_puts) {
+                let error = b"<Error><Code>InternalError</Code></Error>";
+                return reply(&mut socket, 500, &[], error, false);
+            }
             reply(&mut socket, 200, &[("ETag".into(), etag)], b"", false);
         }
         "POST" if query.contains_key("uploads") => {
@@ -1625,7 +1672,13 @@ fn serve_store(
                 drop(state);
                 return reply(&mut socket, 200, &answer.0, answer.1.as_bytes(), false);
             }
-            let upload = state.uploads.remove(&query["uploadId"]).unwrap();
+            let Some(upload) = state.uploads.remove(&query["uploadId"]) else {
+                // It was completed, and the answer got lost.
+                assert!(state.completed.contains_key(&query["uploadId"]));
+                drop(state);
+                let error = b"<Error><Code>NoSuchUpload</Code></Error>";
+                return reply(&mut socket, 404, &[], error, false);
+            };
             assert_eq!(
                 (upload.bucket.as_str(), upload.key.as_str()),
                 (bucket.as_str(), key.as_str())
@@ -1636,15 +1689,24 @@ fn serve_store(
                 "complete names every uploaded part, in order"
             );
             let id = (bucket, key);
-            if must_be_new && state.objects.contains_key(&id) {
+            let taken = must_be_new && state.objects.contains_key(&id);
+            let taken = taken.then_some((412, FAILED));
+            let refused = refusal(&state, &id, &headers, "if-match").filter(|_| !google);
+            let mut refused = refused.or(taken);
+            if std::mem::take(&mut faults.lock().unwrap().conflict) {
+                state.spoiled.insert(query["uploadId"].clone());
+            }
+            if state.spoiled.contains(&query["uploadId"]) {
+                let error = b"<Error><Code>ConditionalRequestConflict</Code></Error>";
+                refused = Some((409, error));
+            }
+            if let Some((status, error)) = refused {
+                // Only Cloudflare drops the upload then.
+                if !cloudflare {
+                    state.uploads.insert(query["uploadId"].clone(), upload);
+                }
                 drop(state);
-                return reply(
-                    &mut socket,
-                    412,
-                    &[],
-                    b"<Error><Code>PreconditionFailed</Code></Error>",
-                    false,
-                );
+                return reply(&mut socket, status, &[], error, false);
             }
             let mut digests = Vec::new();
             let mut contents = Vec::new();
@@ -1653,7 +1715,10 @@ fn serve_store(
                 digests.extend(md5::Md5::digest(part));
                 contents.extend_from_slice(part);
             }
-            let etag = format!("\"{}-{}\"", md5_hex(&digests), upload.parts.len());
+            let mut etag = format!("\"{}-{}\"", md5_hex(&digests), upload.parts.len());
+            if faults.lock().unwrap().empty_etags {
+                etag = "\"\"".to_owned();
+            }
             let object = Stored {
                 body: contents,
                 headers: upload.headers,
@@ -3920,6 +3985,10 @@ mod provider_copies;
 #[cfg(debug_assertions)]
 #[path = "cross_provider/spellings.rs"]
 mod spellings;
+
+#[cfg(debug_assertions)]
+#[path = "cross_provider/judged.rs"]
+mod judged;
 
 // Only a debug build takes this store for one that speaks HTTPS.
 #[cfg(debug_assertions)]

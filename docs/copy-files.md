@@ -311,6 +311,7 @@ another program creates at the same name during the copy, except that:
 
 `update-if-older` compares times only before it copies a file, so it can
 replace a newer one that another program creates or changes during the copy.
+[Some storage services](object-storage.md#filesystem-differences) prevent that.
 
 See [Update policies](commands/cp.md#update-policies) for supported
 combinations.
