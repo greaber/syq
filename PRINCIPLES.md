@@ -47,6 +47,45 @@ When it is unclear whether a change affects performance, measure it or discuss
 it rather than assuming it does not. Behavior that costs performance for some
 other benefit is opt-in unless the maintainer decides otherwise.
 
+## Safety and speed are weighed by what users can rely on
+
+Some changes make syq faster but let something bad happen more often. Others
+prevent something bad but make syq slower. Consider how bad it is, how often it
+would happen, how much time is at stake and in which copies. If one side
+clearly outweighs the other, such as a tiny slowdown that prevents a serious
+loss, that settles it.
+
+If it is at all close, ask whether a correctly designed program could rely on
+the bad thing not happening:
+
+- **It couldn't, because the same thing can already happen.** Programs have to
+  cope with it anyway, so making it more common breaks no correct program. That
+  is usually acceptable for a real gain in speed. In the same way, making it
+  rarer without ruling it out is usually not worth a noticeable slowdown.
+- **It could, because syq promises it, or because it has always held and people
+  would expect it to.** Then the change weakens a guarantee, and correct programs
+  become harder to write. Look first for a way to keep the guarantee without
+  losing much speed, even if syq gets more complex inside. If there is none, the
+  maintainer decides.
+
+"Already" means the same outcome in the same kind of copy, and not through a bug
+that breaks a documented promise. A guarantee also gets weaker if it gains an
+exception that few people will remember, such as a file size above which it no
+longer holds.
+
+For example, syq doesn't promise that a finished copy survives an immediate
+power loss, so a faster download may leave more data to be written to disk
+afterwards. But where the destination supports it, programs can use `--as-new` as
+a lock, because only one of them can create the file. A faster upload must not
+change that.
+
+This doesn't relax the protections in [docs/security.md](docs/security.md). An
+attacker can make a rare case happen on purpose.
+
+Why: people can only build on what always holds. Making a known risk a little
+more common costs them little, but losing a guarantee can break programs that
+were correct.
+
 ## Security guarantees change only by explicit decision
 
 [docs/security.md](docs/security.md) describes the protections syq gives. They
