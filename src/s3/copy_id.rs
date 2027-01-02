@@ -10,7 +10,7 @@
 //! upload, and somebody else can complete that. And if another machine signs the requests, it
 //! would have to approve the ID and the look for it.
 use super::multipart;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use aws_sdk_s3::operation::head_object::HeadObjectOutput;
 use std::collections::HashMap;
 
@@ -44,10 +44,30 @@ pub(super) fn whose(there: Option<&HeadObjectOutput>, id: &str, size: u64) -> Re
     if its != id {
         return Ok(Whose::SomebodyElses);
     }
-    let stored = there.content_length().unwrap_or_default();
+    let stored = there.content_length().context("S3 omitted object size")?;
     anyhow::ensure!(
         u64::try_from(stored) == Ok(size),
         "the service has stored only {stored} of the {size} bytes of this object: delete it, and run the copy again"
     );
     Ok(Whose::Own)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only a length that is known says that some of it is missing.
+    #[test]
+    fn an_object_of_ones_own_has_all_of_its_bytes() {
+        let there = |length| {
+            let head = HeadObjectOutput::builder().metadata(FIELD, "own");
+            head.set_content_length(length).build()
+        };
+        let says = |length| whose(Some(&there(length)), "own", 100).err();
+        let says = |length| says(length).map(|error| error.to_string());
+        assert_eq!(says(Some(100)), None);
+        assert!(says(Some(50)).unwrap().contains("only 50 of the 100 bytes"));
+        assert!(says(Some(0)).unwrap().contains("only 0 of the 100 bytes"));
+        assert_eq!(says(None).unwrap(), "S3 omitted object size");
+    }
 }

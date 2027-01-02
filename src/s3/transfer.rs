@@ -439,8 +439,8 @@ struct Refused {
     error: anyhow::Error,
     /// An earlier attempt may have been stored, though syq knows of no answer that says so.
     maybe_own: bool,
-    /// The [ID](copy_id) of the object then, if it has one.
-    copy_id: Option<String>,
+    /// The [ID](copy_id) of the object then, if it has one, and how many bytes were sent.
+    copy_id: Option<(String, u64)>,
     /// What is there, if syq has looked since.
     there: Option<Option<HeadObjectOutput>>,
     /// The upload whose parts a rerun would use.
@@ -3303,7 +3303,7 @@ impl Engine {
     /// Look once whether an earlier attempt at an object with an [ID](copy_id) has created what is
     /// there.
     async fn look_for_own(&self, mut refused: Box<Refused>) -> Result<Looked> {
-        let Some(id) = refused.copy_id.take() else {
+        let Some((id, size)) = refused.copy_id.take() else {
             return Ok(Looked::Found(refused));
         };
         let there = match self.upload_head(&refused.source.key, false, None).await {
@@ -3313,7 +3313,6 @@ impl Engine {
                 return Err(not_new(error, refused.maybe_own));
             }
         };
-        let size = refused.source.object_size();
         match copy_id::whose(there.as_ref(), &id, size)? {
             Whose::Own => {
                 self.check_unchanged(&refused.source)?;
@@ -3466,7 +3465,7 @@ impl Engine {
                             source,
                             error: client::put_error(error),
                             maybe_own,
-                            copy_id: id.filter(|_| maybe_own),
+                            copy_id: id.filter(|_| maybe_own).map(|id| (id, size)),
                             there: None,
                             recorded: None,
                             counted: (0, 0),
