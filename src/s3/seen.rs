@@ -25,7 +25,10 @@
 //! written, a copy asks about each object as it otherwise would.
 use super::client::{Metadata, Object, ObjectKind};
 use super::google::Revision;
-use super::listing::engine::{split::Expected, Entry};
+use super::listing::engine::{
+    split::{Expected, EXPECTED_LEAST},
+    Entry,
+};
 use super::state;
 use crate::hashing::HashAlgorithm;
 use crate::rooted::{RelativePath, Root, RootMetadata};
@@ -605,6 +608,10 @@ impl Seen {
     pub fn expected(&self, prefix: &str) -> Option<Expected> {
         let mut places = self.places.iter().chain(self.likely.get());
         places.find(|place| place.prefix() == prefix).cloned()
+    }
+    /// Whether earlier copies had objects here, but fewer than they would note places for.
+    pub fn knows_few(&self) -> bool {
+        !self.is_empty() && self.len() < EXPECTED_LEAST
     }
     pub fn knows_places(&self) -> bool {
         !self.places.is_empty()

@@ -2127,6 +2127,7 @@ pub(super) async fn list_limited(
         /// The order of its keys, or else where it is, as the first page can still tell.
         order: Option<engine::Order>,
         told_at: Option<&'a str>,
+        tells_last: bool,
         starts: engine::Starts,
         most_ranges: Option<usize>,
         ahead: Option<&'a Ahead>,
@@ -2139,7 +2140,7 @@ pub(super) async fn list_limited(
         requests: Option<&'a std::sync::Arc<super::tuning::Budget>>,
         pending: Option<&'a super::listing::Pending>,
         decided: bool,
-        /// Whether a page has shown that more follow, or has come in pieces, and whether
+        /// Whether a page has shown that there are others, or has come in pieces, and whether
         /// one was out of order. For that, the last key before each token, if anything
         /// takes the objects as they arrive.
         goes_on: AtomicBool,
@@ -2167,6 +2168,9 @@ pub(super) async fn list_limited(
             {
                 self.disordered.store(true, Relaxed);
             }
+            // There are others before a range that has any.
+            let others = start_after.is_some() && !page.entries.is_empty();
+            self.goes_on.fetch_or(others, Relaxed);
             if let Some(next) = &page.next {
                 self.goes_on.store(true, Relaxed);
                 if let Some(key) = page
@@ -2203,6 +2207,9 @@ pub(super) async fn list_limited(
         }
         fn starts(&self) -> engine::Starts {
             self.starts.clone()
+        }
+        fn tells_last(&self) -> bool {
+            self.tells_last && self.first.lock().unwrap().is_none()
         }
         fn most_ranges(&self) -> Option<usize> {
             self.most_ranges
@@ -2250,7 +2257,8 @@ pub(super) async fn list_limited(
             }
             let alone = alone && !self.began.load(Relaxed);
             let keys = async {
-                if !alone {
+                let shows = start_after.is_some() && !self.goes_on.load(Relaxed);
+                if !alone && !shows {
                     return self
                         .inner
                         .keys(prefix, token, start_after, most, begun)
@@ -2266,7 +2274,8 @@ pub(super) async fn list_limited(
                             // Copies can begin with these before the request
                             // finishes. A limited listing already has its slot.
                             self.goes_on.store(true, Relaxed);
-                            if let Some(ahead) = self.ahead.filter(|_| !more.more) {
+                            let ahead = self.ahead.filter(|_| alone && !more.more);
+                            if let Some(ahead) = ahead {
                                 ahead.no_more_pages();
                             }
                             let _ = begun.send(more);
@@ -2285,7 +2294,9 @@ pub(super) async fn list_limited(
             if self.decided {
                 keys.ensure_decided()?;
             }
-            self.goes_on.fetch_or(keys.next.is_some(), Relaxed);
+            let others = start_after.is_some() && keys.told + keys.objects.len() > 0;
+            self.goes_on
+                .fetch_or(others || keys.next.is_some(), Relaxed);
             Ok(keys)
         }
     }
@@ -2381,6 +2392,8 @@ pub(super) async fn list_limited(
         discovery_denied: AtomicBool::new(false),
         order: listing::order(endpoint, bucket).filter(|_| !without_ranges),
         told_at: endpoint.filter(|_| !without_ranges && listing::may_tell_order(endpoint, bucket)),
+        // For a few, the first page has all, and comes as soon.
+        tells_last: listing::tells_last(endpoint) && !seen.is_some_and(|seen| seen.knows_few()),
         starts: engine::Starts::default(),
         most_ranges: wide.then(|| concurrency.min(range_requests())),
         ahead,
@@ -2595,11 +2608,6 @@ pub(super) async fn list_limited(
             }
             Err(error) if error.is::<OtherService>() => {
                 (store.order, store.starts) = (None, engine::Starts::default());
-                forget();
-            }
-            // A policy could refuse smaller pages than usual.
-            Err(error) if !store.starts.after.is_empty() && denied(&error) => {
-                store.starts = engine::Starts::default();
                 forget();
             }
             // Exact-prefix IAM policies can permit the original LIST while

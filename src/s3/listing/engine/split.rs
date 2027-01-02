@@ -442,7 +442,7 @@ pub(in crate::s3) struct Expected {
 }
 
 /// Fewer keys than this are not worth listing in several places.
-const EXPECTED_LEAST: usize = 500;
+pub(in crate::s3) const EXPECTED_LEAST: usize = 500;
 /// Keys on each first page of an expected listing, at the least. A connection
 /// starts out slowly, so small pages arrive sooner over a long distance.
 const EXPECTED_KEYS: usize = 250;

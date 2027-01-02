@@ -240,6 +240,11 @@ pub(in crate::s3) trait Store {
         Starts::default()
     }
 
+    /// Whether a page tells only at its end whether others follow.
+    fn tells_last(&self) -> bool {
+        false
+    }
+
     /// The most requests at a time for a listing in ranges, if that can be more than for
     /// others.
     fn most_ranges(&self) -> Option<usize> {
@@ -312,6 +317,9 @@ impl<S: Store> Store for First<'_, S> {
     }
     fn starts(&self) -> Starts {
         self.store.starts()
+    }
+    fn tells_last(&self) -> bool {
+        self.store.tells_last() && self.page.lock().unwrap().is_none()
     }
     fn most_ranges(&self) -> Option<usize> {
         self.store.most_ranges()
@@ -427,6 +435,13 @@ fn turned_down(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<crate::s3::client::RequestFailure>()
         .is_some_and(crate::s3::client::RequestFailure::turned_down)
+}
+
+/// Whether a policy refuses this request.
+fn denied(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<crate::s3::client::RequestFailure>()
+        .is_some_and(crate::s3::client::RequestFailure::denied)
 }
 
 /// Whether the store's listings may rely on UTF-8 byte order.

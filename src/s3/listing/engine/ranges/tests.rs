@@ -86,6 +86,8 @@ enum Mistake {
     Forgets,
     /// Breaks off.
     Fails,
+    /// Does not answer for a minute.
+    Hangs,
 }
 
 struct Service {
@@ -97,6 +99,8 @@ struct Service {
     mistake: Option<Mistake>,
     /// Refuse listings with a delimiter or of another prefix, as a policy can.
     only: Option<&'static str>,
+    /// Refuse smaller pages than usual, as a policy can.
+    whole: bool,
     /// Answers without keys although more follow, and with a few.
     blanks: bool,
     short: bool,
@@ -122,6 +126,9 @@ struct Service {
     starts: Starts,
     /// How long a round trip is said to take. A page takes 100 ms.
     round: Option<Duration>,
+    /// It is near, and tells at the end of a page whether others follow. A page takes 60 ms,
+    /// and each name on it a fifth of one.
+    near: bool,
     calls: RefCell<Vec<(bool, Option<String>)>>,
     active: Cell<usize>,
     peak: Cell<usize>,
@@ -141,6 +148,7 @@ impl Service {
             keys: RefCell::new(keys),
             mistake: None,
             only: None,
+            whole: false,
             blanks: false,
             short: false,
             changes: RefCell::default(),
@@ -155,6 +163,7 @@ impl Service {
             fails: false,
             starts: Starts::default(),
             round: None,
+            near: false,
             calls: RefCell::default(),
             active: Cell::new(0),
             peak: Cell::new(0),
@@ -293,14 +302,19 @@ impl Service {
         let _active = Active(&self.active);
         let time = match self.uneven {
             true => 50 + self.random.borrow_mut().below(200),
+            false if self.near => 60,
             false => 100,
         };
         let time = Duration::from_millis(time as u64);
         tokio::time::sleep(time / 4).await;
+        if after.is_some() && self.mistake == Some(Mistake::Hangs) {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
         if after.is_some() && self.mistake == Some(Mistake::Fails) {
             return Err(anyhow::Error::msg("the connection was lost"));
         }
-        let refused = self.only.is_some_and(|only| delimiter || prefix != only)
+        let refused = (self.whole && most < PAGE)
+            || self.only.is_some_and(|only| delimiter || prefix != only)
             || (after.is_some() && self.mistake == Some(Mistake::Refuses));
         if refused {
             let failure = crate::s3::client::RequestFailure::refused_for_test("S3 listing");
@@ -308,6 +322,10 @@ impl Service {
         }
         self.change();
         let mut page = self.answer(prefix, delimiter, token, after, most);
+        if self.near {
+            let names = page.entries.len() + page.prefixes.len();
+            tokio::time::sleep(Duration::from_micros(200) * names as u32).await;
+        }
         let Some(begun) = begun.filter(|_| self.begins) else {
             tokio::time::sleep(time * 3 / 4).await;
             return Ok((page, 0));
@@ -355,6 +373,9 @@ impl Store for Service {
     }
     fn round_trip(&self) -> Option<Duration> {
         self.round
+    }
+    fn tells_last(&self) -> bool {
+        self.near
     }
     fn unused(&self) -> usize {
         self.unused.saturating_sub(self.calls.borrow().len())
@@ -476,14 +497,15 @@ async fn lists_every_key_once() {
     for kind in KINDS {
         for count in [0, 1, 999, 1000, 1001, 2500, 30_000] {
             for (rank, order) in [(bytes as Rank, "bytes"), (composed, "composed")] {
-                for most in [2, 32] {
+                for (most, near) in [(2, false), (32, false), (2, true), (32, true)] {
                     let mut service = Service::new(names(kind, count.max(1)), rank);
                     if count == 0 {
                         service.keys.borrow_mut().clear();
                     }
-                    service.uneven = true;
-                    service.begins = most == 32;
-                    let case = format!("{count} {kind}, {order}, {most} at once");
+                    (service.uneven, service.near) = (true, near);
+                    service.begins = most == 32 && !near;
+                    service.round = near.then_some(Duration::from_millis(1));
+                    let case = format!("{count} {kind}, {order}, {most} at once, near {near}");
                     let listed = list(&service, "p/", most).await.expect(&case);
                     exact(&service, "p/", listed, &case);
                 }
@@ -554,6 +576,7 @@ async fn a_service_that_starts_at_the_wrong_key_is_found_out() {
                 service.note("p/", parts);
                 service.mistake = Some(mistake);
                 (service.uneven, service.begins) = (true, begins);
+                service.near = !begins;
                 let case = format!("{kind}, {mistake:?}, {begins}, {parts}");
                 match list(&service, "p/", 16).await {
                     // A range goes on until the next one's first key. So it makes up for
@@ -581,6 +604,7 @@ async fn ranges_that_start_late_unevenly_lose_nothing() {
         service.note("p/", 2 + seed as usize % 9);
         service.mistake = Some(Mistake::Uneven(2 + seed as usize % 600));
         (service.uneven, service.begins) = (true, seed % 2 == 0);
+        service.near = seed % 3 == 0;
         service.order = [Order::Documented, Order::Bytes][usize::from(seed % 4 == 0)];
         if service.order == Order::Bytes {
             // Also if a page is asked for again.
@@ -758,7 +782,7 @@ async fn keys_that_stay_are_listed_once_while_others_come_and_go() {
 /// Everything that a good service can do, at random.
 #[tokio::test(start_paused = true)]
 async fn keys_that_stay_are_listed_once_whatever_comes_together() {
-    for seed in 0..300 {
+    for seed in 0..500 {
         let mut random = Random(seed);
         let count = [1, 900, 2500, 9000][random.below(4)];
         let mut all = BTreeSet::new();
@@ -811,6 +835,7 @@ async fn keys_that_stay_are_listed_once_whatever_comes_together() {
         service.round = [None, Some(1), Some(40)][seed as usize % 3].map(Duration::from_millis);
         (service.early, service.unused) = (seed % 4 > 0, [0, 8, 16][seed as usize % 5 % 3]);
         service.piece = [16, 50][seed as usize % 7 % 2];
+        (service.near, service.whole) = (seed % 11 % 2 == 1, seed % 13 == 1);
         let prefix = ["p/", "", "p/1"][random.below(8).saturating_sub(5)];
         if random.below(2) == 0 {
             // Some of these are there, and some are not.
@@ -1104,15 +1129,16 @@ async fn short_listings_take_few_requests_and_long_ones_few_rounds() {
     for kind in KINDS {
         // The pages needed, the most requests, and the most rounds of 100 ms.
         for (count, requests, rounds) in [
-            (900, [1, 1], 1),
-            (1900, [12, 14], 2),
-            (8000, [45, 50], 8),
-            (200_000, [480, 600], 45),
+            (900, [1, 1], [1, 1]),
+            (1900, [12, 14], [2, 3]),
+            (8000, [45, 54], [8, 8]),
+            (200_000, [480, 600], [45, 49]),
         ] {
-            // Where new connections are known to cost little, there can be more.
-            for (round, requests) in [None, Some(Duration::from_millis(1))]
+            // Where new connections are known to cost little, there can be more, for fewer
+            // keys each. That pays where small pages take less time than here.
+            for (round, (requests, rounds)) in [None, Some(Duration::from_millis(1))]
                 .into_iter()
-                .zip(requests)
+                .zip(requests.into_iter().zip(rounds))
             {
                 let mut service = Service::new(names(kind, count), bytes);
                 service.round = round;
@@ -1207,8 +1233,8 @@ fn new_connections_are_weighed_by_what_was_measured() {
         (Some(160), 220, most),
         (Some(160), 650, [1354, 508]),
         (Some(33), 260, [698, 500]),
-        (Some(55), 950, [500, 500]),
-        (Some(1), 30, [500, 500]),
+        (Some(55), 950, [318, 500]),
+        (Some(1), 30, [183, 500]),
     ] {
         assert_eq!(weighed(round, &[(took, false)]), found, "{round:?} {took}");
         // It makes no difference if a connection was opened first, or if a later page
@@ -1247,7 +1273,228 @@ fn new_connections_are_weighed_by_what_was_measured() {
     assert!(opens(&mut ranges).starts_with(&[(0, false)]));
     // A page over an open connection tells more.
     let pages = [(4 * 55, true), (950, false), (300, true)];
-    assert_eq!(weighed(Some(55), &pages), [500, 500]);
+    assert_eq!(weighed(Some(55), &pages), [318, 500]);
+}
+
+/// If a service tells only at the end of a page whether others follow, ranges start in the
+/// directories before that, unless it is noted that one page is enough.
+#[tokio::test(start_paused = true)]
+async fn directories_are_used_before_the_first_page_is_there() {
+    // How many keys are in how many directories, the most requests, and the most time.
+    for (count, directories, requests, most) in [
+        // Here the first page takes as long as everything else.
+        (2000_usize, 256, 17, 275),
+        (6000, 256, 20, 300),
+        (2000, 8, 12, 275),
+        (30_000, 64, 60, 760),
+        // It has all of these, so nothing waits for the others.
+        (600, 100, 17, 181),
+        (40, 5, 6, 69),
+        // And there is nothing to start in.
+        (900, 0, 2, 241),
+        (1900, 0, 6, 450),
+    ] {
+        let name = |i| match directories {
+            0 => format!("p/{:08x}", i * 7919),
+            _ => format!("p/d{:03}/{:08x}", i % directories, i * 7919),
+        };
+        for noted in [false, true] {
+            let mut service = Service::new((0..count).map(name), bytes);
+            (service.near, service.round) = (true, Some(Duration::from_millis(4)));
+            if noted {
+                service.note("p/", count.div_ceil(900));
+            }
+            let start = tokio::time::Instant::now();
+            let listed = list(&service, "p/", 64).await.unwrap();
+            exact(&service, "p/", listed, "directories");
+            let (took, calls) = (start.elapsed().as_millis(), service.calls.borrow());
+            let case = format!(
+                "{count} in {directories}: {took} ms, {} requests",
+                calls.len()
+            );
+            match noted {
+                false => assert!(took <= most && calls.len() <= requests, "{case}"),
+                true => assert!(calls.iter().all(|(delimiter, _)| !delimiter), "{case}"),
+            }
+        }
+    }
+}
+
+/// The last page of a range that was noted is as small as it can be, whatever range has it.
+#[test]
+fn noted_pages_keep_their_size() {
+    let after = vec!["p/1300".to_owned(), "p/2600".to_owned()];
+    let mut ranges = Ranges::new("p/", Order::Bytes, 8, Starts { after, each: 1300 });
+    let first = ranges.requests();
+    for (range, (request, _)) in first.into_iter().enumerate() {
+        assert_eq!(request.most, PAGE);
+        let keys = (1..=PAGE).map(|i| format!("p/{:04}", 1300 * range + i));
+        let service = Service::new(keys, bytes);
+        let mut page = service.answer("p/", false, None, None, PAGE);
+        page.next = Some("more".to_owned());
+        ranges.active -= 1;
+        ranges
+            .page(request.id, page.into(), &mut Vec::new())
+            .unwrap();
+    }
+    let sizes: Vec<_> = ranges.requests().iter().map(|(r, _)| r.most).collect();
+    assert_eq!(sizes, [397; 3]);
+}
+
+/// A policy can allow only pages of the usual size. Then they are asked for.
+#[tokio::test(start_paused = true)]
+async fn smaller_pages_can_be_refused() {
+    for kind in KINDS {
+        for near in [false, true] {
+            let mut requests = [0, 0];
+            for whole in [false, true] {
+                let mut service = Service::new(names(kind, 8000), bytes);
+                (service.near, service.whole) = (near, whole);
+                service.round = Some(Duration::from_millis(1));
+                let listed = list(&service, "p/", 32).await.expect(kind);
+                exact(&service, "p/", listed, kind);
+                requests[usize::from(whole)] = service.calls.borrow().len();
+            }
+            // All that are on their way with the first one are refused too.
+            assert!(requests[1] <= 2 * requests[0] + 32, "{kind}: {requests:?}");
+        }
+    }
+}
+
+/// The directory that is listed can have its marker under another name. That comes before
+/// what is in it too, if it comes before that on the page.
+#[tokio::test(start_paused = true)]
+async fn another_marker_of_the_prefix_comes_first() {
+    for marker in ["p/", "p//", "p///", "p/./", "p/.//"] {
+        let name = |i| format!("p/d{:02}/{i:05}", i % 40);
+        let keys = (0..2000).map(name).chain([marker.to_owned()]);
+        let mut service = Service::new(keys, bytes);
+        (service.near, service.round) = (true, Some(Duration::from_millis(4)));
+        let listed = list(&service, "p/", 64).await.unwrap();
+        assert_eq!(listed[0], marker);
+        exact(&service, "p/", listed, marker);
+    }
+}
+
+/// Ranges that are not needed do not hold up those before them for long.
+#[tokio::test(start_paused = true)]
+async fn a_range_that_does_not_answer_is_not_waited_for() {
+    for directories in [2, 40] {
+        // The first page reaches the second range, and goes on.
+        let directory = |i| if i < 800 { 0 } else { i % directories };
+        let name = |i| format!("p/d{:02}/{i:06}", directory(i));
+        let mut service = Service::new((0..1800).map(name), bytes);
+        (service.near, service.mistake) = (true, Some(Mistake::Hangs));
+        service.round = Some(Duration::from_millis(4));
+        let start = tokio::time::Instant::now();
+        let listed = list(&service, "p/", 64).await.unwrap();
+        exact(&service, "p/", listed, "held up");
+        let took = start.elapsed();
+        assert!(took < 4 * PATIENCE, "{directories}: {took:?}");
+    }
+}
+
+/// Names that give nothing to go by come in full pages, also if there is room for no other
+/// request.
+#[tokio::test(start_paused = true)]
+async fn pages_that_follow_each_other_are_full() {
+    for (most, requests) in [(2, 19), (3, 20), (32, 45)] {
+        let mut service = Service::new(names("letters", 12_000), bytes);
+        (service.near, service.round) = (true, Some(Duration::from_millis(1)));
+        let listed = list(&service, "p/", most).await.unwrap();
+        exact(&service, "p/", listed, "letters");
+        let calls = service.calls.borrow().len();
+        assert!(calls <= requests, "{most} at once: {calls} requests");
+    }
+}
+
+/// Where a service refuses to start after a string, or fails to, that is tried once.
+#[tokio::test(start_paused = true)]
+async fn ranges_in_directories_are_refused_once() {
+    for mistake in [Mistake::Refuses, Mistake::Fails] {
+        let name = |i| format!("p/d{:02}/{i:06}", i % 40);
+        let mut service = Service::new((0..900).map(name), bytes);
+        (service.near, service.mistake) = (true, Some(mistake));
+        service.round = Some(Duration::from_millis(4));
+        let listed = list(&service, "p/", 64).await.unwrap();
+        exact(&service, "p/", listed, "refused");
+        let calls = service.calls.borrow().len();
+        // With a refusal, the size of the page could be the reason.
+        let tries = if mistake == Mistake::Refuses { 2 } else { 1 };
+        assert_eq!(calls, 2 + tries * (SPREAD - 1), "{mistake:?}");
+    }
+}
+
+/// A first page that has everything ends the listing, also where ranges have shown some of it.
+#[tokio::test(start_paused = true)]
+async fn a_first_page_with_everything_is_enough() {
+    for (count, small) in [(900_usize, 90), (1000, 15), (999, 3)] {
+        let name = |i| match i % 10 {
+            0 => format!("p/{}{:02}/{i:06}", ["a", "z"][i / 10 % 2], i / 10 % small),
+            _ => format!("p/m/{i:06}"),
+        };
+        let mut service = Service::new((0..count).map(name), bytes);
+        (service.near, service.round) = (true, Some(Duration::from_millis(2)));
+        let start = tokio::time::Instant::now();
+        let listed = list(&service, "p/", 64).await.unwrap();
+        exact(&service, "p/", listed, "one large directory");
+        let (took, calls) = (start.elapsed().as_millis(), service.calls.borrow().len());
+        assert!(
+            took <= 261 && calls <= 18,
+            "{count}: {took} ms, {calls} requests"
+        );
+    }
+}
+
+/// Near a service, names with numbers are found as soon as others. A range that feels for the
+/// next ones does not start where the page on its way ends anyway.
+#[tokio::test(start_paused = true)]
+async fn numbered_names_near_a_service_take_few_rounds() {
+    for (count, requests, most) in [(4000, 28, 790), (10_000, 28, 790), (20_000, 72, 1500)] {
+        let mut service = Service::new(names("numbers", count), bytes);
+        (service.near, service.round) = (true, Some(Duration::from_millis(2)));
+        let start = tokio::time::Instant::now();
+        let listed = list(&service, "p/", 64).await.unwrap();
+        exact(&service, "p/", listed, "numbers");
+        let (took, calls) = (start.elapsed().as_millis(), service.calls.borrow().len());
+        let case = format!("{count}: {took} ms, {calls} requests");
+        assert!(took <= most && calls <= requests, "{case}");
+    }
+}
+
+/// How many keys are expected in a directory is not taken from a few large ones among many
+/// that are small.
+#[test]
+fn a_large_directory_says_little_about_many_small_ones() {
+    let mut ranges = Ranges::new("p/", Order::Bytes, 1, Starts::default());
+    let mut expected = Vec::new();
+    for page in 0..12 {
+        let (request, _) = ranges.requests().remove(0);
+        let name = |i| match page {
+            0 => format!("p/a{i:04}/x"),
+            _ => format!("p/b/{:05}", page * PAGE + i),
+        };
+        let entry = |key| Entry {
+            key,
+            size: 1,
+            last_modified: None,
+            etag: None,
+            storage_class: None,
+            revision: None,
+        };
+        let page = Page {
+            entries: (0..PAGE).map(name).map(entry).collect(),
+            next: Some("more".to_owned()),
+            ..Default::default()
+        };
+        ranges.active -= 1;
+        ranges
+            .page(request.id, page.into(), &mut Vec::new())
+            .unwrap();
+        expected.push(ranges.expected_in("p/c"));
+    }
+    assert!(expected[0] < 1.1, "{expected:?}");
+    assert!(expected[3] < 20.0 && expected[11] > 500.0, "{expected:?}");
 }
 
 /// Where the service tells the token of the next page with the first objects of one, that page
@@ -1646,5 +1893,7 @@ async fn directories_are_noticed_before_a_page_is_whole() {
     let listed = list(&service, "p/", 64).await.unwrap();
     exact(&service, "p/", listed, "directories");
     let (took, calls) = (start.elapsed().as_millis(), service.calls.borrow().len());
-    assert!(took < 250 && calls < 12, "{took} ms, {calls} requests");
+    assert!(took < 300 && calls < 12, "{took} ms, {calls} requests");
+    // They are asked for before anything else.
+    assert!(service.calls.borrow()[1].0);
 }

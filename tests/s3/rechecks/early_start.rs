@@ -262,9 +262,12 @@ const PRIVATE: [(&str, &str); 7] = [
 
 /// Run a copy, and see which modes the directory `name` has meanwhile.
 fn modes(store: &Store, name: &str, args: &[&str]) -> (Output, Vec<u32>) {
+    modes_of(store, name, store.command(args))
+}
+fn modes_of(store: &Store, name: &str, mut command: Command) -> (Output, Vec<u32>) {
     let directory = store.path(name);
     std::thread::scope(|scope| {
-        let copy = scope.spawn(|| store.run(args));
+        let copy = scope.spawn(move || command.capture_output().unwrap());
         let mut seen = std::collections::BTreeSet::new();
         let look = || std::fs::metadata(&directory).ok();
         while !copy.is_finished() {
@@ -386,6 +389,113 @@ fn a_directory_is_never_more_open_than_its_marker_in_a_listing_in_ranges() {
     }
     let copied = files.iter().filter(|key| key.ends_with("00")).copied();
     store.holds("out", &copied.collect::<Vec<_>>());
+}
+
+/// Some services tell only at the end of a page whether others follow. There, copies begin with
+/// what is in the directories while that page is still on its way. The marker of the directory
+/// that is copied is on it, and that is private from the start all the same.
+#[test]
+fn a_download_begins_in_its_directories_before_the_first_page_is_there() {
+    let files = |d| (0..30).map(move |f| format!("d/p{d:02}/{f:02}"));
+    let files: Vec<_> = (0..20).flat_map(files).collect();
+    let files: Vec<_> = files.iter().map(String::as_str).collect();
+    for service in [
+        "account.r2.cloudflarestorage.com",
+        "s3.eu-central-003.backblazeb2.com",
+    ] {
+        let store = listed(&files, 0);
+        let copy = || {
+            let mut command = store.command(&["--from", "s3://bucket", "d", "--as", "out"]);
+            let known = format!("{}={service}", store.address);
+            command.env("SYQ_TEST_S3_KNOWN_AS", known);
+            command
+        };
+        for directory in ["d/", "d/p19/"] {
+            store.put(directory, b"", &PRIVATE);
+        }
+        store.hold_all(|state, request, from| {
+            let log = state.log.lock().unwrap();
+            let copies = log.iter().any(|entry| entry.starts_with("GET d/p"));
+            copies || request != "LIST d/*" || from.is_some()
+        });
+        for directory in ["out", "out/p19"] {
+            let _ = std::fs::remove_dir_all(store.path("out"));
+            store.forget();
+            store.state.log.lock().unwrap().clear();
+            let (output, seen) = modes_of(&store, directory, copy());
+            let log = store.log();
+            assert!(output.status.success(), "{log:?} {}", output_text(&output));
+            assert_eq!(seen, [0o700], "{service} {directory}");
+            store.holds("out", &files);
+        }
+        // A check of what is there knows where the keys are, so the directories are no use.
+        *store.state.held.lock().unwrap() = None;
+        store.state.log.lock().unwrap().clear();
+        assert!(copy().capture_output().unwrap().status.success());
+        let log = store.log();
+        let listed = |what: &str| log.iter().any(|entry| entry == what);
+        assert!(listed("LIST d/*") && !listed("LIST d/"), "{log:?}");
+    }
+}
+
+/// A copy of a few objects that is repeated asks for one page each time, and not for
+/// directories.
+#[test]
+fn a_repeated_copy_of_a_few_objects_takes_one_list_request() {
+    let files: Vec<_> = (0..60)
+        .map(|f| format!("d/p{:02}/{f:02}", f % 20))
+        .collect();
+    let store = listed(&files.iter().map(String::as_str).collect::<Vec<_>>(), 0);
+    store.wait(10);
+    let down = ["--from", "s3://bucket", "d", "--as", "out"];
+    let up = ["out", "--to", "s3://bucket", "--as", "up"];
+    for (args, more) in [
+        (down, &[][..]),
+        (down, &["--prune"]),
+        (up, &[]),
+        (up, &["--prune"]),
+    ] {
+        for run in 0..3 {
+            let mut command = store.command(&[&args[..], more].concat());
+            let known = format!("{}=account.r2.cloudflarestorage.com", store.address);
+            command.env("SYQ_TEST_S3_KNOWN_AS", known);
+            store.state.log.lock().unwrap().clear();
+            let output = command.capture_output().unwrap();
+            assert!(output.status.success(), "{}", output_text(&output));
+            let log = store.log();
+            let lists = log.iter().filter(|entry| entry.starts_with("LIST"));
+            let first = more.is_empty() && run == 0;
+            let lists = lists.count();
+            assert!(
+                first || lists == 1,
+                "{args:?} {more:?} {run}: {lists} in {log:?}"
+            );
+            store.wait(10);
+        }
+    }
+}
+
+/// The marker of that directory can have another name, which only the first page shows.
+#[test]
+fn a_directory_is_never_more_open_than_another_marker_of_it() {
+    let files: Vec<_> = (0..40).map(|f| format!("d/p{f:02}/f")).collect();
+    let files: Vec<_> = files.iter().map(String::as_str).collect();
+    for marker in ["d//", "d/./"] {
+        let store = listed(&files, 0);
+        store.put(marker, b"", &PRIVATE);
+        let first = std::sync::OnceLock::new();
+        store.hold_all(move |_, request, from| {
+            let asked = first.get_or_init(std::time::Instant::now);
+            request != "LIST d/*" || from.is_some() || asked.elapsed() > Duration::from_millis(300)
+        });
+        let mut command = store.command(&["--from", "s3://bucket", "d", "--as", "out"]);
+        let known = format!("{}=account.r2.cloudflarestorage.com", store.address);
+        command.env("SYQ_TEST_S3_KNOWN_AS", known);
+        let (output, seen) = modes_of(&store, "out", command);
+        assert!(output.status.success(), "{}", output_text(&output));
+        assert_eq!(seen, [0o700], "{marker}");
+        store.holds("out", &files);
+    }
 }
 
 /// A store that lists these in this order, among them the marker of the private
