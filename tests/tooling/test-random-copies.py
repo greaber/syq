@@ -109,6 +109,7 @@ class RandomCopiesTests(unittest.TestCase):
         link = one("link", Node("link", b"missing", mtime=T0 - 9 * 10**9))
         newer_link = one("newer-link", Node("link", b"missing", mtime=late))
         newer_file = one("newer-file", Node("file", b"kept", mtime=late))
+        second_newer = one("second-newer", Node("file", b"kept", mtime=T0 + 10**9))
         snapshot = one("snapshot", donor)
         other_time = one("other-time", donor.copy(mtime=T0 - 1000))
         other_mode = one("other-mode", donor.copy(mode=0o600))
@@ -122,11 +123,16 @@ class RandomCopiesTests(unittest.TestCase):
                 ("other contents", link, snapshot, snapshot, {"compare": "hash"}, False),
                 ("other time", link, other_time, other_time, {}, False),
                 ("other time, coarse", link, other_time, other_time, {"coarse": True}, False),
+                ("other time by size", link, other_time, other_time, {"compare": "size"}, False),
                 ("other mode", link, other_mode, other_mode, {"permissions": True}, False),
+                ("other mode than a new file's", link, other_mode, other_mode, {}, False),
                 ("newer link", newer_link, snapshot, snapshot, {}, replaces_newer),
                 ("newer link copied", newer_link, snapshot, src, {}, replaces_newer),
                 ("newer link kept", newer_link, snapshot, newer_link, {}, not replaces_newer),
                 ("newer file", newer_file, snapshot, snapshot, {}, replaces_newer),
+                ("newer file by size", newer_file, snapshot, snapshot, {"compare": "size"}, replaces_newer),
+                ("newer by a second, coarse", second_newer, snapshot, snapshot, {"coarse": True},
+                 replaces_newer),
             ]:
                 with self.subTest(what, policy=policy):
                     op = self.copy(exists=policy, snapshots=[old], **options)
