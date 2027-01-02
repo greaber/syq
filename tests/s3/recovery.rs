@@ -296,6 +296,11 @@ fn serve_interrupted_upload(
         format!("<Part><PartNumber>{number}</PartNumber><ETag>\"part\"</ETag><Size>{size}</Size></Part>")
     };
     let (status, body) = match method {
+        // The next run looks before it lists the parts, and after it has completed the upload.
+        "HEAD" if listed.load(Ordering::SeqCst) => {
+            fields.push(("ETag".into(), "\"done\"".into()));
+            (200, String::new())
+        }
         "HEAD" => (404, String::new()),
         "GET" if target.contains("uploadId=new-upload") => {
             listed.store(true, Ordering::SeqCst);
