@@ -1023,6 +1023,28 @@ fn transfers_start_by_route_endpoint_and_explicit_limits() {
     }
 }
 
+/// How many uploads Tigris gets at once at most goes by the average file. A few large ones among
+/// small ones change little.
+#[test]
+fn a_few_large_files_leave_the_others_their_requests_at_tigris() {
+    crate::raise_nofile();
+    const MIB: u64 = 1 << 20;
+    let (engine, _temp) = route_engine("upload", &["--s3-endpoint", "https://t3.storage.dev"]);
+    engine.tuning.observe_control(Duration::from_millis(10));
+    for (large, small, most) in [
+        ((4, 8 * MIB), (996, MIB / 2), 256),
+        ((500, 8 * MIB), (500, MIB / 2), 60),
+        ((1000, 4 * MIB), (0, 0), 64),
+        ((1000, 8 * MIB), (0, 0), 32),
+        ((1000, 12 * MIB), (0, 0), 32),
+    ] {
+        let of = |(count, size)| std::iter::repeat_n(size, count);
+        engine.object_workers(of(large).chain(of(small))).unwrap();
+        let capacity = engine.tuning.request_capacity();
+        assert_eq!(capacity, most, "{large:?} {small:?}");
+    }
+}
+
 /// Downloads of small files that are new here start with no more requests than suit their
 /// size and how soon the service answers, if that is not far away. They go on with the usual
 /// number if the path is faster, or if most files turn out to be tiny. Others start with that.

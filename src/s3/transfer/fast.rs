@@ -631,10 +631,11 @@ impl Engine {
         } else if !single_request {
             room().streamed(&self.args)
         } else if *route == Route::Upload {
-            // Keep the measured Tigris ceiling for files of 1 to 16 MiB. The
-            // upload buffer budget bounds memory separately.
+            // Keep the measured Tigris ceiling for files of 1 to 16 MiB. It is for
+            // files of one size. With a few large ones among small ones, most requests
+            // would be idle. The upload buffer budget bounds memory separately.
             let buffer_size = if self.tuning.tigris() {
-                8 << 20
+                (bytes / count).clamp(1 << 20, 8 << 20)
             } else {
                 1 << 20
             };
