@@ -514,6 +514,10 @@ impl Overdue {
     pub fn sends_again(&mut self, bytes: u64) {
         self.vain += bytes;
     }
+    /// So many of them were stored, and not those of the attempt before.
+    pub fn was_not_in_vain(&mut self, bytes: u64) {
+        self.vain = self.vain.saturating_sub(bytes);
+    }
     /// Whether uploads may send so many more `bytes` in vain.
     pub fn affords(&self, bytes: u64) -> bool {
         self.vain + bytes <= self.done / TWICE

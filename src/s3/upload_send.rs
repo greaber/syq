@@ -1,5 +1,8 @@
 //! Send one upload body, a PutObject or an UploadPart, with syq's own retries.
-use super::checksum::{self, Algorithm};
+use super::{
+    checksum::{self, Algorithm},
+    client::Next,
+};
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use std::{
@@ -98,8 +101,14 @@ impl Upload<'_> {
                 .algorithm
                 .header(Algorithm::Md5, self.checksum)
                 .or_else(|| fallback.clone());
-            let last = (waited || attempt == self.retries) && !self.others_follow;
-            let call = super::client::upload_try(attempt, last, send(header));
+            let next = match attempt < self.retries {
+                _ if self.others_follow => Next::OtherWay,
+                true => Next::Retries,
+                false => Next::Nothing,
+            };
+            // A copy that fails is worse than a long wait.
+            let patience = waited || next == Next::Nothing;
+            let call = super::client::upload_try((attempt, patience), next, send(header));
             let result = match self.slot {
                 Some(slot) => slot.run(call).await?,
                 None => call.await?,
@@ -268,6 +277,8 @@ pub(super) mod tests {
                 let Doubled(doubled) = Doubled::current().unwrap();
                 let mut tries = tries.lock().unwrap();
                 tries.push(doubled);
+                let more = tries.len() <= retries as usize;
+                assert_eq!(Next::current() == Next::Retries, more);
                 Ok(match does[tries.len() - 1] {
                     Stores => Ok(()),
                     Fails => Err(error(503, "SlowDown")),
@@ -289,7 +300,8 @@ pub(super) mod tests {
             ..upload(&flag, &outage)
         };
         let send = |_| async {
-            assert_eq!(Doubled::current(), Some(Doubled(0)));
+            let knows = (Doubled::current(), Next::current());
+            assert_eq!(knows, (Some(Doubled(0)), Next::OtherWay));
             Ok(Err::<(), _>(error(503, "SlowDown")))
         };
         let sent = upload.send(async { unreachable!() }, send).await.unwrap();

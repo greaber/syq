@@ -370,7 +370,7 @@ async fn a_part_ends_once_nothing_moves_for_it() {
         ] {
             let case = format!("{tls} {size} {service:?} {usual:?} {doubled}");
             let sends = put(PART, zeros(size), service, (tls, usual));
-            let went = upload_try(doubled, false, sends).await;
+            let went = upload_try((doubled, false), Next::Retries, sends).await;
             let error = went.sent.unwrap_err();
             assert!(error.is_timeout(), "{error:?}");
             let text = format!("{:?}", anyhow::Error::from(error));
@@ -421,7 +421,7 @@ fn a_part_has_as_long_as_is_usual_there_and_longer_each_time() {
     assert_eq!(limits(8 * MIB), [1200; 7]);
     // The last try has as long as any.
     let doubled = |failed, last| {
-        let part = upload_try(failed, last, async { Doubled::current() });
+        let part = upload_try((failed, last), Next::Retries, async { Doubled::current() });
         futures_util::FutureExt::now_or_never(part).unwrap()
     };
     assert_eq!(doubled(3, false), Some(Doubled(3)));
@@ -477,7 +477,7 @@ async fn parts_behind_a_slow_proxy_have_the_time_they_need() {
         let upload = http::Request::put(&url).header("content-length", length);
         let upload = upload.body(SdkBody::from(vec![0; length])).unwrap();
         let upload = HttpRequest::try_from(upload).unwrap();
-        upload_try(failed, false, async move {
+        upload_try((failed, false), Next::Retries, async move {
             connector(&client).call(upload).await
         })
     };
@@ -610,7 +610,7 @@ async fn what_moves_goes_on() {
         ),
     ] {
         let sends = put(query, body, service, (false, Some(1)));
-        let went = upload_try(0, false, sends).await;
+        let went = upload_try((0, false), Next::Retries, sends).await;
         assert!(went.sent.is_ok(), "{query} {service:?} {:?}", went.sent);
         assert!(
             went.seconds >= least,

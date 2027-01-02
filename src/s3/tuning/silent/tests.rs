@@ -30,8 +30,8 @@ enum Does {
     Fails(u64),
     Busy(u64),
     Denies(u64),
-    /// The file has changed when it is read for this one.
-    Changed,
+    /// The file has changed when it is read for this one, after so many.
+    Changed(u64),
     /// It has not got everything yet.
     Waits,
     /// It gets the last of it only after so many milliseconds, and answers after so many more.
@@ -84,7 +84,7 @@ impl Files {
         let uploads = slot.run(slot.upload_file(1 << 20, if_new, send));
         let result = match Doubled::current() {
             Some(_) => uploads.await,
-            None => upload_try(0, false, uploads).await,
+            None => upload_try((0, false), Next::Retries, uploads).await,
         };
         let result = match result {
             Ok(result) => result,
@@ -108,7 +108,8 @@ impl Files {
 async fn service(attempt: usize, does: Does) -> Sent<usize, PutObjectError> {
     // That takes a new connection.
     assert_eq!(is_second_try(), attempt == 2);
-    if matches!(does, Changed) {
+    if let Changed(ms) = does {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
         anyhow::bail!("the source has changed");
     }
     let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -160,7 +161,7 @@ async fn service(attempt: usize, does: Does) -> Sent<usize, PutObjectError> {
             let error = PutObjectError::generic(error.build());
             return Ok(Err(SdkError::service_error(error, response)));
         }
-        Never | Waits | Changed => std::future::pending().await,
+        Never | Waits | Changed(_) => std::future::pending().await,
     }
     crate::s3::tuning::attempted(Some(200), Duration::ZERO);
     Ok(Ok(attempt))
@@ -218,7 +219,13 @@ async fn the_first_answer_counts() {
         ([Answers(1800), Denies(100)], Ok(1), 2),
         // Or else its error counts, as no other one would do.
         ([Never, Denies(100)], Err("403".into()), 2),
-        ([Never, Changed], Err("the source has changed".into()), 2),
+        ([Denies(1500), Never], Err("403".into()), 2),
+        ([Never, Changed(0)], Err("the source has changed".into()), 2),
+        (
+            [Refuses(1500), Changed(900)],
+            Err("the source has changed".into()),
+            2,
+        ),
         // A usual retry is better than to wait for a silent one.
         ([Never, Fails(100)], Err("500".into()), 2),
         ([Never, Busy(100)], Err("503".into()), 2),
@@ -258,10 +265,15 @@ async fn what_is_usual_counts_from_when_the_service_has_a_file() {
 /// end it then.
 #[tokio::test(start_paused = true)]
 async fn on_the_last_try_the_first_attempt_goes_on() {
+    // This one has as long as any, but is not the last one.
+    let files = Files::new(50, USUAL);
+    let upload = files.upload(&[Never, Fails(100)]);
+    let (result, ..) = upload_try((1, true), Next::Retries, upload).await;
+    assert_eq!(result, Err("500".into()));
     for second in [Fails(100), Busy(100), Conflicts(100)] {
         let files = Files::new(50, USUAL);
         let does = [Answers(60_000), second];
-        let (result, sent, _) = upload_try(1, true, files.upload(&does)).await;
+        let (result, sent, _) = upload_try((1, true), Next::Nothing, files.upload(&does)).await;
         assert_eq!((result, sent), (Ok(1), 2), "{second:?}");
     }
 }
@@ -289,7 +301,11 @@ async fn an_upload_fails_if_no_attempt_is_answered_for_long() {
     ] {
         let began = Instant::now();
         let upload = files.upload(&[Never, Never]);
-        let (result, sent, _) = upload_try(failed, failed == last, upload).await;
+        let next = match failed == last {
+            true => Next::Nothing,
+            false => Next::Retries,
+        };
+        let (result, sent, _) = upload_try((failed, failed == last), next, upload).await;
         let (error, took) = (result.unwrap_err(), began.elapsed().as_secs());
         let says = format!("no answer for {least} s");
         assert!(error.contains(&says), "{error}");
@@ -297,6 +313,13 @@ async fn an_upload_fails_if_no_attempt_is_answered_for_long() {
         let least = least + second.unwrap_or(0);
         assert!((least..least + 3).contains(&took), "{least} {took}");
     }
+    // The copy has another way, so it does not wait for long, though nobody knows what is usual.
+    let began = Instant::now();
+    let upload = Files::new(0, USUAL);
+    let upload = upload.upload(&[Never, Never]);
+    let (result, sent, _) = upload_try((0, false), Next::OtherWay, upload).await;
+    assert!(result.unwrap_err().contains("no answer for 30 s"));
+    assert_eq!((sent, began.elapsed().as_secs()), (2, 35));
     // If that happens to many, it may take the others as long.
     let files = Files::new(16, USUAL);
     for _ in 0..20 {
@@ -320,6 +343,53 @@ async fn a_pause_is_no_wait() {
     assert_eq!((upload.0, upload.1), (Ok(2), 2));
     let after = upload.2 - hour.as_millis() - 600;
     assert!((500..1000).contains(&after), "{after}");
+}
+
+/// Nor does it say how long the service takes, if it has answered others meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_pause_is_not_usual() {
+    let files = Files::new(0, USUAL);
+    for _ in 0..4 {
+        let pause = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            tokio::time::advance(Duration::from_secs(60 * 60)).await;
+        };
+        let (upload, ()) = tokio::join!(files.upload(&[Answers(600)]), pause);
+        assert_eq!(upload.0, Ok(1));
+    }
+    let began = Instant::now();
+    assert_eq!(files.upload(&[Never, Answers(0)]).await.0, Ok(2));
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(8), "{took:?}");
+}
+
+/// It is not silent as long as a slow line still takes the second attempt.
+#[tokio::test(start_paused = true)]
+async fn the_second_attempt_has_the_time_that_it_takes_to_send() {
+    let files = Files::new(50, USUAL);
+    let (result, sent, _) = files.upload(&[Never, Gets(90_000, 50)]).await;
+    assert_eq!((result, sent), (Ok(2), 2));
+}
+
+/// Those that have to wait for their turn hear of each one that is done. They go on looking.
+#[tokio::test(start_paused = true)]
+async fn a_file_is_given_up_while_others_come_and_go() {
+    // There is a second attempt under way, and none is left for this one.
+    let files = Files::new(1, USUAL);
+    files.budget.state.lock().unwrap().silent.came_twice = true;
+    let began = Instant::now();
+    let others = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            files.budget.second_done.notify_waiters();
+        }
+    };
+    let (result, sent, _) = tokio::select! {
+        upload = files.upload(&[Never]) => upload,
+        () = others => unreachable!(),
+    };
+    assert!(result.unwrap_err().contains("no answer for 30 s"));
+    assert_eq!((sent, began.elapsed().as_secs()), (1, 30));
 }
 
 /// It may be on a slow line, or replace something, or others may still be under way.
@@ -367,17 +437,38 @@ async fn few_files_are_sent_twice() {
     let took: Vec<_> = uploads.iter().map(|(_, _, took)| took / 1000).collect();
     assert_eq!(took, [2, 2, 2, 3, 3, 3]);
     // The next ones go as soon as one is done.
-    let files = Files::new(1000, USUAL);
-    let uploads = (0..60).map(|_| files.upload(&[Never, Answers(40)]));
-    let uploads = futures_util::future::join_all(uploads).await;
-    let last = uploads.iter().map(|(_, _, took)| *took).max().unwrap();
-    assert!((1800..2200).contains(&last), "{last}");
-    // And at most an eighth of what was sent, but always one.
-    for (others, twice) in [(0, 1), (7, 1), (16, 2), (40, 5)] {
+    for (second, least) in [(Answers(40), 1800), (Refuses(40), 2800)] {
+        let files = Files::new(1000, USUAL);
+        let does = [Never, second];
+        let uploads = (0..60).map(|_| files.upload(&does));
+        let uploads = futures_util::future::join_all(uploads).await;
+        let last = uploads.iter().map(|(_, _, took)| *took).max().unwrap();
+        assert!((least..least + 400).contains(&last), "{second:?} {last}");
+    }
+    // At most an eighth of what was sent may be in vain, and always one.
+    for (others, twice) in [(0, 1), (7, 1), (16, 3), (40, 6)] {
         let files = Files::new(others, USUAL);
-        let uploads = (0..6).map(|_| files.upload(&[Never, Answers(0)]));
+        let uploads = (0..6).map(|_| files.upload(&[Never, Denies(0)]));
         let uploads = futures_util::future::join_all(uploads).await;
         let second = uploads.iter().filter(|(_, sent, _)| *sent == 2).count();
         assert_eq!(second, twice, "{others}");
+    }
+    // Also if all requests that may be in flight are silent, unless the user has set the limit.
+    for (ceiling, second) in [(None, 2), (Some(64), 1)] {
+        let files = Files::with(Budget::new(None, ceiling), 1000, USUAL);
+        let uploads = (0..100).map(|_| files.upload(&[Never, Answers(40)]));
+        let uploads = futures_util::future::join_all(uploads);
+        let uploads = tokio::time::timeout(Duration::from_secs(20), uploads).await;
+        assert_eq!(uploads.is_ok(), second == 2, "{ceiling:?}");
+    }
+    // The ones that are stored are not, nor those that tell that the first one was.
+    for (others, second) in [(0, Answers(40)), (16, Answers(40)), (16, Refuses(40))] {
+        let files = Files::new(others, USUAL);
+        let does = [Never, second];
+        let uploads = (0..60).map(|_| files.upload(&does));
+        let uploads = futures_util::future::join_all(uploads).await;
+        assert!(uploads.iter().all(|(_, sent, _)| *sent == 2), "{others}");
+        let last = uploads.iter().map(|(_, _, took)| *took).max().unwrap();
+        assert!(last < 9000, "{others} {last}");
     }
 }

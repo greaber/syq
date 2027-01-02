@@ -208,11 +208,14 @@ impl Tries {
         let since = &mut self.0.lock().unwrap().since;
         *since.insert(since.map_or(then, |since| since.min(then)))
     }
-    /// Whether one of them can only wait for the service, which has confirmed all of it.
+    /// Whether those in flight can only wait for the service, which has confirmed all of them.
     pub fn are_there(&self) -> bool {
         let both = self.0.lock().unwrap();
-        let mut in_flight = both.in_flight.iter().filter_map(Weak::upgrade);
-        in_flight.any(|upload| UploadInFlight(upload).is_there().is_some())
+        let in_flight = both.in_flight.iter().filter_map(Weak::upgrade);
+        let mut there = in_flight.map(|upload| UploadInFlight(upload).is_there().is_some());
+        there
+            .next()
+            .is_some_and(|first| first && there.all(|other| other))
     }
 }
 #[derive(Debug, Default)]

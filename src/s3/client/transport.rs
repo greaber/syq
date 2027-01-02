@@ -405,25 +405,39 @@ fn is_part(request: &http::Request<SdkBody>) -> bool {
         && !copies.iter().any(|name| headers.contains_key(*name))
 }
 tokio::task_local! {
-    /// How often to double the time for the answer to the upload that the current task sends.
-    static DOUBLED: u32;
+    /// How often to double the time for the answer to the upload that the current task sends, and
+    /// what follows if that fails.
+    static TRY: (Doubled, Next);
 }
-/// Make `call`, which sends an upload that has `failed` so often before. The `last` try has as
-/// long as any, as a copy that fails is worse than a long wait.
+/// What follows a try that fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::s3) enum Next {
+    Retries,
+    Nothing,
+    /// The copy sends the file in another way.
+    OtherWay,
+}
+impl Next {
+    pub fn current() -> Self {
+        TRY.try_with(|(_, next)| *next).unwrap_or(Self::Nothing)
+    }
+}
+/// Make `call`, which sends an upload that has `failed` so often before. With `patience`, it has as
+/// long as any.
 pub(in crate::s3) fn upload_try<F: Future>(
-    failed: u32,
-    last: bool,
+    (failed, patience): (u32, bool),
+    next: Next,
     call: F,
 ) -> impl Future<Output = F::Output> {
-    let doubled = if last { u32::MAX } else { failed };
-    DOUBLED.scope(doubled, call)
+    let doubled = Doubled(if patience { u32::MAX } else { failed });
+    TRY.scope((doubled, next), call)
 }
 /// The same with the request, as a helper needs it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::s3) struct Doubled(pub u32);
 impl Doubled {
     pub fn current() -> Option<Self> {
-        DOUBLED.try_with(|doubled| Self(*doubled)).ok()
+        TRY.try_with(|(doubled, _)| *doubled).ok()
     }
 }
 

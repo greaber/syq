@@ -46,7 +46,7 @@ use transport::http_client_for;
 pub(super) use transport::{
     callback_request, is_shortage, let_close, open_to, pile_up, shares_header, shares_upload,
     source_metadata, upload_try, used, waited_longest, whole_object, Ahead, Answers, Cost, Doubled,
-    NoAnswer, Socket, Waited,
+    Next, NoAnswer, Socket, Waited,
 };
 #[cfg(test)]
 pub(super) use transport::{client_with, http_client, left};
