@@ -11,6 +11,7 @@ pub(crate) use client::path::{
     limits_requests, request_limit, serve as serve_path, Gateway, Target as StorageTarget,
 };
 pub(crate) mod compare;
+mod copy_id;
 mod delete;
 mod diagnostics;
 mod dns;

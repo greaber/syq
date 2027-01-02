@@ -22,6 +22,8 @@ fn bucket<T>(with: impl FnOnce(&mut Bucket) -> T) -> T {
 
 /// The name of an object begins with what becomes of the first attempt at it:
 /// - `lost` and `busy` store it, and close the connection or fail;
+/// - `silent` stores it as well, and does not answer while the connection is open;
+/// - `later` says that something is there, though nothing is, and the second attempt is like `lost`;
 /// - `vanished` is like `lost`, but the service says later that the upload in parts is gone;
 /// - `missed` closes the connection, and somebody else stores another file;
 /// - `other` finds the file of somebody else there;
@@ -210,7 +212,7 @@ pub(super) fn serve(
                 let error = b"<Error><Code>NoSuchUpload</Code></Error>";
                 return reply(socket, 404, &[], error, false);
             }
-            if fate(&["never"]) {
+            if fate(&["never"]) || first && fate(&["later"]) {
                 return reply(socket, 412, &[], refusal, false);
             }
             if first && fate(&["lapsed", "unseen"]) {
@@ -244,7 +246,14 @@ pub(super) fn serve(
                 false => (body, meta()),
             };
             objects.insert(key.clone(), object);
-            if first && fate(&["lost", "vanished", "blind", "record", "running"]) {
+            if first && fate(&["lost", "vanished", "blind", "record", "running"])
+                || fate(&["later"])
+            {
+                return;
+            }
+            if first && fate(&["silent"]) {
+                drop(bucket);
+                let _ = socket.read(&mut [0]);
                 return;
             }
             if first && fate(&["busy"]) {
@@ -294,6 +303,7 @@ fn records() -> Vec<std::path::PathBuf> {
         .collect()
 }
 
+const ID: &str = "x-amz-meta-syq-copy-id";
 const WHY: &str = "could not go on after that (";
 const NEW: &str = "could not be created as a new object, as something may have its name";
 const OWN: &str = "; an earlier attempt of this copy may have stored it";
@@ -360,6 +370,14 @@ fn refused(
     let bucket = BUCKET.lock().unwrap_or_else(|e| e.into_inner());
     let bucket = bucket.as_ref().unwrap();
     let contents = bucket.objects.get(&key).map(|(contents, _)| contents.len());
+    let fields = bucket.objects.get(&key).map(|(_, fields)| fields);
+    let id = |(name, _): &&(String, String)| name == ID;
+    let id = fields.and_then(|fields| fields.iter().find(id));
+    // Only those have one that syq has to know as its own.
+    let creates = matches!(policy, ["--as-new"] | ["--if-exists=error"]);
+    let marked = creates && contents == Some(size) && !matches!(fate, "same" | "size");
+    assert_eq!(id.is_some(), marked, "{case}");
+    assert!(id.is_none_or(|(_, id)| id.len() == 16), "{id:?}");
     let expected = match fate {
         "other" | "missed" | "quiet" => Some("theirs".len()),
         "gone" => looks.then_some(size),
@@ -394,7 +412,7 @@ fn refused(
         // Each byte counts once, as sent if this run has done so.
         let records = parsed_results(temp.path());
         let all = records.last().unwrap();
-        let sent = matches!(fate, "gone" | "lapsed" | "unseen" | "absent");
+        let sent = creates || matches!(fate, "gone" | "lapsed" | "unseen" | "absent");
         let counts = match (sent, keep) {
             (true, _) => (size, 0),
             (false, false) => (0, size),
@@ -459,9 +477,9 @@ fn each(size: usize) {
             (
                 &["--if-exists=error"],
                 [
-                    ("lost", exists, true),
-                    ("vanished", exists, true),
-                    ("busy", exists, true),
+                    ("lost", None, false),
+                    ("vanished", None, false),
+                    ("busy", None, false),
                     ("missed", exists, true),
                     ("other", exists, false),
                     ("quiet", exists, false),
@@ -478,9 +496,9 @@ fn each(size: usize) {
             (
                 &["--as-new"],
                 [
-                    ("lost", new, true),
-                    ("vanished", new, true),
-                    ("busy", new, true),
+                    ("lost", None, false),
+                    ("vanished", None, false),
+                    ("busy", None, false),
                     ("missed", new, true),
                     ("other", new, false),
                     ("quiet", new, false),
@@ -501,6 +519,13 @@ fn each(size: usize) {
             }
         }
     });
+    let ids = bucket(|bucket| {
+        let fields = bucket.objects.values().flat_map(|(_, fields)| fields);
+        let ids = fields.filter(|(name, _)| name == ID);
+        ids.map(|(_, id)| id.clone()).collect::<Vec<_>>()
+    });
+    let different: std::collections::BTreeSet<_> = ids.iter().collect();
+    assert!(ids.len() > 1 && different.len() == ids.len(), "{ids:?}");
 }
 
 #[test]
@@ -529,10 +554,12 @@ fn a_stream_that_was_stored_without_an_answer_is_what_is_found_there() {
                 false,
             ),
             (different, "vanished", None, false),
-            (error, "lost", Some(NEW), true),
+            (error, "lost", None, false),
+            (error, "vanished", None, false),
             (error, "other", Some(NEW), false),
             (error, "quiet", Some(NEW), false),
-            (new, "lost", Some(NEW), true),
+            (new, "lost", None, false),
+            (new, "blind", Some(NEW), true),
             (new, "other", Some(NEW), false),
             // Its contents are gone if they were not stored.
             (keep, "lost", Some(NEW), true),
@@ -685,4 +712,36 @@ fn parts_of_an_earlier_copy_count_once() {
     let all = records.last().unwrap();
     assert_eq!(all["bytes_unchanged"], PARTS, "{all}");
     assert_eq!(all["bytes_transferred"], 0, "{all}");
+}
+
+/// The object of a resumed upload has the ID that the first run gave it.
+#[test]
+fn a_rerun_knows_the_object_of_its_upload() {
+    let temp = test_support::tempdir().unwrap();
+    std::fs::write(temp.path().join("file"), vec![b'x'; PARTS]).unwrap();
+    let server = Server::start("refused-repeats");
+    for succeeds in [false, true] {
+        let output = server
+            .command_with_retries(temp.path(), 2)
+            .args(["--s3-endpoint", &server.address, "file"])
+            .args(["--to", "s3://bucket", "--as-new", "later"])
+            .capture_output()
+            .unwrap();
+        let text = output_text(&output);
+        assert_eq!(output.status.success(), succeeds, "{text}");
+        assert!(succeeds || text.contains(NEW), "{text}");
+        bucket(|bucket| assert_eq!(bucket.begun, 1, "{text}"));
+    }
+}
+
+/// Once syq can tell its own object, a file that must be new need not wait for an answer.
+#[test]
+fn a_new_object_without_an_answer_is_known_as_well() {
+    let server = Server::start("refused-repeats");
+    thread::scope(|scope| {
+        for policy in ["--as-new", "--if-exists=error"] {
+            let server = &server;
+            scope.spawn(move || refused(server, (SINGLE, false), "silent", &[policy], None, false));
+        }
+    });
 }

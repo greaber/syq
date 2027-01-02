@@ -248,7 +248,6 @@ impl Session {
             checksum,
             retries: self.options.retries,
             others_follow: false,
-            maybe_stored: None,
             content_md5: &self.content_md5,
             // A stream is one object; a failing request already ends it.
             outage: None,
@@ -862,9 +861,20 @@ async fn upload(
 ) -> Result<()> {
     let controls = plan.controls;
     let options = &plan.options;
-    let metadata = match prepared {
+    let mut metadata = match prepared {
         Some(Prepared::Upload { metadata, .. }) => metadata,
         _ => upload_metadata(plan),
+    };
+    let marks = must_create(plan) && plan.session.authorization.is_none();
+    let own = marks.then(super::copy_id::random).flatten();
+    if let Some(own) = &own {
+        let fields = metadata.get_or_insert_default();
+        fields.insert(super::copy_id::FIELD.to_owned(), own.clone());
+    }
+    // Only if an earlier attempt may have done so, which is then there.
+    let created = |maybe: bool| {
+        let own = own.as_deref().filter(|_| maybe);
+        super::copy_id::find(client, &options.bucket, &plan.key, own)
     };
 
     let size = usize::try_from(options.part_size)?;
@@ -916,23 +926,14 @@ async fn upload(
         let checksum = plan.session.checksum(algorithm, &first).await?;
         let comparison = comparison_digest(plan, &first);
         let (mut request, socket) = plan.session.window.data_request(length).await;
-        let maybe_stored = std::sync::atomic::AtomicBool::new(false);
-        let sends = (plan.session).upload_request(
-            &plan.key,
-            None,
-            algorithm,
-            checksum.as_deref(),
-            &request,
-        );
-        let sends = super::upload_send::Upload {
-            maybe_stored: Some(&maybe_stored),
-            ..sends
-        };
-        let published = sends
+        let unsure = super::upload_send::Unsure::default();
+        let published = plan
+            .session
+            .upload_request(&plan.key, None, algorithm, checksum.as_deref(), &request)
             .send(
                 async { Ok(digest(Algorithm::Md5, &first).await?.unwrap()) },
                 |content_md5| {
-                    let (metadata, checksum) = (&metadata, &checksum);
+                    let (metadata, checksum, unsure) = (&metadata, &checksum, &unsure);
                     let body = ByteStream::new(file_body::part(&first));
                     async move {
                         let put = client
@@ -950,7 +951,7 @@ async fn upload(
                             .config_override(client::upload_config())
                             .disable_payload_signing()
                             .send();
-                        Ok(client::callback_request(batched, put).await)
+                        Ok(unsure.follow(client::callback_request(batched, put)).await)
                     }
                 },
             )
@@ -973,10 +974,10 @@ async fn upload(
                     metadata_update,
                 ))
                 .await?;
-            } else {
+            } else if !refused || created(unsure.any()).await.is_none() {
                 let error = anyhow::Error::new(error.into_service_error()).context("upload object");
                 return Err(match refused {
-                    true => super::transfer::not_new(error, maybe_stored.load(Relaxed)),
+                    true => super::transfer::not_new(error, unsure.any()),
                     false => error,
                 });
             }
@@ -1113,7 +1114,7 @@ async fn upload(
                 false => other.context(format!("{error:#}")),
             })?;
             plan.session.abort(&plan.key, &id).await?;
-        } else {
+        } else if created(doubt.maybe_done()).await.is_none() {
             return Err(super::transfer::not_new(error, doubt.maybe_done()));
         }
     }
@@ -1140,6 +1141,11 @@ fn protects_existing(plan: &Plan<'_>) -> bool {
         plan.controls.metadata.if_exists,
         Some(crate::cli::IfExists::ErrorIfDifferent | crate::cli::IfExists::Error)
     )
+}
+
+/// Whether what is there is an error, also if it is the same.
+fn must_create(plan: &Plan<'_>) -> bool {
+    is_new(plan) || plan.controls.metadata.if_exists == Some(crate::cli::IfExists::Error)
 }
 
 /// Whether an object that is there by then is fine if it is the same.

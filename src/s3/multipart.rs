@@ -92,7 +92,7 @@ impl New {
 }
 
 /// Nobody can guess it.
-fn random_suffix() -> Result<String> {
+pub(super) fn random_suffix() -> Result<String> {
     let mut bytes = [0; 10];
     getrandom::fill(&mut bytes).context("choose a temporary name")?;
     Ok(base32(&bytes))

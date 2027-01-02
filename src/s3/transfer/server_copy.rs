@@ -1,6 +1,7 @@
 //! Same-service copies never read object bodies through the invoking machine.
 use super::super::{
     authorization::Unsigned,
+    copy_id,
     metadata_copy::{encode_tags, single_limit, Condition, Desired, Prepared},
     rename::Rename,
 };
@@ -12,16 +13,14 @@ use aws_sdk_s3::{
 };
 
 // Compare only fields whose meaning survives a copy. LastModified, encryption,
-// version IDs and ETags are not user metadata.
+// version IDs and ETags are not user metadata, and who has created an object is not either.
 fn same_metadata(a: &HeadObjectOutput, b: &HeadObjectOutput) -> bool {
-    a.metadata()
-        .into_iter()
-        .flat_map(|m| m.iter())
-        .collect::<BTreeMap<_, _>>()
-        == b.metadata()
-            .into_iter()
-            .flat_map(|m| m.iter())
-            .collect::<BTreeMap<_, _>>()
+    let fields = |head: &HeadObjectOutput| -> BTreeMap<String, String> {
+        let mut fields = head.metadata().cloned().unwrap_or_default();
+        fields.remove(copy_id::FIELD);
+        fields.into_iter().collect()
+    };
+    fields(a) == fields(b)
         && a.content_type() == b.content_type()
         && a.content_encoding() == b.content_encoding()
         && a.content_language() == b.content_language()
@@ -1447,6 +1446,26 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Whoever has created an object, a copy of it is no other one.
+    #[test]
+    fn the_id_of_an_object_is_no_difference() {
+        let head = |fields: &[(&str, &str)]| {
+            let head = HeadObjectOutput::builder();
+            let add = |head, (name, value): &(&str, &str)| -> _ {
+                let head: aws_sdk_s3::operation::head_object::builders::HeadObjectOutputBuilder =
+                    head;
+                head.metadata(*name, *value)
+            };
+            fields.iter().fold(head, add).build()
+        };
+        let plain = head(&[("a", "b")]);
+        let marked = |id| head(&[("a", "b"), (copy_id::FIELD, id)]);
+        assert!(same_metadata(&plain, &marked("one")));
+        assert!(same_metadata(&marked("one"), &marked("two")));
+        assert!(!same_metadata(&head(&[("a", "c")]), &plain));
+        assert!(same_metadata(&head(&[(copy_id::FIELD, "one")]), &head(&[])));
+    }
+
     #[test]
     fn overlap_distinguishes_exact_keys_from_prefixes() {
         let keys = |values: &[(&str, bool)]| {

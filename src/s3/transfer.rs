@@ -461,6 +461,13 @@ pub(super) fn not_new(error: anyhow::Error, maybe_own: bool) -> anyhow::Error {
     because(error, says, maybe_own)
 }
 
+/// The metadata of an object with this [ID](super::copy_id).
+fn with_id(metadata: &Metadata, id: Option<&str>) -> HashMap<String, String> {
+    let mut fields = metadata.encode();
+    fields.extend(id.map(|id| (super::copy_id::FIELD.to_owned(), id.to_owned())));
+    fields
+}
+
 /// What was read of a source directory before its turn in the plan.
 enum Early {
     Page(Page),
@@ -491,6 +498,9 @@ struct UploadState {
     algorithm: Algorithm,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     part_key: Option<Key>,
+    /// That of the [object](super::copy_id), if it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    copy_id: Option<String>,
     // Comes last: `State::add` adds parts at the end of the record.
     #[serde(default)]
     completed: BTreeMap<i32, UploadedPart>,
@@ -1105,7 +1115,6 @@ impl Engine {
             checksum,
             retries: self.options.retries,
             others_follow: false,
-            maybe_stored: None,
             content_md5: &self.content_md5,
             outage: Some(&self.outage),
             parts: None,
@@ -3278,8 +3287,8 @@ impl Engine {
             let mut slot = self.tuning.requests.acquire().await;
             sending = self.tuning.service_clock();
             let mut request = self.upload_request(&source.key, None, algorithm, checksum, &slot);
-            let maybe_stored = std::sync::atomic::AtomicBool::new(false);
-            request.maybe_stored = Some(&maybe_stored);
+            let id = self.copy_id();
+            let unsure = super::upload_send::Unsure::default();
             if once {
                 (request.retries, request.outage) = (0, None);
                 request.others_follow = true;
@@ -3296,7 +3305,7 @@ impl Engine {
                 && if_silent == IfSilent::GoesTwice
                 && size >= WITH_CONDITION
                 && self.refuses_late_uploads();
-            let sent = loop {
+            let etag = loop {
                 let sent = request.send(
                     async {
                         let body = request_payload(payload.look().as_ref(), &source).await?;
@@ -3304,6 +3313,7 @@ impl Engine {
                     },
                     |content_md5: Option<String>| {
                         let (source, payload, metadata) = (&source, &payload, &metadata);
+                        let (id, unsure) = (id.as_deref(), &unsure);
                         let only_new = must_be_new || on_condition;
                         let send = move |report: super::tuning::Report| {
                             let content_md5 = content_md5.clone();
@@ -3330,7 +3340,7 @@ impl Engine {
                                         algorithm.header(Algorithm::Sha256, checksum),
                                     )
                                     .set_content_md5(content_md5)
-                                    .set_metadata(Some(metadata.encode()))
+                                    .set_metadata(Some(with_id(metadata, id)))
                                     .set_if_none_match(only_new.then(|| "*".into()))
                                     .customize()
                                     .config_override(super::client::upload_config())
@@ -3338,8 +3348,8 @@ impl Engine {
                                     .send();
                                 // Keep local read failures on the streaming path.
                                 Ok(match in_memory {
-                                    true => client::whole_object(size, put).await,
-                                    false => put.await,
+                                    true => unsure.follow(client::whole_object(size, put)).await,
+                                    false => unsure.follow(put).await,
                                 })
                             }
                         };
@@ -3353,7 +3363,12 @@ impl Engine {
                         on_condition = false;
                     }
                     Err(error) if must_be_new && super::tuning::fails_condition(&error) => {
-                        let maybe_own = maybe_stored.load(Relaxed);
+                        let maybe_own = unsure.any();
+                        let id = id.as_deref().filter(|_| maybe_own);
+                        let own = self.created(&source.key, id).await;
+                        if own.is_some() {
+                            break own;
+                        }
                         return Ok(Sent::Refused(Box::new(Refused {
                             source,
                             error: client::put_error(error),
@@ -3362,12 +3377,12 @@ impl Engine {
                             counted: (0, 0),
                         })));
                     }
-                    sent => break sent.map_err(client::put_error)?,
+                    sent => break sent.map_err(client::put_error)?.e_tag,
                 }
             };
             slot.completed(size);
             self.progress.add_bytes(size);
-            sent.e_tag
+            etag
         } else {
             let PreparedMultipart {
                 recorded,
@@ -3630,7 +3645,7 @@ impl Engine {
                 completed.sort_by_key(|p| p.part_number());
                 let completing = self.tuning.service_clock();
                 let mut resends = 2;
-                let answer = loop {
+                let etag = loop {
                     self.check_cancelled()?;
                     // The parts' bodies checked the opened file after reading it;
                     // check the selected path too before publishing them.
@@ -3651,11 +3666,18 @@ impl Engine {
                     if !unknown || doubtful.is_empty() || resends == 0 {
                         let error = result.as_ref().err().filter(|_| must_be_new);
                         if error.is_some_and(|error| doubt.may_be_taken(error)) {
-                            let _ = refused.set(doubt.maybe_done());
+                            let maybe_own = doubt.maybe_done();
+                            let id = upload.copy_id.as_deref().filter(|_| maybe_own);
+                            let own = self.created(&source.key, id).await;
+                            if own.is_some() {
+                                break own;
+                            }
+                            let _ = refused.set(maybe_own);
                         }
                         break result
                             .map_err(|e| client::request_error("S3 CompleteMultipartUpload", e))
-                            .context("complete multipart upload; rerun the command to recover")?;
+                            .context("complete multipart upload; rerun the command to recover")?
+                            .e_tag;
                     }
                     resends -= 1;
                     // If one fails, no other begins, and those in flight end before an
@@ -3677,7 +3699,7 @@ impl Engine {
                         }
                     }
                 };
-                Ok((answer.e_tag, completing))
+                Ok((etag, completing))
             }
             .await;
             if result.is_err() && !state.has_record() {
@@ -3715,11 +3737,24 @@ impl Engine {
         }
         Ok(Sent::Stored(Outcome::Copied(size)))
     }
+    /// Whether what is there is an error, also if it is the same.
+    fn must_create(&self) -> bool {
+        self.target_is_new() || self.args.copy_policy.if_exists == Some(crate::cli::IfExists::Error)
+    }
+    /// An [ID](super::copy_id) for an object that syq has to know as its own. Another machine that
+    /// signs has to approve all that an upload says, and syq could not look for the object then.
+    fn copy_id(&self) -> Option<String> {
+        let marks = self.must_create() && self.authorization.is_none();
+        marks.then(super::copy_id::random).flatten()
+    }
+    /// The ETag of what is at `key`, if an earlier attempt at the object with this `id` made that.
+    async fn created(&self, key: &str, id: Option<&str>) -> Option<String> {
+        super::copy_id::find(&self.client, &self.options.bucket, key, id).await
+    }
     /// What becomes of a file that the service does not answer.
     fn if_silent(&self) -> IfSilent {
-        let new = self.args.native.target_existence == Existence::New;
         let args = &self.args;
-        if new || args.copy_policy.if_exists == Some(crate::cli::IfExists::Error) {
+        if self.must_create() && self.authorization.is_some() {
             // The next attempt could find the first one there, and take it for somebody else's.
             return IfSilent::Waits;
         }
@@ -3940,12 +3975,13 @@ impl Engine {
             old
         } else {
             let new = multipart::New::of(&self.options, &source.key, must_be_new)?;
+            let id = self.copy_id();
             let output = self
                 .client
                 .create_multipart_upload()
                 .bucket(&self.options.bucket)
                 .key(&new.key)
-                .set_metadata(Some(metadata.encode()))
+                .set_metadata(Some(with_id(metadata, id.as_deref())))
                 .set_checksum_algorithm(
                     algorithm
                         .is_sha256()
@@ -3962,6 +3998,7 @@ impl Engine {
                 digest,
                 part_size,
                 metadata: metadata.clone(),
+                copy_id: id,
                 upload_id: new.id(output.upload_id().context("S3 omitted upload ID")?),
                 algorithm,
                 completed: BTreeMap::new(),
@@ -7439,8 +7476,7 @@ mod tests {
         }
     }
 
-    /// A file without an answer goes twice, unless that could replace what is newer, or syq could
-    /// not tell it from that of somebody else.
+    /// A file without an answer goes twice, unless that could replace what is newer.
     #[test]
     fn what_becomes_of_a_silent_file_depends_on_the_policy() {
         use crate::s3::authorization;
@@ -7454,22 +7490,26 @@ mod tests {
             (&["--if-exists=error-if-different"], GoesTwice),
             (&["--if-exists=update-if-older"], GoesAgain),
             (&["--copy-if=src.size > dst.size"], GoesAgain),
-            (&["--if-exists=error"], Waits),
+            (&["--if-exists=error"], GoesTwice),
         ] {
             let copy = engine(&[&copy[..], extra].concat());
             assert_eq!(copy.if_silent(), if_silent, "{extra:?}");
         }
         for to in ["--as-new", "--into-new"] {
             let copy = engine(&["cp", "file", "--to", "s3://bucket", to, "key"]);
-            assert_eq!(copy.if_silent(), Waits, "{to}");
+            assert_eq!(copy.if_silent(), GoesTwice, "{to}");
         }
-        let mut copy = engine(&copy);
-        let request = authorization::request_for(&copy.args, &copy.options).unwrap();
-        let configuration = authorization::Signer::fixture(request).configuration;
-        let (local, _remote) = std::os::unix::net::UnixStream::pair().unwrap();
-        let signer = authorization::Authorization::new("bucket".into(), configuration, local);
-        copy.authorization = Some(Arc::new(signer));
-        assert_eq!(copy.if_silent(), GoesAgain);
+        // Without an ID, syq could not tell it from that of somebody else.
+        for (extra, if_silent) in [(&[][..], GoesAgain), (&["--if-exists=error"], Waits)] {
+            let mut copy = engine(&[&copy[..], extra].concat());
+            let request = authorization::request_for(&copy.args, &copy.options).unwrap();
+            let configuration = authorization::Signer::fixture(request).configuration;
+            let (local, _remote) = std::os::unix::net::UnixStream::pair().unwrap();
+            let signer = authorization::Authorization::new("bucket".into(), configuration, local);
+            copy.authorization = Some(Arc::new(signer));
+            assert_eq!(copy.if_silent(), if_silent, "{extra:?}");
+            assert_eq!(copy.copy_id(), None);
+        }
     }
 
     #[test]

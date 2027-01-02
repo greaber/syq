@@ -205,11 +205,12 @@ usual. If there's still no answer, the file counts as failed after as long as a
 [part](#retries), and the usual retries follow. With `--s3-retries 0`, it fails
 for good.
 
-With `--if-exists update-if-older`, `--copy-if`, `--auth-from` or an SSH helper,
-there is no second attempt, but the file can fail and be retried. Small files
-that a helper sends in groups wait for their answer without a limit. So do all
-files with `--if-exists error`, `--as-new` or `--into-new`. All this is about
-files in a single request.
+With `--if-exists update-if-older`, `--copy-if` or an SSH helper, there is no
+second attempt, but the file can fail and be retried. The same goes if another
+machine signs the requests, as with `--auth-from`. But files with `--if-exists
+error`, `--as-new` or `--into-new` then wait for their answer without a limit,
+and so do small files that a helper sends in groups. All this is about files in
+a single request.
 
 An upload that syq sends more than once, such as with a second attempt or after
 a broken connection, can arrive twice, and the second time after the copy. The
@@ -492,11 +493,18 @@ with one HEAD request for the bucket itself.
   each object only if nothing is there. Whether and how reliably it checks that
   is up to the service, and can differ between uploads and copies inside the
   service, within or between buckets. Without the check, syq's object replaces
-  the other one. If an upload gets no answer and its retry finds an object, that
-  can be syq's own. `error-if-different` then [compares it as
+  the other one.
+
+  If an upload gets no answer and its retry finds an object, that can be syq's
+  own. `error-if-different` then [compares it as
   usual](copy-files.md#choose-which-existing-files-to-update). `keep` keeps it,
-  but fails for a stream, whose contents may not be stored. The others fail with
-  an error that says so. See [New objects on Google Cloud
+  but fails for a stream, whose contents may not be stored. With the others, syq
+  stores a random ID with each object (`x-amz-meta-syq-copy-id`), by which it
+  knows its own. It can't do that if another machine signs the requests, as with
+  `--auth-from`, and may not be allowed to look. The upload then fails, and the
+  error says that the object may be syq's own.
+
+  See [New objects on Google Cloud
   Storage](#new-objects-on-google-cloud-storage) for what is different there.
   Backblaze B2 has no way to create a file only if nothing is there yet, so syq
   refuses these options there. `--if-exists=update-if-older` compares stored

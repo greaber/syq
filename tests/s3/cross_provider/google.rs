@@ -393,8 +393,8 @@ fn google_is_known_however_it_is_named() {
     }
 }
 
-/// A repeated request gets the same answer about the upload, but one that finds the
-/// object there cannot tell who made it.
+/// A repeated request gets the same answer about the upload. One that finds the object there can
+/// only tell who made it if that has an ID.
 #[test]
 fn a_lost_answer_leaves_nothing_behind() {
     let ours = contents(BIG);
@@ -408,7 +408,8 @@ fn a_lost_answer_leaves_nothing_behind() {
             }
             let output = google.copy(from, &["--s3-retries", "src=2", "--as-new"]);
             let case = format!("{from:?} {copy}\n{}", output_text(&output));
-            assert_eq!(output.status.success(), !copy, "{case}");
+            let knows = matches!(from, From::File | From::Stream);
+            assert_eq!(output.status.success(), !copy || knows, "{case}");
             assert!(google.target().body == ours, "{case}");
             google.assert_only_target(&case);
         }
