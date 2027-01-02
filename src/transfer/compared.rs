@@ -41,11 +41,9 @@ const FIRST: usize = 2 * crate::scan::BATCH;
 const NEXT: usize = 4 * FIRST;
 /// The most bytes of names in a request, about. A group ends with as many, too.
 const REQUEST_BYTES: usize = 1 << 20;
-/// About the most memory for what is read before the plan begins.
-const MOST_BYTES: usize = 32 << 20;
-/// What a directory takes besides its entry and its path at the destination, in the
-/// request and then in the table.
-const DIRECTORY_BYTES: usize = 128;
+/// The most memory for what is read before the plan begins. What the scan has found
+/// besides is not counted, so that a copy takes up to about 30 MiB more in all.
+const MOST_BYTES: usize = 24 << 20;
 /// Entries that the planner looks up in one round trip.
 const PER_ROUND_TRIP: usize = crate::scan::AHEAD * crate::scan::BATCH;
 /// A server so near answers lookups about as fast as they are made.
@@ -602,7 +600,9 @@ pub(super) fn compare_ahead(
         if let Some(round_trip) = round_trip.filter(|_| !all) {
             let pace = entries as f64 * round_trip.as_secs_f64();
             let is_fast = pace > PER_ROUND_TRIP as f64 * began.elapsed().as_secs_f64();
-            enough = is_near(round_trip) || !is_fast || told.mostly_differs();
+            // With so many directories side by side, none may be complete before the end.
+            let has_none = groups.told == 0 && bytes >= MOST_BYTES / 2;
+            enough = is_near(round_trip) || !is_fast || told.mostly_differs() || has_none;
             if enough {
                 break;
             }
@@ -621,7 +621,7 @@ pub(super) fn compare_ahead(
                             entries += 1;
                             bytes += entry.size_hint();
                             if entry.kind == Kind::Dir {
-                                bytes += how.target.len() + entry.path.len() + DIRECTORY_BYTES;
+                                bytes += how.target.len() + entry.path.len();
                             }
                             groups.see(entry);
                         }
