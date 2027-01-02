@@ -57,8 +57,10 @@ pub(super) struct Setup {
     pub most: usize,
     /// The largest contents of an object.
     pub largest: usize,
-    /// The most requests on their way on a connection, if it is less than usual.
+    /// The most requests on their way on a connection, if it is less than usual. And so many of them are
+    /// in any case, if there are enough, which is one unless a test wants others.
     pub deepest: usize,
+    pub together: usize,
     /// Memory for what is on its way.
     pub memory: u64,
     /// How often requests are sent again.
@@ -207,6 +209,7 @@ impl<W: Work> Lanes<W> {
             Bounds {
                 largest: setup.largest,
                 deepest: setup.deepest.min(lane::DEEPEST),
+                together: setup.together,
                 on_the_way: setup.memory as usize,
                 unsent: (setup.memory / 4) as usize,
                 most_requests,

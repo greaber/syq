@@ -27,6 +27,8 @@ pub(in crate::s3) struct Request<J> {
     /// Nothing else is on its way on its connection until it has an answer. So that is surely for
     /// this one.
     pub alone: bool,
+    /// How often there was no good answer to it.
+    pub tries: u32,
 }
 
 /// Requests that are ready to be sent.

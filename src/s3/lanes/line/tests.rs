@@ -68,7 +68,6 @@ impl Path {
         let bytes = whole.iter().filter(|at| **at <= until).count() as f64 * HANDSHAKE;
         let began = Instant::now();
         let first = hellos.iter().enumerate().map(|(n, hello)| Times {
-            started: Some(began),
             answer: Some(self.round + self.varies * random()),
             began: Some(began + Duration::from_nanos(n as u64)),
             waited: (*hello <= until).then_some(hello - self.round),
@@ -189,28 +188,6 @@ fn a_slow_line_has_room_for_some() {
     }
 }
 
-/// How long it takes until the service accepts a connection only tells that a line is slow.
-#[test]
-fn answers_show_a_slow_line_but_no_fast_one() {
-    let line = Line::new(false);
-    let began = Instant::now();
-    let starts = |each: f64, known: usize| {
-        let first = (0..TOGETHER).map(|n| Times {
-            started: Some(began + Duration::from_micros(2 * n as u64)),
-            answer: (n < known).then_some(0.15 + each * n as f64),
-            ..Times::default()
-        });
-        line.state.lock().unwrap().first = first.collect();
-        let speed = line.state.lock().unwrap().by_answers();
-        speed.map(|speed| (speed / MEGABIT).round())
-    };
-    assert_eq!(starts(ANSWER / MEGABIT - 2e-6, TOGETHER), Some(1.0));
-    // A few can be lost. With more, it is too early to tell.
-    assert_eq!(starts(ANSWER / MEGABIT - 2e-6, 60), Some(1.0));
-    assert_eq!(starts(ANSWER / MEGABIT - 2e-6, 40), None);
-    assert_eq!(starts(0.0, TOGETHER), None);
-}
-
 /// Nobody has to wait if the line is fast and far, or for longer than it takes to know.
 #[test]
 fn others_wait_for_the_first_ones() {
@@ -305,7 +282,7 @@ fn a_slow_line_has_a_limit_from_the_first_request_on() {
                 ..Seen::default()
             },
         );
-        line.tells(&mut line.state.lock().unwrap(), Cost::Speed(1e7), "a test");
+        line.tells(&mut line.state.lock().unwrap(), Cost::Speed(1e7));
         assert!(line.lets_go(0));
         let most = line.most().unwrap();
         assert!((most as f64 - holds * 1e6).abs() < 1e3, "{most}");

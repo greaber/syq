@@ -14,10 +14,10 @@ pub(super) struct Sent {
     started: Option<Instant>,
 }
 
-/// Backblaze takes 0.4 s to store a small file, and as many at a time as there are connections, which
-/// is 2,150 a second with these. With 4,000 connections, it refused everything for 10 to 20 s each
-/// time that it had taken 13,000 files within 3 s. Others with the same account may notice that, too.
-const BACKBLAZE: usize = 1_000;
+/// Backblaze takes 0.2 to 1 s to store a small file, and as many at a time as there are connections. If
+/// it gets more than 2,500 a second for a while, it refuses everything for 10 to 20 s. Others with the same
+/// account may notice that, too. And some files take many seconds, so none waits for another there.
+const BACKBLAZE: usize = 750;
 
 struct Uploads {
     engine: Arc<Engine>,
@@ -147,6 +147,7 @@ impl Work for Uploads {
             match self.request(held, source, sent, &template, &stamp, &mut writing) {
                 Ok((head, body)) => requests.each.push_back(Request {
                     alone: job.alone,
+                    tries: job.tries,
                     job,
                     head,
                     body,
@@ -524,10 +525,11 @@ impl Engine {
             largest: SMALL as usize,
             // If a connection ends, nobody knows which of its requests the service has dealt with.
             // Files that may not be sent twice are on their way one by one, as with the SDK.
-            deepest: match must_be_new || self.options.retries == 0 {
+            deepest: match must_be_new || self.options.retries == 0 || self.options.is_backblaze() {
                 true => 1,
                 false => usize::MAX,
             },
+            together: together(),
             memory: memory_for_lanes(),
             retries: self.options.retries,
         };

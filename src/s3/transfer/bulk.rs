@@ -85,6 +85,14 @@ fn lanes_asked_for() -> Option<Asked> {
     })
 }
 
+/// Tests that have few connections want several requests on each at the same time.
+fn together() -> usize {
+    match lanes_asked_for() {
+        Some(Asked::All(most)) if most < MOST => 3,
+        _ => 1,
+    }
+}
+
 /// An upload or a download, and how often it was tried in vain.
 ///
 /// There can be millions of them, and many threads deal with each. So that takes no memory of

@@ -287,6 +287,7 @@ impl Work for Downloads {
             template.write(&stamp, key, Own::default(), &mut writing);
             let end = writing.text.len();
             requests.each.push_back(Request {
+                tries: job.tries,
                 job,
                 head: start..end,
                 body: end..end,
@@ -460,6 +461,7 @@ impl Engine {
                 0 => 1,
                 _ => usize::MAX,
             },
+            together: together(),
             memory: memory_for_lanes(),
             retries: self.options.retries,
         };

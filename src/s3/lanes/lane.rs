@@ -47,9 +47,11 @@ use std::{
 /// The most requests on their way on a connection. More would take longer to come back to
 /// than they save, and all wait behind one that takes long.
 pub(super) const DEEPEST: usize = 16;
-/// The same until it is known how long the service works on one. Fast services could do with more,
-/// and with slow ones, as many wait for others that have taken their place.
+/// The same until it is known how long the service works on one, and how many seconds that is until then.
+/// Fast services could do with more, and with slow ones, as many wait for others that have taken their
+/// place.
 const FIRST_DEPTH: usize = 5;
+const FIRST_SERVES: f64 = 0.02;
 /// More files than this share connections, if they have to. To open one takes about as long as
 /// two others do.
 const APART: usize = 512;
@@ -82,13 +84,14 @@ const A_FEW: usize = 16;
 const EXPLANATION: usize = 256 << 10;
 /// What connections read into, one after another.
 const BUFFER: usize = 256 << 10;
-/// A download that was asked for while others were on their way should have its answer this long
-/// after theirs. Otherwise the service, or something in front of it, may have lost the request. One
-/// that was alone has longer.
+/// A download should have its answer after so many times as long as is usual, and has this long in
+/// any case. Otherwise the service, or something in front of it, may have lost the request. So it goes
+/// again, and has twice as long each time, as some objects just take their time.
 ///
 /// An upload has all the time. If it were sent again, and the service got to the first one after
 /// that, it could replace something that is newer than both.
-const LOST: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
+const LATE: u32 = 10;
+const SOONEST: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 3 });
 /// Services close connections that have had nothing to do for some seconds. If they do that sooner,
 /// there is no use in opening others right away.
 const SHORT: Duration = Duration::from_secs(1);
@@ -113,11 +116,23 @@ fn on_line(bytes: usize) -> usize {
     bytes.min(28 << 10)
 }
 
+/// How long the service has for an answer that `usual`ly takes so long, where that was tried in vain so
+/// often before.
+pub(super) fn patience(usual: Duration, tries: u32) -> Duration {
+    let first = (usual * LATE).max(SOONEST);
+    (first * (1 << tries.min(6))).min(HEADER_TIMEOUT)
+}
+
 /// How many requests a connection is worth if the service works on each for so many seconds: as
 /// many as arrive there during a round trip, and a few that wait for their turn.
 fn depth(round: Duration, serves: f64) -> usize {
     let fit = round.as_secs_f64() / serves.max(1e-4);
-    (fit.ceil() as usize + 2).clamp(2, DEEPEST)
+    if fit < 0.5 {
+        // Hardly any time passes between two of them, and another would wait for one that may take long.
+        return 1;
+    }
+    // There is one that it works on, and as many as it does meanwhile wait for their turn, or two.
+    (1.0 + fit + fit.min(1.0)).ceil().min(DEEPEST as f64) as usize
 }
 
 /// How many connections are enough to begin with, however many files there are. The service is so
@@ -159,8 +174,9 @@ fn worked(
 pub(super) struct Bounds {
     /// The largest contents that an answer may have.
     pub largest: usize,
-    /// The most requests on their way on a connection.
+    /// The most requests on their way on a connection, and so many if there are enough.
     pub deepest: usize,
+    pub together: usize,
     /// About how many bytes of requests and answers can be on their way on all of them, and how
     /// many of those can wait here until their connection takes them.
     pub on_the_way: usize,
@@ -226,11 +242,11 @@ pub(super) struct Shared<W: Work> {
     /// So many requests are enough on a slow line.
     at_once: AtomicUsize,
     /// The same where none counts more than a new connection can send at once, and how many of those
-    /// have got through. How long all answers took together, in microseconds. And how many packets were
-    /// lost, and how many there were, since the last turn.
+    /// have got through. How many microseconds the quickest answer took since the last turn, and how
+    /// many packets were lost, and how many there were.
     on_line: AtomicUsize,
     bytes_done: AtomicU64,
-    waited: AtomicU64,
+    quickest: AtomicU64,
     packets_lost: AtomicU64,
     packets: AtomicU64,
     /// Those that have carried requests for some round trips.
@@ -405,9 +421,8 @@ struct Came {
 pub(super) struct Counted {
     answered: u64,
     warm_answered: u64,
-    /// Bytes that had got through, and the time that answers took.
+    /// Bytes that had got through.
     carried: u64,
-    waited: u64,
     /// The processor time of all threads, and about how much of the processors that is.
     computed: Duration,
     computes: f64,
@@ -458,7 +473,6 @@ impl<W: Work> Shared<W> {
                     answered: 0,
                     warm_answered: 0,
                     carried: 0,
-                    waited: 0,
                     computed: processor_time(),
                     computes: 0.0,
                 },
@@ -483,7 +497,7 @@ impl<W: Work> Shared<W> {
             at_once: AtomicUsize::new(usize::MAX),
             on_line: AtomicUsize::new(0),
             bytes_done: AtomicU64::new(0),
-            waited: AtomicU64::new(0),
+            quickest: AtomicU64::new(u64::MAX),
             packets_lost: AtomicU64::new(0),
             packets: AtomicU64::new(0),
             panicked: AtomicBool::new(false),
@@ -549,7 +563,6 @@ impl<W: Work> Shared<W> {
             answered,
             warm_answered: self.warm_answered.load(Relaxed),
             carried: self.bytes_done.load(Relaxed),
-            waited: self.waited.load(Relaxed),
             computed,
             // A moment tells little.
             computes: counted.computes * 0.75 + share.min(1.0) * 0.25,
@@ -586,7 +599,7 @@ impl<W: Work> Shared<W> {
                 on_the_way: self.on_line.load(Relaxed) as f64,
                 carried: (now.carried - counted.carried) as f64,
                 answers: answered - counted.answered,
-                took: (now.waited - counted.waited) as f64 / 1e6,
+                quickest: self.quickest.swap(u64::MAX, Relaxed) as f64 / 1e6,
                 lost: self.packets_lost.swap(0, Relaxed),
                 packets: self.packets.swap(0, Relaxed),
                 answer: round + self.served_first(),
@@ -894,8 +907,9 @@ struct Watch {
     since: Cell<Option<Instant>>,
     sent: Cell<usize>,
     unsent: Cell<usize>,
-    /// Others were on their way when the first of them was sent.
+    /// Others were on their way when the first of them was sent, and how often that was tried in vain.
     behind: Cell<bool>,
+    tries: Cell<u32>,
     /// What the other end had confirmed when somebody looked last, and when that had changed.
     /// This is for the silence that began at the time before it.
     confirmed: Cell<Option<(Instant, u64, Instant)>>,
@@ -918,6 +932,7 @@ impl Watch {
             sent: Cell::new(0),
             unsent: Cell::new(0),
             behind: Cell::new(false),
+            tries: Cell::new(0),
             confirmed: Cell::new(None),
             expired: Cell::new(false),
             unanswered: RefCell::default(),
@@ -1001,6 +1016,7 @@ struct Sent<J> {
     /// Others were on their way then. And none may follow before it has its answer.
     behind: bool,
     alone: bool,
+    tries: u32,
     /// Where it ends in what the connection sends ([`Connection::has_left`]).
     place: u64,
     /// As in [`Shared::bytes`].
@@ -1147,8 +1163,10 @@ impl<W: Work> Link<W> {
             }
         }
         self.watch.sent.set(self.sent.len());
-        let behind = self.sent.front().is_some_and(|sent| sent.behind);
+        let first = self.sent.front();
+        let behind = first.is_some_and(|sent| sent.behind);
         self.watch.behind.set(behind);
+        self.watch.tries.set(first.map_or(0, |sent| sent.tries));
         if self.sent.is_empty() {
             self.watch.since.set(None);
         } else if self.watch.since.get().is_none() {
@@ -1289,8 +1307,10 @@ impl<W: Work> Link<W> {
             shared
                 .bytes_done
                 .fetch_add(on_line(sent.bytes) as u64, Relaxed);
-            let waited = (now - sent.at).as_micros() as u64;
-            shared.waited.fetch_add(waited, Relaxed);
+            let took = (now - sent.at).as_micros() as u64;
+            if took < shared.quickest.load(Relaxed) {
+                shared.quickest.fetch_min(took, Relaxed);
+            }
             let reply = Reply {
                 status: head.status,
                 head: start..start + head.length,
@@ -1415,8 +1435,9 @@ impl<W: Work> Link<W> {
             .serves
             .or(shared.serving.get().map(|time| time.as_secs_f64()))
         {
-            Some(serves) => depth(self.round, serves),
-            None => FIRST_DEPTH,
+            Some(serves) => depth(self.round, serves).max(shared.bounds.together),
+            None if shared.bounds.together > 1 => FIRST_DEPTH,
+            None => depth(self.round, FIRST_SERVES).min(FIRST_DEPTH),
         };
         let room = depth
             .min(fair)
@@ -1477,6 +1498,7 @@ impl<W: Work> Link<W> {
                     round,
                     behind: !self.sent.is_empty(),
                     alone,
+                    tries: request.tries,
                     place: *result.as_ref().unwrap_or(&u64::MAX),
                     bytes: on_its_way,
                 });
@@ -1670,12 +1692,9 @@ impl<W: Work> Lane<W> {
         let place = shared.tls.as_ref().and_then(|_| shared.line.starts());
         let connecting = connect_directly(&shared.names, &service.host, service.port);
         let connected = tokio::time::timeout(CONNECT_TIMEOUT, connecting).await;
-        let (tcp, left) = match connected.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())) {
+        let tcp = match connected.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())) {
             Ok(tcp) => tcp,
             Err(error) => {
-                if let Some(place) = place {
-                    shared.line.fails(place);
-                }
                 return self.failed(error, started);
             }
         };
@@ -1685,11 +1704,6 @@ impl<W: Work> Lane<W> {
         use std::os::fd::AsRawFd as _;
         let socket = tcp.as_raw_fd();
         let answer = crate::conn::round_trip(&socket).unwrap_or(round);
-        if let Some(place) = place {
-            if shared.line.comes(place, left, answer) {
-                shared.begin_with(0);
-            }
-        }
         if shared.tls.is_some() {
             let Some(together) = self.goes_on(round).await else {
                 shared.has_opened(None);
@@ -1697,7 +1711,7 @@ impl<W: Work> Lane<W> {
                 return;
             };
             if let Some(place) = place {
-                shared.line.begins(place, socket, together);
+                shared.line.begins(place, socket, answer, together);
             }
         }
         let connection = match Connection::new(tcp, shared.tls.clone()) {
@@ -1945,13 +1959,19 @@ impl<W: Work> Lane<W> {
             } else {
                 moves = true;
             }
-            let behind = W::READS && watch.behind.get();
-            if last.elapsed() >= if behind { LOST } else { HEADER_TIMEOUT } {
+            let patience = match W::READS {
+                true => {
+                    let usual = self.shared.answering.get();
+                    patience(usual.unwrap_or_default(), watch.tries.get())
+                }
+                false => HEADER_TIMEOUT,
+            };
+            if last.elapsed() >= patience {
                 if !W::READS {
                     watch.unanswered.borrow_mut().get_or_insert_with(unanswered);
                     return true;
                 }
-                if behind && !self.shared.goes_on.load(Relaxed) {
+                if watch.behind.get() && !self.shared.goes_on.load(Relaxed) {
                     self.shared.deepest.store(1, Relaxed);
                 }
                 watch.expired.set(true);

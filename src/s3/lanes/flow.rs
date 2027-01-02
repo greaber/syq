@@ -6,9 +6,10 @@
 //! so they are sent again late, and later each time.
 //!
 //! So there is a limit for all connections together, which goes the way that TCP goes for one. It
-//! doubles with each round trip until answers take longer or packets get lost. From there, it grows a
-//! little, and becomes less with each time that too many are lost. And what it allows leaves over the
-//! time of a round trip, rather than at once.
+//! doubles with each round trip up to what the line is thought to take. From there, it grows by a little,
+//! and by twice as much each time that nothing speaks against it. If answers take longer, it stays where it
+//! is, and it becomes less with each time that too many packets are lost. And what it allows leaves over
+//! the time of a round trip, rather than at once.
 //!
 //! Nothing here reads a clock or talks to anybody.
 use std::time::Duration;
@@ -19,9 +20,9 @@ pub(super) struct Seen {
     /// Bytes that are on their way, and those that have got through.
     pub on_the_way: f64,
     pub carried: f64,
-    /// Answers, and how long all of them took together in seconds.
+    /// Answers, and how many seconds the quickest of them took.
     pub answers: u64,
-    pub took: f64,
+    pub quickest: f64,
     /// Packets that were lost, of so many, as far as the system tells.
     pub lost: u64,
     pub packets: u64,
@@ -30,32 +31,48 @@ pub(super) struct Seen {
 }
 
 /// What has happened in a round, which takes as long as an answer.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 struct Round {
     began: f64,
     /// As much as there may be was on its way.
     used: bool,
     answers: u64,
-    took: f64,
+    quickest: f64,
     lost: u64,
     packets: u64,
+}
+
+impl Round {
+    fn begins(at: f64) -> Self {
+        Self {
+            began: at,
+            used: false,
+            answers: 0,
+            quickest: f64::INFINITY,
+            lost: 0,
+            packets: 0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Flow {
     most: f64,
-    /// It grows with each answer, as the line has shown no limit yet.
-    starts: bool,
+    /// It grows with each answer up to this, if the line has shown no limit yet. And by this share with
+    /// each round after that.
+    starts: Option<f64>,
+    step: f64,
     now: f64,
     round: Round,
-    /// The shortest time that answers took in any round, on average.
+    /// The shortest time that any answer took.
     shortest: f64,
     /// What was sent before this time was on its way with more than there may be now.
     settles: f64,
     /// How long an answer takes, and how many bytes may leave by now.
     answer: f64,
     credit: f64,
-    /// For the log: how long answers took in the last round, and the share of packets that was lost.
+    /// For the log: how long the quickest answer took in the last round, and the share of packets that
+    /// was lost.
     last: (f64, f64),
 }
 
@@ -66,13 +83,15 @@ const LOST: f64 = 0.03;
 /// Fewer do not tell.
 const PACKETS: u64 = 20;
 const ANSWERS: u64 = 4;
-/// Answers that take so many times as long as without a queue show that there is one. It is there for
-/// the line to be busy all the time. With so many, it is too long.
-const QUEUE: f64 = 1.25;
-const LONG: f64 = 2.5;
-/// What is left of the limit then at the most, and how it grows as long as there is no queue.
+/// If even the quickest answer takes so many times as long as without a queue, there is one. That of a
+/// service alone differs less, however much its answers differ. The line is busy all the time then. With
+/// so many, the queue is too long.
+const QUEUE: f64 = 1.3;
+const LONG: f64 = 3.0;
+/// What is left of the limit then at the most, and by what share it grows at first and at the most.
 const LESS: f64 = 0.85;
-const MORE: f64 = 1.2;
+const STEP: f64 = 0.1;
+const LARGEST: f64 = 1.0;
 /// So many times what the line should carry may leave in a time, and no more than this at once, or in
 /// this time.
 const PACE: f64 = 1.1;
@@ -80,12 +99,14 @@ const BURST: f64 = 14_600.0;
 const TICKS: f64 = 0.02;
 
 impl Flow {
-    pub fn new(most: f64) -> Self {
+    /// Begin with a limit of so many bytes, where the line should take up to an `expected` number.
+    pub fn new(most: f64, expected: f64) -> Self {
         Self {
             most: most.max(LEAST),
-            starts: true,
+            starts: Some(expected),
+            step: STEP,
             now: 0.0,
-            round: Round::default(),
+            round: Round::begins(0.0),
             shortest: f64::INFINITY,
             settles: 0.0,
             answer: 0.1,
@@ -100,13 +121,17 @@ impl Flow {
     }
 
     pub fn state(&self) -> String {
-        let (each, lost) = self.last;
+        let (quickest, lost) = self.last;
         let ms = |time: f64| time * 1e3;
         let (most, shortest) = (self.most / 1024.0, ms(self.shortest));
         format!(
-            "{} at {most:.0}k, answers {:.0} of {shortest:.0} ms, {:.1}% lost",
-            if self.starts { "starts" } else { "goes on" },
-            ms(each),
+            "{} at {most:.0}k, answers from {:.0} of {shortest:.0} ms on, {:.1}% lost",
+            if self.starts.is_some() {
+                "starts"
+            } else {
+                "goes on"
+            },
+            ms(quickest),
             lost * 100.0
         )
     }
@@ -131,43 +156,50 @@ impl Flow {
         let round = &mut self.round;
         round.used |= seen.on_the_way >= 0.7 * self.most;
         round.answers += seen.answers;
-        round.took += seen.took;
+        if seen.answers > 0 {
+            round.quickest = round.quickest.min(seen.quickest);
+        }
         round.lost += seen.lost;
         round.packets += seen.packets;
-        if self.starts && round.used {
+        if let Some(expected) = self.starts.filter(|_| round.used) {
             // That is twice as much by the time that all of it has an answer.
-            self.most += seen.carried;
+            self.most = (self.most + seen.carried).min(expected).max(self.most);
+            if self.most >= expected {
+                self.starts = None;
+            }
         }
         // What was measured while much was on the way is too long.
         self.answer = seen.answer.as_secs_f64().min(self.shortest).max(0.02);
         if self.now - round.began < self.answer || round.answers < ANSWERS {
             return;
         }
-        let ended = std::mem::take(round);
-        round.began = self.now;
-        let each = ended.took / ended.answers as f64;
-        self.shortest = self.shortest.min(each);
-        self.last = (each, ended.lost as f64 / ended.packets.max(1) as f64);
+        let ended = std::mem::replace(round, Round::begins(self.now));
+        self.shortest = self.shortest.min(ended.quickest);
+        self.last = (
+            ended.quickest,
+            ended.lost as f64 / ended.packets.max(1) as f64,
+        );
         let loses = ended.packets >= PACKETS && ended.lost as f64 > LOST * ended.packets as f64;
         if self.now < self.settles {
             return;
         }
-        let waits = each / self.shortest;
+        let waits = ended.quickest / self.shortest;
         if loses {
             // So much got through. And at first, twice as much is on its way by now as when they were lost.
             let share = ended.lost as f64 / ended.packets as f64;
-            self.most *= LESS.min(1.0 - share) * if self.starts { 0.7 } else { 1.0 };
+            self.most *= LESS.min(1.0 - share) * if self.starts.is_some() { 0.7 } else { 1.0 };
         } else if waits > LONG {
             self.most *= LESS;
         } else {
             if waits > QUEUE {
-                self.starts = false;
-            } else if !self.starts && ended.used {
-                self.most *= MORE;
+                (self.starts, self.step) = (None, STEP);
+            } else if self.starts.is_none() && ended.used {
+                self.most *= 1.0 + self.step;
+                self.step = (2.0 * self.step).min(LARGEST);
             }
             return;
         }
-        self.starts = false;
+        (self.starts, self.step) = (None, STEP);
         self.most = self.most.max(LEAST);
         // The next round still has to do with this one.
         self.settles = self.now + 1.5 * self.answer;

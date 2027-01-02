@@ -27,7 +27,7 @@ impl Line {
     fn copies(&self, files: usize, first: f64) -> Copied {
         const TURN: f64 = 0.02;
         const TICK: f64 = 0.005;
-        let mut flow = Flow::new(first);
+        let mut flow = Flow::new(first, first);
         // What happens when: a file leaves or a packet goes again, or its answer comes.
         #[derive(Clone, Copy)]
         enum Event {
@@ -51,6 +51,7 @@ impl Line {
             (seed >> 33) as f64 / (1u64 << 31) as f64
         };
         seen.answer = Duration::from_secs_f64(self.round + self.serves);
+        seen.quickest = f64::INFINITY;
         while done < files {
             let mut may = left > 0 && flow.lets_go(Duration::from_secs_f64((now - asked).max(0.0)));
             asked = now;
@@ -80,6 +81,7 @@ impl Line {
                 flow.turn(Duration::from_secs_f64(TURN), seen);
                 seen = Seen {
                     answer: seen.answer,
+                    quickest: f64::INFINITY,
                     ..Seen::default()
                 };
                 continue;
@@ -120,7 +122,7 @@ impl Line {
                     on_the_way -= FILE;
                     seen.carried += FILE;
                     seen.answers += 1;
-                    seen.took += now - sent[file].0;
+                    seen.quickest = seen.quickest.min(now - sent[file].0);
                 }
             }
         }
@@ -196,12 +198,12 @@ fn grows_until_answers_take_longer_or_packets_are_lost() {
         on_the_way: most as f64,
         carried: most as f64,
         answers: 10,
-        took: 10.0 * took,
+        quickest: took,
         lost,
         packets: 200,
         answer: Duration::from_millis(100),
     };
-    let mut flow = Flow::new(1e6);
+    let mut flow = Flow::new(1e6, 1e7);
     let mut before = flow.most();
     for _ in 0..3 {
         let all = seen(before, 0.1, 0);
@@ -211,7 +213,7 @@ fn grows_until_answers_take_longer_or_packets_are_lost() {
         before = most;
     }
     // They wait for each other now. That is enough, and no more is lost than usual.
-    let all = seen(before, 0.14, 2);
+    let all = seen(before, 0.17, 2);
     (0..5).for_each(|_| round(&mut flow, all));
     let most = flow.most();
     assert!(
@@ -219,7 +221,7 @@ fn grows_until_answers_take_longer_or_packets_are_lost() {
         "{most} after {before}"
     );
     // A part is lost, so there should be less by that much.
-    let all = seen(most, 0.14, 80);
+    let all = seen(most, 0.17, 80);
     (0..3).for_each(|_| round(&mut flow, all));
     let less = flow.most();
     assert!(
@@ -240,10 +242,10 @@ fn grows_until_answers_take_longer_or_packets_are_lost() {
 /// so slow that there never is as much on the way as there may be, and the limit never grows.
 #[test]
 fn the_pace_goes_by_the_shortest_answers() {
-    let mut flow = Flow::new(LEAST);
+    let mut flow = Flow::new(LEAST, LEAST);
     let took = |each: f64| Seen {
         answers: 10,
-        took: 10.0 * each,
+        quickest: each,
         answer: Duration::from_millis(500),
         ..Seen::default()
     };

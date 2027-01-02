@@ -71,6 +71,7 @@ impl Work for Numbers {
                 head,
                 body,
                 alone: self.alone > 0 && job % self.alone == 0,
+                tries: 0,
             });
         }
         match waiting.is_empty() {
@@ -244,6 +245,8 @@ async fn run_within(
         most,
         largest: 1 << 20,
         deepest: usize::MAX,
+        // As if the service was far away.
+        together: 3,
         memory: 1 << 30,
         retries: 2,
     };
@@ -924,4 +927,42 @@ async fn ends_while_the_service_is_silent() {
         assert!(started.elapsed() < Duration::from_secs(20));
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+}
+
+/// Services lose a request now and then, or the answer to it. Everybody else would wait for that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_without_an_answer_goes_again() {
+    const COUNT: u32 = 300;
+    let forgotten = Arc::new(AtomicUsize::new(0));
+    let port = service(move |mut visitor| {
+        let forgotten = forgotten.clone();
+        async move {
+            while let Some(asked) = visitor.asks().await {
+                // Each of a few only has an answer the second or the third time.
+                if asked.number % 100 == 7 && forgotten.fetch_add(1, Relaxed) < 5 {
+                    std::future::pending::<()>().await;
+                }
+                visitor.answers(&asked, "").await;
+            }
+        }
+    })
+    .await;
+    let work = numbers(COUNT);
+    let started = Instant::now();
+    run(&work, port, 16).await;
+    assert_eq!(answered(&work), expected(COUNT));
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(12), "{took:?}");
+}
+
+/// Something that takes long is no reason to ask for it again and again.
+#[test]
+fn a_late_answer_has_more_time_with_each_try() {
+    use crate::s3::client::HEADER_TIMEOUT;
+    let patience = |usual: u64, tries| lane::patience(Duration::from_millis(usual), tries);
+    assert_eq!(patience(0, 0), patience(50, 0));
+    assert_eq!(patience(50, 1), 2 * patience(50, 0));
+    assert_eq!(patience(600, 0), Duration::from_secs(6));
+    assert_eq!(patience(600, 2), Duration::from_secs(24));
+    assert_eq!(patience(600, 9), HEADER_TIMEOUT);
 }

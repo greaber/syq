@@ -4,11 +4,10 @@
 //! large key by now, and for the certificates that the service sends. On a slow line, hundreds of them
 //! take longer than the files.
 //!
-//! So the first ones are opened together. If the line is slow, they hold each other up. That can show as
-//! soon as the service has accepted them. Often it does not: this takes few bytes, and a line that is held
-//! to a speed may let some pass. But it shows a round trip later, by how long it takes until the other end
-//! confirms the first word for TLS. Until then, others go on as if the line was fast. If it is slow, those
-//! that are not done by then are given up: what has been lost of them would be sent again otherwise.
+//! So the first ones are opened together. If the line is slow, they hold each other up. That shows by how
+//! long it takes until the other end confirms the first word for TLS. Until then, others go on as if the
+//! line was fast. If it is slow, those that are not done by then are given up: what has been lost of them
+//! would be sent again otherwise.
 //!
 //! How long the handshakes themselves take says little about the line. Services also do them one after
 //! another, or hold some back.
@@ -25,14 +24,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// So many are opened together, and so many of them go on to TLS in any case. Fewer than some do not
-/// tell much.
+/// So many are opened together, and so few of them can tell already.
 const TOGETHER: usize = 64;
 const FEW: usize = 16;
-const SOME: usize = 12;
-/// About what the answer to an attempt to connect takes of a line, what a handshake does unless the
-/// system tells, and what a small file does with its headers, in bytes.
-const ANSWER: f64 = 74.0;
+/// About what a handshake takes of a line, and what a small file does with its headers, in bytes.
 const HANDSHAKE: f64 = 5_600.0;
 const FILE: f64 = 4_700.0;
 /// Others wait until the first handshakes show how fast the line is, as they would take as much of a
@@ -62,8 +57,6 @@ const PACKETS: u64 = 300;
 /// little difference. And there is no use in fewer than that.
 const MORE: f64 = 1.5;
 const LEAST: f64 = 16.0;
-/// A line is fast enough for any number if an answer takes less of it than this, in seconds.
-const FAST: f64 = 3e-6;
 /// With more connections than this, it is not worth to count.
 const MANY: f64 = 2_000.0;
 
@@ -78,11 +71,9 @@ enum Cost {
     Little,
 }
 
-/// When a connection was started, and how long it took the service to accept it, as the system measured
-/// it.
+/// How long it took the service to accept a connection, as the system measured it.
 #[derive(Clone, Copy, Default)]
 struct Times {
-    started: Option<Instant>,
     answer: Option<f64>,
     /// When it went on to TLS, if it did not have to wait for its turn, and by which socket.
     began: Option<Instant>,
@@ -91,7 +82,6 @@ struct Times {
     /// an end if something had to be sent again.
     waited: Option<f64>,
     is_ready: bool,
-    failed: bool,
 }
 impl Times {
     /// See whether its first word has been confirmed.
@@ -137,30 +127,6 @@ pub(super) struct Line {
     on: AtomicUsize,
 }
 
-/// How much longer each of these took than the one before, in seconds, and how far that may be off.
-/// Those without a time take longer than all others.
-///
-/// Whatever holds them up delays the later half by more than the first. They take different times in
-/// any case, but that does not depend on their order.
-fn grows(times: &[Option<f64>]) -> Option<(f64, f64)> {
-    let middle = |some: &[Option<f64>]| {
-        let mut some: Vec<f64> = some.iter().map(|time| time.unwrap_or(f64::MAX)).collect();
-        some.sort_unstable_by(f64::total_cmp);
-        some.get(some.len() / 2)
-            .copied()
-            .filter(|time| *time < f64::MAX)
-    };
-    let (first, last) = times.split_at(times.len() / 2);
-    let each = 2.0 * (middle(last)? - middle(first)?) / times.len() as f64;
-    let steps = times
-        .windows(2)
-        .filter_map(|two| Some((two[1]? - two[0]?).abs()));
-    let steps: Vec<_> = steps.map(Some).collect();
-    // The deviation of one, as far as their steps show it, and what the two middles differ by then.
-    let deviates = middle(&steps).unwrap_or(0.0) / (2f64.sqrt() * 0.6745);
-    Some((each, 5.0 * deviates / (times.len() as f64).powf(1.5)))
-}
-
 impl Line {
     pub fn new(uploads: bool) -> Self {
         Self {
@@ -195,42 +161,23 @@ impl Line {
         Some(state.first.len() - 1)
     }
 
-    /// The service has accepted the one at `place`, which was `started` then and took a round trip of
-    /// so long by what the system says. Returns whether that shows something new about the line.
-    pub fn comes(&self, place: usize, started: Instant, round: Duration) -> bool {
-        let mut state = self.state.lock().unwrap();
-        let times = &mut state.first[place];
-        (times.started, times.answer) = (Some(started), Some(round.as_secs_f64()));
-        if state.cost != Cost::Unknown || state.has_told {
-            return false;
-        }
-        let Some(speed) = state.by_answers() else {
-            return false;
-        };
-        self.tells(&mut state, Cost::Speed(speed), "answers");
-        true
-    }
-
-    fn tells(&self, state: &mut State, cost: Cost, by: &str) {
+    fn tells(&self, state: &mut State, cost: Cost) {
         if cost != state.cost {
             crate::s3::diagnostics::record(serde_json::json!({
-                "phase": "line", "by": by, "tells": format!("{cost:?}"),
+                "phase": "line", "tells": format!("{cost:?}"),
             }));
         }
-        state.cost = cost;
+        (state.cost, state.has_told) = (cost, true);
         let is_slow = matches!(cost, Cost::Speed(_));
         self.limits.store(is_slow || state.flow.is_some(), Relaxed);
     }
 
-    /// The one at `place` could not be opened.
-    pub fn fails(&self, place: usize) {
-        self.state.lock().unwrap().first[place].failed = true;
-    }
-
-    /// The one at `place` goes on to TLS by this socket, one of those that do so `together`.
-    pub fn begins(&self, place: usize, socket: RawFd, together: bool) {
+    /// The one at `place` goes on to TLS by this socket, one of those that do so `together`. The round
+    /// trip until then took so long by what the system says.
+    pub fn begins(&self, place: usize, socket: RawFd, round: Duration, together: bool) {
         let times = &mut self.state.lock().unwrap().first[place];
         (times.began, times.socket) = (together.then(Instant::now), Some(socket));
+        times.answer = Some(round.as_secs_f64());
     }
 
     /// The socket of the one at `place` is about to be closed.
@@ -264,8 +211,7 @@ impl Line {
         let all = self.by_hellos(&state, TOGETHER);
         state.is_sure = all.is_some();
         if let Some(cost) = all.or_else(|| self.by_hellos(&state, FEW)) {
-            state.has_told = true;
-            self.tells(&mut state, cost, "hellos");
+            self.tells(&mut state, cost);
         }
         tells || state.cost != before
     }
@@ -328,7 +274,8 @@ impl Line {
         (*lost, *packets) = (*lost + seen.lost, *packets + seen.packets);
         if *packets >= PACKETS {
             if *lost as f64 > TOO_MANY * *packets as f64 {
-                state.flow = Some(Flow::new(seen.on_the_way / 2.0));
+                let most = seen.on_the_way / 2.0;
+                state.flow = Some(Flow::new(most, most));
                 self.limits.store(true, Relaxed);
             }
             state.packets = (0, 0);
@@ -347,7 +294,8 @@ impl Line {
             (Some(flow), _) => flow,
             (none, Cost::Speed(speed)) => {
                 let holds = if self.uploads { HOLDS_THERE } else { HOLDS };
-                none.insert(Flow::new(holds * speed * state.answer))
+                let needs = speed * state.answer;
+                none.insert(Flow::new(holds * needs, HOLDS * needs))
             }
             _ => return true,
         };
@@ -420,8 +368,7 @@ impl Line {
             let Some(cost) = found else {
                 return GoesOn::Later(MOMENT);
             };
-            state.has_told = true;
-            self.tells(&mut state, cost, "hellos");
+            self.tells(&mut state, cost);
         }
         if let Cost::Speed(speed) = state.cost {
             if before >= most.max(FEW) {
@@ -446,35 +393,11 @@ impl Line {
     }
 }
 
-impl State {
-    /// Go by how long it took the service to accept them. They have to hold each other up for sure.
-    fn by_answers(&self) -> Option<f64> {
-        let mut those: Vec<_> = self.first.iter().filter(|times| !times.failed).collect();
-        // Those without a time, which are few, are in between.
-        those.sort_by_key(|times| times.started);
-        let (each, off) = most_of(those.iter().map(|times| times.answer))?;
-        let started: Vec<_> = those.iter().filter_map(|times| times.started).collect();
-        let apart = (*started.last()? - *started.first()?).as_secs_f64() / started.len() as f64;
-        // The line was busy all the time, and each came after the one before it had begun to wait.
-        (each > FAST && each > 3.0 * off).then(|| ANSWER / (each + apart))
-    }
-}
-
 /// The one in the middle, if there are some.
 fn middle(of: impl Iterator<Item = f64>) -> Option<f64> {
     let mut all: Vec<_> = of.collect();
     all.sort_unstable_by(f64::total_cmp);
     all.get(all.len() / 2).copied()
-}
-
-/// What [`grows`] says of these `times`, once most of them are known.
-fn most_of(times: impl Iterator<Item = Option<f64>>) -> Option<(f64, f64)> {
-    let times: Vec<_> = times.collect();
-    let known = times.iter().filter(|time| time.is_some()).count();
-    if times.len() < SOME || known * 8 < times.len() * 7 {
-        return None;
-    }
-    grows(&times)
 }
 
 /// What [`Line::goes_on`] says.

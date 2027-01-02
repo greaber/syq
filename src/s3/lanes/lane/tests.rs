@@ -32,7 +32,8 @@ fn a_connection_gets_what_arrives_while_the_first_answer_is_on_its_way() {
     assert_eq!(depth(ROUND, 0.022), 9);
     // The service itself takes longer than the way there.
     assert_eq!(depth(ROUND, 0.219), 3);
-    assert_eq!(depth(Duration::from_millis(1), 0.022), 3);
+    assert_eq!([depth(ROUND, 0.29), depth(ROUND, 0.31)], [3, 1]);
+    assert_eq!(depth(Duration::from_millis(1), 0.022), 1);
     assert_eq!(depth(ROUND, 0.0), DEEPEST);
 }
 
