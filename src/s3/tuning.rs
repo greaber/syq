@@ -474,12 +474,17 @@ impl Tuning {
         }
     }
     /// Uploads that wait for their answers make room for others, up to `most` of them, if most
-    /// have to wait for long. Only Linux tells what the service has.
-    pub fn leave_out_waiting(&self, most: usize) {
+    /// have to wait for long. Most of them may be `small`. Only Linux tells what the service has.
+    pub fn leave_out_waiting(&self, most: usize, small: bool) {
         let round = self.control.ahead.round();
         if let (Some(round), true) = (round, self.upload && most > 0 && cfg!(target_os = "linux")) {
             let is_there = |upload: &super::stall::UploadInFlight| upload.is_there().is_some();
-            self.requests.leave_out(round, most, is_there);
+            let sending = if small {
+                waiting::SENDING_SMALL
+            } else {
+                waiting::SENDING
+            };
+            self.requests.leave_out(round, (sending, most), is_there);
         }
     }
     /// Whether the uploads of this batch do so, if they have to wait for long.

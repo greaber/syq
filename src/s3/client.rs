@@ -17,6 +17,7 @@ use aws_smithy_http_client::{
     tls::{self, rustls_provider::CryptoMode, TlsContext, TrustStore},
     ConnectorBuilder,
 };
+use aws_smithy_runtime::client::retries::classifiers::HttpStatusCodeClassifier;
 use aws_smithy_runtime_api::{
     box_error::BoxError,
     client::{
@@ -84,6 +85,12 @@ impl ClassifyRetry for Throttling {
             RetryClassifierPriority::modeled_as_retryable_classifier(),
         )
     }
+}
+
+/// HTTP 408 is as good as the server errors that the SDK tries again. But it only does so with
+/// Amazon's code, and Tigris sends another one while it has much to do.
+pub(super) fn timeouts() -> HttpStatusCodeClassifier {
+    HttpStatusCodeClassifier::new_from_codes(&[408][..])
 }
 
 /// Requests wrapped by their own retry loop run without SDK retries, so
@@ -1009,6 +1016,7 @@ async fn connect_with(
         .sleep_impl(sleep)
         .retry_partition(super::retry::partition())
         .retry_classifier(Throttling)
+        .retry_classifier(timeouts())
         .timeout_config(request_timeouts())
         .stalled_stream_protection(aws_sdk_s3::config::StalledStreamProtectionConfig::disabled())
         // Explicit payload checksums avoid aws-chunked trailers, which several
@@ -2126,8 +2134,10 @@ pub(super) async fn list_limited(
         goes_on: AtomicBool,
         disordered: AtomicBool,
         last: Option<std::sync::Mutex<std::collections::HashMap<String, String>>>,
-        /// Whether copies can have begun.
+        /// Whether copies can have begun, and whether its pages have connections of their own
+        /// even before that.
         began: AtomicBool,
+        apart: bool,
     }
     impl Checked<'_> {
         /// Note a page of objects, which goes on at `token` or starts after
@@ -2189,6 +2199,10 @@ pub(super) async fn list_limited(
         fn round_trip(&self) -> Option<std::time::Duration> {
             self.ahead?.round()
         }
+        fn unused(&self) -> usize {
+            // Otherwise they are for what comes after it, such as uploads.
+            self.ahead.filter(|_| self.apart).map_or(0, Ahead::unused)
+        }
         async fn page(
             &self,
             prefix: &str,
@@ -2241,6 +2255,9 @@ pub(super) async fn list_limited(
                             // Copies can begin with these before the request
                             // finishes. A limited listing already has its slot.
                             self.goes_on.store(true, Relaxed);
+                            if let Some(ahead) = self.ahead.filter(|_| !more.more) {
+                                ahead.no_more_pages();
+                            }
                             let _ = begun.send(more);
                         }
                         keys = &mut keys => {
@@ -2314,9 +2331,9 @@ pub(super) async fn list_limited(
                 Some(slots) => Some(slots.acquire().await?),
                 None => None,
             };
-            let began = self.began.load(Relaxed);
+            let apart = self.apart || self.began.load(Relaxed);
             let page = async {
-                match began {
+                match apart {
                     true => transport::apart(page).await,
                     false => page.await,
                 }
@@ -2367,6 +2384,7 @@ pub(super) async fn list_limited(
         disordered: AtomicBool::new(false),
         last: each.is_some().then(Default::default),
         began: AtomicBool::new(false),
+        apart: false,
     };
     let mut given = Given {
         each,
@@ -2417,6 +2435,9 @@ pub(super) async fn list_limited(
     if !store.starts.after.is_empty() {
         plan = None;
     }
+    store.apart = given.each.is_some() && store.order.is_some() && concurrency > 1;
+    let kept = ahead.filter(|_| store.apart);
+    let _kept = kept.map(|ahead| ahead.keep_for_pages(concurrency - 1));
     let mut ahead = again
         && places.is_some()
         && plan.is_none()
