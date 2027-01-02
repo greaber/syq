@@ -799,6 +799,49 @@ pub(crate) fn is_superuser() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
+/// The groups go with a reply. Few accounts are in so many.
+const MOST_GROUPS: usize = 1024;
+
+#[cfg(target_os = "linux")]
+use fs_caps::is_on_one_plain_mount;
+
+/// Nor does macOS list all groups of an account (`ahead::settable_groups`).
+#[cfg(not(target_os = "linux"))]
+fn is_on_one_plain_mount(_: &File) -> bool {
+    false
+}
+
+/// What this process can do with its own entries on the filesystem of `directory`, if
+/// it isn't root and the system decides that by their owner and its groups alone. So
+/// it does on these local filesystems. A server can have rules of its own.
+///
+/// If the copy `sets_groups`, this tells which ones it can. Then a change to any other
+/// group is refused, and nothing else can be wrong with it that the copy would have to
+/// report: nothing there is on a read-only mount or in a read-only subvolume, or on a
+/// mount that has no such group.
+fn ordinary_account(directory: &File, sets_groups: bool) -> Option<OrdinaryAccount> {
+    if is_superuser()
+        || !reports_owners_for_set_id(directory)
+        || !fs_caps::profile(directory).link_counts_trusted
+    {
+        return None;
+    }
+    let is_writable = || {
+        // SAFETY: the name is a string, and the directory stays open.
+        unsafe { libc::faccessat(directory.as_raw_fd(), c".".as_ptr(), libc::W_OK, 0) == 0 }
+    };
+    let knows_groups = sets_groups
+        && receiver_mode::maps_all_groups()
+        && is_writable()
+        && is_on_one_plain_mount(directory);
+    let groups = knows_groups.then(ahead::settable_groups).flatten();
+    let groups = groups.filter(|groups| groups.len() <= MOST_GROUPS);
+    Some(OrdinaryAccount {
+        uid: crate::rooted::own_uid(),
+        groups,
+    })
+}
+
 pub struct FsOps {
     deletions: Option<crate::deletion::Batch>,
     /// Where files come from that `SentAhead` does not bring itself.
@@ -885,6 +928,11 @@ pub struct FsOps {
     /// where no-replace takes more than a rename, files are renamed into
     /// place unchecked (`Request::ConfigurePreservation::unchecked_keep`).
     unchecked_keep: bool,
+    /// This copy gives files the group of their source
+    /// (`Request::ConfigurePreservation::sets_groups`).
+    sets_groups: bool,
+    /// What was found for the first directory that the sender asked about (`account_at`).
+    account: OnceLock<((u64, u64), Option<OrdinaryAccount>)>,
     /// The permission bits each directory's default ACL lets new files
     /// have, by root and directory, read once per connection.
     creation_permissions: Mutex<receiver_mode::CreationPermissions>,
@@ -1420,6 +1468,8 @@ impl FsOps {
             planning_lookups: None,
             skips_unmet_conditions: false,
             unchecked_keep: false,
+            sets_groups: false,
+            account: OnceLock::new(),
             creation_permissions: Default::default(),
             inherited_acls: Default::default(),
             small_writers: OnceLock::new(),
@@ -2524,6 +2574,18 @@ impl FsOps {
         self.create_missing_parents = false;
     }
 
+    /// This process's account where `directory` is (`ordinary_account`).
+    fn account_at(&self, directory: &File) -> Option<OrdinaryAccount> {
+        let metadata = directory.metadata().ok()?;
+        let identity = (metadata.dev(), metadata.ino());
+        let account = || ordinary_account(directory, self.sets_groups);
+        let (known, found) = self.account.get_or_init(|| (identity, account()));
+        match *known == identity {
+            true => found.clone(),
+            false => account(),
+        }
+    }
+
     fn destination_filesystem_info(
         &self,
         check_empty: bool,
@@ -2642,6 +2704,12 @@ impl FsOps {
             link_counts_trusted: profile.link_counts_trusted,
             // FAT has no hard links.
             inode_numbers_trusted: profile.link_counts_trusted && profile.hard_links,
+            // A restricted sender cannot use it, and need not know the groups. In an empty
+            // directory there is nothing to change.
+            account: match self.restricted_destination() || empty == Some(true) {
+                true => None,
+                false => self.account_at(&directory),
+            },
         })
     }
 

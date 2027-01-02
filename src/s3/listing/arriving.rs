@@ -12,6 +12,7 @@ use super::{
     block::{Block, Object},
     engine::Begun,
 };
+use crate::s3::google::Revision;
 use anyhow::{Context as _, Result};
 use aws_smithy_runtime_api::{
     box_error::BoxError,
@@ -363,6 +364,7 @@ fn time(text: &str) -> Option<(i64, u32)> {
 fn object(rest: &mut Rest, objects: &mut Block) -> Option<()> {
     let (mut key, mut size) = (None, None);
     let (mut last_modified, mut etag, mut storage_class) = (None, None, None);
+    let (mut generation, mut metageneration) = (None, None);
     // Nothing is there twice.
     let once = |text: &mut Option<_>, new| text.replace(new).is_none().then_some(());
     loop {
@@ -373,6 +375,11 @@ fn object(rest: &mut Rest, objects: &mut Block) -> Option<()> {
             Tag::Start("LastModified") => last_modified = Some(time(rest.text("LastModified")?)?),
             Tag::Start("ETag") => once(&mut etag, rest.text("ETag")?)?,
             Tag::Start("StorageClass") => once(&mut storage_class, rest.text("StorageClass")?)?,
+            // Google's own.
+            Tag::Start("Generation") => once(&mut generation, rest.text("Generation")?)?,
+            Tag::Start("MetaGeneration") => {
+                once(&mut metageneration, rest.text("MetaGeneration")?)?;
+            }
             // This is only there if asked for.
             Tag::Start("RestoreStatus") => return None,
             Tag::Start(other) => rest.skip(other)?,
@@ -386,6 +393,9 @@ fn object(rest: &mut Rest, objects: &mut Block) -> Option<()> {
         last_modified,
         etag,
         storage_class,
+        revision: generation
+            .zip(metageneration)
+            .map(|(generation, metageneration)| Revision::new(generation, metageneration)),
     };
     objects.push(object, unescape)
 }
@@ -646,10 +656,15 @@ impl Arriving {
         // A name that is wrong fails with the rest of the page.
         match some.decode() {
             Ok(()) => {
+                let next = listed.token.clone().filter(|_| more && self.told == 0);
                 self.told += some.objects.len();
                 let objects = some.objects.into();
                 // Nobody may be waiting any more.
-                let _ = begun.send(Begun { objects, more });
+                let _ = begun.send(Begun {
+                    objects,
+                    more,
+                    next,
+                });
             }
             Err(_) => {
                 listed.objects = some.objects;

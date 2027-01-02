@@ -2,7 +2,7 @@
 //! just what the sender has read in its source.
 
 use super::*;
-use crate::tree_digest::Digester;
+use crate::tree_digest::{Digester, GroupDigester};
 
 /// Entries of one directory that are looked at together.
 const TOGETHER: usize = crate::scan::BATCH;
@@ -32,8 +32,14 @@ impl FsOps {
             .context("no destination is selected whose directories could be compared")?;
         let began = Instant::now();
         let is_late = || began.elapsed() > most;
+        let itself = RelativePath::new(b"")?;
+        let account = match rule.tells_owner {
+            true => self.account_at(&root.open_directory(&itself)?),
+            false => None,
+        };
+        let how = (rule, account.as_ref());
         let compare = |group: &DirectoryGroup| {
-            compare_group(&root, group, rule, &is_late).unwrap_or(ComparedGroup::Differs)
+            compare_group(&root, group, how, &is_late).unwrap_or(ComparedGroup::Differs)
         };
         let lookups = Parallelism::PoolForLookups;
         Ok(parallel_map_init_in(
@@ -46,18 +52,30 @@ impl FsOps {
     }
 }
 
-/// An error, too, means that the sender has to look at what is there.
+/// An error, too, means that the sender has to look at what is there. `account` is
+/// this one if it is an ordinary one where `root` is.
 fn compare_group(
     root: &Root,
     group: &DirectoryGroup,
-    rule: CompareRule,
+    (rule, account): (CompareRule, Option<&OrdinaryAccount>),
     is_late: &(dyn Fn() -> bool + Sync),
 ) -> Result<ComparedGroup> {
     let in_time = || {
         anyhow::ensure!(!is_late(), "it takes too long");
         Ok(())
     };
-    let mut digests = Vec::new();
+    let mut digests = GroupDigester::default();
+    // The user and group of everything, as long as they are the same and it belongs to
+    // the account. The copy may replace a file with other names.
+    let mut owner = None;
+    let mut one_owner = account.is_some();
+    let mut belongs = |entry: &Entry| {
+        let found = (entry.uid, entry.gid);
+        one_owner &= account.is_some_and(|account| account.uid == entry.uid)
+            && entry.dev == root.identity().dev
+            && (entry.kind == Kind::Dir || entry.nlink == 1)
+            && *owner.get_or_insert(found) == found;
+    };
     let mut left = group.entries as usize;
     for path in &group.directories {
         in_time()?;
@@ -76,6 +94,7 @@ fn compare_group(
         let names = crate::scan::sorted_directory_entries(root.finish_listing(listing)?);
         left -= names.len();
         let directory = entry_from_root_metadata(Vec::new(), seen, Kind::Dir, None);
+        belongs(&directory);
         let mut digester = Digester::new(rule, &directory);
         for names in names.chunks(TOGETHER) {
             let found = parallel_map_from(WIDE, names, |listed| {
@@ -91,13 +110,27 @@ fn compare_group(
                 if !digester.add(&listed.name, &entry) {
                     return Ok(ComparedGroup::Differs);
                 }
+                belongs(&entry);
             }
         }
-        digests.extend(digester.finish());
+        digests.add(digester.finish());
     }
-    Ok(match crate::tree_digest::of_all(&digests) == group.digest {
-        true => ComparedGroup::Same,
-        false => ComparedGroup::Differs,
+    let found = digests.finish();
+    // A new link would belong to a group of the account, or to that of its directory,
+    // which it has already. So it can't get another one, either.
+    let stays = |gid| {
+        let cannot_set =
+            |told| account.is_some_and(|account| account.can_make_none(flags::GROUP, told));
+        let mut gids = group.gids.iter();
+        group.gids.len() <= DirectoryGroup::MOST_GIDS
+            && gids.all(|told| *told == gid || cannot_set(*told))
+    };
+    Ok(match owner.filter(|_| one_owner) {
+        _ if found == group.digests => ComparedGroup::Same,
+        Some((uid, gid)) if found.rest == group.digests.rest && stays(gid) => {
+            ComparedGroup::SameButOwner { uid, gid }
+        }
+        _ => ComparedGroup::Differs,
     })
 }
 
@@ -110,33 +143,55 @@ mod tests {
         link_flags: flags::MODE | flags::TIMES,
         directory_flags: flags::MODE | flags::TIMES,
         nanoseconds: false,
+        tells_owner: true,
     };
 
     /// These directories as a sender that has just the same would tell them.
     fn group(root: &Path, directories: &[&str]) -> DirectoryGroup {
-        let mut digests = Vec::new();
+        group_as(RULE, root, directories, |_| {})
+    }
+
+    /// The same as a sender that has them with these changes.
+    fn group_as(
+        rule: CompareRule,
+        root: &Path,
+        directories: &[&str],
+        change: fn(&mut Entry),
+    ) -> DirectoryGroup {
+        let lstat_entry = |path: &Path| {
+            let mut entry = lstat_entry(Vec::new(), path).unwrap();
+            change(&mut entry);
+            entry
+        };
+        let mut digests = GroupDigester::default();
         let mut entries = 0;
+        let mut gids = Vec::new();
         for directory in directories {
             let path = root.join(directory);
-            let own = lstat_entry(Vec::new(), &path).unwrap();
-            let mut digester = Digester::new(RULE, &own);
+            let own = lstat_entry(&path);
+            gids.push(own.gid);
+            let mut digester = Digester::new(rule, &own);
             let names = fs::read_dir(&path).unwrap();
             let mut names: Vec<_> = names.map(|it| it.unwrap().file_name()).collect();
             names.sort();
             for name in names {
-                let entry = lstat_entry(Vec::new(), &path.join(&name)).unwrap();
+                let entry = lstat_entry(&path.join(&name));
                 assert!(digester.add(name.as_bytes(), &entry));
+                gids.push(entry.gid);
                 entries += 1;
             }
-            digests.extend(digester.finish());
+            digests.add(digester.finish());
         }
+        gids.sort_unstable();
+        gids.dedup();
         DirectoryGroup {
             directories: directories
                 .iter()
                 .map(|it| join(&path_bytes(root), it.as_bytes()))
                 .collect(),
             entries,
-            digest: crate::tree_digest::of_all(&digests),
+            digests: digests.finish(),
+            gids,
         }
     }
 
@@ -152,6 +207,7 @@ mod tests {
         };
         let letter = |group: &ComparedGroup| match group {
             ComparedGroup::Same => 's',
+            ComparedGroup::SameButOwner { .. } => 'o',
             ComparedGroup::Differs => 'd',
         };
         groups.iter().map(letter).collect()
@@ -215,6 +271,76 @@ mod tests {
         let told = || vec![group(temp.path(), &["a", "b"])];
         assert_eq!(compare(&mut ops, told(), LONG), "s");
         assert_eq!(compare(&mut ops, told(), Duration::ZERO), "d");
+    }
+
+    /// What belongs to this account differs from a source of another one only by that,
+    /// unless the account could change it, or a file has other names.
+    #[test]
+    fn a_group_tells_if_only_its_owners_differ() {
+        let temp = crate::test_support::tempdir().unwrap();
+        for directory in ["a", "a/b", "linked"] {
+            fill(&temp.path().join(directory), 2);
+        }
+        std::os::unix::fs::symlink("nowhere", temp.path().join("a/link")).unwrap();
+        let other = temp.path().join("other");
+        fs::hard_link(temp.path().join("linked/00000"), other).unwrap();
+        let own = temp.path().join("a").metadata().unwrap();
+        let (uid, gid) = (own.uid(), own.gid());
+        let root = Root::open(temp.path()).unwrap();
+        let rule = |flags| CompareRule {
+            file_flags: RULE.file_flags | flags,
+            link_flags: RULE.link_flags | flags,
+            directory_flags: RULE.directory_flags | flags,
+            ..RULE
+        };
+        let tell = |flags, directories: &[&str], change| {
+            let mut told = group_as(rule(flags), temp.path(), directories, change);
+            // As a request has them by then.
+            told.directories = directories.iter().map(|it| it.as_bytes().into()).collect();
+            if flags & flags::GROUP == 0 {
+                told.gids.clear();
+            }
+            told
+        };
+        let compare = |flags, told: &DirectoryGroup, account: &OrdinaryAccount| {
+            compare_group(&root, told, (rule(flags), Some(account)), &|| false).unwrap()
+        };
+        let account = |uid, groups: Option<&[u32]>| OrdinaryAccount {
+            uid,
+            groups: groups.map(<[u32]>::to_vec),
+        };
+        type Change = fn(&mut Entry);
+        let (none, another): (Change, Change) =
+            (|_| {}, |it| (it.uid, it.gid) = (it.uid + 1, it.gid + 1));
+        let mixed: Change = |it| it.gid += if it.kind == Kind::Symlink { 2 } else { 1 };
+        let larger: Change = |it| (it.uid, it.size) = (it.uid + 1, it.size + 1);
+        let (both, owner) = (flags::OWNER | flags::GROUP, flags::OWNER);
+        // The account is in the group of the link after the change called `mixed`.
+        let (ours, unknown) = (account(uid, Some(&[gid, gid + 2])), account(uid, None));
+        let somebody = account(uid + 1, None);
+        let differs = ComparedGroup::SameButOwner { uid, gid };
+        for (flags, directories, change, account, expected) in [
+            (both, &["a", "a/b"][..], none, &ours, ComparedGroup::Same),
+            (both, &["a", "a/b"], another, &ours, differs),
+            (both, &["a", "a/b"], mixed, &ours, ComparedGroup::Differs),
+            (both, &["a/b"], mixed, &ours, differs),
+            (both, &["a"], another, &unknown, ComparedGroup::Differs),
+            (owner, &["a"], another, &unknown, differs),
+            (owner, &["a"], larger, &ours, ComparedGroup::Differs),
+            (owner, &["linked"], none, &ours, ComparedGroup::Same),
+            (owner, &["linked"], another, &ours, ComparedGroup::Differs),
+            (owner, &["a"], another, &somebody, ComparedGroup::Differs),
+        ] {
+            let found = compare(flags, &tell(flags, directories, change), account);
+            assert_eq!(found, expected, "{flags} {directories:?} {account:?}");
+        }
+        // With more groups than that, the sender has not told all.
+        let most = DirectoryGroup::MOST_GIDS;
+        for (groups, expected) in [(most, differs), (most + 1, ComparedGroup::Differs)] {
+            let mut told = tell(both, &["a"], another);
+            told.gids = (gid + 3..).take(groups).collect();
+            assert_eq!(compare(both, &told, &ours), expected, "{groups}");
+        }
     }
 
     /// However much more a destination holds, no more is read than the source has.

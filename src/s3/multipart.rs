@@ -11,6 +11,7 @@
 use super::{
     authorization::{Authorization, Unsigned},
     cancel, client, google,
+    listing::engine::Entry,
     metadata_copy::copy_source,
     Options,
 };
@@ -22,13 +23,31 @@ use aws_sdk_s3::{
         complete_multipart_upload::{
             CompleteMultipartUploadError, CompleteMultipartUploadOutput as Completed,
         },
-        copy_object::CopyObjectOutput,
+        copy_object::{CopyObjectError, CopyObjectOutput},
+        head_object::HeadObjectOutput,
     },
     types::{CompletedMultipartUpload, CompletedPart, StorageClass},
     Client,
 };
-use aws_smithy_runtime_api::client::result::CreateUnhandledError;
-use std::{borrow::Cow, ffi::OsStr, sync::Arc};
+use aws_smithy_runtime_api::{
+    box_error::BoxError,
+    client::{
+        interceptors::{context::FinalizerInterceptorContextRef, Intercept},
+        orchestrator::HttpResponse,
+        result::CreateUnhandledError,
+        runtime_components::RuntimeComponents,
+    },
+};
+use aws_smithy_types::config_bag::ConfigBag;
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    ffi::OsStr,
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc,
+    },
+};
 
 /// The most that the key of an object can have, and what comes after its last slash.
 /// The latter is for buckets with real directories.
@@ -155,7 +174,7 @@ pub(super) async fn complete(
     key: &str,
     upload: &str,
     parts: Vec<CompletedPart>,
-    must_be_new: bool,
+    must_be_new: Option<&Doubt>,
 ) -> Result<Completed, SdkError<CompleteMultipartUploadError>> {
     let bucket = options.bucket.as_str();
     let place = Place::of(key, upload);
@@ -166,9 +185,13 @@ pub(super) async fn complete(
         .key(&*place.key)
         .upload_id(place.id)
         .multipart_upload(parts.build())
-        .set_if_none_match((must_be_new && !place.is_temporary()).then(|| "*".into()))
+        .set_if_none_match((must_be_new.is_some() && !place.is_temporary()).then(|| "*".into()))
         .customize()
         .config_override(client::long_response_timeouts());
+    let complete = match must_be_new.filter(|_| !place.is_temporary()) {
+        Some(doubt) => complete.interceptor(doubt.clone()),
+        None => complete,
+    };
     if !place.is_temporary() {
         return complete.send().await;
     }
@@ -202,6 +225,128 @@ pub(super) async fn complete(
     Ok(Completed::builder().set_e_tag(etag).build())
 }
 
+/// Learns what became of the attempts to give a new object its name.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Doubt(Arc<[AtomicBool; 2]>);
+impl Intercept for Doubt {
+    fn name(&self) -> &'static str {
+        "SyqS3Doubt"
+    }
+    fn read_after_attempt(
+        &self,
+        context: &FinalizerInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        _: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        let [tried, maybe_done] = &*self.0;
+        tried.store(true, Relaxed);
+        let error = match context.output_or_error() {
+            Some(Ok(_)) => return Ok(()),
+            Some(Err(error)) => error.as_operation_error(),
+            None => None,
+        };
+        let code = error.and_then(|error| {
+            let completes = error.downcast_ref().map(CompleteMultipartUploadError::meta);
+            let copies = || error.downcast_ref().map(CopyObjectError::meta);
+            completes.or_else(copies)?.code()
+        });
+        // Answers of this kind say that nothing was done. It can also come after an HTTP 200.
+        let refused = |answer: &HttpResponse| answer.status().is_client_error();
+        let refused = context.response().is_some_and(refused)
+            || matches!(code, Some("NoSuchUpload" | "PreconditionFailed"));
+        if !refused {
+            maybe_done.store(true, Relaxed);
+        }
+        Ok(())
+    }
+}
+impl Doubt {
+    /// Whether one of them may have done so, though it failed.
+    pub fn maybe_done(&self) -> bool {
+        self.0[1].load(Relaxed)
+    }
+    /// Whether `error` can be because something has the name, such as what an earlier attempt has
+    /// stored. Some services find that the upload is gone then, before they look at the condition.
+    /// A temporary object that could not be made or found says nothing about the name.
+    pub fn may_be_taken(&self, error: &SdkError<CompleteMultipartUploadError>) -> bool {
+        let code = error.as_service_error().and_then(|e| e.meta().code());
+        let gone = code == Some("NoSuchUpload") && self.maybe_done();
+        self.0[0].load(Relaxed) && (gone || super::tuning::fails_condition(error))
+    }
+}
+
+/// An upload in parts was completed, but its object is not there.
+///
+/// AWS and Backblaze B2 take such an object to be as old as the beginning of its upload. What
+/// someone has written since then counts as newer, and what someone has deleted stays deleted.
+/// Completing the upload succeeds all the same. That makes no difference while a copy is under
+/// way, where others can write or delete right after it as well. But an upload can go on with
+/// what an earlier run has sent, and a move deletes its source. So these look what is there.
+#[derive(Debug)]
+pub(super) struct Superseded;
+impl std::fmt::Display for Superseded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the service completed the upload, but the object isn't there: someone has deleted or replaced it since the upload began")
+    }
+}
+impl std::error::Error for Superseded {}
+
+/// What was uploaded in parts.
+pub(super) struct Uploaded<'a> {
+    pub key: &'a str,
+    /// What the service has called it, if it did.
+    pub etag: Option<&'a str>,
+    pub size: u64,
+    pub metadata: &'a HashMap<String, String>,
+}
+/// Look whether the object of a completed upload is there, and fail if not.
+pub(super) async fn is_there(client: &Client, bucket: &str, uploaded: Uploaded<'_>) -> Result<()> {
+    let bare = |etag: Option<&str>| {
+        let etag = etag.map(|etag| etag.trim_matches('"').to_owned());
+        etag.filter(|etag| !etag.is_empty())
+    };
+    let ours = bare(uploaded.etag);
+    let is = match client::head_output(client, bucket, uploaded.key, None).await {
+        Ok(head) => head.is_some_and(|head| match (bare(head.e_tag()), &ours) {
+            (Some(there), Some(ours)) => there == *ours,
+            // If a service leaves it out, the same hash of the contents will do.
+            _ => uploaded.has_contents_of(&head),
+        }),
+        // Syq may still be allowed to list what it may not read.
+        Err(error) => {
+            let store = super::listing::S3 {
+                client: client.clone(),
+                bucket: bucket.into(),
+                divides: false,
+            };
+            let page = store.first_keys(uploaded.key).await.ok();
+            let is = page.and_then(|page| {
+                let is = |entry: &&Entry| entry.key == uploaded.key;
+                match page.entries.iter().find(is) {
+                    Some(entry) => Some(bare(entry.etag.as_deref())? == ours?),
+                    None => page.complete.then_some(false),
+                }
+            });
+            is.ok_or_else(|| error.context("cannot tell whether the uploaded object is there, which takes permission to read or list it"))?
+        }
+    };
+    anyhow::ensure!(is, Superseded);
+    Ok(())
+}
+impl Uploaded<'_> {
+    fn has_contents_of(&self, head: &HeadObjectOutput) -> bool {
+        let Some(there) = head.metadata() else {
+            return false;
+        };
+        let same = |name: &str| {
+            let ours = self.metadata.get(name);
+            ours.is_some() && there.get(name) == ours
+        };
+        head.content_length().and_then(|n| u64::try_from(n).ok()) == Some(self.size)
+            && (same("syq-blake3") || same("syq-hash") && same("syq-hash-algorithm"))
+    }
+}
+
 /// Whether the service could not complete an upload because it does not have one of the
 /// parts. Of a part that came twice, it has the last one, and gives that another ETag if it
 /// encrypts parts with KMS. R2 may have none if the last one failed. So these parts go once
@@ -221,7 +366,7 @@ async fn rename(
     bucket: &str,
     (temporary, version): (&str, String),
     key: &str,
-    must_be_new: bool,
+    must_be_new: Option<&Doubt>,
 ) -> Result<CopyObjectOutput, SdkError<CompleteMultipartUploadError>> {
     let result = async {
         let found = google::find(client, bucket, temporary, Some(version.clone())).await;
@@ -234,11 +379,14 @@ async fn rename(
             // Google would have to copy the contents to change the class, and refuses
             // that for a large object. Without this it takes that of the bucket.
             .set_storage_class(found.class.as_deref().map(StorageClass::from))
-            .set_if_none_match(must_be_new.then(|| "*".into()))
+            .set_if_none_match(must_be_new.map(|_| "*".into()))
             .customize()
-            .config_override(client::long_response_timeouts())
-            .send()
-            .await;
+            .config_override(client::long_response_timeouts());
+        let copy = match must_be_new {
+            Some(doubt) => copy.interceptor(doubt.clone()),
+            None => copy,
+        };
+        let copy = copy.send().await;
         copy.map_err(|error| explained(error, temporary))
     }
     .await;

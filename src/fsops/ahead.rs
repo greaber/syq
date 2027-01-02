@@ -814,15 +814,30 @@ fn needs_only_a_time(found: &Entry, last: &Last<'_>, precise: bool) -> bool {
 
 /// Whether this process may be able to give something of its own this group.
 fn may_set_group(gid: u32) -> bool {
+    settable_groups().is_none_or(|groups| groups.contains(&gid))
+}
+
+/// As if this process were not in this group, and could not set it.
+#[cfg(debug_assertions)]
+pub(super) fn refused_group_for_test() -> Option<u32> {
+    let group = std::env::var("SYQ_TEST_REFUSED_GROUP").ok()?;
+    Some(group.parse().expect("SYQ_TEST_REFUSED_GROUP is a number"))
+}
+
+/// The groups that this process can give something of its own, if that is known.
+pub(super) fn settable_groups() -> Option<Vec<u32>> {
     // macOS does not list all groups.
     if crate::restricted::may_be_privileged() || cfg!(not(target_os = "linux")) {
-        return true;
+        return None;
     }
     // SAFETY: without room, this only counts them.
     let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
-    let mut groups = vec![0; count.max(0) as usize];
+    let mut groups = vec![0; usize::try_from(count).ok()?];
     // SAFETY: the array has as much room as this says.
     let found = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
     // SAFETY: this takes nothing and cannot fail.
-    count < 0 || found != count || groups.contains(&gid) || gid == unsafe { libc::getegid() }
+    groups.push(unsafe { libc::getegid() });
+    #[cfg(debug_assertions)]
+    groups.retain(|group| refused_group_for_test() != Some(*group));
+    (found == count).then_some(groups)
 }

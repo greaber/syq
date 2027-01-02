@@ -21,6 +21,8 @@ struct Upload {
     parts: BTreeMap<u32, Vec<u8>>,
     /// The SHA-256 checksum each part was sent with, if it was.
     checksums: BTreeMap<u32, String>,
+    /// The ETag of the object that was there, if any was.
+    began_with: Option<String>,
 }
 
 #[derive(Default)]
@@ -194,6 +196,8 @@ fn at_cloudflare(state: &mut State, bucket: &str, key: &str, renames: bool) -> S
 
 /// What other clients do to the objects.
 type Change = fn(&mut State);
+/// Which requests something is about.
+type Requests = fn(&Request) -> bool;
 
 #[derive(Clone, Default)]
 struct Faults {
@@ -256,6 +260,17 @@ struct Faults {
     ignore_conditions: bool,
     /// Writes and copies inside the store take the conditions that this service does.
     copies_of: Option<&'static str>,
+    /// An upload in parts counts from when it began, and a copy inside the store as well. What
+    /// others have done to the object since then stays, though the answer is that of a success.
+    /// So do AWS and Backblaze B2.
+    counts_from_beginning: bool,
+    /// Once an upload was complete, no HEAD is allowed, and with the second one, no listing.
+    fails_look: bool,
+    fails_list: bool,
+    /// What other clients do right before the next CompleteMultipartUpload.
+    before_completion: Option<Change>,
+    /// The same right before each, and not only the next.
+    changes_always: bool,
     /// What other clients do right before the next copy inside the store.
     before_copy: Option<Change>,
     /// The same right before the next PutObject, and before the next request about a
@@ -272,6 +287,8 @@ struct Faults {
     hold_copy: Option<Arc<AtomicBool>>,
     /// Objects may not be deleted.
     refuse_delete: bool,
+    /// These requests are refused with such a status, as their condition does not hold.
+    fails_condition: Option<(Requests, u16)>,
     /// The class of what is written without one, on Google Cloud Storage.
     default_class: Option<&'static str>,
     /// Listings of the bucket `backup` that ask for objects name the directories
@@ -745,6 +762,11 @@ fn serve_store(
         );
         return;
     }
+    let fails = faults.lock().unwrap().fails_condition;
+    if let Some((_, status)) = fails.filter(|(refuses, _)| refuses(&request)) {
+        let error = b"<Error><Code>PreconditionFailed</Code></Error>";
+        return reply(&mut socket, status, &[], error, method == "HEAD");
+    }
     let (version, head_may, previous) = {
         let faults = faults.lock().unwrap();
         (
@@ -826,8 +848,10 @@ fn serve_store(
     match method.as_str() {
         "GET"
             if query.contains_key("list-type") && {
+                let complete = !state.lock().unwrap().completions.is_empty();
                 let faults = faults.lock().unwrap();
                 faults.deny_listing
+                    || faults.fails_list && complete
                     || faults.deny_listing_bucket == Some(bucket.as_str())
                     || bucket == "backup"
                         && faults.list_only.is_some_and(|only| {
@@ -1003,6 +1027,12 @@ fn serve_store(
             }
         }
         "HEAD" if key.is_empty() => reply(&mut socket, 200, &[], b"", true),
+        "HEAD"
+            if faults.lock().unwrap().fails_look
+                && !state.lock().unwrap().completions.is_empty() =>
+        {
+            reply(&mut socket, 403, &[], b"", true);
+        }
         "HEAD" => {
             if key.contains(".syq-tmp.") {
                 let change = faults.lock().unwrap().before_rename.take();
@@ -1236,6 +1266,28 @@ fn serve_store(
             }
             reply(&mut socket, status, &fields, &bytes, false);
         }
+        "PUT" if headers.contains_key("x-amz-copy-source-range") => {
+            let named = percent_encoding::percent_decode_str(&headers["x-amz-copy-source"]);
+            let named = named.decode_utf8().unwrap().into_owned();
+            let (bucket, key) = named.split_once('/').unwrap();
+            let range = headers["x-amz-copy-source-range"].strip_prefix("bytes=");
+            let (from, to) = range.unwrap().split_once('-').unwrap();
+            let range = from.parse().unwrap()..to.parse::<usize>().unwrap() + 1;
+            let mut state = state.lock().unwrap();
+            let source = &state.objects[&(bucket.to_owned(), key.to_owned())];
+            assert_eq!(headers["x-amz-copy-source-if-match"], source.etag);
+            let part = source.body[range].to_vec();
+            let etag = format!("\"{}\"", md5_hex(&part));
+            let upload = state.uploads.get_mut(&query["uploadId"]).unwrap();
+            let number = query["partNumber"].parse().unwrap();
+            upload.parts.insert(number, part);
+            drop(state);
+            let result = format!(
+                "<CopyPartResult><ETag>{}</ETag></CopyPartResult>",
+                xml_escape(&etag)
+            );
+            reply(&mut socket, 200, &[], result.as_bytes(), false);
+        }
         "PUT" if query.contains_key("partNumber") => {
             let number: u32 = query["partNumber"].parse().unwrap();
             if faults.lock().unwrap().fail_part == Some(number) {
@@ -1329,14 +1381,27 @@ fn serve_store(
                 let error = b"<Error><Code>SlowDown</Code></Error>";
                 return reply(&mut socket, 503, &[], error, false);
             }
-            let change = faults.lock().unwrap().before_copy.take();
+            let change = {
+                let mut faults = faults.lock().unwrap();
+                let change = faults.before_copy.take();
+                if faults.changes_always {
+                    faults.before_copy = change;
+                }
+                change
+            };
+            let changed = change.is_some();
             let mut older = None;
+            // Such a copy has read its source by then, which can be the same object.
+            let mut at_first = None;
             if let Some(change) = change {
                 let mut state = state.lock().unwrap();
-                if faults.lock().unwrap().keeps_versions {
-                    let id = (source_bucket.to_owned(), source_key.to_owned());
-                    older = state.objects.get(&id).cloned();
+                let id = (source_bucket.to_owned(), source_key.to_owned());
+                let source = state.objects.get(&id).cloned();
+                let faults = faults.lock().unwrap().clone();
+                if faults.keeps_versions {
+                    older = source.clone();
                 }
+                at_first = source.filter(|_| faults.counts_from_beginning);
                 change(&mut state);
             }
             let etag = headers.get("x-amz-copy-source-if-match");
@@ -1354,11 +1419,8 @@ fn serve_store(
             };
             let mut state = state.lock().unwrap();
             let there = state.objects.contains_key(&(bucket.clone(), key.clone()));
-            let Some(mut copy) = state
-                .objects
-                .get(&(source_bucket.to_owned(), source_key.to_owned()))
-                .cloned()
-            else {
+            let source = (source_bucket.to_owned(), source_key.to_owned());
+            let Some(mut copy) = at_first.or_else(|| state.objects.get(&source).cloned()) else {
                 drop(state);
                 return not_found(&mut socket);
             };
@@ -1403,7 +1465,10 @@ fn serve_store(
             }
             copy.last_modified = WRITE_TIME;
             let etag = copy.etag.clone();
-            state.objects.insert((bucket, key), copy);
+            let others = changed && faults.lock().unwrap().counts_from_beginning;
+            if !others {
+                state.objects.insert((bucket, key), copy);
+            }
             drop(state);
             if lose(&mut faults.lock().unwrap().lose_copies) {
                 let error = b"<Error><Code>InternalError</Code></Error>";
@@ -1452,6 +1517,8 @@ fn serve_store(
             let mut state = state.lock().unwrap();
             state.next_upload += 1;
             let id = format!("upload-{}", state.next_upload);
+            let there = state.objects.get(&(bucket.clone(), key.clone()));
+            let began_with = there.map(|object| object.etag.clone());
             state.uploads.insert(
                 id.clone(),
                 Upload {
@@ -1460,6 +1527,7 @@ fn serve_store(
                     headers: object_headers(&headers),
                     parts: BTreeMap::new(),
                     checksums: BTreeMap::new(),
+                    began_with,
                 },
             );
             drop(state);
@@ -1499,6 +1567,17 @@ fn serve_store(
                 .map(|rest| rest.split('<').next().unwrap().parse().unwrap())
                 .collect();
             let mut state = state.lock().unwrap();
+            let counts_from_beginning = {
+                let mut faults = faults.lock().unwrap();
+                let change = faults.before_completion.take();
+                if let Some(change) = change {
+                    change(&mut state);
+                }
+                if faults.changes_always {
+                    faults.before_completion = change;
+                }
+                faults.counts_from_beginning
+            };
             let done = state.completed.get(&query["uploadId"]).cloned();
             if let Some(answer) = done.filter(|_| google) {
                 drop(state);
@@ -1543,7 +1622,10 @@ fn serve_store(
             if google && !faults.lock().unwrap().omits_generation {
                 fields.push(("x-goog-generation".to_owned(), generation(&object)));
             }
-            state.objects.insert(id, object);
+            let there = state.objects.get(&id).map(|object| &object.etag);
+            if !counts_from_beginning || there == upload.began_with.as_ref() {
+                state.objects.insert(id, object);
+            }
             let xml = format!(
                 "<CompleteMultipartUploadResult><ETag>{}</ETag></CompleteMultipartUploadResult>",
                 xml_escape(&etag)
@@ -3764,6 +3846,8 @@ fn a_failed_write_reports_the_kind_the_source_stored() {
 mod refused_completions;
 #[path = "cross_provider/resume.rs"]
 mod resume;
+#[path = "cross_provider/upload_order.rs"]
+mod upload_order;
 
 /// A directory that a download creates stays its destination.
 #[path = "cross_provider/new_directory.rs"]

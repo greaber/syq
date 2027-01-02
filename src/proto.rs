@@ -1878,6 +1878,9 @@ pub(crate) enum WireRequest<Data> {
         /// renamed into place without a check, as an ordinary copy did
         /// before. Only ordinary receivers accept it.
         unchecked_keep: bool,
+        /// The copy gives files the group of their source, so it helps the sender to
+        /// know which ones the receiver can set (`OrdinaryAccount::groups`).
+        sets_groups: bool,
     },
     NativeMap(crate::native_map::Options),
     /// List entries for `syq find` and `syq ls`.
@@ -2730,6 +2733,34 @@ pub(crate) struct DestinationFilesystemInfo {
     /// Each file and directory there also keeps its inode number while it is
     /// not in use, as on FAT it does not.
     pub inode_numbers_trusted: bool,
+    /// The receiver's account, if its system decides by this alone what it may
+    /// do with what it owns there.
+    pub account: Option<OrdinaryAccount>,
+}
+
+/// A receiver's account that isn't root. Such an account can give what it owns no
+/// other owner, and only a group that it is in.
+#[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
+pub(crate) struct OrdinaryAccount {
+    pub uid: u32,
+    /// None if these may not be all groups that it can set.
+    pub groups: Option<Vec<u32>>,
+}
+
+impl OrdinaryAccount {
+    /// Whether all of these `changes` (`Meta::ownership_changes`), with this group,
+    /// leave something that it owns as it is, because its system refuses them.
+    pub(crate) fn can_make_none(&self, changes: u8, gid: u32) -> bool {
+        const BOTH: u8 = flags::OWNER | flags::GROUP;
+        match changes {
+            flags::OWNER => true,
+            flags::GROUP | BOTH => {
+                let groups = self.groups.as_ref();
+                groups.is_some_and(|groups| !groups.contains(&gid))
+            }
+            _ => false,
+        }
+    }
 }
 
 /// The directory a copy to a destination root writes into.
@@ -3065,6 +3096,8 @@ pub(crate) struct CompareRule {
     pub directory_flags: u8,
     /// The time of a file counts more precisely than by the second.
     pub nanoseconds: bool,
+    /// It helps the sender to know that only owners and groups differ.
+    pub tells_owner: bool,
 }
 
 /// Directories that are compared together.
@@ -3075,13 +3108,26 @@ pub(crate) struct DirectoryGroup {
     /// How many entries they have in the source. With more, they are not the same.
     pub entries: u32,
     /// Of all of them, in this order.
-    pub digest: crate::tree_digest::TreeDigest,
+    pub digests: crate::tree_digest::Digests,
+    /// The groups in there, each once, as far as the copy compares them, if that helps
+    /// (`CompareRule::tells_owner`). The receiver finds out from these if its account could
+    /// set one. With more than `MOST_GIDS`, they are not all there.
+    pub gids: Vec<u32>,
+}
+
+impl DirectoryGroup {
+    /// With more groups, directories count as different unless these are the same.
+    pub(crate) const MOST_GIDS: usize = 64;
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ComparedGroup {
     /// The copy has nothing to do in these directories.
     Same,
+    /// Only owners or groups differ, and the receiver's account can change none of them
+    /// (`OrdinaryAccount`). Everything there belongs to it and to one group, the
+    /// directories as well. No file has other names.
+    SameButOwner { uid: u32, gid: u32 },
     /// Or it could not be told.
     Differs,
 }
@@ -3427,7 +3473,11 @@ impl SizeHint for Request {
             } => plan_batch_size_hint(directories, others),
             Request::CompareDirectories { groups, .. } => {
                 let paths = groups.iter().flat_map(|group| &group.directories);
-                paths.map(|path| path.len() + 8).sum::<usize>() + groups.len() * 32 + 16
+                let gids = groups.iter().map(|group| group.gids.len());
+                paths.map(|path| path.len() + 8).sum::<usize>()
+                    + gids.sum::<usize>() * 5
+                    + groups.len() * 48
+                    + 16
             }
             Request::WidenDirectories { directories, .. } => {
                 directories
@@ -3694,7 +3744,7 @@ impl SizeHint for Response {
                 directories,
                 others,
             } => directories.len() * 96 + others.as_ref().map_or(0, |items| items.len() * 96) + 32,
-            Response::DirectoriesCompared(groups) => groups.len() + 16,
+            Response::DirectoriesCompared(groups) => groups.len() * 11 + 16,
             Response::Hashes(v) | Response::HeldHashes { hashes: v, .. } => v.len() * 32 + 24,
             Response::SeededBasis(seed) => seed.hashes.len() * 32 + 24,
             Response::DestinationResults(v) => v.len() + 16,

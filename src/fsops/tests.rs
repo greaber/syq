@@ -11267,6 +11267,7 @@ fn a_keeping_copy_links_new_names_only_to_files_it_created() {
         own_links: true,
         skips_unmet_conditions: false,
         unchecked_keep: false,
+        sets_groups: false,
     };
     let mut publisher = FsOps::test_destination(dir.path());
     publisher.set_stage_scope(crate::fsops::new_stage_scope());
@@ -11362,6 +11363,7 @@ fn own_file_links_on_filesystems_without_trusted_numbers() {
             own_links: true,
             skips_unmet_conditions: false,
             unchecked_keep: false,
+            sets_groups: false,
         }),
         Response::Ok
     ));
@@ -11484,6 +11486,7 @@ fn a_restricted_scan_reads_inode_metadata_beneath_its_root() {
             own_links: false,
             skips_unmet_conditions: false,
             unchecked_keep: false,
+            sets_groups: false,
         }),
         Response::Ok
     ));
@@ -11541,6 +11544,7 @@ fn an_unchecked_keep_renames_where_no_replace_would_cost_a_link() {
                 own_links: false,
                 skips_unmet_conditions: true,
                 unchecked_keep: true,
+                sets_groups: false,
             }),
             Response::Ok
         ));
@@ -13119,4 +13123,57 @@ fn a_connection_that_was_given_up_ends_its_long_requests() {
             assert!(ended && stop.cut_short(), "{request:?}");
         });
     }
+}
+
+/// The sender learns of an ordinary account which groups it is in, unless it is
+/// restricted. Root can set any owner and group.
+#[test]
+fn a_receiver_tells_its_account_where_that_decides() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let account = |mut ops: FsOps| {
+        let request = Request::DestinationFilesystemInfo {
+            check_empty: false,
+            target: None,
+        };
+        match ops.handle(&request) {
+            Response::DestinationFilesystemInfo(info) => info.account,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(account(FsOps::test_restricted(temp.path())), None);
+    let as_set = |sets_groups| {
+        let mut ops = FsOps::rooted_for_test(temp.path());
+        ops.sets_groups = sets_groups;
+        account(ops)
+    };
+    let own = || as_set(true);
+    let directory = File::open(temp.path()).unwrap();
+    let knows_owners = reports_owners_for_set_id(&directory);
+    let counts_links = fs_caps::profile(&directory).link_counts_trusted;
+    let told = own();
+    let is_ordinary = !is_superuser() && knows_owners && counts_links;
+    assert_eq!(told.is_some(), is_ordinary);
+    let Some(told) = told else {
+        return;
+    };
+    assert_eq!(told.uid, temp.path().metadata().unwrap().uid());
+    if let Some(groups) = told.groups {
+        assert!(groups.contains(&unsafe { libc::getegid() }));
+    }
+    assert_eq!(as_set(false).unwrap().groups, None);
+    // Nothing can be created there.
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o500)).unwrap();
+    assert_eq!(own().unwrap().groups, None);
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    {
+        // It is not known which files would be replaced.
+        let _profiles = fs_caps::override_profiles_for_test(|_, profile| Profile {
+            link_counts_trusted: false,
+            ..profile
+        });
+        assert_eq!(own(), None);
+    }
+    // A server or a FUSE program has rules of its own.
+    let _guard = fs_caps::distrust_owners_for_test();
+    assert_eq!(own(), None);
 }

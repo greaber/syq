@@ -21,6 +21,7 @@ mod subtrees;
 mod upload_hashes;
 
 use super::seen::Seen;
+use super::tuning::IfThere;
 use super::{
     admission::{parallel, parallel_waiting, Spread, Waiting},
     checksum::{Algorithm, ComparisonAlgorithm, ComparisonDigest},
@@ -293,6 +294,8 @@ fn directory_key(path: &RelativePath) -> Vec<u8> {
 pub(super) struct Engine {
     args: Arc<Args>,
     options: Options,
+    /// What [`Self::refuses_late_uploads`] finds, as each new file needs it.
+    refuses_late_uploads: OnceLock<bool>,
     /// How the service that the copy writes to tells names apart.
     spelling: super::spelling::Spelling,
     client: Client,
@@ -415,6 +418,44 @@ fn check_expected_kind(expected: Option<&Digest>, kind: ObjectKind) -> Result<()
     Ok(())
 }
 
+/// A service takes noticeable time to copy more than this, and someone could delete or replace
+/// the object that it is to be meanwhile. That counts as newer at Backblaze B2, also if the copy
+/// takes one request.
+const LASTS: u64 = 8 << 20;
+
+/// What came of sending a file.
+enum Sent {
+    Stored(Outcome),
+    Refused(Box<Refused>),
+    /// It was stored, but is [not there](multipart::Superseded), or syq can't tell.
+    Lost(Box<Refused>),
+}
+/// The service did not store a file that must be new, as something may have its name.
+struct Refused {
+    source: Source,
+    error: anyhow::Error,
+    /// An earlier attempt may have been stored, though syq knows of no answer that says so.
+    maybe_own: bool,
+    /// The upload whose parts a rerun would use.
+    recorded: Option<String>,
+    /// How many bytes of it count as sent and as unchanged.
+    counted: (u64, u64),
+}
+/// Say that what is there may be the user's own file.
+pub(super) fn or_own(error: anyhow::Error, maybe: bool) -> anyhow::Error {
+    if !maybe {
+        return error;
+    }
+    let says = "an earlier attempt of this copy may have stored it";
+    match error.downcast::<CopyProblem>() {
+        Ok(CopyProblem::Conflict(problem)) => {
+            CopyProblem::Conflict(format!("{problem}; {says}")).into()
+        }
+        Ok(other) => other.into(),
+        Err(error) => error.context(says),
+    }
+}
+
 /// What was read of a source directory before its turn in the plan.
 enum Early {
     Page(Page),
@@ -484,6 +525,8 @@ struct PreparedUpload {
     payload: Option<Payload>,
     metadata: Metadata,
     must_be_new: bool,
+    /// Nothing had its name a moment ago.
+    is_new: bool,
     /// Try only once, as others will follow.
     once: bool,
     multipart: Option<PreparedMultipart>,
@@ -500,6 +543,11 @@ enum Payload {
 }
 struct PreparedMultipart {
     recorded: bool,
+    /// This run has counted its bytes already.
+    counted: bool,
+    /// An earlier run has begun it, and someone may have written or deleted the object since.
+    /// Or the file was sent before, and was [not there](multipart::Superseded).
+    resumed: bool,
     upload: UploadState,
     uploaded: HashMap<i32, (String, Option<String>, Option<u64>)>,
 }
@@ -508,6 +556,12 @@ struct PreparedMultipart {
 /// files together. That keeps fast storage busy, and leaves threads to read
 /// what is sent meanwhile.
 const PART_CHECKS: usize = 16;
+/// New files from this size on are sent on the condition that nothing has their name, so that they
+/// can have a [second attempt](super::tuning::IfThere). Of smaller ones, about one in 400,000 waited
+/// for seconds or for ever. But with the condition, AWS and Cloudflare take some milliseconds longer
+/// to answer each, and Google needs another kind of signature. Copies of tiny files took up to 8%
+/// longer.
+const WITH_CONDITION: u64 = 64 << 10;
 
 /// Whether a read, or a whole attempt to send a part, took so long that the
 /// storage may be slow. A request brings nothing while it waits for storage,
@@ -885,6 +939,7 @@ impl Engine {
                 .then(|| crate::bwlimit::BandwidthLimit::new(args.transfer.bwlimit_bytes)),
             args,
             spelling: options.spelling(),
+            refuses_late_uploads: OnceLock::new(),
             options,
             client,
             discovered_region,
@@ -1047,6 +1102,8 @@ impl Engine {
             algorithm,
             checksum,
             retries: self.options.retries,
+            others_follow: false,
+            maybe_stored: None,
             content_md5: &self.content_md5,
             outage: Some(&self.outage),
             parts: None,
@@ -2507,8 +2564,11 @@ impl Engine {
             self.part_size(size),
             self.copy_request_limit(size),
         );
-        let update = Box::pin(slot.run(update)).await?;
+        let mut update = Box::pin(slot.run(update)).await?;
         drop(slot);
+        if self.may_be_lost(false) && (update.is_multipart() || size > LASTS) {
+            update.look_for_it(metadata.encode());
+        }
         Ok(UploadPreparation::Ready(Box::new(PreparedUpload {
             source,
             size,
@@ -2522,6 +2582,7 @@ impl Engine {
             payload: None,
             metadata,
             must_be_new: false,
+            is_new: false,
             once: false,
             multipart: None,
             metadata_update: Some(update),
@@ -3057,6 +3118,7 @@ impl Engine {
             payload,
             metadata,
             must_be_new,
+            is_new: existing.is_none(),
             once: false,
             multipart,
             metadata_update: None,
@@ -3082,8 +3144,130 @@ impl Engine {
     async fn execute_upload(self: &Arc<Self>, prepared: UploadPreparation) -> Result<Outcome> {
         let prepared = match prepared {
             UploadPreparation::Finished(outcome) => return Ok(outcome),
-            UploadPreparation::Ready(prepared) => *prepared,
+            UploadPreparation::Ready(prepared) => prepared,
         };
+        // Ordinary ones follow one that is sent `once`.
+        let once = prepared.once;
+        match self.send_upload(*prepared).await? {
+            Sent::Stored(outcome) => Ok(outcome),
+            Sent::Refused(refused) if once => Err(refused.error),
+            Sent::Refused(refused) => Box::pin(self.settle_refused(*refused)).await,
+            Sent::Lost(lost) => Box::pin(self.send_anew(*lost)).await,
+        }
+    }
+    /// Send a file once more that is not there, as a new upload. That counts from now on.
+    async fn send_anew(self: &Arc<Self>, lost: Refused) -> Result<Outcome> {
+        // What someone else has created is not to be replaced if the target must be new.
+        if !lost.error.is::<multipart::Superseded>() || self.target_is_new() {
+            return Err(lost.error);
+        }
+        if self.authorization.is_some() {
+            let again = "nobody has signed for another upload; rerun the copy";
+            return Err(lost.error.context(again));
+        }
+        let (sent, unchanged) = lost.counted;
+        self.progress.bytes_done.fetch_sub(sent, Relaxed);
+        self.progress.bytes_unchanged.fetch_sub(unchanged, Relaxed);
+        let again = self.prepare_upload(lost.source, Listed::Unknown, 1, None);
+        match again.await? {
+            UploadPreparation::Finished(outcome) => Ok(outcome),
+            UploadPreparation::Ready(mut again) => {
+                // This one is looked for as well.
+                if let Some(parts) = &mut again.multipart {
+                    parts.resumed = true;
+                }
+                match self.send_upload(*again).await? {
+                    Sent::Stored(outcome) => Ok(outcome),
+                    Sent::Refused(refused) => Box::pin(self.settle_refused(*refused)).await,
+                    Sent::Lost(lost) => Err(lost.error),
+                }
+            }
+        }
+    }
+    /// Somebody else may have been faster, or an earlier attempt was stored and the answer to that
+    /// got lost. So look what is there, and go on as if it had been there at first. The refusal
+    /// alone does not prove that there is anything: a proxy or a rule of the bucket can answer the
+    /// same, and an upload can be gone because somebody has cancelled it.
+    async fn settle_refused(self: &Arc<Self>, refused: Refused) -> Result<Outcome> {
+        let (error, maybe_own) = (refused.error, refused.maybe_own);
+        let key = refused.source.key.clone();
+        if self.target_is_new() {
+            // Nothing tells who has stored it, also if it is the same: others can have wanted to be
+            // the first with this file.
+            let says = "could not be created as a new object, as something may have its name";
+            return Err(or_own(error.context(says), maybe_own));
+        }
+        let recorded = refused.recorded.as_ref();
+        let there = self.prepare_upload(refused.source, Listed::Unknown, 1, None);
+        let settled = match there.await {
+            Ok(settled) => settled,
+            // It may have been compared, and then it is not this file.
+            Err(found) if found.is::<CopyProblem>() => {
+                let error = self.args.copy_policy.if_exists == Some(crate::cli::IfExists::Error);
+                return Err(or_own(found, maybe_own && error));
+            }
+            // Syq may not be allowed to look.
+            Err(look) => {
+                let error = error.context(format!("cannot tell what is there now ({look:#})"));
+                return Err(or_own(error, maybe_own));
+            }
+        };
+        let forget_counted = || {
+            let (sent, unchanged) = refused.counted;
+            self.progress.bytes_done.fetch_sub(sent, Relaxed);
+            self.progress.bytes_unchanged.fetch_sub(unchanged, Relaxed);
+        };
+        let update = match settled {
+            // Nothing is there, or not any more.
+            UploadPreparation::Ready(mut again) if again.must_be_new => {
+                match &mut again.multipart {
+                    // It goes on with the same parts.
+                    Some(parts) if Some(&parts.upload.upload_id) == recorded => {
+                        parts.counted = true;
+                    }
+                    _ => forget_counted(),
+                }
+                return match self.send_upload(*again).await? {
+                    Sent::Stored(outcome) => Ok(outcome),
+                    Sent::Refused(again) => Err(or_own(again.error, maybe_own || again.maybe_own)),
+                    Sent::Lost(lost) => Err(lost.error),
+                };
+            }
+            // It needs other metadata, and the machine that signs knew nothing of that.
+            UploadPreparation::Ready(update) if self.authorization.is_some() => {
+                self.abort_unrecorded_preparation(&update).await;
+                return Err(or_own(error, maybe_own));
+            }
+            update => update,
+        };
+        forget_counted();
+        if let Some(upload) = recorded {
+            self.forget_upload(&key, upload).await;
+        }
+        match update {
+            UploadPreparation::Finished(outcome) => Ok(outcome),
+            UploadPreparation::Ready(update) => match self.send_upload(*update).await? {
+                Sent::Stored(outcome) => Ok(outcome),
+                Sent::Refused(refused) => Err(refused.error),
+                Sent::Lost(lost) => Err(lost.error),
+            },
+        }
+    }
+    /// Nobody needs the parts of this `upload` any more, unless another copy goes on with them. That
+    /// has the lock of their record then, or has left another record.
+    async fn forget_upload(&self, key: &str, upload: &str) {
+        let Ok(state) = State::open(&self.identity(key, "upload")) else {
+            return;
+        };
+        let saved: Option<UploadState> = state.load().ok().flatten();
+        if saved.is_some_and(|saved| saved.upload_id == upload) {
+            self.abort_unrecorded_upload(key, upload).await;
+            // A rerun finds that it is gone.
+            let _ = state.clear();
+        }
+    }
+
+    async fn send_upload(self: &Arc<Self>, prepared: PreparedUpload) -> Result<Sent> {
         if let Some(update) = &prepared.metadata_update {
             update
                 .execute_counted(
@@ -3102,7 +3286,7 @@ impl Engine {
             self.progress
                 .bytes_unchanged
                 .fetch_add(prepared.size, Relaxed);
-            return Ok(Outcome::Metadata(Some(0)));
+            return Ok(Sent::Stored(Outcome::Metadata(Some(0))));
         }
         let PreparedUpload {
             source,
@@ -3114,6 +3298,7 @@ impl Engine {
             payload,
             metadata,
             must_be_new,
+            is_new,
             once,
             multipart,
             metadata_update: _,
@@ -3127,20 +3312,31 @@ impl Engine {
             let mut slot = self.tuning.requests.acquire().await;
             sending = self.tuning.service_clock();
             let mut request = self.upload_request(&source.key, None, algorithm, checksum, &slot);
+            let maybe_stored = std::sync::atomic::AtomicBool::new(false);
+            request.maybe_stored = Some(&maybe_stored);
             if once {
                 (request.retries, request.outage) = (0, None);
+                request.others_follow = true;
             }
             let makes_room = source.kind() == ObjectKind::File && self.tuning.leaves_out_waiting();
             let payload = Attempts::new(payload, makes_room);
-            let sent = request
-                .send(
+            // An attempt that the service stores late, even after this copy, then replaces nothing.
+            // The few that do not ask first have the condition anyway.
+            let may_come_late = is_new && (size >= WITH_CONDITION || once);
+            let mut if_there = match may_come_late && self.refuses_late_uploads() {
+                true => IfThere::IsRefused,
+                false => IfThere::Replaces,
+            };
+            let sent = loop {
+                let sent = request.send(
                     async {
                         let body = request_payload(payload.look().as_ref(), &source).await?;
                         content_md5(&body, 0, size, self.go_on(None)).await
                     },
                     |content_md5: Option<String>| {
                         let (source, payload, metadata) = (&source, &payload, &metadata);
-                        slot.upload(size, None, move |report| {
+                        let only_new = must_be_new || if_there == IfThere::IsRefused;
+                        let send = move |report: super::tuning::Report| {
                             let content_md5 = content_md5.clone();
                             async move {
                                 self.check_cancelled()?;
@@ -3166,7 +3362,7 @@ impl Engine {
                                     )
                                     .set_content_md5(content_md5)
                                     .set_metadata(Some(metadata.encode()))
-                                    .set_if_none_match(must_be_new.then(|| "*".into()))
+                                    .set_if_none_match(only_new.then(|| "*".into()))
                                     .customize()
                                     .config_override(super::client::upload_config())
                                     .disable_payload_signing()
@@ -3177,17 +3373,41 @@ impl Engine {
                                     false => put.await,
                                 })
                             }
-                        })
+                        };
+                        slot.upload_file(size, if_there, send)
                     },
-                )
-                .await?
-                .map_err(client::put_error)?;
+                );
+                match sent.await? {
+                    // Somebody else was faster, or an earlier attempt at this file whose answer
+                    // got lost. This replaces either, like anything that was there before.
+                    Err(error)
+                        if if_there == IfThere::IsRefused
+                            && !once
+                            && super::tuning::fails_condition(&error) =>
+                    {
+                        if_there = IfThere::ReplacesAfterRefusal;
+                    }
+                    Err(error) if must_be_new && super::tuning::fails_condition(&error) => {
+                        let maybe_own = maybe_stored.load(Relaxed);
+                        return Ok(Sent::Refused(Box::new(Refused {
+                            source,
+                            error: client::put_error(error),
+                            maybe_own,
+                            recorded: None,
+                            counted: (0, 0),
+                        })));
+                    }
+                    sent => break sent.map_err(client::put_error)?,
+                }
+            };
             slot.completed(size);
             self.progress.add_bytes(size);
             sent.e_tag
         } else {
             let PreparedMultipart {
                 recorded,
+                counted: counts_already,
+                resumed,
                 upload,
                 uploaded,
             } = multipart.context("multipart preparation missing")?;
@@ -3206,6 +3426,9 @@ impl Engine {
                 State::without_cache()
             };
             let place = &multipart::Place::of(&source.key, &upload.upload_id);
+            let refused = OnceLock::new();
+            // How many bytes count as sent and as unchanged.
+            let counted = [0, 0].map(std::sync::atomic::AtomicU64::new);
             let result: Result<(Option<String>, i64)> = async {
                 // Storage-authorized files reopen after preparation. A reopen failure
                 // here must abort the upload when no recovery record can keep it.
@@ -3245,6 +3468,7 @@ impl Engine {
                     let (failed, twice) = (&failed, &twice);
                     let parts = &parts;
                     let (sent_before, sending) = (&sent_before, &sending);
+                    let counted = &counted;
                     // Without request checksums any precomputed value is a
                     // Content-MD5 fallback, not part of the recovery identity.
                     let checksum = checksums.get(index as usize).map(String::as_str);
@@ -3283,7 +3507,10 @@ impl Engine {
                                 }
                             };
                             if matches && *old_length == Some(length) {
-                                self.progress.bytes_unchanged.fetch_add(length, Relaxed);
+                                if !counts_already {
+                                    self.progress.bytes_unchanged.fetch_add(length, Relaxed);
+                                    counted[1].fetch_add(length, Relaxed);
+                                }
                                 return Ok(CompletedPart::builder()
                                     .part_number(number)
                                     .e_tag(etag)
@@ -3405,8 +3632,9 @@ impl Engine {
                             state.add(index + 1, &part)?;
                         }
                         slot.completed(length);
-                        if !again {
+                        if !again && !counts_already {
                             self.progress.add_bytes(length);
+                            counted[0].fetch_add(length, Relaxed);
                         }
                         Ok(CompletedPart::builder()
                             .part_number(number)
@@ -3443,6 +3671,7 @@ impl Engine {
                     // The parts' bodies checked the opened file after reading it;
                     // check the selected path too before publishing them.
                     source.open()?;
+                    let doubt = multipart::Doubt::default();
                     let complete = multipart::complete(
                         &self.client,
                         &self.options,
@@ -3450,12 +3679,16 @@ impl Engine {
                         &source.key,
                         &upload.upload_id,
                         completed.clone(),
-                        must_be_new,
+                        must_be_new.then_some(&doubt),
                     );
                     let result = self.tuning.completions.run(complete).await;
                     let unknown = multipart::lacks_a_part(&result);
                     let doubtful = twice.lock().unwrap().clone();
                     if !unknown || doubtful.is_empty() || resends == 0 {
+                        let error = result.as_ref().err().filter(|_| must_be_new);
+                        if error.is_some_and(|error| doubt.may_be_taken(error)) {
+                            let _ = refused.set(doubt.maybe_done());
+                        }
                         break result
                             .map_err(|e| client::request_error("S3 CompleteMultipartUpload", e))
                             .context("complete multipart upload; rerun the command to recover")?;
@@ -3487,8 +3720,40 @@ impl Engine {
                 self.abort_unrecorded_upload(&source.key, &upload.upload_id)
                     .await;
             }
-            let (etag, completing) = result?;
+            let (etag, completing) = match (result, refused.get()) {
+                (Err(error), Some(&maybe_own)) => {
+                    let [sent, unchanged] = counted.map(std::sync::atomic::AtomicU64::into_inner);
+                    return Ok(Sent::Refused(Box::new(Refused {
+                        source,
+                        error,
+                        maybe_own,
+                        recorded: state.has_record().then(|| upload.upload_id.clone()),
+                        counted: (sent, unchanged),
+                    })));
+                }
+                (result, _) => result?,
+            };
             state.clear()?;
+            if self.may_be_lost(resumed) {
+                let uploaded = multipart::Uploaded {
+                    key: &source.key,
+                    etag: etag.as_deref(),
+                    size,
+                    metadata: &metadata.encode(),
+                };
+                let look = multipart::is_there(&self.client, &self.options.bucket, uploaded);
+                let slot = self.tuning.requests.acquire().await;
+                if let Err(error) = slot.run(look).await {
+                    let [sent, unchanged] = counted.map(std::sync::atomic::AtomicU64::into_inner);
+                    return Ok(Sent::Lost(Box::new(Refused {
+                        source,
+                        error,
+                        maybe_own: false,
+                        recorded: None,
+                        counted: (sent, unchanged),
+                    })));
+                }
+            }
             sending = completing;
             etag
         };
@@ -3504,7 +3769,32 @@ impl Engine {
             };
             seen.uploaded(&source.key, size, etag.as_deref(), &metadata, sent);
         }
-        Ok(Outcome::Copied(size))
+        Ok(Sent::Stored(Outcome::Copied(size)))
+    }
+    /// Whether the object of an upload in parts that the service has completed may
+    /// [not be there](multipart::Superseded), and that matters. The upload may be `resumed`.
+    pub(super) fn may_be_lost(&self, resumed: bool) -> bool {
+        self.options.may_count_from_beginning() && (resumed || self.args.copy_policy.moving)
+    }
+    /// Whether the service itself refuses a new file once something has its name, and syq may
+    /// then replace that. Only the default policy does so whatever it is. The others would have
+    /// to tell an earlier attempt at the same file from what somebody else has stored.
+    fn refuses_late_uploads(&self) -> bool {
+        *self.refuses_late_uploads.get_or_init(|| {
+            // Elsewhere, syq does not look whether the service has all of a file.
+            cfg!(target_os = "linux")
+                && self.options.gateway.is_none()
+                && self.options.keeps_what_is_there()
+                && !self.args.ignore_existing
+                && !self.args.update
+                && !self.args.protects_existing_contents()
+                && self.args.selection.expressions.update.is_none()
+                && self.args.native.target_existence != Existence::New
+                // Another machine signs the requests.
+                && self.authorization.is_none()
+                // A request with Google's condition can have no headers of others.
+                && !(self.options.is_google() && self.options.has_headers())
+        })
     }
     /// Tells a long read of what this copy would send, for an upload of which
     /// a part may have `failed`, whether it is still wanted.
@@ -3700,6 +3990,7 @@ impl Engine {
                 }
             }
         }
+        let resumed = previous.is_some();
         let upload = if let Some(old) = previous {
             old
         } else {
@@ -3746,6 +4037,8 @@ impl Engine {
         };
         Ok(PreparedMultipart {
             recorded: state.has_record(),
+            counted: false,
+            resumed,
             upload,
             uploaded,
         })
@@ -7147,6 +7440,8 @@ mod tests {
             .unwrap(),
         );
         let options = args.storage.options.clone().unwrap();
+        let limit = args.transfer.bwlimit_bytes;
+        let bandwidth = (limit != 0).then(|| crate::bwlimit::BandwidthLimit::new(limit));
         let outage = Arc::new(crate::s3::outage::Outage::default());
         // Hold the memory budget constant across test hosts.
         let tuning =
@@ -7160,12 +7455,13 @@ mod tests {
         Engine {
             args,
             spelling: options.spelling(),
+            refuses_late_uploads: OnceLock::new(),
             options,
             tuning,
             client: Client::from_conf(config),
             discovered_region: None,
             progress: Progress::new(false, false, None),
-            bandwidth: None,
+            bandwidth,
             upload_keys: OnceLock::new(),
             empty_destination: OnceLock::new(),
             discovery: OnceLock::new(),
@@ -7199,6 +7495,54 @@ mod tests {
         }
     }
 
+    /// Only where the service refuses late ones, and where syq may replace whatever is there.
+    #[test]
+    fn new_files_can_come_twice_only_where_that_does_no_harm() {
+        use crate::s3::authorization;
+        let google = "--s3-endpoint=https://storage.googleapis.com";
+        for (extra, may) in [
+            (&[][..], true),
+            (&["--if-exists=update"], true),
+            (&["--compare=hash"], true),
+            (&["--s3-endpoint=https://t3.storage.dev"], true),
+            (&["--s3-endpoint=https://a.r2.cloudflarestorage.com"], true),
+            (&[google], true),
+            // These judge what is there.
+            (&["--if-exists=update-if-older"], false),
+            (&["--if-exists=keep"], false),
+            (&["--if-exists=error"], false),
+            (&["--if-exists=error-if-different"], false),
+            (&["--copy-if=src.size > dst.size"], false),
+            // Google takes its own condition only without headers of others.
+            (
+                &[google, "--s3-header=x-amz-request-payer: requester"],
+                false,
+            ),
+            // Nobody knows whether these refuse any.
+            (&["--s3-endpoint=https://s3.example.com"], false),
+            (
+                &["--s3-endpoint=https://s3.eu-central-003.backblazeb2.com"],
+                false,
+            ),
+        ] {
+            let copy = ["cp", "file", "--to", "s3://bucket", "--as", "key"];
+            let copy = engine(&[&copy[..], extra].concat());
+            let may = may && cfg!(target_os = "linux");
+            assert_eq!(copy.refuses_late_uploads(), may, "{extra:?}");
+        }
+        for to in ["--as-new", "--into-new"] {
+            let copy = engine(&["cp", "file", "--to", "s3://bucket", to, "key"]);
+            assert!(!copy.refuses_late_uploads(), "{to}");
+        }
+        let mut copy = engine(&["cp", "file", "--to", "s3://bucket", "--as", "key"]);
+        let request = authorization::request_for(&copy.args, &copy.options).unwrap();
+        let configuration = authorization::Signer::fixture(request).configuration;
+        let (local, _remote) = std::os::unix::net::UnixStream::pair().unwrap();
+        let signer = authorization::Authorization::new("bucket".into(), configuration, local);
+        copy.authorization = Some(Arc::new(signer));
+        assert!(!copy.refuses_late_uploads());
+    }
+
     #[test]
     fn only_a_complete_plan_of_tiny_named_files_can_change_reuse() {
         let object = Object {
@@ -7209,6 +7553,7 @@ mod tests {
             metadata: None,
             checksums: Default::default(),
             mtime: 10,
+            revision: None,
         };
         let job = Download {
             kind: ObjectKind::File,
@@ -7408,6 +7753,7 @@ mod tests {
             last_modified: Some((1, 0)),
             etag: Some("0".repeat(32)),
             storage_class: None,
+            revision: None,
         });
         assert!(seen.unknown("p/file").is_some());
         (Arc::new(seen), directory)
@@ -7583,6 +7929,7 @@ mod tests {
             metadata: None,
             checksums: Default::default(),
             mtime: 1,
+            revision: None,
         };
         let metadata = object.metadata_or_plain();
         let validation = (&metadata, None, Default::default());
@@ -8015,6 +8362,70 @@ mod tests {
         assert_eq!(service.0.load(Relaxed), 5);
     }
 
+    /// Somebody else has just stored "same" under any name.
+    #[derive(Debug, Clone, Default)]
+    struct StoredMeanwhile(Arc<std::sync::Mutex<Vec<String>>>);
+    impl HttpConnector for StoredMeanwhile {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            let copies = request.headers().get("x-amz-copy-source").is_some();
+            let method = request.method();
+            let (status, body) = match method {
+                "PUT" if copies => (200u16, "<CopyObjectResult></CopyObjectResult>"),
+                "PUT" => (412, "<Error><Code>PreconditionFailed</Code></Error>"),
+                "GET" if request.uri().contains("tagging") => (200, "<Tagging></Tagging>"),
+                "GET" => (200, "same"),
+                _ => (200, ""),
+            };
+            let does = if copies { "copy" } else { method };
+            self.0.lock().unwrap().push(does.to_owned());
+            let body = aws_smithy_types::body::SdkBody::from(body);
+            let mut answer = HttpResponse::new(status.try_into().unwrap(), body);
+            if matches!(method, "HEAD" | "GET") && !request.uri().contains("tagging") {
+                let fields = answer.headers_mut();
+                fields.insert("content-length", "4");
+                fields.insert("etag", "\"etag\"");
+                fields.insert("last-modified", "Sun, 13 Sep 2020 12:26:40 GMT");
+            }
+            HttpConnectorFuture::ready(Ok(answer))
+        }
+    }
+
+    /// A machine that signs has approved the upload, and no change of what turns up meanwhile.
+    #[tokio::test]
+    async fn only_who_signs_can_change_what_turns_up_meanwhile() {
+        use crate::s3::authorization;
+        let temp = crate::test_support::tempdir().unwrap();
+        let path = temp.path().join("source");
+        std::fs::write(&path, b"same").unwrap();
+        let copy = ["cp", path.to_str().unwrap(), "--to", "s3://bucket"];
+        let how = ["--if-exists=error-if-different", "--copy-metadata=mtime"];
+        for signed_elsewhere in [false, true] {
+            let mut engine = engine(&[&copy[..], &["--as", "object"], &how].concat());
+            let service = StoredMeanwhile::default();
+            engine.client = client::throttling_tests::client(service.clone());
+            if signed_elsewhere {
+                let request = authorization::request_for(&engine.args, &engine.options).unwrap();
+                let signer = authorization::Signer::fixture(request).configuration;
+                let (local, _) = std::os::unix::net::UnixStream::pair().unwrap();
+                let signer = authorization::Authorization::new("bucket".into(), signer, local);
+                engine.authorization = Some(Arc::new(signer));
+            }
+            let plan = local::upload_plan(&engine.args).unwrap();
+            let source = plan.sources.into_iter().next().unwrap();
+            let engine = Arc::new(engine);
+            let prepared = engine.prepare_upload(source, Listed::Absent, 1, None).await;
+            let ends = engine.execute_upload(prepared.unwrap()).await;
+            let says = ends.err().map(|error| format!("{error:#}"));
+            let requests = service.0.lock().unwrap();
+            let copies = requests.iter().any(|request| request == "copy");
+            assert_eq!(copies, !signed_elsewhere, "{requests:?} {says:?}");
+            let refused = says
+                .as_ref()
+                .map(|says| says.contains("PreconditionFailed"));
+            assert_eq!(refused, signed_elsewhere.then_some(true), "{says:?}");
+        }
+    }
+
     #[tokio::test]
     async fn a_full_descriptor_budget_reopens_the_file_under_the_request_permit() {
         let temp = crate::test_support::tempdir().unwrap();
@@ -8092,6 +8503,7 @@ mod tests {
                 last_modified: Some((1000, 0)),
                 etag: Some("etag".into()),
                 storage_class: None,
+                revision: None,
             }));
         }
         assert!(engine.seen.set(seen.into()).is_ok());
@@ -8139,6 +8551,7 @@ mod tests {
                     last_modified: Some((1000, 0)),
                     etag: Some("etag".into()),
                     storage_class: None,
+                    revision: None,
                 }));
             }
             assert!(engine.seen.set(seen.into()).is_ok());
@@ -8221,6 +8634,7 @@ mod tests {
                 metadata: None,
                 checksums: Default::default(),
                 mtime: 10,
+                revision: None,
             };
             seen.found_same(&source.key, Some(&object), &source.meta, 1000);
         }
@@ -8228,12 +8642,23 @@ mod tests {
         assert_eq!(expected("--prune").await.0, 10);
         std::fs::remove_dir_all(records).unwrap();
 
-        // A few large files among them change nothing. Without small ones, fewer are
-        // in progress at once.
+        // A few large files among them change nothing. Without small ones, there are as many
+        // as a fast path takes at once.
         add(300..301, 20 << 20);
         assert_eq!(expected("--no-progress").await.0, 256);
         add(0..300, 2 << 20);
-        assert_eq!(expected("--no-progress").await.0, 32);
+        assert_eq!(expected("--no-progress").await.0, 165);
+        for extra in [
+            "--s3-endpoint=https://t3.storage.dev",
+            "--performance-tuning=s3-part-size=5M",
+            "--resource-limits=bandwidth=100M",
+        ] {
+            assert_eq!(expected(extra).await.0, 32, "{extra}");
+        }
+        add(0..300, 30 << 20);
+        for extra in ["--no-progress", "--performance-tuning=s3-part-size=64M"] {
+            assert_eq!(expected(extra).await.0, 32, "{extra}");
+        }
     }
 
     /// Parts of other files may be ahead of it for as long as their storage
@@ -8475,6 +8900,7 @@ mod tests {
                         md5: None,
                     },
                     mtime: 10,
+                    revision: None,
                 }
             };
         let engine_with = |extra: &[&str]| {

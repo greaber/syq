@@ -337,6 +337,9 @@ impl<W: Write> Finder<'_, W> {
                 ))
                 .await;
         }
+        if self.unlimited && !self.fixed {
+            self.requests.expect_pages();
+        }
         let mut pattern = pattern;
         let mut concurrency = self.concurrency;
         let mut ordered = true;
@@ -1030,6 +1033,10 @@ impl<W: Write> Store for Paced<'_, '_, '_, W> {
         self.state.finder.requests.round_trip()
     }
 
+    fn unused(&self) -> usize {
+        self.state.finder.requests.unused()
+    }
+
     fn may_tell_order(&self) -> bool {
         let finder = self.state.finder;
         finder.unlimited
@@ -1103,6 +1110,7 @@ mod tests {
             last_modified: None,
             etag: Some("abc".into()),
             storage_class: Some(aws_sdk_s3::types::ObjectStorageClass::Standard),
+            revision: None,
         };
         let policy = Policy::compile_listing(Some("etag = 'abc' and storage_class = 'STANDARD' and has_s3_tag('x') and s3_meta('y') = 'v'")).unwrap();
         let check = |meta, tags| select_object(&policy, &entry, b"logs/a", None, meta, tags);
@@ -1128,6 +1136,7 @@ mod tests {
             last_modified: None,
             etag: None,
             storage_class: None,
+            revision: None,
         };
         let need = |text: &str| {
             let policy = Policy::compile_listing(Some(text)).unwrap();

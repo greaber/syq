@@ -2596,7 +2596,10 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             }
             mut other => {
                 #[cfg(debug_assertions)]
-                hold_for_test(&other)?;
+                {
+                    record_for_test(&other)?;
+                    hold_for_test(&other)?;
+                }
                 let resp = if let Some(source) = source_permit.as_ref().filter(|_| {
                     matches!(other, Request::FileHash { .. } | Request::FileHashBatch(_))
                 }) {
@@ -3165,6 +3168,18 @@ fn is_kind_for_test(variable: &str, request: &Request) -> bool {
         "apply" => matches!(request, Request::Apply { .. }),
         _ => false,
     }
+}
+
+/// Record the name of every request.
+#[cfg(debug_assertions)]
+fn record_for_test(request: &Request) -> Result<()> {
+    const VARIABLE: &str = "SYQ_TEST_RECEIVED_REQUESTS";
+    if std::env::var_os(VARIABLE).is_some() {
+        let request = format!("{request:?}");
+        let name = request.split(|it: char| !it.is_alphanumeric()).next();
+        crate::fsops::record_test_event(VARIABLE, format_args!("{}", name.unwrap_or_default()))?;
+    }
+    Ok(())
 }
 
 /// Hold the first request of a kind before it takes effect, as slow storage

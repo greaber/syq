@@ -149,14 +149,39 @@ async fn reads_what_the_sdk_reads() {
         page("", OBJECT, LAST).replace("<ListBucketResult ", "<ListBucketResult xmlns:x=\"b\" "),
         page("", OBJECT, LAST) + "\n",
         page("", OBJECT, LAST).replace("\"?>", "\" standalone=\"yes\"?>"),
-        // Google Cloud Storage.
-        "<?xml version='1.0' encoding='UTF-8'?><ListBucketResult xmlns='http://doc.s3.amazonaws.com/2006-03-01'><Name>b</Name><Prefix>p%2F</Prefix><MaxKeys>1000</MaxKeys><EncodingType>url</EncodingType><IsTruncated>false</IsTruncated><Contents><Key>p%2Fa</Key><Generation>1767225600000000</Generation><MetaGeneration>1</MetaGeneration><LastModified>2027-01-01T08:00:00.123Z</LastModified><ETag>\"0123456789abcdef0123456789abcdef\"</ETag><Size>4</Size></Contents><KeyCount>1</KeyCount></ListBucketResult>".to_owned(),
     ];
     for document in &read {
         let expected = by_sdk(document).await;
         assert!(expected.is_some(), "{document}");
         for piece in [1, 7, 100, 1 << 20] {
             assert_eq!(by_reader(document, piece), expected, "{piece}: {document}");
+        }
+    }
+}
+
+/// Google Cloud Storage tells more than others, which the SDK leaves out.
+#[tokio::test]
+async fn reads_which_revision_google_tells() {
+    let document = "<?xml version='1.0' encoding='UTF-8'?><ListBucketResult xmlns='http://doc.s3.amazonaws.com/2006-03-01'><Name>b</Name><Prefix>p%2F</Prefix><MaxKeys>1000</MaxKeys><EncodingType>url</EncodingType><IsTruncated>false</IsTruncated><Contents><Key>p%2Fa</Key><Generation>1767225600000000</Generation><MetaGeneration>1</MetaGeneration><LastModified>2027-01-01T08:00:00.123Z</LastModified><ETag>\"0123456789abcdef0123456789abcdef\"</ETag><Size>4</Size></Contents><KeyCount>1</KeyCount></ListBucketResult>";
+    let revision = "<Generation>1767225600000000</Generation><MetaGeneration>1</MetaGeneration>";
+    for (text, read) in [
+        (revision, Some(Revision::new("1767225600000000", "1"))),
+        ("<Generation>5</Generation>", None),
+        ("<MetaGeneration>1</MetaGeneration>", None),
+        ("", None),
+    ] {
+        let document = document.replace(revision, text);
+        let expected = by_sdk(&document).await;
+        for piece in [1, 7, 100, 1 << 20] {
+            let listed = by_reader(&document, piece).unwrap();
+            let object = listed.objects.get(0);
+            assert_eq!(object.revision, read, "{text}");
+            let other = Object {
+                revision: None,
+                ..object
+            };
+            let objects = [other.entry()].into_iter().collect();
+            assert_eq!(Some(Listed { objects, ..listed }), expected, "{text}");
         }
     }
 }
@@ -290,6 +315,9 @@ async fn tells_what_a_page_has_as_it_comes() {
             .iter()
             .all(|some| some.more == more && some.objects.len() >= ENOUGH));
         assert!(rest.told > 900 && rest.next.is_some() == more);
+        // That of the next page comes with the first of them, if it is there by then.
+        assert_eq!(told[0].next, rest.next);
+        assert!(told[1..].iter().all(|some| some.next.is_none()));
         let expected: Vec<_> = expected.iter().map(|object| object.entry()).collect();
         assert!(expected.len() == 1000 && entries(&told, &rest) == expected);
     }

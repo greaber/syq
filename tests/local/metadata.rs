@@ -3707,3 +3707,74 @@ fn an_itemized_owner_difference_is_explained_when_the_owner_will_be_kept() {
         assert_eq!(fs::metadata(&target).unwrap().uid(), uid);
     }
 }
+
+/// A copy does not ask the receiver to change an owner or a group that it cannot set, for
+/// files, and with comparing also for directories. Such a request would fail here.
+#[cfg(debug_assertions)]
+#[test]
+fn nothing_is_requested_for_an_owner_that_cannot_be_set() {
+    let Some(source) = tree_of_another_user() else {
+        return;
+    };
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    let mut files = Vec::new();
+    let mut left = vec![source.clone()];
+    while let Some(path) = left.pop() {
+        for entry in fs::read_dir(&path).unwrap() {
+            let entry = entry.unwrap();
+            match entry.file_type().unwrap() {
+                kind if kind.is_dir() => left.push(entry.path()),
+                kind if kind.is_file() => files.push(entry.path()),
+                _ => {}
+            }
+        }
+    }
+    let file = files[files.len() / 2].file_name().unwrap();
+    // macOS does not say which groups an account is in.
+    let what = match cfg!(target_os = "linux") {
+        true => &["-a"][..],
+        false => &["-rlt", "-o"],
+    };
+    for remote in [false, true] {
+        let dst = t.path(if remote { "far" } else { "near" });
+        let copy = |fails: &std::ffi::OsStr| {
+            let from = format!("{}/", source.display());
+            let to = match remote {
+                true => format!("host:{}/", dst.display()),
+                false => format!("{}/", dst.display()),
+            };
+            let mut args = vec!["rsync"];
+            args.extend(what);
+            args.extend([&from, &to].map(String::as_str));
+            match remote {
+                true => {
+                    args.extend(["--rsync-path", env!("CARGO_BIN_EXE_syq")]);
+                    remote_syq_command(&t, &rsh, &args[1..])
+                }
+                false => {
+                    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+                    command.args(&args);
+                    command
+                }
+            }
+            .env("SYQ_TEST_FAIL_SETMETA", fails)
+            .run()
+            .unwrap()
+        };
+        assert_output_ok(&copy(std::ffi::OsStr::new("")));
+        let again = copy(file);
+        assert_output_ok(&again);
+        let said = String::from_utf8_lossy(&again.stdout);
+        assert!(said.contains("transferred 0 files"), "{said}");
+        assert!(said.contains("owner kept on"), "{said}");
+        // It is requested for another change, and fails then.
+        for file in files.iter().filter(|it| it.file_name() == Some(file)) {
+            let copied = dst.join(file.strip_prefix(&source).unwrap());
+            fs::set_permissions(copied, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let changed = copy(file);
+        let fails = changed.status.code() == Some(23);
+        assert_eq!(fails, what == ["-a"], "{remote}: {changed:?}");
+    }
+}

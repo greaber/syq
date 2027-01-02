@@ -40,13 +40,13 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::atomic::AtomicBool, time::Duration};
 #[cfg(test)]
 pub(super) mod for_tests {
-    pub(in crate::s3) use super::transport::{certified, http_client_for, Doubled, NoAnswer};
+    pub(in crate::s3) use super::transport::{certified, http_client_for};
 }
 use transport::http_client_for;
 pub(super) use transport::{
-    callback_request, is_shortage, let_close, open_to, part_try, pile_up, shares_header,
-    shares_upload, source_metadata, used, waited_longest, whole_object, Ahead, Cost, Socket,
-    Waited,
+    callback_request, is_shortage, let_close, open_to, pile_up, shares_header, shares_upload,
+    source_metadata, upload_try, used, waited_longest, whole_object, Ahead, Answers, Cost, Doubled,
+    Next, NoAnswer, Socket, Waited,
 };
 #[cfg(test)]
 pub(super) use transport::{client_with, http_client, left};
@@ -1233,6 +1233,7 @@ pub(super) struct Object {
     pub metadata: Option<Metadata>,
     pub checksums: super::checksum::ProviderChecksums,
     pub mtime: i64,
+    pub revision: Option<super::google::Revision>,
 }
 pub(super) fn is_directory_marker(key: &str, size: u64) -> bool {
     size == 0 && key.ends_with('/')
@@ -1607,6 +1608,7 @@ pub(super) fn from_head(
         metadata,
         checksums: super::checksum::ProviderChecksums::from_head(output),
         mtime: output.last_modified().map_or(0, |t| t.secs()),
+        revision: super::google::Revision::told(output.expiration()),
     })
 }
 
@@ -2124,8 +2126,10 @@ pub(super) async fn list_limited(
         goes_on: AtomicBool,
         disordered: AtomicBool,
         last: Option<std::sync::Mutex<std::collections::HashMap<String, String>>>,
-        /// Whether copies can have begun.
+        /// Whether copies can have begun, and whether its pages have connections of their own
+        /// even before that.
         began: AtomicBool,
+        apart: bool,
     }
     impl Checked<'_> {
         /// Note a page of objects, which goes on at `token` or starts after
@@ -2187,6 +2191,10 @@ pub(super) async fn list_limited(
         fn round_trip(&self) -> Option<std::time::Duration> {
             self.ahead?.round()
         }
+        fn unused(&self) -> usize {
+            // Otherwise they are for what comes after it, such as uploads.
+            self.ahead.filter(|_| self.apart).map_or(0, Ahead::unused)
+        }
         async fn page(
             &self,
             prefix: &str,
@@ -2239,6 +2247,9 @@ pub(super) async fn list_limited(
                             // Copies can begin with these before the request
                             // finishes. A limited listing already has its slot.
                             self.goes_on.store(true, Relaxed);
+                            if let Some(ahead) = self.ahead.filter(|_| !more.more) {
+                                ahead.no_more_pages();
+                            }
                             let _ = begun.send(more);
                         }
                         keys = &mut keys => {
@@ -2312,9 +2323,9 @@ pub(super) async fn list_limited(
                 Some(slots) => Some(slots.acquire().await?),
                 None => None,
             };
-            let began = self.began.load(Relaxed);
+            let apart = self.apart || self.began.load(Relaxed);
             let page = async {
-                match began {
+                match apart {
                     true => transport::apart(page).await,
                     false => page.await,
                 }
@@ -2365,6 +2376,7 @@ pub(super) async fn list_limited(
         disordered: AtomicBool::new(false),
         last: each.is_some().then(Default::default),
         began: AtomicBool::new(false),
+        apart: false,
     };
     let mut given = Given {
         each,
@@ -2415,6 +2427,9 @@ pub(super) async fn list_limited(
     if !store.starts.after.is_empty() {
         plan = None;
     }
+    store.apart = given.each.is_some() && store.order.is_some() && concurrency > 1;
+    let kept = ahead.filter(|_| store.apart);
+    let _kept = kept.map(|ahead| ahead.keep_for_pages(concurrency - 1));
     let mut ahead = again
         && places.is_some()
         && plan.is_none()
@@ -2624,6 +2639,7 @@ pub(super) fn from_get(
         metadata: Metadata::decode(output.metadata())?,
         checksums: Default::default(),
         mtime: output.last_modified().map_or(0, |t| t.secs()),
+        revision: super::google::Revision::told(output.expiration()),
     };
     check_marker_kind(key, size, object.metadata.as_ref())?;
     Ok(object)
@@ -3193,6 +3209,7 @@ mod tests {
                     last_modified: None,
                     etag: None,
                     storage_class: None,
+                    revision: None,
                 };
                 assert!(given.offer(entry, "p/", true).unwrap().is_none());
             }
@@ -3233,6 +3250,7 @@ mod tests {
                 last_modified: None,
                 etag: None,
                 storage_class: None,
+                revision: None,
             };
             given.offer(entry, "", offers).map(|left| left.is_none())
         };

@@ -1,5 +1,8 @@
 //! Send one upload body, a PutObject or an UploadPart, with syq's own retries.
-use super::checksum::{self, Algorithm};
+use super::{
+    checksum::{self, Algorithm},
+    client::Next,
+};
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use std::{
@@ -16,6 +19,10 @@ pub(super) struct Upload<'a> {
     /// MD5, if known, to send when the destination requires one.
     pub checksum: Option<&'a str>,
     pub retries: u32,
+    /// If all of these have failed, the copy sends it in another way.
+    pub others_follow: bool,
+    /// Set once one of these has failed that the service [may have stored](may_be_stored).
+    pub maybe_stored: Option<&'a AtomicBool>,
     /// Set once Content-MD5 fixed a rejection, so later uploads send it.
     pub content_md5: &'a AtomicBool,
     pub outage: Option<&'a super::outage::Outage>,
@@ -28,6 +35,21 @@ pub(super) struct Upload<'a> {
     /// before the next attempt ends early once the copy is cancelled, so the
     /// copy can still abort its uploads.
     pub cancel: Option<(&'a AtomicBool, &'a tokio::sync::Notify)>,
+}
+
+/// Whether to send an upload again after this error. AWS asks for it as well if somebody else has
+/// done something to the same name at the same moment, and then has stored nothing.
+pub(super) fn goes_again<E: ProvideErrorMetadata>(error: &SdkError<E, HttpResponse>) -> bool {
+    let conflict = "ConditionalRequestConflict";
+    super::transfer::retryable(error) || error.code() == Some(conflict)
+}
+
+/// Whether the service may have done what a request asks for, although that failed with this
+/// error: nobody knows its answer, or it has failed itself. AWS has stored some objects that it
+/// refused with HTTP 503.
+pub(super) fn may_be_stored<E>(error: &SdkError<E, HttpResponse>) -> bool {
+    let answer = error.raw_response();
+    answer.is_none_or(|answer| answer.status().is_server_error())
 }
 
 impl Upload<'_> {
@@ -89,10 +111,14 @@ impl Upload<'_> {
                 .algorithm
                 .header(Algorithm::Md5, self.checksum)
                 .or_else(|| fallback.clone());
-            let part = self
-                .part
-                .map(|_| (attempt, waited || attempt == self.retries));
-            let call = super::client::part_try(part, send(header));
+            let next = match attempt < self.retries {
+                _ if self.others_follow => Next::OtherWay,
+                true => Next::Retries,
+                false => Next::Nothing,
+            };
+            // A copy that fails is worse than a long wait.
+            let patience = waited || next == Next::Nothing;
+            let call = super::client::upload_try((attempt, patience), next, send(header));
             let result = match self.slot {
                 Some(slot) => slot.run(call).await?,
                 None => call.await?,
@@ -134,9 +160,12 @@ impl Upload<'_> {
                 // One more such wait is worth it, as just this one may be lost.
                 Err(e)
                     if attempt < self.retries
-                        && super::transfer::retryable(&e)
+                        && goes_again(&e)
                         && !(waited && super::client::waited_longest(&e)) =>
                 {
+                    if let Some(maybe) = self.maybe_stored.filter(|_| may_be_stored(&e)) {
+                        maybe.store(true, Relaxed);
+                    }
                     self.wait(super::retry::error_delay(attempt, &e)).await;
                     waited |= super::client::waited_longest(&e);
                     attempt += 1;
@@ -178,6 +207,8 @@ pub(super) mod tests {
             algorithm: Algorithm::None,
             checksum: None,
             retries: 2,
+            others_follow: false,
+            maybe_stored: None,
             content_md5: flag,
             outage: Some(outage),
             parts: None,
@@ -210,10 +241,10 @@ pub(super) mod tests {
         assert_eq!(result.unwrap_err().code(), Some("BadDigest"));
     }
 
-    /// A part has longer each time, and the last time as long as any.
+    /// An upload has longer each time, and the last time as long as any.
     #[tokio::test(start_paused = true)]
-    async fn each_try_at_a_part_knows_how_many_have_failed() {
-        use crate::s3::client::for_tests::{Doubled, NoAnswer};
+    async fn each_try_knows_how_many_have_failed() {
+        use crate::s3::client::{Doubled, NoAnswer};
         use aws_smithy_runtime_api::client::result::ConnectorError;
         use std::time::Duration;
         /// What the service does with a try.
@@ -225,34 +256,31 @@ pub(super) mod tests {
             Waits(u64),
         }
         use Does::*;
-        let last = Some(u32::MAX);
+        let last = u32::MAX;
         let (flag, outage) = (AtomicBool::new(false), Default::default());
-        for (part, retries, does, known) in [
-            (Some(1), 2, &[Fails; 3][..], &[Some(0), Some(1), last][..]),
-            (Some(1), 2, &[Waits(300); 3], &[Some(0), Some(1), last]),
-            (Some(1), 0, &[Fails], &[last]),
-            (None, 1, &[Fails; 2], &[None; 2]),
+        let cases = [
+            (2, &[Fails; 3][..], &[0, 1, last][..]),
+            (2, &[Waits(300); 3], &[0, 1, last]),
+            (0, &[Fails], &[last]),
             // The longest time is in vain twice at most. Other errors have their usual retries.
-            (Some(1), 10, &[Waits(1200); 2], &[Some(0), last]),
+            (10, &[Waits(1200); 2], &[0, last]),
             (
-                Some(1),
                 4,
                 &[Fails, Waits(1200), Fails, Waits(1200)],
-                &[Some(0), Some(1), last, last],
+                &[0, 1, last, last],
             ),
             (
-                Some(1),
                 4,
                 &[Waits(1200), Fails, Fails, Stores],
-                &[Some(0), last, last, last],
+                &[0, last, last, last],
             ),
-            (
-                Some(1),
-                2,
-                &[Waits(1200), Fails, Fails],
-                &[Some(0), last, last],
-            ),
-        ] {
+            (2, &[Waits(1200), Fails, Fails], &[0, last, last]),
+        ];
+        // Parts and whole files.
+        let both = [Some(1), None]
+            .into_iter()
+            .flat_map(|part| cases.map(|case| (part, case)));
+        for (part, (retries, does, known)) in both {
             let upload = Upload {
                 part,
                 retries,
@@ -260,9 +288,11 @@ pub(super) mod tests {
             };
             let tries = std::sync::Mutex::new(Vec::new());
             let send = |_| async {
-                let doubled = Doubled::current().map(|Doubled(doubled)| doubled);
+                let Doubled(doubled) = Doubled::current().unwrap();
                 let mut tries = tries.lock().unwrap();
                 tries.push(doubled);
+                let more = tries.len() <= retries as usize;
+                assert_eq!(Next::current() == Next::Retries, more);
                 Ok(match does[tries.len() - 1] {
                     Stores => Ok(()),
                     Fails => Err(error(503, "SlowDown")),
@@ -276,6 +306,36 @@ pub(super) mod tests {
             let sent = upload.send(async { unreachable!() }, send).await.unwrap();
             assert_eq!(sent.is_ok(), matches!(does.last(), Some(Stores)));
             assert_eq!(*tries.lock().unwrap(), known);
+        }
+        // If the copy has another way, the last try does not take as long as any.
+        let upload = Upload {
+            retries: 0,
+            others_follow: true,
+            ..upload(&flag, &outage)
+        };
+        let send = |_| async {
+            let knows = (Doubled::current(), Next::current());
+            assert_eq!(knows, (Some(Doubled(0)), Next::OtherWay));
+            Ok(Err::<(), _>(error(503, "SlowDown")))
+        };
+        let sent = upload.send(async { unreachable!() }, send).await.unwrap();
+        assert!(sent.is_err());
+    }
+
+    /// Somebody else can have done something to the same name at the same moment.
+    #[tokio::test(start_paused = true)]
+    async fn a_conflict_has_the_usual_retries() {
+        let (flag, outage) = (AtomicBool::new(false), Default::default());
+        for (code, attempts) in [("ConditionalRequestConflict", 3), ("InvalidBucketState", 1)] {
+            let sent = std::sync::atomic::AtomicUsize::new(0);
+            let send = |_| async {
+                sent.fetch_add(1, Relaxed);
+                Ok(Err::<(), _>(error(409, code)))
+            };
+            let upload = upload(&flag, &outage);
+            let result = upload.send(async { unreachable!() }, send).await.unwrap();
+            assert!(result.is_err());
+            assert_eq!(sent.load(Relaxed), attempts, "{code}");
         }
     }
 

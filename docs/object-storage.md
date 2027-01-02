@@ -127,17 +127,17 @@ service stops answering. A request other than an upload counts as failed, and is
 retried, when the service sends nothing for 60 seconds; a copy inside the
 service, or the request that completes a multipart upload, may take 10 minutes
 to answer. The service may take any time to answer an upload in a single
-request. That one is retried if its connection is dead, for example because your
-computer changed networks. That can take a quarter of an hour to notice; if you
-don't want to wait, interrupt the copy and rerun the command. If the service
-accepts a connection, but doesn't go on to set up encryption within a second,
-syq opens another one beside it, or several one after another. A transfer that
-keeps making progress has no time limit. If 8 requests in a row still fail, syq
-stops; rerun the command once the service is back. If the service refuses
-requests (HTTP 429 or 503), syq first gives it about a minute to answer any
-other. That time grows with the number of retries. In an upload or a download,
-one object that the service can't store or read doesn't stop the others by
-itself, however many parts it has.
+request, except for some [new files](#late-uploads). That one is retried if its
+connection is dead, for example because your computer changed networks. That can
+take a quarter of an hour to notice; if you don't want to wait, interrupt the
+copy and rerun the command. If the service accepts a connection, but doesn't go
+on to set up encryption within a second, syq opens another one beside it, or
+several one after another. A transfer that keeps making progress has no time
+limit. If 8 requests in a row still fail, syq stops; rerun the command once the
+service is back. If the service refuses requests (HTTP 429 or 503), syq first
+gives it about a minute to answer any other. That time grows with the number of
+retries. In an upload or a download, one object that the service can't store or
+read doesn't stop the others by itself, however many parts it has.
 
 syq sends a part of a multipart upload again if the service has all of it, but
 doesn't answer for four times as long as usual, and at least 30 seconds. It
@@ -196,9 +196,38 @@ of it and takes much longer than usual to answer. An upload can send up to an
 eighth more data that way. If the service then can't complete it with one of
 these parts, syq sends them again, twice at most.
 
-Some services charge for these requests, but none of them is one of the retries.
-There are none with `--s3-retries 0`, a bandwidth limit or a fixed
-[request count](tuning.md#s3-copies).
+<a id="late-uploads"></a>
+
+Now and then, a service has all of a file but never answers. If a copy to AWS,
+Cloudflare R2, Google Cloud Storage or Tigris only waits for such files, syq may
+send them a second time: after four times as long as usual, and at least a
+second, or after 5 seconds if it doesn't know what's usual. If there's still no
+answer, the file counts as failed after as long as a [part](#retries), and the
+usual retries follow. With `--s3-retries 0`, it fails for good.
+
+This is only for files that the destination doesn't have and that take a single
+request, with the default, `--if-exists update`. They must have at least 64 KiB,
+unless they're among the few small files that syq [sends without asking
+first](#filesystem-differences). It needs Linux, and isn't used with
+`--copy-if`, `--as-new`, `--into-new`, `--auth-from`, an SSH helper, or headers
+of your own for Google. All other files wait for their answer without a limit.
+
+An upload that syq sends again, for example after a broken connection, can
+arrive twice, and the second time after the copy. It then replaces what someone
+has stored there since, or brings back an object that someone has deleted.
+
+These second attempts hardly add to that, as syq tells the service to store such
+a file only if nothing has its name (`If-None-Match: *`). Tigris checks that
+reliably only within one region. If something has the name by then, which can be
+the first attempt, syq may send the file once more without that condition and
+replace it, like any object that was there before. A versioned bucket keeps one
+more version.
+
+There is no limit for second requests that help. What files and parts send in
+vain stays within an eighth of the data, plus one file. Some services charge for
+these requests, and they don't count as retries. Nothing is sent beside another
+attempt with `--s3-retries 0`, a bandwidth limit or a fixed [request
+count](tuning.md#s3-copies).
 
 When a service refuses requests because there are too many (HTTP 429 or 503),
 syq finds how many it accepts, keeps to about that many, and tries a few more
@@ -427,8 +456,7 @@ with one HEAD request for the bucket itself.
   with `--auth-from`, `--compare hash`, `--integrity-checking`, `--copy-if`,
   `--only-existing` or any `--if-exists` other than `update`, and `syq mv`,
   look at each object. So does the first repeat after an upload with
-  `--copy-metadata`, and on Google Cloud Storage each copy with that option:
-  if only an object's metadata changes there, listings don't show it.
+  `--copy-metadata`.
 
   To save time over long distances, a repeated copy of a directory with 500
   objects or more asks for its directories' listings at the same time. On AWS,
@@ -454,10 +482,14 @@ with one HEAD request for the bucket itself.
   someone else replaces after syq has listed it, or that the listing doesn't
   show as replaced yet; the next copy does. If someone else stores the same
   contents with other metadata within seconds of syq's own upload, later copies
-  can miss that too. A repeated copy doesn't report an object that you may no
-  longer read while it stays the same. Once it changes, a download reports it.
+  can miss that too. In a Google bucket with a hierarchical namespace, they can
+  also miss new metadata after someone has renamed one folder to the name of
+  another. That takes a file with the same name and contents in both folders,
+  which Google created in the same microsecond. A repeated copy doesn't report an
+  object that you may no longer read while it stays the same. Once it changes, a
+  download reports it.
   An upload replaces it if your file changed. What syq remembers is in
-  `~/.cache/syq/s3-seen/`, which holds 112 bytes per object and the names of
+  `~/.cache/syq/s3-seen/`, which holds 120 bytes per object and the names of
   some directories and objects, and which you can delete.
 - **Updates:** `--if-exists=keep`, `error` and `error-if-different`, `--as-new`,
   and `--into-new` also keep an object that another program creates during the
@@ -465,21 +497,30 @@ with one HEAD request for the bucket itself.
   each object only if nothing is there. Whether and how reliably it checks that
   is up to the service, and can differ between uploads and copies inside the
   service, within or between buckets. Without the check, syq's object replaces
-  the other one. See
-  [New objects on Google Cloud Storage](#new-objects-on-google-cloud-storage)
-  for what is different there. Backblaze B2 has no way to create a file only if
-  nothing is there yet, so syq refuses these options there.
-  `--if-exists=update-if-older` compares stored file times, falling back to S3
-  Last-Modified, which is the upload time rather than the file's age.
-  `--in-place` is unsupported.
+  the other one. If an upload gets no answer and its retry finds an object, that
+  can be syq's own. `error-if-different` then [compares it as
+  usual](copy-files.md#choose-which-existing-files-to-update). `keep` keeps it,
+  but fails for a stream, whose contents may not be stored. The others fail with
+  an error that says so. See [New objects on Google Cloud
+  Storage](#new-objects-on-google-cloud-storage) for what is different there.
+  Backblaze B2 has no way to create a file only if nothing is there yet, so syq
+  refuses these options there. `--if-exists=update-if-older` compares stored
+  file times, falling back to S3 Last-Modified, which is the upload time rather
+  than the file's age. `--in-place` is unsupported.
 - **Recovery:** A rerun can resume interrupted uploads and downloads, and
-  [copies between buckets](#resume-a-copy-between-buckets). A resumed
-  download needs room for a second copy of its `.syq-s3-*.partial` file; to
-  start over instead, remove the partial or run
-  [`syq clean-partials`](commands/clean-partials.md) on the destination. That
-  also removes what a killed copy leaves of small objects, and of others it
-  had begun in the last 10 seconds, all of which start over. If you abandon an
-  upload, remove its unfinished parts with provider tools or a lifecycle rule.
+  [copies between buckets](#resume-a-copy-between-buckets). If someone has
+  deleted or replaced the object since a large upload began, AWS and Backblaze
+  B2 complete the upload but don't show it. So syq looks for the object at the
+  end of a resumed upload, and uploads the file again if it isn't there. Your
+  key must allow reading or listing it. `syq mv` does this for each large object
+  before it removes the source. If another machine signs the requests, the file
+  fails instead, and a rerun uploads it. A resumed download needs room for a
+  second copy of its `.syq-s3-*.partial` file; to start over instead, remove the
+  partial or run [`syq clean-partials`](commands/clean-partials.md) on the
+  destination. That also removes what a killed copy leaves of small objects, and
+  of others it had begun in the last 10 seconds, all of which start over. If you
+  abandon an upload, remove its unfinished parts with provider tools or a
+  lifecycle rule.
 
 ### New objects on Google Cloud Storage
 

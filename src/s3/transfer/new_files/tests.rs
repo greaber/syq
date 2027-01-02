@@ -229,6 +229,7 @@ async fn files_that_wait_have_arrived_unless_they_were_compared() {
             metadata: None,
             checksums: Default::default(),
             mtime: 1,
+            revision: None,
         };
         let path = RelativePath::new(format!("many/{name}").as_bytes()).unwrap();
         let metadata = object.metadata_or_plain();

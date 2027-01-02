@@ -6,7 +6,7 @@ use super::{
     block::{Block, Piece},
     pattern::Pattern,
 };
-use crate::s3::spelling::composed;
+use crate::s3::{google::Revision, spelling::composed};
 use anyhow::{ensure, Context, Result};
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use serde::Serialize;
@@ -37,6 +37,8 @@ pub(in crate::s3) struct Entry {
     pub etag: Option<String>,
     #[serde(skip)]
     pub storage_class: Option<aws_sdk_s3::types::ObjectStorageClass>,
+    #[serde(skip)]
+    pub revision: Option<Revision>,
 }
 
 fn serialize_time<S: serde::Serializer>(
@@ -116,6 +118,8 @@ pub(in crate::s3) struct Begun {
     pub objects: Piece,
     /// Whether other pages follow.
     pub more: bool,
+    /// The token of the next one, with the first of them, if the service tells it this soon.
+    pub next: Option<String>,
 }
 
 /// A page without a delimiter.
@@ -247,6 +251,11 @@ pub(in crate::s3) trait Store {
         None
     }
 
+    /// How many connections are open that nothing has used yet.
+    fn unused(&self) -> usize {
+        0
+    }
+
     fn page(
         &self,
         prefix: &str,
@@ -309,6 +318,9 @@ impl<S: Store> Store for First<'_, S> {
     }
     fn round_trip(&self) -> Option<Duration> {
         self.store.round_trip()
+    }
+    fn unused(&self) -> usize {
+        self.store.unused()
     }
     async fn page(
         &self,
