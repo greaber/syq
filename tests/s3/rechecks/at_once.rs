@@ -58,7 +58,9 @@ impl Store {
     fn to_known(&self, name: &str, (source, target): (&str, &str), options: &[&str]) -> Output {
         self.state.log.lock().unwrap().clear();
         let args = [source, "--to", "s3://bucket", "--as", target];
+        let known = format!("{}={}", self.address, self.known_as);
         self.command_of(name, &[&args[..], options].concat())
+            .env("SYQ_TEST_S3_KNOWN_AS", known)
             .capture_output()
             .unwrap()
     }

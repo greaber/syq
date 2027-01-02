@@ -125,7 +125,7 @@ struct Store {
     ordered: &'static str,
     /// Whether it takes files to be in memory.
     in_memory: &'static str,
-    /// The service that some tests have syq take it for, in debug builds.
+    /// The service that some tests have syq take it for.
     known_as: &'static str,
     /// Whether syq takes any later change to a file to show in its times, as it
     /// can on some filesystems, in debug builds.
@@ -669,8 +669,9 @@ impl Store {
             )
             .env("SYQ_TEST_LOCAL_HASHES", self.path("hashes"))
             .current_dir(self.temp.path());
-        if !self.known_as.is_empty() {
-            let known = format!("{}={}", self.address, self.known_as);
+        // No other service tells that.
+        if self.state.metagenerations.lock().unwrap().is_some() {
+            let known = format!("{}=storage.googleapis.com", self.address);
             command.env("SYQ_TEST_S3_KNOWN_AS", known);
         }
         command
@@ -841,14 +842,21 @@ fn new_metadata_that_no_listing_shows_is_asked_about() {
 /// copy that needs the metadata to match asks only about objects where that has changed.
 #[test]
 fn new_metadata_that_a_listing_shows_is_asked_about_once() {
-    let mut store = Store::new();
-    store.known_as = "storage.googleapis.com";
+    let store = Store::new();
     store.state.google.store(true, Ordering::Relaxed);
     *store.state.metagenerations.lock().unwrap() = Some(BTreeMap::new());
     store.files(40);
     assert_eq!(asked(&store.upload(&[BULK_LIMIT]), "PUT"), 40);
     store.wait(60);
     let download = || store.cp(&[&DOWNLOAD[..], &TIMES].concat());
+    // What was asked about single files, or done to them.
+    let about_files = || {
+        let log = store.state.log.lock().unwrap();
+        let about = log
+            .iter()
+            .filter(|request| request.contains(" backup/tree/0"));
+        about.cloned().collect::<Vec<_>>()
+    };
     // Another client gives an object other metadata, which leaves its time and ETag.
     let retouch = |mtime: i64, number: u64| {
         store.edit("backup/tree/00007", |object| {
@@ -861,45 +869,32 @@ fn new_metadata_that_a_listing_shows_is_asked_about_once() {
     };
 
     assert_eq!(asked(&download(), "GET"), 40);
-    only_lists(&download());
+    download();
+    assert!(about_files().is_empty(), "{:?}", about_files());
     retouch(5, 2);
     // Nothing else of it is needed here.
-    only_lists(&store.download());
-    let again = download();
-    assert_eq!(
-        (asked(&again, "HEAD"), asked(&again, "GET")),
-        (1, 0),
-        "{again:?}"
-    );
+    store.download();
+    assert!(about_files().is_empty(), "{:?}", about_files());
+    download();
+    assert_eq!(about_files(), ["HEAD backup/tree/00007"]);
     assert_eq!(time(&store.path("out/00007")), 5);
-    only_lists(&download());
+    download();
+    assert!(about_files().is_empty(), "{:?}", about_files());
 
     // An upload's response doesn't tell all that a listing has to show.
     let again = store.upload(&TIMES);
-    assert_eq!(
-        (asked(&again, "HEAD"), asked(&again, "COPY")),
-        (40, 1),
-        "{again:?}"
-    );
-    let sent = 1_700_000_007;
-    assert_eq!(
-        store.stored("backup/tree/00007", "syq-mtime"),
-        sent.to_string()
-    );
+    let asked_and_copied = |counts| (asked(counts, "HEAD"), asked(counts, "COPY"));
+    assert_eq!(asked_and_copied(&again), (40, 1), "{again:?}");
+    let sent = 1_700_000_007.to_string();
+    assert_eq!(store.stored("backup/tree/00007", "syq-mtime"), sent);
     store.wait(60);
     store.upload(&TIMES);
     only_lists(&store.upload(&TIMES));
     retouch(6, 3);
-    let again = store.upload(&TIMES);
-    assert_eq!(
-        (asked(&again, "HEAD"), asked(&again, "COPY")),
-        (1, 1),
-        "{again:?}"
-    );
-    assert_eq!(
-        store.stored("backup/tree/00007", "syq-mtime"),
-        sent.to_string()
-    );
+    store.upload(&TIMES);
+    let about = ["HEAD backup/tree/00007", "COPY backup/tree/00007"];
+    assert_eq!(about_files(), about);
+    assert_eq!(store.stored("backup/tree/00007", "syq-mtime"), sent);
 }
 
 /// A download from a distant service starts with many requests. Each needs a
