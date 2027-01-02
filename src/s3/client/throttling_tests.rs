@@ -29,7 +29,7 @@ const ROUND_TRIP: Duration = Duration::from_millis(25);
 struct Limited {
     most: usize,
     refusal: u16,
-    retry_after: Option<&'static str>,
+    retry_after: Option<(&'static str, &'static str)>,
     accepted: Arc<AtomicUsize>,
     refused: Arc<AtomicUsize>,
     /// Requests whose answers have not been read to the end, and their peak.
@@ -56,8 +56,8 @@ impl HttpConnector for Limited {
                 service.open.fetch_sub(1, Relaxed);
                 return Ok(response);
             }
-            if let Some(seconds) = service.retry_after {
-                response.headers_mut().insert("retry-after", seconds);
+            if let Some((header, value)) = service.retry_after {
+                response.headers_mut().insert(header, value);
             }
             *response.body_mut() = SdkBody::from_body_1_x(Late {
                 arrives: Box::pin(tokio::time::sleep(ROUND_TRIP)),
@@ -118,6 +118,7 @@ fn observed(
             .retry_config(RetryConfig::standard().with_max_attempts(11))
             .retry_partition(crate::s3::retry::partition())
             .retry_classifier(Throttling)
+            .retry_classifier(timeouts())
             .sleep_impl(aws_sdk_s3::config::SharedAsyncSleep::new(Sleep(
                 cancellation.clone(),
             )))
@@ -221,18 +222,19 @@ async fn a_slot_knows_what_its_request_does() {
 
 #[tokio::test(start_paused = true)]
 async fn a_request_waits_as_long_as_the_service_asks() {
-    // The SDK itself takes its cue from this header only with HTTP 429.
-    for refusal in [429, 503] {
+    let (usual, amazon) = (("retry-after", "3"), ("x-amz-retry-after", "3000"));
+    // The SDK itself takes its cue from the first header only with HTTP 429.
+    for (refusal, header) in [(429, usual), (503, usual), (503, amazon), (408, amazon)] {
         let service = Limited {
             most: 4,
             refusal,
-            retry_after: Some("3"),
+            retry_after: Some(header),
             ..Default::default()
         };
         let times = requests(&service, Budget::new(None, None), 8).await;
-        assert!(times[3] < 2 * ROUND_TRIP, "{times:?}");
-        assert!(times[4] >= Duration::from_secs(3), "{times:?}");
-        assert!(times[7] < Duration::from_secs(5), "{times:?}");
+        assert!(times[3] < 2 * ROUND_TRIP, "{refusal} {times:?}");
+        assert!(times[4] >= Duration::from_secs(3), "{refusal} {times:?}");
+        assert!(times[7] < Duration::from_secs(5), "{refusal} {times:?}");
     }
 }
 

@@ -513,6 +513,7 @@ impl SourceConnection {
             own_links: false,
             skips_unmet_conditions: false,
             unchecked_keep: false,
+            sets_groups: false,
         });
         match response {
             Response::Ok => Ok(()),

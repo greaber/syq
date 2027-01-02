@@ -118,6 +118,8 @@ pub(in crate::s3) struct Begun {
     pub objects: Piece,
     /// Whether other pages follow.
     pub more: bool,
+    /// The token of the next one, with the first of them, if the service tells it this soon.
+    pub next: Option<String>,
 }
 
 /// A page without a delimiter.
@@ -249,6 +251,11 @@ pub(in crate::s3) trait Store {
         None
     }
 
+    /// How many connections are open that nothing has used yet.
+    fn unused(&self) -> usize {
+        0
+    }
+
     fn page(
         &self,
         prefix: &str,
@@ -311,6 +318,9 @@ impl<S: Store> Store for First<'_, S> {
     }
     fn round_trip(&self) -> Option<Duration> {
         self.store.round_trip()
+    }
+    fn unused(&self) -> usize {
+        self.store.unused()
     }
     async fn page(
         &self,

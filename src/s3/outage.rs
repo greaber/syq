@@ -174,6 +174,12 @@ pub(crate) fn transient_status(status: u16) -> bool {
     matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
 }
 
+/// Whether a service that answers with this failure can have done what it was asked for: it
+/// failed on the way, or gave up waiting for that.
+pub(crate) fn may_be_done(status: u16) -> bool {
+    status == 408 || status >= 500
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

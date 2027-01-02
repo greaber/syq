@@ -444,7 +444,7 @@ impl Pools {
         let mut state = origin.lock().unwrap();
         // An initial ListObjectsV2 can negotiate the protocol before the
         // burst of objects it discovers. Never put a later page behind
-        // data requests. Listings made apart bypass this pool altogether.
+        // data requests. Of listings made apart, only the first page of a copy comes here.
         let list = listing(request);
         if state.http1 || (list && state.active != 0) {
             return None;

@@ -1206,6 +1206,45 @@ pub(crate) fn has_mounts_beneath(directory: &File, mounts: &[u8]) -> bool {
         .is_ok_and(|path| any_mounted_beneath(mounts, path.as_os_str().as_bytes()))
 }
 
+/// Whether everything beneath `directory` is on its own mount, and that shows owners and
+/// groups as the filesystem keeps them. Another mount of the same filesystem can be
+/// read-only, and has the same device number. False if this cannot be told.
+#[cfg(target_os = "linux")]
+pub fn is_on_one_plain_mount(directory: &File) -> bool {
+    use std::io::Read;
+    use std::os::unix::ffi::OsStrExt;
+    /// Of some thousand mounts. Listing so many takes about 15 ms.
+    const MOST_BYTES: usize = 1 << 20;
+    let mut mounts = Vec::new();
+    let listed = File::open("/proc/self/mountinfo")
+        .and_then(|list| list.take(MOST_BYTES as u64).read_to_end(&mut mounts));
+    let path = std::fs::read_link(crate::sys::proc_fd_path(directory));
+    let mount =
+        crate::fs_traits::mount_id(directory).or_else(|| crate::btrfs::fdinfo_mount_id(directory));
+    let (Ok(bytes), Ok(path), Some(mount)) = (listed, path, mount) else {
+        return false;
+    };
+    let path = path.as_os_str().as_bytes();
+    bytes < MOST_BYTES
+        && path.starts_with(b"/")
+        && !any_mounted_beneath(&mounts, path)
+        && is_plain_mount(&mounts, mount)
+}
+
+/// Whether this one of the `mounts` is listed, and does not map owners and groups.
+#[cfg(target_os = "linux")]
+fn is_plain_mount(mounts: &[u8], mount: u64) -> bool {
+    let mount = mount.to_string();
+    let mut options = mounts.split(|byte| *byte == b'\n').filter_map(|line| {
+        let mut fields = line.split(|byte| *byte == b' ');
+        (fields.next() == Some(mount.as_bytes())).then(|| fields.nth(4))?
+    });
+    options.next().is_some_and(|options| {
+        let mut options = options.split(|byte| *byte == b',');
+        !options.any(|option| option == b"idmapped")
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn any_mounted_beneath(mounts: &[u8], directory: &[u8]) -> bool {
     // The file writes these bytes of a path in octal.
@@ -1684,6 +1723,18 @@ mod tests {
             let found = any_mounted_beneath(mounts, directory.as_bytes());
             assert_eq!(found, beneath, "{directory}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mount_that_maps_owners_is_not_plain() {
+        let mounts = b"22 1 0:20 / / rw,relatime shared:1 - ext4 /dev/sda2 rw\n\
+            30 22 0:20 /home /home rw,nosuid,idmapped shared:2 - ext4 /dev/sda2 rw\n\
+            31 22 0:20 /x /idmapped ro - ext4 idmapped rw,idmapped\n";
+        let plain = [22, 30, 31, 2, 1].map(|mount| is_plain_mount(mounts, mount));
+        assert_eq!(plain, [true, false, true, false, false]);
+        // There is at least /proc.
+        assert!(!is_on_one_plain_mount(&File::open("/").unwrap()));
     }
 
     #[cfg(target_os = "linux")]
