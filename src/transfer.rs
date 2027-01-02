@@ -854,14 +854,12 @@ impl ReceiverAccount {
     /// `source` otherwise. This holds for what belongs to it already. The copy may
     /// replace other entries, and files with other names.
     fn keeps(&self, changes: u8, source: &Entry, found: &Entry) -> bool {
-        let is_like = compared::is_like(found);
-        // A new link can have the group from its directory. One that was compared has the
-        // group of its directory already (`ComparedGroup::SameButOwner`).
-        let may_inherit = found.kind == Kind::Symlink && changes & flags::GROUP != 0 && !is_like;
+        // A new link can have the group from its directory.
+        let may_inherit = found.kind == Kind::Symlink && changes & flags::GROUP != 0;
         self.account.can_make_none(changes, source.gid)
             && !may_inherit
             && found.uid == self.account.uid
-            && (found.dev == self.device || is_like)
+            && found.dev == self.device
             && (found.nlink == 1 || found.kind == Kind::Dir)
     }
 }
@@ -1400,22 +1398,15 @@ impl Opts {
     /// Whether the receiver would change nothing of `found`, which looks like `source`
     /// except for these `changes` (`ReceiverAccount::keeps`). Then the copy doesn't ask.
     fn receiver_keeps(&self, changes: u8, source: &Entry, found: &Entry) -> bool {
-        let account = self.receiver_account.get();
-        account.is_some_and(|account| account.keeps(changes, source, found))
-    }
-
-    /// Whether the copy changes nothing about the owner and group of an entry that looks
-    /// like `source` and belongs to this `owner`, as its directory does.
-    fn leaves_owner(&self, source: &Entry, owner: (u32, u32)) -> bool {
-        if source.kind == Kind::Dir && self.preserve_existing_directory_metadata {
-            return true;
+        // The receiver has judged that itself (`ComparedGroup::SameButOwner`).
+        if compared::is_like(found) {
+            return changes & !(flags::OWNER | flags::GROUP) == 0;
         }
-        let (uid, gid) = owner;
-        let changes = source
-            .meta()
-            .ownership_changes(self.matching_flags, uid, gid);
-        let found = || compared::like(source, Some(owner));
-        changes == 0 || self.receiver_keeps(changes, source, &found())
+        // Before the copy removes its source, the receiver looks again at what is there,
+        // and reports any error, such as that it is mounted for reading only.
+        let account = self.receiver_account.get();
+        let account = account.filter(|_| !self.moving && self.source_removals.is_none());
+        account.is_some_and(|account| account.keeps(changes, source, found))
     }
 
     fn metadata_matches(
@@ -7129,13 +7120,7 @@ fn run_transfer(
     let compared = match told_directories {
         Some(told) if is_about_selected && !fresh_destination => {
             let target = only_target();
-            let leaves_owner = |source: &Entry, owner| opts.leaves_owner(source, owner);
-            let takes = &takes as &compared::Judge<'_>;
-            let what = (
-                &target[..],
-                takes,
-                &leaves_owner as &compared::LeavesOwner<'_>,
-            );
+            let what = (&target[..], &takes as &compared::Judge<'_>);
             Some(told.settle(&mut *src_ctl, &mut *dst_ctl, what, opts.dry_run)?)
         }
         Some(told) => {

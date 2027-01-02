@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 
 struct Copies {
     t: Tmp,
+    /// How many entries the plan takes at once.
+    batch: &'static str,
     /// What is copied.
     source: PathBuf,
     rsh: PathBuf,
@@ -30,6 +32,7 @@ impl Copies {
         let source = t.path("src");
         Self {
             t,
+            batch: "8",
             source,
             rsh,
             began,
@@ -37,7 +40,7 @@ impl Copies {
     }
 
     fn run(&self, compare: &str, command: &[&str], to: &str) -> Said {
-        for log in ["compared", "lookups", "metadata"] {
+        for log in ["compared", "lookups", "metadata", "received"] {
             let _ = fs::remove_file(self.t.path(log));
         }
         let native = command[0] == "cp";
@@ -75,9 +78,10 @@ impl Copies {
             .env("XDG_CACHE_HOME", self.t.path("cache").join(to))
             .env("SYQ_TEST_COMPARE", compare)
             .env("SYQ_TEST_SCAN_AHEAD_WAIT", "1")
-            .env("SYQ_TEST_SCAN_BATCH_ENTRIES", "8")
+            .env("SYQ_TEST_SCAN_BATCH_ENTRIES", self.batch)
             .env("SYQ_TEST_COMPARED_DIRECTORIES", self.t.path("compared"))
             .env("SYQ_TEST_DESTINATION_LOOKUPS", self.t.path("lookups"))
+            .env("SYQ_TEST_RECEIVED_REQUESTS", self.t.path("received"))
             .env(
                 "SYQ_TEST_DIRECTORY_METADATA_REQUESTS",
                 self.t.path("metadata"),
@@ -104,6 +108,14 @@ impl Copies {
 
     fn log(&self, name: &str) -> String {
         fs::read_to_string(self.t.path(name)).unwrap_or_default()
+    }
+
+    /// The server was asked about its directories once, and for nothing else.
+    fn expect_one_request(&self) {
+        let received = self.log("received");
+        let settings = |it: &&str| !it.starts_with("Configure");
+        let asked: Vec<_> = received.lines().filter(settings).collect();
+        assert_eq!(asked, ["PrepareDestination", "CompareDirectories"]);
     }
 
     /// All that is at the destination.
@@ -438,6 +450,7 @@ fn an_unchanged_folder_takes_one_request() {
         assert_eq!(compared, "told 8\nsame 1 of 1\n", "{command:?}");
         assert_eq!(lookups, "lookup 1\ncompare 1\n", "{command:?}");
         assert_eq!(copies.log("metadata"), "", "{command:?}");
+        copies.expect_one_request();
     }
 }
 
@@ -445,7 +458,7 @@ fn an_unchanged_folder_takes_one_request() {
 /// that user, and says the same.
 #[test]
 fn an_unchanged_folder_of_another_user_takes_one_request() {
-    let Some(source) = tree_of_another_user() else {
+    let Some(source) = tree_of_another_user(false) else {
         return;
     };
     let sets_owner_only: &[&str] = &["rsync", "-rlt", "-o"];
@@ -480,6 +493,49 @@ fn an_unchanged_folder_of_another_user_takes_one_request() {
         assert!(lookups.starts_with("lookup 1\ncompare "), "{lookups}");
         assert_eq!(lookups.lines().count(), 2, "{command:?}: {lookups}");
         assert_eq!(copies.log("metadata"), "", "{command:?}");
+        copies.expect_one_request();
+        // Without comparing, only the last request about directories is left.
+        copies.run("none", command, "plain");
+        let received = copies.log("received");
+        let changes = received.lines().filter(|it| *it == "Apply").count();
+        assert_eq!(
+            changes,
+            copies.log("metadata").lines().count(),
+            "{command:?}"
+        );
+    }
+}
+
+/// To find out whether a link can have another group, the server makes one, which
+/// changes the time of its directory. That is not done in a directory that is the same,
+/// as nobody sets its time again, whatever else the plan takes together with the link.
+#[test]
+fn a_directory_that_is_the_same_keeps_its_time() {
+    // macOS does not say which groups an account is in.
+    let Some(source) = tree_of_another_user(true).filter(|_| cfg!(target_os = "linux")) else {
+        return;
+    };
+    let mut copies = Copies::new();
+    (copies.batch, copies.source) = ("4096", source);
+    for to in ["dst", "plain"] {
+        let (said, status) = copies.run("none", RSYNC, to);
+        assert_eq!(status, Some(0), "{said:?}");
+    }
+    // One other directory is closed first, and after that the plan has to look again at
+    // what has more names.
+    let is_file = |at: &&PathBuf| copies.source.join(at).symlink_metadata().unwrap().is_file();
+    let state = copies.state("dst");
+    let file = state.keys().rfind(is_file).unwrap();
+    for to in ["dst", "plain"] {
+        let file = copies.t.path(to).join(file);
+        fs::hard_link(&file, copies.t.path(&format!("{to}-name"))).unwrap();
+        change_mode(file.parent().unwrap(), 0o777);
+    }
+    let (said, status) = copies.expect_no_difference(RSYNC, "a mixed batch");
+    assert_eq!(status, Some(0), "{said:?}");
+    let received = copies.log("received");
+    for request in ["CompareDirectories", "Apply"] {
+        assert!(received.contains(request), "{received}");
     }
 }
 

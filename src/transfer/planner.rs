@@ -3641,7 +3641,7 @@ impl Planner<'_> {
                 // Even an existing directory can need an early permission
                 // or group change. Observe its children after that change.
                 if self.dst.requests_sent() != observed {
-                    other_stats = self.compared_leaves(&others);
+                    other_stats = None;
                 }
             }
         }
@@ -3693,30 +3693,40 @@ impl Planner<'_> {
         if others.is_empty() {
             return Ok(Vec::new());
         }
-        let stats = if self.destination_children_known_missing {
-            self.stat_fresh_descendants(root_entry, others.iter().map(|planned| &planned.dst))?
-        } else if let Some(stats) = self.looked_up_behind(&others) {
+        if self.destination_children_known_missing {
+            let paths = others.iter().map(|planned| &planned.dst);
+            let stats = self.stat_fresh_descendants(root_entry, paths)?;
+            return Ok(others.into_iter().zip(stats).collect());
+        }
+        // Nobody sets the time of a directory that is the same again, so what it holds has
+        // to count as the same as well (`defer_directory_metadata`).
+        let places = || others.iter().map(|leaf| (&leaf.dst, &leaf.e));
+        let known = self.compared_entries(places());
+        let asked = unknown(&known, places());
+        let stats = if asked.is_empty() {
+            Vec::new()
+        } else if let Some(stats) = self.looked_up_behind(&asked) {
             stats
         } else {
-            self.stat_many_with_dry_run_overlay(
-                others.iter().map(|p| p.dst.clone()).collect(),
-                dst_root,
-            )?
+            let asked = asked.into_iter().cloned().collect();
+            self.stat_many_with_dry_run_overlay(asked, dst_root)?
         };
+        let stats = fill_in(known, stats);
         Ok(others.into_iter().zip(stats).collect())
     }
 
     /// The lookup of these leaves, if a single plain one asks about them and takes a
     /// round trip.
     fn lookup_behind(&self, leaves: &[MappedLeaf]) -> LookupBehind {
-        let paths = leaves.iter().map(|planned| &planned.dst);
-        let paths = paths.filter(|path| !self.under_blocked_directory(path));
+        let is_open = |leaf: &&MappedLeaf| !self.under_blocked_directory(&leaf.dst);
+        let leaves = leaves.iter().filter(is_open);
+        let leaves = leaves.filter(|leaf| !self.stays_known(&leaf.dst, &leaf.e));
+        let paths = leaves.map(|leaf| &leaf.dst);
         let bytes = paths.clone().map(|path| source_request_bytes(path, None));
         let is_plain = self.opts.dst_remote
             && !self.opts.dry_run
             && self.opts.expressions.update.is_none()
-            && !self.destination_children_known_missing
-            && !self.knows_all(leaves);
+            && !self.destination_children_known_missing;
         match bytes.sum() {
             1..=SOURCE_BATCH_PATH_BYTES if is_plain => {
                 LookupBehind::Wanted(paths.cloned().collect())
@@ -3754,8 +3764,8 @@ impl Planner<'_> {
         Ok(())
     }
 
-    /// What it found for these leaves, if it was about all of them and still counts.
-    fn looked_up_behind(&mut self, leaves: &[MappedLeaf]) -> Option<Vec<Option<Entry>>> {
+    /// What it found at these places, if it was about all of them and still counts.
+    fn looked_up_behind(&mut self, places: &[&PathBytes]) -> Option<Vec<Option<Entry>>> {
         let LookupBehind::Found(found, sent) = std::mem::take(&mut self.behind_creations) else {
             return None;
         };
@@ -3764,11 +3774,11 @@ impl Planner<'_> {
         }
         // Those beneath a directory that could not be created are left out since.
         let mut found = found.into_iter();
-        let stats: Vec<_> = leaves
+        let stats: Vec<_> = places
             .iter()
-            .map_while(|leaf| Some(found.find(|(path, _)| *path == leaf.dst)?.1))
+            .map_while(|place| Some(found.find(|(path, _)| path == *place)?.1))
             .collect();
-        if stats.len() != leaves.len() {
+        if stats.len() != places.len() {
             return None;
         }
         self.progress
@@ -4048,25 +4058,21 @@ impl Planner<'_> {
         // cannot change it in place: the file is replaced as a changed file
         // is (`must_replace`).
         let quick = same && opts.keeps_matching_file(dst_rel);
-        let kept = dst_entry.as_ref().filter(|_| quick && !opts.dry_run);
-        let kept = kept.and_then(|d| {
+        let changes = dst_entry.as_ref().filter(|_| quick);
+        let changes = changes.and_then(|d| {
             let changes = opts.file_metadata_changes(dst_rel, e, d)?;
-            let keeps = !changes.other && opts.receiver_keeps(changes.flags, e, d);
-            keeps.then_some(changes.flags)
+            let kept = !opts.dry_run && !changes.other && opts.receiver_keeps(changes.flags, e, d);
+            Some((changes, kept, d))
         });
-        let replace = quick
-            && kept.is_none()
-            && dst_entry.as_ref().is_some_and(|d| {
-                (opts.metadata_fix_flags(dst_rel, e, d) != 0
-                    || opts.inode_metadata_differs(dst_rel, e, d))
-                    && self.must_replace((dst_path, dst_rel), e, d)
-            });
+        let replace = changes
+            .as_ref()
+            .is_some_and(|(_, kept, d)| !kept && self.must_replace((dst_path, dst_rel), e, d));
         if quick && !replace {
             // Content is up to date, but still reconcile metadata
             // (mode/owner/group) the way rsync does — a skipped file
             // shouldn't keep stale permissions.
             if let Some(d) = &dst_entry {
-                if let Some(changes) = opts.file_metadata_changes(dst_rel, e, d) {
+                if let Some((changes, kept, _)) = changes {
                     self.progress.files_unchanged.fetch_add(1, Relaxed);
                     self.progress.bytes_unchanged.fetch_add(e.size, Relaxed);
                     self.progress.add_unchanged_file_bytes(e.size);
@@ -4091,9 +4097,8 @@ impl Planner<'_> {
                         }
                         return;
                     }
-                    if let Some(kept) = kept {
-                        self.report_kept_owner(kept, e, d, (dst_path, dst_rel));
-                        opts.settled_source_file(&leaf.src(), &leaf.source(), e, Some(d));
+                    if kept {
+                        self.report_kept_owner(changes.flags, e, d, (dst_path, dst_rel));
                         return;
                     }
                     leaf_ops.meta_fixes.push(MetaFix {
@@ -4754,7 +4759,8 @@ impl Planner<'_> {
     ///
     /// An existing directory that allows more than its final mode is
     /// narrowed to it, retaining its existing owner access, and takes
-    /// its final group and owner; nothing is widened early. A new directory
+    /// its final group and owner, unless the receiver cannot set that group
+    /// (`Opts::receiver_keeps`); nothing is widened early. A new directory
     /// takes its final group and owner in the request that creates it. Its
     /// receiver creates it private when its starting group may differ, then
     /// gives it its creation mode; otherwise its creation mode is already no
@@ -4782,6 +4788,8 @@ impl Planner<'_> {
                 continue;
             }
             let existing = match destination {
+                // The copy changes nothing about it.
+                Some(d) if super::compared::is_like(d) => continue,
                 Some(d) if d.kind == Kind::Dir => Some(d),
                 Some(_) => continue,
                 None => None,
@@ -4800,6 +4808,10 @@ impl Planner<'_> {
                 continue;
             }
             let mut early_flags = crate::fsops::ahead::early_ownership(&meta, flags, existing);
+            let found = existing.filter(|_| !created && early_flags != 0);
+            if found.is_some_and(|d| opts.receiver_keeps(early_flags, entry, d)) {
+                early_flags = 0;
+            }
             let private_root = created && path == &self.dst_root && self.private_root.is_some();
             let acl = crate::fsops::has_acl(entry.inode_metadata.as_deref());
             let mut mode = 0;
@@ -6062,25 +6074,10 @@ impl Planner<'_> {
             .others
             .iter()
             .map(|planned| (&planned.dst, &planned.e));
-        // Empty if nothing was compared, as mostly.
-        let (mut known_dirs, mut known_others) = (Vec::new(), Vec::new());
-        if self.compared.is_some() {
-            let directories = directories.clone();
-            known_dirs.extend(directories.map(|(path, e)| self.compared_entry(path, e)));
-            let others = others.clone();
-            known_others.extend(others.map(|(path, e)| self.compared_entry(path, e)));
-        }
-        let is_unknown = |known: &[Option<_>], index| known.get(index).is_none_or(Option::is_none);
-        let directories: Vec<&PathBytes> = directories
-            .enumerate()
-            .filter(|(index, _)| is_unknown(&known_dirs, *index))
-            .map(|(_, (path, _))| path)
-            .collect();
-        let others: Vec<&PathBytes> = others
-            .enumerate()
-            .filter(|(index, _)| is_unknown(&known_others, *index))
-            .map(|(_, (path, _))| path)
-            .collect();
+        let known_dirs = self.compared_entries(directories.clone());
+        let known_others = self.compared_entries(others.clone());
+        let directories = unknown(&known_dirs, directories);
+        let others = unknown(&known_others, others);
         let response = match early.and_then(|early| self.early_reply(early, &directories, &others))
         {
             Some(response) => Some(response),
@@ -6110,18 +6107,9 @@ impl Planner<'_> {
             }),
         };
         if let Some(asked) = asked {
-            let fill = |known: &mut Vec<Option<Option<Entry>>>, asked: Vec<Option<Entry>>| {
-                if known.is_empty() {
-                    return asked;
-                }
-                let mut asked = asked.into_iter();
-                let known = known.drain(..);
-                known
-                    .map(|known| known.unwrap_or_else(|| asked.next().flatten()))
-                    .collect()
-            };
-            mapped.dir_stats = Some(fill(&mut known_dirs, asked.dirs));
-            mapped.other_stats = asked.others.map(|asked| fill(&mut known_others, asked));
+            mapped.dir_stats = Some(fill_in(known_dirs, asked.dirs));
+            let others = asked.others;
+            mapped.other_stats = others.map(|asked| fill_in(known_others, asked));
         }
         Ok(())
     }
@@ -6135,6 +6123,12 @@ impl Planner<'_> {
         compared.known(dst, source, sent)
     }
 
+    /// Whether that still counts after other requests.
+    fn stays_known(&self, dst: &[u8], source: &Entry) -> bool {
+        let compared = self.compared.as_ref();
+        compared.is_some_and(|it| it.known(dst, source, Some(u64::MAX)).is_some())
+    }
+
     pub(super) fn is_known(&self, dst: &[u8], source: &Entry) -> bool {
         self.known(dst, source).is_some()
     }
@@ -6146,17 +6140,15 @@ impl Planner<'_> {
         })
     }
 
-    fn knows_all(&self, leaves: &[MappedLeaf]) -> bool {
-        let mut leaves = leaves.iter();
-        self.compared.is_some() && leaves.all(|leaf| self.is_known(&leaf.dst, &leaf.e))
-    }
-
-    /// The same for all of these, if it is known of each.
-    fn compared_leaves(&self, leaves: &[MappedLeaf]) -> Option<Vec<Option<Entry>>> {
-        self.compared.as_ref()?;
-        let leaves = leaves.iter();
-        let found = leaves.map(|leaf| self.compared_entry(&leaf.dst, &leaf.e));
-        found.collect()
+    /// The same for each of these. Empty if nothing was compared, as mostly.
+    fn compared_entries<'e>(
+        &self,
+        places: impl Iterator<Item = (&'e PathBytes, &'e Entry)>,
+    ) -> Vec<Compared> {
+        let places = places.filter(|_| self.compared.is_some());
+        places
+            .map(|(dst, source)| self.compared_entry(dst, source))
+            .collect()
     }
 
     fn looks_up_in_steps(&self) -> bool {
@@ -8634,6 +8626,31 @@ impl Planner<'_> {
 /// inspected.
 pub(super) fn looks_up_strictly(opts: &Opts) -> bool {
     opts.expressions.update.is_some() || opts.strict_preview()
+}
+
+/// What a comparison has told of a place, if it has told that.
+type Compared = Option<Option<Entry>>;
+
+/// The places that have to be looked up.
+fn unknown<'p>(
+    known: &[Compared],
+    places: impl Iterator<Item = (&'p PathBytes, &'p Entry)>,
+) -> Vec<&'p PathBytes> {
+    let places = places.enumerate();
+    let places = places.filter(|(index, _)| known.get(*index).is_none_or(Option::is_none));
+    places.map(|(_, (path, _))| path).collect()
+}
+
+/// What is at each place, from what was `known` and what was `found` at the others.
+fn fill_in(known: Vec<Compared>, found: Vec<Option<Entry>>) -> Vec<Option<Entry>> {
+    if known.is_empty() {
+        return found;
+    }
+    let mut found = found.into_iter();
+    let known = known.into_iter();
+    known
+        .map(|known| known.unwrap_or_else(|| found.next().flatten()))
+        .collect()
 }
 
 /// A lookup of a whole batch. The receiver answers for the `others` only if

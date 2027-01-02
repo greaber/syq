@@ -3713,7 +3713,7 @@ fn an_itemized_owner_difference_is_explained_when_the_owner_will_be_kept() {
 #[cfg(debug_assertions)]
 #[test]
 fn nothing_is_requested_for_an_owner_that_cannot_be_set() {
-    let Some(source) = tree_of_another_user() else {
+    let Some(source) = tree_of_another_user(false) else {
         return;
     };
     let t = Tmp::new();

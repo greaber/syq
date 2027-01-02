@@ -268,6 +268,7 @@ fn a_restricted_receiver_compares_no_directories() {
         directories: vec![temporary.path().as_os_str().as_bytes().to_vec()],
         entries: 0,
         digests: Default::default(),
+        gids: Default::default(),
     };
     let rule = crate::proto::CompareRule {
         file_flags: 0,

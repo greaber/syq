@@ -13135,15 +13135,26 @@ fn a_receiver_tells_its_account_where_that_decides() {
     };
     assert_eq!(account(FsOps::test_restricted(temp.path())), None);
     let own = || account(FsOps::rooted_for_test(temp.path()));
-    if is_superuser() {
-        assert_eq!(own(), None);
+    let directory = File::open(temp.path()).unwrap();
+    let knows_owners = reports_owners_for_set_id(&directory);
+    let counts_links = fs_caps::profile(&directory).link_counts_trusted;
+    let told = own();
+    let is_ordinary = !is_superuser() && knows_owners && counts_links;
+    assert_eq!(told.is_some(), is_ordinary);
+    let Some(told) = told else {
         return;
-    }
-    let told = own().unwrap();
+    };
     assert_eq!(told.uid, temp.path().metadata().unwrap().uid());
     if let Some(groups) = told.groups {
-        assert!(groups.is_sorted());
         assert!(groups.contains(&unsafe { libc::getegid() }));
+    }
+    {
+        // It is not known which files would be replaced.
+        let _profiles = fs_caps::override_profiles_for_test(|_, profile| Profile {
+            link_counts_trusted: false,
+            ..profile
+        });
+        assert_eq!(own(), None);
     }
     // A server or a FUSE program has rules of its own.
     let _guard = fs_caps::distrust_owners_for_test();

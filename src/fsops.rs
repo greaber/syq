@@ -805,7 +805,10 @@ const MOST_GROUPS: usize = 1024;
 /// it isn't root and the system decides that by their owner and its groups alone. So
 /// it does on these local filesystems. A server can have rules of its own.
 fn ordinary_account(directory: &File) -> Option<OrdinaryAccount> {
-    if is_superuser() || !reports_owners_for_set_id(directory) {
+    if is_superuser()
+        || !reports_owners_for_set_id(directory)
+        || !fs_caps::profile(directory).link_counts_trusted
+    {
         return None;
     }
     let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
@@ -820,10 +823,7 @@ fn ordinary_account(directory: &File) -> Option<OrdinaryAccount> {
         .filter(|groups| groups.len() <= MOST_GROUPS);
     Some(OrdinaryAccount {
         uid: crate::rooted::own_uid(),
-        groups: groups.map(|mut groups| {
-            groups.sort_unstable();
-            groups
-        }),
+        groups,
     })
 }
 

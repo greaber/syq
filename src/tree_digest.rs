@@ -17,6 +17,7 @@
 
 use crate::proto::{flags, CompareRule, Entry, Kind};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 type TreeDigest = [u8; 16];
 
@@ -81,6 +82,8 @@ impl GroupDigester {
 /// The digests of a directory.
 pub(crate) struct Digester {
     rule: CompareRule,
+    /// The groups that are in the digest of the owners.
+    pub(crate) gids: BTreeSet<u32>,
     owners: Pieces,
     rest: Pieces,
 }
@@ -90,6 +93,7 @@ impl Digester {
     pub(crate) fn new(rule: CompareRule, directory: &Entry) -> Self {
         let mut digester = Self {
             rule,
+            gids: BTreeSet::new(),
             owners: Pieces::default(),
             rest: Pieces::default(),
         };
@@ -151,6 +155,7 @@ impl Digester {
         }
         if compared & flags::GROUP != 0 {
             owners.extend(entry.gid.to_le_bytes());
+            self.gids.insert(entry.gid);
         }
     }
 
@@ -241,6 +246,15 @@ mod tests {
         assert!(before.rest == other.rest && before.owners != other.owners);
         let newer = digests(|it| it.mtime += 1);
         assert!(before.rest != newer.rest && before.owners == newer.owners);
+        for (rule, gids) in [(exact, &[7, 8][..]), (least, &[])] {
+            let mut directory = of_kind(Kind::Dir);
+            directory.gid = 7;
+            let mut digester = Digester::new(rule, &directory);
+            let mut file = of_kind(Kind::File);
+            file.gid = 8;
+            digester.add(b"name", &file);
+            assert!(digester.gids.iter().eq(gids));
+        }
         // And of the directory itself.
         for (name, change) in &changes[1..6] {
             let mut changed = of_kind(Kind::Dir);

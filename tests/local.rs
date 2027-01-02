@@ -1760,26 +1760,36 @@ fn listing(root: &Path) -> Vec<String> {
     out
 }
 
-/// A supplementary group of this process's, other than its own group.
-fn another_group() -> Option<u32> {
-    let mut groups = vec![0 as libc::gid_t; 256];
+/// The groups of this process.
+fn own_groups() -> Vec<u32> {
+    let mut groups = vec![0 as libc::gid_t; 1024];
+    // SAFETY: the array has this much room.
     let count = unsafe { libc::getgroups(groups.len() as libc::c_int, groups.as_mut_ptr()) };
-    let own = unsafe { libc::getegid() };
+    groups.truncate(count.max(0) as usize);
+    // SAFETY: this takes nothing and cannot fail.
+    groups.push(unsafe { libc::getegid() });
     groups
-        .into_iter()
-        .take(count.max(0) as usize)
-        .find(|group| *group != own)
 }
 
-/// A folder that came with the system and belongs to another user, with everything in it
-/// readable. None if this is that user.
-fn tree_of_another_user() -> Option<PathBuf> {
+/// A supplementary group of this process's, other than its own group.
+fn another_group() -> Option<u32> {
+    let groups = own_groups();
+    let own = *groups.last().unwrap();
+    groups.into_iter().find(|group| *group != own)
+}
+
+/// A folder that came with the system and belongs to another user and to a group that
+/// this process isn't in, with everything in it readable, and if `linked` with links in
+/// one of a few directories. None if this is that user.
+fn tree_of_another_user(linked: bool) -> Option<PathBuf> {
     let own = unsafe { libc::geteuid() };
     if own == 0 {
         return None;
     }
+    let groups = own_groups();
     let is_suitable = |root: &str| {
         let (mut left, mut entries, mut bytes) = (vec![PathBuf::from(root)], 0, 0);
+        let (mut directories, mut links) = (0, 0);
         while let Some(path) = left.pop() {
             let Ok(metadata) = path.symlink_metadata() else {
                 return false;
@@ -1789,14 +1799,18 @@ fn tree_of_another_user() -> Option<PathBuf> {
             entries += 1;
             bytes += metadata.len();
             let plain = metadata.mode() & 0o7000 == 0 && (kind.is_dir() || metadata.nlink() == 1);
-            if metadata.uid() == own || !is_readable || !plain || entries > 5000 {
+            directories += usize::from(kind.is_dir());
+            links += usize::from(kind.is_symlink());
+            let is_other = metadata.uid() != own && !groups.contains(&metadata.gid());
+            if !is_other || !is_readable || !plain || entries > 5000 {
                 return false;
             }
             if kind.is_dir() {
                 left.extend(fs::read_dir(&path).unwrap().map(|it| it.unwrap().path()));
             }
         }
-        entries > 10 && bytes < 32 << 20
+        let is_linked = links > 0 && directories > 2 && entries > 200;
+        entries > 10 && bytes < 32 << 20 && (is_linked || !linked)
     };
     let places = [
         "/usr/share/misc",

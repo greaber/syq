@@ -2696,7 +2696,7 @@ pub(crate) struct DestinationFilesystemInfo {
 #[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
 pub(crate) struct OrdinaryAccount {
     pub uid: u32,
-    /// In order. None if these may not be all groups that it can set.
+    /// None if these may not be all groups that it can set.
     pub groups: Option<Vec<u32>>,
 }
 
@@ -2709,7 +2709,7 @@ impl OrdinaryAccount {
             flags::OWNER => true,
             flags::GROUP | BOTH => {
                 let groups = self.groups.as_ref();
-                groups.is_some_and(|groups| groups.binary_search(&gid).is_err())
+                groups.is_some_and(|groups| !groups.contains(&gid))
             }
             _ => false,
         }
@@ -3047,15 +3047,18 @@ pub(crate) struct DirectoryGroup {
     pub entries: u32,
     /// Of all of them, in this order.
     pub digests: crate::tree_digest::Digests,
+    /// The groups in there, as far as the copy compares them. The receiver finds out from
+    /// these if its account could set one (`ComparedGroup::SameButOwner`).
+    pub gids: std::collections::BTreeSet<u32>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ComparedGroup {
     /// The copy has nothing to do in these directories.
     Same,
-    /// Only owners or groups differ: everything there belongs to the receiver's account
-    /// (`OrdinaryAccount`) and to one group, the directories as well. No file has other
-    /// names.
+    /// Only owners or groups differ, and the receiver's account can change none of them
+    /// (`OrdinaryAccount`). Everything there belongs to it and to one group, the
+    /// directories as well. No file has other names.
     SameButOwner { uid: u32, gid: u32 },
     /// Or it could not be told.
     Differs,
@@ -3401,7 +3404,11 @@ impl SizeHint for Request {
             } => plan_batch_size_hint(directories, others),
             Request::CompareDirectories { groups, .. } => {
                 let paths = groups.iter().flat_map(|group| &group.directories);
-                paths.map(|path| path.len() + 8).sum::<usize>() + groups.len() * 48 + 16
+                let gids = groups.iter().map(|group| group.gids.len());
+                paths.map(|path| path.len() + 8).sum::<usize>()
+                    + gids.sum::<usize>() * 5
+                    + groups.len() * 48
+                    + 16
             }
             Request::WidenDirectories { directories, .. } => {
                 directories

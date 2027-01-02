@@ -265,9 +265,9 @@ translated to account names, so on another host they apply to whichever
 account has that ID there.
 
 With `--copy-metadata=ownership`, an unprivileged receiver keeps the owner
-when updating an entry in place. It sets the group if the receiving account
-is in it, and otherwise can keep the old one. A replacement can belong to
-the receiving account. If an owner or group must match,
+when updating an entry in place. It tries to set the group and can keep the
+old group if permission is denied. A replacement can belong to the receiving
+account. If an owner or group must match,
 [set it in a mapping](map.md#mapping-format).
 The copy fails for that entry if the receiver can't apply it.
 

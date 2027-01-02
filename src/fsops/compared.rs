@@ -37,9 +37,9 @@ impl FsOps {
             true => ordinary_account(&root.open_directory(&itself)?),
             false => None,
         };
-        let uid = account.map(|account| account.uid);
+        let how = (rule, account.as_ref());
         let compare = |group: &DirectoryGroup| {
-            compare_group(&root, group, (rule, uid), &is_late).unwrap_or(ComparedGroup::Differs)
+            compare_group(&root, group, how, &is_late).unwrap_or(ComparedGroup::Differs)
         };
         let lookups = Parallelism::PoolForLookups;
         Ok(parallel_map_init_in(
@@ -57,7 +57,7 @@ impl FsOps {
 fn compare_group(
     root: &Root,
     group: &DirectoryGroup,
-    (rule, account): (CompareRule, Option<u32>),
+    (rule, account): (CompareRule, Option<&OrdinaryAccount>),
     is_late: &(dyn Fn() -> bool + Sync),
 ) -> Result<ComparedGroup> {
     let in_time = || {
@@ -71,7 +71,7 @@ fn compare_group(
     let mut one_owner = account.is_some();
     let mut belongs = |entry: &Entry| {
         let found = (entry.uid, entry.gid);
-        one_owner &= Some(entry.uid) == account
+        one_owner &= account.is_some_and(|account| account.uid == entry.uid)
             && entry.dev == root.identity().dev
             && (entry.kind == Kind::Dir || entry.nlink == 1)
             && *owner.get_or_insert(found) == found;
@@ -116,9 +116,17 @@ fn compare_group(
         digests.add(digester.finish());
     }
     let found = digests.finish();
+    // A new link would belong to a group of the account, or to that of its directory,
+    // which it has already. So it can't get another one, either.
+    let stays = |gid| {
+        let cannot_set =
+            |told| account.is_some_and(|account| account.can_make_none(flags::GROUP, told));
+        let mut gids = group.gids.iter();
+        gids.all(|told| *told == gid || cannot_set(*told))
+    };
     Ok(match owner.filter(|_| one_owner) {
         _ if found == group.digests => ComparedGroup::Same,
-        Some((uid, gid)) if found.rest == group.digests.rest => {
+        Some((uid, gid)) if found.rest == group.digests.rest && stays(gid) => {
             ComparedGroup::SameButOwner { uid, gid }
         }
         _ => ComparedGroup::Differs,
@@ -156,6 +164,7 @@ mod tests {
         };
         let mut digests = GroupDigester::default();
         let mut entries = 0;
+        let mut gids = std::collections::BTreeSet::new();
         for directory in directories {
             let path = root.join(directory);
             let own = lstat_entry(&path);
@@ -168,6 +177,7 @@ mod tests {
                 assert!(digester.add(name.as_bytes(), &entry));
                 entries += 1;
             }
+            gids.extend(&digester.gids);
             digests.add(digester.finish());
         }
         DirectoryGroup {
@@ -177,6 +187,7 @@ mod tests {
                 .collect(),
             entries,
             digests: digests.finish(),
+            gids,
         }
     }
 
@@ -266,59 +277,57 @@ mod tests {
         for directory in ["a", "a/b", "linked"] {
             fill(&temp.path().join(directory), 2);
         }
+        std::os::unix::fs::symlink("nowhere", temp.path().join("a/link")).unwrap();
         let other = temp.path().join("other");
         fs::hard_link(temp.path().join("linked/00000"), other).unwrap();
-        let owner = flags::OWNER | flags::GROUP;
-        let all = |rule: CompareRule| CompareRule {
-            file_flags: rule.file_flags | owner,
-            link_flags: rule.link_flags | owner,
-            directory_flags: rule.directory_flags | owner,
-            ..rule
-        };
-        let told = |directories: &[&str], change: fn(&mut Entry)| {
-            group_as(all(RULE), temp.path(), directories, change)
-        };
-        let mut ops = FsOps::rooted_for_test(temp.path());
-        let mut compare = |group: DirectoryGroup, tells_owner| {
-            let rule = CompareRule {
-                tells_owner,
-                ..all(RULE)
-            };
-            let groups = vec![group];
-            let request = Request::CompareDirectories {
-                groups,
-                rule,
-                most: LONG,
-            };
-            match ops.handle(&request) {
-                Response::DirectoriesCompared(groups) => groups[0],
-                other => panic!("{other:?}"),
-            }
-        };
-        let own = temp.path().metadata().unwrap();
+        let own = temp.path().join("a").metadata().unwrap();
         let (uid, gid) = (own.uid(), own.gid());
-        let root = is_superuser();
-        let differs = match root {
-            true => ComparedGroup::Differs,
-            false => ComparedGroup::SameButOwner { uid, gid },
+        let root = Root::open(temp.path()).unwrap();
+        let compare = |flags, directories: &[&str], change, account: &OrdinaryAccount| {
+            let rule = CompareRule {
+                file_flags: RULE.file_flags | flags,
+                link_flags: RULE.link_flags | flags,
+                directory_flags: RULE.directory_flags | flags,
+                ..RULE
+            };
+            let mut told = group_as(rule, temp.path(), directories, change);
+            // As a request has them by then.
+            told.directories = directories.iter().map(|it| it.as_bytes().into()).collect();
+            compare_group(&root, &told, (rule, Some(account)), &|| false).unwrap()
         };
-        let another: fn(&mut Entry) = |it| (it.uid, it.gid) = (it.uid + 1, it.gid + 1);
-        let and_larger: fn(&mut Entry) = |it| (it.uid, it.size) = (it.uid + 1, it.size + 1);
-        for (directories, change, tells_owner, expected) in [
+        let differs = ComparedGroup::SameButOwner { uid, gid };
+        let account = |uid, groups: Option<&[u32]>| OrdinaryAccount {
+            uid,
+            groups: groups.map(<[u32]>::to_vec),
+        };
+        type Change = fn(&mut Entry);
+        let (none, another): (Change, Change) = (|_| {}, |it| (it.uid, it.gid) = (501, 20));
+        let mixed: Change = |it| it.gid = if it.kind == Kind::Symlink { 27 } else { 20 };
+        let larger: Change = |it| (it.uid, it.size) = (501, it.size + 1);
+        let (both, owner) = (flags::OWNER | flags::GROUP, flags::OWNER);
+        let (ours, unknown) = (account(uid, Some(&[gid, 27])), account(uid, None));
+        for (flags, directories, change, account, expected) in [
+            (both, &["a", "a/b"][..], none, &ours, ComparedGroup::Same),
+            (both, &["a", "a/b"], another, &ours, differs),
+            // The link could have that group, and who knows about the other.
+            (both, &["a", "a/b"], mixed, &ours, ComparedGroup::Differs),
+            (both, &["a/b"], mixed, &ours, differs),
+            (both, &["a"], another, &unknown, ComparedGroup::Differs),
+            (owner, &["a"], another, &unknown, differs),
+            (owner, &["a"], larger, &ours, ComparedGroup::Differs),
+            (owner, &["linked"], none, &ours, ComparedGroup::Same),
+            (owner, &["linked"], another, &ours, ComparedGroup::Differs),
+            // It belongs to somebody else.
             (
-                &["a", "a/b"][..],
-                (|_| {}) as fn(&mut Entry),
-                true,
-                ComparedGroup::Same,
+                owner,
+                &["a"],
+                another,
+                &account(uid + 1, None),
+                ComparedGroup::Differs,
             ),
-            (&["a", "a/b"], another, true, differs),
-            (&["a", "a/b"], another, false, ComparedGroup::Differs),
-            (&["a", "a/b"], and_larger, true, ComparedGroup::Differs),
-            (&["linked"], |_| {}, true, ComparedGroup::Same),
-            (&["linked"], another, true, ComparedGroup::Differs),
         ] {
-            let found = compare(told(directories, change), tells_owner);
-            assert_eq!(found, expected, "{directories:?} {tells_owner}");
+            let found = compare(flags, directories, change, account);
+            assert_eq!(found, expected, "{flags} {directories:?} {account:?}");
         }
     }
 

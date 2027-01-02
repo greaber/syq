@@ -16391,9 +16391,6 @@ fn a_receiver_keeps_only_what_its_account_cannot_change() {
         (Kind::File, &|it| it.uid = 600, false, false),
         // The account was not looked at for this filesystem.
         (Kind::File, &|it| it.dev = 8, false, false),
-        // These were compared, together with their directory.
-        (Kind::File, &|it| (it.dev, it.ino) = (0, 0), true, true),
-        (Kind::Symlink, &|it| (it.dev, it.ino) = (0, 0), true, true),
     ] {
         let found = entry(kind, change);
         assert_eq!(
@@ -16407,4 +16404,18 @@ fn a_receiver_keeps_only_what_its_account_cannot_change() {
             "{found:?}"
         );
     }
+
+    // The receiver is asked in any case before a source is removed.
+    let sched = Arc::new(Sched::new(512, 8192));
+    let unused = Arc::new(Mutex::new(PipelineState::default()));
+    let mut worker = pipeline_worker(&sched, &unused, &unused, true);
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    let keeps = |opts: &Opts| opts.receiver_keeps(GROUP, &source(20), &file);
+    assert!(!keeps(opts));
+    assert!(opts.receiver_account.set(known).is_ok());
+    assert!(keeps(opts));
+    opts.moving = true;
+    assert!(!keeps(opts));
+    (opts.moving, opts.source_removals) = (false, Some(Default::default()));
+    assert!(!keeps(opts));
 }
