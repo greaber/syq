@@ -7256,6 +7256,13 @@ mod tests {
             let copy = engine(&["cp", "file", "--to", "s3://bucket", to, "key"]);
             assert!(!copy.refuses_late_uploads(), "{to}");
         }
+        let mut copy = engine(&["cp", "file", "--to", "s3://bucket", "--as", "key"]);
+        let request = authorization::request_for(&copy.args, &copy.options).unwrap();
+        let configuration = authorization::Signer::fixture(request).configuration;
+        let (local, _remote) = std::os::unix::net::UnixStream::pair().unwrap();
+        let signer = authorization::Authorization::new("bucket".into(), configuration, local);
+        copy.authorization = Some(Arc::new(signer));
+        assert!(!copy.refuses_late_uploads());
     }
 
     #[test]
