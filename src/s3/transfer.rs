@@ -8291,16 +8291,15 @@ mod tests {
                 "PUT" if copies => (200u16, "<CopyObjectResult></CopyObjectResult>"),
                 "PUT" => (412, "<Error><Code>PreconditionFailed</Code></Error>"),
                 "GET" if request.uri().contains("tagging") => (200, "<Tagging></Tagging>"),
-                "GET" => (206, "same"),
+                "GET" => (200, "same"),
                 _ => (200, ""),
             };
             let does = if copies { "copy" } else { method };
             self.0.lock().unwrap().push(does.to_owned());
             let body = aws_smithy_types::body::SdkBody::from(body);
             let mut answer = HttpResponse::new(status.try_into().unwrap(), body);
-            if method == "HEAD" || status == 206 {
+            if matches!(method, "HEAD" | "GET") && !request.uri().contains("tagging") {
                 let fields = answer.headers_mut();
-                fields.insert("content-range", "bytes 0-3/4");
                 fields.insert("content-length", "4");
                 fields.insert("etag", "\"etag\"");
                 fields.insert("last-modified", "Sun, 13 Sep 2020 12:26:40 GMT");
