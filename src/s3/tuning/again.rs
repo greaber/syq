@@ -90,6 +90,10 @@ impl Permit {
                 () = tokio::time::sleep(look) => {}
             }
             look = LOOK;
+            // One that has failed goes again by itself.
+            if self.turn.place.lock().unwrap().retries < budget.retries {
+                continue;
+            }
             if let Some(other) = budget.asks_again(began.elapsed()) {
                 break other;
             }
@@ -200,6 +204,20 @@ mod tests {
             assert_eq!(sent, 2);
             assert!(took < LEAST + 2 * USUAL, "{took:?}");
         }
+        // One that fails before that goes again by itself, after a pause.
+        let slot = budget.acquire().await;
+        let sent = Cell::new(0);
+        let (_, result) = slot
+            .ask(|| {
+                sent.set(sent.get() + 1);
+                async {
+                    super::super::attempted(Some(500), Duration::ZERO);
+                    tokio::time::sleep(hour).await;
+                    Ok::<_, ()>(())
+                }
+            })
+            .await;
+        assert_eq!((result, sent.get()), (Ok(()), 1));
         // It comes after all, or fails while the other one is under way.
         let soon = LEAST + USUAL / 2;
         assert_eq!(ask(&budget, Ok(soon)).await, (2, soon));

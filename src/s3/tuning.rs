@@ -35,6 +35,9 @@
 //!   anyway. They end sooner on connections that are up to speed than on new
 //!   ones. Early doubling knows how fast these are, and needs enough that nobody
 //!   has asked for yet to keep new ones busy.
+//! - The number of small downloads doubles while they wait for the service only, and not in
+//!   line (`unqueued`). At the end of a copy, objects that are not answered are asked for
+//!   again (`again`).
 //! - Uploads and checks of tiny files at a distant service have as many requests in
 //!   flight as can be sent while a usual one waits for its answer (`opening`), instead
 //!   of all this.

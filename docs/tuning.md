@@ -219,6 +219,14 @@ With new files of 200 KiB or more on average, and a round trip of 8 ms or less,
 they start with as many as keep a path of 10 Gbit/s busy if that is fewer. On
 Linux they go on with 256 if the path is faster than that.
 
+With smaller files, the number then doubles for as long as they don't have to
+wait for each other, which shows in how long they take. That also has to save
+more time than opening the connections costs, and to leave some room on a path
+of 10 Gbit/s. So a download can soon have a thousand requests at once if the
+service takes long over each, and has few over a slow link. Downloads from
+Tigris, which refuses requests beyond about 300 at once, and through a storage
+helper grow step by step.
+
 Each connection needs a local port. Some S3 services leave it to syq to hold
 that port for a minute after a connection over HTTPS is closed, so several large
 uploads in a row can use up the ports. On Linux, syq tries to prevent that. At
