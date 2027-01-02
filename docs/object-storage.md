@@ -610,6 +610,15 @@ destination has the same contents as another kind of object, written after the
 source, such as a file in place of a symlink, or if you may no longer read an
 object that has not changed.
 
+Inside AWS (general purpose buckets), Cloudflare R2 and Tigris, syq copies an
+object of more than 128 MiB in parts of 32 MiB at the same time, which takes
+much less time than a single request. The copy has another ETag then. If syq is
+killed meanwhile, the parts stay until you remove them with provider tools or a
+lifecycle rule. An object that another tool has uploaded still takes one
+request, since syq could not tell later that a copy with another ETag has the
+same contents. To copy every object of up to 5 GiB in one request, use
+`--performance-tuning s3-part-size=5G`.
+
 Inside Google Cloud Storage, syq copies an object of any size in one request,
 which can take too long for a very large one between two locations or storage
 classes.
