@@ -167,7 +167,7 @@ impl Cancellation {
         if get {
             super::listing::sent(&request);
         }
-        if let Some(super::stall::InFlight::Upload(upload)) = &in_flight {
+        if let super::stall::InFlight::Upload(upload) = &in_flight {
             super::tuning::sends_upload(upload);
         }
         let request = send(request);
