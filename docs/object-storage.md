@@ -219,8 +219,8 @@ has stored there since, or brings back an object that someone has deleted.
 These second attempts hardly add to that, as syq tells the service to store such
 a file only if nothing has its name (`If-None-Match: *`). Tigris checks that
 reliably only within one region. If something has the name by then, which can be
-the first attempt, syq sends the file once more without that condition and
-replaces it, like any object that was there before. A versioned bucket keeps one
+the first attempt, syq may send the file once more without that condition and
+replace it, like any object that was there before. A versioned bucket keeps one
 more version.
 
 There is no limit for second requests that help. What files and parts send in
