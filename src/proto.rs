@@ -1839,6 +1839,9 @@ pub(crate) enum WireRequest<Data> {
         /// renamed into place without a check, as an ordinary copy did
         /// before. Only ordinary receivers accept it.
         unchecked_keep: bool,
+        /// The copy gives files the group of their source, so it helps the sender to
+        /// know which ones the receiver can set (`OrdinaryAccount::groups`).
+        sets_groups: bool,
     },
     NativeMap(crate::native_map::Options),
     /// List entries for `syq find` and `syq ls`.
@@ -3050,9 +3053,15 @@ pub(crate) struct DirectoryGroup {
     pub entries: u32,
     /// Of all of them, in this order.
     pub digests: crate::tree_digest::Digests,
-    /// The groups in there, as far as the copy compares them. The receiver finds out from
-    /// these if its account could set one (`ComparedGroup::SameButOwner`).
-    pub gids: std::collections::BTreeSet<u32>,
+    /// The groups in there, each once, as far as the copy compares them, if that helps
+    /// (`CompareRule::tells_owner`). The receiver finds out from these if its account could
+    /// set one. With more than `MOST_GIDS`, they are not all there.
+    pub gids: Vec<u32>,
+}
+
+impl DirectoryGroup {
+    /// With more groups, directories count as different unless these are the same.
+    pub(crate) const MOST_GIDS: usize = 64;
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]

@@ -1778,10 +1778,10 @@ fn another_group() -> Option<u32> {
     groups.into_iter().find(|group| *group != own)
 }
 
-/// A folder that came with the system and belongs to another user and to a group that
-/// this process isn't in, with everything in it readable, and if `linked` with links in
-/// one of a few directories. None if this is that user.
-fn tree_of_another_user(linked: bool) -> Option<PathBuf> {
+/// A folder that came with the system and belongs to another user, with everything in it
+/// readable, and to groups that this process isn't in if Linux can tell these. None if
+/// this is that user.
+fn tree_of_another_user() -> Option<PathBuf> {
     let own = unsafe { libc::geteuid() };
     if own == 0 {
         return None;
@@ -1789,7 +1789,7 @@ fn tree_of_another_user(linked: bool) -> Option<PathBuf> {
     let groups = own_groups();
     let is_suitable = |root: &str| {
         let (mut left, mut entries, mut bytes) = (vec![PathBuf::from(root)], 0, 0);
-        let (mut directories, mut links) = (0, 0);
+        let mut files = 0;
         while let Some(path) = left.pop() {
             let Ok(metadata) = path.symlink_metadata() else {
                 return false;
@@ -1797,11 +1797,11 @@ fn tree_of_another_user(linked: bool) -> Option<PathBuf> {
             let kind = metadata.file_type();
             let is_readable = kind.is_symlink() || File::open(&path).is_ok();
             entries += 1;
+            files += usize::from(kind.is_file());
             bytes += metadata.len();
             let plain = metadata.mode() & 0o7000 == 0 && (kind.is_dir() || metadata.nlink() == 1);
-            directories += usize::from(kind.is_dir());
-            links += usize::from(kind.is_symlink());
-            let is_other = metadata.uid() != own && !groups.contains(&metadata.gid());
+            let in_group = cfg!(target_os = "linux") && groups.contains(&metadata.gid());
+            let is_other = metadata.uid() != own && !in_group;
             if !is_other || !is_readable || !plain || entries > 5000 {
                 return false;
             }
@@ -1809,8 +1809,7 @@ fn tree_of_another_user(linked: bool) -> Option<PathBuf> {
                 left.extend(fs::read_dir(&path).unwrap().map(|it| it.unwrap().path()));
             }
         }
-        let is_linked = links > 0 && directories > 2 && entries > 200;
-        entries > 10 && bytes < 32 << 20 && (is_linked || !linked)
+        entries > 10 && files > 0 && bytes < 32 << 20
     };
     let places = [
         "/usr/share/misc",
@@ -1823,6 +1822,12 @@ fn tree_of_another_user(linked: bool) -> Option<PathBuf> {
         "/usr/share/doc",
         "/usr/share/locale",
         "/etc/ssl",
+        // On macOS.
+        "/usr/share/snmp",
+        "/usr/share/file",
+        "/usr/share/examples",
+        "/var/db/timezone/zoneinfo/America",
+        "/var/db/timezone/zoneinfo/Asia",
     ];
     let found = places.into_iter().find(|root| is_suitable(root));
     assert!(found.is_some(), "no folder of the system can be copied");

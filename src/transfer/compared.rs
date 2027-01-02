@@ -108,6 +108,8 @@ pub(super) struct Comparing<'a> {
 /// A directory of the source.
 struct Read {
     description: Digester,
+    /// See `DirectoryGroup::gids`.
+    gids: Vec<u32>,
     entries: u32,
     /// The scan comes back to it.
     more: bool,
@@ -178,6 +180,9 @@ impl<'a> Groups<'a> {
             let read = read.expect("the scan shows a directory once, and what it holds after it");
             read.more = false;
             let takes = (self.how.takes)(entry);
+            if matches!(takes, Takes::It) && entry.kind != Kind::Dir {
+                note_group(&mut read.gids, self.how.rule, entry);
+            }
             read.entries += u32::from(matches!(takes, Takes::It | Takes::OnlyByPlan));
             read.special |= match takes {
                 Takes::It => !read.description.add(split_name(&entry.path).1, entry),
@@ -186,8 +191,11 @@ impl<'a> Groups<'a> {
             };
         }
         if entry.kind == Kind::Dir {
+            let mut gids = Vec::new();
+            note_group(&mut gids, self.how.rule, entry);
             let read = Read {
                 description: Digester::new(self.how.rule, entry),
+                gids,
                 entries: 0,
                 more: false,
                 special: false,
@@ -234,7 +242,9 @@ impl<'a> Groups<'a> {
         self.group_bytes += path.len();
         self.group.directories.push(path);
         self.group.entries += read.entries;
-        self.group.gids.extend(&read.description.gids);
+        for gid in read.gids {
+            add_group(&mut self.group.gids, gid);
+        }
         self.digests.add(read.description.finish());
         if group_entries(&self.group) >= GROUP || self.group_bytes >= REQUEST_BYTES {
             self.end_group();
@@ -277,6 +287,24 @@ impl<'a> Groups<'a> {
     }
 }
 
+/// Remember the group of this entry if the receiver has to know it.
+fn note_group(gids: &mut Vec<u32>, rule: CompareRule, entry: &Entry) {
+    let compared = match entry.kind {
+        Kind::Dir => rule.directory_flags,
+        Kind::File => rule.file_flags,
+        _ => rule.link_flags,
+    };
+    if rule.tells_owner && compared & flags::GROUP != 0 {
+        add_group(gids, entry.gid);
+    }
+}
+
+fn add_group(gids: &mut Vec<u32>, gid: u32) {
+    if gids.len() <= DirectoryGroup::MOST_GIDS && !gids.contains(&gid) {
+        gids.push(gid);
+    }
+}
+
 fn group_entries(group: &DirectoryGroup) -> usize {
     group.entries as usize + group.directories.len()
 }
@@ -284,7 +312,8 @@ fn group_entries(group: &DirectoryGroup) -> usize {
 /// What an upload has told the receiver of its source, until the plan begins.
 #[derive(Default)]
 pub(super) struct Told {
-    unanswered: VecDeque<(Vec<DirectoryGroup>, PendingReply)>,
+    /// The directories of each group in a request, and the reply to that.
+    unanswered: VecDeque<(Vec<Vec<PathBytes>>, PendingReply)>,
     /// The directories that are the same, and those that may differ. Everything in one
     /// that is the same can have another user and group than in the source, which are
     /// these then.
@@ -314,12 +343,14 @@ impl Told {
         // For so long the lookups of the planner would be no faster.
         let entries: usize = groups.iter().map(group_entries).sum();
         let round_trips = (entries as f64 / PER_ROUND_TRIP as f64).max(1.0);
+        let told = groups.iter().map(|group| group.directories.clone());
+        let told = told.collect();
         let reply = dst.send_pending(Request::CompareDirectories {
-            groups: groups.clone(),
+            groups,
             rule,
             most: round_trip.unwrap_or(UNKNOWN).mul_f64(round_trips),
         })?;
-        self.unanswered.push_back((groups, reply));
+        self.unanswered.push_back((told, reply));
         Ok(())
     }
 
@@ -333,17 +364,17 @@ impl Told {
             other => bail!("unexpected response {other:?}"),
         };
         self.groups.1 += groups.len();
-        for (told, group) in told.into_iter().zip(groups) {
+        for (directories, group) in told.into_iter().zip(groups) {
             let owner = match group {
                 ComparedGroup::Same => None,
                 ComparedGroup::SameButOwner { uid, gid } => Some((uid, gid)),
                 ComparedGroup::Differs => {
-                    self.others.extend(told.directories);
+                    self.others.extend(directories);
                     continue;
                 }
             };
             self.groups.0 += 1;
-            let directories = told.directories.into_iter();
+            let directories = directories.into_iter();
             self.same.extend(directories.map(|path| (path, owner)));
         }
         Ok(())
@@ -378,7 +409,11 @@ impl Told {
             true => LOOKED_UP,
             false => LOOKED_UP_AT_MOST,
         };
-        'parts: for part in 0..self.parts {
+        let parts = match self.others.is_empty() {
+            true => 0,
+            false => self.parts,
+        };
+        'parts: for part in 0..parts {
             let PeekedPart::Shown(shown, _) = src.peek_scan_part(part, Instant::now()) else {
                 break;
             };
@@ -819,18 +854,23 @@ mod tests {
     /// The receiver learns which groups it would have to set, and of no others.
     #[test]
     fn the_groups_of_what_the_copy_takes_are_told() {
-        let rule = |flags| CompareRule {
+        let rule = |flags, tells_owner| CompareRule {
             file_flags: flags,
             link_flags: flags,
+            tells_owner,
             ..RULE
         };
         let takes = |entry: &Entry| match entry.path.ends_with(b"left-out") {
             true => Takes::Nothing,
             false => Takes::It,
         };
-        for (flags, expected) in [(flags::GROUP, &[3, 4][..]), (flags::OWNER, &[])] {
+        for (flags, tells_owner, expected) in [
+            (flags::GROUP, true, &[3, 4][..]),
+            (flags::GROUP, false, &[]),
+            (flags::OWNER, true, &[]),
+        ] {
             let how = Comparing {
-                rule: rule(flags),
+                rule: rule(flags, tells_owner),
                 target: b"to",
                 takes: &takes,
             };
@@ -853,6 +893,10 @@ mod tests {
             assert_eq!(told.len(), 1);
             assert!(told[0].gids.iter().eq(expected), "{:?}", told[0].gids);
         }
+        // There is an end to it, and the receiver sees that it has come.
+        let mut gids = Vec::new();
+        (0..1000).for_each(|gid| add_group(&mut gids, gid));
+        assert_eq!(gids.len(), DirectoryGroup::MOST_GIDS + 1);
     }
 
     fn compared(same: &[bool]) -> Response {

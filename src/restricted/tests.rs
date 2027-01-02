@@ -10366,6 +10366,7 @@ fn signed_grants_authorize_only_their_inode_metadata() {
         own_links: false,
         skips_unmet_conditions: false,
         unchecked_keep: false,
+        sets_groups: false,
         sparse,
         selection,
         destination: true,
@@ -10430,6 +10431,7 @@ fn signed_grants_authorize_only_their_inode_metadata() {
         own_links: false,
         skips_unmet_conditions: false,
         unchecked_keep: false,
+        sets_groups: false,
         sparse: false,
         selection: acls_only,
         destination: true,
@@ -16317,6 +16319,7 @@ fn restricted_receivers_refuse_unchecked_keeps() {
         own_links: false,
         skips_unmet_conditions: true,
         unchecked_keep: true,
+        sets_groups: false,
     };
     let Err(error) = authority.authorize(&mut request, false) else {
         panic!("an unchecked keep was authorized")
@@ -17339,6 +17342,7 @@ fn a_write_sent_again_takes_nothing_back() {
                     own_links: false,
                     skips_unmet_conditions: false,
                     unchecked_keep: false,
+                    sets_groups: false,
                 };
                 assert!(matches!(ops.handle(&configure), proto::Response::Ok));
                 ops

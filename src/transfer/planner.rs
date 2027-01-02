@@ -4099,6 +4099,7 @@ impl Planner<'_> {
                     }
                     if kept {
                         self.report_kept_owner(changes.flags, e, d, (dst_path, dst_rel));
+                        opts.settled_source_file(&leaf.src(), &leaf.source(), e, Some(d));
                         return;
                     }
                     leaf_ops.meta_fixes.push(MetaFix {
@@ -4788,8 +4789,6 @@ impl Planner<'_> {
                 continue;
             }
             let existing = match destination {
-                // The copy changes nothing about it.
-                Some(d) if super::compared::is_like(d) => continue,
                 Some(d) if d.kind == Kind::Dir => Some(d),
                 Some(_) => continue,
                 None => None,

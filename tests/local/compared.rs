@@ -11,8 +11,8 @@ use std::collections::BTreeMap;
 
 struct Copies {
     t: Tmp,
-    /// How many entries the plan takes at once.
-    batch: &'static str,
+    /// The server's account is not in this group.
+    refused_group: Option<u32>,
     /// What is copied.
     source: PathBuf,
     rsh: PathBuf,
@@ -32,7 +32,7 @@ impl Copies {
         let source = t.path("src");
         Self {
             t,
-            batch: "8",
+            refused_group: None,
             source,
             rsh,
             began,
@@ -44,6 +44,7 @@ impl Copies {
             let _ = fs::remove_file(self.t.path(log));
         }
         let native = command[0] == "cp";
+        let refused = self.refused_group.map(|group| group.to_string());
         let output = Command::new(env!("CARGO_BIN_EXE_syq"))
             .args(command)
             .arg("--rsh")
@@ -78,10 +79,11 @@ impl Copies {
             .env("XDG_CACHE_HOME", self.t.path("cache").join(to))
             .env("SYQ_TEST_COMPARE", compare)
             .env("SYQ_TEST_SCAN_AHEAD_WAIT", "1")
-            .env("SYQ_TEST_SCAN_BATCH_ENTRIES", self.batch)
+            .env("SYQ_TEST_SCAN_BATCH_ENTRIES", "8")
             .env("SYQ_TEST_COMPARED_DIRECTORIES", self.t.path("compared"))
             .env("SYQ_TEST_DESTINATION_LOOKUPS", self.t.path("lookups"))
             .env("SYQ_TEST_RECEIVED_REQUESTS", self.t.path("received"))
+            .envs(refused.map(|group| ("SYQ_TEST_REFUSED_GROUP", group)))
             .env(
                 "SYQ_TEST_DIRECTORY_METADATA_REQUESTS",
                 self.t.path("metadata"),
@@ -302,12 +304,7 @@ const IN_SOURCE: &[Change] = &[
     ("a removed directory", |at| {
         fs::remove_dir_all(at.join("a/deep")).unwrap()
     }),
-    ("a fifo", |at| {
-        use std::os::unix::ffi::OsStrExt;
-        let path = std::ffi::CString::new(at.join("b/fifo").as_os_str().as_bytes()).unwrap();
-        // SAFETY: the path lives until it returns.
-        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o644) }, 0);
-    }),
+    ("a fifo", |at| mkfifo(&at.join("b/fifo"))),
 ];
 
 const IN_DESTINATION: &[Change] = &[
@@ -458,7 +455,7 @@ fn an_unchanged_folder_takes_one_request() {
 /// that user, and says the same.
 #[test]
 fn an_unchanged_folder_of_another_user_takes_one_request() {
-    let Some(source) = tree_of_another_user(false) else {
+    let Some(source) = tree_of_another_user() else {
         return;
     };
     let sets_owner_only: &[&str] = &["rsync", "-rlt", "-o"];
@@ -494,49 +491,79 @@ fn an_unchanged_folder_of_another_user_takes_one_request() {
         assert_eq!(lookups.lines().count(), 2, "{command:?}: {lookups}");
         assert_eq!(copies.log("metadata"), "", "{command:?}");
         copies.expect_one_request();
-        // Without comparing, only the last request about directories is left.
+    }
+}
+
+/// So does a group that the server's account isn't in.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unchanged_folder_of_another_group_takes_one_request() {
+    let Some(copies) = copies_of_a_group_that_cannot_be_set(fill_source) else {
+        return;
+    };
+    for command in [RSYNC, &["rsync", "-a", "-v"], &["rsync", "-rlt", "-g"]] {
+        let (said, status) = copies.expect_no_difference(command, "another group");
+        assert_eq!(status, Some(0), "{said:?}");
+        let kept = |it: &String| it.contains("group kept on");
+        assert!(said.iter().any(kept), "{said:?}");
+        copies.expect_one_request();
+        // Without comparing, a link is asked about, and all directories once in the end.
         copies.run("none", command, "plain");
         let received = copies.log("received");
         let changes = received.lines().filter(|it| *it == "Apply").count();
-        assert_eq!(
-            changes,
-            copies.log("metadata").lines().count(),
-            "{command:?}"
-        );
+        assert_eq!(changes, 2, "{command:?}");
     }
 }
 
 /// To find out whether a link can have another group, the server makes one, which
 /// changes the time of its directory. That is not done in a directory that is the same,
 /// as nobody sets its time again, whatever else the plan takes together with the link.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_directory_that_is_the_same_keeps_its_time() {
-    // macOS does not say which groups an account is in.
-    let Some(source) = tree_of_another_user(true).filter(|_| cfg!(target_os = "linux")) else {
+    let fill = |t: &Tmp| {
+        for directory in ["one", "two", "three"] {
+            fs::create_dir_all(t.path("src/a").join(directory)).unwrap();
+        }
+        std::os::unix::fs::symlink("nowhere", t.path("src/a/link")).unwrap();
+        for index in 0..5 {
+            write(&t.path(&format!("src/b/f{index}")), b"");
+        }
+        mkfifo(&t.path("src/b/fifo"));
+        age(&t.path("src"), &mut 1_600_000_000);
+    };
+    let Some(copies) = copies_of_a_group_that_cannot_be_set(fill) else {
         return;
     };
+    // This one is closed first, and after that the plan looks again at what it holds.
+    for to in ["dst", "plain"] {
+        change_mode(&copies.t.path(to).join("b"), 0o777);
+    }
+    let (said, status) = copies.expect_no_difference(RSYNC, "a mixed batch");
+    assert_eq!(status, Some(0), "{said:?}");
+    assert!(copies.log("compared").contains("same 1 of 1"));
+    let at = |path: &str| copies.t.path(path).metadata().unwrap().mtime();
+    assert_eq!(at("dst/a"), at("src/a"), "{said:?}");
+}
+
+/// A source that `fill` makes, and two copies of it, by a user who isn't in its group.
+#[cfg(target_os = "linux")]
+fn copies_of_a_group_that_cannot_be_set(fill: impl Fn(&Tmp)) -> Option<Copies> {
     let mut copies = Copies::new();
-    (copies.batch, copies.source) = ("4096", source);
+    copies.refused_group = Some(another_group()?);
+    fill(&copies.t);
+    let mut left = vec![copies.source.clone()];
+    while let Some(path) = left.pop() {
+        std::os::unix::fs::lchown(&path, None, copies.refused_group).unwrap();
+        if path.symlink_metadata().unwrap().is_dir() {
+            left.extend(fs::read_dir(&path).unwrap().map(|it| it.unwrap().path()));
+        }
+    }
     for to in ["dst", "plain"] {
         let (said, status) = copies.run("none", RSYNC, to);
         assert_eq!(status, Some(0), "{said:?}");
     }
-    // One other directory is closed first, and after that the plan has to look again at
-    // what has more names.
-    let is_file = |at: &&PathBuf| copies.source.join(at).symlink_metadata().unwrap().is_file();
-    let state = copies.state("dst");
-    let file = state.keys().rfind(is_file).unwrap();
-    for to in ["dst", "plain"] {
-        let file = copies.t.path(to).join(file);
-        fs::hard_link(&file, copies.t.path(&format!("{to}-name"))).unwrap();
-        change_mode(file.parent().unwrap(), 0o777);
-    }
-    let (said, status) = copies.expect_no_difference(RSYNC, "a mixed batch");
-    assert_eq!(status, Some(0), "{said:?}");
-    let received = copies.log("received");
-    for request in ["CompareDirectories", "Apply"] {
-        assert!(received.contains(request), "{received}");
-    }
+    Some(copies)
 }
 
 /// A link gets another group by being replaced, which changes the time of its directory.

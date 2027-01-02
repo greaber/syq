@@ -1407,12 +1407,9 @@ impl Opts {
     fn receiver_keeps(&self, changes: u8, source: &Entry, found: &Entry) -> bool {
         // The receiver has judged that itself (`ComparedGroup::SameButOwner`).
         if compared::is_like(found) {
-            return changes & !(flags::OWNER | flags::GROUP) == 0;
+            return changes != 0 && changes & !(flags::OWNER | flags::GROUP) == 0;
         }
-        // Before the copy removes its source, the receiver looks again at what is there,
-        // and reports any error, such as that it is mounted for reading only.
         let account = self.receiver_account.get();
-        let account = account.filter(|_| !self.moving && self.source_removals.is_none());
         account.is_some_and(|account| account.keeps(changes, source, found))
     }
 
@@ -1921,6 +1918,7 @@ fn configured_control(
         false,
         args.native.interface == Interface::Rsync,
         (false, false, false),
+        false,
     )?;
     Ok(connection)
 }
@@ -1932,6 +1930,7 @@ fn configure_preservation(
     destination: bool,
     follows_rsync: bool,
     (own_links, skips_unmet_conditions, unchecked_keep): (bool, bool, bool),
+    sets_groups: bool,
 ) -> Result<()> {
     if selection.any()
         || selection.open_noatime
@@ -1940,6 +1939,7 @@ fn configure_preservation(
         || own_links
         || skips_unmet_conditions
         || unchecked_keep
+        || sets_groups
     {
         connection.send_expecting_ok(
             Request::ConfigurePreservation {
@@ -1950,6 +1950,7 @@ fn configure_preservation(
                 own_links,
                 skips_unmet_conditions,
                 unchecked_keep,
+                sets_groups,
             },
             "configure inode metadata preservation",
         )?;
@@ -2457,6 +2458,7 @@ impl WorkerConnector {
             false,
             false,
             (false, false, false),
+            false,
         )
     }
 
@@ -2473,6 +2475,7 @@ impl WorkerConnector {
                 opts.skips_unmet_conditions,
                 opts.unchecked_keep,
             ),
+            opts.matching_flags & flags::GROUP != 0,
         )
     }
 
@@ -3929,6 +3932,7 @@ fn run_transfer(
         || opts.own_links
         || opts.skips_unmet_conditions
         || opts.unchecked_keep
+        || opts.matching_flags & flags::GROUP != 0
     {
         configure_preservation(
             &mut *dst_ctl,
@@ -3941,6 +3945,7 @@ fn run_transfer(
                 opts.skips_unmet_conditions,
                 opts.unchecked_keep,
             ),
+            opts.matching_flags & flags::GROUP != 0,
         )?;
     }
     if debug() {
