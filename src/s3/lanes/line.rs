@@ -48,7 +48,7 @@ const LEAST: f64 = 16.0;
 /// A line is fast enough for any number if an answer takes less of it than this, in seconds, or a
 /// handshake less than that. Less than the latter can also be what this machine needs for each.
 const FAST: f64 = 3e-6;
-const CHEAP: f64 = 2e-4;
+const CHEAP: f64 = 3e-4;
 /// What is lost is not sent again before this time has passed, in seconds.
 const LOST: f64 = 0.15;
 /// With more connections than this, it is not worth to count.
@@ -85,7 +85,8 @@ struct State {
     /// In the order in which they were started.
     first: Vec<Times>,
     cost: Cost,
-    /// Whether that goes by the handshakes.
+    /// Whether the first few handshakes have been looked at, and whether the cost goes by them.
+    has_looked: bool,
     is_sure: bool,
     /// On a slow line, when the next one may go on.
     next: Option<Instant>,
@@ -130,6 +131,7 @@ impl Line {
             state: Mutex::new(State {
                 first: Vec::with_capacity(TOGETHER),
                 cost: Cost::Unknown,
+                has_looked: false,
                 is_sure: false,
                 next: None,
                 carried: 0.0,
@@ -188,11 +190,18 @@ impl Line {
             return false;
         }
         let before = state.cost;
+        if !state.has_looked {
+            if let Some(cost) = state.by_handshakes(FEW) {
+                state.has_looked = true;
+                if let Cost::Speed(_) = cost {
+                    // Those after them can only confirm that, or come too late for it.
+                    (state.cost, state.is_sure) = (cost, true);
+                    return true;
+                }
+            }
+        }
         if let Some(cost) = state.by_handshakes(TOGETHER) {
             (state.cost, state.is_sure) = (cost, true);
-        } else if let Some(Cost::Speed(speed)) = state.by_handshakes(FEW) {
-            // Those after them can only confirm that, or come too late for it.
-            (state.cost, state.is_sure) = (Cost::Speed(speed), true);
         }
         state.cost != before
     }

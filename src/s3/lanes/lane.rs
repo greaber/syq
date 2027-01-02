@@ -101,6 +101,12 @@ pub(super) fn few_file_threads(processors: usize) -> usize {
     processors.div_ceil(2)
 }
 
+/// What a request with so many bytes counts for on a slow line. Until it has heard back, a new
+/// connection sends ten packets.
+fn on_line(bytes: usize) -> usize {
+    bytes.min(28 << 10)
+}
+
 /// How many requests a connection is worth if the service works on each for so many seconds: as
 /// many as arrive there during a round trip, and a few that wait for their turn.
 fn depth(round: Duration, serves: f64) -> usize {
@@ -211,8 +217,10 @@ pub(super) struct Shared<W: Work> {
     /// About how many bytes those are, with what is expected in return, and how many are still here.
     bytes: AtomicUsize,
     unsent: AtomicUsize,
-    /// How many there should be at a time, and how many have got through.
+    /// How many there should be at a time on a slow line, where none counts more than a new connection
+    /// can send at once, and how many those are. And how many have got through.
     bytes_at_once: AtomicUsize,
+    on_line: AtomicUsize,
     bytes_done: AtomicU64,
     /// Those that have carried requests for some round trips.
     warm: AtomicUsize,
@@ -398,6 +406,7 @@ impl<W: Work> Shared<W> {
             bytes: AtomicUsize::new(0),
             unsent: AtomicUsize::new(0),
             bytes_at_once: AtomicUsize::new(usize::MAX),
+            on_line: AtomicUsize::new(0),
             bytes_done: AtomicU64::new(0),
             panicked: AtomicBool::new(false),
             warm: AtomicUsize::new(0),
@@ -509,7 +518,7 @@ impl<W: Work> Shared<W> {
                 },
                 "requests": { "sent": sent, "answered": answered, "refused": refused },
                 "bytes": {
-                    "sent": self.bytes.load(Relaxed),
+                    "sent": self.on_line.load(Relaxed),
                     "most": self.bytes_at_once.load(Relaxed),
                     "done": self.bytes_done.load(Relaxed),
                 },
@@ -1170,6 +1179,7 @@ impl<W: Work> Link<W> {
             }
             shared.sent.fetch_sub(1, Relaxed);
             shared.bytes.fetch_sub(sent.bytes, Relaxed);
+            shared.on_line.fetch_sub(on_line(sent.bytes), Relaxed);
             shared.bytes_done.fetch_add(sent.bytes as u64, Relaxed);
             let reply = Reply {
                 status: head.status,
@@ -1310,7 +1320,7 @@ impl<W: Work> Link<W> {
         if wanted < room && wanted == 0
             || shared.unsent.load(Relaxed) > bounds.unsent
             || !self.sent.is_empty() && bytes > bounds.on_the_way
-            || bytes > shared.bytes_at_once.load(Relaxed)
+            || shared.on_line.load(Relaxed) > shared.bytes_at_once.load(Relaxed)
         {
             // All of that can be in the memory of this machine, if the line is slow. And what such a
             // line cannot carry soon gets lost.
@@ -1340,11 +1350,12 @@ impl<W: Work> Link<W> {
             let count = fit.count();
             self.connection.expect(all);
             let (at, round) = (Instant::now(), shared.this_round.load(Relaxed));
-            let (mut result, mut total) = (Ok(0), 0);
+            let (mut result, mut total, mut line) = (Ok(0), 0, 0);
             for request in each.drain(..count) {
                 let work = &shared.exchange.work;
                 let on_its_way = length(&request) + work.expects(&request.job);
                 total += on_its_way;
+                line += on_line(on_its_way);
                 let parts = [request.head, request.body];
                 let parts = parts.map(|range| IoSlice::new(&bytes[range]));
                 if result.is_ok() {
@@ -1362,6 +1373,7 @@ impl<W: Work> Link<W> {
                 });
             }
             shared.bytes.fetch_add(total, Relaxed);
+            shared.on_line.fetch_add(line, Relaxed);
             self.began.get_or_insert(at);
             self.total += count;
             shared.sent.fetch_add(count, Relaxed);
@@ -1395,6 +1407,8 @@ impl<W: Work> Link<W> {
         shared.sent.fetch_sub(self.sent.len(), Relaxed);
         let bytes = self.sent.iter().map(|sent| sent.bytes).sum();
         shared.bytes.fetch_sub(bytes, Relaxed);
+        let line = self.sent.iter().map(|sent| on_line(sent.bytes)).sum();
+        shared.on_line.fetch_sub(line, Relaxed);
         if !self.refuses {
             shared.lost.fetch_add(1, Relaxed);
         }
