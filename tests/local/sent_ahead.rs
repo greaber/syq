@@ -2314,7 +2314,9 @@ fn files_that_do_not_arrive_over_udp_are_sent_as_ever() {
         let target = t.s(&format!("dst{number}"));
         let args = ["cp", "--stats", "--srcs-in", "src", "--into", &target];
         let _ = fs::remove_dir_all(t.path("cache"));
-        let (output, log) = push_over_udp(&t, &args, &[env]);
+        // A busy machine can seem to be far from itself, and then workers send the files.
+        let near = ("SYQ_TEST_SSH_SETUP_MS", "1");
+        let (output, log) = push_over_udp(&t, &args, &[env, near]);
         assert_output_ok(&output);
         assert_eq!(summary(&output), "syq: transferred 40 files");
         assert_eq!(log, format!("wrote {wrote}"), "{env:?}");
