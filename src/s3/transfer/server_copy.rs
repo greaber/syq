@@ -229,7 +229,7 @@ type Expects = (Option<String>, Option<Condition>);
 impl CopyPreparation {
     fn expects(&self) -> Option<Expects> {
         match self {
-            Self::Ready(copy) => Some(copy.expects()),
+            Self::Ready(copy) | Self::Metadata(copy) => Some(copy.expects()),
             Self::Relay(relay) => Some((relay.etag.clone(), relay.condition.clone())),
             _ => None,
         }
@@ -1201,6 +1201,7 @@ impl Engine {
                         && expects != before
                         && matches!(expects, Some((_, Some(_))))
                         && self.judges()
+                        && !self.target_is_new()
                         && found_something_else(&error) =>
                 {
                     (looks, listed) = (looks + 1, Listed::Unknown);
