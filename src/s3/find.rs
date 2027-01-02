@@ -1103,6 +1103,7 @@ mod tests {
             last_modified: None,
             etag: Some("abc".into()),
             storage_class: Some(aws_sdk_s3::types::ObjectStorageClass::Standard),
+            metageneration: None,
         };
         let policy = Policy::compile_listing(Some("etag = 'abc' and storage_class = 'STANDARD' and has_s3_tag('x') and s3_meta('y') = 'v'")).unwrap();
         let check = |meta, tags| select_object(&policy, &entry, b"logs/a", None, meta, tags);
@@ -1128,6 +1129,7 @@ mod tests {
             last_modified: None,
             etag: None,
             storage_class: None,
+            metageneration: None,
         };
         let need = |text: &str| {
             let policy = Policy::compile_listing(Some(text)).unwrap();

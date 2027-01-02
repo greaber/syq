@@ -49,6 +49,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fmt::Write as _,
+    num::NonZeroU16,
     sync::{Arc, Mutex},
 };
 
@@ -417,6 +418,19 @@ impl Storable for Versioned {
     type Storer = StoreReplace<Self>;
 }
 
+/// The header that carries [`metageneration`] to the SDK, which has no field for that.
+const PARTS: &str = "x-amz-mp-parts-count";
+
+/// Which metadata an object has: how often its version was given any. Only an object of
+/// Google has this, and only a request with its address learns it. `parts` is the answer's
+/// number of parts, which [`Answers`] makes negative for this. Google never tells that
+/// number, and it is not negative elsewhere.
+pub(super) fn metageneration(parts: Option<i32>) -> Option<NonZeroU16> {
+    u16::try_from(-i64::from(parts?))
+        .ok()
+        .and_then(NonZeroU16::new)
+}
+
 /// Gives headers of Google's answers the names that they have for S3. It calls the class of
 /// an object by its own name in any case, and others in answers to its own form.
 #[derive(Clone, Copy, Debug)]
@@ -466,6 +480,8 @@ impl Intercept for Answers {
                 named.push(("x-amz-storage-class".into(), value.to_owned()));
             } else if name == "x-goog-generation" && versioned {
                 named.push(("x-amz-version-id".into(), value.to_owned()));
+            } else if name == "x-goog-metageneration" {
+                named.push((PARTS.into(), format!("-{value}")));
             } else if name == "x-goog-hash" {
                 let sums = value
                     .split(',')

@@ -251,6 +251,7 @@ impl Service {
                     last_modified: None,
                     etag: None,
                     storage_class: None,
+                    metageneration: None,
                 }),
             }
             last = Some(key.clone());
@@ -605,6 +606,7 @@ async fn an_empty_second_answer_hides_nothing() {
                     last_modified: None,
                     etag: None,
                     storage_class: None,
+                    metageneration: None,
                 };
                 names.iter().map(entry).collect::<Block>().into()
             };
@@ -914,6 +916,7 @@ async fn a_new_key_before_a_range_that_asks_again_is_listed_once() {
                     last_modified: None,
                     etag: None,
                     storage_class: None,
+                    metageneration: None,
                 };
                 names.iter().map(entry).collect::<Block>().into()
             };

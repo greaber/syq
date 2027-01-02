@@ -427,8 +427,7 @@ with one HEAD request for the bucket itself.
   with `--auth-from`, `--compare hash`, `--integrity-checking`, `--copy-if`,
   `--only-existing` or any `--if-exists` other than `update`, and `syq mv`,
   look at each object. So does the first repeat after an upload with
-  `--copy-metadata`, and on Google Cloud Storage each copy with that option:
-  if only an object's metadata changes there, listings don't show it.
+  `--copy-metadata`.
 
   To save time over long distances, a repeated copy of a directory with 500
   objects or more asks for its directories' listings at the same time. On AWS,

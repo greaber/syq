@@ -13,6 +13,7 @@ use serde::Serialize;
 use std::{
     collections::{HashSet, VecDeque},
     future::Future,
+    num::NonZeroU16,
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
@@ -37,6 +38,9 @@ pub(in crate::s3) struct Entry {
     pub etag: Option<String>,
     #[serde(skip)]
     pub storage_class: Option<aws_sdk_s3::types::ObjectStorageClass>,
+    /// See [`super::super::google::metageneration`].
+    #[serde(skip)]
+    pub metageneration: Option<NonZeroU16>,
 }
 
 fn serialize_time<S: serde::Serializer>(

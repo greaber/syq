@@ -181,6 +181,7 @@ fn entry(key: String) -> Entry {
         last_modified: None,
         etag: None,
         storage_class: None,
+        metageneration: None,
     }
 }
 

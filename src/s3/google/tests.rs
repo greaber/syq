@@ -209,6 +209,7 @@ async fn answers_of_google_have_the_names_for_s3() {
                 .header("content-length", "0")
                 .header("x-goog-meta-label", label)
                 .header("x-goog-generation", "7")
+                .header("x-goog-metageneration", "3")
                 .header(
                     "x-goog-hash",
                     "crc32c=AAAAAA==,md5=1B2M2Y8AsgTpgAmY7PhCfg==",
@@ -226,6 +227,8 @@ async fn answers_of_google_have_the_names_for_s3() {
         assert_eq!(head.metadata().unwrap()["label"], label);
         assert_eq!(head.version_id(), versioned.then_some("7"));
         assert_eq!(head.checksum_crc32_c(), Some("AAAAAA=="));
+        let number = metageneration(head.parts_count());
+        assert_eq!(number.map(NonZeroU16::get), Some(3));
     }
     let client = answering(Found(b"caf\xe9"));
     let head = client.head_object().bucket("bucket").key("key");
@@ -236,6 +239,15 @@ async fn answers_of_google_have_the_names_for_s3() {
     let head = head.interceptor(crate::s3::remove::SkipUnusedHeaders);
     let head = head.send().await.unwrap();
     assert!(head.metadata().is_none_or(|m| m.is_empty()));
+}
+
+/// Another service's number of parts isn't taken for it, nor one that is too large.
+#[test]
+fn only_google_tells_how_often_metadata_was_given() {
+    let number = |parts| metageneration(parts).map(NonZeroU16::get);
+    assert_eq!([None, Some(0), Some(3)].map(number), [None; 3]);
+    assert_eq!([-1, -65_535].map(Some).map(number), [Some(1), Some(65_535)]);
+    assert_eq!([-65_536, i32::MIN].map(Some).map(number), [None; 2]);
 }
 
 fn answering(connector: impl HttpConnector + 'static) -> Client {

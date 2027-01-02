@@ -5,7 +5,9 @@
 //! metadata stored with it: the source file's time, and whether it was a file
 //! or a symlink. Every write of an object gives it a new Last-Modified time,
 //! so an object listed with all three as they were when it was read is still
-//! that object. HEAD reports whole seconds, though, and an object could be
+//! that object. At Google Cloud Storage, though, its metadata can be replaced without
+//! one. Listings show that there by the number of times it happened
+//! ([`super::google::metageneration`]). HEAD reports whole seconds, and an object could be
 //! written, read and written again within one. So an object is remembered only
 //! if it was at least [`SETTLED`] seconds old, by the service's own clock,
 //! when it was read.
@@ -28,6 +30,7 @@ use anyhow::{ensure, Context, Result};
 use std::{
     collections::HashMap,
     io::{Read, Write},
+    num::NonZeroU16,
     os::unix::fs::MetadataExt,
     path::PathBuf,
     sync::{
@@ -66,8 +69,10 @@ const PLACES: usize = 16;
 const MAGIC: &[u8; 16] = b"syq s3 seen v4\n\0";
 const RECORD: usize = 112;
 
+/// The object is the one recorded, or only its contents surely are, or it is another.
 const SAME: u8 = 1;
-const CHANGED: u8 = 2;
+const SAME_CONTENTS: u8 = 2;
+const CHANGED: u8 = 3;
 
 /// An object's size and ETag, in 8 bytes.
 type Tag = [u8; 8];
@@ -150,6 +155,7 @@ struct Record {
     /// Whether only a listing has shown the object, so that what is stored with
     /// it is unknown.
     listed: bool,
+    metageneration: Option<NonZeroU16>,
 }
 impl Record {
     fn new(
@@ -177,7 +183,16 @@ impl Record {
                 .and_then(|m| Some(*blake3::Hash::from_hex(m.hash.as_deref()?).ok()?.as_bytes())),
             file: None,
             listed: false,
+            metageneration: None,
         }
+    }
+    /// What a request reported.
+    fn reported(object: &Object) -> Option<Self> {
+        let (when, tag) = ((object.mtime, 0), (object.size, &*object.etag));
+        has_etag(object).then(|| Self {
+            metageneration: object.metageneration,
+            ..Self::new(&object.key, tag, when, object.metadata.as_ref())
+        })
     }
     /// Whether a listed object is still the one recorded.
     fn shows(&self, entry: &Entry) -> bool {
@@ -213,6 +228,7 @@ impl Record {
             }),
             checksums: Default::default(),
             mtime: self.modified,
+            metageneration: self.metageneration,
         }
     }
     /// Whether its last use is long enough ago to note another.
@@ -221,6 +237,9 @@ impl Record {
     }
     fn encode(&self) -> [u8; RECORD] {
         let mut out = [0; RECORD];
+        // No more than permissions, which fit.
+        let mode = self.mode as u16;
+        let metageneration = self.metageneration.map_or(0, NonZeroU16::get);
         let flags = self.kind as u8
             | u8::from(self.stored) << 7
             | u8::from(self.hash.is_some()) << 6
@@ -232,7 +251,8 @@ impl Record {
             &self.tag,
             &self.size.to_le_bytes(),
             &self.nsec.to_le_bytes(),
-            &self.mode.to_le_bytes(),
+            &mode.to_le_bytes(),
+            &metageneration.to_le_bytes(),
             &self.uid.to_le_bytes(),
             &self.gid.to_le_bytes(),
             &self.modified.to_le_bytes(),
@@ -247,6 +267,7 @@ impl Record {
         out
     }
     fn decode(bytes: &[u8]) -> Self {
+        let short = |at: usize| u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap());
         let number = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
         let time = |at: usize| i64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
         Self {
@@ -254,12 +275,12 @@ impl Record {
             tag: bytes[12..20].try_into().unwrap(),
             size: u64::from_le_bytes(bytes[20..28].try_into().unwrap()),
             nsec: number(28),
-            mode: number(32),
+            mode: short(32).into(),
             uid: number(36),
             gid: number(40),
             modified: time(44),
             mtime: time(52),
-            day: u16::from_le_bytes(bytes[60..62].try_into().unwrap()),
+            day: short(60),
             span: bytes[62],
             kind: match bytes[63] & 0xf {
                 0 => ObjectKind::File,
@@ -270,6 +291,7 @@ impl Record {
             hash: (bytes[63] >> 6 & 1 != 0).then(|| bytes[64..96].try_into().unwrap()),
             file: (bytes[63] >> 5 & 1 != 0).then(|| bytes[96..].try_into().unwrap()),
             listed: bytes[63] >> 4 & 1 != 0,
+            metageneration: NonZeroU16::new(short(34)),
         }
     }
 }
@@ -436,7 +458,7 @@ pub(super) struct Seen {
     found: Mutex<Vec<(String, Option<Expected>)>>,
     likely: OnceLock<Expected>,
     /// What listings have shown of the object of each record: nothing,
-    /// [`SAME`] or [`CHANGED`].
+    /// [`SAME`], [`SAME_CONTENTS`] or [`CHANGED`].
     current: Box<[AtomicU8]>,
     learned: Mutex<Vec<Record>>,
     /// Listed objects, where [`Self::compare`] asked for them. What comes of
@@ -632,7 +654,7 @@ impl Seen {
             let last = Record::decode(self.at(index));
             last.kind == ObjectKind::File
                 && last.file == Some(file_id(file))
-                && (!listed || self.current[index].load(Relaxed) == SAME)
+                && (!listed || self.still(index, false))
         };
         self.find(key).is_some_and(same)
     }
@@ -660,10 +682,7 @@ impl Seen {
         clock: i64,
     ) {
         let record = match reported {
-            Some(object) => has_etag(object).then(|| {
-                let (when, tag) = ((object.mtime, 0), (object.size, &*object.etag));
-                Record::new(key, tag, when, object.metadata.as_ref())
-            }),
+            Some(object) => Record::reported(object),
             None => self.find(key).map(|index| Record::decode(self.at(index))),
         };
         if let Some(record) = record {
@@ -699,14 +718,20 @@ impl Seen {
     pub fn listed(&self, entry: &Entry) -> bool {
         let id = key_id(&entry.key);
         let known = self.find_id(id);
-        let same = known.is_some_and(|index| Record::decode(self.at(index)).shows(entry));
-        if let Some(index) = known {
+        let record = known.map(|index| Record::decode(self.at(index)));
+        let same = record.is_some_and(|record| record.shows(entry));
+        if let Some((index, record)) = known.zip(record) {
+            let shown = match same {
+                true if record.metageneration == entry.metageneration => SAME,
+                true => SAME_CONTENTS,
+                false => CHANGED,
+            };
             // Of two pages that show different objects, one is out of date.
-            self.current[index].fetch_max(if same { SAME } else { CHANGED }, Relaxed);
+            self.current[index].fetch_max(shown, Relaxed);
         }
         if self.compares() {
             // What is remembered to be a symlink is no copy of a file.
-            let kind = known.map(|index| Record::decode(self.at(index)).kind);
+            let kind = record.map(|record| record.kind);
             let link = same && kind == Some(ObjectKind::Symlink);
             let limit = self.compares.load(Relaxed);
             // Only an ETag that can be an MD5 says something about a file.
@@ -769,7 +794,9 @@ impl Seen {
     /// them did not hold, and another one follows.
     pub fn forget(&self) {
         for current in &self.current {
-            let _ = current.compare_exchange(SAME, 0, Relaxed, Relaxed);
+            for same in [SAME, SAME_CONTENTS] {
+                let _ = current.compare_exchange(same, 0, Relaxed, Relaxed);
+            }
         }
         self.forget_unknown();
     }
@@ -779,8 +806,17 @@ impl Seen {
     }
     /// [`Self::object`], if a listing has shown that it is still there.
     pub fn current(&self, key: &str, metadata: bool) -> Option<Object> {
-        let same = self.current[self.find(key)?].load(Relaxed) == SAME;
-        same.then(|| self.object(key, metadata))?
+        let still = self.still(self.find(key)?, metadata);
+        still.then(|| self.object(key, metadata))?
+    }
+    /// Whether a listing has shown that the object of this record is still there. With
+    /// `metadata`, that has to be the same too.
+    fn still(&self, index: usize, metadata: bool) -> bool {
+        match self.current[index].load(Relaxed) {
+            SAME => true,
+            SAME_CONTENTS => !metadata,
+            _ => false,
+        }
     }
     /// Remember what a request reported about `object`, if a later object at
     /// its key would look different in a listing. `clock` is the service's
@@ -788,14 +824,8 @@ impl Seen {
     pub fn learn(&self, object: &Object, clock: i64) {
         // No service omits the time; without it there is nothing to compare.
         if object.mtime != 0 && clock >= object.mtime.saturating_add(SETTLED) {
-            let when = (object.mtime, 0);
-            if has_etag(object) {
-                self.add(Record::new(
-                    &object.key,
-                    (object.size, &object.etag),
-                    when,
-                    object.metadata.as_ref(),
-                ));
+            if let Some(record) = Record::reported(object) {
+                self.add(record);
             }
         }
     }
@@ -852,7 +882,7 @@ impl Seen {
     pub fn save(&self) {
         let learned = std::mem::take(&mut *self.learned.lock().unwrap());
         let today = today();
-        let used = |index: usize| self.current[index].load(Relaxed) == SAME;
+        let used = |index: usize| self.still(index, false);
         let fading = (0..self.len())
             .any(|index| used(index) && Record::decode(self.at(index)).fading(today));
         // A copy that names many directories lists each a page at a time.
@@ -973,6 +1003,7 @@ mod tests {
             metadata: Some(metadata(-5)),
             checksums: Default::default(),
             mtime: modified,
+            metageneration: None,
         }
     }
     fn entry(key: &str, etag: &str, modified: i64) -> Entry {
@@ -982,6 +1013,7 @@ mod tests {
             last_modified: Some((modified, 999_000_000)),
             etag: Some(etag.into()),
             storage_class: None,
+            metageneration: None,
         }
     }
     /// Among enough others to be worth keeping.
@@ -1015,6 +1047,61 @@ mod tests {
             size,
             ..entry(key, etag, NOW)
         }
+    }
+
+    #[test]
+    fn metadata_is_the_same_only_if_a_listing_shows_it() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let number = NonZeroU16::new;
+        let seen = open(temp.path());
+        // With a mode that takes as much room as any.
+        let mut stored = metadata(-5);
+        stored.mode = 0o7777;
+        let object = Object {
+            metageneration: number(u16::MAX),
+            metadata: Some(stored),
+            ..object("k", "x", NOW)
+        };
+        seen.learn(&object, NOW + SETTLED);
+        seen.learn(&self::object("other", "x", NOW), NOW + SETTLED);
+        save(&seen);
+        let shown = |key: &str, listed: &[Option<NonZeroU16>]| {
+            let seen = open(temp.path());
+            for metageneration in listed {
+                let same = seen.listed(&Entry {
+                    metageneration: *metageneration,
+                    ..entry(key, "x", NOW)
+                });
+                assert!(same);
+            }
+            let contents = seen.current(key, false).unwrap();
+            assert_eq!(contents.metadata.unwrap().kind, ObjectKind::Symlink);
+            seen.forget();
+            assert!(seen.current(key, false).is_none());
+            for metageneration in listed {
+                let metageneration = *metageneration;
+                seen.listed(&Entry {
+                    metageneration,
+                    ..entry(key, "x", NOW)
+                });
+            }
+            seen.current(key, true)
+        };
+        let same = shown("k", &[number(u16::MAX)]).unwrap();
+        assert_eq!(same.metageneration, number(u16::MAX));
+        assert_eq!(same.metadata.unwrap().mode, 0o7777);
+        // The SDK doesn't tell, and of two pages one is out of date.
+        for listed in [
+            &[None][..],
+            &[number(1)],
+            &[number(u16::MAX), None],
+            &[None, number(u16::MAX)],
+        ] {
+            assert!(shown("k", listed).is_none(), "{listed:?}");
+        }
+        // It isn't known of this one, as of all that an earlier build noted.
+        assert!(shown("other", &[number(1)]).is_none());
+        assert_eq!(shown("other", &[None]).unwrap().metageneration, None);
     }
 
     #[test]
@@ -1160,6 +1247,7 @@ mod tests {
                 last_modified: Some((modified, 0)),
                 etag: Some(etag.into()),
                 storage_class: None,
+                metageneration: None,
             })
         };
         let source = shown(5 << 30, "\"abc-2\"", NOW).unwrap();

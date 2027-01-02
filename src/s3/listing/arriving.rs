@@ -363,6 +363,7 @@ fn time(text: &str) -> Option<(i64, u32)> {
 fn object(rest: &mut Rest, objects: &mut Block) -> Option<()> {
     let (mut key, mut size) = (None, None);
     let (mut last_modified, mut etag, mut storage_class) = (None, None, None);
+    let mut metageneration = None;
     // Nothing is there twice.
     let once = |text: &mut Option<_>, new| text.replace(new).is_none().then_some(());
     loop {
@@ -373,6 +374,10 @@ fn object(rest: &mut Rest, objects: &mut Block) -> Option<()> {
             Tag::Start("LastModified") => last_modified = Some(time(rest.text("LastModified")?)?),
             Tag::Start("ETag") => once(&mut etag, rest.text("ETag")?)?,
             Tag::Start("StorageClass") => once(&mut storage_class, rest.text("StorageClass")?)?,
+            // Google's own.
+            Tag::Start("MetaGeneration") => {
+                metageneration = rest.text("MetaGeneration")?.parse().ok();
+            }
             // This is only there if asked for.
             Tag::Start("RestoreStatus") => return None,
             Tag::Start(other) => rest.skip(other)?,
@@ -386,6 +391,7 @@ fn object(rest: &mut Rest, objects: &mut Block) -> Option<()> {
         last_modified,
         etag,
         storage_class,
+        metageneration,
     };
     objects.push(object, unescape)
 }

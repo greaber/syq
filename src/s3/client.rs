@@ -37,7 +37,7 @@ use aws_smithy_runtime_api::{
 };
 use aws_smithy_types::config_bag::ConfigBag;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, sync::atomic::AtomicBool, time::Duration};
+use std::{collections::HashMap, num::NonZeroU16, sync::atomic::AtomicBool, time::Duration};
 #[cfg(test)]
 pub(super) mod for_tests {
     pub(in crate::s3) use super::transport::{certified, http_client_for, Doubled, NoAnswer};
@@ -1233,6 +1233,8 @@ pub(super) struct Object {
     pub metadata: Option<Metadata>,
     pub checksums: super::checksum::ProviderChecksums,
     pub mtime: i64,
+    /// See [`super::google::metageneration`].
+    pub metageneration: Option<NonZeroU16>,
 }
 pub(super) fn is_directory_marker(key: &str, size: u64) -> bool {
     size == 0 && key.ends_with('/')
@@ -1607,6 +1609,7 @@ pub(super) fn from_head(
         metadata,
         checksums: super::checksum::ProviderChecksums::from_head(output),
         mtime: output.last_modified().map_or(0, |t| t.secs()),
+        metageneration: super::google::metageneration(output.parts_count()),
     })
 }
 
@@ -2624,6 +2627,7 @@ pub(super) fn from_get(
         metadata: Metadata::decode(output.metadata())?,
         checksums: Default::default(),
         mtime: output.last_modified().map_or(0, |t| t.secs()),
+        metageneration: super::google::metageneration(output.parts_count()),
     };
     check_marker_kind(key, size, object.metadata.as_ref())?;
     Ok(object)
@@ -3193,6 +3197,7 @@ mod tests {
                     last_modified: None,
                     etag: None,
                     storage_class: None,
+                    metageneration: None,
                 };
                 assert!(given.offer(entry, "p/", true).unwrap().is_none());
             }
@@ -3233,6 +3238,7 @@ mod tests {
                 last_modified: None,
                 etag: None,
                 storage_class: None,
+                metageneration: None,
             };
             given.offer(entry, "", offers).map(|left| left.is_none())
         };

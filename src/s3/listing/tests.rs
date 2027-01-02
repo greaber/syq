@@ -72,6 +72,7 @@ impl Store for Memory {
                     last_modified: None,
                     etag: None,
                     storage_class: None,
+                    metageneration: None,
                 });
             }
         }
@@ -210,6 +211,7 @@ async fn partial_listing_and_output_failures_propagate() {
                     last_modified: None,
                     etag: None,
                     storage_class: None,
+                    metageneration: None,
                 }],
                 next: Some("next".into()),
                 ..Page::default()
@@ -252,6 +254,7 @@ async fn malformed_pages_fail() {
                         last_modified: None,
                         etag: None,
                         storage_class: None,
+                        metageneration: None,
                     }],
                     ..Page::default()
                 }
@@ -389,6 +392,7 @@ async fn unordered_stores_look_past_the_first_page_for_an_exact_key() {
                     last_modified: None,
                     etag: None,
                     storage_class: None,
+                    metageneration: None,
                 }],
                 next: token.is_none().then(|| "next".into()),
                 ..Page::default()
@@ -724,6 +728,7 @@ impl Store for R2Order {
                     last_modified: None,
                     etag: None,
                     storage_class: None,
+                    metageneration: None,
                 });
             }
         }
@@ -917,6 +922,7 @@ async fn a_glob_that_needs_more_than_a_page_stays_delimited_where_order_is_unkno
                 last_modified: None,
                 etag: None,
                 storage_class: None,
+                metageneration: None,
             };
             if prefix == "edge/p0" {
                 return Ok(Page {
