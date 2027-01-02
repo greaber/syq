@@ -147,6 +147,8 @@ impl Report {
 
     pub fn copy(&mut self, outcome: &Outcome, code: i32) {
         self.copy_status = status(code);
+        self.renamed += outcome.renamed;
+        self.failed += outcome.renames_failed;
         self.totals(
             outcome,
             &[

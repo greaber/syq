@@ -42,6 +42,7 @@ const INTERNAL: &[&str] = &[
     "existing",
     "inplace",
     "compare_contents",
+    "rename_sources",
     "move_results",
 ];
 
@@ -122,6 +123,7 @@ impl Request {
             OsString::from("cp"),
             format!("--results-fd={fd}").into(),
             "--compare-contents".into(),
+            "--rename-sources".into(),
         ];
         let mut words = argv.iter();
         if self.copy.output.results.is_some() {

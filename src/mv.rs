@@ -1740,6 +1740,9 @@ struct Outcome {
     told_sources: bool,
     record: serde_json::Value,
     kept: u64,
+    /// Sources that the service has renamed for the copy, and that it could not.
+    renamed: u64,
+    renames_failed: u64,
 }
 
 impl Outcome {
@@ -1752,6 +1755,8 @@ impl Outcome {
             told_sources: false,
             record,
             kept: 0,
+            renamed: 0,
+            renames_failed: 0,
         }
     }
 
@@ -1913,7 +1918,8 @@ fn run_children(
     }
     if signals::received().is_some() {
         let _ = remover.cancel();
-        crate::output::diagnostic!("syq mv: interrupted after the copy, so no source was removed");
+        // The copy can have had some renamed.
+        crate::output::diagnostic!("syq mv: interrupted before the copied sources were removed");
         return Ok(1);
     }
     let mixed = renames.is_some();
@@ -2024,6 +2030,9 @@ fn removal(
     Ok((child, records))
 }
 
+/// What to say of the sources when a service was renaming them.
+const PARTLY_RENAMED: &str = "The service renames one object at a time, so some can be at the destination already and the others where they were. Run syq mv again for these";
+
 /// Run the copy, and tell `removal` what sources it copies. None when it took
 /// every one that it found; otherwise the status for the move, which then
 /// removes nothing.
@@ -2049,7 +2058,7 @@ fn copy(
         let code = status.code().unwrap_or(1);
         let message = match renaming.load(Relaxed) {
             false => "syq mv: the copy did not finish, so no source was removed",
-            true => "syq mv: the move did not finish. The service moves one object at a time, so some can be at the destination already and the others where they were. Run syq mv again for these",
+            true => &format!("syq mv: the move did not finish. {PARTLY_RENAMED}"),
         };
         crate::output::diagnostic!("{message}");
         report.copy(&outcome, code);
@@ -2059,7 +2068,10 @@ fn copy(
         return Ok(Some(code));
     }
     if let Some(reason) = outcome.refusal(request.copy.dry_run) {
-        let message = format!("syq mv: {reason}, so no source was removed");
+        let message = match renaming.load(Relaxed) {
+            false => format!("syq mv: {reason}, so no source was removed"),
+            true => format!("syq mv: {reason}. {PARTLY_RENAMED}"),
+        };
         crate::output::diagnostic!("{message}");
         report.copy(&outcome, 1);
         report.error(&message, Some("copy"));
@@ -2275,14 +2287,20 @@ fn read_outcome(
 ) -> Outcome {
     let mut kept = 0;
     let mut told_sources = false;
+    let mut renames: Option<Renames> = None;
     for line in io::BufRead::lines(io::BufReader::new(reader)) {
         let Ok(line) = line else { break };
         let Ok(mut record) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
         if record["type"] == crate::results::SOURCES {
-            if record["renaming"] == true {
+            if let Some(replaced) = record["renaming"].as_array() {
                 renaming.store(true, Relaxed);
+                let replaced = replaced.iter().map(|path| path.to_string());
+                renames = Some(Renames {
+                    replaced: replaced.collect(),
+                    ..Default::default()
+                });
                 continue;
             }
             let Some(removal) = &mut removal else {
@@ -2298,15 +2316,24 @@ fn read_outcome(
             }
             told_sources = true;
         } else if record["type"] == "result" {
+            let renames = renames.unwrap_or_default();
+            renames.leave_out(&mut record);
             return Outcome {
                 told_sources,
                 kept,
+                renamed: renames.done,
+                renames_failed: renames.failed,
                 ..Outcome::from_record(record)
             };
         } else if let Some((writer, phase, writes)) = relay {
             match (phase, record["type"].as_str()) {
                 (_, Some("error" | "progress")) => record["phase"] = phase.into(),
-                ("copy", Some("operation_result" | "trace")) => {}
+                ("copy", Some("operation_result")) => {
+                    if let Some(renames) = &mut renames {
+                        record = renames.take(&record);
+                    }
+                }
+                ("copy", Some("trace")) => {}
                 ("removal", Some("selection_result" | "removal_result" | "removal_trace")) => {}
                 ("removal", Some("source_kept")) => kept += 1,
                 _ => continue,
@@ -2316,9 +2343,61 @@ fn read_outcome(
             writes.fetch_add(1, Relaxed);
         }
     }
+    let renames = renames.unwrap_or_default();
     Outcome {
         kept,
+        renamed: renames.done,
+        renames_failed: renames.failed,
         ..Outcome::default()
+    }
+}
+
+/// What a copy has the service rename. It reports that as it does what it copies, and
+/// for the caller of the move they are renames.
+#[derive(Default)]
+struct Renames {
+    /// The destinations where something was, as they are written.
+    replaced: HashSet<String>,
+    done: u64,
+    failed: u64,
+    symlinks: u64,
+    bytes: u64,
+}
+
+impl Renames {
+    /// The record of a rename for that of a copy.
+    fn take(&mut self, copied: &serde_json::Value) -> serde_json::Value {
+        let done = copied["disposition"] == "succeeded";
+        let mut record = serde_json::json!({
+            "type": "rename_result",
+            "src": copied["src"],
+            "dst": copied["dst"],
+            "kind": copied["kind"],
+            "disposition": if done { "renamed" } else { "failed" },
+        });
+        if done {
+            self.done += 1;
+            self.symlinks += u64::from(copied["kind"] == "symlink");
+            self.bytes += copied["bytes"].as_u64().unwrap_or(0);
+            let replaces = self.replaced.contains(&copied["dst"].to_string());
+            record["replaces"] = replaces.into();
+        } else {
+            self.failed += 1;
+        }
+        record
+    }
+
+    /// Take the renames out of what the copy says that it has copied.
+    fn leave_out(&self, result: &mut serde_json::Value) {
+        for (field, renamed) in [
+            ("files_transferred", self.done - self.symlinks),
+            ("symlinks_created", self.symlinks),
+            ("bytes_transferred", self.bytes),
+        ] {
+            if let Some(count) = result[field].as_u64() {
+                result[field] = count.saturating_sub(renamed).into();
+            }
+        }
     }
 }
 

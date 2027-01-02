@@ -92,6 +92,8 @@ pub(crate) struct CopyPolicy {
     /// Internal: this copy belongs to a `syq mv`, which removes the sources
     /// once it succeeds (`--compare-contents`).
     pub(crate) moving: bool,
+    /// Internal: it may have the service rename sources (`--rename-sources`).
+    pub(crate) renames: bool,
     pub(crate) snapshots: crate::fsops::snapshots::Options,
 }
 

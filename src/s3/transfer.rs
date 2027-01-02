@@ -347,6 +347,8 @@ pub(super) struct Engine {
     /// ranges or trusting an ordered destination walk.
     source_unordered: std::sync::atomic::AtomicBool,
     destination_unordered: std::sync::atomic::AtomicBool,
+    /// For a move that has the service rename objects.
+    renames: server_copy::Renames,
     /// What a copy between buckets saves for a rerun to resume from, opened
     /// by the first part of the copy that can use it.
     checkpoints: tokio::sync::OnceCell<checkpoint::Checkpoints>,
@@ -909,6 +911,7 @@ impl Engine {
             source,
             source_unordered: Default::default(),
             destination_unordered: Default::default(),
+            renames: Default::default(),
             checkpoints: Default::default(),
             checkpoints_left: Default::default(),
         };
@@ -4456,7 +4459,12 @@ impl Engine {
             );
         }
         if let Some(results) = self.progress.results_writer() {
-            results.emit_sources(found.into_iter());
+            if self.renames_objects() {
+                // Only what is not renamed is to be removed.
+                self.renames.found(found);
+            } else {
+                results.emit_sources(found.into_iter());
+            }
             results.mapping_metadata(
                 out.iter()
                     .filter_map(|j| j.metadata().map(|m| (j.path.as_bytes().to_vec(), m))),
@@ -7176,6 +7184,7 @@ mod tests {
             source: None,
             source_unordered: Default::default(),
             destination_unordered: Default::default(),
+            renames: Default::default(),
             checkpoints: Default::default(),
             checkpoints_left: Default::default(),
             cancelled: Default::default(),

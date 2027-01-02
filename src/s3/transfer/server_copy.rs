@@ -184,6 +184,20 @@ fn out_of_date(error: &anyhow::Error) -> bool {
     })
 }
 
+/// What a move knows before it has the service rename anything.
+#[derive(Default)]
+pub(super) struct Renames {
+    /// All sources, as the removal knows them (`native_rm::object_key`).
+    found: std::sync::Mutex<Vec<crate::native_rm::EntryKey>>,
+    /// The keys that go to more than one place, and so have to be copied.
+    repeated: OnceLock<HashSet<String>>,
+}
+impl Renames {
+    pub(super) fn found(&self, keys: Vec<crate::native_rm::EntryKey>) {
+        *self.found.lock().unwrap() = keys;
+    }
+}
+
 enum CopyPreparation {
     Skipped(Outcome),
     Preview(Outcome),
@@ -468,9 +482,9 @@ impl Engine {
     /// Whether this moves objects to other keys of their bucket, which the service does
     /// by itself. A header for what is written asks for something else than what is
     /// there, so that takes a copy.
-    fn renames_objects(&self) -> bool {
+    pub(super) fn renames_objects(&self) -> bool {
         let same_bucket = self.options.route.source_bucket() == Some(&self.options.bucket);
-        self.args.copy_policy.moving
+        self.args.copy_policy.renames
             && !self.args.dry_run
             && self.options.renames()
             && self.options.route.is_server_copy()
@@ -484,6 +498,13 @@ impl Engine {
     /// succeeded, so that what is found out before leaves all sources where they are.
     async fn move_within_bucket(self: &Arc<Self>, plan: Vec<Download>) -> Result<()> {
         let workers = self.object_workers(plan.iter().map(|job| job.size))?;
+        let (mut keys, mut repeated) = (HashSet::new(), HashSet::new());
+        for job in &plan {
+            if !keys.insert(job.key.as_str()) {
+                repeated.insert(job.key.clone());
+            }
+        }
+        let _ = self.renames.repeated.set(repeated);
         let renames = Arc::new(Mutex::new(Vec::new()));
         let mut position = 0..;
         parallel(plan, workers, |mut job| {
@@ -506,14 +527,25 @@ impl Engine {
         })
         .await?;
         let renames = std::mem::take(&mut *renames.lock().await);
-        if renames.is_empty() || self.progress.errors.load(Relaxed) != 0 {
+        if self.progress.errors.load(Relaxed) != 0 {
             return Ok(());
         }
         self.check_cancelled()?;
-        let workers = self.object_workers(renames.iter().map(|(job, _)| job.size))?;
         if let Some(writer) = self.progress.results_writer() {
-            writer.emit_renaming();
+            let renamed = renames.iter().map(|(job, _)| &job.key);
+            let renamed: HashSet<_> = renamed.map(|k| crate::native_rm::object_key(k)).collect();
+            let found = std::mem::take(&mut *self.renames.found.lock().unwrap());
+            writer.emit_sources(found.into_iter().filter(|key| !renamed.contains(key)));
+            let replaced = renames.iter().filter_map(|(job, work)| match work {
+                CopyPreparation::Rename(rename) if rename.replaces.is_some() => Some(&*job.path),
+                _ => None,
+            });
+            if !renames.is_empty() {
+                writer.emit_renaming(replaced);
+            }
         }
+        // Each takes one small request, however large the object is.
+        let workers = self.object_workers(renames.iter().map(|_| 0))?;
         parallel(renames, workers, |(mut job, work)| {
             let engine = self.clone();
             async move {
@@ -945,6 +977,27 @@ impl Engine {
             }
             return Ok(CopyPreparation::Metadata(Box::new(update)));
         }
+        let must_be_new = self.args.ignore_existing
+            || self.args.native.target_existence == Existence::New
+            || (self.args.protects_existing_contents() && existing.is_none());
+        // A marker that is moved this way would leave what someone puts into the
+        // directory meanwhile without it. Of an object with old versions, it is not
+        // known what becomes of those.
+        let repeated = self.renames.repeated.get();
+        if repeated.is_some_and(|repeated| !repeated.contains(&source.key))
+            && source.kind() != ObjectKind::Dir
+            && source.version.is_none()
+            && explicit.flags() == 0
+        {
+            return Ok(CopyPreparation::Rename(Box::new(Rename {
+                source: source.key.clone(),
+                key,
+                etag: source.etag.clone(),
+                size: source.size,
+                must_be_new,
+                replaces: existing.map(|(old, _)| old.etag),
+            })));
+        }
         // Native COPY preserves even metadata omitted from HEAD. Only reject
         // an incomplete set when this request must reconstruct that metadata.
         if self.args.storage.metadata.user_metadata
@@ -955,9 +1008,6 @@ impl Engine {
             anyhow::ensure!(source_head.missing_meta().unwrap_or(0) == 0,
                 "cannot copy user metadata: the service omitted source metadata (x-amz-missing-meta)");
         }
-        let must_be_new = self.args.ignore_existing
-            || self.args.native.target_existence == Existence::New
-            || (self.args.protects_existing_contents() && existing.is_none());
         if relay {
             let tags = if self.args.storage.metadata.tags {
                 let tags = match selected_tags {
@@ -982,22 +1032,6 @@ impl Engine {
                 tags,
                 mapped_size: false,
                 expected_hash: job.expected_hash().cloned(),
-            })));
-        }
-        // A marker that is moved this way would leave what someone puts into the
-        // directory meanwhile without it. Of an object with old versions, it is not
-        // known what becomes of those.
-        if self.renames_objects()
-            && source.kind() != ObjectKind::Dir
-            && source.version.is_none()
-            && explicit.flags() == 0
-        {
-            return Ok(CopyPreparation::Rename(Box::new(Rename {
-                source: source.key.clone(),
-                key,
-                etag: source.etag.clone(),
-                size: source.size,
-                must_be_new,
             })));
         }
         let (request, headers) = self.copy_request(
@@ -1185,8 +1219,10 @@ impl Engine {
                 let slot = self.tuning.requests.acquire().await;
                 self.check_cancelled()?;
                 let _interval = self.progress.copying_interval();
-                slot.run(rename.run(&self.client, &self.options.bucket))
-                    .await?;
+                let (retries, bucket) = (self.options.retries, &self.options.bucket);
+                let check = || self.check_cancelled();
+                let renamed = rename.run(&self.client, bucket, &slot, retries, check);
+                renamed.await?;
                 self.progress.add_bytes(rename.size);
                 return Ok(Outcome::Renamed(rename.size));
             }

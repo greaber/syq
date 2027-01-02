@@ -277,6 +277,8 @@ struct Lookup<'a> {
     ahead: &'a client::Ahead,
     /// Another machine signs the requests.
     authorization: Option<&'a Arc<Authorization>>,
+    /// Whether a move has looked up the same before its copy.
+    again: bool,
 }
 
 /// What one selector selects.
@@ -318,6 +320,7 @@ impl<'a> Lookup<'a> {
             requests: Arc::new(requests),
             ahead: &control.ahead,
             authorization,
+            again: false,
         })
     }
 
@@ -384,7 +387,9 @@ impl<'a> Lookup<'a> {
         if use_versions && exact_version.is_none() && !exact {
             listed.extend(versions(client, &self.requests, bucket, &prefix, false).await?);
         }
-        if !directory && !exact && exact_version.is_none() {
+        // After the copy of a move, it is known that the selector named an object. That can
+        // be gone, and something be beneath its name.
+        if !directory && !exact && exact_version.is_none() && !self.again {
             let has_children = if use_versions {
                 listed.iter().any(|e| e.key.starts_with(&prefix))
             } else {
@@ -675,6 +680,8 @@ pub(super) fn run(args: Args) -> Result<i32> {
         },
         None => None,
     };
+    // The copy of a move leaves nothing to remove if the service has renamed everything.
+    let nothing_left = listed.as_ref().is_some_and(Listed::is_empty);
     let mut kept = crate::rm::Kept::default();
     let mut progress = Progress::new(
         !args.quiet && !args.no_progress && !args.dry_run,
@@ -721,8 +728,12 @@ pub(super) fn run(args: Args) -> Result<i32> {
                 progress.println(&note);
             }
             let endpoint = options.endpoint.as_deref();
-            let lookup = Lookup::new(&args, &client, endpoint, &control, authorization.as_ref())?;
-            let planned = plan(&lookup, &progress, &mut summary).await;
+            let mut lookup = Lookup::new(&args, &client, endpoint, &control, authorization.as_ref())?;
+            lookup.again = listed.is_some();
+            let planned = match nothing_left {
+                true => Ok(Vec::new()),
+                false => plan(&lookup, &progress, &mut summary).await,
+            };
             let mut entries = planned.map_err(listing::before_deleting)?;
             if let Some(listed) = &listed {
                 let (remove, new) = split_listed(entries, listed);
@@ -933,18 +944,22 @@ pub(super) fn run(args: Args) -> Result<i32> {
     }
     super::diagnostics::finish();
     kept.report(args.quiet);
-    let (action, entries) = match args.dry_run {
-        true => ("Would remove", summary.entries_planned),
-        false => ("Removed", summary.entries_removed),
-    };
-    let errors = summary.errors;
-    // A move has found its sources before. What is missing now was renamed.
-    let moved = listed.is_some();
-    if !args.quiet && (!moved || entries + errors > 0) {
-        let mut parts = vec![crate::rm::entry_count(entries)];
-        parts.extend((!moved).then(|| crate::rm::missing_paths(summary.selectors_missing)));
-        parts.push(crate::rm::error_count(errors));
-        progress.println(&format!("{action} {}", parts.join(", ")));
+    if !args.quiet && !nothing_left {
+        progress.println(&format!(
+            "{} {}, {}, {}",
+            if args.dry_run {
+                "Would remove"
+            } else {
+                "Removed"
+            },
+            crate::rm::entry_count(if args.dry_run {
+                summary.entries_planned
+            } else {
+                summary.entries_removed
+            }),
+            crate::rm::missing_paths(summary.selectors_missing),
+            crate::rm::error_count(summary.errors)
+        ));
     }
     Ok(summary.exit_code)
 }

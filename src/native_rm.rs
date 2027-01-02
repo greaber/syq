@@ -193,6 +193,10 @@ impl<T> Listed<T> {
     pub(crate) fn keys(&self) -> impl Iterator<Item = &EntryKey> {
         self.0.keys()
     }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 impl Listed {

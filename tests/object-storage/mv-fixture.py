@@ -698,15 +698,33 @@ def renamed_in_bucket(s3):
     assert sorted(RENAMES['done']) == sorted(objects) and DELETED == ['tree/'], (RENAMES, DELETED)
     assert b'Copied 4 objects' in result.stderr and b'3 of them renamed' in result.stderr, result.stderr
     assert all(r['schema_version'] == 6 and r['type'] != 'move_sources' for r in records)
-    assert sorted(r['src']['value'] for r in records if r['type'] == 'operation_result') == ['tree/', *sorted(objects)], records
-    assert records[-1]['files_transferred'] == 3 and records[-1]['removal_status'] == 'success', records
+    def renamed(records):
+        return sorted((r['src']['value'], r['disposition'], r.get('replaces')) for r in records
+                      if r['type'] == 'rename_result')
+
+    assert [r['src']['value'] for r in records if r['type'] == 'operation_result'] == ['tree/'], records
+    assert renamed(records) == [(key, 'renamed', key == 'tree/sub/two') for key in sorted(objects)], records
+    counts = {'entries_renamed': 3, 'renames_failed': 0, 'files_transferred': 0, 'bytes_transferred': 0,
+              'directories_created': 1, 'entries_removed': 1, 'copy_status': 'success', 'removal_status': 'success'}
+    assert {name: records[-1][name] for name in counts} == counts, records[-1]
     # Named ones, one of which the service renames without being heard.
     begin()
     RENAMES['trouble']['tree/a b+c'] = 'lose'
     result, records = move('--src-non-dirs', *objects, '--into-new', 'to')
     assert OBJECTS == {f'to/{key.rsplit("/", 1)[1]}': data for key, data in objects.items()}, OBJECTS
     assert not DELETED, DELETED
-    assert b'Renamed 3 objects' in result.stderr and b'missing' not in result.stderr, result.stderr
+    assert b'Renamed 3 objects' in result.stderr and b'missing' not in result.stderr + result.stdout, result
+    assert b'Removed' not in result.stderr, result.stderr
+    # What is beneath the name of an object has nothing to do with it.
+    begin({'tree/sub/two/child': b'child'})
+    move('--src-non-dir', 'tree/sub/two', '--into', 'to')
+    assert OBJECTS['to/two'] == b'two' and OBJECTS['tree/sub/two/child'] == b'child', OBJECTS
+    assert 'tree/sub/two' not in OBJECTS, OBJECTS
+    # One that goes to two places has to be copied.
+    begin()
+    move('--src-dir', 'tree', '--src-non-dir', 'tree/sub/two', '--into', 'to')
+    assert OBJECTS == {**{f'to/{key}': data for key, data in objects.items()}, 'to/two': b'two'}, OBJECTS
+    assert DELETED == ['tree/sub/two'], DELETED
     # A preview, other metadata, and another bucket's rules need a copy.
     begin()
     run(['mv', '--from', 's3://bucket', *s3, '--src-dir', 'tree', '--to', 's3://bucket', '--as', 'to', '-n'])
@@ -733,10 +751,19 @@ def renamed_in_bucket(s3):
     assert sorted(OBJECTS.values()) == sorted(objects.values()) and 'tree/sub/two' in OBJECTS, OBJECTS
     assert b'no source was removed' not in result.stderr, result.stderr
     assert b'some can be at the destination already' in result.stderr, result.stderr
+    assert renamed(records) == [('tree/a b+c', 'renamed', False), ('tree/caf\u00e9%', 'renamed', False),
+                                ('tree/sub/two', 'failed', None)], records
     assert records[-1]['status'] == 'partial' and records[-1]['removal_status'] == 'not_started', records
+    assert records[-1]['entries_renamed'] == 2 and records[-1]['renames_failed'] == 1, records
     RENAMES['trouble'].clear()
     move('--src-dir', 'tree', '--as', 'to')
     assert OBJECTS == moved, OBJECTS
+    # An object with the same contents that was there before is no sign of success.
+    begin({'to/sub/two': b'two'})
+    META['to/sub/two'] = {'x-amz-meta-note': 'former'}
+    RENAMES['before']['tree/sub/two'] = lambda: OBJECTS.pop('tree/sub/two')
+    result, records = move('--src-dir', 'tree', '--as', 'to', success=False)
+    assert ('tree/sub/two', 'failed', None) in renamed(records), records
 
 
 def written_to_after_upload(s3):
