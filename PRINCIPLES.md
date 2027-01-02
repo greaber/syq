@@ -55,16 +55,17 @@ decision. Making a rare, already possible problem slightly more likely is fine
 if it brings a big speed win.
 
 A guarantee is anything a correctly designed program can rely on: what syq
-documents, including its checks and limits, and what has always held so that
-people would expect it. A new exception weakens it, such as a file size above
+documents, including its checks and limits, and what people can naturally expect
+from how a feature works. A new exception weakens it, such as a file size above
 which it no longer holds, because few people will remember that. Before you
 propose to weaken a guarantee, look for a way to keep it without losing much
 speed, even if syq gets more complex inside.
 
-"Can already happen" means with the same options and the same kind of storage,
-and not through a bug. Programs have to cope with that anyway, so making it
-slightly more likely breaks no correct program. For the same reason, making it
-less likely without ruling it out is usually worth doing only where it is free.
+"Can already happen" means with the same options on the same type of filesystem
+or the same storage service, and not through a bug. Programs have to cope with
+that anyway, so making it slightly more likely breaks no correct program. For
+the same reason, making a rare problem rarer without ruling it out is usually
+worth doing only where it is free.
 
 If one side clearly outweighs the other, such as a tiny slowdown that prevents a
 serious loss, recommend that side. The rules on when to discuss a change still
