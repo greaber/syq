@@ -2390,6 +2390,13 @@ fn files_go_over_udp_with_many_names() {
             assert_eq!(summary(&output), format!("syq: transferred {wrote} files"));
             assert_same(&t, "src", "dst", true);
         }
+        // Nearer by, they would only be in the way of these names.
+        fs::remove_dir_all(t.path("dst")).unwrap();
+        let _ = fs::remove_dir_all(t.path("cache"));
+        let (output, log) = push_over_udp(&t, &args, &[("SYQ_TEST_SSH_SETUP_MS", "39")]);
+        assert_output_ok(&output);
+        assert_eq!(log, "");
+        assert_same(&t, "src", "dst", true);
     }
 }
 

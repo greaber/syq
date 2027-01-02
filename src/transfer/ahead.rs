@@ -38,6 +38,10 @@ const DIRECTORY_BYTES: usize = 16;
 /// How long the files wait for the request, which has to pass through ssh. Over a slow line, it
 /// would otherwise have to wait for many of them, perhaps in vain.
 const AFTER_REQUEST: std::time::Duration = std::time::Duration::from_millis(1);
+/// UDP begins with about 240 KB. If the request or its answer does not fit into TCP's first round
+/// trip, the rest waits behind these. So the files of such a copy go along only if a round trip
+/// takes this long. A line with 50 Mbit/s carries them in less. Nearer by, little is saved.
+const FAR: std::time::Duration = std::time::Duration::from_millis(40);
 /// A network may hold back UDP more than other data, and only workers find that out. So after
 /// this time, or after this many round trips if that takes longer, they are to send the others
 /// if these would need more than the last. Changing over costs about as much as was saved.
@@ -179,7 +183,9 @@ impl Offer<'_> {
                 });
                 // If only the contents tell what differs after an earlier copy, most is there.
                 let is_there = self.since.is_some() && since.is_none();
-                let goes = self.over_udp.is_some()
+                let request = taken + directories.len() * DIRECTORY_BYTES;
+                let goes = (self.over_udp)
+                    .is_some_and(|time| request <= foreseen::SENT_BYTES || time >= FAR)
                     && self.most.is_none()
                     && (replaces && !is_there || self.is_new)
                     && is_all

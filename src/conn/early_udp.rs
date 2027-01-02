@@ -159,9 +159,11 @@ impl RemoteSpec {
         if let Some(how) = crate::fsops::arriving::test_arrives() {
             // Its ssh is no real one. Nobody listens at port 9.
             let port = if how == "lost" { 9 } else { listener.port };
+            let round_trip = std::env::var("SYQ_TEST_SSH_SETUP_MS").ok();
+            let round_trip = round_trip.map_or(100, |it| it.parse().unwrap());
             return Some(WayAhead {
                 address: (std::net::Ipv4Addr::LOCALHOST, port).into(),
-                round_trip: Duration::from_millis(1),
+                round_trip: Duration::from_millis(round_trip),
                 listener,
             });
         }
