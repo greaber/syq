@@ -4,7 +4,9 @@
 //! and the same description is authorized and executed, so receivers whose
 //! requests must all be authorized before the source connection closes sign
 //! exactly what is later sent.
-use super::{authorization::Unsigned, client, google::IF_GENERATION, tuning::Slot};
+use super::{
+    authorization::Unsigned, client, google::IF_GENERATION, transfer::LASTS, tuning::Slot,
+};
 use anyhow::{Context, Result};
 use aws_sdk_s3::{
     operation::head_object::HeadObjectOutput,
@@ -155,8 +157,9 @@ pub(crate) struct Prepared {
     complete: Option<Condition>,
     multipart: Option<Multipart>,
     checked_last: Option<Box<CheckedLast>>,
-    /// The user metadata of the copy, if it is to be looked for once it is complete.
-    looked_for: Option<HashMap<String, String>>,
+    /// The user metadata of the copy, if it is to be looked for once it is complete, and whether
+    /// that is so even if a single request does not [take long](LASTS).
+    looked_for: Option<(HashMap<String, String>, bool)>,
 }
 
 impl Prepared {
@@ -279,9 +282,16 @@ impl Prepared {
     }
 
     /// Fail if the copy, which gets this user `metadata`, is complete, but
-    /// [not there](super::multipart::Superseded).
-    pub(super) fn look_for_it(&mut self, metadata: HashMap<String, String>) {
-        self.looked_for = Some(metadata);
+    /// [not there](super::multipart::Superseded). If a single request does not [take long](LASTS),
+    /// that is only seen to `in_any_case`.
+    pub(super) fn look_for_it(&mut self, metadata: HashMap<String, String>, in_any_case: bool) {
+        self.looked_for = Some((metadata, in_any_case));
+    }
+    /// Look for a copy that is to be looked for even if it does not take long.
+    pub(super) fn look_in_any_case(&mut self) {
+        if let Some((_, in_any_case)) = &mut self.looked_for {
+            *in_any_case = true;
+        }
     }
 
     /// Whether the service cannot tell the source by its ETag. Google Cloud Storage
@@ -450,9 +460,14 @@ impl Prepared {
         let Some(Multipart { id, part_size }) = &self.multipart else {
             let mut permit = acquire().await?;
             let copy = copy_object(client, bucket, self.request.clone(), self.by_version);
+            let began = std::time::Instant::now();
             let etag = permit.run(copy).await?;
+            let lasted = began.elapsed() >= LASTS;
             copied(&mut permit, self.size);
             drop(permit);
+            if !lasted && !matches!(self.looked_for, Some((_, true))) {
+                return Ok(());
+            }
             return self.look(client, bucket, etag.as_deref(), acquire).await;
         };
         let key = &self.request.key;
@@ -566,7 +581,7 @@ impl Prepared {
         A: Future<Output = Result<P>>,
         P: Slot,
     {
-        let Some(metadata) = &self.looked_for else {
+        let Some((metadata, _)) = &self.looked_for else {
             return Ok(());
         };
         let uploaded = super::multipart::Uploaded {
