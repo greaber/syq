@@ -7204,6 +7204,8 @@ mod tests {
             .unwrap(),
         );
         let options = args.storage.options.clone().unwrap();
+        let limit = args.transfer.bwlimit_bytes;
+        let bandwidth = (limit != 0).then(|| crate::bwlimit::BandwidthLimit::new(limit));
         let outage = Arc::new(crate::s3::outage::Outage::default());
         // Hold the memory budget constant across test hosts.
         let tuning =
@@ -7223,7 +7225,7 @@ mod tests {
             client: Client::from_conf(config),
             discovered_region: None,
             progress: Progress::new(false, false, None),
-            bandwidth: None,
+            bandwidth,
             upload_keys: OnceLock::new(),
             empty_destination: OnceLock::new(),
             discovery: OnceLock::new(),
@@ -8340,12 +8342,23 @@ mod tests {
         assert_eq!(expected("--prune").await.0, 10);
         std::fs::remove_dir_all(records).unwrap();
 
-        // A few large files among them change nothing. Without small ones, fewer are
-        // in progress at once.
+        // A few large files among them change nothing. Without small ones, there are as many
+        // as a fast path takes at once.
         add(300..301, 20 << 20);
         assert_eq!(expected("--no-progress").await.0, 256);
         add(0..300, 2 << 20);
-        assert_eq!(expected("--no-progress").await.0, 32);
+        assert_eq!(expected("--no-progress").await.0, 165);
+        for extra in [
+            "--s3-endpoint=https://t3.storage.dev",
+            "--performance-tuning=s3-part-size=5M",
+            "--resource-limits=bandwidth=100M",
+        ] {
+            assert_eq!(expected(extra).await.0, 32, "{extra}");
+        }
+        add(0..300, 30 << 20);
+        for extra in ["--no-progress", "--performance-tuning=s3-part-size=64M"] {
+            assert_eq!(expected(extra).await.0, 32, "{extra}");
+        }
     }
 
     /// Parts of other files may be ahead of it for as long as their storage

@@ -10,7 +10,7 @@
 //! answer a goodbye like that within a round trip. Plain HTTP has none. Before the end, a
 //! connection closes at once, as others may wait for it.
 use super::ports;
-use crate::conn::{ASKS, ASKS_EVERY};
+use crate::conn::{Sending, ASKS, ASKS_EVERY};
 use futures_util::future::{select, Either};
 use hyper_util::client::legacy::connect::{Connected, Connection};
 use std::{
@@ -174,6 +174,14 @@ impl Sockets {
     pub fn sent(&self) -> u64 {
         self.all(crate::conn::sent_without_gaps)
     }
+    /// Whether more than these `uploads` would be faster, if the service is `far` away. Only Linux
+    /// tells.
+    pub fn has_room(&self, uploads: usize, far: Duration) -> bool {
+        let open = self.0.lock().unwrap();
+        let sending: Vec<_> = open.iter().filter_map(crate::conn::sending).collect();
+        drop(open);
+        is_roomy(&sending, uploads, far)
+    }
     /// The same the other way.
     pub fn received(&self) -> u64 {
         self.all(crate::conn::received_without_gaps)
@@ -182,6 +190,24 @@ impl Sockets {
         let open = self.0.lock().unwrap();
         open.iter().filter_map(moved).sum()
     }
+}
+
+/// Whether the path to a service at least so `far` away has room, and most connections are held
+/// up by how much it takes at a time: for most of them, a round trip takes hardly longer than at
+/// best, and hardly any has lost something. Most of the `uploads` have to show that, or the last
+/// ones that were added would not count.
+fn is_roomy(sending: &[Sending], uploads: usize, far: Duration) -> bool {
+    // One that has just opened may never have seen the path without a queue.
+    let best = sending.iter().map(|one| one.best).min();
+    let Some(best) = best.filter(|best| *best >= far) else {
+        return false;
+    };
+    let count = |is: &dyn Fn(&Sending) -> bool| sending.iter().filter(|one| is(one)).count();
+    let (half, few) = (sending.len() / 2, sending.len() / 16);
+    sending.len() >= uploads - uploads / 4
+        && count(&|one| one.held) > half
+        && count(&|one| one.round > best + best / 10) < half
+        && count(&|one| one.lost) <= few
 }
 
 /// A connection as the requests that go by it know it, until it is closed.
@@ -861,6 +887,61 @@ mod tests {
         confirms(taken as u64).await;
         drop(stream);
         assert_eq!(socket.confirmed(), None);
+    }
+
+    /// More uploads only help if the service holds up most of those that are being sent, and
+    /// the path does not.
+    #[test]
+    fn a_path_has_room_while_the_service_takes_little_at_a_time() {
+        let (far, longer) = (Duration::from_millis(20), Duration::from_micros(22_001));
+        let held = Sending {
+            best: far,
+            round: far,
+            lost: false,
+            held: true,
+        };
+        let (mut free, mut crowded, mut new, mut lost) = (held, held, held, held);
+        (free.held, crowded.round, lost.lost) = (false, longer, true);
+        // It has only ever seen the queue.
+        (new.best, new.round) = (longer, longer);
+        let of = |count: usize, odd: usize, one: Sending| {
+            let mut all = vec![held; count];
+            all[..odd].fill(one);
+            is_roomy(&all, 64, far)
+        };
+        assert!(of(48, 0, held));
+        assert!(!of(47, 0, held), "too few to tell");
+        for (most, odd) in [(31, free), (31, crowded), (31, new), (4, lost)] {
+            assert!(of(64, most, odd), "{odd:?}");
+            assert!(!of(64, most + 1, odd), "{odd:?}");
+        }
+        let mut near = held;
+        near.best = Duration::from_millis(19);
+        assert!(!of(64, 64, near) && !is_roomy(&[], 64, far));
+    }
+
+    /// Only what still has something to send shows how that goes.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_connection_is_held_up_by_who_does_not_read() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut stream = open(listener.local_addr().unwrap(), None).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let (first, mut read) = ([1; 12_000], [0; 12_000]);
+        tokio::try_join!(stream.write_all(&first), peer.read_exact(&mut read)).unwrap();
+        while left_to_confirm(stream.as_raw_fd()) != Some(0) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(crate::conn::sending(&stream).is_none());
+        let full = Duration::from_millis(100);
+        while let Ok(more) = tokio::time::timeout(full, stream.write(&[1; 1 << 16])).await {
+            more.unwrap();
+        }
+        match crate::conn::sending(&stream) {
+            Some(sending) => assert!(sending.held, "{sending:?}"),
+            None => assert!(!paces(), "only Linux before 5.4 leaves this out"),
+        }
     }
 
     /// An answer may come just then, and may be read at once.
