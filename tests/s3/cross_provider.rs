@@ -194,6 +194,8 @@ fn at_cloudflare(state: &mut State, bucket: &str, key: &str, renames: bool) -> S
 
 /// What other clients do to the objects.
 type Change = fn(&mut State);
+/// Which requests something is about.
+type Requests = fn(&Request) -> bool;
 
 #[derive(Clone, Default)]
 struct Faults {
@@ -273,7 +275,7 @@ struct Faults {
     /// Objects may not be deleted.
     refuse_delete: bool,
     /// These requests are refused with such a status, as their condition does not hold.
-    fails_condition: Option<(fn(&Request) -> bool, u16)>,
+    fails_condition: Option<(Requests, u16)>,
     /// The class of what is written without one, on Google Cloud Storage.
     default_class: Option<&'static str>,
     /// Listings of the bucket `backup` that ask for objects name the directories

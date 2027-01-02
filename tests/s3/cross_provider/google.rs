@@ -261,8 +261,8 @@ fn an_object_that_appears_meanwhile_is_never_replaced() {
 /// HTTP 412, though nothing is there. It can say so in an HTTP 200 once it copies.
 #[test]
 fn a_refusal_does_not_prove_that_something_is_there() {
-    let temporary: fn(&Request) -> bool = |r| r.method == "HEAD" && is_temporary(&r.key);
-    let named: fn(&Request) -> bool = |r| r.method == "PUT" && r.key == TARGET;
+    let temporary: Requests = |r| r.method == "HEAD" && is_temporary(&r.key);
+    let named: Requests = |r| r.method == "PUT" && r.key == TARGET;
     for (size, of_temporary, status) in [
         (10, false, 412),
         (BIG, false, 412),
