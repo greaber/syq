@@ -26,6 +26,7 @@ use super::{
     admission::{parallel, parallel_waiting, Spread, Waiting},
     checksum::{Algorithm, ComparisonAlgorithm, ComparisonDigest},
     client::{self, Metadata, Object, ObjectKind},
+    condition::Condition,
     file_body::SentSum,
     listing::engine::Page,
     local::{self, Destination, Source},
@@ -46,7 +47,9 @@ use crate::{
     transfer::{lookalikes, CopyProblem},
 };
 use anyhow::{bail, Context, Result};
-use aws_sdk_s3::{primitives::ByteStream, types::CompletedPart, Client};
+use aws_sdk_s3::{
+    operation::head_object::HeadObjectOutput, primitives::ByteStream, types::CompletedPart, Client,
+};
 use discovery::{Discovery, Listed};
 use early_start::{Contents, EarlyStart, Planned};
 use futures_util::{
@@ -423,9 +426,14 @@ enum Sent {
     Stored(Outcome),
     Refused(Box<Refused>),
 }
-/// The service did not store a file that must be new, as something may have its name.
+/// How often a copy looks again at what others change meanwhile.
+const SETTLES: usize = 5;
+const CHANGED: &str = "someone else may have changed this object, or its source, during the copy";
+
+/// The service did not store a file, as its [`Condition`] may not hold any more.
 struct Refused {
     source: Source,
+    condition: Condition,
     error: anyhow::Error,
     /// An earlier attempt may have been stored, though syq knows of no answer that says so.
     maybe_own: bool,
@@ -517,7 +525,8 @@ struct PreparedUpload {
     /// None reopens the selected file under a request permit.
     payload: Option<Payload>,
     metadata: Metadata,
-    must_be_new: bool,
+    /// What has to have its name for the service to store it, if that matters.
+    condition: Option<Condition>,
     /// Nothing had its name a moment ago.
     is_new: bool,
     /// Try only once, as others will follow.
@@ -2568,7 +2577,7 @@ impl Engine {
             unread: false,
             payload: None,
             metadata,
-            must_be_new: false,
+            condition: None,
             is_new: false,
             once: false,
             multipart: None,
@@ -3080,7 +3089,12 @@ impl Engine {
         let must_be_new = self.args.ignore_existing
             || self.args.native.target_existence == Existence::New
             || (self.args.protects_existing_contents() && existing.is_none());
-        let multipart = if size > part_size && source.kind() == ObjectKind::File {
+        let in_parts = size > part_size && source.kind() == ObjectKind::File;
+        let condition = match must_be_new {
+            true => Some(Condition::New),
+            false => self.as_judged(head.as_ref(), in_parts),
+        };
+        let multipart = if in_parts {
             Some(
                 Box::pin(self.prepare_multipart(
                     &source,
@@ -3104,7 +3118,7 @@ impl Engine {
             unread,
             payload,
             metadata,
-            must_be_new,
+            condition,
             is_new: existing.is_none(),
             once: false,
             multipart,
@@ -3138,14 +3152,16 @@ impl Engine {
         match self.send_upload(*prepared).await? {
             Sent::Stored(outcome) => Ok(outcome),
             Sent::Refused(refused) if once => Err(refused.error),
-            Sent::Refused(refused) => Box::pin(self.settle_refused(*refused)).await,
+            Sent::Refused(refused) => Box::pin(self.settle_refused(*refused, 1)).await,
         }
     }
     /// Somebody else may have been faster, or an earlier attempt was stored and the answer to that
     /// got lost. So look what is there, and go on as if it had been there at first. The refusal
     /// alone does not prove that there is anything: a proxy or a rule of the bucket can answer the
     /// same, and an upload can be gone because somebody has cancelled it.
-    async fn settle_refused(self: &Arc<Self>, refused: Refused) -> Result<Outcome> {
+    ///
+    /// The file may be wanted again then, and be refused again. This is how many `looks` it takes.
+    async fn settle_refused(self: &Arc<Self>, refused: Refused, looks: usize) -> Result<Outcome> {
         let (error, maybe_own) = (refused.error, refused.maybe_own);
         let key = refused.source.key.clone();
         if self.target_is_new() {
@@ -3155,6 +3171,11 @@ impl Engine {
             return Err(or_own(error.context(says), maybe_own));
         }
         let recorded = refused.recorded.as_ref();
+        // Another machine has only signed for what was refused.
+        let may_go_again = |condition: Option<&Condition>| {
+            let signed = self.authorization.is_none() || condition == Some(&refused.condition);
+            condition.is_some() && signed
+        };
         let there = self.prepare_upload(refused.source, Listed::Unknown, 1, None);
         let settled = match there.await {
             Ok(settled) => settled,
@@ -3169,29 +3190,47 @@ impl Engine {
                 return Err(or_own(error, maybe_own));
             }
         };
+        let counted = refused.counted;
         let forget_counted = || {
-            let (sent, unchanged) = refused.counted;
+            let (sent, unchanged) = counted;
             self.progress.bytes_done.fetch_sub(sent, Relaxed);
             self.progress.bytes_unchanged.fetch_sub(unchanged, Relaxed);
         };
         let update = match settled {
-            // Nothing is there, or not any more.
-            UploadPreparation::Ready(mut again) if again.must_be_new => {
+            // It is still to be stored, if nothing is there, or may replace what is there now.
+            UploadPreparation::Ready(mut again) if may_go_again(again.condition.as_ref()) => {
+                // Then the refusal has another reason, and the next one is the last.
+                let unchanged = again.condition.as_ref() == Some(&refused.condition);
+                let mut kept = (0, 0);
                 match &mut again.multipart {
                     // It goes on with the same parts.
                     Some(parts) if Some(&parts.upload.upload_id) == recorded => {
-                        parts.counted = true;
+                        (parts.counted, kept) = (true, counted);
                     }
                     _ => forget_counted(),
                 }
-                return match self.send_upload(*again).await? {
-                    Sent::Stored(outcome) => Ok(outcome),
-                    Sent::Refused(again) => Err(or_own(again.error, maybe_own || again.maybe_own)),
+                let mut again = match self.send_upload(*again).await? {
+                    Sent::Stored(outcome) => return Ok(outcome),
+                    Sent::Refused(again) => again,
                 };
+                again.maybe_own |= maybe_own;
+                again.counted = (again.counted.0 + kept.0, again.counted.1 + kept.1);
+                if unchanged {
+                    return Err(or_own(again.error, again.maybe_own));
+                }
+                if looks == SETTLES {
+                    return Err(or_own(again.error.context(CHANGED), again.maybe_own));
+                }
+                return Box::pin(self.settle_refused(*again, looks + 1)).await;
             }
-            // It needs other metadata, and the machine that signs knew nothing of that.
+            // It is to replace something else, or needs other metadata, and the machine that
+            // signs knew nothing of that.
             UploadPreparation::Ready(update) if self.authorization.is_some() => {
                 self.abort_unrecorded_preparation(&update).await;
+                let error = match update.condition {
+                    Some(_) => error.context(CHANGED),
+                    None => error,
+                };
                 return Err(or_own(error, maybe_own));
             }
             update => update,
@@ -3252,7 +3291,7 @@ impl Engine {
             unread,
             payload,
             metadata,
-            must_be_new,
+            condition,
             is_new,
             once,
             multipart,
@@ -3290,9 +3329,13 @@ impl Engine {
                     },
                     |content_md5: Option<String>| {
                         let (source, payload, metadata) = (&source, &payload, &metadata);
-                        let only_new = must_be_new || if_there == IfThere::IsRefused;
+                        let condition = match if_there {
+                            IfThere::IsRefused => Some(&Condition::New),
+                            _ => condition.as_ref(),
+                        };
+                        let condition = condition.map(Condition::header);
                         let send = move |report: super::tuning::Report| {
-                            let content_md5 = content_md5.clone();
+                            let (content_md5, condition) = (content_md5.clone(), condition.clone());
                             async move {
                                 self.check_cancelled()?;
                                 // A streamed PUT must still name the selected file on every attempt.
@@ -3317,8 +3360,12 @@ impl Engine {
                                     )
                                     .set_content_md5(content_md5)
                                     .set_metadata(Some(metadata.encode()))
-                                    .set_if_none_match(only_new.then(|| "*".into()))
                                     .customize()
+                                    .mutate_request(move |request| {
+                                        if let Some((name, value)) = condition.clone() {
+                                            request.headers_mut().insert(name, value);
+                                        }
+                                    })
                                     .config_override(super::client::upload_config())
                                     .disable_payload_signing()
                                     .send();
@@ -3342,10 +3389,11 @@ impl Engine {
                     {
                         if_there = IfThere::ReplacesAfterRefusal;
                     }
-                    Err(error) if must_be_new && super::tuning::fails_condition(&error) => {
+                    Err(error) if condition.as_ref().is_some_and(|only| only.fails(&error)) => {
                         let maybe_own = maybe_stored.load(Relaxed);
                         return Ok(Sent::Refused(Box::new(Refused {
                             source,
+                            condition: condition.context("refused without a condition")?,
                             error: client::put_error(error),
                             maybe_own,
                             recorded: None,
@@ -3633,14 +3681,19 @@ impl Engine {
                         &source.key,
                         &upload.upload_id,
                         completed.clone(),
-                        must_be_new.then_some(&doubt),
+                        condition.as_ref().map(|only| (only, &doubt)),
                     );
                     let result = self.tuning.completions.run(complete).await;
                     let unknown = multipart::lacks_a_part(&result);
                     let doubtful = twice.lock().unwrap().clone();
                     if !unknown || doubtful.is_empty() || resends == 0 {
-                        let error = result.as_ref().err().filter(|_| must_be_new);
-                        if error.is_some_and(|error| doubt.may_be_taken(error)) {
+                        let error = result.as_ref().err();
+                        let refuses = |only: &Condition| {
+                            error.is_some_and(|error| {
+                                doubt.may_be_taken(error) || only.is_gone(error)
+                            })
+                        };
+                        if condition.as_ref().is_some_and(refuses) {
                             let _ = refused.set(doubt.maybe_done());
                         }
                         break result
@@ -3679,6 +3732,7 @@ impl Engine {
                     let [sent, unchanged] = counted.map(std::sync::atomic::AtomicU64::into_inner);
                     return Ok(Sent::Refused(Box::new(Refused {
                         source,
+                        condition: condition.context("refused without a condition")?,
                         error,
                         maybe_own,
                         recorded: state.has_record().then(|| upload.upload_id.clone()),
@@ -3704,6 +3758,21 @@ impl Engine {
             seen.uploaded(&source.key, size, etag.as_deref(), &metadata, sent);
         }
         Ok(Sent::Stored(Outcome::Copied(size)))
+    }
+    /// Whether a policy looks at what is there, and only some of that may be replaced.
+    pub(super) fn judges(&self) -> bool {
+        self.args.update || self.args.existing || self.args.selection.expressions.update.is_some()
+    }
+    /// What a write may replace, if this copy judges that: what `head` has shown, or nothing.
+    pub(super) fn as_judged(
+        &self,
+        head: Option<&HeadObjectOutput>,
+        in_parts: bool,
+    ) -> Option<Condition> {
+        let judged = self
+            .judges()
+            .then(|| Condition::of(&self.options, head, in_parts));
+        judged.flatten()
     }
     /// Whether the service itself refuses a new file once something has its name, and syq may
     /// then replace that. Only the default policy does so whatever it is. The others would have

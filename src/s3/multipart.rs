@@ -10,7 +10,9 @@
 //! upload has the end of that name before the one that the service gave.
 use super::{
     authorization::{Authorization, Unsigned},
-    cancel, client, google,
+    cancel, client,
+    condition::Condition,
+    google,
     metadata_copy::copy_source,
     Options,
 };
@@ -171,7 +173,7 @@ pub(super) async fn complete(
     key: &str,
     upload: &str,
     parts: Vec<CompletedPart>,
-    must_be_new: Option<&Doubt>,
+    condition: Option<(&Condition, &Doubt)>,
 ) -> Result<Completed, SdkError<CompleteMultipartUploadError>> {
     let bucket = options.bucket.as_str();
     let place = Place::of(key, upload);
@@ -182,11 +184,17 @@ pub(super) async fn complete(
         .key(&*place.key)
         .upload_id(place.id)
         .multipart_upload(parts.build())
-        .set_if_none_match((must_be_new.is_some() && !place.is_temporary()).then(|| "*".into()))
         .customize()
         .config_override(client::long_response_timeouts());
-    let complete = match must_be_new.filter(|_| !place.is_temporary()) {
-        Some(doubt) => complete.interceptor(doubt.clone()),
+    let complete = match condition.filter(|_| !place.is_temporary()) {
+        Some((condition, doubt)) => {
+            let (name, value) = condition.header();
+            complete
+                .mutate_request(move |request| {
+                    request.headers_mut().insert(name, value.clone());
+                })
+                .interceptor(doubt.clone())
+        }
         None => complete,
     };
     if !place.is_temporary() {
@@ -214,7 +222,9 @@ pub(super) async fn complete(
         })?;
     }
     let made = (&*place.key, version);
-    let copied = rename(client, bucket, made, key, must_be_new).await;
+    // Only an object that must be new has such a name meanwhile.
+    let doubt = condition.map(|(_, doubt)| doubt);
+    let copied = rename(client, bucket, made, key, doubt).await;
     if let Some(signer) = signer {
         signer.forget(&place.key);
     }

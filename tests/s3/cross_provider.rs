@@ -170,6 +170,26 @@ fn generation(object: &Stored) -> String {
     u64::from_str_radix(&digest[..15], 16).unwrap().to_string()
 }
 
+/// How a write is refused that may replace only one object, which it names with the header
+/// `condition`, if that is no longer there. AWS says so if nothing is.
+fn refusal(
+    state: &State,
+    id: &(String, String),
+    headers: &BTreeMap<String, String>,
+    condition: &str,
+) -> Option<(u16, &'static [u8])> {
+    let wanted = headers.get(condition).filter(|wanted| *wanted != "0")?;
+    let there = state.objects.get(id).map(|object| match condition {
+        "x-goog-if-generation-match" => generation(object),
+        _ => object.etag.clone(),
+    });
+    match there {
+        Some(there) if there == *wanted => None,
+        None if condition == "if-match" => Some((404, b"<Error><Code>NoSuchKey</Code></Error>")),
+        _ => Some((412, b"<Error><Code>PreconditionFailed</Code></Error>")),
+    }
+}
+
 /// The name of the object that Cloudflare takes for `key`. Two names are one if they only
 /// differ in how letters with accents are encoded. If a request `renames` the object, it
 /// has this one from then on.
@@ -263,13 +283,19 @@ struct Faults {
     /// The same right before the next PutObject, and before the next request about a
     /// temporary object once that is there.
     before_put: Option<Change>,
+    /// Right before each PutObject, that is.
+    changes_always: bool,
     before_rename: Option<Change>,
+    /// The same right before the next CompleteMultipartUpload.
+    before_completion: Option<Change>,
     /// Copies can name a version that was replaced right before.
     keeps_versions: bool,
     /// So many requests of these kinds are carried out, but answered with an error:
     /// CompleteMultipartUpload, and copies inside the store.
     lose_completions: usize,
     lose_copies: usize,
+    /// The same for PutObject.
+    lose_puts: usize,
     /// Copies inside the store wait until this is set, and are then refused.
     hold_copy: Option<Arc<AtomicBool>>,
     /// Objects may not be deleted.
@@ -1245,6 +1271,28 @@ fn serve_store(
             }
             reply(&mut socket, status, &fields, &bytes, false);
         }
+        "PUT" if headers.contains_key("x-amz-copy-source-range") => {
+            let named = percent_encoding::percent_decode_str(&headers["x-amz-copy-source"]);
+            let named = named.decode_utf8().unwrap().into_owned();
+            let (bucket, key) = named.split_once('/').unwrap();
+            let range = headers["x-amz-copy-source-range"].strip_prefix("bytes=");
+            let (from, to) = range.unwrap().split_once('-').unwrap();
+            let range = from.parse().unwrap()..to.parse::<usize>().unwrap() + 1;
+            let mut state = state.lock().unwrap();
+            let source = &state.objects[&(bucket.to_owned(), key.to_owned())];
+            assert_eq!(headers["x-amz-copy-source-if-match"], source.etag);
+            let part = source.body[range].to_vec();
+            let etag = format!("\"{}\"", md5_hex(&part));
+            let upload = state.uploads.get_mut(&query["uploadId"]).unwrap();
+            let number = query["partNumber"].parse().unwrap();
+            upload.parts.insert(number, part);
+            drop(state);
+            let result = format!(
+                "<CopyPartResult><ETag>{}</ETag></CopyPartResult>",
+                xml_escape(&etag)
+            );
+            reply(&mut socket, 200, &[], result.as_bytes(), false);
+        }
         "PUT" if query.contains_key("partNumber") => {
             let number: u32 = query["partNumber"].parse().unwrap();
             if faults.lock().unwrap().fail_part == Some(number) {
@@ -1372,13 +1420,15 @@ fn serve_store(
                 return not_found(&mut socket);
             };
             let older = older.filter(|older| version == Some(generation(older).as_str()));
-            let must_be = headers.get("x-goog-if-generation-match");
-            let must_be = must_be.filter(|version| *version != "0");
-            let now = state.objects.get(&(bucket.clone(), key.clone()));
-            if must_be.is_some_and(|v| now.is_none_or(|now| *v != generation(now))) {
+            let condition = match (google, cloudflare) {
+                (true, _) => "x-goog-if-generation-match",
+                (_, true) => "cf-copy-destination-if-match",
+                _ => "if-match",
+            };
+            let id = (bucket.clone(), key.clone());
+            if let Some((status, error)) = refusal(&state, &id, &headers, condition) {
                 drop(state);
-                let error = b"<Error><Code>PreconditionFailed</Code></Error>";
-                return reply(&mut socket, 412, &[], error, false);
+                return reply(&mut socket, status, &[], error, false);
             }
             if let Some(older) = older {
                 copy = older;
@@ -1425,15 +1475,30 @@ fn serve_store(
             reply(&mut socket, 200, &[], result.as_bytes(), false);
         }
         "PUT" => {
-            let change = faults.lock().unwrap().before_put.take();
+            let change = {
+                let mut faults = faults.lock().unwrap();
+                let change = faults.before_put.take();
+                if faults.changes_always {
+                    faults.before_put = change;
+                }
+                change
+            };
             if let Some(change) = change {
                 change(&mut state.lock().unwrap());
             }
+            let condition = match google {
+                true => "x-goog-if-generation-match",
+                false => "if-match",
+            };
             if let Some(md5) = headers.get("content-md5") {
                 assert_eq!(*md5, content_md5(&body));
             }
             let mut state = state.lock().unwrap();
             let id = (bucket, key);
+            if let Some((status, error)) = refusal(&state, &id, &headers, condition) {
+                drop(state);
+                return reply(&mut socket, status, &[], error, false);
+            }
             if must_be_new && state.objects.contains_key(&id) {
                 drop(state);
                 return reply(
@@ -1455,6 +1520,10 @@ fn serve_store(
                 },
             );
             drop(state);
+            if lose(&mut faults.lock().unwrap().lose_puts) {
+                let error = b"<Error><Code>InternalError</Code></Error>";
+                return reply(&mut socket, 500, &[], error, false);
+            }
             reply(&mut socket, 200, &[("ETag".into(), etag)], b"", false);
         }
         "POST" if query.contains_key("uploads") => {
@@ -1507,13 +1576,23 @@ fn serve_store(
                 .skip(1)
                 .map(|rest| rest.split('<').next().unwrap().parse().unwrap())
                 .collect();
+            let change = faults.lock().unwrap().before_completion.take();
             let mut state = state.lock().unwrap();
+            if let Some(change) = change {
+                change(&mut state);
+            }
             let done = state.completed.get(&query["uploadId"]).cloned();
             if let Some(answer) = done.filter(|_| google) {
                 drop(state);
                 return reply(&mut socket, 200, &answer.0, answer.1.as_bytes(), false);
             }
-            let upload = state.uploads.remove(&query["uploadId"]).unwrap();
+            let Some(upload) = state.uploads.remove(&query["uploadId"]) else {
+                // It was completed, and the answer got lost.
+                assert!(state.completed.contains_key(&query["uploadId"]));
+                drop(state);
+                let error = b"<Error><Code>NoSuchUpload</Code></Error>";
+                return reply(&mut socket, 404, &[], error, false);
+            };
             assert_eq!(
                 (upload.bucket.as_str(), upload.key.as_str()),
                 (bucket.as_str(), key.as_str())
@@ -1524,6 +1603,11 @@ fn serve_store(
                 "complete names every uploaded part, in order"
             );
             let id = (bucket, key);
+            let refused = refusal(&state, &id, &headers, "if-match");
+            if let Some((status, error)) = refused.filter(|_| !google) {
+                drop(state);
+                return reply(&mut socket, status, &[], error, false);
+            }
             if must_be_new && state.objects.contains_key(&id) {
                 drop(state);
                 return reply(
@@ -3803,6 +3887,10 @@ mod provider_copies;
 #[cfg(debug_assertions)]
 #[path = "cross_provider/spellings.rs"]
 mod spellings;
+
+#[cfg(debug_assertions)]
+#[path = "cross_provider/judged.rs"]
+mod judged;
 
 // Only a debug build takes this store for one that speaks HTTPS.
 #[cfg(debug_assertions)]

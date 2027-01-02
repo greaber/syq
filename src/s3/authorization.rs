@@ -467,6 +467,7 @@ fn sent_by_syq(name: &str) -> bool {
                 | "expires"
                 | "if-match"
                 | "if-none-match"
+                | "cf-copy-destination-if-match"
                 | "cf-copy-destination-if-none-match"
                 | super::google::IF_GENERATION
                 | "x-amz-acl"
@@ -536,6 +537,11 @@ impl Unsigned {
     pub(crate) fn header(mut self, key: &str, value: &str) -> Self {
         self.headers.insert(key.into(), value.into());
         self
+    }
+    /// Only to be done if `condition` holds.
+    pub(in crate::s3) fn under(self, condition: &super::condition::Condition) -> Self {
+        let (name, value) = condition.header();
+        self.header(name, &value)
     }
 }
 impl std::fmt::Debug for Unsigned {

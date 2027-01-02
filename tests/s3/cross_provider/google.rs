@@ -298,6 +298,53 @@ fn a_refusal_does_not_prove_that_something_is_there() {
     }
 }
 
+/// Another machine signs the requests, with their conditions. It may be gone when an object
+/// turns out to have changed, and then that stays as it is.
+#[test]
+fn an_object_that_changes_meanwhile_is_judged_again_where_another_machine_signs() {
+    const OLD: &str = "Mon, 01 Jan 2024 00:00:00 GMT";
+    fn old(state: &mut State, contents: &[u8]) {
+        someone_writes(state);
+        let id = ("backup".to_owned(), TARGET.to_owned());
+        let object = state.objects.get_mut(&id).unwrap();
+        (object.body, object.last_modified) = (contents.to_vec(), OLD);
+        object.etag = format!("\"{}\"", md5_hex(contents));
+    }
+    for from in [From::Server, From::Helper] {
+        for newer in [true, false] {
+            let google = Google::holding(b"ours");
+            let file = google.temp.path().join("file");
+            let file = std::fs::File::options().write(true).open(file).unwrap();
+            let time = std::time::UNIX_EPOCH + Duration::from_secs(1_735_689_600);
+            file.set_modified(time).unwrap();
+            let change: Change = match newer {
+                true => someone_writes,
+                false => |state| old(state, b"another old one"),
+            };
+            old(&mut google.store.state.lock().unwrap(), b"old");
+            google.store.faults.lock().unwrap().before_put = Some(change);
+            let output = google.copy(from, &["--if-exists=update-if-older", "--as"]);
+            let case = format!("{from:?} {newer}\n{}", output_text(&output));
+            let log = google.store.log();
+            let puts = log.iter().filter(|request| request.writes());
+            let puts: Vec<_> = puts.collect();
+            let generation = &puts[0].headers["x-goog-if-generation-match"];
+            assert_ne!(generation, "0", "{case}");
+            // The machine that helps with a copy between services can still ask for more.
+            let (attempts, expected): (_, &[u8]) = match (newer, from) {
+                (true, _) => (1, THEIRS),
+                (false, From::Helper) => (2, b"ours"),
+                _ => (1, b"another old one"),
+            };
+            let fails = from == From::Server && !newer;
+            assert_eq!(output.status.success(), !fails, "{case}");
+            assert_eq!(case.contains("changed this object"), fails, "{case}");
+            assert_eq!(puts.len(), attempts, "{case}");
+            assert_eq!(google.target().body, expected, "{case}");
+        }
+    }
+}
+
 /// `error-if-different` accepts what someone else has created with the same contents.
 #[test]
 fn a_stream_accepts_the_same_contents_from_someone_else() {

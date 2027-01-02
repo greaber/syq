@@ -102,7 +102,7 @@ impl Engine {
         let prepared = self.prepare_upload(source, Listed::Absent, 0, None);
         let mut prepared = prepared.await?;
         if let UploadPreparation::Ready(upload) = &mut prepared {
-            (upload.must_be_new, upload.once) = (true, true);
+            (upload.condition, upload.once) = (Some(Condition::New), true);
         }
         self.execute_upload(prepared).await
     }

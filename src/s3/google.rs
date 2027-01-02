@@ -21,7 +21,10 @@ use aws_credential_types::Credentials;
 use aws_lc_rs::hmac;
 use aws_runtime::auth::sigv4::SigV4AuthScheme;
 use aws_sdk_s3::{
-    config::ConfigBag, error::SdkError, operation::head_object::HeadObjectError, Client,
+    config::ConfigBag,
+    error::SdkError,
+    operation::head_object::{HeadObjectError, HeadObjectOutput},
+    Client,
 };
 use aws_smithy_runtime_api::{
     box_error::BoxError,
@@ -436,8 +439,8 @@ impl Revision {
     }
     /// What an answer told by way of [`Answers`]: the SDK calls it when an object `expires`.
     pub fn told(expires: Option<&str>) -> Option<Self> {
-        let (generation, metageneration) = expires?.strip_prefix(REVISION)?.split_once(' ')?;
-        Some(Self::new(generation, metageneration))
+        let (metageneration, generation) = expires?.strip_prefix(REVISION)?.split_once(' ')?;
+        (!metageneration.is_empty()).then(|| Self::new(generation, metageneration))
     }
     /// None is for eight zeros.
     pub fn from_bytes(bytes: [u8; 8]) -> Option<Self> {
@@ -448,9 +451,15 @@ impl Revision {
     }
 }
 /// The header that carries it to the SDK, which has no field for it, and how that starts
-/// then. Google sends nothing under this name.
+/// then. The metageneration comes before the generation, and can be missing. Google sends
+/// nothing under this name.
 const EXPIRES: &str = "x-amz-expiration";
 const REVISION: &str = "google revision ";
+/// The version among them, as a write names it ([`IF_GENERATION`]).
+pub(super) fn generation(head: &HeadObjectOutput) -> Option<&str> {
+    let (_, generation) = head.expiration()?.strip_prefix(REVISION)?.split_once(' ')?;
+    Some(generation)
+}
 
 /// Gives headers of Google's answers the names that they have for S3. It calls the class of
 /// an object by its own name in any case, and others in answers to its own form.
@@ -494,12 +503,9 @@ impl Intercept for Answers {
             return Err(format!("the Metadata of the object has an unreadable {name}").into());
         }
         let mut named = Vec::new();
-        let counts = (headers.get("x-goog-generation")).zip(headers.get("x-goog-metageneration"));
-        if let Some((generation, metageneration)) = counts {
-            named.push((
-                EXPIRES.into(),
-                format!("{REVISION}{generation} {metageneration}"),
-            ));
+        if let Some(generation) = headers.get("x-goog-generation") {
+            let count = headers.get("x-goog-metageneration").unwrap_or_default();
+            named.push((EXPIRES.into(), format!("{REVISION}{count} {generation}")));
         }
         for (name, value) in headers.iter() {
             if let Some(name) = name.strip_prefix("x-goog-meta-") {
