@@ -205,6 +205,12 @@ second, or after 5 seconds if it doesn't know what's usual. If there's still no
 answer, the file counts as failed after as long as a [part](#retries), and the
 usual retries follow. With `--s3-retries 0`, it fails for good.
 
+A service far away can also hold some files up, by taking only little of them at a
+time over a new connection. If a round trip takes 20 ms or more, syq sends such
+files a second time once all files are under way, and then mostly over a
+connection that has carried a file before. That can save a second at the end of a
+copy. The attempt that is answered first counts, and syq ends the other one.
+
 This is only for files that the destination doesn't have and that take a single
 request, with the default, `--if-exists update`. They must have at least 64 KiB,
 unless they're among the few small files that syq [sends without asking
@@ -223,11 +229,12 @@ the first attempt, syq may send the file once more without that condition and
 replace it, like any object that was there before. A versioned bucket keeps one
 more version.
 
-There is no limit for second requests that help. What files and parts send in
-vain stays within an eighth of the data, plus one file. Some services charge for
-these requests, and they don't count as retries. Nothing is sent beside another
-attempt with `--s3-retries 0`, a bandwidth limit or a fixed [request
-count](tuning.md#s3-copies).
+There is no limit for second requests that help a file without an answer. What
+files and parts otherwise send twice stays within an eighth of the data, plus
+one file or two. Some services charge for these requests, and they don't count
+as retries. Nothing is sent beside another attempt with `--s3-retries 0` or a
+bandwidth limit, nor with a fixed [request count](tuning.md#s3-copies), apart
+from files that are held up, within that count.
 
 When a service refuses requests because there are too many (HTTP 429 or 503),
 syq finds how many it accepts, keeps to about that many, and tries a few more
@@ -512,15 +519,17 @@ with one HEAD request for the bucket itself.
   deleted or replaced the object since a large upload began, AWS and Backblaze
   B2 complete the upload but don't show it. So syq looks for the object at the
   end of a resumed upload, and uploads the file again if it isn't there. Your
-  key must allow reading or listing it. `syq mv` does this for each large object
-  before it removes the source. If another machine signs the requests, the file
-  fails instead, and a rerun uploads it. A resumed download needs room for a
-  second copy of its `.syq-s3-*.partial` file; to start over instead, remove the
-  partial or run [`syq clean-partials`](commands/clean-partials.md) on the
-  destination. That also removes what a killed copy leaves of small objects, and
-  of others it had begun in the last 10 seconds, all of which start over. If you
-  abandon an upload, remove its unfinished parts with provider tools or a
-  lifecycle rule.
+  key must allow reading it, or listing it unless another machine signs the
+  requests. Before it removes a source, `syq mv` does this for each large
+  object. On Backblaze B2, and on services that could do the same with smaller
+  objects, it also does this for each one that took more than a second. Where
+  another machine signs, the file fails instead, and a rerun uploads it. A
+  resumed download needs room for a second copy of its `.syq-s3-*.partial` file;
+  to start over instead, remove the partial or run [`syq
+  clean-partials`](commands/clean-partials.md) on the destination. That also
+  removes what a killed copy leaves of small objects, and of others it had begun
+  in the last 10 seconds, all of which start over. If you abandon an upload,
+  remove its unfinished parts with provider tools or a lifecycle rule.
 
 ### New objects on Google Cloud Storage
 

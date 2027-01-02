@@ -2811,6 +2811,53 @@ fn mv_keeps_its_own_destination_on_a_server_after_changing_it() {
     assert!(empty.is_dir(), "{said}");
 }
 
+/// The last look at the destination tells whether a source that changed is its own
+/// destination. If that fails, the source stays, as it can be the only file.
+#[cfg(debug_assertions)]
+#[test]
+fn mv_keeps_a_source_if_its_destination_cannot_be_looked_at_any_more() {
+    let mut reported = false;
+    // The looks before the last one that succeed.
+    for looks in 0..5 {
+        let t = Tmp::new();
+        write(&t.path("tree/file"), b"file");
+        fs::create_dir_all(t.path("second/later")).unwrap();
+        let tree = t.s("tree");
+        let args = [
+            "mv",
+            "tree/file",
+            "--src-dir",
+            "second",
+            "--to",
+            "fake",
+            "--into",
+        ];
+        let (ready, go_on) = (t.path("ready"), t.path("go-on"));
+        let mut command = remote_verb(&t, &[&args[..], &[&tree]].concat());
+        let mut child = command
+            // The scan has found the file, but the server has not looked for it.
+            .env("SYQ_TEST_HOLD_SOURCE_SCAN_DIRECTORY", "later")
+            .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_READY_FILE", &ready)
+            .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_CONTINUE_FILE", &go_on)
+            .env("SYQ_TEST_FAIL_LOOKUP", format!("5 {looks} 999 file"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "the file to be found");
+        write(&t.path("tree/file"), b"file and more");
+        release_confinement_barrier(&go_on);
+        let output = child.wait_with_output().unwrap();
+        let said = format!("{looks}: {}", stderr_of(&output));
+        assert_eq!(read(&t.path("tree/file")), b"file and more", "{said}");
+        if said.contains("os error 5") {
+            assert!(!output.status.success(), "{said}");
+        }
+        reported |= said.contains("keeping tree/file: cannot inspect destination");
+    }
+    assert!(reported, "no last look has failed");
+}
+
 /// A file that changes during the move is copied again, and stays. The move only says
 /// that it is its own destination if it is.
 #[cfg(debug_assertions)]

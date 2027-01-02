@@ -51,6 +51,9 @@ pub(super) struct Planner<'a> {
     /// Directory copies blocked by a destination file or symlink. The conflict
     /// is reported at the parent; its descendants must not be copied.
     pub(super) blocked_directory_paths: std::collections::HashSet<PathBytes>,
+    /// Those that could not be looked at when access was prepared
+    /// (`prepare_existing_directories`), until their batch is planned.
+    pub(super) unprepared_directories: std::collections::HashMap<PathBytes, WireError>,
     /// The destination was missing or empty at preflight. Its root may
     /// still have metadata to preserve; only descendants are known absent.
     pub(super) destination_children_known_missing: bool,
@@ -201,7 +204,7 @@ pub(super) enum LookupBehind {
     Wanted(Vec<PathBytes>),
     /// Sent as one of so many requests.
     Sent(Vec<PathBytes>, crate::conn::PendingReply, Option<u64>),
-    Found(Vec<(PathBytes, Option<Entry>)>, Option<u64>),
+    Found(Vec<(PathBytes, LookedUp)>, Option<u64>),
 }
 
 /// What a source entry asserts about its destination path. Two dirs merge;
@@ -872,7 +875,8 @@ fn independent(sources: &[Mapped], into: Option<(u64, u64)>, numbers: bool) -> u
         let dirs = source.dir_stats.as_deref().unwrap_or_default();
         let leaves = source.other_stats.as_deref().unwrap_or_default();
         let itself = leaf.map_or(dirs, |_| leaves).first();
-        let itself = itself.and_then(Option::as_ref);
+        // Nothing is unread there (`Planner::look_up_together`).
+        let itself = itself.and_then(LookedUp::found);
         let new_file = itself.is_none() && source.is_named_file();
         let name = spelling(&source.name);
         let clear = name.is_some();
@@ -882,7 +886,7 @@ fn independent(sources: &[Mapped], into: Option<(u64, u64)>, numbers: bool) -> u
         });
         let is_directory = |entry: &&Entry| entry.kind == Kind::Dir;
         // One can also be where the source has something else.
-        let all = dirs.iter().chain(leaves).flatten();
+        let all = dirs.iter().chain(leaves).filter_map(LookedUp::found);
         for found in all.filter(is_directory) {
             apart &= *directories.entry(identity(found)).or_insert(index) == index;
             // What is in one that its owner cannot search does not show.
@@ -1104,8 +1108,8 @@ pub(super) struct Mapped {
     pub(super) dirs: Vec<(PathBytes, PathBytes, Entry)>,
     pub(super) others: Vec<MappedLeaf>,
     /// What was found for each of `dirs` and `others`.
-    pub(super) dir_stats: Option<Vec<Option<Entry>>>,
-    pub(super) other_stats: Option<Vec<Option<Entry>>>,
+    pub(super) dir_stats: Option<Vec<LookedUp>>,
+    pub(super) other_stats: Option<Vec<LookedUp>>,
 }
 
 impl Mapped {
@@ -1155,8 +1159,8 @@ impl Mapped {
 /// A combined lookup may withhold the leaves until after directory creation
 /// or access preparation. An absent entry within a returned list is different.
 struct BatchStats {
-    dirs: Vec<Option<Entry>>,
-    others: Option<Vec<Option<Entry>>>,
+    dirs: Vec<LookedUp>,
+    others: Option<Vec<LookedUp>>,
 }
 
 /// Directory identity and time observed before early pruning.
@@ -3143,6 +3147,9 @@ impl Planner<'_> {
         if !groups.is_empty() {
             let stats = self.stat_many(groups.keys().cloned().collect())?;
             for ((dst, (rel, ids)), st) in groups.into_iter().zip(stats) {
+                let st = st.known().with_context(|| {
+                    format!("inspect destination {}", self.opts.display_target(&dst))
+                })?;
                 let dst_id = st.filter(|_| self.opts.same_host).map(|d| (d.dev, d.ino));
                 // Every claimant must be the destination file itself (a copy
                 // onto itself, written by nobody). One claimant being that
@@ -3390,7 +3397,11 @@ impl Planner<'_> {
         // Leave no reply behind when one of them is an error.
         let asked = asked.map(|asked| self.dst.take_reply(asked)).transpose()?;
         let root = root.map(|root| self.dst.take_reply(root)).transpose()?;
-        let mut named = named?.into_iter();
+        let named = named?;
+        if named.iter().any(|it| matches!(it, LookedUp::Unread(_))) {
+            return Ok(false);
+        }
+        let mut named = named.into_iter();
         if let Some(response) = root {
             if let Response::Stats(mut found) = ok(response, "inspect destination root")? {
                 *into = found.pop().flatten().map(|entry| (entry.dev, entry.ino));
@@ -3404,6 +3415,12 @@ impl Planner<'_> {
             match self.batch_stats(response, directories.len(), others.len())? {
                 Some(found) => stats = found,
                 None => return Ok(false),
+            }
+            let others = stats.others.iter().flatten();
+            let mut found = stats.dirs.iter().chain(others);
+            // Each by itself reports that.
+            if found.any(|it| matches!(it, LookedUp::Unread(_))) {
+                return Ok(false);
             }
         }
         let mut dirs = stats.dirs.into_iter();
@@ -3557,7 +3574,7 @@ impl Planner<'_> {
             } else {
                 self.stat_directories_with_dry_run_overlay(&dirs, dir_stats, dst_root)?
             };
-            let hide_done = |stats: &mut Vec<Option<Entry>>| {
+            let hide_done = |stats: &mut Vec<LookedUp>| {
                 for ((path, ..), found) in dirs.iter().zip(stats) {
                     opts.done_ahead.hide(path, found);
                 }
@@ -3566,7 +3583,14 @@ impl Planner<'_> {
             if opts.moving {
                 // Before the copy changes anything about them, such as their mode.
                 for ((path, _, source), found) in dirs.iter().zip(&stats) {
-                    let Some(found) = found else { continue };
+                    let found = match found {
+                        LookedUp::Found(found) => found,
+                        LookedUp::Absent => continue,
+                        LookedUp::Unread(_) => {
+                            self.all_directories_new = false;
+                            continue;
+                        }
+                    };
                     if opts.is_itself(source, found) {
                         self.skip_itself(&opts.display_target(path), source, found);
                     }
@@ -3578,7 +3602,7 @@ impl Planner<'_> {
             if opts.widens_inside_copy()
                 && stats
                     .iter()
-                    .flatten()
+                    .filter_map(LookedUp::found)
                     .any(|entry| entry.kind == Kind::Dir && entry.mode & fill != fill)
             {
                 self.prepare_existing_directories(
@@ -3589,12 +3613,20 @@ impl Planner<'_> {
                 // Previously unsearchable children may now be visible.
                 other_stats = None;
             }
+            // If one can be looked at again by now, what it holds is not prepared all the same.
+            if !self.unprepared_directories.is_empty() {
+                for ((path, ..), found) in dirs.iter().zip(&mut stats) {
+                    if let Some(error) = self.unprepared_directories.remove(path) {
+                        *found = LookedUp::Unread(error);
+                    }
+                }
+            }
             if !opts.dry_run {
                 let candidates = dirs
                     .iter()
                     .zip(&stats)
                     .filter_map(|((path, _, _), stat)| {
-                        stat.as_ref()
+                        stat.found()
                             .filter(|entry| entry.kind == Kind::Dir && entry.mode & 0o300 != 0o300)
                             .map(|entry| (path.clone(), entry.clone()))
                     })
@@ -3658,10 +3690,10 @@ impl Planner<'_> {
     fn leaf_entries(
         &mut self,
         others: Vec<MappedLeaf>,
-        other_stats: Option<Vec<Option<Entry>>>,
+        other_stats: Option<Vec<LookedUp>>,
         root_entry: Option<&Entry>,
         dst_root: &[u8],
-    ) -> Result<Vec<(MappedLeaf, Option<Entry>)>> {
+    ) -> Result<Vec<(MappedLeaf, LookedUp)>> {
         let mut leaves = self.leaf_entries_now(others, other_stats, root_entry, dst_root)?;
         for (leaf, found) in &mut leaves {
             self.opts.done_ahead.hide(&leaf.dst, found);
@@ -3672,10 +3704,10 @@ impl Planner<'_> {
     fn leaf_entries_now(
         &mut self,
         mut others: Vec<MappedLeaf>,
-        other_stats: Option<Vec<Option<Entry>>>,
+        other_stats: Option<Vec<LookedUp>>,
         root_entry: Option<&Entry>,
         dst_root: &[u8],
-    ) -> Result<Vec<(MappedLeaf, Option<Entry>)>> {
+    ) -> Result<Vec<(MappedLeaf, LookedUp)>> {
         if let Some(stats) = other_stats.filter(|_| !self.destination_children_known_missing) {
             anyhow::ensure!(stats.len() == others.len(), "a lookup left out files");
             let leaves = others.into_iter().zip(stats);
@@ -3755,7 +3787,7 @@ impl Planner<'_> {
     fn await_lookup_behind(&mut self) -> Result<()> {
         self.behind_creations = match std::mem::take(&mut self.behind_creations) {
             LookupBehind::Sent(paths, reply, sent) => {
-                let found = stat_reply(self.dst.take_reply(reply)?)?;
+                let found = looked_up(self.dst.take_reply(reply)?)?;
                 anyhow::ensure!(found.len() == paths.len(), "destination stat count changed");
                 LookupBehind::Found(paths.into_iter().zip(found).collect(), sent)
             }
@@ -3765,7 +3797,7 @@ impl Planner<'_> {
     }
 
     /// What it found at these places, if it was about all of them and still counts.
-    fn looked_up_behind(&mut self, places: &[&PathBytes]) -> Option<Vec<Option<Entry>>> {
+    fn looked_up_behind(&mut self, places: &[&PathBytes]) -> Option<Vec<LookedUp>> {
         let LookupBehind::Found(found, sent) = std::mem::take(&mut self.behind_creations) else {
             return None;
         };
@@ -3782,7 +3814,7 @@ impl Planner<'_> {
             return None;
         }
         self.progress
-            .observe_destination_devices(stats.iter().flatten());
+            .observe_destination_devices(stats.iter().filter_map(LookedUp::found));
         Some(stats)
     }
 
@@ -3794,7 +3826,7 @@ impl Planner<'_> {
     /// do the same.
     fn plan_leaves(
         &mut self,
-        leaves: Vec<(MappedLeaf, Option<Entry>)>,
+        leaves: Vec<(MappedLeaf, LookedUp)>,
         dst_root: &[u8],
         leaf_ops: &mut LeafOps,
     ) -> Result<()> {
@@ -3805,7 +3837,7 @@ impl Planner<'_> {
                     &leaf.e,
                     leaf.dst.as_slice(),
                     leaf.dst_rel(),
-                    destination.as_ref(),
+                    destination.found(),
                 )
             }));
         let planned = leaves
@@ -3858,7 +3890,7 @@ impl Planner<'_> {
     fn plan_leaf(
         &mut self,
         p: MappedLeaf,
-        dst_entry: Option<Entry>,
+        found: LookedUp,
         dst_root: &[u8],
         leaf_ops: &mut LeafOps,
     ) -> Result<()> {
@@ -3867,6 +3899,15 @@ impl Planner<'_> {
         if opts.dry_run && Self::under_any(&self.blocked_directory_paths, &p.dst, dst_root) {
             return Ok(());
         }
+        let dst_entry = match found {
+            LookedUp::Found(entry) => Some(entry),
+            LookedUp::Absent => None,
+            // It can be newer, or the same.
+            LookedUp::Unread(error) => {
+                self.fail_unread_destination(&p.dst, p.dst_rel(), p.e.kind, &error);
+                return Ok(());
+            }
+        };
         let target_condition = self.exact_condition_for(&p.dst);
         let target_condition_holds = match (target_condition, &dst_entry) {
             (TargetCondition::Any, _) | (TargetCondition::Absent, None) => true,
@@ -4643,7 +4684,7 @@ impl Planner<'_> {
     fn filter_dirs(
         &mut self,
         dirs: Vec<(PathBytes, PathBytes, Entry)>,
-        stats: Vec<Option<Entry>>,
+        stats: Vec<LookedUp>,
         dst_root: &[u8],
     ) -> Result<Vec<PlannedDir>> {
         let opts = self.opts;
@@ -4652,6 +4693,16 @@ impl Planner<'_> {
             if self.under_blocked_directory(&p) {
                 continue;
             }
+            let st = match st {
+                LookedUp::Found(entry) => Some(entry),
+                LookedUp::Absent => None,
+                // Nothing in it is looked at, either.
+                LookedUp::Unread(error) => {
+                    self.fail_unread_destination(&p, &dst_rel, Kind::Dir, &error);
+                    self.blocked_directory_paths.insert(p);
+                    continue;
+                }
+            };
             let is_dir = matches!(st, Some(ref d) if d.kind == Kind::Dir);
 
             // --existing creates nothing. A non-directory at the path (a
@@ -4932,7 +4983,7 @@ impl Planner<'_> {
         &mut self,
         planned: &[PlannedDir],
         dst_root: &[u8],
-        leaves: Vec<(MappedLeaf, Option<Entry>)>,
+        leaves: Vec<(MappedLeaf, LookedUp)>,
         leaf_ops: &mut LeafOps,
         joined: bool,
     ) -> Result<bool> {
@@ -4980,7 +5031,7 @@ impl Planner<'_> {
             // The last request then follows the creations.
             self.behind_creations = LookupBehind::None;
         }
-        let mut waiting: Vec<Vec<(MappedLeaf, Option<Entry>)>> =
+        let mut waiting: Vec<Vec<(MappedLeaf, LookedUp)>> =
             (0..mkdirs.len()).map(|_| Vec::new()).collect();
         let mut ready = Vec::new();
         let mut last = Vec::new();
@@ -5235,7 +5286,7 @@ impl Planner<'_> {
     fn run_directory_stream(
         &mut self,
         stream: &mut DirectoryStream,
-        waiting: &mut [Vec<(MappedLeaf, Option<Entry>)>],
+        waiting: &mut [Vec<(MappedLeaf, LookedUp)>],
         pending: &mut super::directory_stream::Anticipated,
         dst_root: &[u8],
         leaf_ops: &mut LeafOps,
@@ -5291,7 +5342,7 @@ impl Planner<'_> {
     fn release_leaves(
         &mut self,
         chosen: Vec<usize>,
-        waiting: &mut [Vec<(MappedLeaf, Option<Entry>)>],
+        waiting: &mut [Vec<(MappedLeaf, LookedUp)>],
         pending: &mut super::directory_stream::Anticipated,
         dst_root: &[u8],
         leaf_ops: &mut LeafOps,
@@ -6165,6 +6216,12 @@ impl Planner<'_> {
             Some(_) => "inspect destination for --copy-if",
             None => "plan destination batch",
         };
+        let (response, unread) = LookedUp::take_apart(response);
+        // As for an error below.
+        if self.opts.dry_run && !unread.is_empty() {
+            return Ok(None);
+        }
+        let all = |found: Vec<Option<Entry>>| found.into_iter().map(LookedUp::from).collect();
         match ok(response, what) {
             Ok(Response::BatchPlan {
                 directories: mut dir_stats,
@@ -6174,8 +6231,8 @@ impl Planner<'_> {
                 let found = dir_stats.iter().chain(&others).flatten();
                 self.progress.observe_destination_devices(found);
                 Ok(Some(BatchStats {
-                    dirs: dir_stats,
-                    others: Some(others),
+                    dirs: all(dir_stats),
+                    others: Some(all(others)),
                 }))
             }
             // The batch then asks again for what matters, and reports what it
@@ -6195,9 +6252,18 @@ impl Planner<'_> {
                         .flatten()
                         .chain(other_stats.iter().flatten().flatten()),
                 );
+                // They have the numbers of the request, which names directories first.
+                let first = directories as u32;
+                let (of_dirs, mut of_others): (Vec<_>, Vec<_>) =
+                    unread.into_iter().partition(|(index, _)| *index < first);
+                of_others.iter_mut().for_each(|(index, _)| *index -= first);
+                let others = match other_stats {
+                    Some(found) => Some(LookedUp::all(found, of_others)?),
+                    None => None,
+                };
                 Ok(Some(BatchStats {
-                    dirs: dir_stats,
-                    others: other_stats,
+                    dirs: LookedUp::all(dir_stats, of_dirs)?,
+                    others,
                 }))
             }
             Ok(Response::BatchPlanDeferred) => {
@@ -6255,6 +6321,28 @@ impl Planner<'_> {
         true
     }
 
+    /// Report something that is left out, with all that it holds, as the receiver could not
+    /// look at what is there.
+    fn fail_unread_destination(&self, dst: &[u8], rel: &[u8], kind: Kind, error: &WireError) {
+        let target = self.opts.display_target(dst);
+        let message = format!("syq: cannot inspect destination {target}: {error}");
+        let os_kind = wire_os_kind(error);
+        self.progress
+            .error_classified(&message, Some("io"), os_kind);
+        self.emit_entry_failed(
+            FailedEntry {
+                dst: rel,
+                src: self.mapping_source_rel(rel).as_deref(),
+                kind: Some(declared_kind(kind)),
+            },
+            "unknown",
+            "io",
+            os_kind,
+            &message,
+            crate::results::ReceiverListing::Unlisted,
+        );
+    }
+
     pub(super) fn fail_directory_type_change(&self, dst: &[u8], dst_rel: &[u8], kind: Kind) {
         let message = if kind == Kind::Dir {
             format!(
@@ -6273,12 +6361,7 @@ impl Planner<'_> {
             FailedEntry {
                 dst: dst_rel,
                 src: self.mapping_source_rel(dst_rel).as_deref(),
-                kind: Some(match kind {
-                    Kind::Dir => DeclaredKind::Dir,
-                    Kind::File => DeclaredKind::File,
-                    Kind::Symlink => DeclaredKind::Symlink,
-                    _ => DeclaredKind::Special,
-                }),
+                kind: Some(declared_kind(kind)),
             },
             "no",
             "conflict",
@@ -7575,14 +7658,14 @@ impl Planner<'_> {
         &mut self,
         root_entry: Option<&Entry>,
         paths: impl Iterator<Item = &'p PathBytes> + Clone,
-    ) -> Result<Vec<Option<Entry>>> {
-        let mut stats = vec![None; paths.clone().count()];
+    ) -> Result<Vec<LookedUp>> {
+        let mut stats = vec![LookedUp::Absent; paths.clone().count()];
         let mut positions = Vec::new();
         let mut inspect = Vec::new();
         for (index, path) in paths.enumerate() {
             if path == &self.dst_root {
                 match root_entry {
-                    Some(root) => stats[index] = Some(root.clone()),
+                    Some(root) => stats[index] = LookedUp::Found(root.clone()),
                     None if self.destination_root_known_missing => {}
                     None => {
                         positions.push(index);
@@ -7602,10 +7685,11 @@ impl Planner<'_> {
         Ok(stats)
     }
 
-    pub(super) fn stat_many(&mut self, mut paths: Vec<PathBytes>) -> Result<Vec<Option<Entry>>> {
+    pub(super) fn stat_many(&mut self, mut paths: Vec<PathBytes>) -> Result<Vec<LookedUp>> {
         let strict_preview = self.opts.strict_preview();
         let preserve = self.opts.inode_preservation.any();
-        let entries = if self.opts.expressions.update.is_some() {
+        let all = |found: Vec<Option<Entry>>| found.into_iter().map(LookedUp::from).collect();
+        let entries: Vec<LookedUp> = if self.opts.expressions.update.is_some() {
             // This existing endpoint operation distinguishes absence from an
             // unreadable path, unlike ordinary planning stats. It has the same
             // destination-observation authority and needs no wire extension.
@@ -7649,34 +7733,34 @@ impl Planner<'_> {
                         );
                     }
                 }
-                captured
+                all(captured)
             } else {
-                inspected
+                all(inspected)
             }
         } else if strict_preview && preserve {
             // One rich lookup, as an ordinary preview makes. Only the paths it
             // did not find need the strict one, to tell a denial from absence.
-            let mut captured = stat_many(&mut *self.dst, paths.clone(), false)?;
+            let mut captured = look_up_many(&mut *self.dst, paths.clone())?;
             let missing: Vec<usize> = (0..captured.len())
-                .filter(|&index| captured[index].is_none())
+                .filter(|&index| captured[index].found().is_none())
                 .collect();
             if !missing.is_empty() {
                 let inspected = self
                     .inspect_preview(missing.iter().map(|&index| paths[index].clone()).collect())?;
                 for (&index, entry) in missing.iter().zip(inspected) {
-                    captured[index] = entry;
+                    captured[index] = entry.into();
                 }
             }
             captured
         } else if strict_preview {
             // Previews never change permissions, so a denied lookup stays an
             // error rather than a missing file.
-            self.inspect_preview(paths)?
+            all(self.inspect_preview(paths)?)
         } else {
-            stat_many(&mut *self.dst, paths, false)?
+            look_up_many(&mut *self.dst, paths)?
         };
         self.progress
-            .observe_destination_devices(entries.iter().flatten());
+            .observe_destination_devices(entries.iter().filter_map(LookedUp::found));
         Ok(entries)
     }
 
@@ -7731,13 +7815,13 @@ impl Planner<'_> {
         &mut self,
         paths: Vec<PathBytes>,
         dst_root: &[u8],
-    ) -> Result<Vec<Option<Entry>>> {
+    ) -> Result<Vec<LookedUp>> {
         if !self.opts.dry_run || self.blocked_directory_paths.is_empty() {
             return self.stat_many(paths);
         }
         let mut visible = Vec::new();
         let mut indexes = Vec::new();
-        let mut results = vec![None; paths.len()];
+        let mut results = vec![LookedUp::Absent; paths.len()];
         for (index, path) in paths.into_iter().enumerate() {
             if !Self::under_any(&self.blocked_directory_paths, &path, dst_root) {
                 indexes.push(index);
@@ -7757,9 +7841,9 @@ impl Planner<'_> {
     pub(super) fn stat_directories_with_dry_run_overlay(
         &mut self,
         dirs: &[(PathBytes, PathBytes, Entry)],
-        known: Option<Vec<Option<Entry>>>,
+        known: Option<Vec<LookedUp>>,
         dst_root: &[u8],
-    ) -> Result<Vec<Option<Entry>>> {
+    ) -> Result<Vec<LookedUp>> {
         if !self.opts.dry_run {
             return match known {
                 Some(known) => Ok(known),
@@ -7781,7 +7865,7 @@ impl Planner<'_> {
             by_depth.entry(depth).or_default().push(index);
         }
 
-        let mut results = vec![None; dirs.len()];
+        let mut results = vec![LookedUp::Absent; dirs.len()];
         for indexes in by_depth.into_values() {
             let mut visible_indexes = Vec::new();
             for &index in &indexes {
@@ -7808,7 +7892,7 @@ impl Planner<'_> {
                 .iter()
                 .filter_map(|&index| {
                     results[index]
-                        .as_ref()
+                        .found()
                         .filter(|entry| entry.kind == Kind::Dir && entry.mode & 0o300 != 0o300)
                         .map(|entry| (dirs[index].0.clone(), entry.clone()))
                 })
@@ -7821,15 +7905,20 @@ impl Planner<'_> {
             }
             for index in indexes {
                 let path = &dirs[index].0;
-                let entry = &results[index];
-                let is_dir = entry.as_ref().is_some_and(|item| item.kind == Kind::Dir);
+                // What is in it is not looked at, either.
+                if let LookedUp::Unread(_) = results[index] {
+                    blocked.insert(path.clone());
+                    continue;
+                }
+                let entry = results[index].found();
+                let is_dir = entry.is_some_and(|item| item.kind == Kind::Dir);
                 let conflict = ignore_existing && !is_dir && entry.is_some();
                 if conflict
                     || (existing && !is_dir)
                     || ((existing || ignore_existing) && Self::under_any(&missing, path, dst_root))
                 {
                     missing.insert(path.clone());
-                } else if entry.as_ref().is_some_and(|item| item.kind != Kind::Dir) {
+                } else if entry.is_some_and(|item| item.kind != Kind::Dir) {
                     blocked.insert(path.clone());
                 }
             }
@@ -8282,13 +8371,12 @@ impl Planner<'_> {
         parents.push(parent.clone());
         parents.sort_unstable();
         parents.dedup();
-        let mut stats = stat_many(&mut *self.dst, parents.clone(), false)
-            .unwrap_or_default()
-            .into_iter();
+        let stats = look_up_many(&mut *self.dst, parents.clone()).unwrap_or_default();
+        let mut stats = stats.iter();
         for path in parents {
             let directory = stats
                 .next()
-                .flatten()
+                .and_then(LookedUp::found)
                 .filter(|entry| entry.kind == Kind::Dir)
                 .map(|entry| (entry.gid, entry.mode));
             self.parent_groups.insert(path, directory);
@@ -8381,6 +8469,9 @@ impl Planner<'_> {
         }
         let fill = self.fill_access();
         self.assert_mutation_root()?;
+        // Nothing is changed beneath what could not be looked at, as nothing goes there.
+        paths.retain(|path| !self.under_blocked_directory(path));
+        let mut unread = std::collections::HashSet::new();
         paths.sort_by(|a, b| {
             a.iter()
                 .filter(|&&c| c == b'/')
@@ -8393,14 +8484,23 @@ impl Planner<'_> {
             a.iter().filter(|&&c| c == b'/').count() == b.iter().filter(|&&c| c == b'/').count()
         }) {
             for chunk in depth.chunks(1000) {
-                let stats = self.stat_many(chunk.to_vec())?;
+                let is_open = |path: &&PathBytes| !Self::under_any(&unread, path, &self.dst_root);
+                let chunk: Vec<_> = chunk.iter().filter(is_open).cloned().collect();
+                let stats = self.stat_many(chunk.clone())?;
                 let directories: Vec<_> = chunk
                     .iter()
                     .zip(stats)
                     .filter_map(|(path, entry)| {
+                        // It is reported once it is planned.
+                        if let LookedUp::Unread(error) = &entry {
+                            unread.insert(path.clone());
+                            let unprepared = &mut self.unprepared_directories;
+                            unprepared.insert(path.clone(), error.clone());
+                        }
                         let entry = entry
+                            .found()
                             .filter(|entry| entry.kind == Kind::Dir && entry.mode & fill != fill)?;
-                        Some((path.clone(), directory_fingerprint(&entry)))
+                        Some((path.clone(), directory_fingerprint(entry)))
                     })
                     .collect();
                 if directories.is_empty() {
@@ -8641,14 +8741,18 @@ fn unknown<'p>(
 }
 
 /// What is at each place, from what was `known` and what was `found` at the others.
-fn fill_in(known: Vec<Compared>, found: Vec<Option<Entry>>) -> Vec<Option<Entry>> {
+fn fill_in(known: Vec<Compared>, found: Vec<LookedUp>) -> Vec<LookedUp> {
     if known.is_empty() {
         return found;
     }
     let mut found = found.into_iter();
+    let mut next = || {
+        let found = found.next();
+        found.unwrap_or_else(|| LookedUp::Unread("nothing was said about it".into()))
+    };
     let known = known.into_iter();
     known
-        .map(|known| known.unwrap_or_else(|| found.next().flatten()))
+        .map(|known| known.map_or_else(&mut next, LookedUp::from))
         .collect()
 }
 
@@ -9207,6 +9311,15 @@ pub(super) fn strip_dst_root<'p>(path: &'p [u8], dst_root: &[u8]) -> Option<&'p 
     }
     let rest = path.strip_prefix(dst_root)?;
     Some(rest.strip_prefix(b"/").unwrap_or(rest))
+}
+
+fn declared_kind(kind: Kind) -> DeclaredKind {
+    match kind {
+        Kind::Dir => DeclaredKind::Dir,
+        Kind::File => DeclaredKind::File,
+        Kind::Symlink => DeclaredKind::Symlink,
+        _ => DeclaredKind::Special,
+    }
 }
 
 /// The condition an operation's creation or replacement is held to.
@@ -9952,8 +10065,9 @@ mod joined_source_tests {
                 })
             });
             let dirs = source.dirs.len();
-            source.dir_stats = Some(found.by_ref().take(dirs).collect());
-            source.other_stats = Some(found.collect());
+            let all = |found: Vec<Option<Entry>>| found.into_iter().map(LookedUp::from).collect();
+            source.dir_stats = Some(all(found.by_ref().take(dirs).collect()));
+            source.other_stats = Some(all(found.collect()));
         }
         independent(&mapped, Some((1, INTO)), numbers)
     }

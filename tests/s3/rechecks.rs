@@ -71,6 +71,8 @@ struct State {
     unwritable: Mutex<Option<&'static str>>,
     /// Refuse all requests with this status and code.
     refuses: Mutex<Option<(u16, &'static str)>>,
+    /// Only the first time that something is asked for.
+    refuses_once: AtomicBool,
     /// The marker of the directory that is listed has expired.
     expired: AtomicBool,
     /// Leave out that a page is the last.
@@ -280,8 +282,10 @@ fn respond(
         thread::sleep(Duration::from_millis(200));
     }
     let mut objects = state.objects.lock().unwrap();
+    let again =
+        state.refuses_once.load(Ordering::Relaxed) && state.log.lock().unwrap().contains(&request);
     state.log.lock().unwrap().push(request);
-    if let Some((status, code)) = *state.refuses.lock().unwrap() {
+    if let Some((status, code)) = state.refuses.lock().unwrap().filter(|_| !again) {
         let text = format!("<Error><Code>{code}</Code></Error>");
         return reply_and_stay(socket, status, &[date], text.as_bytes(), method == "HEAD");
     }
@@ -580,6 +584,7 @@ impl Store {
             unreadable: Mutex::default(),
             unwritable: Mutex::default(),
             refuses: Mutex::default(),
+            refuses_once: AtomicBool::default(),
             expired: AtomicBool::new(false),
             undecided: AtomicBool::new(false),
             empty_token: AtomicBool::new(false),
@@ -3103,4 +3108,52 @@ fn a_copy_between_buckets_older_than_its_source_is_asked_about() {
     });
     assert_eq!(asked(&store.cp(&args), "COPY"), 1);
     assert_eq!(store.stored("copy/00003", "syq-kind"), "symlink");
+}
+
+/// Tigris answers like this now and then, above all while it has much to do. Other services do
+/// with other codes.
+#[test]
+fn a_request_that_the_service_gave_up_on_is_sent_again() {
+    for code in ["RequestCanceled", "RequestTimeout"] {
+        let store = Store::new();
+        for name in ["a", "sub/b", "sub/c"] {
+            store.put(&format!("tree/{name}"), name.as_bytes(), &[]);
+        }
+        *store.state.refuses.lock().unwrap() = Some((408, code));
+        store.state.refuses_once.store(true, Ordering::Relaxed);
+        let from = ["--from", "s3://bucket", "tree"];
+        let to = ["--to", "s3://bucket", "--as", "copy"];
+        for args in [
+            [&from[..], &["--as", "down"]].concat(),
+            [&["down"][..], &to].concat(),
+            [&["down"][..], &to].concat(),
+        ] {
+            store.state.log.lock().unwrap().clear();
+            let output = store.run(&args);
+            let text = output_text(&output);
+            assert!(output.status.success(), "{code} {args:?}: {text}");
+        }
+        for name in ["a", "sub/b", "sub/c"] {
+            let copied = std::fs::read(store.path(&format!("down/{name}"))).unwrap();
+            assert_eq!(copied, name.as_bytes());
+        }
+        // Not if the user wants no retries.
+        store.state.log.lock().unwrap().clear();
+        let once = [&from[..], &["--as", "other", "--s3-retries", "0"]].concat();
+        assert!(!store.run(&once).status.success());
+        let mut log = store.log();
+        log.sort();
+        assert!(
+            log.windows(2).all(|two| two[0] != two[1]),
+            "{code}: {log:?}"
+        );
+        store.state.log.lock().unwrap().clear();
+        let find = ["--on", "s3://bucket", "tree"];
+        let output = store.command_of("find", &find).capture_output().unwrap();
+        let text = output_text(&output);
+        assert!(
+            output.status.success() && text.contains("sub/c"),
+            "{code}: {text}"
+        );
+    }
 }

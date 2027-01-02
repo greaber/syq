@@ -4736,7 +4736,17 @@ fn fragmented_metadata_replies_preserve_counts_and_errors() {
     assert!(
         matches!(conn.call(request()).unwrap(), Response::Stats(entries) if entries.len() == 3)
     );
+    // What could not be looked at is told with the last part, and counts in all of them.
+    let unread = |entries| Response::stats(entries, vec![(1, "why".into())]);
+    let parts = [Response::StatsMore(vec![None; 2]), unread(vec![None])];
+    let mut conn = connection_replaying(&parts);
+    assert!(
+        matches!(conn.call(request()).unwrap(), Response::StatsUnread { entries, unread }
+            if entries.len() == 3 && unread[0].0 == 1)
+    );
     for replies in [
+        vec![unread(vec![None; 2])],
+        vec![Response::StatsMore(vec![None]), unread(vec![None; 3])],
         vec![Response::StatsMore(vec![])],
         vec![Response::StatsMore(vec![None; 3])],
         vec![

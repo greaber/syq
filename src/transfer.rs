@@ -48,6 +48,7 @@ mod hardlinks;
 mod itemize;
 mod last_listing;
 pub(crate) mod lookalikes;
+mod looked_up;
 mod metadata_report;
 mod planner;
 mod previews;
@@ -63,6 +64,7 @@ mod worker;
 use diagnostics::*;
 use dry_run::*;
 use itemize::Update;
+use looked_up::{look_up_many, looked_up, LookedUp};
 use metadata_report::{MetadataChanges, MetadataReport};
 use planner::*;
 use work_budget::{WorkBudget, WorkSize};
@@ -7280,6 +7282,7 @@ fn run_transfer(
         all_directories_new: true,
         missing_dirs: std::collections::HashSet::new(),
         blocked_directory_paths: std::collections::HashSet::new(),
+        unprepared_directories: std::collections::HashMap::new(),
         start_streaming: &start_streaming,
         // Only where files can go to workers during planning; buffered
         // copies decide before their replay.
@@ -8534,7 +8537,8 @@ fn helpers_hold_the_only_tcp_port(tcp_ports: Option<(u16, u16)>) -> bool {
     matches!(tcp_ports, Some((lo, hi)) if lo == hi && lo != 0)
 }
 
-/// lstat (or stat, with `follow`) each path on `conn`.
+/// lstat (or stat, with `follow`) each path on `conn`. This fails if one of them cannot
+/// be looked at (`looked_up::look_up_many`).
 fn stat_many(
     conn: &mut dyn Conn,
     paths: Vec<PathBytes>,
@@ -9650,6 +9654,10 @@ fn scan_into_planner(
     Ok(())
 }
 
+fn leads_to(link: &[u8], target: &[u8]) -> String {
+    format!("{}, where {} leads", display(target), display(link))
+}
+
 /// If `entry` is a symlink whose (possibly chained) target is a directory,
 /// return the target path and entry; otherwise return the original pair.
 fn follow_dir_symlink(
@@ -9662,9 +9670,10 @@ fn follow_dir_symlink(
     };
     let mut cur_path = path.to_vec();
     let mut cur = first.clone();
-    for _ in 0..16 {
+    // As many as Linux follows.
+    for _ in 0..40 {
         let Some(target) = cur.link.clone() else {
-            break;
+            return Ok((path.to_vec(), entry));
         };
         let next_path = if target.starts_with(b"/") {
             target
@@ -9676,16 +9685,18 @@ fn follow_dir_symlink(
                 .unwrap_or_default();
             join(&parent, &target)
         };
-        match stat_one(conn, &next_path, false)? {
+        // Without an answer, the link may lead to a directory, and must not be replaced.
+        let next = stat_one(conn, &next_path, false);
+        match next.with_context(|| format!("inspect {}", leads_to(path, &next_path)))? {
             Some(e) if e.kind == Kind::Dir => return Ok((next_path, Some(e))),
             Some(e) if e.kind == Kind::Symlink => {
                 cur = e;
                 cur_path = next_path;
             }
-            _ => break,
+            _ => return Ok((path.to_vec(), entry)),
         }
     }
-    Ok((path.to_vec(), entry))
+    bail!("too many symlink levels in {}", display(path))
 }
 
 /// Resolve a symlink used as a directly supplied native container. Explicit
@@ -9715,7 +9726,8 @@ fn follow_container_symlink(
         } else {
             join(&parent_path(&current_path), target)
         };
-        match stat_one(conn, &current_path, false)? {
+        let next = stat_one(conn, &current_path, false);
+        match next.with_context(|| format!("inspect {}", leads_to(path, &current_path)))? {
             Some(entry) => current = entry,
             None if allow_missing => return Ok((current_path, None)),
             None => {

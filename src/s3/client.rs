@@ -17,6 +17,7 @@ use aws_smithy_http_client::{
     tls::{self, rustls_provider::CryptoMode, TlsContext, TrustStore},
     ConnectorBuilder,
 };
+use aws_smithy_runtime::client::retries::classifiers::HttpStatusCodeClassifier;
 use aws_smithy_runtime_api::{
     box_error::BoxError,
     client::{
@@ -84,6 +85,12 @@ impl ClassifyRetry for Throttling {
             RetryClassifierPriority::modeled_as_retryable_classifier(),
         )
     }
+}
+
+/// HTTP 408 is as good as the server errors that the SDK tries again. But it only does so with
+/// Amazon's code, and Tigris sends another one while it has much to do.
+pub(super) fn timeouts() -> HttpStatusCodeClassifier {
+    HttpStatusCodeClassifier::new_from_codes(&[408][..])
 }
 
 /// Requests wrapped by their own retry loop run without SDK retries, so
@@ -1009,6 +1016,7 @@ async fn connect_with(
         .sleep_impl(sleep)
         .retry_partition(super::retry::partition())
         .retry_classifier(Throttling)
+        .retry_classifier(timeouts())
         .timeout_config(request_timeouts())
         .stalled_stream_protection(aws_sdk_s3::config::StalledStreamProtectionConfig::disabled())
         // Explicit payload checksums avoid aws-chunked trailers, which several

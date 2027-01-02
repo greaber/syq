@@ -22,7 +22,8 @@ fn long_link_entries(count: usize) -> Vec<crate::proto::Entry> {
     let tree = crate::test_support::tempdir().unwrap();
     let link = tree.path().join("link");
     std::os::unix::fs::symlink("file", &link).unwrap();
-    let mut entry = fsops::entry_from_meta(vec![], &link, &link.symlink_metadata().unwrap());
+    let entry = fsops::entry_from_meta(vec![], &link, &link.symlink_metadata().unwrap());
+    let mut entry = entry.unwrap();
     entry.link = Some(b"dir/".repeat(464));
     let prefix = "dir/".repeat(511);
     let path = |i| format!("{prefix}{i:04}").into_bytes();
@@ -211,6 +212,63 @@ fn ordinary_destination_replies_defer_only_when_the_encoded_list_will_not_fit() 
         assert_eq!(got.path, expected.path);
         assert_eq!(got.link, expected.link);
     }
+}
+
+/// One place that can't be looked at changes nothing about how large an answer can be.
+/// What failed counts as well.
+#[test]
+fn a_large_answer_with_something_unread_is_deferred_or_sent_in_parts() {
+    use crate::proto::{FrameReader, Response};
+
+    let error = |index, text: &str| (index, text.into());
+    let plan = |entries: Vec<crate::proto::Entry>, unread| {
+        let others = entries.into_iter().map(Some).collect();
+        Response::batch_plan(Vec::new(), Some(others), unread)
+    };
+    let few = |index| vec![error(index, "why")];
+    let many = |bytes: usize| -> Vec<_> {
+        let errors = (0..1000).map(|index| error(index, &"x".repeat(bytes / 1000)));
+        errors.collect()
+    };
+    let entries = long_link_entries(2304);
+    let stats = |unread| {
+        let mut stats: Vec<_> = entries.iter().cloned().map(Some).collect();
+        stats.push(None);
+        Response::stats(stats, unread)
+    };
+    let mut writer = metadata_writer();
+    for reply in [
+        plan(long_link_entries(1800), few(7)),
+        plan(entries.clone(), few(7)),
+        plan(long_link_entries(1000), many(5 << 20)),
+        stats(few(2304)),
+        stats(many(5 << 20)),
+    ] {
+        writer.write_reply(reply).unwrap();
+    }
+    let data = writer.inner.into_inner().unwrap();
+    let mut reader = FrameReader::new(data.as_slice());
+    let mut read = || reader.read_msg::<Response>().unwrap();
+    assert!(
+        matches!(read(), Response::BatchPlanUnread { others: Some(v), unread, .. }
+        if v.len() == 1800 && unread.len() == 1)
+    );
+    assert!(matches!(read(), Response::BatchPlanDeferred));
+    assert!(matches!(read(), Response::BatchPlanDeferred));
+    let mut sent = 0;
+    let unread = loop {
+        match read() {
+            Response::StatsMore(part) => sent += part.len(),
+            Response::StatsUnread { entries, unread } => {
+                sent += entries.len();
+                break unread;
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!((sent, unread.len(), unread[0].0), (2305, 1, 2304));
+    // That says enough about a destination where so much fails.
+    assert!(matches!(read(), Response::EndpointError(_)));
 }
 
 #[test]

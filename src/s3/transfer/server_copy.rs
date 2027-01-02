@@ -1091,10 +1091,12 @@ impl Engine {
         Ok(CopyPreparation::Ready(Box::new(copy)))
     }
 
-    /// Have a move look whether an object is there that the service has taken a while to copy.
+    /// Have a move look whether an object is there that the service has taken a while to copy
+    /// ([`LASTS`]).
     fn look_for(&self, copy: &mut Prepared, desired: &HeadObjectOutput) {
-        if self.may_be_lost(false) && (copy.is_multipart() || copy.size > LASTS) {
-            copy.look_for_it(desired.metadata().cloned().unwrap_or_default());
+        if self.may_be_lost(false) {
+            let metadata = desired.metadata().cloned().unwrap_or_default();
+            copy.look_for_it(metadata, copy.size > LARGE);
         }
     }
 
@@ -1230,8 +1232,12 @@ impl Engine {
         lost: bool,
     ) -> Result<Outcome> {
         let mut work = self.prepare_copy(job, listed).await?;
-        if let CopyPreparation::Relay(relay) = &mut work {
-            relay.lost = lost;
+        match &mut work {
+            CopyPreparation::Relay(relay) => relay.lost = lost,
+            CopyPreparation::Ready(copy) | CopyPreparation::Metadata(copy) if lost => {
+                copy.look_in_any_case();
+            }
+            _ => {}
         }
         // A copy between services that leaves the object as it is has no
         // use for a multipart upload an earlier run left unfinished for it.

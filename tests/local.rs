@@ -1999,6 +1999,9 @@ mod fifo;
 #[cfg(debug_assertions)]
 #[path = "local/filesystem_support.rs"]
 mod filesystem_support;
+#[cfg(debug_assertions)]
+#[path = "local/unread.rs"]
+mod unread;
 
 #[path = "local/find.rs"]
 mod find;

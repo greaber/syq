@@ -2581,6 +2581,19 @@ pub(crate) enum WireResponse<Data> {
     PublishedBesideEarlierPartials(Option<(u64, u64)>),
     /// Non-final fragment of a rich-metadata stat response.
     StatsMore(Vec<Option<Entry>>),
+    /// `Stats` of places at the destination of which some could not be looked at. These
+    /// are missing in `entries`, but anything can be there. So who doesn't know this
+    /// answer must not go on (`conn::ok`). Who does takes it apart (`transfer::LookedUp`).
+    StatsUnread {
+        entries: Vec<Option<Entry>>,
+        unread: Unread,
+    },
+    /// `BatchPlan`, likewise.
+    BatchPlanUnread {
+        directories: Vec<Option<Entry>>,
+        others: Option<Vec<Option<Entry>>>,
+        unread: Unread,
+    },
     NativeMapData(Vec<u8>),
     NativeMapDone,
     /// Output of `syq find` or `syq ls`.
@@ -3568,7 +3581,42 @@ impl SizeHint for Request {
     }
 }
 
+/// Places that could not be looked at, by their number in the request, and why.
+pub(crate) type Unread = Vec<(u32, WireError)>;
+
+pub(crate) fn unread_size(unread: &[(u32, WireError)]) -> usize {
+    let sizes = unread.iter().map(|(_, error)| error.message.len() + 32);
+    sizes.sum()
+}
+
 impl Response {
+    /// What was found at the destination, and what of it is `unread`.
+    pub(crate) fn stats(entries: Vec<Option<Entry>>, unread: Unread) -> Self {
+        match unread.is_empty() {
+            true => Self::Stats(entries),
+            false => Self::StatsUnread { entries, unread },
+        }
+    }
+
+    /// The same for a batch. `unread` counts the directories first.
+    pub(crate) fn batch_plan(
+        directories: Vec<Option<Entry>>,
+        others: Option<Vec<Option<Entry>>>,
+        unread: Unread,
+    ) -> Self {
+        match unread.is_empty() {
+            true => Self::BatchPlan {
+                directories,
+                others,
+            },
+            false => Self::BatchPlanUnread {
+                directories,
+                others,
+                unread,
+            },
+        }
+    }
+
     /// The reply to `Request::writes_small_files`, if none of them failed.
     pub(crate) fn wrote_every_file(&self) -> bool {
         match self {
@@ -3589,6 +3637,11 @@ impl Response {
             Self::BatchPlan {
                 directories,
                 others,
+            }
+            | Self::BatchPlanUnread {
+                directories,
+                others,
+                ..
             } => directories
                 .iter()
                 .chain(others.iter().flatten())
@@ -3596,7 +3649,11 @@ impl Response {
                 .sum(),
             _ => return Ok(false),
         };
-        if estimate <= METADATA_BATCH_BYTES {
+        let unread = match self {
+            Self::BatchPlanUnread { unread, .. } => unread_size(unread),
+            _ => 0,
+        };
+        if estimate + unread <= METADATA_BATCH_BYTES {
             return Ok(false);
         }
         let bytes = postcard::experimental::serialized_size(self)
@@ -3740,10 +3797,23 @@ impl SizeHint for Response {
                     .sum::<usize>()
                     + 16
             }
+            Response::StatsUnread { entries, unread } => {
+                let entries = entries.iter();
+                let entries = entries.map(|e| e.as_ref().map_or(1, Entry::size_hint));
+                entries.sum::<usize>() + unread_size(unread) + 16
+            }
             Response::BatchPlan {
                 directories,
                 others,
             } => directories.len() * 96 + others.as_ref().map_or(0, |items| items.len() * 96) + 32,
+            Response::BatchPlanUnread {
+                directories,
+                others,
+                unread,
+            } => {
+                let entries = directories.len() + others.as_ref().map_or(0, Vec::len);
+                entries * 96 + unread_size(unread) + 32
+            }
             Response::DirectoriesCompared(groups) => groups.len() * 11 + 16,
             Response::Hashes(v) | Response::HeldHashes { hashes: v, .. } => v.len() * 32 + 24,
             Response::SeededBasis(seed) => seed.hashes.len() * 32 + 24,

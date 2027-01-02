@@ -862,17 +862,17 @@ impl Done {
     }
 
     /// Make what was `found` at `path` look as before all that.
-    pub(super) fn hide(&self, path: &[u8], found: &mut Option<Entry>) {
+    pub(super) fn hide(&self, path: &[u8], found: &mut LookedUp) {
         let Some(done) = self.0.get() else {
             return;
         };
         if let Some(before) = done.files_before.get(path) {
-            found.clone_from(before);
+            *found = before.clone().into();
         }
         match done.times_before.get(path) {
-            Some(None) => *found = None,
+            Some(None) => *found = LookedUp::Absent,
             Some(Some(time)) => {
-                if let Some(found) = found {
+                if let LookedUp::Found(found) = found {
                     (found.mtime, found.mtime_nsec) = *time;
                 }
             }
@@ -1052,6 +1052,6 @@ mod tests {
     fn entry() -> Entry {
         let directory = crate::test_support::tempdir().unwrap();
         let metadata = directory.path().symlink_metadata().unwrap();
-        crate::fsops::entry_from_meta(Vec::new(), directory.path(), &metadata)
+        crate::fsops::entry_from_meta(Vec::new(), directory.path(), &metadata).unwrap()
     }
 }

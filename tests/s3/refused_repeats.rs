@@ -23,6 +23,7 @@ fn bucket<T>(with: impl FnOnce(&mut Bucket) -> T) -> T {
 /// The name of an object begins with what becomes of the first attempt at it:
 /// - `lost` and `busy` store it, and close the connection or fail;
 /// - `vanished` is like `lost`, but the service says later that the upload in parts is gone;
+/// - `late` is like `vanished`, but the service says that it gave up;
 /// - `missed` closes the connection, and somebody else stores another file;
 /// - `other` finds the file of somebody else there;
 /// - `quiet` does as well, and the end of an upload in parts says so in an HTTP 200;
@@ -247,6 +248,10 @@ pub(super) fn serve(
             if first && fate(&["lost", "vanished", "blind", "record", "running"]) {
                 return;
             }
+            if first && fate(&["late"]) {
+                let error = b"<Error><Code>RequestCanceled</Code></Error>";
+                return reply(socket, 408, &[], error, false);
+            }
             if first && fate(&["busy"]) {
                 let error = b"<Error><Code>SlowDown</Code></Error>";
                 return reply(socket, 503, &[], error, false);
@@ -420,6 +425,7 @@ fn each(size: usize) {
                 [
                     ("lost", None, false),
                     ("vanished", None, false),
+                    ("late", None, false),
                     ("busy", None, false),
                     ("missed", differ, false),
                     ("other", differ, false),
@@ -439,6 +445,7 @@ fn each(size: usize) {
                 [
                     ("lost", None, false),
                     ("vanished", None, false),
+                    ("late", None, false),
                     ("busy", None, false),
                     ("missed", None, false),
                     ("other", None, false),
@@ -458,6 +465,7 @@ fn each(size: usize) {
                 [
                     ("lost", exists, true),
                     ("vanished", exists, true),
+                    ("late", exists, true),
                     ("busy", exists, true),
                     ("missed", exists, true),
                     ("other", exists, false),
@@ -477,6 +485,7 @@ fn each(size: usize) {
                 [
                     ("lost", new, true),
                     ("vanished", new, true),
+                    ("late", new, true),
                     ("busy", new, true),
                     ("missed", new, true),
                     ("other", new, false),
