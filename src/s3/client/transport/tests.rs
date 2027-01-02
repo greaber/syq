@@ -1163,7 +1163,8 @@ async fn are_there(tries: &crate::s3::stall::Tries) {
 }
 
 /// An attempt at an upload can have its answer, and its connection the next request, before anybody
-/// knows that it is over. Then the other attempt does not end that connection.
+/// knows that it is over. Then the other attempt does not end that connection, though nobody has
+/// looked before what came on it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_connection_that_goes_on_is_not_cut() {
     use crate::s3::stall;
@@ -1174,7 +1175,6 @@ async fn a_connection_that_goes_on_is_not_cut() {
     let in_flight = stall::in_flight(&mut first, Some(tries.clone()));
     let first = tokio::spawn(connector(&client).call(first));
     service.came().await;
-    are_there(&tries).await;
     service.may.send(()).unwrap();
     service.came().await;
     first.await.unwrap().unwrap();
