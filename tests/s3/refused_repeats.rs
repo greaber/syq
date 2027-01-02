@@ -11,8 +11,9 @@ struct Bucket {
     /// By ID, the parts of the uploads in progress, and what goes with them.
     uploads: BTreeMap<String, (BTreeMap<u32, Vec<u8>>, Fields)>,
     begun: usize,
-    /// How often each name was to be given.
+    /// How often each name was to be given, and how often somebody has asked what has it.
     named: BTreeMap<String, usize>,
+    asked: BTreeMap<String, usize>,
 }
 static BUCKET: Mutex<Option<Bucket>> = Mutex::new(None);
 fn bucket<T>(with: impl FnOnce(&mut Bucket) -> T) -> T {
@@ -76,7 +77,11 @@ pub(super) fn serve(
         uploads,
         begun,
         named,
+        asked,
     } = bucket.get_or_insert_default();
+    if method == "HEAD" {
+        *asked.entry(key.clone()).or_default() += 1;
+    }
     let given = |name: &str| {
         let fields = query.split('&').find_map(|field| field.strip_prefix(name));
         fields.unwrap_or_default().to_owned()
@@ -420,6 +425,9 @@ fn refused(
     let bucket = BUCKET.lock().unwrap_or_else(|e| e.into_inner());
     let bucket = bucket.as_ref().unwrap();
     let contents = bucket.objects.get(&key).map(|(contents, _)| contents.len());
+    // Once at first, and once more at most.
+    let asked = bucket.asked.get(&key).copied().unwrap_or_default();
+    assert!(asked <= 2, "{asked} {case}");
     let fields = bucket.objects.get(&key).map(|(_, fields)| fields);
     let id = |(name, _): &&(String, String)| name == ID;
     let id = fields.and_then(|fields| fields.iter().find(id));
