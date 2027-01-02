@@ -667,6 +667,8 @@ fn one_of_many_files_that_the_service_does_not_answer_is_a_stall() {
             std::fs::write(temp.join(format!("tree/{i}")), "small").unwrap();
         }
         command.env("SYQ_S3_LANES", "all");
+        // Nor does the copy seem to have lost track, although that would show sooner.
+        command.env("SYQ_TEST_S3_STUCK_EVERY_MS", "20");
         command.args(["--srcs-in", "tree", "--to", "s3://bucket", "--into", "p"]);
     });
     is_told(&said, stalled_ms);

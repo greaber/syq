@@ -159,7 +159,8 @@ pub(super) fn waits_for_port() -> Counts {
 }
 
 /// While a copy waits on purpose, though not for an answer: for a program that writes a mapping,
-/// for a machine that signs its requests, or for its turn under a bandwidth limit.
+/// for a machine that signs its requests, for its turn under a bandwidth limit, or for a
+/// connection that no request goes over yet.
 pub(super) fn waits_on_purpose() -> Counts {
     Counts::on(&ON_PURPOSE)
 }

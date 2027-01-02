@@ -214,6 +214,7 @@ impl<W: Work> Lanes<W> {
             // After those, nobody starts others.
             let files = std::mem::take(&mut *shared.file_threads.lock().unwrap());
             files.into_iter().for_each(|thread| drop(thread.join()));
+            shared.ends();
         });
         let _ = ended.await;
     }

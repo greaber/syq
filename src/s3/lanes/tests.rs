@@ -5,6 +5,7 @@ use aws_sdk_s3::config::{BehaviorVersion, Region};
 use std::{
     collections::VecDeque,
     future::Future,
+    pin::pin,
     sync::{atomic::AtomicUsize, Mutex},
     time::{Duration, Instant},
 };
@@ -17,8 +18,9 @@ use tokio::{
 #[derive(Default)]
 struct Numbers {
     waiting: Mutex<VecDeque<u32>>,
-    /// Bytes to send with each request.
+    /// Bytes to send with each request, and how long it takes to read some of them.
     contents: usize,
+    reads: Duration,
     /// Each of so many goes alone, if that is not zero.
     alone: u32,
     /// How many may come besides those that wait.
@@ -53,6 +55,9 @@ impl Work for Numbers {
             return Prepared::None(None);
         }
         let most = most.min(waiting.len());
+        if most > 0 {
+            std::thread::sleep(self.reads);
+        }
         for job in waiting.drain(..most) {
             let start = requests.bytes.len();
             let length = self.contents;
@@ -813,6 +818,32 @@ async fn says_so_if_no_connection_gives_an_answer() {
     }
 }
 
+/// As when a gateway starts again. Whoever else would have the rest takes much longer for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn waits_for_a_service_that_was_there() {
+    let (served, away) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(None)));
+    let port = service(move |mut visitor| {
+        let (served, away) = (served.clone(), away.clone());
+        async move {
+            while let Some(asked) = visitor.asks().await {
+                if served.fetch_add(1, Relaxed) >= 500 {
+                    let since = *away.lock().unwrap().get_or_insert_with(Instant::now);
+                    if since.elapsed() < Duration::from_secs(1) {
+                        return;
+                    }
+                }
+                visitor.answers(&asked, "").await;
+            }
+        }
+    })
+    .await;
+    let work = numbers(1_000);
+    let limit = |setup: &mut Setup| setup.retries = 10;
+    run_within(&work, port, 64, limit).await.unwrap();
+    assert!(!work.unreachable.load(Relaxed));
+    assert_eq!(answered(&work), expected(1_000));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn says_so_if_nobody_is_there() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -822,6 +853,49 @@ async fn says_so_if_nobody_is_there() {
     run(&work, port, 8).await;
     assert!(work.unreachable.load(Relaxed));
     assert_eq!((answered(&work), work.waiting()), (Vec::new(), 100));
+}
+
+/// A copy that waits for nothing is stuck. Until it has ended, this one always waits for something: for
+/// another try to connect, for a connection or an answer, or for a file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn whoever_watches_the_copy_knows_that_it_waits() {
+    use crate::s3::{stall::waits, stuck::is_any_at_work};
+    let goes_on = || waits() || is_any_at_work();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let nobody = listener.local_addr().unwrap().port();
+    drop(listener);
+    let slow = service(|mut visitor| async move {
+        while let Some(asked) = visitor.asks().await {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            visitor.answers(&asked, "").await;
+        }
+    })
+    .await;
+    let quick = service(|mut visitor| async move {
+        while let Some(asked) = visitor.asks().await {
+            visitor.answers(&asked, "").await;
+        }
+    })
+    .await;
+    for (port, reads) in [(nobody, 0), (slow, 0), (quick, 400)] {
+        let reads = Duration::from_millis(reads);
+        let work = Arc::new(Numbers {
+            reads,
+            ..Arc::into_inner(numbers(1)).unwrap()
+        });
+        let (started, mut idle) = (Instant::now(), 0);
+        let mut running = pin!(run(&work, port, 8));
+        loop {
+            tokio::select! {
+                () = &mut running => break,
+                () = tokio::time::sleep(Duration::from_millis(1)) => idle += i32::from(!goes_on()),
+            }
+        }
+        // That begins and ends with other things.
+        assert!(started.elapsed() > Duration::from_millis(300), "{port}");
+        assert!(idle < 100, "{port}: it did not say so {idle} times");
+        assert!(!goes_on(), "{port}: it has ended");
+    }
 }
 
 /// Whoever drops them does not wait for the service.

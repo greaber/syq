@@ -22,8 +22,25 @@ const OFTEN: Duration = Duration::from_secs(1);
 const LOOKS: u32 = 60;
 
 /// The threads of the runtime, with those that do blocking work. The latter end when they
-/// have had nothing to do for some seconds.
+/// have had nothing to do for some seconds. Others count while they are [at work](at_work).
 static THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// Another thread does something that can take its time, such as reading a file, as long as this
+/// exists.
+pub(super) struct AtWork(());
+pub(super) fn at_work() -> AtWork {
+    THREADS.fetch_add(1, Relaxed);
+    AtWork(())
+}
+impl Drop for AtWork {
+    fn drop(&mut self) {
+        THREADS.fetch_sub(1, Relaxed);
+    }
+}
+#[cfg(test)]
+pub(super) fn is_any_at_work() -> bool {
+    THREADS.load(Relaxed) > 0
+}
 
 /// Count the threads of a runtime that [`nothing_can_happen`] is to look at.
 pub(super) fn count_threads(runtime: &mut tokio::runtime::Builder) -> &mut tokio::runtime::Builder {

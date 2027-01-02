@@ -23,7 +23,7 @@ use crate::s3::{
     client::{connect_directly, is_shortage, CONNECT_TIMEOUT, HEADER_TIMEOUT},
     dns::CoalescingDns,
     outage::transient_status,
-    stall::{on_a_lane, unanswered, InFlight, Unanswered},
+    stall::{self, on_a_lane, unanswered, waits_on_purpose, InFlight, Unanswered},
     surprises::{accepted_early, names_what_is_stored},
 };
 use rustls::{pki_types::ServerName, ClientConfig};
@@ -90,6 +90,8 @@ const LOST: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
 /// Services close connections that have had nothing to do for some seconds. If they do that sooner,
 /// there is no use in opening others right away.
 const SHORT: Duration = Duration::from_secs(1);
+/// How often opening a connection may fail in a row as long as none has brought an answer.
+const UNKNOWN: u32 = 2;
 /// How often lanes look at things that nobody tells them.
 const TICK: Duration = Duration::from_millis(10);
 /// And how often at connections on which nothing has come for that long.
@@ -161,7 +163,7 @@ pub(super) struct Bounds {
     pub unsent: usize,
     /// The service closes connections after so many requests, if that is known.
     pub most_requests: Option<usize>,
-    /// How often in a row opening a connection may fail while there is no other.
+    /// How often in a row opening a connection may fail while there is no other, once there was one.
     pub patience: u32,
     pub processors: usize,
     /// Handshakes that can be under way at a time at first.
@@ -236,10 +238,12 @@ pub(super) struct Shared<W: Work> {
     /// How long the service took for each of the first ones, in microseconds, and how many those are.
     first_times: [AtomicU64; A_FEW],
     timed: AtomicUsize,
-    /// Connections that could not be opened, or that got requests and gave no answer, since there was
-    /// one. And those that were closed soon without having got any.
-    failed: AtomicU32,
-    unused: AtomicU32,
+    /// Connections could not be opened, or got requests and gave no answer. As long as there was none
+    /// since, whoever watches the copy knows that it tries again. And others were closed soon without
+    /// having got any.
+    failed: InVain,
+    again: Mutex<Option<stall::Again>>,
+    unused: InVain,
     /// A thread has, so that its jobs are lost.
     pub panicked: AtomicBool,
     /// For the log.
@@ -256,6 +260,57 @@ impl<W: Work> Drop for Alarm<W> {
             self.0.panicked.store(true, Relaxed);
             self.0.exchange.give_up();
         }
+    }
+}
+
+/// Something that connections were no use for, and how often in a row. Several that were under way at
+/// the same time count once.
+#[derive(Default)]
+struct InVain {
+    times: AtomicU32,
+    /// When to try again, and as of when it counts once more.
+    next: Mutex<Option<Instant>>,
+}
+impl InVain {
+    /// How long to wait before the next try.
+    fn pause(times: u32) -> Duration {
+        const SOON: Duration = Duration::from_millis(100);
+        const LATEST: Duration = Duration::from_secs(5);
+        (SOON * (1 << times.min(6))).min(LATEST)
+    }
+
+    /// One more that was `started` then. Returns how often that was by now.
+    fn add(&self, started: Instant) -> u32 {
+        let mut next = self.next.lock().unwrap();
+        if next.is_some_and(|next| started < next) {
+            return self.times.load(Relaxed);
+        }
+        let times = self.times.load(Relaxed) + 1;
+        self.times.store(times, Relaxed);
+        *next = Some(Instant::now() + Self::pause(times));
+        times
+    }
+
+    /// Whether whoever `tried` last at that time should wait before they do again. None if nothing was
+    /// in vain lately.
+    fn waits(&self, tried: Instant) -> Option<bool> {
+        let times = self.times.load(Relaxed);
+        if times == 0 {
+            return None;
+        }
+        let next = self.next.lock().unwrap().unwrap_or(tried);
+        Some(Instant::now() < next.max(tried + Self::pause(times)))
+    }
+
+    /// One was of use. Returns whether that is news.
+    fn is_over(&self) -> bool {
+        // Nobody writes this while all goes well.
+        let news = self.times.load(Relaxed) > 0;
+        if news {
+            *self.next.lock().unwrap() = None;
+            self.times.store(0, Relaxed);
+        }
+        news
     }
 }
 
@@ -417,8 +472,9 @@ impl<W: Work> Shared<W> {
             serving: Mean::default(),
             first_times: [const { AtomicU64::new(0) }; A_FEW],
             timed: AtomicUsize::new(0),
-            failed: AtomicU32::new(0),
-            unused: AtomicU32::new(0),
+            failed: InVain::default(),
+            again: Mutex::default(),
+            unused: InVain::default(),
             opened: AtomicU64::new(0),
             lost: AtomicU64::new(0),
             most_open: AtomicUsize::new(0),
@@ -749,6 +805,19 @@ impl<W: Work> Shared<W> {
         let allowed = self.allowed.load(Relaxed);
         let another = |busy: usize| (busy < allowed).then_some(busy + 1);
         self.busy.fetch_update(Relaxed, Relaxed, another).is_ok()
+    }
+
+    /// There was an answer, so whatever was the matter with connections is over.
+    fn goes_well(&self) {
+        self.unused.is_over();
+        if self.failed.is_over() {
+            self.again.lock().unwrap().take();
+        }
+    }
+
+    /// Nothing waits for connections any more.
+    pub fn ends(&self) {
+        self.again.lock().unwrap().take();
     }
 
     /// The system has no room for more connections than there are.
@@ -1162,11 +1231,7 @@ impl<W: Work> Link<W> {
                     }
                 }
             };
-            for count in [&shared.failed, &shared.unused] {
-                if count.load(Relaxed) > 0 {
-                    count.store(0, Relaxed);
-                }
-            }
+            shared.goes_well();
             let now = Instant::now();
             shared.answering.add(now - sent.at);
             self.last_answer = now;
@@ -1381,6 +1446,7 @@ impl<W: Work> Link<W> {
                 .sent
                 .fetch_add(count as u64, Relaxed);
             shared.exchange.sent(count);
+            self.lane.waits_for_answers();
             result?;
             if alone {
                 return Ok(false);
@@ -1552,6 +1618,7 @@ impl<W: Work> Lane<W> {
     /// Open a connection and use it until it ends.
     async fn connect(self: Rc<Self>) {
         let shared = self.shared.clone();
+        let waits = waits_on_purpose();
         let started = Instant::now();
         let service = &shared.service;
         let place = shared.tls.as_ref().and_then(|_| shared.line.starts());
@@ -1563,7 +1630,7 @@ impl<W: Work> Lane<W> {
                 if let Some(place) = place {
                     shared.line.fails(place);
                 }
-                return self.failed(error);
+                return self.failed(error, started);
             }
         };
         // Without TLS, requests go out a round trip after this began, and otherwise two or three.
@@ -1589,7 +1656,7 @@ impl<W: Work> Lane<W> {
         }
         let connection = match Connection::new(tcp, shared.tls.clone()) {
             Ok(connection) => connection,
-            Err(error) => return self.failed(error),
+            Err(error) => return self.failed(error, started),
         };
         let watch = Rc::new(Watch::new(socket));
         self.watched.borrow_mut().push(Rc::downgrade(&watch));
@@ -1635,6 +1702,7 @@ impl<W: Work> Lane<W> {
                 return;
             }
         };
+        drop(waits);
         let opened = match handshake {
             Ok(Ok(())) if link.connection.is_ready() && !link.connection.has_ended() => Ok(()),
             Ok(Ok(())) => Err(io::ErrorKind::UnexpectedEof.into()),
@@ -1668,7 +1736,7 @@ impl<W: Work> Lane<W> {
         let was_no_use = is_open.is_none() || used && !answered;
         let was_short = is_open.is_some_and(|at: Instant| at.elapsed() < SHORT);
         if !used && was_short && !link.closing {
-            shared.unused.fetch_add(1, Relaxed);
+            shared.unused.add(started);
         }
         let ended = ended.err();
         let why = ended
@@ -1684,7 +1752,7 @@ impl<W: Work> Lane<W> {
             shared.line.ends();
         }
         if was_no_use {
-            self.was_no_use(why);
+            self.was_no_use(why, started);
         }
     }
 
@@ -1718,14 +1786,15 @@ impl<W: Work> Lane<W> {
     }
 
     /// There is no connection.
-    fn failed(&self, error: io::Error) {
+    fn failed(&self, error: io::Error, started: Instant) {
         self.shared.has_opened(None);
         self.shared.open.fetch_sub(1, Relaxed);
-        self.was_no_use(error);
+        self.was_no_use(error, started);
     }
 
-    /// One that no longer counts could not be opened, or ended before its first answer.
-    fn was_no_use(&self, error: io::Error) {
+    /// One that was `started` then and no longer counts could not be opened, or ended before its first
+    /// answer.
+    fn was_no_use(&self, error: io::Error, started: Instant) {
         let shared = &self.shared;
         let others = shared.open.load(Relaxed);
         if is_shortage(&error) || matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
@@ -1736,10 +1805,29 @@ impl<W: Work> Lane<W> {
                 return;
             }
         }
-        let failed = shared.failed.fetch_add(1, Relaxed) + 1;
-        if failed > shared.bounds.patience && shared.ready.load(Relaxed) == 0 {
+        stall::failed(stall::Failure::new(None, &error));
+        let mut again = shared.again.lock().unwrap();
+        again.get_or_insert_with(stall::again);
+        let failed = shared.failed.add(started);
+        // If nothing has ever gone this way, there is no reason to think that it will.
+        let patience = match shared.answering.get() {
+            Some(_) => shared.bounds.patience,
+            None => shared.bounds.patience.min(UNKNOWN),
+        };
+        if failed > patience && shared.ready.load(Relaxed) == 0 {
+            // Whatever has those jobs then says whether it goes on.
+            *again = None;
+            drop(again);
             shared.exchange.unreachable(error);
         }
+    }
+
+    /// Whoever watches the copy knows at once that something is on its way, and soon what it is
+    /// ([`Self::look_after`]).
+    fn waits_for_answers(&self) {
+        self.waits_for
+            .borrow_mut()
+            .get_or_insert_with(|| on_a_lane(None));
     }
 
     /// Look for connections on which the service has been silent for too long, and say what the
@@ -1827,7 +1915,7 @@ pub(super) async fn run<W: Work>(shared: Arc<Shared<W>>, number: usize, stop: &A
     });
     let mut ticks = tokio::time::interval(TICK);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let (mut looked, mut next_try) = (Instant::now(), Instant::now());
+    let (mut looked, mut tried) = (Instant::now(), Instant::now());
     let mut kept = 0;
     let exchange = &shared.exchange;
     while !exchange.is_over() && !stop.load(Relaxed) {
@@ -1838,16 +1926,16 @@ pub(super) async fn run<W: Work>(shared: Arc<Shared<W>>, number: usize, stop: &A
         }
         let wanted = shared.wanted();
         let now = Instant::now();
-        // Where one could not be opened, others are only tried one at a time, and less and less
-        // often.
-        let failed = shared.failed.load(Relaxed) + shared.unused.load(Relaxed);
+        // Where one could not be opened, each lane only tries one at a time, and less and less often.
         let lacks = wanted.saturating_sub(shared.open.load(Relaxed)).min(64);
-        let mut may_open = 0;
-        if failed == 0 {
-            may_open = shared.may_open(lacks);
-        } else if now >= next_try {
-            next_try = now + (TICK * 10 * (1 << failed.min(6))).min(Duration::from_secs(5));
-            may_open = shared.may_open(lacks.min(1));
+        let waits = shared.failed.waits(tried).max(shared.unused.waits(tried));
+        let mut may_open = match waits {
+            None => shared.may_open(lacks),
+            Some(false) => shared.may_open(lacks.min(1)),
+            Some(true) => 0,
+        };
+        if may_open > 0 {
+            tried = now;
         }
         let another = |open: usize| (open < wanted).then_some(open + 1);
         while may_open > 0 {

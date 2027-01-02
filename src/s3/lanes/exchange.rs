@@ -3,6 +3,7 @@
 //! The former make requests and finish what the answers are for, in batches. So each of the
 //! two kinds can wait, for a disk or for the network, without the other. A job belongs to
 //! whoever has it at the time: its request takes it along, and the answer brings it back.
+use crate::s3::stuck::at_work;
 use std::{
     collections::VecDeque,
     io,
@@ -560,7 +561,9 @@ impl<W: Work> Exchange<W> {
     /// Do some `work` with files, and take note of how it goes.
     fn work<T>(&self, work: impl FnOnce() -> T) -> T {
         let before = waits();
+        let at_work = at_work();
         let result = work();
+        drop(at_work);
         let waited = waits().saturating_sub(before);
         self.worked.fetch_add(1, Relaxed);
         if waited > 0 {
