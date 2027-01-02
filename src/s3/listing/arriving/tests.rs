@@ -315,6 +315,9 @@ async fn tells_what_a_page_has_as_it_comes() {
             .iter()
             .all(|some| some.more == more && some.objects.len() >= ENOUGH));
         assert!(rest.told > 900 && rest.next.is_some() == more);
+        // That of the next page comes with the first of them, if it is there by then.
+        assert_eq!(told[0].next, rest.next);
+        assert!(told[1..].iter().all(|some| some.next.is_none()));
         let expected: Vec<_> = expected.iter().map(|object| object.entry()).collect();
         assert!(expected.len() == 1000 && entries(&told, &rest) == expected);
     }

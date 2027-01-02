@@ -56,7 +56,8 @@ impl Unsure {
         self.0.fetch_add(1, Relaxed);
         let result = attempt.await;
         let answer = result.as_ref().err().and_then(|error| error.raw_response());
-        if answer.is_some_and(|answer| !answer.status().is_server_error()) {
+        let status = answer.map(|answer| answer.status().as_u16());
+        if status.is_some_and(|status| !super::outage::may_be_done(status)) {
             self.0.fetch_sub(1, Relaxed);
         }
         result

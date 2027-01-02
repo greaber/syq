@@ -4649,6 +4649,7 @@ impl FsOps {
                 own_links,
                 skips_unmet_conditions,
                 unchecked_keep,
+                sets_groups,
             } => {
                 let validation = if *destination {
                     selection.validate_destination()
@@ -4662,6 +4663,8 @@ impl FsOps {
                     self.fills_holes = *follows_rsync && !*sparse;
                     self.skips_unmet_conditions = *skips_unmet_conditions;
                     self.unchecked_keep = *unchecked_keep;
+                    self.sets_groups = *sets_groups;
+                    self.account = OnceLock::new();
                     if *own_links {
                         self.keep_links_to_own_files();
                     }
@@ -6692,7 +6695,14 @@ pub(super) fn apply_owner_if_changed(
     if uid.is_none() && gid.is_none() {
         return Ok(outcome);
     }
-    match chown(uid, gid) {
+    let chown = || match gid {
+        #[cfg(debug_assertions)]
+        Some(gid) if ahead::refused_group_for_test() == Some(gid) => {
+            Err(io::Error::from_raw_os_error(libc::EPERM))
+        }
+        _ => chown(uid, gid),
+    };
+    match chown() {
         Ok(()) => {
             if uid.is_some() {
                 outcome.changed |= flags::OWNER;

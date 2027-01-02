@@ -778,7 +778,7 @@ async fn a_try_that_was_replaced_is_no_longer_in_flight() {
     let copy = Fixture::new(4, 1000 * MIB);
     // Uploads that wait make room for others, so somebody else looks at them as well.
     copy.budget
-        .leave_out(Duration::from_millis(5), 100, |_| false);
+        .leave_out(Duration::from_millis(5), (96, 100), |_| false);
     let (permit, tries) = (copy.budget.acquire().await, Tries::default());
     // So does a connection that still has some of it.
     let connections = std::cell::RefCell::new(Vec::new());

@@ -8,28 +8,29 @@
 //! copy compares of that. So the digests only agree if there is nothing that the
 //! copy would do in these directories, and nothing in them that it doesn't know.
 //!
+//! Owners and groups have a digest of their own. Often a receiver can't set those of
+//! the source, and then nothing else differs (`ComparedGroup::SameButOwner`).
+//!
 //! Times are compared exactly here. Where the copy is more lenient, as with a
 //! filesystem that keeps them less precisely, the digests differ, and the sender
 //! looks at the entries themselves.
 
 use crate::proto::{flags, CompareRule, Entry, Kind};
+use serde::{Deserialize, Serialize};
 
-pub(crate) type TreeDigest = [u8; 16];
+type TreeDigest = [u8; 16];
 
-/// The digest of a group of directories with these digests, one after the other.
-pub(crate) fn of_all(directories: &[u8]) -> TreeDigest {
-    digest(blake3::Hasher::new(), directories)
+/// Of a directory, or of a few together.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct Digests {
+    pub owners: TreeDigest,
+    /// Of everything else.
+    pub rest: TreeDigest,
 }
 
-fn digest(mut hasher: blake3::Hasher, rest: &[u8]) -> TreeDigest {
-    let mut digest = TreeDigest::default();
-    hasher.update(rest).finalize_xof().fill(&mut digest);
-    digest
-}
-
-/// The digest of a directory.
-pub(crate) struct Digester {
-    rule: CompareRule,
+/// What a digest is made of, one piece after the other.
+#[derive(Default)]
+struct Pieces {
     /// What is not hashed yet.
     buffer: Vec<u8>,
     /// It is larger than all that most directories hold, and a sender has many
@@ -37,13 +38,60 @@ pub(crate) struct Digester {
     hasher: Option<Box<blake3::Hasher>>,
 }
 
+impl Pieces {
+    /// Hash in large pieces, which is faster.
+    fn flush(&mut self) {
+        if self.buffer.len() >= 16 << 10 {
+            let hasher = self.hasher.get_or_insert_with(Default::default);
+            hasher.update(&self.buffer);
+            self.buffer.clear();
+        }
+    }
+
+    fn finish(self) -> TreeDigest {
+        let mut hasher = *self.hasher.unwrap_or_default();
+        let mut digest = TreeDigest::default();
+        hasher.update(&self.buffer);
+        hasher.finalize_xof().fill(&mut digest);
+        digest
+    }
+}
+
+/// The digests of a group of directories, from those of each, one after the other.
+#[derive(Default)]
+pub(crate) struct GroupDigester {
+    owners: Pieces,
+    rest: Pieces,
+}
+
+impl GroupDigester {
+    pub(crate) fn add(&mut self, directory: Digests) {
+        self.owners.buffer.extend(directory.owners);
+        self.rest.buffer.extend(directory.rest);
+    }
+
+    pub(crate) fn finish(self) -> Digests {
+        Digests {
+            owners: self.owners.finish(),
+            rest: self.rest.finish(),
+        }
+    }
+}
+
+/// The digests of a directory.
+pub(crate) struct Digester {
+    rule: CompareRule,
+    owners: Pieces,
+    rest: Pieces,
+}
+
 impl Digester {
     /// Of this `directory`. Everything in it follows by `add`.
     pub(crate) fn new(rule: CompareRule, directory: &Entry) -> Self {
         let mut digester = Self {
             rule,
-            buffer: Vec::new(),
-            hasher: None,
+            owners: Pieces::default(),
+            rest: Pieces::default(),
         };
         digester.describe_metadata(directory, rule.directory_flags);
         digester
@@ -57,16 +105,17 @@ impl Digester {
             Kind::Symlink => 3,
             _ => return false,
         };
-        self.buffer.push(kind);
+        self.rest.buffer.push(kind);
         self.describe_bytes(name);
         match entry.kind {
             // It is described by itself.
             Kind::Dir => {}
             Kind::File => {
-                self.buffer.extend(entry.size.to_le_bytes());
-                self.buffer.extend(entry.mtime.to_le_bytes());
+                let buffer = &mut self.rest.buffer;
+                buffer.extend(entry.size.to_le_bytes());
+                buffer.extend(entry.mtime.to_le_bytes());
                 if self.rule.nanoseconds {
-                    self.buffer.extend(entry.mtime_nsec.to_le_bytes());
+                    buffer.extend(entry.mtime_nsec.to_le_bytes());
                 }
                 self.describe_metadata(entry, self.rule.file_flags & !flags::TIMES);
             }
@@ -78,42 +127,38 @@ impl Digester {
                 self.describe_metadata(entry, self.rule.link_flags);
             }
         }
-        self.flush();
+        self.owners.flush();
+        self.rest.flush();
         true
     }
 
     fn describe_bytes(&mut self, bytes: &[u8]) {
-        self.buffer.extend((bytes.len() as u32).to_le_bytes());
-        self.buffer.extend(bytes);
+        self.rest.buffer.extend((bytes.len() as u32).to_le_bytes());
+        self.rest.buffer.extend(bytes);
     }
 
     fn describe_metadata(&mut self, entry: &Entry, compared: u8) {
+        let (owners, rest) = (&mut self.owners.buffer, &mut self.rest.buffer);
         if compared & flags::TIMES != 0 {
-            self.buffer.extend(entry.mtime.to_le_bytes());
-            self.buffer.extend(entry.mtime_nsec.to_le_bytes());
+            rest.extend(entry.mtime.to_le_bytes());
+            rest.extend(entry.mtime_nsec.to_le_bytes());
         }
         if compared & flags::MODE != 0 {
-            self.buffer.extend((entry.mode & 0o7777).to_le_bytes());
+            rest.extend((entry.mode & 0o7777).to_le_bytes());
         }
         if compared & flags::OWNER != 0 {
-            self.buffer.extend(entry.uid.to_le_bytes());
+            owners.extend(entry.uid.to_le_bytes());
         }
         if compared & flags::GROUP != 0 {
-            self.buffer.extend(entry.gid.to_le_bytes());
+            owners.extend(entry.gid.to_le_bytes());
         }
     }
 
-    /// Hash in large pieces, which is faster.
-    fn flush(&mut self) {
-        if self.buffer.len() >= 16 << 10 {
-            let hasher = self.hasher.get_or_insert_with(Default::default);
-            hasher.update(&self.buffer);
-            self.buffer.clear();
+    pub(crate) fn finish(self) -> Digests {
+        Digests {
+            owners: self.owners.finish(),
+            rest: self.rest.finish(),
         }
-    }
-
-    pub(crate) fn finish(self) -> TreeDigest {
-        digest(*self.hasher.unwrap_or_default(), &self.buffer)
     }
 }
 
@@ -127,10 +172,11 @@ mod tests {
             link_flags: flags,
             directory_flags: flags,
             nanoseconds: false,
+            tells_owner: false,
         }
     }
 
-    fn digest_of(rule: CompareRule, directory: &Entry, entries: &[(&str, Entry)]) -> TreeDigest {
+    fn digest_of(rule: CompareRule, directory: &Entry, entries: &[(&str, Entry)]) -> Digests {
         let mut digester = Digester::new(rule, directory);
         for (name, entry) in entries {
             assert!(digester.add(name.as_bytes(), entry));
@@ -184,6 +230,17 @@ mod tests {
                 }
             }
         }
+        // Owners and groups have a digest of their own.
+        let digests = |change: fn(&mut Entry)| {
+            let (mut directory, mut file) = (of_kind(Kind::Dir), of_kind(Kind::File));
+            change(&mut directory);
+            change(&mut file);
+            digest_of(exact, &directory, &[("name", file)])
+        };
+        let (before, other) = (digests(|_| {}), digests(|it| (it.uid, it.gid) = (7, 8)));
+        assert!(before.rest == other.rest && before.owners != other.owners);
+        let newer = digests(|it| it.mtime += 1);
+        assert!(before.rest != newer.rest && before.owners == newer.owners);
         // And of the directory itself.
         for (name, change) in &changes[1..6] {
             let mut changed = of_kind(Kind::Dir);
@@ -200,15 +257,15 @@ mod tests {
         let directory = of_kind(Kind::Dir);
         let (file, link) = (of_kind(Kind::File), of_kind(Kind::Symlink));
         let of = |directories: &[&[(&str, &Entry)]]| {
-            let mut digests = Vec::new();
+            let mut digests = GroupDigester::default();
             for entries in directories {
                 let mut digester = Digester::new(rule(ALL), &directory);
                 for (name, entry) in *entries {
                     assert!(digester.add(name.as_bytes(), entry));
                 }
-                digests.extend(digester.finish());
+                digests.add(digester.finish());
             }
-            of_all(&digests)
+            digests.finish()
         };
         let all = [
             of(&[]),

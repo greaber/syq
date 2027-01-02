@@ -565,11 +565,11 @@ async fn small_uploads_reuse_the_connections_that_negotiated_http2() {
         assert_eq!(sharing.len(), shared);
         for _ in shared..COUNT {
             assert!(matches!(
-                ahead.take(&to, THERE).unwrap().await,
+                ahead.take(&to, THERE, false).unwrap().await,
                 Some(Ready::Single(_))
             ));
         }
-        assert!(ahead.take(&to, 0).is_none());
+        assert!(ahead.take(&to, 0, false).is_none());
         let connect = super::super::Connect::new(ahead.clone(), Some(trust), false);
         let pools = super::super::multiplex::Pools::new(connect);
         for _ in 0..shared {
@@ -611,15 +611,42 @@ async fn http1_can_use_pending_handshakes_after_negotiation() {
     ahead.asked(&to);
     ahead.connected(&to, FAR);
     for _ in 0..FEW {
-        assert!(ahead.take(&to, 0).is_some());
+        assert!(ahead.take(&to, 0, false).is_some());
     }
     ahead.http1(&other);
-    assert!(ahead.take(&to, 0).is_none());
+    assert!(ahead.take(&to, 0, false).is_none());
     ahead.http1(&to);
     for _ in 0..4 {
-        assert!(ahead.take(&to, 0).is_some());
+        assert!(ahead.take(&to, 0, false).is_some());
     }
     assert_eq!(unused(&ahead), 0);
+}
+
+/// While a copy lists its source, its other requests leave the first few connections to that.
+#[tokio::test(start_paused = true)]
+async fn pages_of_a_listing_keep_the_first_few_connections() {
+    let to = http::Uri::from_static("https://storage.example/");
+    let ahead = ahead(ANY);
+    let _open = counted(&ahead);
+    ahead.may_expect(2 * PAGES);
+    let pages = ahead.keep_for_pages(31);
+    ahead.asked(&to);
+    ahead.connected(&to, FAR);
+    tokio::task::yield_now().await;
+    let take = |page| ahead.take(&to, 0, page).is_some();
+    assert!(take(true));
+    assert_eq!((0..9).filter(|_| take(false)).count(), PAGES);
+    assert!(take(true));
+    assert_eq!(unused(&ahead), PAGES - 2);
+    // Nothing more is to be listed.
+    drop(pages);
+    assert_eq!((0..9).filter(|_| take(false)).count(), PAGES - 2);
+    // It keeps no more than it can use, or than half.
+    for (wanted, most, kept) in [(16, 31, 8), (16, 2, 2), (6, 31, 3), (1, 31, 0)] {
+        ahead.may_expect(wanted);
+        let _pages = ahead.keep_for_pages(most);
+        assert_eq!(ahead.state.lock().unwrap().for_pages, Some(kept));
+    }
 }
 
 /// Later connections may have waited for others that were opened at the same time.
@@ -633,7 +660,7 @@ async fn the_first_connection_tells_how_far_away_the_service_is() {
         let open = counted(&ahead);
         ahead.expect(4);
         ahead.asked(&uri);
-        assert!(ahead.take(&uri, 0).is_none());
+        assert!(ahead.take(&uri, 0, false).is_none());
         ahead.connected(&elsewhere, FAR);
         assert_eq!(count(&open), 0);
         ahead.connected(&uri, first);
@@ -699,7 +726,7 @@ async fn unused_connections_close_after_a_while() {
     // No others take their place.
     ahead.asked(&uri);
     assert_eq!(unused(&ahead), 0);
-    assert!(ahead.take(&uri, 0).is_none());
+    assert!(ahead.take(&uri, 0, false).is_none());
 }
 
 /// On a slow path, the handshakes of all connections would hold up the answers that the
@@ -750,7 +777,7 @@ async fn few_connections_go_on_to_tls_on_a_slow_path() {
             });
             ahead.expect(all as usize + 1);
             ahead.asked(&uri);
-            assert!(ahead.take(&uri, 0).is_none());
+            assert!(ahead.take(&uri, 0, false).is_none());
             ahead.connected(&uri, round);
             tokio::time::sleep(kept / 2).await;
             let went_on = || {
@@ -769,7 +796,9 @@ async fn few_connections_go_on_to_tls_on_a_slow_path() {
             let about = (path / takes.as_secs_f64() - 1.0).abs() < 0.1;
             assert!(about || varies > 0, "{all} {each:?} {path}");
             // Each of the others goes on when a request takes it.
-            let taken: Vec<_> = (0..FEW + 2).map(|_| ahead.take(&uri, 0).unwrap()).collect();
+            let taken: Vec<_> = (0..FEW + 2)
+                .map(|_| ahead.take(&uri, 0, false).unwrap())
+                .collect();
             tokio::time::sleep(Duration::from_millis(1)).await;
             assert_eq!(went_on(), Vec::from_iter(0..go_on.max(taken.len() as u32)));
         }
@@ -801,12 +830,14 @@ async fn none_goes_on_to_tls_on_a_slow_path_if_it_may_not_be_needed() {
         });
         ahead.may_expect(all as usize + 1);
         ahead.asked(&uri);
-        assert!(ahead.take(&uri, 0).is_none());
+        assert!(ahead.take(&uri, 0, false).is_none());
         ahead.connected(&uri, round);
         tokio::time::sleep(kept / 2).await;
         assert_eq!(went_on.load(Relaxed), go_on as usize, "{each:?}");
         // Each of them goes on when a request takes it.
-        let taken: Vec<_> = (0..3).map(|_| ahead.take(&uri, 0).unwrap()).collect();
+        let taken: Vec<_> = (0..3)
+            .map(|_| ahead.take(&uri, 0, false).unwrap())
+            .collect();
         tokio::time::sleep(Duration::from_millis(1)).await;
         assert_eq!(went_on.load(Relaxed), taken.len().max(go_on as usize));
     }

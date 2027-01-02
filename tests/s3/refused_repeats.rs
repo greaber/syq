@@ -29,10 +29,11 @@ fn bucket<T>(with: impl FnOnce(&mut Bucket) -> T) -> T {
 ///   one finds something there, or fails once before;
 /// - `half` stores only the first half of it, and closes the connection;
 /// - `taken` fails, as somebody else has completed the upload in parts, with only the first of them;
-/// - `later` is like `gone`, and the next attempt like `lost`;
+/// - `again` is like `gone`, and the next attempt like `lost`;
 /// - `cloned` waits until another run has completed the same upload, and fails then;
 /// - `done` stores it and says that the upload in parts is gone;
 /// - `vanished` is like `lost`, but the service says later that the upload in parts is gone;
+/// - `late` is like `vanished`, but the service says that it gave up;
 /// - `missed` closes the connection, and somebody else stores another file;
 /// - `other` finds the file of somebody else there;
 /// - `quiet` does as well, and the end of an upload in parts says so in an HTTP 200;
@@ -260,7 +261,7 @@ pub(super) fn serve(
                 objects.insert(key, (vec![byte; size], vec![id]));
                 return;
             }
-            if first && fate(&["gone", "later"]) || new && !first && objects.contains_key(&key) {
+            if first && fate(&["gone", "again"]) || new && !first && objects.contains_key(&key) {
                 return reply(socket, 412, &[], refusal, false);
             }
             if first && fate(&["other", "quiet"]) {
@@ -281,7 +282,7 @@ pub(super) fn serve(
                 false => (body, meta()),
             };
             objects.insert(key.clone(), object);
-            if attempt == 2 && fate(&["later"]) {
+            if attempt == 2 && fate(&["again"]) {
                 return;
             }
             let lost = [
@@ -298,6 +299,10 @@ pub(super) fn serve(
             if completes && fate(&["done"]) {
                 let error = b"<Error><Code>NoSuchUpload</Code></Error>";
                 return reply(socket, 404, &[], error, false);
+            }
+            if first && fate(&["late"]) {
+                let error = b"<Error><Code>RequestCanceled</Code></Error>";
+                return reply(socket, 408, &[], error, false);
             }
             if first && fate(&["busy"]) {
                 let error = b"<Error><Code>SlowDown</Code></Error>";
@@ -448,7 +453,7 @@ fn refused(
     // Once at first, and once after a refusal. And a resumed upload can be complete without an
     // object, if somebody has deleted that since it began.
     let most = match fate {
-        "later" => 3,
+        "again" => 3,
         "gone" if size == PARTS => 3,
         _ => 2,
     };
@@ -465,7 +470,7 @@ fn refused(
     assert!(id.is_none_or(|(_, id)| id.len() == 16), "{id:?}");
     let expected = match fate {
         "other" | "missed" | "quiet" => Some("theirs".len()),
-        "gone" | "later" => looks.then_some(size),
+        "gone" | "again" => looks.then_some(size),
         "taken" => Some(5 << 20),
         "never" => None,
         "absent" if size == PARTS => None,
@@ -530,6 +535,7 @@ fn each(size: usize) {
                 [
                     ("lost", None, false),
                     ("vanished", None, false),
+                    ("late", None, false),
                     ("busy", None, false),
                     ("missed", differ, false),
                     ("other", differ, false),
@@ -549,6 +555,7 @@ fn each(size: usize) {
                 [
                     ("lost", None, false),
                     ("vanished", None, false),
+                    ("late", None, false),
                     ("busy", None, false),
                     ("missed", None, false),
                     ("other", None, false),
@@ -568,6 +575,7 @@ fn each(size: usize) {
                 [
                     ("lost", there, parts),
                     ("vanished", there, parts),
+                    ("late", there, parts),
                     ("busy", there, parts),
                     ("missed", exists, true),
                     ("other", exists, false),
@@ -587,6 +595,7 @@ fn each(size: usize) {
                 [
                     ("lost", refused_new, parts),
                     ("vanished", refused_new, parts),
+                    ("late", refused_new, parts),
                     ("busy", refused_new, parts),
                     ("missed", new, true),
                     ("other", new, false),
@@ -647,6 +656,7 @@ fn a_stream_that_was_stored_without_an_answer_is_what_is_found_there() {
             (different, "done", None, false),
             (error, "lost", None, false),
             (error, "vanished", None, false),
+            (error, "late", None, false),
             (error, "other", Some(NEW), false),
             (error, "quiet", Some(NEW), false),
             (error, "same", Some(NEW), false),
@@ -676,7 +686,7 @@ fn a_stream_that_was_stored_without_an_answer_is_what_is_found_there() {
                 }
                 // Of one in parts, nobody knows whose it is.
                 let creates = policy == error || policy == new;
-                let unknown = creates && matches!(fate, "lost" | "vanished" | "same");
+                let unknown = creates && matches!(fate, "lost" | "vanished" | "late" | "same");
                 let (says, own) = match unknown && size == PARTS {
                     true => (Some(NEW), true),
                     false => (says, own),
@@ -989,7 +999,7 @@ fn whatever_is_not_a_file_is_known_as_well() {
 fn a_file_that_is_sent_once_more_is_known_as_well() {
     let server = Server::start("refused-repeats");
     let policy = &["--if-exists=error"];
-    refused(&server, (SINGLE, false), "later", policy, None, false);
+    refused(&server, (SINGLE, false), "again", policy, None, false);
 }
 
 /// A service that keeps what it has of a broken upload has not stored the file. A move keeps it

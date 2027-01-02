@@ -35,12 +35,16 @@ impl Service {
         self.leave_out(most);
     }
     fn leave_out(&self, most: usize) {
+        self.leave_out_if(SENDING, most);
+    }
+    /// The same if so many uploads may send.
+    fn leave_out_if(&self, sends: usize, most: usize) {
         let has = self.has.clone();
         let is_there = move |upload: &UploadInFlight| {
             let has = has.lock().unwrap();
             has.iter().any(|one| one.is(upload))
         };
-        self.budget.leave_out(5 * MS, most, is_there);
+        self.budget.leave_out(5 * MS, (sends, most), is_there);
     }
     /// Send one if there is a slot.
     fn send(&self) -> Option<Sent> {
@@ -72,8 +76,8 @@ fn attempt(permit: &Permit) -> (UploadInFlight, InFlight) {
     (upload.clone(), in_flight)
 }
 
-/// Uploads that wait make room for as many others, up to the limit again and to what the files
-/// that can be open allow.
+/// Uploads that wait make room for as many others, up to three times the limit and to what the
+/// files that can be open allow.
 #[tokio::test(start_paused = true)]
 async fn uploads_that_wait_make_room() {
     for (waiting, most, more) in [(20, 99, 20), (20, 9, 9), (15, 99, 0)] {
@@ -92,10 +96,10 @@ async fn uploads_that_wait_make_room() {
         let others = service.fill().len() + usize::from(next.is_ok());
         assert_eq!(others, more, "{case}");
     }
-    // No more than the limit again.
-    let service = Service::new(99);
+    // No more than three times the limit.
+    let service = Service::new(999);
     let mut sent = service.fill();
-    for more in [LIMIT, 0] {
+    for more in [LIMIT, LIMIT, LIMIT, 0] {
         service.gets(&sent);
         tokio::time::sleep(90 * MS).await;
         let others = service.fill();
@@ -124,16 +128,20 @@ async fn an_answer_does_not_make_room_twice() {
 /// Under a higher limit, only so many may send at the same time as a fast path needs.
 #[tokio::test(start_paused = true)]
 async fn no_more_send_than_a_fast_path_needs() {
-    const HIGHER: usize = 128;
-    for (waiting, more) in [(HIGHER - SENDING, 0), (HIGHER - SENDING + 5, 5)] {
+    const HIGHER: usize = 256;
+    for (sends, waiting, more) in [
+        (SENDING, HIGHER - SENDING, 0),
+        (SENDING, HIGHER - SENDING + 5, 5),
+        (SENDING_SMALL, 200, 136),
+    ] {
         let service = Service::new(999);
         service.budget.configure(HIGHER, HIGHER, false);
-        service.leave_out(999);
+        service.leave_out_if(sends, 999);
         let sent = service.fill();
         assert_eq!(sent.len(), HIGHER);
         service.gets(&sent[..waiting]);
         tokio::time::sleep(90 * MS).await;
-        assert_eq!(service.fill().len(), more, "{waiting}");
+        assert_eq!(service.fill().len(), more, "{sends} {waiting}");
     }
 }
 
@@ -159,22 +167,31 @@ async fn stragglers_make_no_room() {
     assert_eq!(service.budget.waiting(), LIMIT);
 }
 
-/// What was long ago counts for less: a service can answer sooner later on.
-#[test]
-fn earlier_answers_count_for_less() {
+fn waits() -> Waits {
     let runtime = tokio::runtime::Builder::new_current_thread().build();
     let task = runtime.unwrap().spawn(async {});
-    let mut waits = Waits {
+    Waits {
         batch: 0,
         long: LEAST,
-        most: 0,
+        sends: SENDING,
+        most: 999,
         sending: Vec::new(),
         there: VecDeque::new(),
         soon: 0,
         late: 0,
+        first: (Duration::ZERO, 0),
+        wave: LIMIT as u32,
+        lately: Duration::ZERO,
+        slower: false,
         makes_room: false,
         watch: task.abort_handle(),
-    };
+    }
+}
+
+/// What was long ago counts for less: a service can answer sooner later on.
+#[test]
+fn earlier_answers_count_for_less() {
+    let mut waits = waits();
     let mut makes_room = |late, answers| {
         (0..answers).for_each(|_| waits.count(late));
         waits.judge(Instant::now());
@@ -182,6 +199,25 @@ fn earlier_answers_count_for_less() {
     };
     assert!(makes_room(true, 10_000));
     assert!(!makes_room(false, RECENT));
+}
+
+/// If more uploads only make all of them wait longer, there are no more than the limit again. That
+/// stays so, as they may only be faster because there are fewer.
+#[test]
+fn a_service_that_gets_slower_gets_fewer() {
+    let mut waits = waits();
+    for (ms, count, times) in [
+        (90, LIMIT / 2, 3),
+        (110, LIMIT / 2, 3),
+        (190, 99, 3),
+        (250, 99, 1),
+        (100, 99, 1),
+    ] {
+        (0..count).for_each(|_| waits.answered(ms * MS));
+        // These do not wait for the service to store anything.
+        (0..count).for_each(|_| waits.answered(10 * MS));
+        assert_eq!(waits.most_of(LIMIT), times * LIMIT, "{ms}");
+    }
 }
 
 /// An upload that is sent again has to get there again.
