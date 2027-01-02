@@ -114,6 +114,8 @@ struct Service {
     /// that nothing has used yet.
     early: bool,
     unused: usize,
+    /// How many objects it tells first.
+    piece: usize,
     /// Or not.
     fails: bool,
     /// What an earlier listing has noted.
@@ -148,6 +150,7 @@ impl Service {
             begins: false,
             early: false,
             unused: 0,
+            piece: 50,
             breaks: usize::MAX,
             fails: false,
             starts: Starts::default(),
@@ -311,7 +314,7 @@ impl Service {
         };
         // More and more of it comes at a time, and can end anywhere.
         let breaks = self.calls.borrow().len().is_multiple_of(self.breaks);
-        let (mut some, mut left) = (50, 1 + self.random.borrow_mut().below(5));
+        let (mut some, mut left) = (self.piece, 1 + self.random.borrow_mut().below(5));
         let mut told = 0;
         while page.entries.len() > some && left > 0 {
             let rest = page.entries.split_off(some);
@@ -807,6 +810,7 @@ async fn keys_that_stay_are_listed_once_whatever_comes_together() {
         service.random = RefCell::new(Random(seed));
         service.round = [None, Some(1), Some(40)][seed as usize % 3].map(Duration::from_millis);
         (service.early, service.unused) = (seed % 4 > 0, [0, 8, 16][seed as usize % 5 % 3]);
+        service.piece = [16, 50][seed as usize % 7 % 2];
         let prefix = ["p/", "", "p/1"][random.below(8).saturating_sub(5)];
         if random.below(2) == 0 {
             // Some of these are there, and some are not.

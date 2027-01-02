@@ -1308,14 +1308,17 @@ impl Ranges {
     /// The directories known between the last key of the range `at` and the next
     /// range. One that has not answered is taken to begin with the first of them.
     fn starts(&self, at: usize) -> impl Iterator<Item = &String> {
+        let unseen = self.ranges[at].sample.is_none();
+        self.directories_of(at).skip(usize::from(unseen))
+    }
+
+    fn directories_of(&self, at: usize) -> impl Iterator<Item = &String> {
         let range = &self.ranges[at];
         let sample = range.sample.as_ref().map(|sample| &sample.last);
         let last = sample.or(range.after.as_ref()).unwrap_or(&range.last);
         let stop = self.stop(at).filter(|stop| *stop > last.as_str());
-        let starts = self
-            .directories
-            .range::<str, _>((Excluded(last.as_str()), stop.map_or(Unbounded, Excluded)));
-        starts.skip(usize::from(sample.is_none()))
+        self.directories
+            .range::<str, _>((Excluded(last.as_str()), stop.map_or(Unbounded, Excluded)))
     }
 
     /// The keys expected in a directory with this name: as many as in others at its
@@ -1356,7 +1359,10 @@ impl Ranges {
     fn ahead(&self, at: usize) -> (Vec<Level>, Vec<String>, f64) {
         let (mut levels, mut feelers, mut words) = (Vec::new(), Vec::new(), Vec::new());
         let Some(sample) = &self.ranges[at].sample else {
-            return (levels, feelers, self.ranges[at].coming());
+            let first = self.directories_of(at).next();
+            let first = first.map_or(0.0, |name| self.expected_in(name));
+            let others = (self.ranges[at].coming() - first).max(0.0);
+            return (levels, feelers, others);
         };
         let key = sample.last.as_str();
         let bytes = key.as_bytes();
@@ -1601,9 +1607,9 @@ impl Ranges {
         }
         self.ask_for_directories(false, &mut requests);
         // From the last one, so that each comes right after the range it was made for.
-        let guesses = self.guesses(self.most - self.active);
-        for range in &mut self.ranges {
-            range.felt = range.sample.is_some();
+        let (guesses, felt) = self.guesses(self.most - self.active);
+        for at in felt {
+            self.ranges[at].felt = true;
         }
         for (after, hoped, directory) in guesses.into_iter().rev() {
             let follows = |start: &str| self.order.follows(&after, start);
@@ -1678,8 +1684,9 @@ impl Ranges {
     }
 
     /// Strings to start up to `room` more ranges after, in order, the keys expected in
-    /// each, and whether it is known that a directory comes after that.
-    fn guesses(&self, room: usize) -> Vec<(String, f64, bool)> {
+    /// each, and whether it is known that a directory comes after that. Also the ranges for
+    /// which some of them only feel for others.
+    fn guesses(&self, room: usize) -> (Vec<(String, f64, bool)>, Vec<usize>) {
         let mut guesses: Vec<(String, f64, bool)> = Vec::new();
         let open = |range: &Range| range.divisible() || (range.unseen() && range.left > 0.0);
         let ranges = self.ranges.iter().enumerate();
@@ -1688,7 +1695,7 @@ impl Ranges {
             .map(|(at, range)| (at, range.left))
             .collect();
         if room == 0 || open.is_empty() || self.refused || self.wasted() {
-            return guesses;
+            return (guesses, Vec::new());
         }
         open.sort_by(|a, b| b.1.total_cmp(&a.1));
         let left: f64 = open.iter().map(|(_, left)| left).sum();
@@ -1703,12 +1710,15 @@ impl Ranges {
             _ => PART.start() * PAGE as f64,
         };
         let part = (left / (known + open.len()) as f64).max(least);
-        let (mut levels, mut feelers) = (Vec::new(), Vec::new());
+        let (mut levels, mut feelers, mut felt) = (Vec::new(), Vec::new(), Vec::new());
         for (at, left) in open {
             let (more, feel, coming) = self.ahead(at);
             if !self.soon_known(&self.ranges[at]) {
                 levels.extend(more);
-                feelers.extend(Some(feel).filter(|_| !self.ranges[at].felt));
+                if !self.ranges[at].felt {
+                    feelers.push(feel);
+                    felt.push(at);
+                }
             }
             let mut passed = 0.0;
             let starts = self.starts(at).skip_while(|start| {
@@ -1753,6 +1763,9 @@ impl Ranges {
             known -= parts;
             room -= parts;
         }
+        if room == 0 {
+            felt.clear();
+        }
         let most = feelers.iter().map(Vec::len).max().unwrap_or(0);
         let feelers = (0..most).flat_map(|i| feelers.iter().filter_map(move |feel| feel.get(i)));
         guesses.extend(
@@ -1766,7 +1779,7 @@ impl Ranges {
         let mut guesses: Vec<_> = guesses.collect();
         guesses.sort_by(|a, b| a.0.cmp(&b.0));
         guesses.dedup_by(|a, b| a.0 == b.0);
-        guesses
+        (guesses, felt)
     }
 }
 
