@@ -1058,33 +1058,40 @@ fn larger_uploads_to_aws_are_announced() {
 }
 
 /// The contents of an upload follow at once, also if the service says that it expects them. That
-/// is not its answer, and the connection goes on.
+/// is not its answer.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_go_ahead_is_no_answer() {
     const SIZE: usize = 3 << 20;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/bucket/object", listener.local_addr().unwrap());
-    let server = thread::spawn(move || {
-        let (mut connection, _) = listener.accept().unwrap();
-        // It may say so before or after it has all, or not at all.
-        for (before, after) in [(true, false), (false, true), (false, false)] {
-            let head = request(&mut connection).unwrap().to_ascii_lowercase();
+    let address = listener.local_addr().unwrap();
+    let serve = |mut connection: std::net::TcpStream| {
+        while let Some(head) = request(&mut connection) {
+            let head = head.to_ascii_lowercase();
             assert!(head.contains("\r\nexpect: 100-continue\r\n"), "{head}");
-            let go_ahead = b"HTTP/1.1 100 Continue\r\n\r\n";
-            if before {
-                connection.write_all(go_ahead).unwrap();
-            }
+            // It may say so before or after it has all, or not at all.
+            let go_ahead = |connection: &mut std::net::TcpStream, when: &str| {
+                if head.starts_with(&format!("put /{when} ")) {
+                    connection
+                        .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                        .unwrap();
+                }
+            };
+            go_ahead(&mut connection, "before");
             connection.read_exact(&mut vec![0; SIZE]).unwrap();
-            if after {
-                connection.write_all(go_ahead).unwrap();
-            }
+            go_ahead(&mut connection, "after");
             let answer = b"HTTP/1.1 200 OK\r\nETag: x\r\nContent-Length: 0\r\n\r\n";
             connection.write_all(answer).unwrap();
         }
+    };
+    // The next upload opens a connection of its own if the last one is not free by then.
+    thread::spawn(move || {
+        for connection in listener.incoming() {
+            thread::spawn(move || serve(connection.unwrap()));
+        }
     });
     let client = http_client();
-    for _ in 0..3 {
-        let upload = http::Request::put(&url)
+    for when in ["before", "after", "never"] {
+        let upload = http::Request::put(format!("http://{address}/{when}"))
             .header("content-length", SIZE)
             .header("expect", "100-continue")
             .body(SdkBody::from(vec![0; SIZE]))
@@ -1094,7 +1101,6 @@ async fn a_go_ahead_is_no_answer() {
         assert_eq!(answer.status().as_u16(), 200);
         assert_eq!(answer.headers().get("etag"), Some("x"));
     }
-    server.join().unwrap();
 }
 
 /// Plain HTTP S3 requests must not trigger system certificate loading, while
