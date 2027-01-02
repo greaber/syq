@@ -206,9 +206,10 @@ answer, the file counts as failed after as long as a [part](#retries), and the
 usual retries follow. With `--s3-retries 0`, it fails for good.
 
 A service far away can also hold some files up, by taking only little of them at a
-time over a new connection. If a round trip takes 20 ms or more, and only such
-files are left, syq sends them a second time over a connection that is up to
-speed. That can save a second at the end of a copy.
+time over a new connection. If a round trip takes 20 ms or more, syq sends such
+files a second time once all files are under way, and then mostly over a
+connection that has carried a file before. That can save a second at the end of a
+copy. The attempt that is answered first counts, and syq ends the other one.
 
 This is only for files that the destination doesn't have and that take a single
 request, with the default, `--if-exists update`. They must have at least 64 KiB,
@@ -229,11 +230,11 @@ replace it, like any object that was there before. A versioned bucket keeps one
 more version.
 
 There is no limit for second requests that help a file without an answer. What
-files and parts otherwise send twice stays within an eighth of the data, plus one
-file. Some services charge for these requests, and they don't count as retries.
-Nothing is sent beside another attempt with `--s3-retries 0` or a bandwidth
-limit, nor with a fixed [request count](tuning.md#s3-copies), apart from files
-that are held up, within that count.
+files and parts otherwise send twice stays within an eighth of the data, plus
+one file or two. Some services charge for these requests, and they don't count
+as retries. Nothing is sent beside another attempt with `--s3-retries 0` or a
+bandwidth limit, nor with a fixed [request count](tuning.md#s3-copies), apart
+from files that are held up, within that count.
 
 When a service refuses requests because there are too many (HTTP 429 or 503),
 syq finds how many it accepts, keeps to about that many, and tries a few more
