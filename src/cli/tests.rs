@@ -3400,6 +3400,8 @@ mod coordinator_argv_roundtrip {
             "stream-commit-fd",
             "stream-mapping-fd",
             "stream-concurrency",
+            // Only within one bucket, where no other machine takes part.
+            "rename-sources",
             // Kept on the invoking machine's S3 signer, never sent to the server.
             "s3-endpoint",
             "s3-region",
