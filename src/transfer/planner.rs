@@ -4048,7 +4048,14 @@ impl Planner<'_> {
         // cannot change it in place: the file is replaced as a changed file
         // is (`must_replace`).
         let quick = same && opts.keeps_matching_file(dst_rel);
+        let kept = dst_entry.as_ref().filter(|_| quick && !opts.dry_run);
+        let kept = kept.and_then(|d| {
+            let changes = opts.file_metadata_changes(dst_rel, e, d)?;
+            let keeps = !changes.other && opts.receiver_keeps(changes.flags, e, d);
+            keeps.then_some(changes.flags)
+        });
         let replace = quick
+            && kept.is_none()
             && dst_entry.as_ref().is_some_and(|d| {
                 (opts.metadata_fix_flags(dst_rel, e, d) != 0
                     || opts.inode_metadata_differs(dst_rel, e, d))
@@ -4082,6 +4089,11 @@ impl Planner<'_> {
                                 opts,
                             ));
                         }
+                        return;
+                    }
+                    if let Some(kept) = kept {
+                        self.report_kept_owner(kept, e, d, (dst_path, dst_rel));
+                        opts.settled_source_file(&leaf.src(), &leaf.source(), e, Some(d));
                         return;
                     }
                     leaf_ops.meta_fixes.push(MetaFix {
@@ -4225,6 +4237,25 @@ impl Planner<'_> {
         }
     }
 
+    /// Report an entry whose owner or group differs from the source's and stays, as the
+    /// receiver can change neither (`Opts::receiver_keeps`).
+    fn report_kept_owner(
+        &self,
+        kept: u8,
+        source: &Entry,
+        found: &Entry,
+        (path, rel): (&[u8], &[u8]),
+    ) {
+        let outcome = MetadataOutcome { changed: 0, kept };
+        let report = MetadataReport::confirmed(outcome, false);
+        report.settled(self.opts, self.progress, || self.opts.display_target(path));
+        if self.opts.itemize {
+            let update = Update::Attributes;
+            let line = self.opts.itemized(update, source, Some(found), rel, false);
+            self.progress.println(&line);
+        }
+    }
+
     /// An existing link or special entry needs no content copy, but an explicit
     /// metadata request still applies. A symlink can keep its identity for
     /// an access-time repair or an ownership change the receiver cannot make.
@@ -4285,6 +4316,14 @@ impl Planner<'_> {
         let ownership = meta.ownership_changes(flags, current.uid, current.gid);
         let differs = other || atime_differs || ownership != 0;
         if !differs && !restore_link_atime {
+            return;
+        }
+        let only_owner = symlink && !other && !atime_differs && !restore_link_atime;
+        if only_owner
+            && !self.opts.dry_run
+            && self.opts.receiver_keeps(ownership, source, destination)
+        {
+            self.report_kept_owner(ownership, source, destination, (path, rel));
             return;
         }
         // A best-effort group requires confirmation from the staged link.
@@ -5682,6 +5721,14 @@ impl Planner<'_> {
             }
             // Nothing in it changes, either.
             if s.as_ref().is_some_and(super::compared::is_like) {
+                if let Some(changes) = self.dry_run_changes.metadata_directories.remove(p) {
+                    let outcome = MetadataOutcome {
+                        changed: 0,
+                        kept: changes.flags,
+                    };
+                    let report = changes.directory(outcome);
+                    report.settled(opts, self.progress, || opts.display_directory(p));
+                }
                 continue;
             }
             // A directory the copy could not create has had its failure
@@ -6094,7 +6141,7 @@ impl Planner<'_> {
 
     fn compared_entry(&self, dst: &[u8], source: &Entry) -> Option<Option<Entry>> {
         Some(match self.known(dst, source)? {
-            Known::Like => Some(super::compared::like(source)),
+            Known::Like(owner) => Some(super::compared::like(source, owner)),
             Known::LookedUp(found) => found.cloned(),
         })
     }

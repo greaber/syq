@@ -798,6 +798,35 @@ pub(crate) fn is_superuser() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
+/// The groups go with a reply. Few accounts are in so many.
+const MOST_GROUPS: usize = 1024;
+
+/// What this process can do with its own entries on the filesystem of `directory`, if
+/// it isn't root and the system decides that by their owner and its groups alone. So
+/// it does on these local filesystems. A server can have rules of its own.
+fn ordinary_account(directory: &File) -> Option<OrdinaryAccount> {
+    if is_superuser() || !reports_owners_for_set_id(directory) {
+        return None;
+    }
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: this only writes to the structure.
+    let answer = unsafe { libc::fstatvfs(directory.as_raw_fd(), stats.as_mut_ptr()) };
+    // SAFETY: it has filled the structure if it succeeded.
+    let writable = answer == 0 && unsafe { stats.assume_init() }.f_flag & libc::ST_RDONLY == 0;
+    // Other errors come before a refusal, and the copy has to report these.
+    let groups = (writable && receiver_mode::maps_all_groups())
+        .then(ahead::settable_groups)
+        .flatten()
+        .filter(|groups| groups.len() <= MOST_GROUPS);
+    Some(OrdinaryAccount {
+        uid: crate::rooted::own_uid(),
+        groups: groups.map(|mut groups| {
+            groups.sort_unstable();
+            groups
+        }),
+    })
+}
+
 pub struct FsOps {
     deletions: Option<crate::deletion::Batch>,
     small_writers: OnceLock<Option<rayon::ThreadPool>>,
@@ -2638,6 +2667,11 @@ impl FsOps {
             link_counts_trusted: profile.link_counts_trusted,
             // FAT has no hard links.
             inode_numbers_trusted: profile.link_counts_trusted && profile.hard_links,
+            // A restricted sender cannot use it, and need not know the groups.
+            account: match self.restricted_destination() {
+                true => None,
+                false => ordinary_account(&directory),
+            },
         })
     }
 

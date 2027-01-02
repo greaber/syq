@@ -23,12 +23,16 @@
 //! never changed in place (`fsops::vouch`), so that another name keeps what it has. But
 //! it has fewer names after that. So what was looked up of one counts only until
 //! something else was requested, as with early lookups.
+//!
+//! Where only owners or groups differ, an entry looks like its source except for these.
+//! Such a directory counts as the same if the copy leaves all of them alone, as the
+//! receiver's account cannot set them (`Opts::leaves_owner`).
 
 use super::*;
 use crate::conn::PendingReply;
 use crate::proto::{CompareRule, ComparedGroup, DirectoryGroup};
 use crate::scan::{PeekedPart, Shown};
-use crate::tree_digest::Digester;
+use crate::tree_digest::{Digester, GroupDigester};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -93,6 +97,10 @@ pub(super) fn takes(opts: &Opts, root: &[u8], entry: &Entry) -> Takes {
     }
 }
 
+/// Tells whether the copy has nothing to change about the owner and group of a source's
+/// entry where it finds this user and group instead.
+pub(super) type LeavesOwner<'a> = dyn Fn(&Entry, (u32, u32)) -> bool + 'a;
+
 /// How a copy compares directories.
 pub(super) struct Comparing<'a> {
     pub rule: CompareRule,
@@ -119,7 +127,7 @@ struct Groups<'a> {
     current: PathBytes,
     group: DirectoryGroup,
     group_bytes: usize,
-    digests: Vec<u8>,
+    digests: GroupDigester,
     ready: VecDeque<DirectoryGroup>,
     ready_entries: usize,
     ready_bytes: usize,
@@ -134,7 +142,7 @@ fn no_group() -> DirectoryGroup {
     DirectoryGroup {
         directories: Vec::new(),
         entries: 0,
-        digest: Default::default(),
+        digests: Default::default(),
     }
 }
 
@@ -146,7 +154,7 @@ impl<'a> Groups<'a> {
             current: PathBytes::new(),
             group: no_group(),
             group_bytes: 0,
-            digests: Vec::new(),
+            digests: GroupDigester::default(),
             ready: VecDeque::new(),
             ready_entries: 0,
             ready_bytes: 0,
@@ -229,7 +237,7 @@ impl<'a> Groups<'a> {
         self.group_bytes += path.len();
         self.group.directories.push(path);
         self.group.entries += read.entries;
-        self.digests.extend(read.description.finish());
+        self.digests.add(read.description.finish());
         if group_entries(&self.group) >= GROUP || self.group_bytes >= REQUEST_BYTES {
             self.end_group();
         }
@@ -240,7 +248,7 @@ impl<'a> Groups<'a> {
             return;
         }
         let mut group = std::mem::replace(&mut self.group, no_group());
-        group.digest = crate::tree_digest::of_all(&std::mem::take(&mut self.digests));
+        group.digests = std::mem::take(&mut self.digests).finish();
         self.ready_entries += group_entries(&group);
         self.ready_bytes += std::mem::take(&mut self.group_bytes);
         self.ready.push_back(group);
@@ -279,8 +287,10 @@ fn group_entries(group: &DirectoryGroup) -> usize {
 #[derive(Default)]
 pub(super) struct Told {
     unanswered: VecDeque<(Vec<DirectoryGroup>, PendingReply)>,
-    /// The directories that are the same, and those that may differ.
-    same: HashSet<PathBytes>,
+    /// The directories that are the same, and those that may differ. Everything in one
+    /// that is the same can have another user and group than in the source, which are
+    /// these then.
+    same: HashMap<PathBytes, Option<(u32, u32)>>,
     others: HashSet<PathBytes>,
     /// Groups that are the same, and all that were answered.
     groups: (usize, usize),
@@ -326,14 +336,17 @@ impl Told {
         };
         self.groups.1 += groups.len();
         for (told, group) in told.into_iter().zip(groups) {
-            let seen = match group {
-                ComparedGroup::Same => {
-                    self.groups.0 += 1;
-                    &mut self.same
+            let owner = match group {
+                ComparedGroup::Same => None,
+                ComparedGroup::SameButOwner { uid, gid } => Some((uid, gid)),
+                ComparedGroup::Differs => {
+                    self.others.extend(told.directories);
+                    continue;
                 }
-                ComparedGroup::Differs => &mut self.others,
             };
-            seen.extend(told.directories);
+            self.groups.0 += 1;
+            let directories = told.directories.into_iter();
+            self.same.extend(directories.map(|path| (path, owner)));
         }
         Ok(())
     }
@@ -349,6 +362,31 @@ impl Told {
         }
     }
 
+    /// A directory with other owners is not the same after all if the copy may change one
+    /// of them. It can have to replace a link for that, which changes the directory.
+    fn sort_out_owners(
+        &mut self,
+        src: &mut dyn Conn,
+        (target, takes, leaves_owner): (&[u8], &Judge<'_>, &LeavesOwner<'_>),
+    ) {
+        if self.same.values().all(Option::is_none) {
+            return;
+        }
+        let mut differ = HashSet::new();
+        each_entry(src, self.parts, |entry| {
+            let path = join(target, &entry.path);
+            let directory = directory_of(&path, entry);
+            if let Some(Some(owner)) = self.same.get(directory) {
+                if matches!(takes(entry), Takes::It) && !leaves_owner(entry, *owner) {
+                    differ.insert(directory.to_vec());
+                }
+            }
+            true
+        });
+        self.same.retain(|directory, _| !differ.contains(directory));
+        self.others.extend(differ);
+    }
+
     /// Wait for the answers, which takes no longer than a first lookup would, and look up
     /// what the source `src` has of the directories that differ. It goes beneath `target`.
     /// The planner goes on with the others at once.
@@ -356,44 +394,35 @@ impl Told {
         mut self,
         src: &mut dyn Conn,
         dst: &mut dyn Conn,
-        (target, takes): (&[u8], &Judge<'_>),
+        (target, takes, leaves_owner): (&[u8], &Judge<'_>, &LeavesOwner<'_>),
         preview: bool,
     ) -> Result<Compared> {
         while !self.unanswered.is_empty() {
             self.take(dst)?;
         }
+        self.sort_out_owners(src, (target, takes, leaves_owner));
         let (mut directories, mut others, mut bytes) = (Vec::new(), Vec::new(), 0);
         let most = match self.mostly_differs() {
             true => LOOKED_UP,
             false => LOOKED_UP_AT_MOST,
         };
-        'parts: for part in 0..self.parts {
-            let PeekedPart::Shown(shown, _) = src.peek_scan_part(part, Instant::now()) else {
-                break;
-            };
-            for it in shown {
-                let Shown::Entry(entry) = it else {
-                    continue;
-                };
-                // The planner asks about anything else, as the receiver must not learn
-                // the name of what the plan leaves out.
-                if !matches!(takes(entry), Takes::It) {
-                    continue;
-                }
-                let path = join(target, &entry.path);
-                if !self.others.contains(directory_of(&path, entry)) {
-                    continue;
-                }
-                bytes += path.len();
-                match entry.kind {
-                    Kind::Dir => directories.push(path),
-                    _ => others.push(path),
-                }
-                if directories.len() + others.len() >= most || bytes > SOURCE_BATCH_PATH_BYTES {
-                    break 'parts;
-                }
+        // The planner asks about anything that the copy may not take, as the receiver must
+        // not learn the name of what the plan leaves out.
+        each_entry(src, self.parts, |entry| {
+            if !matches!(takes(entry), Takes::It) {
+                return true;
             }
-        }
+            let path = join(target, &entry.path);
+            if !self.others.contains(directory_of(&path, entry)) {
+                return true;
+            }
+            bytes += path.len();
+            match entry.kind {
+                Kind::Dir => directories.push(path),
+                _ => others.push(path),
+            }
+            directories.len() + others.len() < most && bytes <= SOURCE_BATCH_PATH_BYTES
+        });
         #[cfg(debug_assertions)]
         let _ = crate::fsops::record_test_event(
             "SYQ_TEST_COMPARED_DIRECTORIES",
@@ -439,9 +468,24 @@ impl Told {
     }
 }
 
+/// Go through the entries in the first `parts` of the scan that `src` has looked at, as
+/// long as `see` returns true.
+fn each_entry(src: &mut dyn Conn, parts: usize, mut see: impl FnMut(&Entry) -> bool) {
+    for part in 0..parts {
+        let PeekedPart::Shown(shown, _) = src.peek_scan_part(part, Instant::now()) else {
+            return;
+        };
+        for it in shown {
+            if matches!(it, Shown::Entry(entry) if !see(entry)) {
+                return;
+            }
+        }
+    }
+}
+
 /// What is known of the destination before the planner looks anything up.
 pub(super) struct Compared {
-    same: HashSet<PathBytes>,
+    same: HashMap<PathBytes, Option<(u32, u32)>>,
     looked_up: HashMap<PathBytes, Option<Entry>>,
     /// How many requests the destination had been sent by then.
     sent: u64,
@@ -456,8 +500,8 @@ impl Compared {
     /// What is at `dst`, where `source` goes, if that is known. `sent` is how many
     /// other requests the destination has been sent by now, unless these change nothing.
     pub(super) fn known(&self, dst: &[u8], source: &Entry, sent: Option<u64>) -> Option<Known<'_>> {
-        if self.same.contains(directory_of(dst, source)) {
-            return Some(Known::Like);
+        if let Some(owner) = self.same.get(directory_of(dst, source)) {
+            return Some(Known::Like(*owner));
         }
         let found = self.looked_up.get(dst)?.as_ref();
         let has_names = found.is_some_and(|it| it.kind != Kind::Dir && it.nlink > 1);
@@ -468,8 +512,8 @@ impl Compared {
 
 /// What is known of a place at the destination.
 pub(super) enum Known<'c> {
-    /// It looks like its source.
-    Like,
+    /// It looks like its source, but can have this user and group instead.
+    Like(Option<(u32, u32)>),
     LookedUp(Option<&'c Entry>),
 }
 
@@ -483,8 +527,10 @@ fn directory_of<'p>(path: &'p [u8], source: &Entry) -> &'p [u8] {
 }
 
 /// The entry at the destination of `source` in a directory that is the same, as far
-/// as the copy compares it. It has an identity that no other one has (`is_like`).
-pub(super) fn like(source: &Entry) -> Entry {
+/// as the copy compares it, with this user and group if they are others. It has an
+/// identity that no other one has (`is_like`).
+pub(super) fn like(source: &Entry, owner: Option<(u32, u32)>) -> Entry {
+    let (uid, gid) = owner.unwrap_or((source.uid, source.gid));
     Entry {
         path: PathBytes::new(),
         kind: source.kind,
@@ -496,8 +542,8 @@ pub(super) fn like(source: &Entry) -> Entry {
             Kind::Dir => source.mode | 0o700,
             _ => source.mode,
         },
-        uid: source.uid,
-        gid: source.gid,
+        uid,
+        gid,
         rdev: source.rdev,
         dev: 0,
         ino: 0,
@@ -674,7 +720,10 @@ mod tests {
         link_flags: 0,
         directory_flags: 0,
         nanoseconds: false,
+        tells_owner: false,
     };
+
+    const LEAVES_NONE: fn(&Entry, (u32, u32)) -> bool = |_, _| false;
 
     fn entry(path: &str, kind: Kind) -> Entry {
         let mut entry = crate::scan::tests::entry();
@@ -768,6 +817,44 @@ mod tests {
         }
     }
 
+    /// A directory where the copy may change an owner is looked up with all that it has.
+    /// The others keep what they were told.
+    #[test]
+    fn a_directory_counts_only_if_all_its_owners_stay() {
+        let other = ComparedGroup::SameButOwner { uid: 7, gid: 8 };
+        let answers = || {
+            let others = [other, other, ComparedGroup::Same];
+            others.map(|group| Response::DirectoriesCompared(vec![group]))
+        };
+        let found = Response::BatchPlan {
+            directories: vec![Some(entry("", Kind::Dir))],
+            others: Some(vec![None; 2]),
+        };
+        let changes_one = |entry: &Entry, owner| {
+            assert_eq!(owner, (7, 8));
+            entry.path != b"b/two"
+        };
+        let answers = answers().into_iter().chain([found]).collect();
+        let (settled, dst) = settled_as(answers, &changes_one);
+        assert_eq!(looked_up(&dst), ["to/b", "to/b/one", "to/b/two"]);
+        let compared = settled.unwrap();
+        let (directory, file) = (entry("", Kind::Dir), entry("", Kind::File));
+        for (path, source, owner) in [
+            ("to/a", &directory, Some(Some((7, 8)))),
+            ("to/a/one", &file, Some(Some((7, 8)))),
+            ("to/b", &directory, None),
+            ("to/b/one", &file, None),
+            ("to/c/one", &file, Some(None)),
+        ] {
+            let known = compared.known(path.as_bytes(), source, Some(4)).unwrap();
+            let found = match known {
+                Known::Like(owner) => Some(owner),
+                Known::LookedUp(_) => None,
+            };
+            assert_eq!(found, owner, "{path}");
+        }
+    }
+
     fn compared(same: &[bool]) -> Response {
         let group = |same: &bool| match same {
             true => ComparedGroup::Same,
@@ -778,6 +865,13 @@ mod tests {
 
     /// Settle what was told of `to/a`, `to/b` and `to/c`, each in a request of its own.
     fn settled(answers: Vec<Response>) -> (Result<Compared>, Peer) {
+        settled_as(answers, &LEAVES_NONE)
+    }
+
+    fn settled_as(
+        answers: Vec<Response>,
+        leaves_owner: &LeavesOwner<'_>,
+    ) -> (Result<Compared>, Peer) {
         let mut src = Peer::default();
         src.scan.push(entry("", Kind::Dir));
         for directory in ["a", "b", "c"] {
@@ -805,7 +899,7 @@ mod tests {
             true => Takes::Nothing,
             false => Takes::It,
         };
-        let settled = told.settle(&mut src, &mut dst, (b"to", &takes), false);
+        let settled = told.settle(&mut src, &mut dst, (b"to", &takes, leaves_owner), false);
         (settled, dst)
     }
 
@@ -843,7 +937,7 @@ mod tests {
         let find = |path: &str, kind, sent| {
             let known = compared.known(path.as_bytes(), &entry("", kind), sent);
             known.map(|known| match known {
-                Known::Like => Some(true),
+                Known::Like(_) => Some(true),
                 Known::LookedUp(found) => found.map(|_| false),
             })
         };
@@ -882,14 +976,14 @@ mod tests {
                 parts: src.scan.chunks(4).count(),
                 ..Default::default()
             };
-            told.same.insert("elsewhere".into());
+            told.same.insert("elsewhere".into(), None);
             told.others.insert("to".into());
             let mut dst = Peer {
                 next: [Response::BatchPlanDeferred].into(),
                 ..Default::default()
             };
             let takes = |_: &Entry| Takes::It;
-            told.settle(&mut src, &mut dst, (b"to", &takes), false)
+            told.settle(&mut src, &mut dst, (b"to", &takes, &LEAVES_NONE), false)
                 .unwrap();
             assert_eq!(looked_up(&dst).len(), most);
         }

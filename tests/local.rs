@@ -1771,6 +1771,50 @@ fn another_group() -> Option<u32> {
         .find(|group| *group != own)
 }
 
+/// A folder that came with the system and belongs to another user, with everything in it
+/// readable. None if this is that user.
+fn tree_of_another_user() -> Option<PathBuf> {
+    let own = unsafe { libc::geteuid() };
+    if own == 0 {
+        return None;
+    }
+    let is_suitable = |root: &str| {
+        let (mut left, mut entries, mut bytes) = (vec![PathBuf::from(root)], 0, 0);
+        while let Some(path) = left.pop() {
+            let Ok(metadata) = path.symlink_metadata() else {
+                return false;
+            };
+            let kind = metadata.file_type();
+            let is_readable = kind.is_symlink() || File::open(&path).is_ok();
+            entries += 1;
+            bytes += metadata.len();
+            let plain = metadata.mode() & 0o7000 == 0 && (kind.is_dir() || metadata.nlink() == 1);
+            if metadata.uid() == own || !is_readable || !plain || entries > 5000 {
+                return false;
+            }
+            if kind.is_dir() {
+                left.extend(fs::read_dir(&path).unwrap().map(|it| it.unwrap().path()));
+            }
+        }
+        entries > 10 && bytes < 32 << 20
+    };
+    let places = [
+        "/usr/share/misc",
+        "/usr/share/perl5",
+        "/usr/share/terminfo",
+        "/usr/share/zoneinfo",
+        "/usr/share/common-licenses",
+        "/usr/share/dpkg",
+        "/usr/share/man/man1",
+        "/usr/share/doc",
+        "/usr/share/locale",
+        "/etc/ssl",
+    ];
+    let found = places.into_iter().find(|root| is_suitable(root));
+    assert!(found.is_some(), "no folder of the system can be copied");
+    found.map(PathBuf::from)
+}
+
 fn stderr_of(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }

@@ -13117,3 +13117,35 @@ fn a_connection_that_was_given_up_ends_its_long_requests() {
         });
     }
 }
+
+/// The sender learns of an ordinary account which groups it is in, unless it is
+/// restricted. Root can set any owner and group.
+#[test]
+fn a_receiver_tells_its_account_where_that_decides() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let account = |mut ops: FsOps| {
+        let request = Request::DestinationFilesystemInfo {
+            check_empty: false,
+            target: None,
+        };
+        match ops.handle(&request) {
+            Response::DestinationFilesystemInfo(info) => info.account,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(account(FsOps::test_restricted(temp.path())), None);
+    let own = || account(FsOps::rooted_for_test(temp.path()));
+    if is_superuser() {
+        assert_eq!(own(), None);
+        return;
+    }
+    let told = own().unwrap();
+    assert_eq!(told.uid, temp.path().metadata().unwrap().uid());
+    if let Some(groups) = told.groups {
+        assert!(groups.is_sorted());
+        assert!(groups.contains(&unsafe { libc::getegid() }));
+    }
+    // A server or a FUSE program has rules of its own.
+    let _guard = fs_caps::distrust_owners_for_test();
+    assert_eq!(own(), None);
+}

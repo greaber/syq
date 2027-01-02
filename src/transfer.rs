@@ -842,6 +842,30 @@ struct SmallFileCopies {
     read_from: Option<u64>,
 }
 
+/// The receiver's account on the destination's filesystem, and the device of that
+/// (`DestinationFilesystemInfo::account`).
+struct ReceiverAccount {
+    account: crate::proto::OrdinaryAccount,
+    device: u64,
+}
+
+impl ReceiverAccount {
+    /// Whether this account can make none of these `changes` to `found`, which looks like
+    /// `source` otherwise. This holds for what belongs to it already. The copy may
+    /// replace other entries, and files with other names.
+    fn keeps(&self, changes: u8, source: &Entry, found: &Entry) -> bool {
+        let is_like = compared::is_like(found);
+        // A new link can have the group from its directory. One that was compared has the
+        // group of its directory already (`ComparedGroup::SameButOwner`).
+        let may_inherit = found.kind == Kind::Symlink && changes & flags::GROUP != 0 && !is_like;
+        self.account.can_make_none(changes, source.gid)
+            && !may_inherit
+            && found.uid == self.account.uid
+            && (found.dev == self.device || is_like)
+            && (found.nlink == 1 || found.kind == Kind::Dir)
+    }
+}
+
 /// An option that makes the copy act on an entry which looks like its source has to
 /// be known to `compare_rule`, which otherwise leaves such entries out of the plan's
 /// lookups.
@@ -926,6 +950,8 @@ pub struct Opts {
     /// change an existing file's metadata in place. Cleared once a
     /// filesystem that lacks them is known; the receiver decides for itself.
     pub destination_link_counts_trusted: AtomicBool,
+    /// Not set if the copy has to ask the receiver for every change.
+    receiver_account: std::sync::OnceLock<ReceiverAccount>,
     pub inplace: bool,
     /// `--in-place=update`: existing files the receiver can vouch for are
     /// updated in place too.
@@ -1371,6 +1397,27 @@ impl Opts {
         changes
     }
 
+    /// Whether the receiver would change nothing of `found`, which looks like `source`
+    /// except for these `changes` (`ReceiverAccount::keeps`). Then the copy doesn't ask.
+    fn receiver_keeps(&self, changes: u8, source: &Entry, found: &Entry) -> bool {
+        let account = self.receiver_account.get();
+        account.is_some_and(|account| account.keeps(changes, source, found))
+    }
+
+    /// Whether the copy changes nothing about the owner and group of an entry that looks
+    /// like `source` and belongs to this `owner`, as its directory does.
+    fn leaves_owner(&self, source: &Entry, owner: (u32, u32)) -> bool {
+        if source.kind == Kind::Dir && self.preserve_existing_directory_metadata {
+            return true;
+        }
+        let (uid, gid) = owner;
+        let changes = source
+            .meta()
+            .ownership_changes(self.matching_flags, uid, gid);
+        let found = || compared::like(source, Some(owner));
+        changes == 0 || self.receiver_keeps(changes, source, &found())
+    }
+
     fn metadata_matches(
         &self,
         path: &[u8],
@@ -1795,6 +1842,8 @@ fn compare_rule(opts: &Opts) -> Option<CompareRule> {
         },
         // A file that is newer by less than a second is told of, too.
         nanoseconds: opts.precise_mtime || opts.update,
+        // A preview doesn't know yet what the receiver can set.
+        tells_owner: !opts.dry_run,
     })
 }
 
@@ -3499,6 +3548,7 @@ fn run_transfer(
         two_second_mtimes: Default::default(),
         symlink_times: AtomicBool::new(true),
         destination_link_counts_trusted: AtomicBool::new(true),
+        receiver_account: std::sync::OnceLock::new(),
         inplace: args.inplace,
         inplace_update: args.copy_policy.in_place_update,
         new_target: args.native.target_existence == Existence::New,
@@ -5849,6 +5899,14 @@ fn run_transfer(
     {
         opts.destination_link_counts_trusted.store(false, Relaxed);
     }
+    let found_account = initial_destination_filesystem.as_ref().and_then(|info| {
+        let (account, device) = (info.account.clone()?, info.device);
+        Some(ReceiverAccount { account, device })
+    });
+    // A restricted receiver judges each change by its grant first.
+    if let Some(account) = found_account.filter(|_| !opts.restricted_receiver) {
+        let _ = opts.receiver_account.set(account);
+    }
     // Not known when it was not looked up, as under --existing.
     let mut numbered_device = initial_destination_filesystem
         .as_ref()
@@ -7071,7 +7129,13 @@ fn run_transfer(
     let compared = match told_directories {
         Some(told) if is_about_selected && !fresh_destination => {
             let target = only_target();
-            let what = (&target[..], &takes as &compared::Judge<'_>);
+            let leaves_owner = |source: &Entry, owner| opts.leaves_owner(source, owner);
+            let takes = &takes as &compared::Judge<'_>;
+            let what = (
+                &target[..],
+                takes,
+                &leaves_owner as &compared::LeavesOwner<'_>,
+            );
             Some(told.settle(&mut *src_ctl, &mut *dst_ctl, what, opts.dry_run)?)
         }
         Some(told) => {

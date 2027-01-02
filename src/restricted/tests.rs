@@ -267,13 +267,14 @@ fn a_restricted_receiver_compares_no_directories() {
     let group = crate::proto::DirectoryGroup {
         directories: vec![temporary.path().as_os_str().as_bytes().to_vec()],
         entries: 0,
-        digest: Default::default(),
+        digests: Default::default(),
     };
     let rule = crate::proto::CompareRule {
         file_flags: 0,
         link_flags: 0,
         directory_flags: 0,
         nanoseconds: false,
+        tells_owner: false,
     };
     let groups = vec![group];
     let most = std::time::Duration::from_secs(1);

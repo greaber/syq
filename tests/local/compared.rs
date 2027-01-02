@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 
 struct Copies {
     t: Tmp,
+    /// What is copied.
+    source: PathBuf,
     rsh: PathBuf,
     /// When the test began.
     began: i64,
@@ -25,7 +27,13 @@ impl Copies {
         let rsh = fake_rsh(&t);
         write(&t.path("now"), b"");
         let began = t.path("now").metadata().unwrap().mtime();
-        Self { t, rsh, began }
+        let source = t.path("src");
+        Self {
+            t,
+            source,
+            rsh,
+            began,
+        }
     }
 
     fn run(&self, compare: &str, command: &[&str], to: &str) -> Said {
@@ -45,11 +53,14 @@ impl Copies {
             .args(match native {
                 true => vec![
                     "--srcs-in".into(),
-                    self.t.s("src"),
+                    self.source.to_str().unwrap().into(),
                     "--to".into(),
                     "host".into(),
                 ],
-                false => vec![self.t.s("src/"), format!("host:{}/", self.t.s(to))],
+                false => vec![
+                    format!("{}/", self.source.display()),
+                    format!("host:{}/", self.t.s(to)),
+                ],
             })
             .args(
                 native
@@ -427,6 +438,75 @@ fn an_unchanged_folder_takes_one_request() {
         assert_eq!(compared, "told 8\nsame 1 of 1\n", "{command:?}");
         assert_eq!(lookups, "lookup 1\ncompare 1\n", "{command:?}");
         assert_eq!(copies.log("metadata"), "", "{command:?}");
+    }
+}
+
+/// What belongs to another user here takes no more requests, as the server cannot give it
+/// that user, and says the same.
+#[test]
+fn an_unchanged_folder_of_another_user_takes_one_request() {
+    let Some(source) = tree_of_another_user() else {
+        return;
+    };
+    let sets_owner_only: &[&str] = &["rsync", "-rlt", "-o"];
+    // macOS does not say which groups an account is in.
+    let others: &[&[&str]] = match cfg!(target_os = "linux") {
+        true => &[
+            RSYNC,
+            &["rsync", "-a", "-v"],
+            &["rsync", "-a", "--stats"],
+            &["cp", "--copy-metadata=ownership,mtime,permissions", "-v"],
+        ],
+        false => &[],
+    };
+    for command in [sets_owner_only].iter().chain(others) {
+        let mut copies = Copies::new();
+        copies.source.clone_from(&source);
+        for to in ["dst", "plain"] {
+            let (said, status) = copies.run("none", command, to);
+            assert_eq!(status, Some(0), "{said:?}");
+        }
+        let (said, status) = copies.expect_no_difference(command, "another user");
+        assert_eq!(status, Some(0), "{said:?}");
+        assert!(
+            said.iter().any(|it| it.contains("owner kept on")),
+            "{said:?}"
+        );
+        let compared = copies.log("compared");
+        let (_, groups) = compared.split_once("same ").unwrap();
+        let (same, all) = groups.trim().split_once(" of ").unwrap();
+        assert_eq!(same, all, "{command:?}");
+        let lookups = copies.log("lookups");
+        assert!(lookups.starts_with("lookup 1\ncompare "), "{lookups}");
+        assert_eq!(lookups.lines().count(), 2, "{command:?}: {lookups}");
+        assert_eq!(copies.log("metadata"), "", "{command:?}");
+    }
+}
+
+/// A link gets another group by being replaced, which changes the time of its directory.
+/// That has to be set again, although nothing else in the directory differs.
+#[test]
+fn a_directory_keeps_its_time_when_a_link_gets_another_group() {
+    let Some(group) = another_group() else {
+        return;
+    };
+    let copies = copied(&["rsync", "-rlt"]);
+    for name in ["b/link", "c/f0"] {
+        std::os::unix::fs::lchown(copies.t.path("src").join(name), None, Some(group)).unwrap();
+    }
+    let command = &["rsync", "-a", "-i"];
+    let (said, status) = copies.expect_no_difference(command, "another group");
+    assert_eq!(status, Some(0), "{said:?}");
+    let at = |path: &str| copies.t.path(path).symlink_metadata().unwrap();
+    for name in ["b/link", "c/f0"] {
+        assert_eq!(at(&format!("dst/{name}")).gid(), group, "{said:?}");
+    }
+    for directory in ["b", "c"] {
+        let (copied, source) = (
+            at(&format!("dst/{directory}")),
+            at(&format!("src/{directory}")),
+        );
+        assert_eq!(copied.mtime(), source.mtime(), "{directory}: {said:?}");
     }
 }
 

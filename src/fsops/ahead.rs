@@ -746,9 +746,14 @@ fn needs_only_a_time(found: &Entry, last: &Last<'_>, precise: bool) -> bool {
 
 /// Whether this process may be able to give something of its own this group.
 fn may_set_group(gid: u32) -> bool {
+    settable_groups().is_none_or(|groups| groups.contains(&gid))
+}
+
+/// The groups that this process can give something of its own, if that is known.
+pub(super) fn settable_groups() -> Option<Vec<u32>> {
     // macOS does not list all groups.
     if crate::restricted::may_be_privileged() || cfg!(not(target_os = "linux")) {
-        return true;
+        return None;
     }
     // SAFETY: without room, this only counts them.
     let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
@@ -756,5 +761,6 @@ fn may_set_group(gid: u32) -> bool {
     // SAFETY: the array has as much room as this says.
     let found = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
     // SAFETY: this takes nothing and cannot fail.
-    count < 0 || found != count || groups.contains(&gid) || gid == unsafe { libc::getegid() }
+    groups.push(unsafe { libc::getegid() });
+    (count >= 0 && found == count).then_some(groups)
 }
