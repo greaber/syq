@@ -1074,7 +1074,11 @@ impl Engine {
             true if self.tuning.tigris() => MULTIPART_REQUESTS,
             true => tuning::FAR_SMALL_REQUESTS,
             false if as_usual => tuning::INITIAL_REQUESTS,
-            false => in_flight(average, UPLOAD_WAITS, FAR_ANSWER).min(tuning::FAR_SMALL_REQUESTS),
+            false => {
+                let fast = || in_flight(average, UPLOAD_WAITS, FAR_ANSWER);
+                let most = self.request_limits().0.unwrap_or_else(fast);
+                most.min(tuning::FAR_SMALL_REQUESTS)
+            }
         }
     }
     /// The same for a download of small files, if most of it is in files that take one
