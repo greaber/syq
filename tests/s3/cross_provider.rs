@@ -293,8 +293,8 @@ struct Faults {
     refuse_delete: bool,
     /// These requests are refused with such a status, as their condition does not hold.
     fails_condition: Option<(Requests, u16)>,
-    /// The user may not make these requests.
-    denies: Option<Requests>,
+    /// The user may not make these requests, which get such a status.
+    denies: Option<(Requests, u16)>,
     /// The class of what is written without one, on Google Cloud Storage.
     default_class: Option<&'static str>,
     /// Listings of the bucket `backup` that ask for objects name the directories
@@ -769,9 +769,9 @@ fn serve_store(
         return;
     }
     let denies = faults.lock().unwrap().denies;
-    if denies.is_some_and(|denies| denies(&request)) {
+    if let Some((_, status)) = denies.filter(|(denies, _)| denies(&request)) {
         let error = b"<Error><Code>AccessDenied</Code></Error>";
-        return reply(&mut socket, 403, &[], error, method == "HEAD");
+        return reply(&mut socket, status, &[], error, method == "HEAD");
     }
     let fails = faults.lock().unwrap().fails_condition;
     if let Some((_, status)) = fails.filter(|(refuses, _)| refuses(&request)) {

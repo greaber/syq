@@ -219,6 +219,13 @@ enum CopyPreparation {
     /// Another key for the source, which the service gives it.
     Rename(Box<Rename>),
 }
+impl CopyPreparation {
+    /// Whether this is a copy in parts that a single request could do as well.
+    fn may_go_in_one(&self, engine: &Engine) -> bool {
+        matches!(self, Self::Ready(copy)
+            if copy.is_multipart() && copy.size <= engine.copy_request_limit(copy.size))
+    }
+}
 
 /// Of a larger object, a service that [`copies_parts_sooner`](super::super::Options) gets several
 /// requests at the same time. One of this size takes about a second in a single request, and each
@@ -528,7 +535,8 @@ impl Engine {
             async move {
                 let listed = listed.await;
                 engine.check_cancelled()?;
-                let result = match engine.prepare_copy(&mut job, listed, false).await {
+                // What can't be renamed is rare, and goes in one request if it can.
+                let result = match engine.prepare_copy(&mut job, listed, true).await {
                     Ok(work @ CopyPreparation::Rename(_)) => {
                         renames.lock().await.push((job, work));
                         return Ok(());
@@ -1076,24 +1084,30 @@ impl Engine {
                 self.options.source_version.is_none() || !self.options.is_tigris(),
                 "--s3-version-id: syq can't be sure that Tigris copies this version of an object that is too large for one request; download it, and upload it from there"
             );
-            let selected_tags = if self.args.storage.metadata.tags {
-                Some(
-                    self.selected_tags(source_bucket, &source.key, &source_head, false)
-                        .await?,
-                )
-            } else {
-                None
+            let tagging = async {
+                let selected_tags = if self.args.storage.metadata.tags {
+                    let key = &source.key;
+                    let tags = self.selected_tags(source_bucket, key, &source_head, false);
+                    Some(tags.await?)
+                } else {
+                    None
+                };
+                let slot = self.tuning.requests.acquire().await;
+                self.check_cancelled()?;
+                let tags = selected_tags.as_deref();
+                slot.run(self.source_tagging(&source, &desired_head, tags))
+                    .await
             };
-            let slot = self.tuning.requests.acquire().await;
-            self.check_cancelled()?;
-            let tagging = self.source_tagging(&source, &desired_head, selected_tags.as_deref());
             // A single request copies tags that syq may not read.
-            let tagging = match slot.run(tagging).await {
+            let tagging = match tagging.await {
                 Err(error) if too_large => return Err(error),
                 tagging => tagging.ok(),
             };
+            let slot = self.tuning.requests.acquire().await;
+            self.check_cancelled()?;
             if let Some(tagging) = tagging {
-                if self.options.is_tigris() {
+                // Cloudflare R2 keeps to the ETag that each part names, but doesn't say so.
+                if self.options.is_tigris() || self.options.is_cloudflare() {
                     copy.check_last(source_bucket, &source, &self.options.bucket);
                 }
                 let start = copy.start_multipart(
@@ -1134,6 +1148,9 @@ impl Engine {
             // Another machine has signed for one or the other.
             && self.authorization.is_none()
             && source.size > whole_copy()
+            && self.part_workers() > 1
+            // A single request gives the copy a SHA-256 of its contents if the source has one.
+            && self.args.copy_policy.compare != CopyCompare::Digest(HashAlgorithm::Sha256)
             // Only a single request can copy a certain version at Tigris, or what HEAD leaves out.
             && !(self.options.is_tigris() && self.options.source_version.is_some())
             && head.missing_meta().unwrap_or(0) == 0
@@ -1303,17 +1320,12 @@ impl Engine {
             self.forget_relay(&job.key, &copy_destination_key(job))
                 .await;
         }
-        let may_go_in_one = match &work {
-            CopyPreparation::Ready(copy) => {
-                copy.is_multipart() && copy.size <= self.copy_request_limit(copy.size)
-            }
-            _ => false,
-        };
+        let may_go_in_one = work.may_go_in_one(self);
         match self.execute_copy(job, work).await {
             // A bucket that encrypts with keys of its own asks for another permission to put parts
             // together.
             Err(error) if may_go_in_one && denied(&error) => {
-                let copied = self.copy_as_planned(job, Listed::Unknown, lost, true);
+                let copied = self.copy_as_planned(job, listed, lost, true);
                 let copied = Box::pin(copied).await?;
                 self.refuses_copy_parts.store(true, Relaxed);
                 Ok(copied)

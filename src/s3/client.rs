@@ -606,8 +606,9 @@ impl RequestFailure {
     pub(super) fn region_mismatch(&self) -> bool {
         self.status == Some(301) && self.region.is_some()
     }
+    /// Once it copies, the service can also say so after an HTTP 200.
     pub(super) fn denied(&self) -> bool {
-        self.status == Some(403)
+        self.status == Some(403) || self.classification.2 == Some("permission_denied")
     }
     /// Whether the same request would be refused again.
     pub(super) fn turned_down(&self) -> bool {

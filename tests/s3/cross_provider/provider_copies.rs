@@ -274,12 +274,18 @@ fn copies_in_parts(host: &'static str) {
 /// An object that is replaced while its parts are copied is not taken for the one that was
 /// planned.
 #[test]
-fn tigris_copies_no_parts_of_another_object() {
+fn no_parts_of_another_object_are_copied() {
+    // Tigris ignores the ETag that a part names, and Cloudflare doesn't promise to keep to it.
+    for host in ["t3.storage.dev", CLOUDFLARE] {
+        copies_no_parts_of_another_object(host);
+    }
+}
+fn copies_no_parts_of_another_object(host: &'static str) {
     let temp = crate::test_support::tempdir().unwrap();
-    let store = store_at("t3.storage.dev", &[], &[]);
+    let store = store_at(host, &[], &[]);
     std::fs::write(temp.path().join("file"), vec![b'x'; 6 << 20]).unwrap();
     let run = |args: &[&str]| {
-        large_from_1_mb(temp.path(), "t3.storage.dev", &store.0)
+        large_from_1_mb(temp.path(), host, &store.0)
             .args(["cp", "--no-progress"])
             .args(args)
             .capture_output()
@@ -300,12 +306,27 @@ fn tigris_copies_no_parts_of_another_object() {
 /// Then one request copies the object, as it did before.
 #[test]
 fn what_may_not_be_copied_in_parts_goes_in_one_request() {
-    let stages: [Requests; 3] = [
-        |request| request.query.contains_key("uploads"),
-        |request| request.query.contains_key("partNumber") && request.copy_source().is_some(),
-        |request| request.method == "POST" && request.query.contains_key("uploadId"),
+    let completes: Requests =
+        |request| request.method == "POST" && request.query.contains_key("uploadId");
+    // With how many uploads begin for two objects. Once it is known that parts are refused, the
+    // other one is not tried. To begin costs next to nothing.
+    let stages: [((Requests, u16), usize); 5] = [
+        ((|request| request.query.contains_key("tagging"), 403), 0),
+        ((|request| request.query.contains_key("uploads"), 403), 2),
+        (
+            (
+                |request| {
+                    request.query.contains_key("partNumber") && request.copy_source().is_some()
+                },
+                403,
+            ),
+            1,
+        ),
+        ((completes, 403), 1),
+        // Only what puts parts together or copies can fail like this.
+        ((completes, 200), 1),
     ];
-    for (stage, denies) in stages.into_iter().enumerate() {
+    for (stage, (denies, uploads)) in stages.into_iter().enumerate() {
         for verb in ["cp", "mv"] {
             let temp = crate::test_support::tempdir().unwrap();
             let store = store_at(AWS_REGIONAL, &[], &[]);
@@ -341,10 +362,9 @@ fn what_may_not_be_copied_in_parts_goes_in_one_request() {
             let last: serde_json::Value =
                 serde_json::from_str(text.lines().last().unwrap()).unwrap();
             assert_eq!(last["bytes_transferred"], 2 * size, "{case} {last}");
-            // Once that is known, the others don't try. Without an upload, it costs next to nothing.
             let log = store.0.log();
             let begun = log.iter().filter(|r| r.query.contains_key("uploads"));
-            assert_eq!(begun.count(), if stage == 0 { 2 } else { 1 }, "{case}");
+            assert_eq!(begun.count(), uploads, "{case}");
         }
     }
 }
