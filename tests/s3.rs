@@ -1057,7 +1057,12 @@ fn serve(
                     ),
                     (
                         "ETag".into(),
-                        if source && fault == "server-copy-compare-crc64" {
+                        if source
+                            && fault == "server-copy-multipart-replaced"
+                            && gate.0.load(Ordering::Acquire)
+                        {
+                            "\"newer-etag\"".into()
+                        } else if source && fault == "server-copy-compare-crc64" {
                             // Uploaded in parts; the destination was copied in
                             // one request, so the ETags can never match.
                             "\"source-etag-3\"".into()
@@ -1243,7 +1248,7 @@ fn serve(
                 body.find("<PartNumber>1</PartNumber>").unwrap()
                     < body.find("<PartNumber>2</PartNumber>").unwrap()
             );
-            assert!(!fault.ends_with("fails"));
+            assert!(!fault.ends_with("fails") && !fault.ends_with("replaced"));
             reply(&mut socket, 200, &[], b"<CompleteMultipartUploadResult><ETag>&quot;complete&quot;</ETag></CompleteMultipartUploadResult>", false);
         } else if multipart && method == "DELETE" {
             assert!(path.contains("uploadId=owned"));
@@ -1331,6 +1336,11 @@ fn serve(
                             gate.1.store(true, Ordering::Release);
                         }
                     }
+                }
+                // Someone replaces the source while it is copied. This service copies
+                // parts of whatever is there.
+                if fault == "server-copy-multipart-replaced" {
+                    gate.0.store(true, Ordering::Release);
                 }
                 if fault.ends_with("fails") && first {
                     reply(
@@ -7890,6 +7900,70 @@ fn server_copy_parts_overlap_and_respect_one_request_limit() {
         );
         assert_eq!(server.requests.load(Ordering::Relaxed), 7, "{fault}");
     }
+}
+
+/// Tigris copies a part from whatever is there, whatever ETag the request names.
+#[cfg(debug_assertions)]
+#[test]
+fn server_copy_in_parts_notices_a_replaced_source_where_the_service_does_not() {
+    for (fault, requests) in [
+        // The source once more after the parts.
+        ("server-copy-multipart", 8),
+        ("server-copy-multipart-replaced", 8),
+    ] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let server = Server::start(fault);
+        let known = format!("{}=t3.storage.dev", server.address);
+        let mut command = server.command(temp.path());
+        command.env("SYQ_TEST_S3_KNOWN_AS", known);
+        command.args(["--s3-endpoint", &server.address, "--from", "s3://source"]);
+        command.args(["original", "--to", "s3://destination", "--as", "copied"]);
+        command.arg("--performance-tuning=s3-requests=1");
+        let output = command.capture_output().unwrap();
+        let replaced = fault.ends_with("replaced");
+        let text = output_text(&output);
+        assert_eq!(output.status.success(), !replaced, "{fault}: {text}");
+        assert_eq!(
+            text.contains("the object changed meanwhile"),
+            replaced,
+            "{text}"
+        );
+        assert_eq!(server.requests.load(Ordering::Relaxed), requests, "{text}");
+    }
+}
+
+/// Tigris reports success for an upload with a customer's key, and stores what anyone can
+/// read without that.
+#[cfg(debug_assertions)]
+#[test]
+fn a_customer_key_is_refused_where_the_service_ignores_it() {
+    let temp = crate::test_support::tempdir().unwrap();
+    std::fs::write(temp.path().join("file"), b"secret").unwrap();
+    let server = Server::start("server-copy");
+    for option in ["--s3-header", "--s3-write-header"] {
+        let mut command = server.command(temp.path());
+        command.env(
+            "SYQ_TEST_S3_KNOWN_AS",
+            format!("{}=t3.storage.dev", server.address),
+        );
+        command.args([
+            "--s3-endpoint",
+            &server.address,
+            "file",
+            "--to",
+            "s3://bucket",
+        ]);
+        command.args([
+            option,
+            "x-amz-server-side-encryption-customer-key: c2VjcmV0",
+        ]);
+        let output = command.capture_output().unwrap();
+        assert!(!output.status.success());
+        let text = output_text(&output);
+        assert!(text.contains("Tigris ignores customer-provided"), "{text}");
+        assert!(!text.contains("c2VjcmV0"), "{text}");
+    }
+    assert_eq!(server.requests.load(Ordering::Relaxed), 0);
 }
 
 #[test]

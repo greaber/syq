@@ -144,6 +144,10 @@ pub(crate) struct Prepared {
     /// request's own destination condition.
     complete: Option<Condition>,
     multipart: Option<Multipart>,
+    /// The bucket of a source, and the HEAD to look at it once more when all parts are
+    /// copied, since the service copies each from whatever is there. Tigris does,
+    /// although it keeps the condition for a copy in one request.
+    checked_last: Option<(String, Unsigned)>,
 }
 
 impl Prepared {
@@ -247,7 +251,17 @@ impl Prepared {
             size,
             complete,
             multipart: None,
+            checked_last: None,
         }
+    }
+
+    /// Copy parts only from the object that this names, `key` in `bucket`, also where
+    /// the service doesn't see to that. `own` is the bucket that this copies to. An
+    /// update of an object in place needs no more: the request that completes it has a
+    /// condition for the same object.
+    pub(super) fn check_last(&mut self, bucket: &str, key: &str, own: &str) {
+        let head = Unsigned::new("HEAD", key).bucket(bucket, own);
+        self.checked_last = Some((bucket.to_owned(), head));
     }
 
     /// Whether the service cannot tell the source by its ETag. Google Cloud Storage
@@ -349,6 +363,7 @@ impl Prepared {
                     .header("x-amz-copy-source-range", &format!("bytes={start}-{end}")),
             );
         }
+        requests.extend(self.checked_last.iter().map(|(_, head)| head.clone()));
         let complete = Unsigned::new("POST", key).query("uploadId", id);
         requests.push(match &self.complete {
             Some(Condition::Unchanged(etag)) => complete.header("if-match", etag),
@@ -477,6 +492,13 @@ impl Prepared {
                 .into_iter()
                 .collect::<Result<Vec<_>>>()?;
             parts.sort_by_key(|part| part.part_number());
+            if let Some((bucket, source)) = &self.checked_last {
+                let head = client::copy_head_output(client, bucket, &source.key, None);
+                let now = acquire().await?.run(head).await?;
+                if now.as_ref().and_then(|head| head.e_tag()) != Some(&self.etag) {
+                    return Err(client::source_changed("S3 server-side copy"));
+                }
+            }
             let permit = acquire().await?;
             let complete = client
                 .complete_multipart_upload()

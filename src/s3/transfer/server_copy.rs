@@ -933,6 +933,9 @@ impl Engine {
             slot.run(copy.name_version(&self.client, source)).await?;
         }
         if source.size > self.copy_request_limit(source.size) {
+            if self.options.is_tigris() && source.version.is_none() {
+                copy.check_last(source_bucket, &source.key, &self.options.bucket);
+            }
             let selected_tags = if self.args.storage.metadata.tags {
                 Some(
                     self.selected_tags(source_bucket, &source.key, &source_head, false)

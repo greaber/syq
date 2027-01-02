@@ -1016,6 +1016,14 @@ async fn connect_with(
             every: options.headers.clone(),
             write: options.write_headers.clone(),
         });
+    if options.is_tigris() && options.route != super::Route::Download {
+        // It reports success, and stores what anyone can read without the key.
+        let mut headers = options.headers_for("PUT", []);
+        anyhow::ensure!(
+            !headers.any(|header| header.0.starts_with("x-amz-server-side-encryption-customer-")),
+            "Tigris ignores customer-provided encryption keys, so syq doesn't send any there; remove these headers, or encrypt the files before you upload them"
+        );
+    }
     if options.is_google() {
         let method = match options.route {
             super::Route::Download => "GET",
