@@ -218,9 +218,11 @@ a time over a new connection. If a round trip takes 20 ms or more, syq sends
 such files a second time once all files are under way, and then mostly over a
 connection that has carried a file before. That can save a second at the end of
 a copy. The attempt that is answered first counts, and syq ends the other one.
-This is only for files that the destination doesn't have, with the default,
-`--if-exists update`, at services that are known to store only one of the two:
-AWS, Cloudflare R2, Google Cloud Storage and Tigris. It needs Linux.
+This is only for files of at least 64 KiB that the destination doesn't have, with
+the default, `--if-exists update`. It needs Linux, and a service that is known
+to store only one of the two: AWS, Cloudflare R2, Tigris, or Google Cloud
+Storage without headers of your own. Tigris makes sure of that only within one
+region.
 
 An upload that syq sends more than once, such as with a second attempt or after
 a broken connection, can arrive twice, and the second time after the copy. The
