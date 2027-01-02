@@ -267,6 +267,11 @@ impl Wide {
         self.next.is_none() && self.names.len() == 0
     }
 
+    /// How many names are left for later parts.
+    pub fn left(&self) -> usize {
+        self.names.len()
+    }
+
     fn set_names(&mut self, names: Vec<RootDirectoryEntry>) {
         self.room = names.capacity();
         self.names = names.into_iter();

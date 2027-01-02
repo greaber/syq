@@ -123,6 +123,7 @@ mod tls;
 mod transfer;
 mod transfer_observations;
 mod transfer_tuning;
+mod tree_digest;
 pub mod tune;
 mod unexpected;
 mod update;
