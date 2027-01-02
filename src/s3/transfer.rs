@@ -3179,6 +3179,9 @@ impl Engine {
             UploadPreparation::Finished(outcome) => Ok(outcome),
             UploadPreparation::Ready(mut again) => {
                 again.looked_for = true;
+                if let Some(update) = &mut again.metadata_update {
+                    update.look_in_any_case();
+                }
                 match self.send_upload(*again).await? {
                     Sent::Stored(outcome) => Ok(outcome),
                     Sent::Refused(refused) => Box::pin(self.settle_refused(*refused)).await,

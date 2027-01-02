@@ -291,6 +291,47 @@ fn a_move_looks_for_what_a_slow_request_has_stored() {
     });
 }
 
+/// What is to be sent once more can be there by then, and only need another time. A move also looks
+/// for that.
+#[test]
+fn a_move_looks_for_what_only_needs_other_metadata_after_all() {
+    fn twin_slowly(state: &mut State) {
+        std::thread::sleep(Duration::from_millis(1100));
+        let mut twin = state.objects[&("backup".to_owned(), "twin".to_owned())].clone();
+        let time = ("x-amz-meta-syq-mtime".to_owned(), "5".to_owned());
+        twin.headers.extend([time]);
+        twin.etag = "\"twin\"".to_owned();
+        state.objects.insert(target(), twin);
+    }
+    for from in [Way::File, Way::OtherService] {
+        let mut case = Case::new(Way::File);
+        std::fs::write(case.temp.path().join("file"), b"small").unwrap();
+        let hashed = ["--integrity-checking", "transfer=blake3"];
+        for (bucket, key) in [("src://backup", "twin"), ("dst://data", "file")] {
+            let output = case.run_to(bucket, key, "cp", &hashed);
+            assert!(output.status.success(), "{}", output_text(&output));
+        }
+        case.from = from;
+        {
+            let mut faults = case.faults();
+            faults.before_put = Some(twin_slowly);
+            faults.before_copy = Some(deleted);
+        }
+        let options = [&["--copy-metadata=mtime"], &hashed[..]].concat();
+        let output = case.run("mv", &options);
+        let label = format!("{from:?} {}", output_text(&output));
+        // Both have happened.
+        let faults = case.faults().clone();
+        assert!(
+            faults.before_put.is_none() && faults.before_copy.is_none(),
+            "{label}"
+        );
+        assert_eq!(output.status.code(), Some(23), "{label}");
+        assert!(label.contains("the object isn't there"), "{label}");
+        assert!(case.source_is_there(), "{label}");
+    }
+}
+
 /// The bytes of an attempt that was for nothing are not counted, and neither are those that an
 /// earlier run sent for it.
 #[test]

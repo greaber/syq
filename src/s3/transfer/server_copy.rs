@@ -1234,7 +1234,9 @@ impl Engine {
         let mut work = self.prepare_copy(job, listed).await?;
         match &mut work {
             CopyPreparation::Relay(relay) => relay.lost = lost,
-            CopyPreparation::Ready(copy) if lost => copy.look_in_any_case(),
+            CopyPreparation::Ready(copy) | CopyPreparation::Metadata(copy) if lost => {
+                copy.look_in_any_case();
+            }
             _ => {}
         }
         // A copy between services that leaves the object as it is has no
