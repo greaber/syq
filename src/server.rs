@@ -397,16 +397,12 @@ pub fn run(local_receiver: bool, hello: Option<Vec<u8>>) -> Result<()> {
         descriptor_session.clone(),
         handed.clone(),
     ));
-    let client_gone = std::sync::atomic::AtomicBool::new(false);
-    let result = serve(
+    let result = serve_client(
         io::Cursor::new(prefix).chain(SkipRepeated {
             inner: io::stdin(),
             repeated,
         }),
-        ClientOutput {
-            inner: io::stdout().lock(),
-            gone: &client_gone,
-        },
+        io::stdout().lock(),
         ServeSession {
             owns_process: true,
             over_ssh: true,
@@ -418,6 +414,22 @@ pub fn run(local_receiver: bool, hello: Option<Vec<u8>>) -> Result<()> {
     );
     close_after_handed(&descriptor_session, &handed, HANDED_END_WAIT);
     crate::process::termination::wait_if_terminating();
+    result
+}
+
+/// Serve a connection whose client may leave before it has read every reply
+/// (`ClientGone`).
+fn serve_client<R: Read + Send + 'static, W: Write>(
+    input: R,
+    output: W,
+    session: ServeSession,
+) -> Result<()> {
+    let client_gone = std::sync::atomic::AtomicBool::new(false);
+    let output = ClientOutput {
+        inner: output,
+        gone: &client_gone,
+    };
+    let result = serve(input, output, session);
     client_gone_result(result, client_gone.load(Relaxed))
 }
 
@@ -440,9 +452,11 @@ fn client_gone_result(result: Result<()>, gone: bool) -> Result<()> {
     }
 }
 
-/// The client closed the control connection before reading every reply,
-/// as a copy does once one endpoint refuses it. The client reports its own
-/// outcome, so the server exits without a message.
+/// The client closed a connection before reading every reply, as a copy does
+/// once one endpoint refuses it, and with the workers that are still starting
+/// when it has finished. The client reports its own outcome, so the server
+/// exits without a message, as does the process that handed the connection
+/// to it.
 #[derive(Debug)]
 pub(crate) struct ClientGone;
 
@@ -452,7 +466,7 @@ impl std::fmt::Display for ClientGone {
     }
 }
 
-/// The control connection's output, noting when the client stops reading it.
+/// A connection's output, noting when the client stops reading it.
 struct ClientOutput<'a, W> {
     inner: W,
     gone: &'a std::sync::atomic::AtomicBool,
@@ -621,7 +635,7 @@ pub(crate) fn serve_handed_restricted(
             "SSH worker Hello timed out",
         );
         let descriptor_session = checker.connection_session();
-        let result = serve(
+        let result = serve_client(
             reader,
             output,
             ServeSession {
@@ -910,12 +924,12 @@ fn serve_handed(
     #[cfg(debug_assertions)]
     record_handed_connection_for_test();
     match transport {
-        crate::descriptor_broker::HandedTransport::Pipes { input, output } => serve(
+        crate::descriptor_broker::HandedTransport::Pipes { input, output } => serve_client(
             io::Cursor::new(prefix).chain(input),
             output,
             ServeSession::new(descriptor_session),
         ),
-        crate::descriptor_broker::HandedTransport::Socket(socket) => serve(
+        crate::descriptor_broker::HandedTransport::Socket(socket) => serve_client(
             socket.try_clone()?,
             socket.try_clone()?,
             ServeSession {
@@ -1009,18 +1023,14 @@ fn run_restricted(checker: Checker, watch: crate::restricted::RevocationWatch) -
             .context("take the copy's input")?,
     );
     crate::sys::enlarge_ssh_pipe(&input);
-    let client_gone = std::sync::atomic::AtomicBool::new(false);
-    let result = serve(
+    let result = serve_client(
         HandshakeReader::starting(
             input,
             pending.clone(),
             (RESTRICTED_START_TIMEOUT, RESTRICTED_HELLO_TIMEOUT),
             "return channel exchange timed out",
         ),
-        ClientOutput {
-            inner: io::stdout().lock(),
-            gone: &client_gone,
-        },
+        io::stdout().lock(),
         ServeSession {
             owns_process,
             handshake_pending: Some(pending),
@@ -1041,7 +1051,7 @@ fn run_restricted(checker: Checker, watch: crate::restricted::RevocationWatch) -
     // The workers' broker listens for termination signals to remove its
     // directory; one arriving now ends the process by that signal.
     crate::process::termination::wait_if_terminating();
-    client_gone_result(result, client_gone.load(Relaxed))
+    result
 }
 
 /// An authenticated channel of a copy approved here, served under
