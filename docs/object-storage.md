@@ -215,10 +215,11 @@ this is about files in a single request.
 An upload that syq sends more than once, such as with a second attempt or after
 a broken connection, can arrive twice, and the second time after the copy. The
 contents are the same. But they replace what someone has stored there since, or
-bring back an object that someone has deleted. That can also have been your own
-next command, such as `syq rm` within seconds. If you still have the newer file,
-the next copy puts it right, unless a comparison such as `--compare=size` misses
-the difference. Anything else is lost then, and syq can't notice it. A versioned
+bring back an object that someone has deleted, such as a lock made with
+`--as-new` that was just released. That can also have been your own next
+command, such as `syq rm` within seconds. If you still have the newer file, the
+next copy puts it right, unless a comparison such as `--compare=size` misses the
+difference. Anything else is lost then, and syq can't notice it. A versioned
 bucket keeps one more version. At Backblaze B2, the upload that began last
 counts, so a late one replaces nothing newer.
 
