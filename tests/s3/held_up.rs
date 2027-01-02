@@ -194,7 +194,10 @@ pub(super) fn serve(
                 if slow && fault == "held-up-slow-line" {
                     thread::sleep(Duration::from_secs(13) / pieces as u32);
                 }
-                socket.read_exact(piece).unwrap();
+                // Another attempt at it can be answered first.
+                if socket.read_exact(piece).is_err() {
+                    return;
+                }
             }
             let moment = Duration::from_millis(300);
             let silent = slow && fault == "held-up-silent";
@@ -207,7 +210,10 @@ pub(super) fn serve(
             let part = target.split("partNumber=").nth(1).unwrap();
             let part: usize = part.split('&').next().unwrap().parse().unwrap();
             let mut body = vec![0; headers["content-length"].parse().unwrap()];
-            socket.read_exact(&mut body).unwrap();
+            // The other try can be answered first.
+            if socket.read_exact(&mut body).is_err() {
+                return;
+            }
             assert!(body == data((part - 1) * PART, PART), "{target}");
             let third = part == STUCK && gate.1.load(Ordering::SeqCst);
             if stuck(part, gate) {
@@ -322,10 +328,16 @@ pub(super) fn serve(
             let etag = vec![("ETag".into(), format!("\"part-{part}{held}\""))];
             reply(socket, 200, &etag, b"", false);
         }
-        "POST" if fault == "held-up-silent" => xml(
-            socket,
-            "<CompleteMultipartUploadResult><ETag>done</ETag></CompleteMultipartUploadResult>",
-        ),
+        "POST" if fault == "held-up-silent" => {
+            // What nobody has read would end the connection with a reset, and the answer with it.
+            let parts = headers.get("content-length");
+            let parts = parts.map_or(0, |length| length.parse().unwrap());
+            socket.read_exact(&mut vec![0; parts]).unwrap();
+            xml(
+                socket,
+                "<CompleteMultipartUploadResult><ETag>done</ETag></CompleteMultipartUploadResult>",
+            )
+        }
         "POST" => {
             let mut parts = vec![0; headers["content-length"].parse().unwrap()];
             socket.read_exact(&mut parts).unwrap();
@@ -569,7 +581,6 @@ fn a_stream_accepted_before_it_was_sent_fails() {
 
 /// A service that refuses a new file once something has its name can get another attempt beside
 /// one that it does not answer. Then the first one does no harm, however late it is.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_new_file_that_is_not_answered_comes_twice_and_is_stored_once() {
     let temp = crate::test_support::tempdir().unwrap();
@@ -603,7 +614,6 @@ fn a_new_file_that_is_not_answered_comes_twice_and_is_stored_once() {
 
 /// A large file that gets stuck has another attempt beside it. Once that has sent all, only its
 /// answer counts. The old connection still has most of the file, and knows of it.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_file_that_was_replaced_and_is_not_answered_comes_again() {
     let temp = crate::test_support::tempdir().unwrap();
@@ -656,7 +666,6 @@ fn stalls(fault: &'static str, prepare: impl Fn(&Path, &mut Command)) -> (Vec<St
     let stalled = &records.last().unwrap()["timings"]["stalled_ms"];
     (said, stalled.as_u64().unwrap())
 }
-#[cfg(target_os = "linux")]
 fn is_told(said: &[String], stalled_ms: u64) {
     assert!(
         (11_000..17_000).contains(&stalled_ms),
@@ -670,7 +679,6 @@ fn is_told(said: &[String], stalled_ms: u64) {
 }
 
 /// However small it is.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_file_that_the_service_does_not_answer_is_a_stall() {
     let (said, stalled_ms) = stalls("held-up-silent", |temp, command| {
@@ -680,7 +688,6 @@ fn a_file_that_the_service_does_not_answer_is_a_stall() {
     is_told(&said, stalled_ms);
 }
 /// Also if there is nothing in it.
-#[cfg(target_os = "linux")]
 #[test]
 fn an_empty_file_that_the_service_does_not_answer_is_a_stall() {
     let (said, stalled_ms) = stalls("held-up-silent", |temp, command| {
@@ -690,7 +697,6 @@ fn an_empty_file_that_the_service_does_not_answer_is_a_stall() {
     is_told(&said, stalled_ms);
 }
 /// A second try gets no answer either. It is the same part.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_part_of_a_stream_that_the_service_does_not_answer_is_a_stall() {
     let (said, stalled_ms) = stalls("held-up-silent", |temp, command| {
@@ -704,7 +710,6 @@ fn a_part_of_a_stream_that_the_service_does_not_answer_is_a_stall() {
 
 /// A connection that got stuck before, and was replaced by a second try, still has data that
 /// nobody takes.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_connection_that_was_given_up_does_not_hide_a_stall() {
     let (said, stalled_ms) = stalls("held-up-silent", |temp, command| {
@@ -724,7 +729,9 @@ fn a_connection_that_was_given_up_does_not_hide_a_stall() {
 #[test]
 fn a_slow_line_is_no_stall() {
     let (said, stalled_ms) = stalls("held-up-slow-line", |temp, command| {
-        std::fs::write(temp.join("slow"), vec![0; 1 << 20]).unwrap();
+        // macOS takes some megabytes for a service before that reads them, and confirms them.
+        let size = if cfg!(target_os = "linux") { 1 } else { 7 };
+        std::fs::write(temp.join("slow"), vec![0; size << 20]).unwrap();
         command.args(["slow", "--to", "s3://bucket", "--as", "slow"]);
     });
     assert_eq!((said, stalled_ms), (vec![], 0));

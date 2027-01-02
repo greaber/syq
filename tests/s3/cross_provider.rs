@@ -285,6 +285,8 @@ struct Faults {
     /// CompleteMultipartUpload, and copies inside the store.
     lose_completions: usize,
     lose_copies: usize,
+    /// So many PutObject are carried out, and not answered while their connections are open.
+    silent_puts: usize,
     /// Copies inside the store wait until this is set, and are then refused.
     hold_copy: Option<Arc<AtomicBool>>,
     /// Objects may not be deleted.
@@ -1521,6 +1523,10 @@ fn serve_store(
                 state.objects.insert(id, object);
             }
             drop(state);
+            if lose(&mut faults.lock().unwrap().silent_puts) {
+                let _ = socket.read(&mut [0]);
+                return;
+            }
             reply(&mut socket, 200, &[("ETag".into(), etag)], b"", false);
         }
         "POST" if query.contains_key("uploads") => {

@@ -236,7 +236,7 @@ impl Socket {
     /// Whether the other end has confirmed all that was written to it, as far as the system
     /// tells.
     pub fn is_confirmed(&self) -> bool {
-        cfg!(target_os = "linux") && self.unconfirmed() == Some(0)
+        self.unconfirmed() == Some(0)
     }
     /// How sending goes, while there is something to send.
     pub fn sending(&self) -> Option<Sending> {
@@ -251,36 +251,41 @@ impl Socket {
     pub fn written(&self) -> u64 {
         self.0.written.load(Relaxed)
     }
+    /// Whether this is the same connection as the `other`.
+    pub fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
     /// How many bytes have come from there.
     pub fn received(&self) -> u64 {
         self.0.received.load(Relaxed)
     }
-    /// End the connection with a reset, as nothing has moved on it for long. False if an answer
-    /// has just come, whether it was read yet or not. Before, so many bytes had been `received`.
+    /// Whether an answer has begun to come, read yet or not, since so many bytes had been
+    /// `received`.
+    pub fn hears(&self, received: u64) -> bool {
+        let socket = self.0.socket.lock().unwrap();
+        let Some(socket) = *socket else { return false };
+        let mut unread: libc::c_int = 0;
+        let told = unsafe { libc::ioctl(socket, libc::FIONREAD, &raw mut unread) };
+        told == 0 && unread > 0 || self.received() != received
+    }
+    /// [`Self::reset`] it, as nothing has moved on it for long. False if it [hears](Self::hears)
+    /// something after all.
+    pub fn give_up(&self, received: u64) -> bool {
+        let hears = self.hears(received);
+        if !hears {
+            self.reset();
+        }
+        !hears
+    }
+    /// End the connection with a reset.
     ///
     /// Otherwise, connections are closed as usual. The system would then go on sending what it has,
     /// for minutes if need be. The service could have all of a part, and take it instead of the one
     /// that came after that, or store a file after the copy has ended. Nothing else can use the
     /// connection, since its one request has no answer.
-    pub fn give_up(&self, received: u64) -> bool {
-        let socket = self.0.socket.lock().unwrap();
-        let Some(socket) = *socket else { return true };
-        let mut unread: libc::c_int = 0;
-        let told = unsafe { libc::ioctl(socket, libc::FIONREAD, &raw mut unread) };
-        if told == 0 && unread > 0 || self.received() != received {
-            return false;
-        }
-        self.end_with_reset(socket);
-        true
-    }
-    /// The same, whatever has come.
     pub fn reset(&self) {
         let socket = self.0.socket.lock().unwrap();
-        if let Some(socket) = *socket {
-            self.end_with_reset(socket);
-        }
-    }
-    fn end_with_reset(&self, socket: RawFd) {
+        let Some(socket) = *socket else { return };
         // The goodbye of TLS would otherwise wait until there is room for it.
         self.0.given_up.store(true, Relaxed);
         let reset = libc::linger {
@@ -298,7 +303,7 @@ impl Socket {
             );
         }
     }
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(test)]
     pub fn is_given_up(&self) -> bool {
         self.0.given_up.load(Relaxed)
     }

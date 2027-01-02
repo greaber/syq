@@ -419,6 +419,10 @@ fn a_part_has_as_long_as_is_usual_there_and_longer_each_time() {
     assert_eq!(limits(8 * MIB), [400, 400, 400, 400, 400, 400, 1200]);
     add(32, 8 * MIB, 500);
     assert_eq!(limits(8 * MIB), [1200; 7]);
+    // Many of another size change nothing, and the most alike tell what is usual.
+    add(40, 4096, 1);
+    assert_eq!(limits(8 * MIB), [1200; 7]);
+    assert_eq!(limits(4096)[0], 30);
     // The last try has as long as any.
     let doubled = |failed, last| {
         let part = upload_try((failed, last), Next::Retries, async { Doubled::current() });
@@ -426,6 +430,30 @@ fn a_part_has_as_long_as_is_usual_there_and_longer_each_time() {
     };
     assert_eq!(doubled(3, false), Some(Doubled(3)));
     assert_eq!(doubled(0, true), Some(Doubled(u32::MAX)));
+}
+
+/// What is known of a size counts, however much there is of those next to it. They only help if
+/// there is little, and larger ones first.
+#[test]
+fn what_is_usual_for_a_size_is_not_that_of_its_neighbors() {
+    const KIB: u64 = 1 << 10;
+    let answers = Answers::default();
+    let add = |times, length, ms| {
+        for _ in 0..times {
+            answers.add(length, Duration::from_millis(ms));
+        }
+    };
+    let usual = |length| answers.usual(length).map(|usual| usual.as_millis());
+    add(40, 64 * KIB, 100);
+    assert_eq!(usual(128 * KIB), Some(100));
+    assert_eq!(usual(129 * KIB), None);
+    add(40, 128 * KIB, 600);
+    assert_eq!(usual(128 * KIB), Some(600));
+    assert_eq!(usual(100 * KIB), Some(100));
+    assert_eq!(usual(256 * KIB), Some(600));
+    assert_eq!(usual(32 * KIB), Some(100));
+    add(5, 32 * KIB, 20);
+    assert_eq!(usual(32 * KIB), Some(20));
 }
 
 /// Parts that a proxy takes at once and sends on slowly, so that they all wait for each other.
@@ -1058,33 +1086,40 @@ fn larger_uploads_to_aws_are_announced() {
 }
 
 /// The contents of an upload follow at once, also if the service says that it expects them. That
-/// is not its answer, and the connection goes on.
+/// is not its answer.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_go_ahead_is_no_answer() {
     const SIZE: usize = 3 << 20;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/bucket/object", listener.local_addr().unwrap());
-    let server = thread::spawn(move || {
-        let (mut connection, _) = listener.accept().unwrap();
-        // It may say so before or after it has all, or not at all.
-        for (before, after) in [(true, false), (false, true), (false, false)] {
-            let head = request(&mut connection).unwrap().to_ascii_lowercase();
+    let address = listener.local_addr().unwrap();
+    let serve = |mut connection: std::net::TcpStream| {
+        while let Some(head) = request(&mut connection) {
+            let head = head.to_ascii_lowercase();
             assert!(head.contains("\r\nexpect: 100-continue\r\n"), "{head}");
-            let go_ahead = b"HTTP/1.1 100 Continue\r\n\r\n";
-            if before {
-                connection.write_all(go_ahead).unwrap();
-            }
+            // It may say so before or after it has all, or not at all.
+            let go_ahead = |connection: &mut std::net::TcpStream, when: &str| {
+                if head.starts_with(&format!("put /{when} ")) {
+                    connection
+                        .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                        .unwrap();
+                }
+            };
+            go_ahead(&mut connection, "before");
             connection.read_exact(&mut vec![0; SIZE]).unwrap();
-            if after {
-                connection.write_all(go_ahead).unwrap();
-            }
+            go_ahead(&mut connection, "after");
             let answer = b"HTTP/1.1 200 OK\r\nETag: x\r\nContent-Length: 0\r\n\r\n";
             connection.write_all(answer).unwrap();
         }
+    };
+    // The next upload opens a connection of its own if the last one is not free by then.
+    thread::spawn(move || {
+        for connection in listener.incoming() {
+            thread::spawn(move || serve(connection.unwrap()));
+        }
     });
     let client = http_client();
-    for _ in 0..3 {
-        let upload = http::Request::put(&url)
+    for when in ["before", "after", "never"] {
+        let upload = http::Request::put(format!("http://{address}/{when}"))
             .header("content-length", SIZE)
             .header("expect", "100-continue")
             .body(SdkBody::from(vec![0; SIZE]))
@@ -1094,7 +1129,112 @@ async fn a_go_ahead_is_no_answer() {
         assert_eq!(answer.status().as_u16(), 200);
         assert_eq!(answer.headers().get("etag"), Some("x"));
     }
-    server.join().unwrap();
+}
+
+/// A service that says on `comes` when it has the head of a request. It reads the rest and answers
+/// when it may, and says so as well.
+struct Asked {
+    address: std::net::SocketAddr,
+    comes: tokio::sync::mpsc::UnboundedReceiver<()>,
+    may: std::sync::mpsc::Sender<()>,
+}
+impl Asked {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (came, comes) = tokio::sync::mpsc::unbounded_channel();
+        let (may, answers) = std::sync::mpsc::channel::<()>();
+        let answers = Arc::new(Mutex::new(answers));
+        thread::spawn(move || {
+            for connection in listener.incoming() {
+                let (came, answers) = (came.clone(), answers.clone());
+                let mut connection = connection.unwrap();
+                thread::spawn(move || {
+                    while let Some(head) = request(&mut connection) {
+                        came.send(()).unwrap();
+                        answers.lock().unwrap().recv().unwrap();
+                        let length = head.to_ascii_lowercase();
+                        let length = length.split("content-length: ").nth(1).unwrap();
+                        let length = length.split('\r').next().unwrap().parse().unwrap();
+                        connection.read_exact(&mut vec![0; length]).unwrap();
+                        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                        connection.write_all(answer).unwrap();
+                        came.send(()).unwrap();
+                    }
+                });
+            }
+        });
+        Self {
+            address,
+            comes,
+            may,
+        }
+    }
+    fn put(&self, size: usize) -> HttpRequest {
+        let put = http::Request::put(format!("http://{}/bucket/object", self.address));
+        let put = put.header("content-length", size);
+        HttpRequest::try_from(put.body(SdkBody::from(vec![0; size])).unwrap()).unwrap()
+    }
+    async fn came(&mut self) {
+        self.comes.recv().await.unwrap();
+    }
+}
+/// Until all of these are at the other end.
+async fn are_there(tries: &crate::s3::stall::Tries) {
+    while !tries.are_there() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// An attempt at an upload can have its answer, and its connection the next request, before anybody
+/// knows that it is over. Then the other attempt does not end that connection, though nobody has
+/// looked before what came on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_that_goes_on_is_not_cut() {
+    use crate::s3::stall;
+    let mut service = Asked::start();
+    let client = http_client();
+    let tries = stall::Tries::default();
+    let mut first = service.put(100);
+    let in_flight = stall::in_flight(&mut first, Some(tries.clone()));
+    let first = tokio::spawn(connector(&client).call(first));
+    service.came().await;
+    service.may.send(()).unwrap();
+    service.came().await;
+    first.await.unwrap().unwrap();
+    // Until the connection is free.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // More than it takes at once.
+    let next = tokio::spawn(connector(&client).call(service.put(32 << 20)));
+    service.came().await;
+    tries.end_rest();
+    drop(in_flight);
+    service.may.send(()).unwrap();
+    next.await.unwrap().unwrap();
+}
+
+/// An attempt is not given up if its answer has come, though nobody has looked at that yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_attempt_is_not_cut_once_its_answer_is_there() {
+    use crate::s3::stall;
+    let mut service = Asked::start();
+    let tries = stall::Tries::default();
+    let mut first = service.put(100);
+    let _in_flight = stall::in_flight(&mut first, Some(tries.clone()));
+    let client = http_client();
+    let first = connector(&client).call(first);
+    tokio::pin!(first);
+    tokio::select! {
+        _ = &mut first => panic!("it has no answer"),
+        () = service.came() => {}
+    }
+    are_there(&tries).await;
+    service.may.send(()).unwrap();
+    service.came().await;
+    // It may be on its way from the system to the count of what has come.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(tries.hear());
+    assert_eq!(first.await.unwrap().status().as_u16(), 200);
 }
 
 /// Plain HTTP S3 requests must not trigger system certificate loading, while

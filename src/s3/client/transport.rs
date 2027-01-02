@@ -40,7 +40,7 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
 };
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     error::Error,
     future::Future,
     net::SocketAddr,
@@ -256,10 +256,7 @@ impl HttpClient for Transport {
     }
 }
 impl HttpConnector for Transport {
-    fn call(&self, mut request: HttpRequest) -> HttpConnectorFuture {
-        if let Some(doubled) = Doubled::current() {
-            request.add_extension(doubled);
-        }
+    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
         self.send(request, Pool::current())
     }
 }
@@ -273,14 +270,18 @@ impl Transport {
         };
         say_empty(&mut request);
         announce(&mut request);
-        if is_part(&request) {
-            let doubled = request.extensions().get().copied();
+        // At a helper, the request tells it. Only there, this also ends whole files.
+        let told = request.extensions().get::<Doubled>().copied();
+        let is_part = is_part(&request);
+        if is_part || told.is_some() {
+            let doubled = told.or_else(Doubled::current);
             let length = super::path::content_length(request.headers());
             request.extensions_mut().insert(Patience {
                 // Without that, nothing sends it again.
                 doubled: doubled.unwrap_or(Doubled(u32::MAX)),
                 length: length.unwrap_or_default(),
                 answers: self.answers.clone(),
+                is_part,
             });
         }
         // A copy can prune through this client too. Keep deletion
@@ -401,7 +402,7 @@ impl Body for Uploading {
 }
 
 /// Whether it sends a part of an object, and not one that the service has already.
-fn is_part(request: &http::Request<SdkBody>) -> bool {
+pub(super) fn is_part(request: &http::Request<SdkBody>) -> bool {
     let (query, headers) = (request.uri().query().unwrap_or_default(), request.headers());
     let mut query = url::form_urlencoded::parse(query.as_bytes());
     let copies = ["x-amz-copy-source", "x-goog-copy-source"];
@@ -448,26 +449,45 @@ impl Doubled {
 
 /// How many bytes the last uploads had, and how long the service has taken to answer them. For
 /// parts, that is since a connection has taken all of them. One without an answer counts like one
-/// that took as long.
+/// that took as long. Many tiny ones must not push out what is known of larger ones, so there are
+/// the last ones of each [`size`].
 #[derive(Debug, Default)]
-pub(in crate::s3) struct Answers(Mutex<VecDeque<(u64, Duration)>>);
+pub(in crate::s3) struct Answers(Mutex<BTreeMap<u32, VecDeque<(u64, Duration)>>>);
+/// So many of them.
+const LAST: usize = 32;
+/// So many tell what is usual. If there are fewer of one size, others of about that size help.
+const ENOUGH: usize = 8;
+/// The power of two that `length` has reached.
+fn size(length: u64) -> u32 {
+    length.checked_ilog2().unwrap_or_default()
+}
 /// A part has so many times as long as is usual, if that is more than [`PART_TIMEOUT`].
 const WAITS: u32 = 4;
 impl Answers {
     pub fn add(&self, length: u64, took: Duration) {
-        let mut last = self.0.lock().unwrap();
-        if last.len() == 32 {
+        let mut sizes = self.0.lock().unwrap();
+        let last = sizes.entry(size(length)).or_default();
+        if last.len() == LAST {
             last.pop_front();
         }
         last.push_back((length, took));
     }
     /// How long it usually takes for one of `length` bytes, as far as anybody knows. A proxy can
     /// have many, and still be sending them on. It is done with a much shorter one long before, so
-    /// that tells nothing.
+    /// that tells nothing. Larger ones take rather longer, and so come before smaller ones.
     pub fn usual(&self, length: u64) -> Option<Duration> {
-        let last = self.0.lock().unwrap();
-        let alike = last.iter().filter(|(other, _)| *other >= length / 2);
-        let mut took: Vec<_> = alike.map(|(_, took)| *took).collect();
+        let (own, least) = (size(length), length / 2);
+        let sizes = self.0.lock().unwrap();
+        let of = |size: u32| sizes.get(&size).into_iter().flatten().rev();
+        let mut took: Vec<_> = of(own).map(|(_, took)| *took).collect();
+        let larger = sizes
+            .range(own + 2..)
+            .flat_map(|(_, last)| last.iter().rev());
+        let others = of(own + 1).chain(of(own.wrapping_sub(1))).chain(larger);
+        let others = others.filter(|(other, _)| *other >= least);
+        let missing = ENOUGH.saturating_sub(took.len());
+        took.extend(others.take(missing).map(|(_, took)| *took));
+        drop(sizes);
         took.sort_unstable();
         took.get(took.len() / 2).copied()
     }
@@ -489,6 +509,8 @@ struct Patience {
     doubled: Doubled,
     length: u64,
     answers: Arc<Answers>,
+    /// It is not a whole file. That has as long as it takes until the service has all of it.
+    is_part: bool,
 }
 /// How often syq looks whether a part moves.
 const LOOKS: Duration = Duration::from_secs(5);
@@ -522,8 +544,10 @@ impl Patience {
             let (limit, error) = if there {
                 let limit = self.answers.limit(self.length, self.doubled);
                 (limit, NoAnswer::After(waited))
-            } else {
+            } else if self.is_part {
                 (STUCK_TIMEOUT, NoAnswer::Stuck)
+            } else {
+                continue;
             };
             let gives_up = || socket.is_none_or(|socket| socket.give_up(received));
             if waited >= limit && gives_up() {
@@ -580,10 +604,12 @@ fn ask(
     }
     let patience_for_part = parts.extensions.get::<Patience>().cloned();
     let is_part = patience_for_part.is_some();
+    // Nothing asks for an empty body.
+    let whole = body.is_end_stream().then(Instant::now);
     let upload = (is_long || is_part || in_flight.is_some() && !at_once).then(|| {
         Arc::new(Upload {
             left: length.unwrap_or(u64::MAX).into(),
-            whole: OnceLock::new(),
+            whole: whole.map_or_else(OnceLock::new, OnceLock::from),
             waits: false.into(),
             refused: false.into(),
         })

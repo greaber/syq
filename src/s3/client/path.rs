@@ -95,7 +95,7 @@ struct Connector {
 // that value before contacting storage, preserving any signed namesake.
 const POOL: &str = "syq-pool";
 
-/// A part also says how long to wait for its answer.
+/// A part also says how long to wait for its answer, and so does a file that may fail.
 fn push_pool(headers: &mut http::HeaderMap, pool: Pool, doubled: Option<Doubled>) {
     let value = match pool {
         Pool::Usual => "usual",
@@ -154,17 +154,18 @@ fn receive_held(mut response: HttpResponse) -> HttpResponse {
 }
 
 impl HttpConnector for Connector {
-    fn call(&self, mut request: HttpRequest) -> HttpConnectorFuture {
+    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
         let channel = self.channel.clone();
         let queue = self.queue.clone();
         let pool = Pool::current();
-        if let Some(doubled) = Doubled::current() {
-            request.add_extension(doubled);
-        }
+        let (doubled, whole) = (Doubled::current(), tuning::helper_sees());
         HttpConnectorFuture::new(async move {
-            let request = request
+            let mut request = request
                 .try_into_http1x()
                 .map_err(|e| ConnectorError::user(e.into()))?;
+            if let Some(doubled) = doubled.filter(|_| whole || transport::is_part(&request)) {
+                request.extensions_mut().insert(doubled);
+            }
             let queue = queue.filter(|_| bulk::eligible(&request, pool));
             let _ticket = queue.as_ref().map(bulk::Queue::enter);
             if let Some(queue) = queue.as_ref().filter(|queue| queue.busy()) {

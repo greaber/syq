@@ -126,8 +126,9 @@ With the default of 10, one request can keep retrying for several minutes if the
 service stops answering. A request other than an upload counts as failed, and is
 retried, when the service sends nothing for 60 seconds; a copy inside the
 service, or the request that completes a multipart upload, may take 10 minutes
-to answer. The service may take any time to answer an upload in a single
-request, except for some [new files](#late-uploads). That one is retried if its
+to answer. How long the service may take to answer a file in a single request
+depends on [how others do](#late-uploads). It may take any time for a stream or
+a copy between services that goes in one. Any upload is retried if its
 connection is dead, for example because your computer changed networks. That can
 take a quarter of an hour to notice; if you don't want to wait, interrupt the
 copy and rerun the command. If the service accepts a connection, but doesn't go
@@ -146,8 +147,8 @@ It also sends a part again if none of its data moves for 5 minutes. If the
 service never answers, the copy fails after about 40 minutes to a little over an
 hour, or after several hours if it usually takes minutes to answer.
 
-Some proxies take parts whole and send them on slowly. If one needs more than 20
-minutes for all parts that are on their way, [fewer requests at
+Some proxies take files and parts whole and send them on slowly. If one needs
+more than 20 minutes for all that is on its way, [fewer requests at
 once](tuning.md#s3-copies) help.
 
 If requests keep failing for about 10 seconds and none succeeds meanwhile, syq
@@ -166,11 +167,11 @@ proxy on the way to it, or the answers are late on their way back:
 syq: no S3 request has succeeded for 10 s: all data of 1 upload was sent and confirmed, but there is no answer yet
 ```
 
-syq can't be sure of that on macOS, through an SSH helper, or while a slow
-connection is still sending. It then tells you once large uploads have waited a
-minute for an answer. After one of these messages, you see another only if the
-copy gets further and then stops once more, and no more than five in all.
-`--quiet` turns them off.
+syq can't be sure of that through an SSH helper, or while a slow connection is
+still sending. It then tells you once large uploads have waited a minute for an
+answer. After one of these messages, you see another only if the copy gets
+further and then stops once more, and no more than five in all. `--quiet` turns
+them off.
 
 With `--stats`, the copy ends with a line such as `stalled: 41 s` if it stood
 still like that. It adds up the time of all such stalls, but not of waits for
@@ -198,36 +199,40 @@ these parts, syq sends them again, twice at most.
 
 <a id="late-uploads"></a>
 
-Now and then, a service has all of a file but never answers. If a copy to AWS,
-Cloudflare R2, Google Cloud Storage or Tigris only waits for such files, syq may
-send them a second time: after four times as long as usual, and at least a
-second, or after 5 seconds if it doesn't know what's usual. If there's still no
-answer, the file counts as failed after as long as a [part](#retries), and the
-usual retries follow. With `--s3-retries 0`, it fails for good.
+Now and then, a service has all of a file but never answers. If a copy only
+waits for such files, syq may send them a second time: after four times as long
+as usual, and at least a second, or after 5 seconds if it doesn't know what's
+usual. If there's still no answer, the file counts as failed after as long as a
+[part](#retries), and the usual retries follow. With `--s3-retries 0`, it fails
+for good.
 
-A service far away can also hold some files up, by taking only little of them at a
-time over a new connection. If a round trip takes 20 ms or more, syq sends such
-files a second time once all files are under way, and then mostly over a
-connection that has carried a file before. That can save a second at the end of a
-copy. The attempt that is answered first counts, and syq ends the other one.
+With `--if-exists update-if-older`, `--copy-if`, `--auth-from` or an SSH helper,
+there is no second attempt, but the file can fail and be retried. Small files
+through a helper can share a request or a connection, and then wait for their
+answer without a limit. So do all files with `--if-exists error`, `--as-new` or
+`--into-new`, streams, and copies between services. All this is about what goes
+in a single request.
 
-This is only for files that the destination doesn't have and that take a single
-request, with the default, `--if-exists update`. They must have at least 64 KiB,
-unless they're among the few small files that syq [sends without asking
-first](#filesystem-differences). It needs Linux, and isn't used with
-`--copy-if`, `--as-new`, `--into-new`, `--auth-from`, an SSH helper, or headers
-of your own for Google. All other files wait for their answer without a limit.
+A service far away can also hold some files up, by taking only little of them at
+a time over a new connection. If a round trip takes 20 ms or more, syq sends
+such files a second time once all files are under way, and then mostly over a
+connection that has carried a file before. That can save a second at the end of
+a copy. The attempt that is answered first counts, and syq ends the other one.
+This is only for files of at least 64 KiB that the destination doesn't have, with
+the default, `--if-exists update`. It needs Linux, and a service that is known
+to store only one of the two: AWS, Cloudflare R2, Tigris, or Google Cloud
+Storage without headers of your own. Tigris makes sure of that only within one
+region.
 
-An upload that syq sends again, for example after a broken connection, can
-arrive twice, and the second time after the copy. It then replaces what someone
-has stored there since, or brings back an object that someone has deleted.
-
-These second attempts hardly add to that, as syq tells the service to store such
-a file only if nothing has its name (`If-None-Match: *`). Tigris checks that
-reliably only within one region. If something has the name by then, which can be
-the first attempt, syq may send the file once more without that condition and
-replace it, like any object that was there before. A versioned bucket keeps one
-more version.
+An upload that syq sends more than once, such as with a second attempt or after
+a broken connection, can arrive twice, and the second time after the copy. The
+contents are the same. But they replace what someone has stored there since, or
+bring back an object that someone has deleted. That can also have been your own
+next command, such as `syq rm` within seconds. If you still have the newer file,
+the next copy puts it right, unless a comparison such as `--compare=size` misses
+the difference. Anything else is lost then, and syq can't notice it. A versioned
+bucket keeps one more version. At Backblaze B2, the upload that began last
+counts, so a late one replaces nothing newer.
 
 There is no limit for second requests that help a file without an answer. What
 files and parts otherwise send twice stays within an eighth of the data, plus

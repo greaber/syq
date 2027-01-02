@@ -554,6 +554,12 @@ impl Ahead {
     }
     /// A connection to `to` took a `round` trip to open, before TLS.
     pub(super) fn connected(self: &Arc<Self>, to: &http::Uri, round: Duration) {
+        // Tests put a service that far away.
+        #[cfg(debug_assertions)]
+        let round = match std::env::var("SYQ_TEST_S3_ROUND_TRIP_MS") {
+            Ok(ms) => Duration::from_millis(ms.parse().expect("SYQ_TEST_S3_ROUND_TRIP_MS")),
+            Err(_) => round,
+        };
         let mut state = self.state.lock().unwrap();
         if let Some(key) = pool_key(to) {
             let (_, count) = state

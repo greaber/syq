@@ -1,16 +1,18 @@
-//! Second attempts at new files that the service does not answer.
+//! Second attempts at files that the service does not answer.
 //!
 //! Services sometimes have all of an upload, and answer it only seconds or minutes later, or
 //! never. Another attempt is answered at once, even at the same file. So once a copy only waits
 //! for such files, which is mostly at its end, they get one beside the first.
 //!
 //! Both bring the same contents. But the first one can still be stored after the second, and even
-//! after the copy has ended, and must not replace what somebody else has written since. So this is
-//! only for files that were not there, and only where the service itself refuses an upload once
-//! something has its name ([`Options::keeps_what_is_there`]). Then at most one of the two is ever
-//! stored. Parts need no such condition (`overdue`).
+//! after the copy has ended, and then replace what somebody else has written since. So can a retry
+//! after a broken connection, but it has to stay rare. So the connection of the other attempt ends
+//! as soon as one is answered. Where that costs nothing, the service itself refuses an upload once
+//! something has its name ([`Options::keeps_what_is_there`]). And a copy that is to keep what is
+//! newer has no second attempts ([`IfSilent`]).
 //!
-//! The same helps with files that a distant service holds up ([`held_up`]).
+//! The same helps with files that a distant service holds up ([`held_up`]). Many more of them go
+//! twice, and only to be faster. So they have to be new, and refused once something has their name.
 use super::{
     super::{
         client::{Answers, Doubled, Next, NoAnswer, PART_TIMEOUT},
@@ -47,6 +49,8 @@ const UNKNOWN: Duration = Duration::from_secs(5);
 const SMALL: u64 = 16 << 20;
 /// How often to look whether the service has a file. Most are done by then.
 const LOOKS: Duration = Duration::from_millis(250);
+/// After so long, an answer that had begun to come is there, or comes no further.
+const COMES: Duration = Duration::from_secs(5);
 /// So many second attempts at a time.
 const MOST: usize = 3;
 
@@ -74,43 +78,75 @@ impl Silent {
 
 type Sent<O, E> = anyhow::Result<Result<O, SdkError<E, HttpResponse>>>;
 
-/// What an upload of a whole file does if something has its name.
+/// What becomes of a whole file that the service has and does not answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::s3) enum IfThere {
-    Replaces,
-    /// The service does not store it then.
-    IsRefused,
-    /// It was refused before, and replaces what is there. Some services only store a file at once,
-    /// and take long to answer. This tells how long.
-    ReplacesAfterRefusal,
+pub(in crate::s3) enum IfSilent {
+    /// It waits for as long as it takes.
+    Waits,
+    /// Only a helper knows the connection to the service. Once that gives the file up, the usual
+    /// retries follow.
+    HelperSees,
+    /// It fails after a while, and the usual retries follow.
+    GoesAgain,
+    /// Before that, it can have a second attempt beside the first.
+    GoesTwice,
+}
+
+tokio::task_local! {
+    static HELPER_SEES: ();
+}
+/// Whether a helper may give up the whole file that the current task sends.
+pub(in crate::s3) fn helper_sees() -> bool {
+    HELPER_SEES.try_with(|()| ()).is_ok()
 }
 
 impl Permit {
-    /// Upload a whole file of `length` bytes with calls of `send`. If it is refused should something
-    /// have its name, it can have a second attempt beside the first. Then what has the name may be
-    /// an earlier attempt at it.
+    /// Upload a whole file of `length` bytes with calls of `send`. If the service then refuses it
+    /// because something has its name, that may be an earlier attempt at it. It always does so if
+    /// the file goes `on_condition`, whatever is there.
     pub async fn upload_file<O, E, F>(
         &self,
         length: u64,
-        if_there: IfThere,
+        if_silent: IfSilent,
+        on_condition: bool,
         send: impl Fn(Report) -> F,
     ) -> Sent<O, E>
     where
         E: ProvideErrorMetadata,
         F: Future<Output = Sent<O, E>>,
     {
-        let (budget, tries) = (&self.turn.budget, stall::Tries::default());
-        let (began, _under_way) = (Instant::now(), budget.file_under_way());
-        let first = TRIES.scope(tries.clone(), self.upload(length, None, &send));
-        tokio::pin!(first);
-        if if_there == IfThere::Replaces {
-            let result = first.await;
-            if matches!(result, Ok(Ok(_))) {
-                budget.carried(length);
+        // All of them count, as each has a connection.
+        let _under_way = self.turn.budget.file_under_way();
+        let result = match if_silent {
+            IfSilent::Waits => self.upload(length, None, &send).await,
+            IfSilent::HelperSees => {
+                let sent = self.upload(length, None, &send);
+                HELPER_SEES.scope((), sent).await
             }
-            return result;
+            IfSilent::GoesAgain => self.upload_watched(length, None, &send).await,
+            IfSilent::GoesTwice => self.upload_watched(length, Some(on_condition), &send).await,
+        };
+        if matches!(result, Ok(Ok(_))) {
+            self.turn.budget.carried(length);
         }
-        let may_end = if_there == IfThere::IsRefused;
+        result
+    }
+    /// The same for one that fails if it gets no answer. If it may go twice, `twice` says whether
+    /// also if it is only [held up](held_up).
+    async fn upload_watched<O, E, F>(
+        &self,
+        length: u64,
+        twice: Option<bool>,
+        send: &impl Fn(Report) -> F,
+    ) -> Sent<O, E>
+    where
+        E: ProvideErrorMetadata,
+        F: Future<Output = Sent<O, E>>,
+    {
+        let (budget, tries) = (&self.turn.budget, stall::Tries::default());
+        let began = Instant::now();
+        let first = TRIES.scope(tries.clone(), self.upload(length, None, send));
+        tokio::pin!(first);
         let mut wait = Wait {
             budget,
             doubled: Doubled::current().unwrap_or(Doubled(u32::MAX)),
@@ -120,8 +156,8 @@ impl Permit {
             missing: began,
             looks: 0,
             first_looks: 0,
-            had_second: !may_end,
-            may_end,
+            has_no_second: twice.is_none(),
+            may_go_beside: twice == Some(true),
         };
         let is_last = wait.next == Next::Nothing;
         let counted = tokio::select! {
@@ -129,13 +165,15 @@ impl Permit {
             result = &mut first => {
                 if matches!(result, Ok(Ok(_))) {
                     budget.new_file_waited(length, Some(wait.at_most()));
-                    budget.carried(length);
                 }
                 return result;
             }
             end = wait.ends() => match end {
                 Ended::SecondBegins(second) => second,
-                Ended::GivenUp(waited) => return given_up(waited),
+                Ended::GivenUp(waited) => {
+                    tries.end_rest();
+                    return given_up(waited);
+                }
             },
         };
         let (has_slot, beside) = (AtomicBool::new(false), counted.beside);
@@ -160,7 +198,7 @@ impl Permit {
         let both = async {
             tokio::pin!(second);
             // This comes before either of them is dropped, however this ends.
-            let _rest = beside.then(|| held_up::EndsRest(&tries));
+            let _rest = held_up::EndsRest(&tries);
             tokio::select! {
                 biased;
                 result = &mut first => match result {
@@ -170,10 +208,7 @@ impl Permit {
                     }
                     // Without a slot, the second one might wait for the one that this one has.
                     Ok(Err(error)) if has_slot.load(Relaxed) && !permanent(&error) => {
-                        ("second", match goes_again(&error) {
-                            true => second.await,
-                            false => or_soon(error, second).await,
-                        })
+                        ("second", or_other(error, second).await)
                     }
                     _ => ("first", result),
                 },
@@ -193,7 +228,7 @@ impl Permit {
                         true => ("first", first.await),
                         false => ("second", Ok(Err(error))),
                     },
-                    Ok(Err(error)) if !permanent(&error) => ("first", or_soon(error, first).await),
+                    Ok(Err(error)) if !permanent(&error) => ("first", or_other(error, first).await),
                     // An error on this side, such as a file that has changed, ends both.
                     _ => ("second", result),
                 },
@@ -215,7 +250,6 @@ impl Permit {
                 _ => Some(wait.at_most()),
             };
             budget.new_file_waited(length, waited);
-            budget.carried(length);
         }
         crate::s3::diagnostics::record(serde_json::json!({
             "phase": "file_sent_twice",
@@ -227,12 +261,17 @@ impl Permit {
         result
     }
 }
-/// This `error` is what came of one attempt at an upload, unless the `other` one was stored. Most
-/// often, that was a moment ago, and its answer comes now. What goes wrong on this side counts more.
-async fn or_soon<O, E>(
+/// This `error` is what came of one attempt at an upload, so it is up to the `other` one. If
+/// something has the name, that is mostly the other one. Then it was stored a moment ago, and its
+/// answer comes now or never. Any other error says nothing about it. What goes wrong on this side
+/// counts more.
+async fn or_other<O, E: ProvideErrorMetadata>(
     error: SdkError<E, HttpResponse>,
     other: impl Future<Output = Sent<O, E>>,
 ) -> Sent<O, E> {
+    if !fails_condition(&error) {
+        return other.await;
+    }
     match tokio::time::timeout(LEAST, other).await {
         Ok(Ok(Err(other))) if !permanent(&other) => Ok(Err(error)),
         Ok(result) => result,
@@ -278,9 +317,10 @@ struct Wait<'a> {
     looks: u32,
     /// How often since the first attempt was there.
     first_looks: u32,
-    had_second: bool,
-    /// Whether it is ever given up, or has a second attempt.
-    may_end: bool,
+    /// Any more, or at all.
+    has_no_second: bool,
+    /// The second attempt can also begin if this one is [held up](held_up).
+    may_go_beside: bool,
 }
 impl Wait<'_> {
     /// The service has had it for at least as long.
@@ -294,10 +334,10 @@ impl Wait<'_> {
     async fn ends(&mut self) -> Ended {
         let mut look = pin!(tokio::time::sleep(LOOKS));
         let mut look_beside = pin!(tokio::time::sleep(held_up::LOOKS));
-        let far = self.budget.is_far();
+        let far = self.may_go_beside && self.budget.is_far();
         let mut may_help = far && self.budget.may_help();
         loop {
-            let may_be_next = !self.had_second && self.waited() >= LEAST;
+            let may_be_next = !self.has_no_second && self.waited() >= LEAST;
             tokio::select! {
                 () = &mut look => {
                     look.as_mut().reset(Instant::now() + LOOKS);
@@ -305,14 +345,22 @@ impl Wait<'_> {
                     self.first_looks += 1;
                     if !self.tries.are_there() {
                         (self.missing, self.looks) = (Instant::now(), 0);
-                        if !self.had_second {
+                        if !self.has_no_second {
                             self.first_looks = 0;
                         }
                         continue;
                     }
                     self.looks += 1;
-                    if self.may_end && self.gives_up() {
-                        return Ended::GivenUp(self.waited());
+                    if self.is_too_long() {
+                        let waited = self.waited();
+                        if self.tries.hear() {
+                            // An answer is just coming.
+                            look.as_mut().reset(Instant::now() + COMES);
+                            continue;
+                        }
+                        let silent = &self.budget.state.lock().unwrap().silent;
+                        silent.answers.add(self.length, waited);
+                        return Ended::GivenUp(waited);
                     }
                 }
                 () = self.budget.second_done.notified(), if may_be_next => {}
@@ -320,36 +368,31 @@ impl Wait<'_> {
                     may_help = true;
                     look_beside.as_mut().reset(Instant::now());
                 }
-                () = &mut look_beside, if may_help && !self.had_second => {
+                () = &mut look_beside, if may_help && !self.has_no_second => {
                     look_beside.as_mut().reset(Instant::now() + held_up::LOOKS);
                     if let Some(second) = self.budget.begins_beside(self.length, self.tries) {
-                        (self.had_second, self.missing, self.looks) = (true, Instant::now(), 0);
+                        (self.has_no_second, self.missing, self.looks) = (true, Instant::now(), 0);
                         return Ended::SecondBegins(second);
                     }
                 }
             }
-            if self.had_second {
+            if self.has_no_second {
                 continue;
             }
             if let Some(second) = self.budget.begins_second(self.length, self.waited()) {
-                (self.had_second, self.missing, self.looks) = (true, Instant::now(), 0);
+                (self.has_no_second, self.missing, self.looks) = (true, Instant::now(), 0);
                 return Ended::SecondBegins(second);
             }
         }
     }
     /// Whether it has waited for so long that it counts as failed. That is the same as for a part.
-    fn gives_up(&self) -> bool {
+    fn is_too_long(&self) -> bool {
         let waited = self.waited();
         if waited < PART_TIMEOUT {
             return false;
         }
         let answers = &self.budget.state.lock().unwrap().silent.answers;
-        let over =
-            self.next == Next::OtherWay || waited >= answers.limit(self.length, self.doubled);
-        if over {
-            answers.add(self.length, waited);
-        }
-        over
+        self.next == Next::OtherWay || waited >= answers.limit(self.length, self.doubled)
     }
 }
 /// A second attempt while it is under way.

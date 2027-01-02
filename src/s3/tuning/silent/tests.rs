@@ -1,5 +1,3 @@
-//! Only Linux tells what has arrived at the service.
-#![cfg(target_os = "linux")]
 use super::*;
 use crate::s3::{
     client::{upload_try, Socket},
@@ -36,6 +34,10 @@ enum Does {
     Waits,
     /// It gets the last of it only after so many milliseconds, and answers after so many more.
     Gets(u64, u64),
+    /// Its answer comes after so many, and takes half a second to get through here.
+    Comes(u64),
+    /// Other requests go by the same connection, and get something all the time. This one does not.
+    Shares,
 }
 use Does::*;
 
@@ -45,6 +47,8 @@ struct Files {
     began: Instant,
     /// A second attempt takes a new connection.
     takes_new: bool,
+    /// The service refuses a file once something has its name.
+    on_condition: bool,
     /// Whether the connection of each attempt was reset, once nobody waits for that any more.
     resets: std::cell::RefCell<Vec<bool>>,
 }
@@ -72,6 +76,7 @@ impl Files {
             budget,
             began: Instant::now(),
             takes_new: true,
+            on_condition: true,
             resets: Default::default(),
         }
     }
@@ -98,6 +103,7 @@ impl Files {
             budget,
             began: Instant::now(),
             takes_new: false,
+            on_condition: true,
             resets: Default::default(),
         }
     }
@@ -105,12 +111,12 @@ impl Files {
     /// error, how many there were, and after how many milliseconds.
     async fn upload(&self, does: &[Does]) -> (Result<usize, String>, usize, u128) {
         let slot = self.budget.acquire().await;
-        self.upload_in(&slot, IfThere::IsRefused, does).await
+        self.upload_in(&slot, IfSilent::GoesTwice, does).await
     }
     async fn upload_in(
         &self,
         slot: &Permit,
-        if_there: IfThere,
+        if_silent: IfSilent,
         does: &[Does],
     ) -> (Result<usize, String>, usize, u128) {
         let sent = Cell::new(0);
@@ -119,7 +125,7 @@ impl Files {
             sent.set(attempt);
             service(self, attempt, does[attempt - 1])
         };
-        let uploads = slot.run(slot.upload_file(1 << 20, if_there, send));
+        let uploads = slot.run(slot.upload_file(1 << 20, if_silent, self.on_condition, send));
         let result = match Doubled::current() {
             Some(_) => uploads.await,
             None => upload_try((0, false), Next::Retries, uploads).await,
@@ -150,6 +156,8 @@ async fn service(files: &Files, attempt: usize, does: Does) -> Sent<usize, PutOb
         anyhow::bail!("the source has changed");
     }
     let listener = TcpListener::bind("127.0.0.1:0")?;
+    // The system would give the other end more and more room otherwise.
+    socket2::SockRef::from(&listener).set_recv_buffer_size(64 << 10)?;
     let mut stream = TcpStream::connect(listener.local_addr()?)?;
     let (mut peer, _) = listener.accept()?;
     let mut request = HttpRequest::new(SdkBody::empty());
@@ -161,17 +169,36 @@ async fn service(files: &Files, attempt: usize, does: Does) -> Sent<usize, PutOb
     };
     let mut left = 0;
     if matches!(does, Waits | Gets(..)) {
-        // More than the system can send while nobody reads it.
+        // More than the system can send while nobody reads it. It can still move some to the other
+        // end after it has taken no more.
         stream.set_nonblocking(true)?;
-        while let Ok(written) = stream.write(&[0; 1 << 20]) {
-            left += written;
+        let mut full = 0;
+        while full < 5 {
+            full += 1;
+            while let Ok(written) = stream.write(&[0; 1 << 20]) {
+                (left, full) = (left + written, 0);
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
     let connected = Connected(files, Socket::on(&stream));
-    upload.goes_by(Line::Known(connected.1.clone()), true);
+    let line = match does {
+        Shares => Line::Shared,
+        _ => Line::Known,
+    };
+    upload.goes_by(line(connected.1.clone()), true);
     let after = |ms| tokio::time::sleep(Duration::from_millis(ms));
     match does {
         Answers(ms) => after(ms).await,
+        Comes(ms) => {
+            after(ms).await;
+            upload.lets_go();
+            after(500).await;
+        }
+        Shares => loop {
+            after(1900).await;
+            peer.write_all(b"ping")?;
+        },
         Gets(sending, ms) => {
             after(sending).await;
             peer.read_exact(&mut vec![0; left])?;
@@ -257,9 +284,6 @@ async fn the_first_answer_counts() {
         ([Conflicts(1500), Answers(900)], Ok(2), 2),
         ([Denies(1500), Answers(900)], Ok(2), 2),
         ([Answers(1800), Denies(100)], Ok(1), 2),
-        // Or else its error counts, as no other one would do.
-        ([Never, Denies(100)], Err("403".into()), 2),
-        ([Denies(1500), Never], Err("403".into()), 2),
         ([Never, Changed(0)], Err("the source has changed".into()), 2),
         (
             [Refuses(1500), Changed(900)],
@@ -279,6 +303,25 @@ async fn the_first_answer_counts() {
         let state = files.budget.state.lock().unwrap();
         let left = (state.active, state.refused, state.silent.seconds);
         assert_eq!(left, (0, 0, 0), "{does:?}");
+    }
+}
+
+/// An error that says nothing about the other attempt leaves that all of its time.
+#[tokio::test(start_paused = true)]
+async fn another_error_ends_only_its_own_attempt() {
+    for (does, answers) in [
+        ([Answers(20_000), Denies(100)], Ok(1)),
+        ([Denies(1500), Answers(20_000)], Ok(2)),
+        ([Never, Denies(100)], Err("no answer for 30 s")),
+        ([Denies(1500), Never], Err("no answer for 30 s")),
+    ] {
+        let files = Files::new(50, USUAL);
+        let (result, sent, _) = files.upload(&does).await;
+        assert_eq!(sent, 2, "{does:?}");
+        match (result, answers) {
+            (Err(error), Err(says)) => assert!(error.contains(says), "{does:?} {error}"),
+            (result, answers) => assert_eq!(result.ok(), answers.ok(), "{does:?}"),
+        }
     }
 }
 
@@ -440,7 +483,7 @@ async fn nothing_else_has_a_second_attempt() {
     let slow = tokio::time::timeout(day, files.upload(&[Waits]));
     assert!(slow.await.is_err());
     let slot = files.budget.acquire().await;
-    let other = files.upload_in(&slot, IfThere::Replaces, &[Never]);
+    let other = files.upload_in(&slot, IfSilent::Waits, &[Never]);
     assert!(tokio::time::timeout(day, other).await.is_err());
     drop(slot);
 
@@ -581,8 +624,8 @@ async fn a_first_attempt_that_is_answered_late_tells_what_is_usual() {
     assert_eq!(twice, 1);
 }
 
-/// Some services store a file at once and answer late. Then each second attempt is refused, and only
-/// the third request tells how long it takes.
+/// Some services store a file at once and answer late. Then a second attempt may be refused, and the
+/// next request tells how long it takes.
 #[tokio::test(start_paused = true)]
 async fn what_is_usual_shows_after_a_refusal() {
     let files = Files::new(0, USUAL);
@@ -591,23 +634,100 @@ async fn what_is_usual_shows_after_a_refusal() {
         let uploads = (0..4).map(|_| async {
             let slot = files.budget.acquire().await;
             let does = [Answers(20_000), Refuses(40)];
-            let (result, sent, _) = files.upload_in(&slot, IfThere::IsRefused, &does).await;
+            let (result, sent, _) = files.upload_in(&slot, IfSilent::GoesTwice, &does).await;
             twice.set(twice.get() + sent - 1);
             if result.is_err() {
-                let after = IfThere::ReplacesAfterRefusal;
-                let (result, sent, _) = files.upload_in(&slot, after, &[Answers(20_000)]).await;
+                let again = IfSilent::GoesAgain;
+                let (result, sent, _) = files.upload_in(&slot, again, &[Answers(20_000)]).await;
                 assert_eq!((result, sent), (Ok(1), 1));
             }
         });
         futures_util::future::join_all(uploads).await;
     }
     assert!(twice.get() <= 4, "{}", twice.get());
-    // That one has any time.
+}
+
+/// An answer can come in pieces, and the first of them right before the time is up.
+#[tokio::test]
+async fn an_answer_that_has_begun_to_come_has_time_to_get_here() {
+    use aws_smithy_runtime_api::client::{
+        http::{HttpClient as _, HttpConnector as _, HttpConnectorSettings},
+        runtime_components::RuntimeComponentsBuilder,
+    };
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/b/k", listener.local_addr().unwrap());
+    // So it has 40 seconds.
+    let files = Files::new(50, Duration::from_secs(10));
+    let budget = files.budget.clone();
+    let service = tokio::spawn(async move {
+        let mut connection = listener.accept().await.unwrap().0;
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(connection.read_u8().await.unwrap());
+        }
+        connection.read_exact(&mut [0; 100]).await.unwrap();
+        // The system can take a moment to confirm the last of it.
+        std::thread::sleep(Duration::from_millis(50));
+        tokio::time::pause();
+        tokio::time::sleep(Duration::from_millis(39_900)).await;
+        connection.write_all(b"HTTP/1.1 200 OK\r\n").await.unwrap();
+        // It also has that time if others show meanwhile that less is usual.
+        for _ in 0..50 {
+            budget.new_file_waited(1 << 20, Some(USUAL));
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let rest = b"Content-Length: 0\r\n\r\n";
+        // The client may be gone.
+        let _ = connection.write_all(rest).await;
+        std::future::pending::<()>().await;
+    });
+    let client = crate::s3::client::http_client();
+    let components = RuntimeComponentsBuilder::for_tests().build().unwrap();
+    let client = client.http_connector(&HttpConnectorSettings::builder().build(), &components);
+    let send = |_| async {
+        let request = http::Request::put(&url).header("content-length", 100);
+        let request = request.body(SdkBody::from(vec![0; 100])).unwrap();
+        let mut request = HttpRequest::try_from(request).unwrap();
+        let _in_flight = in_flight(&mut request, tries());
+        let answer = client.call(request).await;
+        let answer = answer.map(|answer| answer.status().as_u16());
+        Ok(answer.map_err(SdkError::<PutObjectError, HttpResponse>::dispatch_failure))
+    };
     let slot = files.budget.acquire().await;
-    let day = 24 * 60 * 60 * 1000;
-    let does = [Answers(day)];
-    let upload = files.upload_in(&slot, IfThere::ReplacesAfterRefusal, &does);
-    assert_eq!(upload.await.0, Ok(1));
+    let uploads = slot.run(slot.upload_file(1 << 20, IfSilent::GoesAgain, false, send));
+    let result = upload_try((0, false), Next::Retries, uploads).await;
+    assert_eq!(result.unwrap().unwrap(), 200);
+    service.abort();
+}
+
+/// Those that must not have a second attempt fail after a while all the same, and come again.
+#[tokio::test(start_paused = true)]
+async fn a_file_can_be_given_up_without_a_second_attempt() {
+    let files = Files::new(50, USUAL);
+    let slot = files.budget.acquire().await;
+    let (result, sent, took) = files.upload_in(&slot, IfSilent::GoesAgain, &[Never]).await;
+    assert!(result.unwrap_err().contains("no answer for 30 s"));
+    assert_eq!((sent, took / 1000), (1, 30));
+    // The next one must not meet it at the service.
+    assert_eq!(*files.resets.borrow(), [true]);
+    // Unless the answer is just coming.
+    let does = [Comes(29_900)];
+    let (result, ..) = files.upload_in(&slot, IfSilent::GoesAgain, &does).await;
+    assert_eq!(result, Ok(1));
+}
+
+/// What others get over a connection that they share with it is no answer. They keep the connection.
+#[tokio::test(start_paused = true)]
+async fn a_file_is_given_up_while_others_use_its_connection() {
+    let files = Files::new(50, USUAL);
+    let slot = files.budget.acquire().await;
+    let upload = files.upload_in(&slot, IfSilent::GoesAgain, &[Shares]);
+    let upload = tokio::time::timeout(Duration::from_secs(60), upload).await;
+    let (result, sent, took) = upload.expect("it is given up");
+    assert!(result.unwrap_err().contains("no answer for 30 s"));
+    assert_eq!((sent, took / 1000), (1, 30));
+    assert_eq!(*files.resets.borrow(), [false]);
 }
 
 /// Whether this system tells how much the other end of a connection takes at a time.
@@ -653,6 +773,29 @@ async fn a_file_that_is_held_up_far_away_has_a_second_attempt() {
         // The one that did not count comes last.
         let resets = [false, true];
         assert_eq!(*files.resets.borrow(), resets[..attempts], "{case}");
+    }
+}
+
+/// Without the condition, either of them could replace what somebody else has stored since. And
+/// one that is to keep what is there never goes twice.
+#[tokio::test(start_paused = true)]
+async fn a_file_that_is_held_up_goes_once_unless_it_is_new() {
+    use IfSilent::*;
+    for if_silent in [GoesTwice, GoesAgain, HelperSees, IfSilent::Waits] {
+        let mut files = Files::far(Budget::new(None, None), 100, 1, 1);
+        files.on_condition = false;
+        let slot = files.budget.acquire().await;
+        assert!(!files.budget.may_help());
+        let does = [Gets(2000, 90), Answers(90)];
+        let upload = files.upload_in(&slot, if_silent, &does);
+        // But it counts like any other. Those that are new need to know that no others are left.
+        let counts = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            files.budget.may_help()
+        };
+        let ((result, sent, _), counts) = tokio::join!(upload, counts);
+        assert_eq!((result, sent), (Ok(1), 1), "{if_silent:?}");
+        assert!(counts && files.budget.may_help(), "{if_silent:?}");
     }
 }
 
@@ -767,7 +910,7 @@ async fn attempts_that_nobody_waits_for_are_reset() {
     let (result, sent, _) = files.upload(&[Gets(3000, 90), second]).await;
     assert_eq!((result, sent), (Err("the source has changed".into()), 2));
     assert_eq!(*files.resets.borrow(), [true]);
-    // Both are under way when the copy is cancelled.
+    // Both are under way when the wait for them ends.
     let files = Files::far(Budget::new(None, None), 100, 1, 1);
     let upload = files.upload(&[Gets(3000, 90), Waits]);
     let cancelled = tokio::time::timeout(Duration::from_secs(1), upload).await;
@@ -799,6 +942,10 @@ fn an_attempt_that_does_not_count_is_reset() {
     // Another request may use the connection of one that has its answer.
     upload.goes_by(line(), true);
     upload.lets_go();
+    tries.end_rest();
+    assert!(!socket.is_given_up());
+    // So may others at the same time.
+    upload.goes_by(Line::Shared(socket.clone()), true);
     tries.end_rest();
     assert!(!socket.is_given_up());
     upload.goes_by(line(), true);

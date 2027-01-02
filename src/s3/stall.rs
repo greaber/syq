@@ -13,7 +13,7 @@
 //!   most whole objects any time to be answered, and parts some minutes. Once every request in
 //!   flight is an upload that its connection has taken whole, and the other end has
 //!   confirmed all of it, the copy can only wait for an answer. After [`FAILING`], that is
-//!   a stall too. So far, syq only looks for that on Linux, and only on connections to the
+//!   a stall too. Syq only looks for that on Linux and macOS, and only on connections to the
 //!   service, not on those to a helper.
 //! - Otherwise, a slow connection may still be sending them. The requests that
 //!   `tuning::overdue` follows know when a connection last took a piece of theirs, and the
@@ -215,13 +215,21 @@ impl Tries {
     }
     /// Whether those in flight can only wait for the service, which has confirmed all of them.
     pub fn are_there(&self) -> bool {
-        let both = self.0.lock().unwrap();
-        let in_flight = both.in_flight.iter().filter_map(Weak::upgrade);
-        let in_flight = in_flight.filter(|upload| !upload.over.load(Relaxed));
-        let mut there = in_flight.map(|upload| UploadInFlight(upload).is_there().is_some());
-        there
-            .next()
-            .is_some_and(|first| first && there.all(|other| other))
+        // Each one notes what has come from there.
+        let in_flight = self.in_flight().into_iter().map(UploadInFlight);
+        let there = in_flight.map(|upload| upload.is_there().is_some());
+        there.reduce(|one, other| one & other).unwrap_or_default()
+    }
+    /// Whether an answer to one of them has begun to come since it was first there, or since this
+    /// was asked last.
+    pub fn hear(&self) -> bool {
+        let in_flight = self.in_flight();
+        let hears = |upload: &Arc<Flying>| upload.state.lock().unwrap().hears();
+        // Each one notes that.
+        in_flight
+            .iter()
+            .map(hears)
+            .fold(false, |one, other| one | other)
     }
     /// How many round trips the only one in flight still takes, if the service takes only
     /// [`LITTLE`] of it at a time.
@@ -236,17 +244,25 @@ impl Tries {
         let sending = upload.socket()?.sending()?;
         (sending.held && sending.takes <= LITTLE).then_some(sending.rounds)
     }
-    /// End those that are still in flight, as the file is stored. They must be too large to share a
-    /// connection. Nothing happens to one that has its answer. Whoever calls this has to be the
-    /// task that waits for all of them, or an answer could come just now.
+    /// End those that are still in flight, as nobody waits for them any more. The service may have
+    /// all of one and store it later, and then replace what somebody has stored since, or bring
+    /// back what somebody has removed. It does so less often if the connection is gone, so this
+    /// does not wait for a goodbye. One that other requests share goes on. Nothing happens to one
+    /// that has its answer. Whoever calls this has to be the task that waits for all of them, or an
+    /// answer could come just now.
     pub fn end_rest(&self) {
         for upload in self.in_flight() {
             let state = upload.state.lock().unwrap();
-            // The pool must not give it to another request, should an answer be there by now.
-            if let Some(Line::Captured(connection)) = &state.line {
-                if let Some(connected) = connection.connection_metadata().as_ref() {
-                    connected.poison();
+            match &state.line {
+                None | Some(Line::Shared(_)) => continue,
+                // The pool must not give it to another request, should an answer be there by now.
+                Some(Line::Captured(connection)) => {
+                    if let Some(connected) = connection.connection_metadata().as_ref() {
+                        connected.poison();
+                    }
                 }
+                #[cfg(test)]
+                Some(Line::Known(_)) => {}
             }
             if let Some(socket) = state.socket() {
                 socket.reset();
@@ -275,6 +291,9 @@ struct Sending {
     line: Option<Line>,
     /// Since when a connection has had all of it.
     whole: Option<Instant>,
+    /// How many bytes had come on which connection when its other end was first seen to have all
+    /// of it.
+    received: Option<(Socket, u64)>,
 }
 /// Services take about this much at a time of what comes over a new connection, and mostly more
 /// after a few round trips.
@@ -285,8 +304,28 @@ impl Flying {
     }
 }
 impl Sending {
+    /// Whether its connection [hears](Socket::hears) more than it was noted to. What comes over
+    /// one that others use as well says nothing about this.
+    fn hears(&mut self) -> bool {
+        let socket = match &self.line {
+            Some(Line::Shared(_)) => None,
+            _ => self.socket(),
+        };
+        let Some(socket) = socket else {
+            return false;
+        };
+        let received = socket.received();
+        let noted = self.received.as_ref();
+        let noted = noted.filter(|(noted, _)| noted.is(&socket));
+        let hears = socket.hears(noted.map_or(received, |(_, received)| *received));
+        // It may only be something of TLS.
+        self.received = Some((socket, received));
+        hears
+    }
     fn socket(&self) -> Option<Socket> {
         match self.line.as_ref()? {
+            Line::Shared(socket) => Some(socket.clone()),
+            #[cfg(test)]
             Line::Known(socket) => Some(socket.clone()),
             Line::Captured(connection) => {
                 let connected = connection.connection_metadata();
@@ -300,6 +339,10 @@ impl Sending {
 pub(super) enum Line {
     /// It may still be looked for, and can change if it breaks before it was used.
     Captured(CaptureConnection),
+    /// Other requests go by it at the same time.
+    Shared(Socket),
+    /// Its own one, which a test has opened.
+    #[cfg(test)]
     Known(Socket),
 }
 impl UploadInFlight {
@@ -317,6 +360,7 @@ impl UploadInFlight {
         *self.0.state.lock().unwrap() = Sending {
             line: Some(line),
             whole,
+            ..Sending::default()
         };
     }
     /// It has its answer, or failed. Another request may use its connection now.
@@ -330,9 +374,18 @@ impl UploadInFlight {
     }
     /// Since when it can only have waited for the service, which has confirmed all of it.
     pub fn is_there(&self) -> Option<Instant> {
-        let state = self.0.state.lock().unwrap();
+        let mut state = self.0.state.lock().unwrap();
         let whole = state.whole?;
-        state.socket()?.is_confirmed().then_some(whole)
+        let socket = state.socket()?;
+        if !socket.is_confirmed() {
+            return None;
+        }
+        let noted = state.received.as_ref();
+        if !noted.is_some_and(|(noted, _)| noted.is(&socket)) {
+            let received = socket.received();
+            state.received = Some((socket, received));
+        }
+        Some(whole)
     }
 }
 static UPLOADS_IN_FLIGHT: Mutex<BTreeMap<usize, UploadInFlight>> = Mutex::new(BTreeMap::new());
@@ -367,7 +420,7 @@ impl Drop for InFlight {
 /// of it. It can be one of the two `tries` at it.
 pub(super) fn in_flight(request: &mut HttpRequest, tries: Option<Tries>) -> InFlight {
     REQUESTS.fetch_add(1, Relaxed);
-    if !cfg!(target_os = "linux") || !is_upload(request) {
+    if !cfg!(any(target_os = "linux", target_os = "macos")) || !is_upload(request) {
         let _counts = Counts::on(&OTHERS);
         return InFlight::Other { _counts };
     }
