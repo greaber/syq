@@ -1216,14 +1216,8 @@ impl Engine {
                 return Ok(Outcome::Copied(self.relay(*relay, &mut job.kind).await?));
             }
             CopyPreparation::Rename(rename) => {
-                let slot = self.tuning.requests.acquire().await;
-                self.check_cancelled()?;
                 let _interval = self.progress.copying_interval();
-                let (limits, bucket) =
-                    ((self.options.retries, &*self.outage), &self.options.bucket);
-                let check = || self.check_cancelled();
-                let renamed = rename.run(&self.client, bucket, &slot, limits, check);
-                renamed.await?;
+                self.rename(&rename).await?;
                 self.progress.add_bytes(rename.size);
                 return Ok(Outcome::Renamed(rename.size));
             }
@@ -1306,6 +1300,35 @@ impl Engine {
             return Err(self.archive_error(&job.key, error).await);
         }
         Ok(Outcome::Copied(work.size))
+    }
+
+    async fn rename(&self, rename: &Rename) -> Result<()> {
+        let slot = self.tuning.requests.acquire().await;
+        let bucket = &self.options.bucket;
+        let mut unknown = false;
+        for attempt in 0.. {
+            self.check_cancelled()?;
+            let Err(error) = slot.run(rename.send(&self.client, bucket)).await else {
+                break;
+            };
+            self.check_cancelled()?;
+            // The service can have renamed it although the answer didn't say so. Another
+            // attempt then fails, since the source is gone.
+            let again = retryable(&error);
+            unknown |= again;
+            if again && attempt < self.options.retries {
+                let delay = crate::s3::retry::error_delay(attempt, &error);
+                self.unless_cancelled(slot.back_off(delay)).await?;
+                continue;
+            }
+            self.outage.failed(again);
+            if unknown && rename.is_done(&self.client, bucket, &slot).await {
+                break;
+            }
+            return Err(rename.explain(error));
+        }
+        self.outage.responded();
+        Ok(())
     }
 
     async fn abort_prepared_copy(&self, work: &Prepared) {

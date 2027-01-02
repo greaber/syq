@@ -5,9 +5,13 @@
 //! This is only for a service that is known to have it. Others can take the request for
 //! an upload of an empty object: Google, Cloudflare and Backblaze replaced the object at
 //! the new key with that, and reported success.
-use super::{cancel, client, outage::Outage, retry, transfer, tuning::Permit};
-use anyhow::Result;
-use aws_sdk_s3::{error::ProvideErrorMetadata as _, Client};
+use super::{cancel, client, tuning::Permit};
+use aws_sdk_s3::{
+    error::{ProvideErrorMetadata as _, SdkError},
+    operation::rename_object::RenameObjectError,
+    Client,
+};
+use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 
 pub(super) struct Rename {
     pub source: String,
@@ -51,61 +55,40 @@ fn rename_source(key: &str) -> String {
 }
 
 impl Rename {
-    /// Rename the object, with up to `retries` more attempts unless `check` forbids it.
-    pub async fn run(
+    /// Ask for it once. The SDK would not tell whether it has tried before.
+    pub async fn send(
         &self,
         client: &Client,
         bucket: &str,
-        slot: &Permit,
-        (retries, outage): (u32, &Outage),
-        check: impl Fn() -> Result<()>,
-    ) -> Result<()> {
-        let mut unknown = false;
-        for attempt in 0.. {
-            // The SDK would not tell whether it has tried before.
-            let sent = client
-                .rename_object()
-                .bucket(bucket)
-                .key(&self.key)
-                .rename_source(rename_source(&self.source))
-                .source_if_match(&self.etag)
-                .set_destination_if_none_match(self.must_be_new.then(|| "*".to_owned()))
-                .customize()
-                .config_override(client::without_sdk_retries())
-                .send();
-            // Only its answer tells where the object is, also if the move is cancelled.
-            let Err(error) = slot.run(cancel::to_its_end(sent)).await else {
-                outage.responded();
-                break;
-            };
-            check()?;
-            let again = transfer::retryable(&error);
-            // The service can have renamed it although the answer didn't say so. Another
-            // attempt then fails, since the source is gone.
-            unknown |= again;
-            if again && attempt < retries {
-                slot.back_off(retry::error_delay(attempt, &error)).await;
-                check()?;
-                continue;
-            }
-            outage.failed(again);
-            if unknown && self.is_done(client, bucket, slot).await {
-                break;
-            }
-            let code = error.as_service_error().and_then(|error| error.code());
-            // With a condition on each end, it is not known which one was not met.
-            let source_only = code == Some("PreconditionFailed") && !self.must_be_new;
-            if code == Some("NoSuchKey") || source_only {
-                return Err(client::source_changed("S3 rename"));
-            }
-            return Err(client::request_error("S3 rename", error));
+    ) -> Result<(), SdkError<RenameObjectError, HttpResponse>> {
+        let sent = client
+            .rename_object()
+            .bucket(bucket)
+            .key(&self.key)
+            .rename_source(rename_source(&self.source))
+            .source_if_match(&self.etag)
+            .set_destination_if_none_match(self.must_be_new.then(|| "*".to_owned()))
+            .customize()
+            .config_override(client::without_sdk_retries())
+            .send();
+        // Only its answer tells where the object is, also if the move is cancelled.
+        cancel::to_its_end(sent).await.map(|_| ())
+    }
+
+    /// What to say of a rename that failed.
+    pub fn explain(&self, error: SdkError<RenameObjectError, HttpResponse>) -> anyhow::Error {
+        let code = error.as_service_error().and_then(|error| error.code());
+        // With a condition on each end, it is not known which one was not met.
+        let source_only = code == Some("PreconditionFailed") && !self.must_be_new;
+        if code == Some("NoSuchKey") || source_only {
+            return client::source_changed("S3 rename");
         }
-        Ok(())
+        client::request_error("S3 rename", error)
     }
 
     /// Whether the object has the new key and no longer the old one. That can't be told
     /// if the same contents were there before.
-    async fn is_done(&self, client: &Client, bucket: &str, slot: &Permit) -> bool {
+    pub async fn is_done(&self, client: &Client, bucket: &str, slot: &Permit) -> bool {
         if self.replaces.as_ref() == Some(&self.etag) {
             return false;
         }

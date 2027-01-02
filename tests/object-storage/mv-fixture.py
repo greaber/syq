@@ -66,6 +66,8 @@ HAS_REFUSED = threading.Event()
 # 'all'.
 PAGES = {'size': None, 'asked': 0, 'unsaid': None}
 LOCK = threading.Lock()
+# Set as the trouble of a rename, this tells that the service has asked for a long wait.
+BUSY = threading.Event()
 
 
 class Unreadable(bytes):
@@ -233,7 +235,8 @@ class Handler(fake_s3.Handler):
             if callable(trouble):
                 del RENAMES['trouble'][source]
                 trouble()
-                refuse(503, 'ServiceUnavailable')
+                self.reply(503, b'<Error><Code>SlowDown</Code></Error>', {'Retry-After': '20'}
+                           if trouble == BUSY.set else {})
                 return
             if trouble == 'fail':
                 refuse(403, 'AccessDenied')
@@ -776,6 +779,19 @@ def renamed_in_bucket(s3):
     RENAMES['trouble']['tree/sub/two'] = lambda: OBJECTS.pop('tree/sub/two')
     result, records = move('--src-dir', 'tree', '--as', 'to', success=False)
     assert not RENAMES['trouble'] and ('tree/sub/two', 'failed', None) in renamed(records), records
+    # One that waits for another attempt ends at once when the move is cancelled.
+    begin()
+    RENAMES['trouble']['tree/sub/two'] = BUSY.set
+    waiting = subprocess.Popen([SYQ, 'mv', '--from', 's3://bucket', *s3, '--src-dir', 'tree', '--to', 's3://bucket',
+                                '--as', 'to'], env=ENV, cwd=TEMP, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    assert BUSY.wait(30)
+    time.sleep(0.5)
+    waiting.send_signal(signal.SIGINT)
+    began = time.monotonic()
+    said = waiting.communicate(timeout=30)[1]
+    assert time.monotonic() - began < 8 and waiting.returncode, (time.monotonic() - began, said)
+    assert sorted(OBJECTS.values()) == sorted(objects.values()) and 'tree/sub/two' in OBJECTS, OBJECTS
+    assert b'no source was removed' not in said, said
     # A source that was renamed is not missing when others have to be removed.
     begin({'tree/': b'', 'lone': b'lone'})
     result, records = move('--src-dir', 'tree', '--src-non-dir', 'lone', '--into', 'to')
