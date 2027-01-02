@@ -14,6 +14,7 @@ use super::{
         processor_time, Answer, Answers, Exchange, Lost, Order, Reply, Request, Requests, Work,
         BATCH, BATCH_BYTES,
     },
+    flow::Seen,
     http1::{self, Body},
     line::{GoesOn, Line},
     pace::{self, Observed, Pace, Tally, OLD_ROUNDS, ROUNDS},
@@ -93,6 +94,8 @@ const SHORT: Duration = Duration::from_secs(1);
 const UNKNOWN: u32 = 2;
 /// How often lanes look at things that nobody tells them.
 const TICK: Duration = Duration::from_millis(10);
+/// How often at the packets that were lost.
+const OFTEN: Duration = Duration::from_millis(50);
 /// And how often at connections on which nothing has come for that long.
 const LOOK: Duration = Duration::from_secs(1);
 
@@ -218,11 +221,16 @@ pub(super) struct Shared<W: Work> {
     /// About how many bytes those are, with what is expected in return, and how many are still here.
     bytes: AtomicUsize,
     unsent: AtomicUsize,
-    /// How many there should be at a time on a slow line, where none counts more than a new connection
-    /// can send at once, and how many those are. And how many have got through.
-    bytes_at_once: AtomicUsize,
+    /// So many requests are enough on a slow line.
+    at_once: AtomicUsize,
+    /// The same where none counts more than a new connection can send at once, and how many of those
+    /// have got through. How long all answers took together, in microseconds. And how many packets were
+    /// lost, and how many there were, since the last turn.
     on_line: AtomicUsize,
     bytes_done: AtomicU64,
+    waited: AtomicU64,
+    packets_lost: AtomicU64,
+    packets: AtomicU64,
     /// Those that have carried requests for some round trips.
     warm: AtomicUsize,
     warm_answered: AtomicU64,
@@ -395,8 +403,9 @@ struct Came {
 pub(super) struct Counted {
     answered: u64,
     warm_answered: u64,
-    /// Bytes that had got through, and when.
-    carried: (u64, Instant),
+    /// Bytes that had got through, and the time that answers took.
+    carried: u64,
+    waited: u64,
     /// The processor time of all threads, and about how much of the processors that is.
     computed: Duration,
     computes: f64,
@@ -446,7 +455,8 @@ impl<W: Work> Shared<W> {
                 Counted {
                     answered: 0,
                     warm_answered: 0,
-                    carried: (0, Instant::now()),
+                    carried: 0,
+                    waited: 0,
                     computed: processor_time(),
                     computes: 0.0,
                 },
@@ -457,7 +467,7 @@ impl<W: Work> Shared<W> {
             has_answered: AtomicBool::new(false),
             answers: AtomicU64::new(0),
             openings: Mutex::new(Openings::new(bounds.at_once)),
-            line: Line::new(),
+            line: Line::new(!W::READS),
             speed: AtomicUsize::new(0),
             bounds,
             file_threads: Mutex::default(),
@@ -468,9 +478,12 @@ impl<W: Work> Shared<W> {
             sent: AtomicUsize::new(0),
             bytes: AtomicUsize::new(0),
             unsent: AtomicUsize::new(0),
-            bytes_at_once: AtomicUsize::new(usize::MAX),
+            at_once: AtomicUsize::new(usize::MAX),
             on_line: AtomicUsize::new(0),
             bytes_done: AtomicU64::new(0),
+            waited: AtomicU64::new(0),
+            packets_lost: AtomicU64::new(0),
+            packets: AtomicU64::new(0),
             panicked: AtomicBool::new(false),
             warm: AtomicUsize::new(0),
             warm_answered: AtomicU64::new(0),
@@ -533,7 +546,8 @@ impl<W: Work> Shared<W> {
         let now = Counted {
             answered,
             warm_answered: self.warm_answered.load(Relaxed),
-            carried: self.note_speed(counted.carried),
+            carried: self.bytes_done.load(Relaxed),
+            waited: self.waited.load(Relaxed),
             computed,
             // A moment tells little.
             computes: counted.computes * 0.75 + share.min(1.0) * 0.25,
@@ -564,6 +578,22 @@ impl<W: Work> Shared<W> {
         if self.timed.load(SeqCst) >= A_FEW && !self.has_answered.swap(true, SeqCst) {
             self.begin(pace);
         }
+        self.line.turn(
+            took,
+            Seen {
+                on_the_way: self.on_line.load(Relaxed) as f64,
+                carried: (now.carried - counted.carried) as f64,
+                answers: answered - counted.answered,
+                took: (now.waited - counted.waited) as f64 / 1e6,
+                lost: self.packets_lost.swap(0, Relaxed),
+                packets: self.packets.swap(0, Relaxed),
+                answer: round + self.served_first(),
+            },
+        );
+        if let Some(most) = self.line.most().filter(|_| sent > 0) {
+            let each = self.on_line.load(Relaxed) / sent;
+            self.at_once.store(most / each.max(1), Relaxed);
+        }
         let speed = (answered - counted.answered) as f64 / (took.as_secs_f64() * 1e3);
         *counted = now;
         self.speed.store(speed as usize, Relaxed);
@@ -583,7 +613,8 @@ impl<W: Work> Shared<W> {
                 "requests": { "sent": sent, "answered": answered, "refused": refused },
                 "bytes": {
                     "sent": self.on_line.load(Relaxed),
-                    "most": self.bytes_at_once.load(Relaxed),
+                    "most": self.line.most(),
+                    "flow": self.line.flow(),
                     "done": self.bytes_done.load(Relaxed),
                 },
                 "left": self.exchange.left(),
@@ -594,23 +625,6 @@ impl<W: Work> Shared<W> {
                 "serves_s": observed.serves.map(|time| time.as_secs_f64()),
             })
         });
-    }
-
-    /// See how many bytes have got through since some had at another time. Returns what the next time
-    /// goes by.
-    fn note_speed(&self, since: (u64, Instant)) -> (u64, Instant) {
-        let round = self.round.get().unwrap_or(Duration::from_millis(100));
-        let answer = round + self.served_first();
-        self.bytes_at_once.store(self.line.holds(answer), Relaxed);
-        let took = since.1.elapsed();
-        // They come in waves as long as a round trip.
-        if took < (2 * answer).max(Duration::from_millis(100)) {
-            return since;
-        }
-        let done = self.bytes_done.load(Relaxed);
-        self.line
-            .carries((done - since.0) as f64 / took.as_secs_f64());
-        (done, Instant::now())
     }
 
     fn follow(&self, pace: &Pace) {
@@ -873,6 +887,8 @@ struct Watch {
     expired: Cell<bool>,
     unanswered: RefCell<Option<Unanswered>>,
     waker: RefCell<Option<Waker>>,
+    /// Packets that were lost there, and all of them, when somebody looked last.
+    losses: Cell<Option<(u32, u32)>>,
     /// The list of those that wait for requests in which it is, and whether it has ended.
     listed: Cell<Listed>,
     ended: Cell<bool>,
@@ -890,6 +906,7 @@ impl Watch {
             expired: Cell::new(false),
             unanswered: RefCell::default(),
             waker: RefCell::new(None),
+            losses: Cell::default(),
             listed: Cell::new(Listed::No),
             ended: Cell::new(false),
         }
@@ -1253,7 +1270,11 @@ impl<W: Work> Link<W> {
             shared.sent.fetch_sub(1, Relaxed);
             shared.bytes.fetch_sub(sent.bytes, Relaxed);
             shared.on_line.fetch_sub(on_line(sent.bytes), Relaxed);
-            shared.bytes_done.fetch_add(sent.bytes as u64, Relaxed);
+            shared
+                .bytes_done
+                .fetch_add(on_line(sent.bytes) as u64, Relaxed);
+            let waited = (now - sent.at).as_micros() as u64;
+            shared.waited.fetch_add(waited, Relaxed);
             let reply = Reply {
                 status: head.status,
                 head: start..start + head.length,
@@ -1367,7 +1388,9 @@ impl<W: Work> Link<W> {
         // those that are on their way, too, and for connections that are about to be there.
         // Nor should a few connections have all of those that the service allows.
         let unanswered = shared.exchange.left() + shared.sent.load(Relaxed);
-        let unanswered = unanswered.min(shared.most_sent.load(Relaxed));
+        let unanswered = unanswered
+            .min(shared.most_sent.load(Relaxed))
+            .min(shared.at_once.load(Relaxed));
         let open = shared.open.load(Relaxed).max(shared.wanted());
         let carry = open.min(shared.allowed.load(Relaxed));
         let fair = unanswered.div_ceil(carry.max(1)).max(1);
@@ -1390,7 +1413,7 @@ impl<W: Work> Link<W> {
         if wanted < room && wanted == 0
             || shared.unsent.load(Relaxed) > bounds.unsent
             || !self.sent.is_empty() && bytes > bounds.on_the_way
-            || shared.on_line.load(Relaxed) > shared.bytes_at_once.load(Relaxed)
+            || !shared.line.lets_go(shared.on_line.load(Relaxed))
         {
             // All of that can be in the memory of this machine, if the line is slow. And what such a
             // line cannot carry soon gets lost.
@@ -1444,6 +1467,7 @@ impl<W: Work> Link<W> {
             }
             shared.bytes.fetch_add(total, Relaxed);
             shared.on_line.fetch_add(line, Relaxed);
+            shared.line.leaves(line);
             self.began.get_or_insert(at);
             self.total += count;
             shared.sent.fetch_add(count, Relaxed);
@@ -1644,9 +1668,9 @@ impl<W: Work> Lane<W> {
         shared.reached(round);
         use std::os::fd::AsRawFd as _;
         let socket = tcp.as_raw_fd();
+        let answer = crate::conn::round_trip(&socket).unwrap_or(round);
         if let Some(place) = place {
-            let round = crate::conn::round_trip(&socket).unwrap_or(round);
-            if shared.line.comes(place, left, round) {
+            if shared.line.comes(place, left, answer) {
                 shared.begin_with(0);
             }
         }
@@ -1657,7 +1681,7 @@ impl<W: Work> Lane<W> {
                 return;
             };
             if let Some(place) = place {
-                shared.line.begins(place, together);
+                shared.line.begins(place, socket, together);
             }
         }
         let connection = match Connection::new(tcp, shared.tls.clone()) {
@@ -1703,6 +1727,9 @@ impl<W: Work> Lane<W> {
                 // It has given up its place already.
                 link.retired = true;
                 link.cuts_off = true;
+                if let Some(place) = place {
+                    shared.line.leaves_out(place);
+                }
                 shared.has_opened(None);
                 shared.line.ends();
                 return;
@@ -1721,6 +1748,9 @@ impl<W: Work> Lane<W> {
             if shared.line.is_ready(place) {
                 shared.begin_with(0);
             }
+        }
+        if let Some(place) = place {
+            shared.line.leaves_out(place);
         }
         let ended = match opened {
             Ok(()) => {
@@ -1836,6 +1866,32 @@ impl<W: Work> Lane<W> {
             .get_or_insert_with(|| on_a_lane(None));
     }
 
+    /// See how many packets were lost lately.
+    fn count_losses(&self) {
+        /// Connections are much alike, so some of them are enough.
+        const SOME: usize = 16;
+        let mut seen = 0;
+        for watch in self.watched.borrow().iter().rev() {
+            let Some(watch) = watch.upgrade().filter(|watch| !watch.ended.get()) else {
+                continue;
+            };
+            if watch.sent.get() == 0 {
+                continue;
+            }
+            if let Some(now) = crate::conn::losses(&watch.socket, W::READS) {
+                // What was lost before the first look may have been for the handshake.
+                let before = watch.losses.replace(Some(now)).unwrap_or(now);
+                let (lost, all) = (now.0.wrapping_sub(before.0), now.1.wrapping_sub(before.1));
+                self.shared.packets_lost.fetch_add(lost.into(), Relaxed);
+                self.shared.packets.fetch_add(all.into(), Relaxed);
+            }
+            seen += 1;
+            if seen == SOME {
+                break;
+            }
+        }
+    }
+
     /// Look for connections on which the service has been silent for too long, and say what the
     /// copy waits for.
     fn look_after(&self) {
@@ -1921,7 +1977,7 @@ pub(super) async fn run<W: Work>(shared: Arc<Shared<W>>, number: usize, stop: &A
     });
     let mut ticks = tokio::time::interval(TICK);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut looked = Instant::now();
+    let (mut looked, mut counted) = (Instant::now(), Instant::now());
     let mut kept = 0;
     let exchange = &shared.exchange;
     while !exchange.is_over() && !stop.load(Relaxed) {
@@ -1956,6 +2012,10 @@ pub(super) async fn run<W: Work>(shared: Arc<Shared<W>>, number: usize, stop: &A
         kept = mine;
         if has_idle && exchange.left() > 0 {
             lane.serve_idle();
+        }
+        if now.duration_since(counted) >= OFTEN {
+            counted = now;
+            lane.count_losses();
         }
         if now.duration_since(looked) >= LOOK {
             looked = now;

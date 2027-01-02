@@ -15,6 +15,7 @@
 //! way.
 mod connection;
 mod exchange;
+mod flow;
 mod http1;
 mod intact;
 mod lane;

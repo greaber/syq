@@ -361,6 +361,46 @@ pub(crate) fn round_trip(socket: &impl AsRawFd) -> Option<std::time::Duration> {
         None
     }
 }
+/// How much longer than a `first` round trip on a connection it took until the other end confirmed what
+/// was sent next, in one or two packets. Nothing yet if that is not so, which it is once the other end
+/// `has_answered`. Without an end if something had to be sent again. In seconds.
+pub(crate) fn waited(socket: &impl AsRawFd, first: f64, has_answered: bool) -> Option<f64> {
+    #[cfg(target_os = "linux")]
+    {
+        /// In the smoothed round trip, each new one counts for an eighth.
+        const NEW: f64 = 1.5 / 8.0;
+        let (info, _) = linux_info(socket)?;
+        if info.tcpi_total_retrans > 0 {
+            return Some(f64::INFINITY);
+        }
+        // The first byte is for opening it.
+        let confirmed = info.tcpi_unacked == 0 && info.tcpi_bytes_acked > 1;
+        (confirmed || has_answered).then(|| (f64::from(info.tcpi_rtt) / 1e6 - first) / NEW)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (socket, first, has_answered);
+        None
+    }
+}
+/// How many packets had to be sent again, and how many were sent. Or, for the other direction, how many
+/// came after a gap, and how many came.
+pub(crate) fn losses(socket: &impl AsRawFd, receives: bool) -> Option<(u32, u32)> {
+    #[cfg(target_os = "linux")]
+    {
+        let (info, length) = linux_info(socket)?;
+        let all = std::mem::offset_of!(libc::tcp_info, tcpi_rcv_ooopack) + size_of::<u32>();
+        match receives {
+            true => (length >= all).then_some((info.tcpi_rcv_ooopack, info.tcpi_segs_in)),
+            false => Some((info.tcpi_total_retrans, info.tcpi_segs_out)),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (socket, receives);
+        None
+    }
+}
 /// What the other end has confirmed of what was sent there, whatever was lost on the way.
 pub(crate) fn confirmed(socket: &impl AsRawFd) -> Option<u64> {
     #[cfg(target_os = "linux")]
