@@ -13,7 +13,7 @@
 //!   most whole objects any time to be answered, and parts some minutes. Once every request in
 //!   flight is an upload that its connection has taken whole, and the other end has
 //!   confirmed all of it, the copy can only wait for an answer. After [`FAILING`], that is
-//!   a stall too. So far, syq only looks for that on Linux, and only on connections to the
+//!   a stall too. Syq only looks for that on Linux and macOS, and only on connections to the
 //!   service, not on those to a helper.
 //! - Otherwise, a slow connection may still be sending them. The requests that
 //!   `tuning::overdue` follows know when a connection last took a piece of theirs, and the
@@ -211,6 +211,26 @@ impl Tries {
         let since = &mut self.0.lock().unwrap().since;
         *since.insert(since.map_or(then, |since| since.min(then)))
     }
+    /// End those that are still in flight. The service may have all of one and store it later, and
+    /// then replace what somebody has stored since. It does so less often if the connection is gone,
+    /// so this does not wait for a goodbye. A connection that other requests share goes on.
+    pub fn cut(&self) {
+        let in_flight = self.0.lock().unwrap().in_flight.clone();
+        let in_flight = in_flight.iter().filter_map(Weak::upgrade);
+        for upload in in_flight.filter(|upload| !upload.over.load(Relaxed)) {
+            let state = upload.state.lock().unwrap();
+            let Some(Line::Captured(connection)) = &state.line else {
+                continue;
+            };
+            let connected = connection.connection_metadata();
+            if let Some(connected) = connected.as_ref() {
+                let cut = |socket: Socket| socket.give_up(socket.received());
+                if Socket::of(connected).is_some_and(cut) {
+                    connected.poison();
+                }
+            }
+        }
+    }
     /// Whether those in flight can only wait for the service, which has confirmed all of them.
     pub fn are_there(&self) -> bool {
         let both = self.0.lock().unwrap();
@@ -303,7 +323,7 @@ impl Drop for InFlight {
 /// of it. It can be one of the two `tries` at it.
 pub(super) fn in_flight(request: &mut HttpRequest, tries: Option<Tries>) -> InFlight {
     REQUESTS.fetch_add(1, Relaxed);
-    if !cfg!(target_os = "linux") || !is_upload(request) {
+    if !cfg!(any(target_os = "linux", target_os = "macos")) || !is_upload(request) {
         let _counts = Counts::on(&OTHERS);
         return InFlight::Other { _counts };
     }

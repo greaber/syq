@@ -1,5 +1,3 @@
-//! Only Linux tells what has arrived at the service.
-#![cfg(target_os = "linux")]
 use super::*;
 use crate::s3::{
     client::{upload_try, Socket},
@@ -67,12 +65,12 @@ impl Files {
     /// error, how many there were, and after how many milliseconds.
     async fn upload(&self, does: &[Does]) -> (Result<usize, String>, usize, u128) {
         let slot = self.budget.acquire().await;
-        self.upload_in(&slot, IfThere::IsRefused, does).await
+        self.upload_in(&slot, IfSilent::GoesTwice, does).await
     }
     async fn upload_in(
         &self,
         slot: &Permit,
-        if_there: IfThere,
+        if_silent: IfSilent,
         does: &[Does],
     ) -> (Result<usize, String>, usize, u128) {
         let sent = Cell::new(0);
@@ -81,7 +79,7 @@ impl Files {
             sent.set(attempt);
             service(attempt, does[attempt - 1])
         };
-        let uploads = slot.run(slot.upload_file(1 << 20, if_there, send));
+        let uploads = slot.run(slot.upload_file(1 << 20, if_silent, send));
         let result = match Doubled::current() {
             Some(_) => uploads.await,
             None => upload_try((0, false), Next::Retries, uploads).await,
@@ -113,6 +111,8 @@ async fn service(attempt: usize, does: Does) -> Sent<usize, PutObjectError> {
         anyhow::bail!("the source has changed");
     }
     let listener = TcpListener::bind("127.0.0.1:0")?;
+    // The system would give the other end more and more room otherwise.
+    socket2::SockRef::from(&listener).set_recv_buffer_size(64 << 10)?;
     let mut stream = TcpStream::connect(listener.local_addr()?)?;
     let (mut peer, _) = listener.accept()?;
     let mut request = HttpRequest::new(SdkBody::empty());
@@ -124,10 +124,16 @@ async fn service(attempt: usize, does: Does) -> Sent<usize, PutObjectError> {
     };
     let mut left = 0;
     if matches!(does, Waits | Gets(..)) {
-        // More than the system can send while nobody reads it.
+        // More than the system can send while nobody reads it. It can still move some to the other
+        // end after it has taken no more.
         stream.set_nonblocking(true)?;
-        while let Ok(written) = stream.write(&[0; 1 << 20]) {
-            left += written;
+        let mut full = 0;
+        while full < 5 {
+            full += 1;
+            while let Ok(written) = stream.write(&[0; 1 << 20]) {
+                (left, full) = (left + written, 0);
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
     upload.goes_by(Line::Known(Socket::on(&stream)), true);
@@ -400,7 +406,7 @@ async fn nothing_else_has_a_second_attempt() {
     let slow = tokio::time::timeout(day, files.upload(&[Waits]));
     assert!(slow.await.is_err());
     let slot = files.budget.acquire().await;
-    let other = files.upload_in(&slot, IfThere::Replaces, &[Never]);
+    let other = files.upload_in(&slot, IfSilent::Waits, &[Never]);
     assert!(tokio::time::timeout(day, other).await.is_err());
     drop(slot);
 
@@ -535,8 +541,8 @@ async fn a_first_attempt_that_is_answered_late_tells_what_is_usual() {
     assert_eq!(twice, 1);
 }
 
-/// Some services store a file at once and answer late. Then each second attempt is refused, and only
-/// the third request tells how long it takes.
+/// Some services store a file at once and answer late. Then a second attempt may be refused, and the
+/// next request tells how long it takes.
 #[tokio::test(start_paused = true)]
 async fn what_is_usual_shows_after_a_refusal() {
     let files = Files::new(0, USUAL);
@@ -545,21 +551,25 @@ async fn what_is_usual_shows_after_a_refusal() {
         let uploads = (0..4).map(|_| async {
             let slot = files.budget.acquire().await;
             let does = [Answers(20_000), Refuses(40)];
-            let (result, sent, _) = files.upload_in(&slot, IfThere::IsRefused, &does).await;
+            let (result, sent, _) = files.upload_in(&slot, IfSilent::GoesTwice, &does).await;
             twice.set(twice.get() + sent - 1);
             if result.is_err() {
-                let after = IfThere::ReplacesAfterRefusal;
-                let (result, sent, _) = files.upload_in(&slot, after, &[Answers(20_000)]).await;
+                let again = IfSilent::GoesAgain;
+                let (result, sent, _) = files.upload_in(&slot, again, &[Answers(20_000)]).await;
                 assert_eq!((result, sent), (Ok(1), 1));
             }
         });
         futures_util::future::join_all(uploads).await;
     }
     assert!(twice.get() <= 4, "{}", twice.get());
-    // That one has any time.
+}
+
+/// Those that must not have a second attempt fail after a while all the same, and come again.
+#[tokio::test(start_paused = true)]
+async fn a_file_can_be_given_up_without_a_second_attempt() {
+    let files = Files::new(50, USUAL);
     let slot = files.budget.acquire().await;
-    let day = 24 * 60 * 60 * 1000;
-    let does = [Answers(day)];
-    let upload = files.upload_in(&slot, IfThere::ReplacesAfterRefusal, &does);
-    assert_eq!(upload.await.0, Ok(1));
+    let (result, sent, took) = files.upload_in(&slot, IfSilent::GoesAgain, &[Never]).await;
+    assert!(result.unwrap_err().contains("no answer for 30 s"));
+    assert_eq!((sent, took / 1000), (1, 30));
 }

@@ -343,10 +343,15 @@ async fn a_burst_uses_one_stream_per_full_group_and_a_final_short_group() {
     }
 }
 
-/// The helper knows the connection to the service, and ends a part that gets no answer. It does not
-/// do so because its link is slow.
+/// The helper knows the connection to the service, and ends a part that gets no answer, or a file
+/// that may fail. It does not do so because its link is slow.
 #[tokio::test(start_paused = true)]
-async fn a_helper_gives_up_a_part_that_does_not_move() {
+async fn a_helper_gives_up_what_does_not_move() {
+    for query in ["?partNumber=1&uploadId=u", ""] {
+        a_helper_gives_it_up(query).await;
+    }
+}
+async fn a_helper_gives_it_up(query: &str) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let (client, mut streams) = link().await;
@@ -382,7 +387,7 @@ async fn a_helper_gives_up_a_part_that_does_not_move() {
         });
         let pieces = futures_util::StreamExt::fuse(pieces);
         let body = http_body_util::StreamBody::new(pieces);
-        let upload = Request::put(format!("{endpoint}/bucket/a?partNumber=1&uploadId=u"))
+        let upload = Request::put(format!("{endpoint}/bucket/a{query}"))
             .header("content-length", 4 << 20)
             // It has failed once before.
             .extension(Doubled(1))

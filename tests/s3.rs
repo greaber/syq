@@ -54,6 +54,8 @@ mod file_body;
 
 #[path = "s3/held_up.rs"]
 mod held_up;
+#[path = "s3/late_attempts.rs"]
+mod late_attempts;
 #[path = "s3/refused_repeats.rs"]
 mod refused_repeats;
 
@@ -504,6 +506,11 @@ fn serve(
             &headers,
             &gate,
         );
+        return;
+    }
+    if fault == "late-attempts" {
+        let target = first.split_whitespace().nth(1).unwrap();
+        late_attempts::serve(&mut socket, method, target, &headers);
         return;
     }
     if fault == "refused-repeats" {

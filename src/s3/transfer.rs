@@ -21,7 +21,7 @@ mod subtrees;
 mod upload_hashes;
 
 use super::seen::Seen;
-use super::tuning::IfThere;
+use super::tuning::IfSilent;
 use super::{
     admission::{parallel, parallel_waiting, Spread, Waiting},
     checksum::{Algorithm, ComparisonAlgorithm, ComparisonDigest},
@@ -546,11 +546,11 @@ struct PreparedMultipart {
 /// files together. That keeps fast storage busy, and leaves threads to read
 /// what is sent meanwhile.
 const PART_CHECKS: usize = 16;
-/// New files from this size on are sent on the condition that nothing has their name, so that they
-/// can have a [second attempt](super::tuning::IfThere). Of smaller ones, about one in 400,000 waited
-/// for seconds or for ever. But with the condition, AWS and Cloudflare take some milliseconds longer
-/// to answer each, and Google needs another kind of signature. Copies of tiny files took up to 8%
-/// longer.
+/// New files from this size on are sent on the condition that nothing has their name, where that
+/// keeps a late attempt from replacing what is there. With the condition, AWS and Cloudflare take
+/// some milliseconds longer to answer each, and Google needs another kind of signature. Copies of
+/// tiny files took up to 8% longer, and they hardly ever have a [second
+/// attempt](super::tuning::IfSilent).
 const WITH_CONDITION: u64 = 64 << 10;
 
 /// Whether a read, or a whole attempt to send a part, took so long that the
@@ -3275,13 +3275,16 @@ impl Engine {
             }
             let makes_room = source.kind() == ObjectKind::File && self.tuning.leaves_out_waiting();
             let payload = Attempts::new(payload, makes_room);
-            // An attempt that the service stores late, even after this copy, then replaces nothing.
-            // The few that do not ask first have the condition anyway.
-            let may_come_late = is_new && (size >= WITH_CONDITION || once);
-            let mut if_there = match may_come_late && self.refuses_late_uploads() {
-                true => IfThere::IsRefused,
-                false => IfThere::Replaces,
+            let if_silent = match once {
+                true => IfSilent::GoesTwice,
+                false => self.if_silent(),
             };
+            // An attempt that the service stores late, even after this copy, then replaces nothing.
+            let mut on_condition = is_new
+                && !must_be_new
+                && if_silent == IfSilent::GoesTwice
+                && size >= WITH_CONDITION
+                && self.refuses_late_uploads();
             let sent = loop {
                 let sent = request.send(
                     async {
@@ -3290,7 +3293,7 @@ impl Engine {
                     },
                     |content_md5: Option<String>| {
                         let (source, payload, metadata) = (&source, &payload, &metadata);
-                        let only_new = must_be_new || if_there == IfThere::IsRefused;
+                        let only_new = must_be_new || on_condition;
                         let send = move |report: super::tuning::Report| {
                             let content_md5 = content_md5.clone();
                             async move {
@@ -3329,18 +3332,14 @@ impl Engine {
                                 })
                             }
                         };
-                        slot.upload_file(size, if_there, send)
+                        slot.upload_file(size, if_silent, send)
                     },
                 );
                 match sent.await? {
                     // Somebody else was faster, or an earlier attempt at this file whose answer
                     // got lost. This replaces either, like anything that was there before.
-                    Err(error)
-                        if if_there == IfThere::IsRefused
-                            && !once
-                            && super::tuning::fails_condition(&error) =>
-                    {
-                        if_there = IfThere::ReplacesAfterRefusal;
+                    Err(error) if on_condition && super::tuning::fails_condition(&error) => {
+                        on_condition = false;
                     }
                     Err(error) if must_be_new && super::tuning::fails_condition(&error) => {
                         let maybe_own = maybe_stored.load(Relaxed);
@@ -3705,22 +3704,29 @@ impl Engine {
         }
         Ok(Sent::Stored(Outcome::Copied(size)))
     }
-    /// Whether the service itself refuses a new file once something has its name, and syq may
-    /// then replace that. Only the default policy does so whatever it is. The others would have
-    /// to tell an earlier attempt at the same file from what somebody else has stored.
+    /// What becomes of a file that the service does not answer.
+    fn if_silent(&self) -> IfSilent {
+        let new = self.args.native.target_existence == Existence::New;
+        let args = &self.args;
+        if new || args.copy_policy.if_exists == Some(crate::cli::IfExists::Error) {
+            // The next attempt could find the first one there, and take it for somebody else's.
+            return IfSilent::Waits;
+        }
+        // These are to keep what is newer. Two attempts at the same time are more likely to replace
+        // it. And another machine would have to sign both.
+        let careful = args.update || args.selection.expressions.update.is_some();
+        match careful || self.authorization.is_some() {
+            true => IfSilent::GoesAgain,
+            false => IfSilent::GoesTwice,
+        }
+    }
+    /// Whether the service itself refuses a new file once something has its name. Some ignore that
+    /// condition, and some refuse each upload that has it.
     fn refuses_late_uploads(&self) -> bool {
         *self.refuses_late_uploads.get_or_init(|| {
-            // Elsewhere, syq does not look whether the service has all of a file.
-            cfg!(target_os = "linux")
-                && self.options.gateway.is_none()
+            // A helper tells nothing about the connection, so there is no second attempt.
+            self.options.gateway.is_none()
                 && self.options.keeps_what_is_there()
-                && !self.args.ignore_existing
-                && !self.args.update
-                && !self.args.protects_existing_contents()
-                && self.args.selection.expressions.update.is_none()
-                && self.args.native.target_existence != Existence::New
-                // Another machine signs the requests.
-                && self.authorization.is_none()
                 // A request with Google's condition can have no headers of others.
                 && !(self.options.is_google() && self.options.has_headers())
         })
@@ -7422,30 +7428,53 @@ mod tests {
         }
     }
 
-    /// Only where the service refuses late ones, and where syq may replace whatever is there.
+    /// A file without an answer goes twice, unless that could replace what is newer, or syq could
+    /// not tell it from that of somebody else.
     #[test]
-    fn new_files_can_come_twice_only_where_that_does_no_harm() {
+    fn what_becomes_of_a_silent_file_depends_on_the_policy() {
         use crate::s3::authorization;
+        use IfSilent::*;
+        let copy = ["cp", "file", "--to", "s3://bucket", "--as", "key"];
+        for (extra, if_silent) in [
+            (&[][..], GoesTwice),
+            (&["--if-exists=update"], GoesTwice),
+            (&["--compare=hash"], GoesTwice),
+            (&["--if-exists=keep"], GoesTwice),
+            (&["--if-exists=error-if-different"], GoesTwice),
+            (&["--if-exists=update-if-older"], GoesAgain),
+            (&["--copy-if=src.size > dst.size"], GoesAgain),
+            (&["--if-exists=error"], Waits),
+        ] {
+            let copy = engine(&[&copy[..], extra].concat());
+            assert_eq!(copy.if_silent(), if_silent, "{extra:?}");
+        }
+        for to in ["--as-new", "--into-new"] {
+            let copy = engine(&["cp", "file", "--to", "s3://bucket", to, "key"]);
+            assert_eq!(copy.if_silent(), Waits, "{to}");
+        }
+        let mut copy = engine(&copy);
+        let request = authorization::request_for(&copy.args, &copy.options).unwrap();
+        let configuration = authorization::Signer::fixture(request).configuration;
+        let (local, _remote) = std::os::unix::net::UnixStream::pair().unwrap();
+        let signer = authorization::Authorization::new("bucket".into(), configuration, local);
+        copy.authorization = Some(Arc::new(signer));
+        assert_eq!(copy.if_silent(), GoesAgain);
+    }
+
+    #[test]
+    fn some_services_refuse_late_uploads() {
         let google = "--s3-endpoint=https://storage.googleapis.com";
-        for (extra, may) in [
+        for (extra, refuses) in [
             (&[][..], true),
-            (&["--if-exists=update"], true),
-            (&["--compare=hash"], true),
             (&["--s3-endpoint=https://t3.storage.dev"], true),
             (&["--s3-endpoint=https://a.r2.cloudflarestorage.com"], true),
             (&[google], true),
-            // These judge what is there.
-            (&["--if-exists=update-if-older"], false),
-            (&["--if-exists=keep"], false),
-            (&["--if-exists=error"], false),
-            (&["--if-exists=error-if-different"], false),
-            (&["--copy-if=src.size > dst.size"], false),
             // Google takes its own condition only without headers of others.
             (
                 &[google, "--s3-header=x-amz-request-payer: requester"],
                 false,
             ),
-            // Nobody knows whether these refuse any.
+            // Nobody knows whether these do.
             (&["--s3-endpoint=https://s3.example.com"], false),
             (
                 &["--s3-endpoint=https://s3.eu-central-003.backblazeb2.com"],
@@ -7454,20 +7483,8 @@ mod tests {
         ] {
             let copy = ["cp", "file", "--to", "s3://bucket", "--as", "key"];
             let copy = engine(&[&copy[..], extra].concat());
-            let may = may && cfg!(target_os = "linux");
-            assert_eq!(copy.refuses_late_uploads(), may, "{extra:?}");
+            assert_eq!(copy.refuses_late_uploads(), refuses, "{extra:?}");
         }
-        for to in ["--as-new", "--into-new"] {
-            let copy = engine(&["cp", "file", "--to", "s3://bucket", to, "key"]);
-            assert!(!copy.refuses_late_uploads(), "{to}");
-        }
-        let mut copy = engine(&["cp", "file", "--to", "s3://bucket", "--as", "key"]);
-        let request = authorization::request_for(&copy.args, &copy.options).unwrap();
-        let configuration = authorization::Signer::fixture(request).configuration;
-        let (local, _remote) = std::os::unix::net::UnixStream::pair().unwrap();
-        let signer = authorization::Authorization::new("bucket".into(), configuration, local);
-        copy.authorization = Some(Arc::new(signer));
-        assert!(!copy.refuses_late_uploads());
     }
 
     #[test]

@@ -77,7 +77,7 @@ use pressure::{Change, Next, Pressure};
 use relief::Relief;
 pub(super) use relief::{Flight, Piece, VAIN};
 use silent::Silent;
-pub(super) use silent::{fails_condition, IfThere};
+pub(super) use silent::{fails_condition, may_fail, IfSilent};
 use std::{
     collections::VecDeque,
     future::Future,

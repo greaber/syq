@@ -70,25 +70,33 @@ impl Silent {
 
 type Sent<O, E> = anyhow::Result<Result<O, SdkError<E, HttpResponse>>>;
 
-/// What an upload of a whole file does if something has its name.
+/// What becomes of a whole file that the service has and does not answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::s3) enum IfThere {
-    Replaces,
-    /// The service does not store it then.
-    IsRefused,
-    /// It was refused before, and replaces what is there. Some services only store a file at once,
-    /// and take long to answer. This tells how long.
-    ReplacesAfterRefusal,
+pub(in crate::s3) enum IfSilent {
+    /// It waits for as long as it takes.
+    Waits,
+    /// It fails after a while, and the usual retries follow.
+    GoesAgain,
+    /// Before that, it can have a second attempt beside the first.
+    GoesTwice,
+}
+
+tokio::task_local! {
+    /// The whole file that the current task sends may fail if the service does not answer.
+    static MAY_FAIL: ();
+}
+/// The same for a helper, which knows the connection to the service.
+pub(in crate::s3) fn may_fail() -> bool {
+    MAY_FAIL.try_with(|()| ()).is_ok()
 }
 
 impl Permit {
-    /// Upload a whole file of `length` bytes with calls of `send`. If it is refused should something
-    /// have its name, it can have a second attempt beside the first. Then what has the name may be
-    /// an earlier attempt at it.
+    /// Upload a whole file of `length` bytes with calls of `send`. If the service then refuses it
+    /// because something has its name, that may be an earlier attempt at it.
     pub async fn upload_file<O, E, F>(
         &self,
         length: u64,
-        if_there: IfThere,
+        if_silent: IfSilent,
         send: impl Fn(Report) -> F,
     ) -> Sent<O, E>
     where
@@ -97,12 +105,12 @@ impl Permit {
     {
         let (budget, tries) = (&self.turn.budget, stall::Tries::default());
         let began = Instant::now();
-        let first = TRIES.scope(tries.clone(), self.upload(length, None, &send));
-        tokio::pin!(first);
-        if if_there == IfThere::Replaces {
-            return first.await;
+        if if_silent == IfSilent::Waits {
+            return self.upload(length, None, &send).await;
         }
-        let may_end = if_there == IfThere::IsRefused;
+        let first = TRIES.scope(tries.clone(), self.upload(length, None, &send));
+        let first = MAY_FAIL.scope((), first);
+        tokio::pin!(first);
         let mut wait = Wait {
             budget,
             doubled: Doubled::current().unwrap_or(Doubled(u32::MAX)),
@@ -112,8 +120,7 @@ impl Permit {
             missing: began,
             looks: 0,
             first_looks: 0,
-            had_second: !may_end,
-            may_end,
+            has_no_second: if_silent != IfSilent::GoesTwice,
         };
         let is_last = wait.next == Next::Nothing;
         let counted = tokio::select! {
@@ -150,7 +157,7 @@ impl Permit {
         });
         let both = async {
             tokio::pin!(second);
-            tokio::select! {
+            let result = tokio::select! {
                 biased;
                 result = &mut first => match result {
                     // Without a slot, the second one might wait for the one that this one has.
@@ -173,7 +180,9 @@ impl Permit {
                     // An error on this side, such as a file that has changed, ends both.
                     _ => ("second", result),
                 },
-            }
+            };
+            tries.cut();
+            result
         };
         let (last, result) = tokio::select! {
             biased;
@@ -253,9 +262,8 @@ struct Wait<'a> {
     looks: u32,
     /// How often since the first attempt was there.
     first_looks: u32,
-    had_second: bool,
-    /// Whether it is ever given up, or has a second attempt.
-    may_end: bool,
+    /// Any more, or at all.
+    has_no_second: bool,
 }
 impl Wait<'_> {
     /// The service has had it for at least as long.
@@ -269,30 +277,31 @@ impl Wait<'_> {
     async fn ends(&mut self) -> Ended {
         let mut look = pin!(tokio::time::sleep(LOOKS));
         loop {
-            let may_be_next = !self.had_second && self.waited() >= LEAST;
+            let may_be_next = !self.has_no_second && self.waited() >= LEAST;
             tokio::select! {
                 () = &mut look => {
                     look.as_mut().reset(Instant::now() + LOOKS);
                     self.first_looks += 1;
                     if !self.tries.are_there() {
                         (self.missing, self.looks) = (Instant::now(), 0);
-                        if !self.had_second {
+                        if !self.has_no_second {
                             self.first_looks = 0;
                         }
                         continue;
                     }
                     self.looks += 1;
-                    if self.may_end && self.gives_up() {
+                    if self.gives_up() {
+                        self.tries.cut();
                         return Ended::GivenUp(self.waited());
                     }
                 }
                 () = self.budget.second_done.notified(), if may_be_next => {}
             }
-            if self.had_second {
+            if self.has_no_second {
                 continue;
             }
             if let Some(second) = self.budget.begins_second(self.length, self.waited()) {
-                (self.had_second, self.missing, self.looks) = (true, Instant::now(), 0);
+                (self.has_no_second, self.missing, self.looks) = (true, Instant::now(), 0);
                 return Ended::SecondBegins(second);
             }
         }

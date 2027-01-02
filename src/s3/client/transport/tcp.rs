@@ -236,7 +236,7 @@ impl Socket {
     /// Whether the other end has confirmed all that was written to it, as far as the system
     /// tells.
     pub fn is_confirmed(&self) -> bool {
-        cfg!(target_os = "linux") && self.unconfirmed() == Some(0)
+        self.unconfirmed() == Some(0)
     }
     /// How many bytes it has confirmed. Nobody knows once the connection is closed.
     pub fn confirmed(&self) -> Option<u64> {

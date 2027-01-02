@@ -256,10 +256,7 @@ impl HttpClient for Transport {
     }
 }
 impl HttpConnector for Transport {
-    fn call(&self, mut request: HttpRequest) -> HttpConnectorFuture {
-        if let Some(doubled) = Doubled::current() {
-            request.add_extension(doubled);
-        }
+    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
         self.send(request, Pool::current())
     }
 }
@@ -273,8 +270,10 @@ impl Transport {
         };
         say_empty(&mut request);
         announce(&mut request);
-        if is_part(&request) {
-            let doubled = request.extensions().get().copied();
+        // At a helper, the request tells it. Only there, this also ends whole files.
+        let told = request.extensions().get::<Doubled>().copied();
+        if is_part(&request) || told.is_some() {
+            let doubled = told.or_else(Doubled::current);
             let length = super::path::content_length(request.headers());
             request.extensions_mut().insert(Patience {
                 // Without that, nothing sends it again.
@@ -396,7 +395,7 @@ impl Body for Uploading {
 }
 
 /// Whether it sends a part of an object, and not one that the service has already.
-fn is_part(request: &http::Request<SdkBody>) -> bool {
+pub(super) fn is_part(request: &http::Request<SdkBody>) -> bool {
     let (query, headers) = (request.uri().query().unwrap_or_default(), request.headers());
     let mut query = url::form_urlencoded::parse(query.as_bytes());
     let copies = ["x-amz-copy-source", "x-goog-copy-source"];
