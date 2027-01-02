@@ -2391,6 +2391,18 @@ fn files_go_over_udp_with_many_names() {
             assert_eq!(summary(&output), format!("syq: transferred {wrote} files"));
             assert_same(&t, "src", "dst", true);
         }
+        // The next copy knows the tree. It compares directories if that has too many names.
+        let env = [
+            ("SYQ_TEST_COMPARE", "all"),
+            ("SYQ_TEST_SSH_SETUP_MS", "100"),
+        ];
+        push_over_udp(&t, &args, &env);
+        let (output, log) = push_over_udp(&t, &args, &env);
+        assert_output_ok(&output);
+        let requests = fs::read_to_string(t.path("requests")).unwrap();
+        let compares = requests.lines().any(|line| line.starts_with("compare "));
+        assert_eq!(compares, files == 900, "{requests}");
+        assert_eq!(log.is_empty(), compares, "{log}");
         // Nearer by, they would only be in the way of these names.
         fs::remove_dir_all(t.path("dst")).unwrap();
         let _ = fs::remove_dir_all(t.path("cache"));

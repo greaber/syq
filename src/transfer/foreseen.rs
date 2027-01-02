@@ -24,8 +24,9 @@ use crate::scan::Peeked;
 /// paths that are looked up together.
 pub(super) const ENTRIES: usize = 2048;
 const PATH_BYTES: usize = 64 << 10;
-/// The same if the files can leave at once. Most of each path is as in the one before, and
-/// takes little on the way.
+/// The same for a first copy whose files can leave at once. Most of each path is as in the one
+/// before, and takes little on the way. A tree that was copied before has mostly not changed,
+/// and `compared` tells that sooner if it has more names.
 const PATH_BYTES_TO_SEND: usize = 512 << 10;
 
 /// The most that these paths take on the way. Together with the requests
@@ -147,10 +148,10 @@ pub(super) fn scan_ahead(
         ..Default::default()
     };
     let (mut directories, mut others) = (Vec::new(), Vec::new());
-    let to_send = telling.ahead.as_ref().and_then(|offer| offer.over_udp);
-    let mut room = match to_send {
-        Some(_) => PATH_BYTES_TO_SEND,
-        None => PATH_BYTES,
+    let is_first = |offer: &ahead::Offer| offer.over_udp.is_some() && offer.since.is_none();
+    let mut room = match telling.ahead.as_ref().is_some_and(is_first) {
+        true => PATH_BYTES_TO_SEND,
+        false => PATH_BYTES,
     };
     let found = found.into_iter().zip(&targets).enumerate();
     let entries = found.flat_map(|(source, (entries, target))| {
