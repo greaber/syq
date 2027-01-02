@@ -224,7 +224,8 @@ impl Prepared {
         let tagging = async {
             Ok(if let Some(tags) = &desired.tags {
                 encode_tags(tags)
-            } else if head.tag_count() == Some(0) {
+            } else if head.tag_count() == Some(0) || options.is_cloudflare() {
+                // Cloudflare R2 has no tags, and refuses the question.
                 String::new()
             } else {
                 let tags = client
