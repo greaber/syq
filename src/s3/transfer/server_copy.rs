@@ -1188,7 +1188,7 @@ impl Engine {
                 slot.run(rename.run(&self.client, &self.options.bucket))
                     .await?;
                 self.progress.add_bytes(rename.size);
-                return Ok(Outcome::Copied(rename.size));
+                return Ok(Outcome::Renamed(rename.size));
             }
             CopyPreparation::Ready(work) => work,
             CopyPreparation::Tags {

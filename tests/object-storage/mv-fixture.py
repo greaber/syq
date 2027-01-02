@@ -696,6 +696,7 @@ def renamed_in_bucket(s3):
     assert OBJECTS == {**moved, 'to/': b''}, OBJECTS
     assert all(META[key] == sent for key in moved), META
     assert sorted(RENAMES['done']) == sorted(objects) and DELETED == ['tree/'], (RENAMES, DELETED)
+    assert b'Copied 4 objects' in result.stderr and b'3 of them renamed' in result.stderr, result.stderr
     assert all(r['schema_version'] == 6 and r['type'] != 'move_sources' for r in records)
     assert sorted(r['src']['value'] for r in records if r['type'] == 'operation_result') == ['tree/', *sorted(objects)], records
     assert records[-1]['files_transferred'] == 3 and records[-1]['removal_status'] == 'success', records
@@ -705,7 +706,7 @@ def renamed_in_bucket(s3):
     result, records = move('--src-non-dirs', *objects, '--into-new', 'to')
     assert OBJECTS == {f'to/{key.rsplit("/", 1)[1]}': data for key, data in objects.items()}, OBJECTS
     assert not DELETED, DELETED
-    assert b'missing' not in result.stderr + result.stdout, result
+    assert b'Renamed 3 objects' in result.stderr and b'missing' not in result.stderr, result.stderr
     # A preview, other metadata, and another bucket's rules need a copy.
     begin()
     run(['mv', '--from', 's3://bucket', *s3, '--src-dir', 'tree', '--to', 's3://bucket', '--as', 'to', '-n'])

@@ -1789,7 +1789,7 @@ impl Engine {
             if self.args.dry_run {
                 if let Some(writer) = self.progress.results_writer() {
                     let reason = match outcome {
-                        Outcome::Copied(_) => "content_differs",
+                        Outcome::Copied(_) | Outcome::Renamed(_) => "content_differs",
                         Outcome::Metadata(_)
                         | Outcome::ConditionalGroup(_)
                         | Outcome::ReplaceLocally(_)

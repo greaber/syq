@@ -916,22 +916,18 @@ pub(super) fn run(args: Args) -> Result<i32> {
     }
     super::diagnostics::finish();
     kept.report(args.quiet);
-    if !args.quiet {
-        progress.println(&format!(
-            "{} {}, {}, {}",
-            if args.dry_run {
-                "Would remove"
-            } else {
-                "Removed"
-            },
-            crate::rm::entry_count(if args.dry_run {
-                summary.entries_planned
-            } else {
-                summary.entries_removed
-            }),
-            crate::rm::missing_paths(summary.selectors_missing),
-            crate::rm::error_count(summary.errors)
-        ));
+    let (action, entries) = match args.dry_run {
+        true => ("Would remove", summary.entries_planned),
+        false => ("Removed", summary.entries_removed),
+    };
+    let errors = summary.errors;
+    // A move has found its sources before. What is missing now was renamed.
+    let moved = listed.is_some();
+    if !args.quiet && (!moved || entries + errors > 0) {
+        let mut parts = vec![crate::rm::entry_count(entries)];
+        parts.extend((!moved).then(|| crate::rm::missing_paths(summary.selectors_missing)));
+        parts.push(crate::rm::error_count(errors));
+        progress.println(&format!("{action} {}", parts.join(", ")));
     }
     Ok(summary.exit_code)
 }

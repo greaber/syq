@@ -322,6 +322,10 @@ numbers refer to the sources passed to removal, which can be a subset
 or individual children of a `--srcs-in` directory. Progress and errors
 from either step include `phase` (`copy` or `removal`).
 
+Objects that Tigris renames within a bucket appear as copied, in an
+`operation_result`. They have no `removal_result`, and if you named one as
+a source, its `selection_result` has the status `missing`.
+
 The final record has `mode: "mv"`. Read `copy_status` and `removal_status`
 separately. Each is `not_started`, `success`, `partial`, `refused`, or
 `failed`. A preview reports how the preview went. A rename-only move
