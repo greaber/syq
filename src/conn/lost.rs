@@ -275,6 +275,8 @@ pub(crate) struct Watched {
     connections: Mutex<Vec<Connection>>,
     /// Those of a login that others can join, and of an ssh that nobody here reads from.
     held: Mutex<Vec<Arc<TcpStream>>>,
+    /// The one of them that the copy's login uses, unless ssh has connected by itself.
+    login: Mutex<Option<Arc<TcpStream>>>,
     own: Mutex<Vec<OwnConnection>>,
     /// Since when the last one was silent that was lost after a minute (`LOST`). One that
     /// was ended sooner tells nothing about others: its address can come back.
@@ -330,14 +332,20 @@ impl Watched {
         let socket = DataSocket::from(connection);
         self.watch(&socket, None);
         let connection = socket.tcp().cloned();
+        self.login.lock().unwrap().clone_from(&connection);
         self.held.lock().unwrap().extend(connection);
     }
 
-    /// Where the login went, and how long a round trip took on its way at best.
+    /// The copy's login goes over a connection of its ssh, or of somebody else's.
+    pub(super) fn is_elsewhere(&self) {
+        *self.login.lock().unwrap() = None;
+    }
+
+    /// Where the login went, if that is known, and how long a round trip took on its way at
+    /// best.
     pub(super) fn server(&self) -> Option<(SocketAddr, Duration)> {
-        let held = self.held.lock().unwrap();
-        // Before it, there can have been one that found no helper there.
-        let login = held.last()?;
+        let login = self.login.lock().unwrap().clone()?;
+        let login = &*login;
         let stats = tcp_socket_info(login)?;
         let round_trip = stats.min_rtt_us.or(stats.rtt_us)?;
         Some((login.peer_addr().ok()?, Duration::from_micros(round_trip)))
@@ -1069,6 +1077,9 @@ mod tests {
         }
         let (address, _) = watched.server().unwrap();
         assert_eq!(address, listeners[1].local_addr().unwrap());
+        // Then ssh has connected by itself, perhaps to another address.
+        watched.is_elsewhere();
+        assert!(watched.server().is_none());
     }
 
     /// It is told of once, and nothing asks any more.

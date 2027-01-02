@@ -359,12 +359,14 @@ What counts as small depends on how the data would travel otherwise:
 Over UDP, an upload can also send its files along with its first request, which
 saves several round trips when the server is far away. It does that with up to
 2,048 files and 8 MiB in all if a round trip takes 8 ms or more and no file has
-1 MiB or more. With many hundred files, a round trip has to take 40 ms. `--stats`
-then reports one connection over UDP. If the files are there already, the server
-leaves them as they are, and syq stops sending as soon as it hears that. An upload
-that keeps existing files, refuses to replace them or updates them in place doesn't
-send its files this early. If they need more than a few seconds, syq sends only some
-of them like this, and the rest as it would otherwise.
+1 MiB or more. If that request, which lists the files, takes more than about 12 KiB, a
+round trip has to take 40 ms. `--stats` then reports one connection over UDP. If the files are there already, the server leaves them as they
+are, and syq stops sending as soon as it hears that. An upload that keeps existing
+files, refuses to replace them or updates them in place doesn't send its files this
+early, nor does one to a server where something else [was faster than
+UDP](server-tuning.md#make-tcp-reachable) within the last day. If the files need
+more than about ten seconds or take long to read, syq sends only some of them like
+this, and the rest as it would otherwise.
 
 No single file may have more than 4 MiB, and fewer files may replace existing
 ones. Files that went to the server along with an earlier request don't count.
@@ -441,8 +443,9 @@ a server, so that the next ones needn't find it out again:
   connection too, or it has become slower, the copy sends too much at first and
   loses a round trip or two
 
-How long a round trip takes, and whether UDP gets through from far away, counts
-for the server's name. The rest counts for one server as you reach it from one
+How long a round trip takes, whether UDP gets through from far away, and whether the
+server heard of files sent along with a first request, counts for the server's name.
+The rest counts for one server as you reach it from one
 network, which syq tells by the address that the server sees you at. So a laptop
 that goes to another network starts afresh there. Through a jump host, all your
 networks look the same. Where your address changes often, each new one starts

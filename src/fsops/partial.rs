@@ -10,7 +10,7 @@ const DIFFERING_READ_CHUNK: u64 = 1 << 20;
 /// which a receiver would have copied with one worker, and how long that may
 /// delay the listing. Several workers read faster where it takes this long.
 pub(crate) const LISTED_FILES: usize = 128;
-const LISTED_READING: std::time::Duration = std::time::Duration::from_millis(25);
+pub(crate) const LISTED_READING: std::time::Duration = std::time::Duration::from_millis(25);
 
 impl ContentsAhead {
     /// Whether the receiver wants the contents of this entry.

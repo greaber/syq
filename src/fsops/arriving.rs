@@ -36,7 +36,8 @@ pub(crate) struct Patience {
     begin: Duration,
     /// For more of it. What was lost is sent again in less.
     more: Duration,
-    /// In all. Before that, the sender ends by itself what would take this long.
+    /// In all. Before that, the sender ends by itself what would take this long
+    /// (`transfer::ahead::Feeding::watch`).
     all: Duration,
 }
 
@@ -46,7 +47,7 @@ impl Patience {
         let usual = Self {
             begin: (round_trip / 8).clamp(Duration::from_millis(4), Duration::from_millis(20)),
             more: (4 * round_trip).max(Duration::from_millis(200)),
-            all: (12 * round_trip).max(Duration::from_secs(10)),
+            all: (12 * round_trip).max(Duration::from_secs(15)),
         };
         #[cfg(debug_assertions)]
         if let Some(how) = test_arrives() {

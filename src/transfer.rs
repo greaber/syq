@@ -3924,8 +3924,8 @@ fn run_transfer(
         Arc::new(Mutex::new(Vec::new()));
     let connect_after_file_plan = Arc::new(AtomicBool::new(false));
     let transport_stats: Arc<Mutex<Vec<TcpPairStats>>> = Arc::new(Mutex::new(Vec::new()));
-    // How many files the receiver has published that came over UDP with the first request.
-    let over_udp_ahead = std::cell::Cell::new(0);
+    // If files went over UDP with the first request, how many the receiver has published.
+    let over_udp_ahead = std::cell::Cell::new(None);
     let any_connected = Arc::new(AtomicBool::new(false));
     let spawn_worker: Arc<dyn Fn(usize) + Send + Sync> = {
         let (
@@ -5172,12 +5172,9 @@ fn run_transfer(
                 spec.early_udp.no_more_files();
             }
             let mut ahead = ahead;
-            if let (None, Some(ahead)) = (&feeding, &mut ahead) {
-                ahead.arriving = None;
-            }
             let (prepared, fed) = std::thread::scope(|scope| {
                 let end = feeding.as_ref().map(ahead::Feeding::end);
-                let shown = feeding.as_ref().map(|it| it.show(&progress, scope));
+                let watched = feeding.as_ref().map(|it| it.watch(&progress, scope));
                 let (source, opts) = (&mut src_ctl, &opts);
                 let fed = feeding.and_then(|feeding| {
                     let roots = source_roots.get().expect("source roots registered");
@@ -5186,6 +5183,9 @@ fn run_transfer(
                         thread.spawn_scoped(scope, || feeding.run(&mut **source, roots, opts));
                     fed.ok()
                 });
+                if let (None, Some(ahead)) = (&fed, &mut ahead) {
+                    ahead.arriving = None;
+                }
                 let prepared = prepare_destination(
                     &mut *dst_ctl,
                     &operator_dst_root,
@@ -5198,7 +5198,7 @@ fn run_transfer(
                     }),
                     (names.clone(), ahead),
                 );
-                drop(shown);
+                drop(watched);
                 // What is still on its way came in vain.
                 if let Some(end) = end {
                     end();
@@ -5211,13 +5211,12 @@ fn run_transfer(
             prepared.map(|mut prepared| {
                 let selected = prepared.selected.as_mut();
                 let done = selected.and_then(|selected| selected.ahead.take());
-                if let (Some(fed), Some(done), Some(spec)) = (&fed, &done, spec) {
+                if let (Some(fed), Some(spec)) = (&fed, spec) {
                     // So the next copy need not wait for nothing.
-                    if done.unheard && !fed.is_heard() {
+                    if done.as_ref().is_some_and(|done| done.unheard) && !fed.is_heard() {
                         spec.distance().note_files_unheard();
                     }
-                    if !done.files.is_empty() {
-                        over_udp_ahead.set(done.files.len() as u64);
+                    if fed.is_heard() {
                         transport_stats.lock().unwrap().push(fed.stats());
                     }
                 }
@@ -5254,6 +5253,19 @@ fn run_transfer(
                         if opts.done_ahead.size().0 > 0 {
                             progress.begin_transfer_at(began);
                         }
+                    }
+                }
+                if fed.is_some_and(|fed| fed.is_heard()) {
+                    let count = opts.done_ahead.size().0 as u64;
+                    over_udp_ahead.set(Some(count));
+                    if args.verbose >= 2 && !args.quiet {
+                        crate::output::diagnostic!(
+                            "syq: files went over UDP along with the first request, and {} done",
+                            match count {
+                                1 => "1 is".to_owned(),
+                                count => format!("{} are", commas(count)),
+                            }
+                        );
                     }
                 }
                 if let (Some(names), Some(mut found)) = (names, found) {
@@ -7590,20 +7602,10 @@ fn run_transfer(
                     // Workers waiting to connect end, and a tuner that has
                     // started for them adds no more.
                     gate.limit_resources(1);
-                    if args.verbose >= 2 && !args.quiet {
+                    let is_done = over_udp_ahead.get() == Some(file_jobs as u64);
+                    if args.verbose >= 2 && !args.quiet && !is_done {
                         crate::output::diagnostic!(
-                            "syq: small copy: {}",
-                            match (over_udp_ahead.get(), file_jobs as u64) {
-                                (0, _) => "one worker sends the files on the control connection".into(),
-                                (ahead, all) => format!(
-                                    "{ahead} of {all} files went over UDP along with the first request{}",
-                                    if ahead < all {
-                                        ", and one worker sends the others on the control connection"
-                                    } else {
-                                        ""
-                                    }
-                                ),
-                            }
+                            "syq: small copy: one worker sends the files on the control connection"
                         );
                     }
                     for id in gate.begin_warming(1) {
@@ -8163,11 +8165,16 @@ fn run_transfer(
             None => connections.get().to_string(),
         };
         let ahead = over_udp_ahead.get();
-        let all_ahead = on_control && ahead > 0 && ahead == progress.files_done.load(Relaxed);
+        let all_ahead = ahead.is_some_and(|ahead| {
+            on_control && ahead > 0 && ahead == progress.files_total.load(Relaxed)
+        });
         let connections = match ahead {
-            0 => connections,
-            _ if all_ahead => COPIED_AHEAD.to_owned(),
-            _ => format!(
+            None => connections,
+            Some(_) if all_ahead => COPIED_AHEAD.to_owned(),
+            Some(0) => format!(
+                "1 over UDP for files sent along with the first request in vain, then {connections}"
+            ),
+            Some(ahead) => format!(
                 "1 over UDP for {} sent along with the first request, then {connections}",
                 count_label(ahead, "file", "files")
             ),
@@ -8181,7 +8188,10 @@ fn run_transfer(
         } else if on_control {
             format!("{}{NO_DATA_CONNECTION}", format_udp_stats(&stats))
         } else if sent_nothing {
-            "\n  tcp statistics: unavailable (no data was sent)".to_owned()
+            format!(
+                "{}\n  tcp statistics: unavailable (no data was sent)",
+                format_udp_stats(&stats)
+            )
         } else if !args.route.file_paths.is_empty() {
             "\n  tcp statistics: unavailable (explicit data path)".to_owned()
         } else {

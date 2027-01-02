@@ -12,6 +12,7 @@
 //! it has made for ssh. It does not ask for a listener where the last copy found the server to
 //! be near, nor use one that turns out to be.
 
+use super::memory::{Memory, Way};
 use super::*;
 use crate::proto::{EarlyUdp, EarlyUdpListener, FileAhead};
 use std::net::UdpSocket;
@@ -78,6 +79,7 @@ impl Early {
         let ports = state.ports;
         let is_as_asked = |it: &EarlyUdpListener| {
             it.secret.len() == udp::SECRET_LEN
+                && it.token.len() == EarlyUdpListener::TOKEN_LEN
                 && ports.is_some_and(|ports| is_requested_port(it.port, ports))
         };
         state.open = listener.filter(is_as_asked).map(|it| (it, Instant::now()));
@@ -116,7 +118,8 @@ pub(crate) struct WayAhead {
 
 /// The connection over which they do. Dropping it ends it, with all that is still on its way.
 pub(crate) struct FilesAhead {
-    writer: FrameWriter<udp::Writer>,
+    writer: FrameWriter<crate::bwlimit::activity::ActivityIo<udp::Writer>>,
+    written: std::sync::Arc<AtomicU64>,
     stream: udp::Stream,
     client: udp::Client,
     label: String,
@@ -140,6 +143,15 @@ impl FilesAhead {
         move || stream.abort()
     }
 
+    /// How much was written so far, and how much of that has arrived.
+    pub(crate) fn traffic(&self) -> impl Fn() -> (u64, u64) + Send + 'static {
+        let (stream, written) = (self.stream.clone(), self.written.clone());
+        move || {
+            let arrived = stream.report().counters.bytes_delivered;
+            (written.load(Ordering::Relaxed), arrived)
+        }
+    }
+
     /// For `--stats`.
     pub(crate) fn stats(&self) -> TcpPairStats {
         TcpPairStats {
@@ -151,10 +163,19 @@ impl FilesAhead {
 }
 
 impl RemoteSpec {
-    /// None if the copy has no listener yet, if the server is too near, or if ssh has made its
-    /// connection by itself, perhaps through another machine.
+    /// None if the copy has no listener yet, if the server is too near, if ssh has made its
+    /// connection by itself, perhaps through another machine, or if something else was faster
+    /// than UDP lately.
     pub(crate) fn way_ahead(&self) -> Option<WayAhead> {
-        let (listener, _) = self.early_udp.0.lock().unwrap().open.clone()?;
+        let (listener, ports) = {
+            let state = self.early_udp.0.lock().unwrap();
+            (state.open.clone()?.0, state.ports?)
+        };
+        let addresses = listener.addrs.iter().map(String::as_str);
+        let known = Memory::of_server(&self.host, self.port, ports, addresses, listener.client);
+        if known.going(Way::ToServer).was_slower() {
+            return None;
+        }
         #[cfg(debug_assertions)]
         if let Some(how) = crate::fsops::arriving::test_arrives() {
             // Its ssh is no real one. Nobody listens at port 9.
@@ -203,6 +224,8 @@ impl RemoteSpec {
         };
         let stream = client.connect_from(own.sockets, bytes)?;
         let (_, writer) = stream.clone().split();
+        let written = Default::default();
+        let writer = counted(writer, &written);
         let mut writer = FrameWriter::new(writer, compress).over(self.link.clone());
         writer.write_msg(&hello_request(
             compress,
@@ -214,6 +237,7 @@ impl RemoteSpec {
         ))?;
         Ok(FilesAhead {
             writer,
+            written,
             stream,
             client,
             label: self.label(),
@@ -230,6 +254,8 @@ mod tests {
             port,
             secret: vec![7; udp::SECRET_LEN],
             token: vec![8; 16],
+            addrs: Vec::new(),
+            client: None,
         })
     }
 

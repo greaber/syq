@@ -1286,6 +1286,14 @@ pub(crate) struct EarlyUdpListener {
     pub port: u16,
     pub secret: Vec<u8>,
     pub token: Vec<u8>,
+    /// As in `TcpListening`. They tell this server and network from others, as far as the
+    /// client remembers something of these.
+    pub addrs: Vec<String>,
+    pub client: Option<std::net::IpAddr>,
+}
+
+impl EarlyUdpListener {
+    pub const TOKEN_LEN: usize = 16;
 }
 
 impl std::fmt::Debug for EarlyUdpListener {

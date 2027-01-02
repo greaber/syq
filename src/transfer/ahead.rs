@@ -44,9 +44,11 @@ const AFTER_REQUEST: std::time::Duration = std::time::Duration::from_millis(1);
 const FAR: std::time::Duration = std::time::Duration::from_millis(40);
 /// A network may hold back UDP more than other data, and only workers find that out. So after
 /// this time, or after this many round trips if that takes longer, they are to send the others
-/// if these would need more than the last. Changing over costs about as much as was saved.
+/// if these would need more seconds than the last. Changing over costs more than a round trip.
 const TRY_FOR: (std::time::Duration, u32) = (std::time::Duration::from_secs(1), 4);
-const MOST_LEFT: f64 = 5.0;
+const MOST_LEFT: f64 = 10.0;
+/// What is on its way by then still arrives, unless that would need as many seconds as this.
+const MOST_ON_ITS_WAY: f64 = 3.0;
 /// How much of them goes together.
 const CHUNK_FILES: usize = 32;
 const CHUNK_BYTES: u64 = 128 << 10;
@@ -306,9 +308,14 @@ impl Chosen {
             // Only the files within a source can be missing without any harm.
             let (named, within): (Vec<_>, Vec<_>) =
                 (self.files.into_iter()).partition(|file| file.entry.path.is_empty());
-            let mut read = Vec::new();
+            let (mut read, began) = (Vec::new(), std::time::Instant::now());
             for chunk in chunks(&named) {
-                read.push(read_files(chunk, &self.wanted, src, sources, opts)?);
+                let (files, is_complete) = read_files(chunk, &self.wanted, src, sources, opts)?;
+                read.push(files);
+                // The request waits for these, and workers read others faster.
+                if !is_complete || began.elapsed() > crate::fsops::LISTED_READING {
+                    break;
+                }
             }
             feed = Some(Feed {
                 way,
@@ -317,7 +324,7 @@ impl Chosen {
                 wanted: self.wanted,
             });
         } else {
-            files = read_files(&self.files, &self.wanted, src, sources, opts)?;
+            (files, _) = read_files(&self.files, &self.wanted, src, sources, opts)?;
             let entries = self.files.iter().map(|it| (it.index, &it.entry));
             let entries: HashMap<_, _> = entries.collect();
             let of = |file: &FileAhead| {
@@ -349,16 +356,16 @@ impl Chosen {
 }
 
 /// Read these, except what has changed or there was no time for. An error if a source that
-/// is a file could not be read.
+/// is a file could not be read. Tells whether there was time for all of them.
 fn read_files(
     chosen: &[ChosenFile],
     wanted: &ContentsAhead,
     src: &mut dyn Conn,
     sources: &[RegisteredSourceRoot],
     opts: &Opts,
-) -> Result<Vec<FileAhead>> {
+) -> Result<(Vec<FileAhead>, bool)> {
     if chosen.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), true));
     }
     let listed = chosen.iter();
     let listed: Vec<_> = listed
@@ -366,6 +373,7 @@ fn read_files(
         .collect();
     // What fails here is reported when it is read in its turn.
     let read = src.read_listed(&listed, wanted).unwrap_or_default();
+    let is_complete = read.len() == chosen.len();
     let mut files = Vec::with_capacity(read.len());
     for (place, block) in read {
         let ChosenFile { index, entry, .. } = &chosen[place];
@@ -386,7 +394,7 @@ fn read_files(
             meta,
         });
     }
-    Ok(files)
+    Ok((files, is_complete))
 }
 
 /// `files` in the order that they are in, as many at once as go together.
@@ -432,6 +440,7 @@ impl Feed {
             connection: connection.ok()?,
             time_to_try: TRY_FOR.0.max(TRY_FOR.1 * round_trip),
             gone: Default::default(),
+            is_slow: Default::default(),
             read: self.read,
             left: self.left,
             wanted: self.wanted,
@@ -443,8 +452,10 @@ impl Feed {
 pub(super) struct Feeding {
     connection: FilesAhead,
     time_to_try: std::time::Duration,
-    /// How much of what is in the files is on its way.
-    gone: std::sync::Arc<AtomicU64>,
+    /// How much was in the files that are written, and what that took.
+    gone: std::sync::Arc<Mutex<(u64, u64)>>,
+    /// The others would take too long.
+    is_slow: std::sync::Arc<AtomicBool>,
     read: Vec<Vec<FileAhead>>,
     left: Vec<ChosenFile>,
     wanted: ContentsAhead,
@@ -466,14 +477,44 @@ impl Feeding {
             .fold((0, 0), |(count, sum), size| (count + 1, sum + size))
     }
 
-    /// Nothing else shows how far the copy is until the request is answered. Goes on until the
-    /// result is dropped.
-    pub(super) fn show<'a>(
+    /// Show how much has arrived, as nothing else shows how far the copy is until the request is
+    /// answered. And see to it that this does not go on for long (`TRY_FOR`), also while a
+    /// write waits. Until the result is dropped.
+    pub(super) fn watch<'a>(
         &self,
         progress: &'a Progress,
         scope: &'a std::thread::Scope<'a, '_>,
     ) -> Option<std::sync::mpsc::Sender<()>> {
-        progress.draw_ahead(scope, self.size(), self.gone.clone())
+        use std::sync::mpsc::RecvTimeoutError::Timeout;
+        let (files, all) = self.size();
+        let (traffic, mut end) = (self.connection.traffic(), Some(self.connection.end()));
+        let (gone, is_slow) = (self.gone.clone(), self.is_slow.clone());
+        let (began, time_to_try) = (std::time::Instant::now(), self.time_to_try);
+        let (watched, ended) = std::sync::mpsc::channel();
+        let watch = move || {
+            while ended.recv_timeout(std::time::Duration::from_millis(100)) == Err(Timeout) {
+                let (written, arrived) = traffic();
+                // Most take less on the way than in the files.
+                let (gone, took) = *gone.lock().unwrap();
+                let size = |bytes: u64| match took {
+                    0 => bytes as f64,
+                    _ => bytes as f64 * gone as f64 / took as f64,
+                };
+                let (written, arrived) = (size(written), size(arrived));
+                progress.draw_ahead(files, all, arrived as u64);
+                let time = began.elapsed();
+                let takes = |bytes: f64| bytes * time.as_secs_f64() / arrived.max(1.0);
+                if time > time_to_try && takes(all as f64 - arrived) > MOST_LEFT {
+                    is_slow.store(true, Relaxed);
+                    if takes(written - arrived) > MOST_ON_ITS_WAY {
+                        end.take().into_iter().for_each(|end| end());
+                    }
+                }
+            }
+            progress.clear();
+        };
+        let watching = std::thread::Builder::new().spawn_scoped(scope, watch);
+        watching.ok().map(|_| watched)
     }
 
     /// Read and send the files. This returns once all of them are on their way, or nobody
@@ -485,33 +526,33 @@ impl Feeding {
         opts: &Opts,
     ) -> FilesAhead {
         let began = std::time::Instant::now();
-        let (_, all) = self.size();
+        let traffic = self.connection.traffic();
         let others = chunks(&self.left).map(|it| read_files(it, &self.wanted, src, sources, opts));
         let send = || -> Result<()> {
-            for files in self.read.drain(..).map(Ok).chain(others) {
-                let files = files?;
+            let read = self.read.drain(..).map(|files| Ok((files, true)));
+            for files in read.chain(others) {
+                let (files, is_complete) = files?;
                 // None would say that no more come.
-                if files.is_empty() {
-                    continue;
+                if !files.is_empty() {
+                    let size: u64 = files.iter().map(|file| file.data.len() as u64).sum();
+                    #[cfg(debug_assertions)]
+                    let _ = crate::fsops::record_test_event(
+                        "SYQ_TEST_CONTENTS_AHEAD",
+                        format_args!("{size}"),
+                    );
+                    std::thread::sleep(AFTER_REQUEST.saturating_sub(began.elapsed()));
+                    self.connection.send(files)?;
+                    let mut gone = self.gone.lock().unwrap();
+                    *gone = (gone.0 + size, traffic().0);
                 }
-                let size: usize = files.iter().map(|file| file.data.len()).sum();
-                #[cfg(debug_assertions)]
-                let _ = crate::fsops::record_test_event(
-                    "SYQ_TEST_CONTENTS_AHEAD",
-                    format_args!("{size}"),
-                );
-                std::thread::sleep(AFTER_REQUEST.saturating_sub(began.elapsed()));
-                self.connection.send(files)?;
-                let gone = self.gone.fetch_add(size as u64, Relaxed) + size as u64;
                 #[cfg(debug_assertions)]
                 match crate::fsops::arriving::test_arrives() {
                     Some(how) if how == "some" => return Ok(()),
                     Some(how) if how == "slowly" => std::thread::sleep(self.time_to_try),
                     _ => {}
                 }
-                let time = began.elapsed();
-                let left = all.saturating_sub(gone) as f64 * time.as_secs_f64();
-                if time > self.time_to_try && left > MOST_LEFT * gone as f64 {
+                // Several workers read faster where it takes this long.
+                if !is_complete || self.is_slow.load(Relaxed) {
                     break;
                 }
             }

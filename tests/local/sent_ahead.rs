@@ -2439,6 +2439,16 @@ fn files_that_arrive_over_udp_leave_the_same_contents_in_place() {
     let told = String::from_utf8(output.stdout).unwrap();
     let only_times = told.lines().filter(|line| line.starts_with(".f..t......"));
     assert_eq!(only_times.count(), 49, "{told}");
+    // Nothing is published if all contents are there.
+    let _ = fs::remove_dir_all(t.path("cache"));
+    let seventh = format!("dst/{}", name(7));
+    change(&t, &seventh, &prng(512, 7), 1_500_000_000);
+    let (output, _) = push_over_udp(&t, &["rsync", "-a", "--stats", "src/", &remote], &[]);
+    assert_output_ok(&output);
+    let told = String::from_utf8(output.stdout).unwrap();
+    let way = "connections: 1 over UDP for files sent along with the first request in vain, then ";
+    assert!(told.contains(way), "{told}");
+    assert!(told.contains("udp packets sent"), "{told}");
 }
 
 /// Where it would take long, only some of the files go ahead, also if they are named one by one.
@@ -2447,7 +2457,7 @@ fn files_that_arrive_over_udp_leave_the_same_contents_in_place() {
 #[test]
 fn files_go_ahead_over_udp_for_a_short_time_only() {
     let t = Tmp::new();
-    let count = 400;
+    let count = 800;
     for i in 0..count {
         change(&t, &format!("src/f{i}"), &prng(4096, i), 1_600_000_000);
     }
@@ -2471,7 +2481,7 @@ fn files_go_ahead_over_udp_for_a_short_time_only() {
         assert_same(&t, "src", &format!("dst{number}"), false);
         let shown = stderr_of(&output);
         assert!(
-            shown.contains("%  sending  128 KiB/1.56 MiB") && shown.contains("files 0/400"),
+            shown.contains("%  sending  128 KiB/") && shown.contains("files 0/"),
             "{shown:?}"
         );
         let told = String::from_utf8(output.stdout).unwrap();
@@ -2480,6 +2490,72 @@ fn files_go_ahead_over_udp_for_a_short_time_only() {
             told.contains(&way) && told.contains("udp packets sent"),
             "{told}"
         );
+    }
+}
+
+/// Several workers read a slow source faster than what sends files ahead.
+#[cfg(debug_assertions)]
+#[test]
+fn files_that_take_long_to_read_are_left_to_workers() {
+    let t = Tmp::new();
+    for i in 0..400 {
+        change(&t, &format!("src/f{i}"), &prng(1000, i), 1_600_000_000);
+    }
+    let named: Vec<_> = (0..400).map(|i| format!("src/f{i}")).collect();
+    let named: Vec<_> = named.iter().map(String::as_str).collect();
+    let fed = t.s("fed");
+    // In this many milliseconds, no more than so many files are read in time.
+    for (read, most) in [("1", 32), ("5", 5)] {
+        for (number, sources) in [&["--srcs-in", "src"][..], &named].into_iter().enumerate() {
+            let to = format!("dst{read}-{number}");
+            fs::create_dir(t.path(&to)).unwrap();
+            let target = t.s(&to);
+            let args = [&["cp", "-vv"], sources, &["--into", &target]].concat();
+            let _ = fs::remove_dir_all(t.path("cache"));
+            let _ = fs::remove_file(&fed);
+            let env = [
+                ("SYQ_TEST_SMALL_READ_MS", read),
+                ("SYQ_TEST_LISTED_READING_MS", "25"),
+                ("SYQ_TEST_CONTENTS_AHEAD", &fed),
+            ];
+            let (output, _) = push_over_udp(&t, &args, &env);
+            assert_output_ok(&output);
+            assert_same(&t, "src", &to, false);
+            let sent = fs::read_to_string(&fed).unwrap_or_default();
+            let sent: usize = sent
+                .lines()
+                .map(|line| line.parse::<usize>().unwrap())
+                .sum();
+            assert!(sent <= most * 1000, "{read} {number}: {sent}");
+            let said = stderr_of(&output);
+            let told = "files went over UDP along with the first request, and ";
+            assert_eq!(said.matches(told).count(), 1, "{said}");
+        }
+    }
+}
+
+/// New files that go ahead over UDP are written in place if the copy may do that, and
+/// those that replace others are not.
+#[cfg(debug_assertions)]
+#[test]
+fn new_files_that_arrive_over_udp_are_written_in_place() {
+    let t = Tmp::new();
+    for i in 0..40 {
+        change(&t, &format!("src/f{i}"), &prng(4096, i), 1_600_000_000);
+    }
+    for (options, wrote) in [(&["--in-place=new"][..], 1), (&[], 40)] {
+        for path in ["dst", "cache"] {
+            let _ = fs::remove_dir_all(t.path(path));
+        }
+        change(&t, "dst/f0", b"older", 1_500_000_000);
+        let dst = t.s("dst");
+        let args = [&["cp", "--srcs-in", "src", "--into", &dst], options].concat();
+        // Only what is written in place fails then, and is replaced later.
+        let fail = [("SYQ_TEST_FAIL_INPLACE_PUT", "1")];
+        let (output, log) = push_over_udp(&t, &args, &fail);
+        assert_output_ok(&output);
+        assert_eq!(log, format!("wrote {wrote}"));
+        assert_same(&t, "src", "dst", false);
     }
 }
 

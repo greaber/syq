@@ -1001,6 +1001,60 @@ fn a_copy_goes_over_ssh_where_udp_got_through_before() {
     assert!(!log.contains("used at once"), "{log}");
 }
 
+/// Where UDP was slower lately, no files leave over it before anything is known, either. That
+/// counts for one network.
+#[cfg(debug_assertions)]
+#[test]
+fn files_go_ahead_over_udp_only_if_that_was_not_slower() {
+    let t = Tmp::new();
+    write(&t.path("src/file"), &prng(20 << 20, 16));
+    let home = "127.0.0.1 50000 127.0.0.1 22";
+    let large = || {
+        run_beside_tcp(&t, false, "first", |command| {
+            command
+                .args(["--no-compress", "--resource-limits", "bandwidth=8M"])
+                .args(["--performance-tuning", "request-size=256K"])
+                .env("SYQ_TEST_UDP_HELD_BACK", "tcp")
+                .env("SYQ_DEBUG", "1")
+                .env("SYQ_TEST_SSH_SETUP_MS", "100")
+                .env("FAKE_SSH_CONNECTION", home);
+        })
+    };
+    let log = stderr_of(&until_compared(&t, "first", large));
+    assert!(changed_to_tcp(&log), "{log}");
+    fs::remove_file(t.path("src/file")).unwrap();
+    for i in 0..40 {
+        write(&t.path(&format!("src/{i}")), &prng(4096, i));
+    }
+    let fed = t.path("fed");
+    let away = "192.0.2.7 50000 127.0.0.1 22";
+    for (to, from, goes) in [
+        ("home", home, false),
+        ("away", away, true),
+        ("later", home, true),
+    ] {
+        let _ = fs::remove_file(&fed);
+        if to == "later" {
+            fs::remove_dir_all(t.path("cache")).unwrap();
+        }
+        let mut args = paths(&t, false);
+        *args.last_mut().unwrap() = t.s(to);
+        let out = command(&t, false)
+            .env_remove("SYQ_TEST_REQUIRE_TCP")
+            .env("FAKE_SSH_CONNECTION", from)
+            .env("SYQ_TEST_FILES_ARRIVE", "1")
+            .env("SYQ_TEST_SSH_SETUP_MS", "100")
+            .env("SYQ_TEST_CONTENTS_AHEAD", &fed)
+            .args(&args)
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert_same_tree(&t.path("src"), &t.path(to));
+        let sent = fs::read_to_string(&fed).unwrap_or_default();
+        assert_eq!(sent.contains("131072"), goes, "{to}: {sent}");
+    }
+}
+
 /// For a day, copies that go the same way then use TCP from the start.
 #[test]
 fn a_copy_remembers_that_tcp_was_faster() {

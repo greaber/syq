@@ -239,7 +239,7 @@ pub(super) fn scan_ahead(
     };
     // Files that go over UDP save more than it costs if the names take another round trip.
     let over_udp = (telling.ahead.as_ref())
-        .filter(|_| sent <= SENT_BYTES_AGAIN)
+        .filter(|offer| offer.over_udp.is_some() && sent <= SENT_BYTES_AGAIN)
         .and_then(|offer| choose(offer, ahead::Goes::OverUdp(room.unwrap_or(0))));
     if over_udp.is_none() && sent > most {
         return None;

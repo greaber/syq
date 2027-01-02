@@ -831,40 +831,24 @@ impl Progress {
         }
     }
 
-    /// Draw how much of these `files` with so many `bytes` has `gone`, before there is anything
-    /// else to draw. Until the result is dropped.
-    pub(crate) fn draw_ahead<'a>(
-        &'a self,
-        scope: &'a std::thread::Scope<'a, '_>,
-        (files, bytes): (usize, u64),
-        gone: Arc<AtomicU64>,
-    ) -> Option<std::sync::mpsc::Sender<()>> {
-        let (shown, ended) = std::sync::mpsc::channel();
-        let draw = move || {
-            let pause = Duration::from_millis(100);
-            while ended.recv_timeout(pause) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
-                let elapsed = self.display_elapsed();
-                // As `render_status`.
-                if !self.forced && elapsed < Duration::from_millis(180) {
-                    continue;
-                }
-                let gone = gone.load(Relaxed);
-                let width = self.width.unwrap_or_else(term_width).saturating_sub(1);
-                let units = format!("{}/{}", human(gone), human(bytes));
-                let details = [
-                    "sending".to_owned(),
-                    format!("elapsed {}", hms(elapsed.as_secs_f64())),
-                    format!("files 0/{files}"),
-                ];
-                let line = bar_line(width, gone, bytes, true, false, &units, &details);
-                crate::output::draw_progress(line);
-            }
-            self.clear();
-        };
-        let drawing = self
-            .enabled
-            .then(|| std::thread::Builder::new().spawn_scoped(scope, draw));
-        drawing.and_then(Result::ok).map(|_| shown)
+    /// Draw how much of these `files` with so many `bytes` has `arrived`, before there is a plan
+    /// to draw.
+    pub(crate) fn draw_ahead(&self, files: usize, bytes: u64, arrived: u64) {
+        let elapsed = self.display_elapsed();
+        // As `render_status`.
+        if !self.enabled || !self.forced && elapsed < Duration::from_millis(180) {
+            return;
+        }
+        let width = self.width.unwrap_or_else(term_width).saturating_sub(1);
+        let arrived = arrived.min(bytes);
+        let units = format!("{}/{}", human(arrived), human(bytes));
+        let details = [
+            "sending".to_owned(),
+            format!("elapsed {}", hms(elapsed.as_secs_f64())),
+            format!("files 0/{files}"),
+        ];
+        let line = bar_line(width, arrived, bytes, true, false, &units, &details);
+        crate::output::draw_progress(line);
     }
 
     pub fn spawn_ticker(self: &Arc<Self>) -> Option<ProgressTicker> {

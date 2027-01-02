@@ -4879,6 +4879,9 @@ impl RemoteSpec {
             .as_ref()
             .and_then(|receiver| receiver.approving.as_ref());
         let cancelled = || setups.is_some_and(|setups| setups.cancelled());
+        // Another session on the login that this copy has made, as after it found no helper there.
+        let mux = self.ssh_multiplexer.as_ref();
+        let joins = mux.is_some_and(|mux| !mux.persistent && mux.login_is_open());
         let offered = if independent_approved {
             self.connections.offer_separately(&cmd, &cancelled)
         } else if self.local_process || answer_by.is_some() {
@@ -4998,6 +5001,10 @@ impl RemoteSpec {
         let ssh_socket = match ssh_socket {
             Some(connection) if is_control => {
                 self.connections.watched.hold(connection);
+                None
+            }
+            None if is_control && !joins => {
+                self.connections.watched.is_elsewhere();
                 None
             }
             other => other.map(DataSocket::from),

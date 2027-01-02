@@ -109,10 +109,24 @@ pub(super) fn listen_early(
     );
     let bound = Bound::new((asked.port_lo, asked.port_hi), loopback_only)?;
     let random = crate::tcp_records::random_bytes;
+    let has = |v4| {
+        let own = bound.listeners.iter().filter_map(|it| it.local_addr().ok());
+        own.into_iter().any(|own| own.is_ipv4() == v4)
+    };
+    let families = interfaces::BoundFamilies {
+        v4: has(true),
+        v6: has(false),
+    };
+    let addrs = match loopback_only {
+        true => Vec::new(),
+        false => local_addrs(families),
+    };
     let told = crate::proto::EarlyUdpListener {
         port: bound.port,
         secret: random(udp::SECRET_LEN),
-        token: random(16),
+        token: random(crate::proto::EarlyUdpListener::TOKEN_LEN),
+        addrs: addrs.into_iter().map(|(address, _)| address).collect(),
+        client: interfaces::ssh_addresses().map(|(client, _)| client),
     };
     // It has no use for more.
     let client_ports = &asked.client_ports[..asked.client_ports.len().min(2)];
