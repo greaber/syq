@@ -619,8 +619,8 @@ struct Ranges {
     asked: HashMap<usize, String>,
     known: HashMap<String, Known>,
     directories: BTreeSet<String>,
-    /// The keys that directories at each depth had lately.
-    in_each: Vec<f64>,
+    /// The keys that directories at each depth had lately, and whether some had no more.
+    in_each: Vec<(f64, bool)>,
     /// Requests for directories. Pages that brought keys, and guesses that did and
     /// that did not.
     probes: usize,
@@ -1261,14 +1261,15 @@ impl Ranges {
         };
         for (depth, &(_, keys, children)) in sample.directories.iter().enumerate() {
             if self.in_each.len() == depth {
-                self.in_each.push(0.0);
+                self.in_each.push((0.0, false));
             }
-            let each = &mut self.in_each[depth];
+            let (each, ended) = &mut self.in_each[depth];
             *each = match children {
                 // It goes on for all of the page, or from somewhere on it.
                 1 => each.max(2.0 * f64::from(keys)),
                 _ => f64::from(keys) / f64::from(children),
             };
+            *ended |= children > 1;
         }
     }
 
@@ -1318,7 +1319,7 @@ impl Ranges {
     /// depth.
     fn expected_in(&self, name: &str) -> f64 {
         let depth = name.matches('/').count();
-        self.in_each.get(depth).copied().unwrap_or(0.0)
+        self.in_each.get(depth).map_or(0.0, |(each, _)| *each)
     }
 
     /// Note how many keys are expected between the last key of the range `at` and
@@ -1360,7 +1361,6 @@ impl Ranges {
         let next = self.starts(at).next().and_then(|next| just_before(next));
         let stop = next.as_deref().or(self.stop(at));
         let split = stop.map_or(self.prefix.len(), |stop| shared(key, stop));
-        let alphabet = sample.alphabet(split);
         // Where the neighbours of a directory are known or asked for, only what
         // is in this directory is in question.
         let named = self.directory_named(key);
@@ -1374,6 +1374,10 @@ impl Ranges {
             let whole_page = self.ranges[at].brought.is_empty() && names == sample.keys as f64;
             others < PART.start() * PAGE as f64 && names <= 2.0 * others && !whole_page
         };
+        if small {
+            return (levels, feelers, self.ranges[at].coming());
+        }
+        let alphabet = sample.alphabet(split);
         // One that is shorter than a page says nothing by going on for one.
         let long = self.ranges[at].pages > 1 || name_start(key, key.len()) <= self.prefix.len();
         let first_of = |range: Option<&Range>| {
@@ -1403,7 +1407,7 @@ impl Ranges {
                 let next = rest.first().map_or(1.0, |next| f64::from(next.len()));
                 (each * next).max(sample.keys as f64)
             };
-            if place < named || small || !byte.is_ascii() || (place > sample.same && keys < FEW) {
+            if place < named || !byte.is_ascii() || (place > sample.same && keys < FEW) {
                 continue;
             }
             let end = stop.filter(|_| place == split);
@@ -1454,6 +1458,17 @@ impl Ranges {
         (levels, feelers, (coming - near).max(0.0))
     }
 
+    /// Whether this directory, or one around it, is like others that have shown to have few
+    /// keys.
+    fn known_small(&self, directory: &str) -> bool {
+        let slashes = directory.match_indices('/').enumerate();
+        let mut within = slashes.filter(|(_, (slash, _))| *slash >= self.prefix.len());
+        within.any(|(depth, _)| {
+            let known = self.in_each.get(depth);
+            known.is_some_and(|&(each, ended)| ended && each < PART.start() * PAGE as f64)
+        })
+    }
+
     /// What is asked for to learn about the directories next to the one of `key`
     /// whose name starts at `start`: its parent, or the prefix within that.
     fn around<'a>(&self, key: &'a str, start: usize) -> &'a str {
@@ -1497,6 +1512,10 @@ impl Ranges {
             .filter_map(|&(start, _, _)| {
                 let end = start + key[start..].find('/')? + 1;
                 let around = self.around(key, start);
+                // All of a small one is on a page anyway.
+                if self.known_small(around) {
+                    return None;
+                }
                 match self.known.get(around) {
                     None => Some((around.to_owned(), None)),
                     Some(Known::UpTo(last, token)) if key[..end] > **last => {

@@ -1596,3 +1596,21 @@ async fn a_large_directory_is_divided_where_pages_are_short() {
     }
     assert!(counts[1].2 > 0, "never divided {counts:?}");
 }
+
+/// Nothing is asked for about what is in a directory that is small like the others. All of it
+/// is on a page anyway.
+#[tokio::test(start_paused = true)]
+async fn small_directories_within_each_other_take_few_requests() {
+    for in_each in [25, 32] {
+        for (count, requests) in [(2000, 8), (6000, 18), (30_000, 75)] {
+            let name = |i| format!("p/user-{:06}/sub/sub/file-{i:05}", i / in_each);
+            let mut service = Service::new((0..count).map(name), bytes);
+            (service.begins, service.early, service.unused) = (true, true, 16);
+            service.round = Some(Duration::from_millis(40));
+            let listed = list(&service, "p/", 32).await.unwrap();
+            exact(&service, "p/", listed, "small directories");
+            let calls = service.calls.borrow().len();
+            assert!(calls <= requests, "{count} by {in_each}: {calls} requests");
+        }
+    }
+}
