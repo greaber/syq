@@ -62,6 +62,12 @@ pub(super) struct Flow {
     /// each round after that.
     starts: Option<f64>,
     step: f64,
+    /// What the limit was in the last two rounds. Most of what is known to be lost was sent then.
+    before: [f64; 2],
+    packets: u64,
+    /// It does not grow before this time, which is so many rounds after packets were lost.
+    rests: f64,
+    calm: f64,
     now: f64,
     round: Round,
     /// The shortest time that any answer took.
@@ -91,7 +97,15 @@ const LONG: f64 = 3.0;
 /// What is left of the limit then at the most, and by what share it grows at first and at the most.
 const LESS: f64 = 0.85;
 const STEP: f64 = 0.1;
-const LARGEST: f64 = 1.0;
+const LARGEST: f64 = 0.2;
+/// After packets were lost, the limit stays as it is for so many rounds, and twice as many each time
+/// that it happens again, up to this.
+const CALM: f64 = 8.0;
+const GROWS: f64 = 1.5;
+const LONGEST: f64 = 64.0;
+const SAFE: f64 = 0.95;
+/// It takes so many rounds until the system has noticed what was lost.
+const NOTICES: f64 = 2.5;
 /// So many times what the line should carry may leave in a time, and no more than this at once, or in
 /// this time.
 const PACE: f64 = 1.1;
@@ -105,6 +119,10 @@ impl Flow {
             most: most.max(LEAST),
             starts: Some(expected),
             step: STEP,
+            before: [most.max(LEAST); 2],
+            packets: 0,
+            rests: 0.0,
+            calm: CALM,
             now: 0.0,
             round: Round::begins(0.0),
             shortest: f64::INFINITY,
@@ -179,21 +197,30 @@ impl Flow {
             ended.quickest,
             ended.lost as f64 / ended.packets.max(1) as f64,
         );
-        let loses = ended.packets >= PACKETS && ended.lost as f64 > LOST * ended.packets as f64;
+        let packets = ended.packets.max(self.packets);
+        self.packets = ended.packets;
+        let loses = packets >= PACKETS && ended.lost as f64 > LOST * packets as f64;
+        let before = self.before;
+        self.before = [before[1], self.most];
         if self.now < self.settles {
             return;
         }
         let waits = ended.quickest / self.shortest;
         if loses {
             // So much got through. And at first, twice as much is on its way by now as when they were lost.
-            let share = ended.lost as f64 / ended.packets as f64;
-            self.most *= LESS.min(1.0 - share) * if self.starts.is_some() { 0.7 } else { 1.0 };
+            let share = ended.lost as f64 / packets as f64;
+            self.most = match self.starts {
+                Some(_) => self.most * 0.7 * LESS.min(1.0 - share),
+                None => before[0].min(before[1]) * SAFE.min(1.0 - share),
+            };
+            self.rests = self.now + self.calm * self.answer;
+            self.calm = (GROWS * self.calm).min(LONGEST);
         } else if waits > LONG {
             self.most *= LESS;
         } else {
             if waits > QUEUE {
                 (self.starts, self.step) = (None, STEP);
-            } else if self.starts.is_none() && ended.used {
+            } else if self.starts.is_none() && ended.used && self.now >= self.rests {
                 self.most *= 1.0 + self.step;
                 self.step = (2.0 * self.step).min(LARGEST);
             }
@@ -202,7 +229,7 @@ impl Flow {
         (self.starts, self.step) = (None, STEP);
         self.most = self.most.max(LEAST);
         // The next round still has to do with this one.
-        self.settles = self.now + 1.5 * self.answer;
+        self.settles = self.now + NOTICES * self.answer;
     }
 }
 

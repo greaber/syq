@@ -1704,10 +1704,19 @@ impl<W: Work> Lane<W> {
         use std::os::fd::AsRawFd as _;
         let socket = tcp.as_raw_fd();
         let answer = crate::conn::best_round_trip(&socket).unwrap_or(round);
+        // If it had to ask twice, the system takes the time since the first for that of a round trip. Then it
+        // needs seconds to notice what else gets lost. A slow line loses more than others, and has few
+        // connections, which all carry something until the end. So another one is better.
+        let asked_twice = crate::conn::losses(&socket, false).is_some_and(|(lost, _)| lost > 0);
+        let has_others = 2 * shared.ready.load(Relaxed) >= shared.to_open.load(Relaxed);
+        if asked_twice && has_others && shared.line.is_slow() {
+            shared.has_opened(None);
+            shared.open.fetch_sub(1, Relaxed);
+            return;
+        }
         if shared.tls.is_some() {
             let Some(together) = self.goes_on(round).await else {
                 shared.has_opened(None);
-                shared.open.fetch_sub(1, Relaxed);
                 return;
             };
             if let Some(place) = place {
@@ -1761,7 +1770,6 @@ impl<W: Work> Lane<W> {
                     shared.line.leaves_out(place);
                 }
                 shared.has_opened(None);
-                shared.line.ends();
                 return;
             }
         };
@@ -1823,29 +1831,36 @@ impl<W: Work> Lane<W> {
     }
 
     /// Wait until a connection may go on to TLS, which costs much more than what it took so far.
-    /// Returns whether others do at the same time, or nothing if it is not worth it.
+    /// Returns whether others do at the same time. Or nothing if it is not worth it, and it has given up
+    /// its place.
     async fn goes_on(&self, round: Duration) -> Option<bool> {
         let (shared, since) = (&self.shared, Instant::now());
         loop {
             let most = shared.to_open.load(Relaxed);
+            let fewer = |open: usize| (open > most).then(|| open - 1);
+            let is_slow = shared.line.is_slow();
+            if is_slow && shared.open.fetch_update(Relaxed, Relaxed, fewer).is_ok() {
+                return None;
+            }
             match shared.line.goes_on(most, since.elapsed(), round) {
                 GoesOn::Yes { together } => return Some(together),
-                GoesOn::Later(after) => tokio::time::sleep(after).await,
-                GoesOn::No => return None,
+                GoesOn::Later(after) => tokio::time::sleep(after.min(TICK)).await,
+                GoesOn::No => {
+                    shared.open.fetch_sub(1, Relaxed);
+                    return None;
+                }
             }
         }
     }
 
     /// Wait until a connection that is being opened turns out to be one too many for a slow line, and
-    /// give up its place.
+    /// give up its place. Those that have not gone on to TLS do that without being asked.
     async fn is_too_many(&self) {
         let shared = &self.shared;
         loop {
             tokio::time::sleep(TICK).await;
-            let most = shared.to_open.load(Relaxed);
-            let fewer = |open: usize| (open > most).then(|| open - 1);
-            let is_slow = shared.line.is_slow();
-            if is_slow && shared.open.fetch_update(Relaxed, Relaxed, fewer).is_ok() {
+            if shared.line.gives_up(shared.to_open.load(Relaxed)) {
+                shared.open.fetch_sub(1, Relaxed);
                 return;
             }
         }

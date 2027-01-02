@@ -38,7 +38,7 @@ const AHEAD: usize = 256;
 const USUAL: f64 = 0.03;
 /// So many times what it takes to keep the line busy are on their way at first ([`Flow`]), by what the
 /// handshakes say. Most of their bytes come from the service, so the way there may be slower by more.
-const HOLDS: f64 = 1.25;
+const HOLDS: f64 = 1.1;
 const HOLDS_THERE: f64 = 0.7;
 /// A line is slow if first words for TLS usually wait for longer than this, in seconds, and for so many
 /// times as long as round trips differ anyway.
@@ -390,6 +390,12 @@ impl Line {
     /// One that had gone on has ended, and another can take its place.
     pub fn ends(&self) {
         self.on.fetch_sub(1, Relaxed);
+    }
+
+    /// Whether one that has gone on ends, as there should only be `most` on a slow line.
+    pub fn gives_up(&self, most: usize) -> bool {
+        let fewer = |on: usize| (on > most.max(FEW)).then(|| on - 1);
+        self.is_slow() && self.on.fetch_update(Relaxed, Relaxed, fewer).is_ok()
     }
 }
 

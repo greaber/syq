@@ -92,9 +92,10 @@ impl Line {
                 Event::Packet { file, tries } => {
                     seen.packets += 1;
                     all += 1;
+                    // The system only notices that it was lost when it sends it again.
+                    seen.lost += u64::from(tries > 0);
                     if (free - now).max(0.0) * self.speed + PACKET > self.queue {
                         // It is sent again after a while, and later each time.
-                        seen.lost += 1;
                         lost += 1;
                         let after = (0.1 + self.round) * 2f64.powi(tries) * (1.0 + random());
                         at(
