@@ -363,28 +363,35 @@ fn files_that_go_along_replace_nothing_that_is_unread() {
     }
 }
 
-/// Nothing can be at the destination under a name that its filesystem can't have. So a
-/// copy of what is there already has nothing to do, and no reason to fail.
+/// What such a directory holds is then not made accessible, and could be taken for missing.
+/// So it stays left out, even if it can be looked at again a moment later.
 #[test]
-fn a_name_that_cannot_be_there_counts_as_missing() {
-    for (name, error, can_be_there) in [
-        ("a:b", libc::EINVAL, false),
-        ("ab", libc::EINVAL, true),
-        ("ab", libc::EILSEQ, false),
+fn a_directory_that_cannot_be_looked_at_for_a_moment_is_left_alone() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    for command in [
+        &["rsync", "-rt", "--existing"][..],
+        &["rsync", "-rt"],
+        &["cp", "--widen-dirs=rsync"],
     ] {
         for remote in [false, true] {
             let copy = Copy::new();
-            copy.write(&format!("src/{name}"), "ours", 1_600_000_000);
-            // The name stands for one that is refused.
-            copy.write(&format!("dst/{name}"), "theirs", 1_500_000_000);
-            let fails = lookup(&format!("{error} 0 999"), name);
-            let output = copy.run(&["rsync", "-rt", "--existing"], remote, &fails);
-            let case = format!("{name} {error} {remote}: {}", said(&output));
-            let code = if can_be_there { 23 } else { 0 };
-            assert_eq!(output.status.code(), Some(code), "{case}");
+            for (tree, time) in [("src", 1_600_000_000), ("dst", 1_500_000_000)] {
+                copy.write(&format!("{tree}/bad/closed/file"), tree, time);
+            }
+            let closed = copy.t.path("dst/bad/closed");
+            fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+            // The plan looks once, and twice more to open what is closed. Then it looks again.
+            let output = copy.run(command, remote, &lookup("5 1 2", "bad"));
+            let mode = closed.metadata().unwrap().mode() & 0o777;
+            fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
+            let case = format!("{command:?} {remote}: {}", said(&output));
+            assert_eq!(output.status.code(), Some(23), "{case}");
+            assert!(case.contains("cannot inspect destination"), "{case}");
             assert_eq!(
-                read(&copy.t.path(&format!("dst/{name}"))),
-                b"theirs",
+                (mode, read(&closed.join("file"))),
+                (0, b"dst".to_vec()),
                 "{case}"
             );
         }
@@ -399,13 +406,14 @@ fn a_link_stays_if_what_it_leads_to_cannot_be_looked_at() {
     // Each link and directory on the way fails once by itself, and the directory above
     // can be closed without any such help.
     for (fails, error) in [
-        (None, "denied"),
-        (
-            Some(("SYQ_TEST_FAIL_LOOKUP", "above/directory")),
-            "os error 5",
-        ),
-        (Some(("SYQ_TEST_FAIL_LOOKUP", "middle")), "os error 5"),
-        (Some(("SYQ_TEST_FAIL_READ_LINK", "middle")), "os error 5"),
+        (None, libc::EACCES),
+        (Some(("SYQ_TEST_FAIL_LOOKUP", "above/directory")), libc::EIO),
+        (Some(("SYQ_TEST_FAIL_LOOKUP", "middle")), libc::EIO),
+        (Some(("SYQ_TEST_FAIL_READ_LINK", "middle")), libc::EIO),
+        (Some(("SYQ_TEST_FAIL_LOOKUP", "dst")), libc::EIO),
+        // It was there just before.
+        (Some(("SYQ_TEST_FAIL_READ_LINK", "dst")), libc::ENOENT),
+        (Some(("SYQ_TEST_FAIL_READ_LINK", "middle")), libc::ENOENT),
     ] {
         if root && fails.is_none() {
             continue;
@@ -424,7 +432,9 @@ fn a_link_stays_if_what_it_leads_to_cannot_be_looked_at() {
                     }
                     let fails: Vec<_> = fails
                         .iter()
-                        .map(|(hook, path)| (*hook, format!("5 0 {looks} {}", copy.t.s(path))))
+                        .map(|(hook, path)| {
+                            (*hook, format!("{error} 0 {looks} {}", copy.t.s(path)))
+                        })
                         .collect();
                     let output = copy.run_one(command, remote, &fails);
                     fs::set_permissions(&above, fs::Permissions::from_mode(0o755)).unwrap();
@@ -436,10 +446,78 @@ fn a_link_stays_if_what_it_leads_to_cannot_be_looked_at() {
                     assert_eq!(output.status.success(), copied, "{case}");
                     assert_eq!(above.join("directory/file").exists(), copied, "{case}");
                     if !copied {
-                        assert!(case.contains(error), "{case}");
+                        assert!(case.contains(&format!("os error {error}")), "{case}");
                     }
                 }
             }
+        }
+    }
+}
+
+/// The link itself is the destination here. It is newer, and has to stay.
+#[test]
+fn a_named_link_stays_if_it_cannot_be_read() {
+    for looks in [1, 999] {
+        for remote in [false, true] {
+            let copy = Copy::new();
+            copy.write("file", "ours", 1_600_000_000);
+            copy.link("dst", "nowhere");
+            let (rsh, binary) = (copy.rsh.to_str().unwrap(), env!("CARGO_BIN_EXE_syq"));
+            let mut run = Command::new(binary);
+            run.args(["cp", "--no-progress", "--if-exists=update-if-older"]);
+            run.arg(copy.t.path("file"));
+            if remote {
+                run.args([
+                    "--rsh",
+                    rsh,
+                    "--syq-path",
+                    binary,
+                    "--no-tcp",
+                    "--to",
+                    "host",
+                ]);
+            }
+            let fails = format!("{} 0 {looks} {}", libc::ENOENT, copy.t.s("dst"));
+            run.args(["--as", &copy.t.s("dst")])
+                .env("FAKE_REMOTE_HOME", copy.t.path("remote-home"))
+                .env("FAKE_REMOTE_BIN", copy.t.path("remote-bin"))
+                .env("FAKE_RSH_LOG", copy.t.path("rsh.log"))
+                .env("XDG_CONFIG_HOME", copy.t.path("config"))
+                .env("XDG_CACHE_HOME", copy.t.path("cache"))
+                .env("SYQ_TEST_FAIL_READ_LINK", fails);
+            let output = run.run().unwrap();
+            let case = format!("{looks} {remote}: {}", said(&output));
+            assert_eq!(target(&copy.t.path("dst")), "nowhere", "{case}");
+            assert_eq!(output.status.success(), looks == 1, "{case}");
+        }
+    }
+}
+
+/// Linux follows 40 links, and so does a copy. Where more lead, it does not find out.
+#[test]
+fn a_link_stays_if_too_many_follow() {
+    for (links, leads) in [(40, true), (41, false), (0, false)] {
+        for remote in [false, true] {
+            let copy = Copy::new();
+            copy.write("file", "ours", 1_600_000_000);
+            fs::create_dir(copy.t.path("directory")).unwrap();
+            let name = |index| match index {
+                1 => "dst".to_owned(),
+                _ if index > links => "directory".to_owned(),
+                _ => format!("link-{index}"),
+            };
+            (1..=links).for_each(|index| copy.link(&name(index), &name(index + 1)));
+            if links == 0 {
+                // They lead to each other.
+                copy.link("dst", "other");
+                copy.link("other", "dst");
+            }
+            let output = copy.run_one(&["rsync", "-t"], remote, &[]);
+            let case = format!("{links} {remote}: {}", said(&output));
+            assert!(copy.t.path("dst").is_symlink(), "{case}");
+            assert_eq!(output.status.success(), leads, "{case}");
+            assert_eq!(copy.t.path("directory/file").exists(), leads, "{case}");
+            assert_eq!(case.contains("too many symlink levels"), !leads, "{case}");
         }
     }
 }

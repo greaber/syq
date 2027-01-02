@@ -51,6 +51,9 @@ pub(super) struct Planner<'a> {
     /// Directory copies blocked by a destination file or symlink. The conflict
     /// is reported at the parent; its descendants must not be copied.
     pub(super) blocked_directory_paths: std::collections::HashSet<PathBytes>,
+    /// Those that could not be looked at when access was prepared
+    /// (`prepare_existing_directories`), until their batch is planned.
+    pub(super) unprepared_directories: std::collections::HashMap<PathBytes, WireError>,
     /// The destination was missing or empty at preflight. Its root may
     /// still have metadata to preserve; only descendants are known absent.
     pub(super) destination_children_known_missing: bool,
@@ -3609,6 +3612,14 @@ impl Planner<'_> {
                 hide_done(&mut stats);
                 // Previously unsearchable children may now be visible.
                 other_stats = None;
+            }
+            // If one can be looked at again by now, what it holds is not prepared all the same.
+            if !self.unprepared_directories.is_empty() {
+                for ((path, ..), found) in dirs.iter().zip(&mut stats) {
+                    if let Some(error) = self.unprepared_directories.remove(path) {
+                        *found = LookedUp::Unread(error);
+                    }
+                }
             }
             if !opts.dry_run {
                 let candidates = dirs
@@ -8481,8 +8492,10 @@ impl Planner<'_> {
                     .zip(stats)
                     .filter_map(|(path, entry)| {
                         // It is reported once it is planned.
-                        if let LookedUp::Unread(_) = entry {
+                        if let LookedUp::Unread(error) = &entry {
                             unread.insert(path.clone());
+                            let unprepared = &mut self.unprepared_directories;
+                            unprepared.insert(path.clone(), error.clone());
                         }
                         let entry = entry
                             .found()

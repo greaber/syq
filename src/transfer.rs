@@ -7180,6 +7180,7 @@ fn run_transfer(
         all_directories_new: true,
         missing_dirs: std::collections::HashSet::new(),
         blocked_directory_paths: std::collections::HashSet::new(),
+        unprepared_directories: std::collections::HashMap::new(),
         start_streaming: &start_streaming,
         // Only where files can go to workers during planning; buffered
         // copies decide before their replay.
@@ -9544,9 +9545,10 @@ fn follow_dir_symlink(
     };
     let mut cur_path = path.to_vec();
     let mut cur = first.clone();
-    for _ in 0..16 {
+    // As many as Linux follows.
+    for _ in 0..40 {
         let Some(target) = cur.link.clone() else {
-            break;
+            return Ok((path.to_vec(), entry));
         };
         let next_path = if target.starts_with(b"/") {
             target
@@ -9566,10 +9568,10 @@ fn follow_dir_symlink(
                 cur = e;
                 cur_path = next_path;
             }
-            _ => break,
+            _ => return Ok((path.to_vec(), entry)),
         }
     }
-    Ok((path.to_vec(), entry))
+    bail!("too many symlink levels in {}", display(path))
 }
 
 /// Resolve a symlink used as a directly supplied native container. Explicit

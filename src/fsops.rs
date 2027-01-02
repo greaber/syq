@@ -3283,30 +3283,24 @@ impl FsOps {
             // Resolve authority before classifying missing paths. An invalid
             // root must never be mistaken for a missing child.
             let target = self.rooted_destination_target(path)?;
-            let result: Result<Entry> = (|| {
-                if let Some(target) = target {
-                    let metadata = target.root.metadata(&target.relative)?;
-                    rooted_entry(&target.root, &target.relative, Vec::new(), metadata)
-                } else {
-                    let path = resolve(path);
-                    let metadata = fs::symlink_metadata(&path)?;
-                    Ok(entry_from_meta(Vec::new(), &path, &metadata)?)
+            let look = || -> Result<Option<Entry>> {
+                let Some(target) = &target else {
+                    return match look_at_operator_path(path, false) {
+                        Lookup::Found(entry) => Ok(Some(entry)),
+                        Lookup::Missing | Lookup::Unreachable => Ok(None),
+                        Lookup::Unread(error) => Err(error),
+                    };
+                };
+                match target.root.metadata(&target.relative) {
+                    Ok(metadata) => {
+                        rooted_entry(&target.root, &target.relative, Vec::new(), metadata).map(Some)
+                    }
+                    Err(error) if is_absent(&error) => Ok(None),
+                    Err(error) => Err(error),
                 }
-            })();
-            match result {
-                Ok(entry) => Ok(Some(entry)),
-                Err(error)
-                    if error.downcast_ref::<io::Error>().is_some_and(|error| {
-                        matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR))
-                    }) =>
-                {
-                    Ok(None)
-                }
-                // Callers name the purpose (pruning, --copy-if, the root check).
-                Err(error) => {
-                    Err(error).with_context(|| format!("inspect {}", resolve(path).display()))
-                }
-            }
+            };
+            // Callers name the purpose (pruning, --copy-if, the root check).
+            look().with_context(|| format!("inspect {}", resolve(path).display()))
         })
         .into_iter()
         .collect()
@@ -3879,11 +3873,6 @@ fn strict_stat_with_parent(
     parent: &mut Option<HeldMetadataParent>,
     path: &[u8],
 ) -> Result<Option<Entry>> {
-    let absent = |error: &anyhow::Error| {
-        error
-            .downcast_ref::<io::Error>()
-            .is_some_and(|error| matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)))
-    };
     let metadata = |relative: &RelativePath| {
         let found = root.metadata(relative)?;
         #[cfg(debug_assertions)]
@@ -3892,7 +3881,7 @@ fn strict_stat_with_parent(
     };
     let lookup = |relative: &RelativePath| match metadata(relative) {
         Ok(metadata) => rooted_entry(root, relative, Vec::new(), metadata).map(Some),
-        Err(error) if absent(&error) => Ok(None),
+        Err(error) if is_absent(&error) => Ok(None),
         Err(error) => Err(error),
     };
     let Some(separator) = path.iter().rposition(|byte| *byte == b'/') else {
@@ -3931,7 +3920,7 @@ fn strict_stat_with_parent(
         Ok(metadata) => {
             rooted_entry_in_directory(root, directory, name, Vec::new(), metadata, true).map(Some)
         }
-        Err(error) if absent(&error) => Ok(None),
+        Err(error) if is_absent(&error) => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -4067,13 +4056,7 @@ fn look_once(
             .filter_map(|it| it.downcast_ref::<io::Error>());
         match causes.find_map(io::Error::raw_os_error) {
             Some(libc::ENOENT) => Ok(Lookup::Missing),
-            Some(libc::ENOTDIR | libc::ELOOP | libc::ENAMETOOLONG | libc::EILSEQ) => {
-                Ok(Lookup::Unreachable)
-            }
-            // As FAT and SMB answer for what cannot be a name there.
-            Some(libc::EINVAL) if path.iter().any(|it| is_refused_in_names(*it)) => {
-                Ok(Lookup::Unreachable)
-            }
+            Some(libc::ENOTDIR | libc::ELOOP | libc::ENAMETOOLONG) => Ok(Lookup::Unreachable),
             Some(libc::EACCES | libc::EPERM) if is_closed() => Ok(Lookup::Unreachable),
             _ => Err(error),
         }
@@ -4142,9 +4125,11 @@ fn look_once(
     entry.map(Lookup::Found)
 }
 
-/// Windows has no names with these, and neither have its filesystems.
-fn is_refused_in_names(byte: u8) -> bool {
-    byte < b' ' || b"\"*:<>?\\|".contains(&byte)
+/// Whether a stat says with this error that there is nothing.
+fn is_absent(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|error| matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)))
 }
 
 /// Look at this path as the operator gave it, before the copy holds its destination.
